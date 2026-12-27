@@ -2244,7 +2244,7 @@ fn make(
     let mut fixed_admission = plan.modes.fixed_admission;
     let tiered = tiered_plan_of(&settings);
     // A tiered load leaves the routed expert stacks in the file: the banks hold the hot ones.
-    let (model, _) = &gguf;
+    let (model, path) = &gguf;
     let device = match tiered {
         None => {
             match projector.load_model(model, load_options(kv_cache, fixed_admission)) {
@@ -2293,10 +2293,9 @@ fn make(
         reserve: kv_cache,
         paged,
         device_first_native,
-        verify: _,
-        allow_unpinned: _,
         modes,
         initial_cells,
+        ..
     } = plan;
     let device_first = device_first_native.is_some();
     if device_first && paged.is_none() {
@@ -2346,7 +2345,6 @@ fn make(
         // The state is built small; the context the config named is what a session may grow to.
         step.set_ceiling_cells(ceiling_cells);
     }
-    let (model, path) = &gguf;
     step.set_prefix_identity(gguf_prefix_identity(
         &model.weights,
         path,
@@ -2372,103 +2370,28 @@ fn make(
     // snapshot less the selected headroom. Fixed mode also checks live free VRAM and refuses an
     // undersized plan; legacy mode may keep the per-token arm.
     if let Some(host_limit) = settings.kv_offload_host_bytes {
-        if device_first {
-            if let Some(rows) = res
-                .paged
-                .as_ref()
-                .and_then(|paged| paged.state.cache_rows())
-            {
-                eprintln!(
-                    "q36 cuda: device-first KV, cached rows {rows}, host overflow limit {host_limit} B, physical state/arena/attention reserve {kv_cache} B"
-                );
-            } else {
-                eprintln!(
-                    "q36 cuda: device-first KV, fully resident; native state/arena reserve {kv_cache} B, host payloads absent"
-                );
-            }
-        } else {
-            eprintln!(
-                "q36 cuda: host-paged KV, host limit {host_limit} B, physical state/arena/attention reserve {kv_cache} B; prefix reuse, capture and chunked prefill disabled"
-            );
-        }
+        let rows = res.paged.as_ref().and_then(|p| p.state.cache_rows());
+        log_paged_kv(host_limit, device_first, rows, kv_cache);
     } else {
-        let mut extras = Vec::new();
         if modes.prefix != PrefixMemory::Disabled {
             step.enable_pinned_prefix()?;
             enable_kv_disk(&mut step, &settings)?;
         }
-        if modes.prefix == PrefixMemory::DeviceTip && step.pinned_prefix_enabled() {
-            let tip_bytes = step.enable_device_tip()?;
-            extras.push(Extra {
-                name: "device-prefix-delta",
-                fixed: tip_bytes,
-                bytes_per_token: 0,
-            });
-        }
-        let arena = arena_wanted(kv_mode, modes.chunk_off);
-        if tiered.is_some() {
-            step.set_tiered_chunk(tiered_chunk_arm());
-        }
-        if arena {
-            let device_free = after
-                .free
-                .saturating_sub(prefill_headroom(modes.fixed_admission));
-            let verdict = step.admit_prefill(
-                PrefillBudget {
-                    device_free,
-                    extras,
-                },
-                modes.context_staging,
-                modes.fixed_admission,
-                modes.wide_stage,
-            )?;
-            let line = if kv_mode == KvMode::Int8G32 {
-                kv8_prefill_start_line(&verdict)
-            } else {
-                prefill_start_line(&verdict)
-            };
-            eprintln!("{line}");
-        } else {
-            eprintln!("q36 cuda: prefill chunk off (Q36_CUDA_CHUNK_PREFILL=0): one token per step");
-        }
+        admit_resident_prefill(&mut step, &modes, kv_mode, tiered.is_some(), after.free)?;
     }
-    let mut tiered_slots = None;
-    if let Some(plan) = tiered {
-        // The banks come last: they take what the weights, the KV cache and the step state left.
-        let (model, gguf) = &gguf;
-        let slots = attach_tiered_parts(
-            &mut step,
-            projector.context(),
-            ((model.weights.header(), gguf), &res.dims),
-            &plan,
-            // The sessions the planner funded beside the banks; a config that named its tiered
-            // member sized its banks itself and keeps them whole.
-            (
-                card_short.as_ref().map_or(1, |short| short.sessions),
-                initial_cells
-                    .as_ref()
-                    .map_or(0, |cache| cache.growth_reserve),
-            ),
-        )?;
-        tiered_slots = Some(slots);
-        if settings.prefix_reuse {
-            step.configure_tiered_prefix_store(ceiling_cells)?;
-        }
-        eprintln!(
-            "q36 cuda: tiered, {} slots per layer, {} cpu threads, timeout {} ms",
-            slots, plan.threads, plan.timeout_ms
-        );
-        if let Some(short) = &card_short {
-            step.set_sessions_funded(short.sessions);
-            eprintln!("{}", short.line(slots, ceiling_cells));
-            if settings.prefix_reuse {
-                eprintln!(
-                    "q36 cuda: prefix reuse follows the tiered engine's prefix store, which is off \
-                     unless Q36_TIERED_PREFIX=1"
-                );
-            }
-        }
-    }
+    let tiered_slots = attach_tiered_banks(
+        &mut step,
+        projector,
+        &gguf,
+        &res.dims,
+        tiered,
+        card_short.as_ref(),
+        (
+            initial_cells.as_ref().map_or(0, |c| c.growth_reserve),
+            ceiling_cells,
+            settings.prefix_reuse,
+        ),
+    )?;
     eprintln!(
         "q36 cuda: gguf weights resident ({} B), free after load {} B, context_limit {}, kv {}, \
          capture {}",
@@ -2484,27 +2407,126 @@ fn make(
     // The load's own reading is the first mark; the receipt is a report, never a reason to fail a
     // start that is otherwise good.
     step.record_free_vram("load", u64::try_from(after.free).unwrap_or(0));
-    {
-        let (model, _) = &gguf;
-        let cache = crate::family::mem::fill::CacheFigure {
-            cells: u64::try_from(options.context_tokens).unwrap_or(0),
-            bytes: kv_cache,
-        };
+    let cache = crate::family::mem::fill::CacheFigure {
+        cells: u64::try_from(options.context_tokens).unwrap_or(0),
+        bytes: kv_cache,
+    };
+    eprintln!(
+        "{}",
+        crate::family::mem::fill::report_line(
+            "q36 cuda",
+            memory_receipt(
+                projector,
+                model,
+                &res.dims,
+                (tiered_slots, step.tiered_pinned_bytes()),
+                cache,
+            ),
+        )
+    );
+    Ok((step, DecodeSession::default()))
+}
+
+fn log_paged_kv(host_limit: u64, device_first: bool, rows: Option<usize>, kv_cache: u64) {
+    if !device_first {
         eprintln!(
-            "{}",
-            crate::family::mem::fill::report_line(
-                "q36 cuda",
-                memory_receipt(
-                    projector,
-                    model,
-                    &res.dims,
-                    (tiered_slots, step.tiered_pinned_bytes()),
-                    cache,
-                ),
-            )
+            "q36 cuda: host-paged KV, host limit {host_limit} B, physical state/arena/attention reserve {kv_cache} B; prefix reuse, capture and chunked prefill disabled"
+        );
+    } else if let Some(rows) = rows {
+        eprintln!(
+            "q36 cuda: device-first KV, cached rows {rows}, host overflow limit {host_limit} B, physical state/arena/attention reserve {kv_cache} B"
+        );
+    } else {
+        eprintln!(
+            "q36 cuda: device-first KV, fully resident; native state/arena reserve {kv_cache} B, host payloads absent"
         );
     }
-    Ok((step, DecodeSession::default()))
+}
+
+fn admit_resident_prefill(
+    step: &mut QwenResidentStep<'_>,
+    modes: &RuntimeModes,
+    kv_mode: KvMode,
+    tiered: bool,
+    free_after: usize,
+) -> Result<(), EngError> {
+    let mut extras = Vec::new();
+    if modes.prefix == PrefixMemory::DeviceTip && step.pinned_prefix_enabled() {
+        let tip_bytes = step.enable_device_tip()?;
+        extras.push(Extra {
+            name: "device-prefix-delta",
+            fixed: tip_bytes,
+            bytes_per_token: 0,
+        });
+    }
+    let arena = arena_wanted(kv_mode, modes.chunk_off);
+    if tiered {
+        step.set_tiered_chunk(tiered_chunk_arm());
+    }
+    if arena {
+        let device_free = free_after.saturating_sub(prefill_headroom(modes.fixed_admission));
+        let budget = PrefillBudget {
+            device_free,
+            extras,
+        };
+        let verdict = step.admit_prefill(
+            budget,
+            modes.context_staging,
+            modes.fixed_admission,
+            modes.wide_stage,
+        )?;
+        let line = if kv_mode == KvMode::Int8G32 {
+            kv8_prefill_start_line(&verdict)
+        } else {
+            prefill_start_line(&verdict)
+        };
+        eprintln!("{line}");
+    } else {
+        eprintln!("q36 cuda: prefill chunk off (Q36_CUDA_CHUNK_PREFILL=0): one token per step");
+    }
+    Ok(())
+}
+
+fn attach_tiered_banks(
+    step: &mut QwenResidentStep<'_>,
+    projector: &CudaProjector,
+    gguf: &(GgufModel, PathBuf),
+    dims: &StepDims,
+    tiered: Option<TieredPlan>,
+    card_short: Option<&CardShort>,
+    (growth_reserve, ceiling_cells, prefix_reuse): (u64, usize, bool),
+) -> Result<Option<usize>, EngError> {
+    let Some(plan) = tiered else {
+        return Ok(None);
+    };
+    // The banks come last: they take what the weights, the KV cache and the step state left.
+    let slots = attach_tiered_parts(
+        step,
+        projector.context(),
+        ((gguf.0.weights.header(), &gguf.1), dims),
+        &plan,
+        // The sessions the planner funded beside the banks; a config that named its tiered
+        // member sized its banks itself and keeps them whole.
+        (card_short.map_or(1, |s| s.sessions), growth_reserve),
+    )?;
+    if prefix_reuse {
+        step.configure_tiered_prefix_store(ceiling_cells)?;
+    }
+    eprintln!(
+        "q36 cuda: tiered, {} slots per layer, {} cpu threads, timeout {} ms",
+        slots, plan.threads, plan.timeout_ms
+    );
+    if let Some(short) = card_short {
+        step.set_sessions_funded(short.sessions);
+        eprintln!("{}", short.line(slots, ceiling_cells));
+        if prefix_reuse {
+            eprintln!(
+                "q36 cuda: prefix reuse follows the tiered engine's prefix store, which is off \
+                 unless Q36_TIERED_PREFIX=1"
+            );
+        }
+    }
+    Ok(Some(slots))
 }
 
 /// Why this start cannot run the on-disk prefix tier whatever the config says, when it cannot. A
