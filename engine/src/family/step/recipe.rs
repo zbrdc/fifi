@@ -1234,6 +1234,28 @@ fn read_static_hyper_site<M: Model>(
     quantize_site_if_needed(m, io, layer, half, sh.input, n)
 }
 
+/// Computes the element width of one residual row for `Walk::begin`.
+/// Multi-stream sites return `streams * hidden`.
+#[cfg(any(feature = "native-cuda", test))]
+fn begin_row_width(site: Option<&Site>, hidden: usize, branches: usize) -> Result<usize, EngError> {
+    let streams = match site {
+        #[cfg(feature = "native-cuda")]
+        Some(Site::Mixed { .. }) => site::MIXED,
+        Some(Site::Gated { .. }) => branches,
+        #[cfg(feature = "native-cuda")]
+        Some(Site::StaticHyper { .. }) => branches,
+        _ => 1,
+    };
+    if streams == 0 {
+        return Err(EngError::BadRequest(
+            "step walk: residual site stream count must be at least 1".into(),
+        ));
+    }
+    hidden
+        .checked_mul(streams)
+        .ok_or_else(|| EngError::BadRequest("step walk: begin row width overflows usize".into()))
+}
+
 #[cfg(feature = "native-cuda")]
 impl<M: Model> Visits for Walk<'_, M> {
     fn input_rows(&mut self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
@@ -1254,14 +1276,27 @@ impl<M: Model> Visits for Walk<'_, M> {
         }
         let io = self.0.io(false);
         let h = self.0.hidden();
+        let first_site = self.0.layers().first().map(|layer| &layer.site);
+        let branches = match first_site {
+            Some(Site::Gated { .. }) => self.0.gated_site()?.branches,
+            Some(Site::StaticHyper { .. }) => self.0.static_hyper_site()?.branches,
+            _ => 1,
+        };
+        let width = begin_row_width(first_site, h, branches)?;
+        let bytes = n
+            .checked_mul(width)
+            .and_then(|elems| elems.checked_mul(4))
+            .ok_or_else(|| {
+                EngError::BadRequest("step walk: begin row_scale byte count overflows".into())
+            })?;
         io.ctx.row_scale(
             io.stream,
             RowScaleCall {
-                out: core.resid[1].range(0, n * h * 4)?,
-                x: core.resid[0].range(0, n * h * 4)?,
+                out: core.resid[1].range(0, bytes)?,
+                x: core.resid[0].range(0, bytes)?,
                 scale,
                 m: n,
-                n: h,
+                n: width,
             },
         )?;
         core.cur.set(1);
@@ -2450,6 +2485,47 @@ mod gate_fuse_tests {
                 ]
             );
             assert!(sh.writes_persistent_state());
+        }
+    }
+}
+
+#[cfg(test)]
+mod begin_width_tests {
+    use super::*;
+
+    #[test]
+    fn begin_row_width_scales_multi_stream_sites() {
+        assert_eq!(begin_row_width(None, 256, 1).unwrap(), 256);
+        assert_eq!(begin_row_width(Some(&Site::Plain), 256, 1).unwrap(), 256);
+
+        let gated = Site::Gated {
+            halves: Default::default(),
+        };
+        assert_eq!(begin_row_width(Some(&gated), 256, 4).unwrap(), 1024);
+        assert!(matches!(
+            begin_row_width(Some(&gated), 256, 0),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            begin_row_width(Some(&gated), usize::MAX, 4),
+            Err(EngError::BadRequest(_))
+        ));
+
+        #[cfg(feature = "native-cuda")]
+        {
+            let mixed = Site::Mixed {
+                halves: Default::default(),
+            };
+            let static_hyper = Site::StaticHyper {
+                halves: Default::default(),
+            };
+            let routed = Site::Routed {
+                routers: Default::default(),
+                fork: false,
+            };
+            assert_eq!(begin_row_width(Some(&mixed), 256, 1).unwrap(), 1024);
+            assert_eq!(begin_row_width(Some(&static_hyper), 256, 8).unwrap(), 2048);
+            assert_eq!(begin_row_width(Some(&routed), 256, 2).unwrap(), 256);
         }
     }
 }
