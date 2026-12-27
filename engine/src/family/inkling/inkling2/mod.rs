@@ -262,54 +262,11 @@ impl TextSpec {
     }
 
     fn validate(&self) -> Result<(), EngError> {
-        let core = &self.core;
-        let block = self.n_layers_per_attn_res_block;
-        if core.is_varloop
-            || !(1..=256).contains(&self.num_hidden_layers)
-            || block == 0
-            || core.core_start == 0
-            || core.core_start >= core.core_end
-            || core.core_end >= self.num_hidden_layers
-            || !(2..=8).contains(&core.num_passes)
-            || ![core.core_start, core.core_end, self.num_hidden_layers]
-                .iter()
-                .all(|n| n.is_multiple_of(block))
-            || core.gate_rank == 0
-        {
-            return Err(bad(
-                "invalid fixed loop or attention residual block geometry",
-            ));
-        }
-
-        let heads_valid = |query: u64, kv: u64, width: u64| {
-            kv > 0 && query >= kv && query.is_multiple_of(kv) && width > 0
-        };
-        if !heads_valid(
-            self.num_attention_heads,
-            self.num_key_value_heads,
-            self.head_dim,
-        ) || !heads_valid(
-            self.swa_num_attention_heads,
-            self.swa_num_key_value_heads,
-            self.swa_head_dim,
-        ) || self.sliding_window_size == 0
-            || self.sliding_window_size > self.model_max_length
-            || self
-                .local_layer_ids
-                .iter()
-                .any(|&i| i >= self.num_hidden_layers)
-            || self
-                .local_layer_ids
-                .windows(2)
-                .any(|pair| pair[0] >= pair[1])
-        {
-            return Err(bad("invalid local/global attention geometry"));
-        }
-
-        if self.hidden_size == 0
-            || self.intermediate_size == 0
-            || !self.hidden_size.is_multiple_of(32)
-            || !self.intermediate_size.is_multiple_of(32)
+        self.validate_loop()?;
+        self.validate_attention()?;
+        if [self.hidden_size, self.intermediate_size]
+            .iter()
+            .any(|&v| v == 0 || !v.is_multiple_of(32))
             || self.unpadded_vocab_size == 0
             || self.unpadded_vocab_size > self.vocab_size
             || self.num_experts_per_tok == 0
@@ -317,6 +274,48 @@ impl TextSpec {
             || self.n_shared_experts != 0
         {
             return Err(bad("invalid vocabulary or expert geometry"));
+        }
+        Ok(())
+    }
+
+    fn validate_loop(&self) -> Result<(), EngError> {
+        let c = &self.core;
+        let b = self.n_layers_per_attn_res_block;
+        let n = self.num_hidden_layers;
+        if c.is_varloop
+            || !(1..=256).contains(&n)
+            || b == 0
+            || !(1..c.core_end).contains(&c.core_start)
+            || c.core_end >= n
+            || !(2..=8).contains(&c.num_passes)
+            || ![c.core_start, c.core_end, n]
+                .iter()
+                .all(|x| x.is_multiple_of(b))
+            || c.gate_rank == 0
+        {
+            return Err(bad(
+                "invalid fixed loop or attention residual block geometry",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_attention(&self) -> Result<(), EngError> {
+        let ok = |q: u64, kv: u64, d: u64| kv > 0 && q >= kv && q.is_multiple_of(kv) && d > 0;
+        let l = &self.local_layer_ids;
+        if !ok(
+            self.num_attention_heads,
+            self.num_key_value_heads,
+            self.head_dim,
+        ) || !ok(
+            self.swa_num_attention_heads,
+            self.swa_num_key_value_heads,
+            self.swa_head_dim,
+        ) || !(1..=self.model_max_length).contains(&self.sliding_window_size)
+            || l.iter().any(|&i| i >= self.num_hidden_layers)
+            || l.windows(2).any(|p| p[0] >= p[1])
+        {
+            return Err(bad("invalid local/global attention geometry"));
         }
         Ok(())
     }
