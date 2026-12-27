@@ -79,6 +79,227 @@ impl PackedLayout {
         }
         u & ((1u32 << b) - 1)
     }
+
+    // Minimum packed words required to store all active bit planes.
+    fn min_code_words(&self) -> usize {
+        self.active
+            .checked_sub(1)
+            .map_or(0, |last| {
+                usize::from(self.bit_offsets[last]) + usize::from(self.bits[last])
+            })
+            .div_ceil(32)
+    }
+
+    // Computes one packed key row's code-domain dot product against `w_k`.
+    fn score_k_row(&self, k_row: &[u32], w_k: &[f64], q_bias: f64, all_b2: bool) -> f64 {
+        let mut score = q_bias;
+        if all_b2 {
+            for (c, &wc) in w_k.iter().enumerate() {
+                let u = (k_row[c >> 4] >> ((c & 15) * 2)) & 3;
+                score += f64::from(u) * wc;
+            }
+        } else {
+            for (c, &wc) in w_k.iter().enumerate() {
+                let u = self.read_code(k_row, c);
+                score += f64::from(u) * wc;
+            }
+        }
+        score
+    }
+
+    // Accumulates one packed value row's weighted codes into `u_acc`.
+    fn accum_v_row(&self, v_row: &[u32], pg: f64, u_acc: &mut [f64], all_b1: bool) {
+        if all_b1 {
+            for (c, acc) in u_acc.iter_mut().enumerate() {
+                if ((v_row[c >> 5] >> (c & 31)) & 1) != 0 {
+                    *acc += pg;
+                }
+            }
+        } else {
+            for (c, acc) in u_acc.iter_mut().enumerate() {
+                let u = self.read_code(v_row, c);
+                *acc += pg * f64::from(u);
+            }
+        }
+    }
+}
+
+// Borrowed raw slices describing one fitted `(K, V)` derived page pair.
+struct RawDerivedPage<'a> {
+    k_packed: &'a [u32],
+    k_row_words: usize,
+    k_inv8: &'a [i8],
+    k_aux: &'a [f32],
+    v_packed: &'a [u32],
+    v_row_words: usize,
+    v_inv8: &'a [i8],
+    v_aux: &'a [f32],
+    rows: usize,
+    first_row: u64,
+}
+
+// Query vector projected once per page into the key code domain.
+struct KeyProjection {
+    w_k: Vec<f64>,
+    q_bias: f64,
+}
+
+// Running online-softmax and code-domain value accumulators across a page.
+struct CodeDomainAccum {
+    max_logit: f64,
+    sum_exp: f64,
+    pg_sum: f64,
+    u_acc: Vec<f64>,
+}
+
+impl<'a> RawDerivedPage<'a> {
+    fn validate_slices(&self, n: usize) -> Result<(), EngError> {
+        if n == 0
+            || self.k_inv8.len() != n * n
+            || self.v_inv8.len() != n * n
+            || self.k_aux.len() != 3 * n
+            || self.v_aux.len() != 3 * n
+            || self.k_row_words == 0
+            || self.v_row_words < 2
+            || self.k_packed.len() < self.rows.saturating_mul(self.k_row_words)
+            || self.v_packed.len() < self.rows.saturating_mul(self.v_row_words)
+        {
+            return Err(bad("invalid raw derived page slice lengths"));
+        }
+        Ok(())
+    }
+
+    // Phase 0: transform query into key code domain once per page (`O(D^2)` amortized over `R`).
+    fn project_key_query(
+        &self,
+        query: &Query<'_>,
+        k_layout: &PackedLayout,
+    ) -> Result<KeyProjection, EngError> {
+        let n = query.vector.len();
+        let mut w_k = vec![0.0f64; k_layout.active];
+        let mut q_bias = dot(query.vector, &self.k_aux[n..2 * n]);
+        for c in 0..k_layout.active {
+            let mut w = 0.0f64;
+            for i in 0..n {
+                w += f64::from(self.k_inv8[i * n + c]) * f64::from(query.vector[i]);
+            }
+            let wc = w * f64::from(self.k_aux[c]);
+            if !wc.is_finite() {
+                return Err(bad("non-finite key code-domain projection"));
+            }
+            w_k[c] = wc;
+            q_bias += k_layout.center_offsets[c] * wc;
+        }
+        if !q_bias.is_finite() {
+            return Err(bad("non-finite key bias term"));
+        }
+        Ok(KeyProjection { w_k, q_bias })
+    }
+
+    // Phase 1: stream K/V packed rows with online softmax, accumulating V strictly in code domain.
+    fn accumulate_rows(
+        &self,
+        k_layout: &PackedLayout,
+        v_layout: &PackedLayout,
+        k_proj: &KeyProjection,
+        query: &Query<'_>,
+        resident: &[u64],
+    ) -> Result<CodeDomainAccum, EngError> {
+        let k_all_b2 = k_layout.bits[..k_layout.active].iter().all(|&b| b == 2);
+        let v_all_b1 = v_layout.bits[..v_layout.active].iter().all(|&b| b == 1);
+        let v_gain_word = self.v_row_words - 1;
+        let mut accum = CodeDomainAccum {
+            max_logit: f64::NEG_INFINITY,
+            sum_exp: 0.0f64,
+            pg_sum: 0.0f64,
+            u_acc: vec![0.0f64; v_layout.active],
+        };
+        for r in 0..self.rows {
+            let at = self.first_row + r as u64;
+            if resident.binary_search(&at).is_ok() {
+                continue;
+            }
+            let k_row = &self.k_packed[r * self.k_row_words..(r + 1) * self.k_row_words];
+            let score = k_layout.score_k_row(k_row, &k_proj.w_k, k_proj.q_bias, k_all_b2);
+            let logit = query.scale * score + query.bias.at(query.position - at);
+            if !logit.is_finite() {
+                return Err(bad("non-finite attention logit in linear derived reader"));
+            }
+            let v_row = &self.v_packed[r * self.v_row_words..(r + 1) * self.v_row_words];
+            let gain = f64::from(f16::from_bits(v_row[v_gain_word] as u16).to_f32());
+            if !gain.is_finite() {
+                return Err(bad("non-finite V gain in linear derived reader"));
+            }
+            let p = accum.advance_softmax(logit);
+            let pg = p * gain;
+            accum.pg_sum += pg;
+            v_layout.accum_v_row(v_row, pg, &mut accum.u_acc, v_all_b1);
+        }
+        Ok(accum)
+    }
+}
+
+impl CodeDomainAccum {
+    // Updates the running online-softmax maximum, rescales prior totals, and returns weight `p`.
+    fn advance_softmax(&mut self, logit: f64) -> f64 {
+        let p = if logit > self.max_logit {
+            let alpha = if self.max_logit == f64::NEG_INFINITY {
+                0.0
+            } else {
+                (self.max_logit - logit).exp()
+            };
+            self.sum_exp *= alpha;
+            self.pg_sum *= alpha;
+            for acc in &mut self.u_acc {
+                *acc *= alpha;
+            }
+            self.max_logit = logit;
+            1.0
+        } else {
+            (logit - self.max_logit).exp()
+        };
+        self.sum_exp += p;
+        p
+    }
+
+    // Phase 2: single inverse V transform over accumulated code-domain vector (`O(D^2)` once/page).
+    fn finish_partial(
+        &self,
+        n: usize,
+        v_layout: &PackedLayout,
+        v_inv8: &[i8],
+        v_aux: &[f32],
+    ) -> Result<AttentionPartial, EngError> {
+        let mut out = AttentionPartial::new(n)?;
+        if self.sum_exp == 0.0 {
+            return Ok(out);
+        }
+        let mut shifted = vec![0.0f64; v_layout.active];
+        for c in 0..v_layout.active {
+            shifted[c] =
+                (self.u_acc[c] + v_layout.center_offsets[c] * self.pg_sum) * f64::from(v_aux[c]);
+        }
+        let mut v_weighted = vec![0.0f64; n];
+        for i in 0..n {
+            v_weighted[i] = self.sum_exp * f64::from(v_aux[n + i]);
+        }
+        for (c, &sc) in shifted.iter().enumerate() {
+            let row = &v_inv8[c * n..(c + 1) * n];
+            for i in 0..n {
+                v_weighted[i] += sc * f64::from(row[i]);
+            }
+        }
+        let v_norm: Vec<f64> = v_weighted.iter().map(|&v| v / self.sum_exp).collect();
+        // AttentionPartial stores (m, l, acc/l): pushing `v_weighted / sum_exp` once at
+        // `max_logit + ln(sum_exp)` preserves `exp(m - M) * l = exp(max_logit - M) * sum_exp` in merge.
+        let log_sum = if self.sum_exp == 1.0 {
+            self.max_logit
+        } else {
+            self.max_logit + self.sum_exp.ln()
+        };
+        out.push(log_sum, &v_norm)?;
+        Ok(out)
+    }
 }
 
 /// Evaluates one fitted `(K, V)` page strictly from `(packed_rows, inv8, aux)` into an
@@ -101,162 +322,30 @@ pub(crate) fn linear_page_partial_raw(
     query: &Query<'_>,
     resident: &[u64],
 ) -> Result<AttentionPartial, EngError> {
+    let page = RawDerivedPage {
+        k_packed,
+        k_row_words,
+        k_inv8,
+        k_aux,
+        v_packed,
+        v_row_words,
+        v_inv8,
+        v_aux,
+        rows,
+        first_row,
+    };
     let n = query.vector.len();
-    if n == 0
-        || k_inv8.len() != n * n
-        || v_inv8.len() != n * n
-        || k_aux.len() != 3 * n
-        || v_aux.len() != 3 * n
-        || k_row_words == 0
-        || v_row_words < 2
-        || k_packed.len() < rows.saturating_mul(k_row_words)
-        || v_packed.len() < rows.saturating_mul(v_row_words)
-    {
-        return Err(bad("invalid raw derived page slice lengths"));
-    }
-    let k_layout = PackedLayout::from_aux_bits(&k_aux[2 * n..3 * n])?;
-    let v_layout = PackedLayout::from_aux_bits(&v_aux[2 * n..3 * n])?;
-
-    // Check minimum packed word counts against bit budgets.
-    let k_need_words = k_layout
-        .active
-        .checked_sub(1)
-        .map_or(0, |last| {
-            usize::from(k_layout.bit_offsets[last]) + usize::from(k_layout.bits[last])
-        })
-        .div_ceil(32);
-    let v_need_words = v_layout
-        .active
-        .checked_sub(1)
-        .map_or(0, |last| {
-            usize::from(v_layout.bit_offsets[last]) + usize::from(v_layout.bits[last])
-        })
-        .div_ceil(32)
-        + 1;
-    if k_row_words < k_need_words || v_row_words < v_need_words {
+    page.validate_slices(n)?;
+    let k_layout = PackedLayout::from_aux_bits(&page.k_aux[2 * n..3 * n])?;
+    let v_layout = PackedLayout::from_aux_bits(&page.v_aux[2 * n..3 * n])?;
+    let k_need_words = k_layout.min_code_words();
+    let v_need_words = v_layout.min_code_words() + 1;
+    if page.k_row_words < k_need_words || page.v_row_words < v_need_words {
         return Err(bad("packed row words shorter than active bit width"));
     }
-
-    // Phase 0: transform query into key code domain once per page (`O(D^2)` amortized over `R`).
-    let mut w_k = vec![0.0f64; k_layout.active];
-    let mut q_bias = dot(query.vector, &k_aux[n..2 * n]);
-    for c in 0..k_layout.active {
-        let mut w = 0.0f64;
-        for i in 0..n {
-            w += f64::from(k_inv8[i * n + c]) * f64::from(query.vector[i]);
-        }
-        let wc = w * f64::from(k_aux[c]);
-        if !wc.is_finite() {
-            return Err(bad("non-finite key code-domain projection"));
-        }
-        w_k[c] = wc;
-        q_bias += k_layout.center_offsets[c] * wc;
-    }
-    if !q_bias.is_finite() {
-        return Err(bad("non-finite key bias term"));
-    }
-
-    // Phase 1: stream K/V packed rows with online softmax, accumulating V strictly in code domain.
-    let k_all_b2 = k_layout.bits[..k_layout.active].iter().all(|&b| b == 2);
-    let v_all_b1 = v_layout.bits[..v_layout.active].iter().all(|&b| b == 1);
-    let v_gain_word = v_row_words - 1;
-    let mut max_logit = f64::NEG_INFINITY;
-    let mut sum_exp = 0.0f64;
-    let mut pg_sum = 0.0f64;
-    let mut u_acc = vec![0.0f64; v_layout.active];
-
-    for r in 0..rows {
-        let at = first_row + r as u64;
-        if resident.binary_search(&at).is_ok() {
-            continue;
-        }
-        let k_row = &k_packed[r * k_row_words..(r + 1) * k_row_words];
-        let mut score = q_bias;
-        if k_all_b2 {
-            for (c, &wc) in w_k.iter().enumerate() {
-                let u = (k_row[c >> 4] >> ((c & 15) * 2)) & 3;
-                score += f64::from(u) * wc;
-            }
-        } else {
-            for (c, &wc) in w_k.iter().enumerate() {
-                let u = k_layout.read_code(k_row, c);
-                score += f64::from(u) * wc;
-            }
-        }
-        let logit = query.scale * score + query.bias.at(query.position - at);
-        if !logit.is_finite() {
-            return Err(bad("non-finite attention logit in linear derived reader"));
-        }
-
-        let v_row = &v_packed[r * v_row_words..(r + 1) * v_row_words];
-        let gain = f64::from(f16::from_bits(v_row[v_gain_word] as u16).to_f32());
-        if !gain.is_finite() {
-            return Err(bad("non-finite V gain in linear derived reader"));
-        }
-
-        let p = if logit > max_logit {
-            let alpha = if max_logit == f64::NEG_INFINITY {
-                0.0
-            } else {
-                (max_logit - logit).exp()
-            };
-            sum_exp *= alpha;
-            pg_sum *= alpha;
-            for acc in &mut u_acc {
-                *acc *= alpha;
-            }
-            max_logit = logit;
-            1.0
-        } else {
-            (logit - max_logit).exp()
-        };
-        sum_exp += p;
-        let pg = p * gain;
-        pg_sum += pg;
-
-        if v_all_b1 {
-            for (c, acc) in u_acc.iter_mut().enumerate() {
-                if ((v_row[c >> 5] >> (c & 31)) & 1) != 0 {
-                    *acc += pg;
-                }
-            }
-        } else {
-            for (c, acc) in u_acc.iter_mut().enumerate() {
-                let u = v_layout.read_code(v_row, c);
-                *acc += pg * f64::from(u);
-            }
-        }
-    }
-
-    // Phase 2: single inverse V transform over accumulated code-domain vector (`O(D^2)` once/page).
-    let mut out = AttentionPartial::new(n)?;
-    if sum_exp == 0.0 {
-        return Ok(out);
-    }
-    let mut shifted = vec![0.0f64; v_layout.active];
-    for c in 0..v_layout.active {
-        shifted[c] = (u_acc[c] + v_layout.center_offsets[c] * pg_sum) * f64::from(v_aux[c]);
-    }
-    let mut v_weighted = vec![0.0f64; n];
-    for i in 0..n {
-        v_weighted[i] = sum_exp * f64::from(v_aux[n + i]);
-    }
-    for (c, &sc) in shifted.iter().enumerate() {
-        let row = &v_inv8[c * n..(c + 1) * n];
-        for i in 0..n {
-            v_weighted[i] += sc * f64::from(row[i]);
-        }
-    }
-    let v_norm: Vec<f64> = v_weighted.iter().map(|&v| v / sum_exp).collect();
-    // AttentionPartial stores (m, l, acc/l): pushing `v_weighted / sum_exp` once at
-    // `max_logit + ln(sum_exp)` preserves `exp(m - M) * l = exp(max_logit - M) * sum_exp` in merge.
-    let log_sum = if sum_exp == 1.0 {
-        max_logit
-    } else {
-        max_logit + sum_exp.ln()
-    };
-    out.push(log_sum, &v_norm)?;
-    Ok(out)
+    let k_proj = page.project_key_query(query, &k_layout)?;
+    let accum = page.accumulate_rows(&k_layout, &v_layout, &k_proj, query, resident)?;
+    accum.finish_partial(n, &v_layout, page.v_inv8, page.v_aux)
 }
 
 /// Evaluates one fitted `(K, V)` [`DerivedPage`] pair using the `V`-transform linearity path.
