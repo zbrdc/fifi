@@ -96,6 +96,19 @@ pub(super) fn refuse(detail: String) -> EngError {
     EngError::BadRequest(format!("Flash-Next step: {detail}"))
 }
 
+fn f32_bytes(elems: Option<usize>, msg: &str) -> Result<usize, EngError> {
+    elems
+        .and_then(|v| v.checked_mul(F32))
+        .ok_or_else(|| refuse(msg.into()))
+}
+
+fn cols_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    match (a.0.checked_add(a.1), b.0.checked_add(b.1)) {
+        (Some(ae), Some(be)) => a.0 < be && b.0 < ae,
+        _ => true,
+    }
+}
+
 /// Test-only experiment: retain the native Q6_K weights and use the existing dequantizing
 /// tensor-core GEMM, which rounds activations and decoded weights to FP16 rather than Q8_1.
 #[cfg(test)]
@@ -980,131 +993,143 @@ impl<'a> FlashStep<'a> {
         m: usize,
     ) -> Result<(), EngError> {
         self.check_rows(m)?;
-        match self.weights.get(prefix) {
-            Some(CudaWeight::Native { weight, .. }) => {
-                if !self.gguf_decode_step() {
-                    return self.project_native(weight, x, out, m);
-                }
-                if m != 1 || self.shared_prefill() {
-                    if self.shared_prefill() || self.rows == 1 {
-                        return Err(refuse(format!(
-                            "{prefix}: native projection supports decode only"
-                        )));
-                    }
-                    if self.gguf_decode == GgufDecodePrecision::Exact {
-                        let (k, rows) = (weight.k(), weight.n_rows());
-                        let need_x = m
-                            .checked_mul(k)
-                            .and_then(|v| v.checked_mul(F32))
-                            .ok_or_else(|| refuse("native multi-row input overflows".into()))?;
-                        let need_y = m
-                            .checked_mul(rows)
-                            .and_then(|v| v.checked_mul(F32))
-                            .ok_or_else(|| refuse("native multi-row output overflows".into()))?;
-                        if x.bytes() < need_x || out.bytes() < need_y {
-                            return Err(refuse(format!(
-                                "{prefix}: native multi-row projection ranges are too short"
-                            )));
-                        }
-                        let call = NativeRow {
-                            weight,
-                            input: x,
-                            output: out,
-                        };
-                        return call.exact_rows(&self.ctx, &self.stream, m);
-                    }
-                    return self.project_native(weight, x, out, m);
-                }
-                let call = NativeRow {
-                    weight,
-                    input: x,
-                    output: out,
-                };
-                #[cfg(test)]
-                if (prefix.ends_with("linear_attn.in_proj_qkv")
-                    || prefix.ends_with("linear_attn.in_proj_z"))
-                    && std::env::var_os("FIFI_FLASH_GGUF_TEST_F32_DELTA_IN").is_some()
-                {
-                    use crate::kernels::cuda::resident::matvec_q::QuantType;
-                    match weight.quant() {
-                        QuantType::Q6K => {
-                            eprintln!("GGUF test-only Delta input: {prefix} Q6_K F32");
-                            return project_q6_f32(&self.ctx, &self.stream, call);
-                        }
-                        QuantType::Q80 => {
-                            eprintln!(
-                                "GGUF test-only Delta input: {prefix} Q8_0 native Q8 fallback"
-                            );
-                        }
-                        _ => {
-                            return Err(refuse(format!(
-                                "{prefix}: unsupported Delta input probe type"
-                            )));
-                        }
-                    }
-                }
-                #[cfg(test)]
-                if prefix.ends_with("linear_attn.out_proj") {
-                    let f16 = std::env::var_os("FIFI_FLASH_GGUF_TEST_F16_DELTA_OUT").is_some();
-                    let f32 = std::env::var_os("FIFI_FLASH_GGUF_TEST_F32_DELTA_OUT").is_some();
-                    if f16 && f32 {
-                        return Err(refuse(
-                            "select only one DeltaNet precision experiment".into(),
-                        ));
-                    }
-                    if f16 {
-                        return project_q6_f16(&self.ctx, &self.stream, call);
-                    }
-                    if f32 {
-                        return project_q6_f32(&self.ctx, &self.stream, call);
-                    }
-                }
-                #[cfg(test)]
-                if prefix.ends_with("self_attn.o_proj")
-                    && std::env::var_os("FIFI_FLASH_GGUF_TEST_F32_QSA_OUT").is_some()
-                {
-                    eprintln!("GGUF test-only QSA output: {prefix} Q6_K F32");
-                    return project_q6_f32(&self.ctx, &self.stream, call);
-                }
-                #[cfg(test)]
-                if prefix.ends_with("self_attn.q_proj")
-                    && std::env::var_os("FIFI_FLASH_GGUF_TEST_F32_QSA_IN").is_some()
-                {
-                    return project_q6_f32(&self.ctx, &self.stream, call);
-                }
-                #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-                if crate::family::qwen::flash_next::load::gguf::native_f16::enabled() {
-                    return crate::family::qwen::flash_next::load::gguf::native_f16::project(
-                        &self.ctx,
-                        &self.stream,
-                        weight,
-                        x,
-                        out,
-                    );
-                }
-                return match self.gguf_decode {
-                    GgufDecodePrecision::Q8 => self.ctx.project_1row_prefix(
-                        &self.stream,
-                        prefix,
-                        call.weight,
-                        call.input,
-                        self.slot(Slot::GgufDecodeQ8)?,
-                        call.output,
-                    ),
-                    GgufDecodePrecision::Exact => call.exact(&self.ctx, &self.stream),
-                };
-            }
+        let weight = match self.weights.get(prefix) {
+            Some(CudaWeight::Native { weight, .. }) => weight,
             None => return self.project_dense_pair(prefix, x, out, m),
-            Some(_) => {}
+            Some(_)
+                if prefix.ends_with("self_attn.indexer.index_qk_proj")
+                    && self.step_plan.index(Slot::GgufDecodeQ8).is_some() =>
+            {
+                return self.project_gguf_indexer(prefix, x, out, m);
+            }
+            Some(_) => {
+                return Err(refuse(format!(
+                    "{prefix} is not an uploaded native GGUF or dense matrix"
+                )));
+            }
+        };
+        if !self.gguf_decode_step() {
+            return self.project_native(weight, x, out, m);
         }
-        if prefix.ends_with("self_attn.indexer.index_qk_proj")
-            && self.step_plan.index(Slot::GgufDecodeQ8).is_some()
+        let call = NativeRow {
+            weight,
+            input: x,
+            output: out,
+        };
+        if m != 1 || self.shared_prefill() {
+            if self.shared_prefill() || self.rows == 1 {
+                return Err(refuse(format!(
+                    "{prefix}: native projection supports decode only"
+                )));
+            }
+            if self.gguf_decode != GgufDecodePrecision::Exact {
+                return self.project_native(weight, x, out, m);
+            }
+            let need_x = f32_bytes(
+                m.checked_mul(weight.k()),
+                "native multi-row input overflows",
+            )?;
+            let need_y = f32_bytes(
+                m.checked_mul(weight.n_rows()),
+                "native multi-row output overflows",
+            )?;
+            if x.bytes() < need_x || out.bytes() < need_y {
+                return Err(refuse(format!(
+                    "{prefix}: native multi-row projection ranges are too short"
+                )));
+            }
+            return call.exact_rows(&self.ctx, &self.stream, m);
+        }
+        #[cfg(test)]
+        if self.try_project_test_hook(prefix, call)? {
+            return Ok(());
+        }
+        match self.gguf_decode {
+            GgufDecodePrecision::Q8 => self.ctx.project_1row_prefix(
+                &self.stream,
+                prefix,
+                call.weight,
+                call.input,
+                self.slot(Slot::GgufDecodeQ8)?,
+                call.output,
+            ),
+            GgufDecodePrecision::Exact => call.exact(&self.ctx, &self.stream),
+        }
+    }
+
+    #[cfg(test)]
+    fn try_native_f16_rows(&self, calls: &[NativeRow<'_>]) -> Result<bool, EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if crate::family::qwen::flash_next::load::gguf::native_f16::enabled() {
+            for call in calls {
+                crate::family::qwen::flash_next::load::gguf::native_f16::project(
+                    &self.ctx,
+                    &self.stream,
+                    call.weight,
+                    call.input,
+                    call.output,
+                )?;
+            }
+            return Ok(true);
+        }
+        let _ = calls;
+        Ok(false)
+    }
+
+    #[cfg(test)]
+    fn try_project_test_hook(&self, prefix: &str, call: NativeRow<'_>) -> Result<bool, EngError> {
+        if (prefix.ends_with("linear_attn.in_proj_qkv")
+            || prefix.ends_with("linear_attn.in_proj_z"))
+            && std::env::var_os("FIFI_FLASH_GGUF_TEST_F32_DELTA_IN").is_some()
         {
-            return self.project_gguf_indexer(prefix, x, out, m);
+            use crate::kernels::cuda::resident::matvec_q::QuantType;
+            match call.weight.quant() {
+                QuantType::Q6K => {
+                    eprintln!("GGUF test-only Delta input: {prefix} Q6_K F32");
+                    project_q6_f32(&self.ctx, &self.stream, call)?;
+                    return Ok(true);
+                }
+                QuantType::Q80 => {
+                    eprintln!("GGUF test-only Delta input: {prefix} Q8_0 native Q8 fallback");
+                }
+                _ => {
+                    return Err(refuse(format!(
+                        "{prefix}: unsupported Delta input probe type"
+                    )));
+                }
+            }
         }
-        Err(refuse(format!(
-            "{prefix} is not an uploaded native GGUF or dense matrix"
-        )))
+        if prefix.ends_with("linear_attn.out_proj") {
+            let f16 = std::env::var_os("FIFI_FLASH_GGUF_TEST_F16_DELTA_OUT").is_some();
+            let f32 = std::env::var_os("FIFI_FLASH_GGUF_TEST_F32_DELTA_OUT").is_some();
+            if f16 && f32 {
+                return Err(refuse(
+                    "select only one DeltaNet precision experiment".into(),
+                ));
+            }
+            if f16 {
+                project_q6_f16(&self.ctx, &self.stream, call)?;
+                return Ok(true);
+            }
+            if f32 {
+                project_q6_f32(&self.ctx, &self.stream, call)?;
+                return Ok(true);
+            }
+        }
+        if prefix.ends_with("self_attn.o_proj")
+            && std::env::var_os("FIFI_FLASH_GGUF_TEST_F32_QSA_OUT").is_some()
+        {
+            eprintln!("GGUF test-only QSA output: {prefix} Q6_K F32");
+            project_q6_f32(&self.ctx, &self.stream, call)?;
+            return Ok(true);
+        }
+        if prefix.ends_with("self_attn.q_proj")
+            && std::env::var_os("FIFI_FLASH_GGUF_TEST_F32_QSA_IN").is_some()
+        {
+            project_q6_f32(&self.ctx, &self.stream, call)?;
+            return Ok(true);
+        }
+        self.try_native_f16_rows(&[call])
     }
 
     /// One native matvec: the activation is quantized to q8_1 into the step's pack, then the
@@ -1220,9 +1245,6 @@ impl<'a> FlashStep<'a> {
         out: DeviceRange<'_>,
         m: usize,
     ) -> Result<(), EngError> {
-        use crate::kernels::cuda::resident::dense_gemv::{
-            DenseDtype, DenseGemvCall, DenseGemvShape,
-        };
         if m != 1 || self.shared_prefill() {
             return Err(refuse(format!(
                 "{prefix}: GGUF indexer supports decode only"
@@ -1304,12 +1326,9 @@ impl<'a> FlashStep<'a> {
                 }
                 bytes / denom
             }
-            Some(_) => self.geometry.hidden,
-            None => self.geometry.hidden,
+            _ => self.geometry.hidden,
         };
-        let row_need = n
-            .checked_mul(F32)
-            .ok_or_else(|| refuse("multi-row column projection output overflows".into()))?;
+        let row_need = f32_bytes(Some(n), "multi-row column projection output overflows")?;
         if row.bytes()
             < ld.checked_mul(m)
                 .and_then(|v| v.checked_mul(F32))
@@ -1348,140 +1367,133 @@ impl<'a> FlashStep<'a> {
     ) -> Result<(), EngError> {
         let native_count = parts
             .iter()
-            .filter(|(prefix, _, _)| {
-                matches!(self.weights.get(prefix), Some(CudaWeight::Native { .. }))
-            })
+            .filter(|(p, _, _)| matches!(self.weights.get(p), Some(CudaWeight::Native { .. })))
             .count();
-        if self.gguf_decode_step() && native_count != 0 {
-            if native_count != parts.len() {
-                return Err(refuse(
-                    "mixed native and non-native projection group".into(),
-                ));
-            }
-            self.check_rows(m)?;
-            if m != 1 || self.shared_prefill() {
-                return Err(refuse(
-                    "native projection group supports decode only".into(),
-                ));
-            }
-            let scratch = self.slot(Slot::GgufDecodeQ8)?;
-            // Every member reads x again after the previous output is written.
-            if std::ptr::eq(row.buffer(), x.buffer())
-                && row.offset() < x.offset() + x.bytes()
-                && x.offset() < row.offset() + row.bytes()
-            {
-                return Err(refuse("native group row overlaps its input".into()));
-            }
-            let mut calls = Vec::with_capacity(parts.len());
-            for (index, (prefix, col, n)) in parts.iter().enumerate() {
-                let Some(CudaWeight::Native { weight, .. }) = self.weights.get(prefix) else {
-                    unreachable!();
-                };
-                if weight.experts().is_some() || weight.n_rows() != *n {
-                    return Err(refuse(format!(
-                        "{prefix}: invalid native group matrix width or experts"
-                    )));
-                }
-                let end = col
-                    .checked_add(*n)
-                    .and_then(|v| v.checked_mul(F32))
-                    .ok_or_else(|| refuse("native group output range overflows".into()))?;
-                if end > row.bytes() || std::ptr::eq(row.buffer(), weight.buffer()) {
-                    return Err(refuse(
-                        "native group output lies outside its row or aliases a weight".into(),
-                    ));
-                }
-                if parts[..index].iter().any(|(_, other_col, other_n)| {
-                    col.checked_add(*n).is_none_or(|end| {
-                        other_col
-                            .checked_add(*other_n)
-                            .is_none_or(|other_end| *col < other_end && *other_col < end)
-                    })
-                }) {
-                    return Err(refuse("native group outputs overlap".into()));
-                }
-                let output = Self::columns(row, *col, *n)?;
-                self.ctx
-                    .validate_native_projection(weight, x, scratch, output)?;
-                calls.push(NativeRow {
-                    weight,
-                    input: x,
-                    output,
-                });
-            }
-            #[cfg(test)]
-            if parts.len() == 2
-                && parts[0].0.ends_with("self_attn.k_proj")
-                && parts[1].0.ends_with("self_attn.v_proj")
-                && std::env::var_os("FIFI_FLASH_GGUF_TEST_F32_QSA_IN").is_some()
-            {
-                use crate::kernels::cuda::resident::matvec_q::QuantType;
-                if calls
-                    .iter()
-                    .any(|call| call.weight.quant() != QuantType::Q6K)
-                {
-                    return Err(refuse("QSA input precision probe requires Q6_K K/V".into()));
-                }
-                for call in calls {
-                    project_q6_f32(&self.ctx, &self.stream, call)?;
-                }
-                return Ok(());
-            }
-            #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-            if crate::family::qwen::flash_next::load::gguf::native_f16::enabled() {
-                for call in calls {
-                    crate::family::qwen::flash_next::load::gguf::native_f16::project(
-                        &self.ctx,
-                        &self.stream,
-                        call.weight,
-                        call.input,
-                        call.output,
-                    )?;
-                }
-                return Ok(());
-            }
-            if self.gguf_decode == GgufDecodePrecision::Exact {
-                for call in &calls {
-                    call.exact(&self.ctx, &self.stream)?;
-                }
-                return Ok(());
-            }
-            let k = calls[0].weight.k();
-            if calls.iter().all(|call| call.weight.k() == k) {
-                // The whole group reads the same row; one quantization serves every matvec.
-                self.ctx.quantize_q8_1(
-                    &self.stream,
-                    QuantizeCall {
-                        x,
-                        y: scratch,
-                        k,
-                        ncols: 1,
-                    },
-                )?;
-                for call in calls {
-                    self.ctx
-                        .matvec_native(&self.stream, call.weight, scratch, call.output, 1)?;
-                }
-            } else {
-                for call in calls {
-                    call.quantized(&self.ctx, &self.stream, scratch)?;
-                }
-            }
-            return Ok(());
-        }
-        if let Some((first, _, _)) = parts.first()
-            && matches!(self.weights.get(first), Some(CudaWeight::Native { .. }))
-        {
-            // Native weights have no grouped launch: one projection each.
+        if !self.gguf_decode_step() || native_count == 0 {
             for &(prefix, col, n) in parts {
                 self.project(prefix, x, Self::columns(row, col, n)?, m)?;
             }
             return Ok(());
         }
-        for &(prefix, col, n) in parts {
-            self.project(prefix, x, Self::columns(row, col, n)?, m)?;
+        if native_count != parts.len() {
+            return Err(refuse(
+                "mixed native and non-native projection group".into(),
+            ));
+        }
+        self.check_rows(m)?;
+        if m != 1 || self.shared_prefill() {
+            return Err(refuse(
+                "native projection group supports decode only".into(),
+            ));
+        }
+        let scratch = self.slot(Slot::GgufDecodeQ8)?;
+        let calls = self.collect_native_group_calls(parts, x, row, scratch)?;
+        #[cfg(test)]
+        if self.try_group_test_hook(parts, &calls)? {
+            return Ok(());
+        }
+        if self.gguf_decode == GgufDecodePrecision::Exact {
+            for call in &calls {
+                call.exact(&self.ctx, &self.stream)?;
+            }
+            return Ok(());
+        }
+        let k = calls[0].weight.k();
+        if calls.iter().all(|call| call.weight.k() == k) {
+            // The whole group reads the same row; one quantization serves every matvec.
+            self.ctx.quantize_q8_1(
+                &self.stream,
+                QuantizeCall {
+                    x,
+                    y: scratch,
+                    k,
+                    ncols: 1,
+                },
+            )?;
+            for call in calls {
+                self.ctx
+                    .matvec_native(&self.stream, call.weight, scratch, call.output, 1)?;
+            }
+        } else {
+            for call in calls {
+                call.quantized(&self.ctx, &self.stream, scratch)?;
+            }
         }
         Ok(())
+    }
+
+    fn collect_native_group_calls<'c>(
+        &'c self,
+        parts: &[(&str, usize, usize)],
+        x: DeviceRange<'c>,
+        row: &DeviceRange<'c>,
+        scratch: DeviceRange<'_>,
+    ) -> Result<Vec<NativeRow<'c>>, EngError> {
+        // Every member reads x again after the previous output is written.
+        if std::ptr::eq(row.buffer(), x.buffer())
+            && row.offset() < x.offset() + x.bytes()
+            && x.offset() < row.offset() + row.bytes()
+        {
+            return Err(refuse("native group row overlaps its input".into()));
+        }
+        let mut calls = Vec::with_capacity(parts.len());
+        for (index, &(prefix, col, n)) in parts.iter().enumerate() {
+            let Some(CudaWeight::Native { weight, .. }) = self.weights.get(prefix) else {
+                unreachable!();
+            };
+            if weight.experts().is_some() || weight.n_rows() != n {
+                return Err(refuse(format!(
+                    "{prefix}: invalid native group matrix width or experts"
+                )));
+            }
+            let end = f32_bytes(col.checked_add(n), "native group output range overflows")?;
+            if end > row.bytes() || std::ptr::eq(row.buffer(), weight.buffer()) {
+                return Err(refuse(
+                    "native group output lies outside its row or aliases a weight".into(),
+                ));
+            }
+            if parts[..index]
+                .iter()
+                .any(|&(_, oc, on)| cols_overlap((col, n), (oc, on)))
+            {
+                return Err(refuse("native group outputs overlap".into()));
+            }
+            let output = Self::columns(row, col, n)?;
+            self.ctx
+                .validate_native_projection(weight, x, scratch, output)?;
+            calls.push(NativeRow {
+                weight,
+                input: x,
+                output,
+            });
+        }
+        Ok(calls)
+    }
+
+    #[cfg(test)]
+    fn try_group_test_hook(
+        &self,
+        parts: &[(&str, usize, usize)],
+        calls: &[NativeRow<'_>],
+    ) -> Result<bool, EngError> {
+        if parts.len() == 2
+            && parts[0].0.ends_with("self_attn.k_proj")
+            && parts[1].0.ends_with("self_attn.v_proj")
+            && std::env::var_os("FIFI_FLASH_GGUF_TEST_F32_QSA_IN").is_some()
+        {
+            use crate::kernels::cuda::resident::matvec_q::QuantType;
+            if calls
+                .iter()
+                .any(|call| call.weight.quant() != QuantType::Q6K)
+            {
+                return Err(refuse("QSA input precision probe requires Q6_K K/V".into()));
+            }
+            for &call in calls {
+                project_q6_f32(&self.ctx, &self.stream, call)?;
+            }
+            return Ok(true);
+        }
+        self.try_native_f16_rows(calls)
     }
 
     /// `width` floats of `row` from float column `col`.
