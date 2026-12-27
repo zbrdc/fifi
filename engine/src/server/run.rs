@@ -1300,7 +1300,7 @@ fn start_muse_glimmer(
                         &dense,
                         &fuses,
                         reserve_bytes,
-                        &["FIFI_HOST_EXPERT_BYTES"],
+                        &[],
                         spec_for_load.head_dim,
                     )?;
                 if let Some(scale) = spec_for_load.logit_scale
@@ -2410,7 +2410,7 @@ pub(crate) fn default_prefix_reuse_reason(
         raon1::serve::FAMILY => (true, "the Raon-1 CUDA serve is qualified".to_string()),
         muse_glimmer::FAMILY => (
             true,
-            "the Muse Glimmer CUDA serve is qualified for prefix reuse".to_string(),
+            "the Muse Glimmer CUDA serve enables shared prefix reuse by default (live KV qualification pending in #123)".to_string(),
         ),
         // Flint GGUF CUDA uses the shared LoopStep / StepDiskTier prefix store with host admission.
         flint::FAMILY => {
@@ -4587,6 +4587,11 @@ mod residency_tests {
         ] {
             assert!(holds_memory_until_restart(family), "{family}");
         }
+        assert_eq!(
+            holds_memory_until_restart(crate::family::muse_glimmer::FAMILY),
+            cfg!(all(feature = "native-cuda", target_os = "linux")),
+            "muse_glimmer holds memory until restart iff Linux native-cuda leaks CudaWeights"
+        );
         for family in [
             super::fake::FAMILY,
             crate::family::flint::FAMILY,

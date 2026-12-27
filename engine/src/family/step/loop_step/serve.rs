@@ -680,11 +680,12 @@ pub(crate) fn start_pure_attn_card(
             };
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
             eprintln!(
-                "{arch} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}{}; DFlash2 opt-in (k={active_k}, adaptive={}, tap={:?}{prefix_line}) serves {rows} positions",
+                "{arch} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}{}; DFlash2 opt-in (k={active_k}, adaptive={}, tap={:?}{prefix_line}{}) serves {rows} positions",
                 began.elapsed().as_secs_f64(),
                 desc.ready_suffix,
                 opts.adaptive,
                 opts.tap_mode,
+                kv_cache.as_ref().map_or("", |_| ", kv_disk=off"),
             );
             return Ok(crate::sched::worker::BuiltExecutor::First(
                 EitherExecutor::Spec(dflash_exec),

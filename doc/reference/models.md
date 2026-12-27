@@ -104,3 +104,4 @@ Each engine advertises its thinking protocol on `GET /v1/system` under `engines[
 | `inkling2_loop` | `off` | yes | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` |
 | `flint` | `model` | no | none (model-controlled, and explicit overrides return `400`) |
 | `nemochonk` | `on` | no | `low`, `high` (default), `max` |
+| `muse_glimmer` | `on` | no | `low`, `medium`, `high`, `xhigh` (default) |

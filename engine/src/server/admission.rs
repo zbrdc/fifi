@@ -2393,6 +2393,9 @@ fn plan_muse_glimmer_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
     ))]
     {
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        muse_glimmer::metal_serve::check_muse_metal_backend(engine.context_limit)
+            .map_err(|e| map_eng_err(engine, e))?;
         let candidates = gguf_select::of_architecture(&engine.model_dir, muse_glimmer::ARCH)
             .map_err(|e| map_eng_err(engine, e))?;
         let selected = candidates
@@ -2438,6 +2441,36 @@ fn muse_glimmer_kv_bytes(
     engine: &EngineConfig,
     spec: &muse_glimmer::recipe::MuseGlimmerGgufSpec,
 ) -> Result<u64, String> {
+    let is_metal = cfg!(all(
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ));
+    let full_pair = if is_metal {
+        crate::family::kv_format::KvPlanePair::F16
+    } else {
+        crate::family::step::step_kv_plane_pair_with_default(
+            spec.heads_q,
+            spec.heads_kv,
+            spec.head_dim,
+            false,
+        )
+        .map_err(|e| map_eng_err(engine, e))?
+    };
+    muse_glimmer_kv_bytes_for_pair(engine, spec, full_pair, is_metal)
+}
+
+#[cfg(any(
+    test,
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+fn muse_glimmer_kv_bytes_for_pair(
+    engine: &EngineConfig,
+    spec: &muse_glimmer::recipe::MuseGlimmerGgufSpec,
+    full_pair: crate::family::kv_format::KvPlanePair,
+    cap_metal: bool,
+) -> Result<u64, String> {
     const PIECE_ROWS: u64 = 512;
     let swa_layers = spec.is_swa.iter().filter(|&&swa| swa).count() as u64;
     let full_layers = (spec.block_count as u64).saturating_sub(swa_layers);
@@ -2445,23 +2478,23 @@ fn muse_glimmer_kv_bytes(
         heads_kv: spec.heads_kv as u64,
         head_dim: spec.head_dim as u64,
     };
-    let q8_kv = step_q8_kv_enabled_with_default(spec.heads_q, spec.heads_kv, spec.head_dim, false)
-        .map_err(|e| map_eng_err(engine, e))?;
-    let full_fmt = if q8_kv {
-        KvFormat::INT8_G32
-    } else {
-        KvFormat::F16
-    };
-    let full_per_pos = full_fmt
+    let full_per_pos = full_pair
         .layer_position_bytes(row)
         .map_err(|e| map_eng_err(engine, e))?;
     let swa_per_pos = KvFormat::F16
         .layer_position_bytes(row)
         .map_err(|e| map_eng_err(engine, e))?;
-    // Matches start_muse_glimmer default (`spec.context.min(32_768)`) in server/run.rs.
+    // Matches start_muse_glimmer default (`spec.context.min(DEFAULT_CONTEXT_LIMIT)`)
+    // and caps Apple Silicon native-metal at MAX_CONTEXT_LIMIT.
+    let ctx_cap = if cap_metal {
+        (spec.context as u64).min(u64::from(muse_glimmer::metal_serve::MAX_CONTEXT_LIMIT))
+    } else {
+        spec.context as u64
+    };
+    let default_ctx = u64::from(muse_glimmer::metal_serve::DEFAULT_CONTEXT_LIMIT);
     let target_ctx = match engine.context_limit {
-        Some(limit) => u64::from(limit).min(spec.context as u64),
-        None => (spec.context as u64).min(32_768),
+        Some(limit) => u64::from(limit).min(ctx_cap),
+        None => ctx_cap.min(default_ctx),
     };
     let swa_slots = (spec.sliding_window as u64).saturating_add(PIECE_ROWS);
     let swa_bytes = swa_layers
@@ -3871,5 +3904,162 @@ mod tests {
         .expect("mixed model selects GGUF");
         assert!(mixed.weights_device_bytes > 0);
         assert!(mixed.total_device_bytes() > 0);
+    }
+
+    fn write_synthetic_muse_gguf(path: &Path, swa_pattern: &[bool]) {
+        let mut buf = Vec::new();
+        let w_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        let w_u32 = |b: &mut Vec<u8>, k: &str, v: u32| {
+            w_str(b, k);
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+        let w_f32 = |b: &mut Vec<u8>, k: &str, v: f32| {
+            w_str(b, k);
+            b.extend_from_slice(&6u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+        let mut tensors: Vec<(String, Vec<u64>, u32)> = vec![
+            ("token_embd.weight".into(), vec![256, 2], 12),
+            ("output.weight".into(), vec![256, 2], 12),
+            ("output_norm.weight".into(), vec![256], 0),
+        ];
+        for i in 0..swa_pattern.len() {
+            for (tail, dims, ty) in [
+                ("attn_norm.weight", vec![256], 0),
+                ("attn_q.weight", vec![256, 4096], 12),
+                ("attn_k.weight", vec![256, 256], 12),
+                ("attn_v.weight", vec![256, 256], 12),
+                ("attn_gate.weight", vec![256, 4096], 12),
+                ("attn_output.weight", vec![4096, 256], 12),
+                ("attn_q_norm.weight", vec![128], 0),
+                ("attn_k_norm.weight", vec![128], 0),
+                ("post_attention_norm.weight", vec![256], 0),
+                ("ffn_norm.weight", vec![256], 0),
+                ("ffn_gate.weight", vec![256, 256], 12),
+                ("ffn_up.weight", vec![256, 256], 12),
+                ("ffn_down.weight", vec![256, 256], 12),
+                ("post_ffw_norm.weight", vec![256], 0),
+            ] {
+                tensors.push((format!("blk.{i}.{tail}"), dims, ty));
+            }
+        }
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&14u64.to_le_bytes());
+        w_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        w_str(&mut buf, muse_glimmer::ARCH);
+        w_u32(
+            &mut buf,
+            "muse-glimmer.block_count",
+            swa_pattern.len() as u32,
+        );
+        w_u32(&mut buf, "muse-glimmer.context_length", 1_048_576);
+        w_u32(&mut buf, "muse-glimmer.embedding_length", 256);
+        w_u32(&mut buf, "muse-glimmer.feed_forward_length", 256);
+        w_u32(&mut buf, "muse-glimmer.attention.head_count", 32);
+        w_u32(&mut buf, "muse-glimmer.attention.head_count_kv", 2);
+        w_u32(&mut buf, "muse-glimmer.attention.key_length", 128);
+        w_u32(&mut buf, "muse-glimmer.attention.value_length", 128);
+        w_f32(
+            &mut buf,
+            "muse-glimmer.attention.layer_norm_rms_epsilon",
+            1e-5,
+        );
+        w_u32(&mut buf, "muse-glimmer.attention.sliding_window", 2048);
+        w_str(&mut buf, "muse-glimmer.attention.sliding_window_pattern");
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.extend_from_slice(&(swa_pattern.len() as u64).to_le_bytes());
+        for &b in swa_pattern {
+            buf.push(u8::from(b));
+        }
+        w_u32(&mut buf, "muse-glimmer.vocab_size", 2);
+        w_str(&mut buf, "tokenizer.ggml.tokens");
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        w_str(&mut buf, "a");
+        w_str(&mut buf, "b");
+        let mut off = 0u64;
+        for (name, dims, ty) in &tensors {
+            w_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&off.to_le_bytes());
+            let elems: u64 = dims.iter().product();
+            let byte_len = match *ty {
+                0 => elems * 4,
+                12 => {
+                    assert_eq!(elems % 256, 0);
+                    (elems / 256) * 144
+                }
+                other => panic!("unexpected ggml type {other}"),
+            };
+            off += byte_len.next_multiple_of(32);
+        }
+        while !buf.len().is_multiple_of(32) {
+            buf.push(0);
+        }
+        let data_start = buf.len() as u64;
+        let mut file = std::fs::File::create(path).expect("create synthetic muse gguf");
+        std::io::Write::write_all(&mut file, &buf).expect("write synthetic muse gguf header");
+        file.set_len(data_start + off)
+            .expect("extend synthetic muse gguf payload");
+    }
+
+    #[test]
+    fn muse_glimmer_demand_computes_swa_and_full_kv_and_caps_default_ctx() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("muse.gguf");
+        write_synthetic_muse_gguf(&gguf, &[true, true, true, false]);
+
+        let limits = crate::weights::GgufLimits {
+            max_header_bytes: 128 << 20,
+            max_tensor_bytes: 8 << 30,
+        };
+        let weights = crate::weights::GgufWeights::open_any_type(&gguf, limits, None)
+            .expect("open synthetic muse gguf");
+        let spec = muse_glimmer::recipe::MuseGlimmerGgufSpec::from_weights(&weights)
+            .expect("parse synthetic muse spec");
+
+        let mut engine = test_engine("muse", muse_glimmer::FAMILY, dir.path().to_path_buf());
+        engine.context_limit = Some(4096);
+        let f16 = crate::family::kv_format::KvPlanePair::F16;
+        // 3 * (2048 + 512) * 1024 + 1 * 4096 * 1024 = 7,864,320 + 4,194,304 = 12,058,624
+        assert_eq!(
+            muse_glimmer_kv_bytes_for_pair(&engine, &spec, f16, false).expect("muse 4k kv"),
+            12_058_624
+        );
+
+        engine.context_limit = None;
+        // Default target_ctx is spec.context.min(32_768): 7,864,320 + 33,554,432 = 41,418,752
+        assert_eq!(
+            muse_glimmer_kv_bytes_for_pair(&engine, &spec, f16, false).expect("muse default kv"),
+            41_418_752
+        );
+
+        engine.context_limit = Some(524_288);
+        let metal_cap = u64::from(muse_glimmer::metal_serve::MAX_CONTEXT_LIMIT);
+        let expected_metal = 7_864_320 + metal_cap * 1024;
+        assert_eq!(
+            muse_glimmer_kv_bytes_for_pair(&engine, &spec, f16, true).expect("muse metal cap kv"),
+            expected_metal
+        );
+
+        #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
+        {
+            let demand = plan_muse_glimmer_demand(&engine).expect("plan_muse_glimmer_demand");
+            assert!(demand.weights_device_bytes > 0);
+            assert!(demand.inference_state_bytes > 0);
+        }
     }
 }

@@ -290,7 +290,9 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         name: muse_glimmer::FAMILY,
         preflight: PreflightKind::Shallow,
         metal_resident_on_mlx: false,
-        holds_memory_until_restart: false,
+        // Linux native-cuda acquires SingleEngineGuard and Box::leaks CudaWeights;
+        // Apple Silicon native-metal owns WeightMap and drops cleanly.
+        holds_memory_until_restart: cfg!(all(feature = "native-cuda", target_os = "linux")),
         gguf_architecture: Some(muse_glimmer::ARCH),
         model_types: None,
         accepts_context_limit: true,
