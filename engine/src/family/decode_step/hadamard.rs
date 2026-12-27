@@ -467,6 +467,15 @@ pub(crate) fn specialist_state_kv8_append(
 
 /// Executes batched multi-sequence F16 or Q8 append + decode attention + Hadamard transform when
 /// armed, refusing non-native/non-fused carrier transforms or F16 transforms fail-closed.
+/// Returns the split-KV minimum key granularity matching single-row decode for the active KV format.
+pub(crate) const fn multi_row_attend_min_keys(q8_kv: bool) -> usize {
+    if q8_kv {
+        AttnSplit::Q8.min_keys
+    } else {
+        AttnSplit::STAGE1.min_keys
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn multi_row_attend(
     ctx: &CudaContext,
@@ -537,7 +546,7 @@ pub(crate) fn multi_row_attend(
     }
     let split = AttnSplit {
         max_splits: row_splits,
-        min_keys: AttnSplit::Q8.min_keys,
+        min_keys: multi_row_attend_min_keys(q8_kv),
     };
     let part_bytes = attn_q8_part_bytes_for(n, heads_q, head_dim, split.max_splits)?;
     let call = DecodeMultiCall {
@@ -1067,5 +1076,13 @@ mod tests {
         );
         println!("HADAMARD_PERSISTENCE_COW_OK tokens={rows} bitwise_equal=true fail_closed=true");
         record_device_test_passed(NAME);
+    }
+
+    #[test]
+    fn multi_row_attend_min_keys_matches_single_row_kv_format() {
+        assert_eq!(multi_row_attend_min_keys(false), AttnSplit::STAGE1.min_keys);
+        assert_eq!(multi_row_attend_min_keys(false), 32);
+        assert_eq!(multi_row_attend_min_keys(true), AttnSplit::Q8.min_keys);
+        assert_eq!(multi_row_attend_min_keys(true), 64);
     }
 }

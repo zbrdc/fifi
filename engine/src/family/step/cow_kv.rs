@@ -3969,7 +3969,8 @@ mod cuda {
         let norm_w = output_norm.range(0, h * 4)?;
         let q8_bytes = q8_1_bytes(h, m)
             .ok_or_else(|| EngError::BadRequest("window decode: q8 norm bytes overflow".into()))?;
-        ctx.add_rmsnorm_q8(
+        crate::family::step::rows::launch_rmsnorm_q8(
+            ctx,
             stream,
             AddNormQ8Call {
                 rows: m,

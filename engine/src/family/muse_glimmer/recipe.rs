@@ -1136,4 +1136,488 @@ mod cuda_tests {
             "Muse Glimmer greedy chat framing mismatch: {text:?}"
         );
     }
+
+    fn lcg_f32(state: &mut u64) -> f32 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((*state >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+    }
+
+    fn synth_q4k_weight(
+        ctx: &CudaContext,
+        name: &str,
+        rows: usize,
+        k: usize,
+        seed: u64,
+        scale: f32,
+    ) -> crate::family::project::cuda::CudaWeight {
+        use crate::family::project::cuda::CudaWeight;
+        use crate::kernels::cuda::QuantTensor;
+        use crate::weights::GgufType;
+        assert!(k.is_multiple_of(256), "q4k k={k} must be a multiple of 256");
+        let blocks_per_row = k / 256;
+        let row_bytes = blocks_per_row * 144;
+        let source_len = rows * row_bytes;
+        let mut data = vec![0u8; source_len];
+        let mut rng = seed;
+        let d_bits = half::f16::from_f32(scale).to_le_bytes();
+        let dmin_bits = half::f16::from_f32(scale * 0.5).to_le_bytes();
+        for row in 0..rows {
+            for blk in 0..blocks_per_row {
+                let off = row * row_bytes + blk * 144;
+                data[off..off + 2].copy_from_slice(&d_bits);
+                data[off + 2..off + 4].copy_from_slice(&dmin_bits);
+                for j in 0..12 {
+                    data[off + 4 + j] = ((rng >> 56) as u8) & 0x3f;
+                    let _ = lcg_f32(&mut rng);
+                }
+                for j in 0..128 {
+                    let lo = ((lcg_f32(&mut rng) + 1.0) * 7.5).round().clamp(0.0, 15.0) as u8;
+                    let hi = ((lcg_f32(&mut rng) + 1.0) * 7.5).round().clamp(0.0, 15.0) as u8;
+                    data[off + 16 + j] = lo | (hi << 4);
+                }
+            }
+        }
+        let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+            dst.copy_from_slice(&data[at..at + dst.len()]);
+            Ok(())
+        };
+        let weight = ctx
+            .upload_native(
+                QuantTensor {
+                    name: "synth",
+                    ty: GgufType::Q4K,
+                    n_rows: rows,
+                    k,
+                    source_len,
+                },
+                1 << 20,
+                &mut read,
+            )
+            .expect("upload q4_k");
+        CudaWeight::Native {
+            name: name.to_owned(),
+            weight,
+        }
+    }
+
+    fn synth_raw_f32(
+        ctx: &CudaContext,
+        name: &str,
+        vals: &[f32],
+    ) -> crate::family::project::cuda::CudaWeight {
+        use crate::family::project::cuda::CudaWeight;
+        use crate::family::step::loop_step::step::le_f32;
+        use crate::weights::GgufType;
+        CudaWeight::Raw {
+            name: name.to_owned(),
+            ty: GgufType::F32,
+            buffer: ctx.upload(&le_f32(vals)).expect("upload raw f32"),
+        }
+    }
+
+    #[test]
+    fn synthetic_muse_step_pooled_window_matches_single_row() {
+        use crate::family::project::cuda::CudaWeight;
+        use crate::family::sampler::Sampler;
+        use crate::family::step::embed_norm::norm_embed_rows;
+        use crate::family::step::loop_step::step::LoopPart;
+        use crate::family::step::tail::read_logits_row;
+        use crate::family::step::window_parity;
+        use crate::kernels::cuda::device_present;
+
+        const TEST: &str = "family::muse_glimmer::recipe::cuda_tests::synthetic_muse_step_pooled_window_matches_single_row";
+        if !device_present(TEST) {
+            return;
+        }
+        let spec = MuseGlimmerGgufSpec {
+            block_count: 2,
+            hidden: 512,
+            ffn: 1024,
+            heads_q: 16,
+            heads_kv: 1,
+            head_dim: 128,
+            rot_dims: 128,
+            freq_base: 500_000.0,
+            freq_base_swa: 10_000.0,
+            eps: 1e-6,
+            post_norm_eps: 1e-8,
+            context: 128,
+            vocab: 256,
+            sliding_window: 64,
+            is_swa: vec![true, false],
+            logit_scale: Some(0.25),
+            final_logit_softcapping: Some(20.0),
+        };
+        let (h, ffn, hq, hkv, hd, vocab) = (
+            spec.hidden,
+            spec.ffn,
+            spec.heads_q,
+            spec.heads_kv,
+            spec.head_dim,
+            spec.vocab,
+        );
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let mut weights_vec: Vec<CudaWeight> = Vec::new();
+        let mut rng = 0x1720_cafe_babe_0001_u64;
+        let ones_h = vec![1.0_f32; h];
+        let ones_hd = vec![1.0_f32; hd];
+        let scaled_out_norm = vec![spec.logit_scale.expect("logit_scale"); h];
+        weights_vec.push(synth_q4k_weight(&ctx, "output.weight", vocab, h, 101, 0.01));
+        weights_vec.push(synth_raw_f32(&ctx, "output_norm.weight", &scaled_out_norm));
+        for b in 0..spec.block_count {
+            let s = format!("blk.{b}");
+            let seed_base = 1000 + b as u64 * 100;
+            weights_vec.push(synth_raw_f32(
+                &ctx,
+                &format!("{s}.attn_norm.weight"),
+                &ones_h,
+            ));
+            weights_vec.push(synth_q4k_weight(
+                &ctx,
+                &format!("{s}.attn_q.weight"),
+                2 * hq * hd,
+                h,
+                seed_base + 1,
+                0.004,
+            ));
+            weights_vec.push(synth_q4k_weight(
+                &ctx,
+                &format!("{s}.attn_k.weight"),
+                hkv * hd,
+                h,
+                seed_base + 2,
+                0.004,
+            ));
+            weights_vec.push(synth_q4k_weight(
+                &ctx,
+                &format!("{s}.attn_v.weight"),
+                hkv * hd,
+                h,
+                seed_base + 3,
+                0.004,
+            ));
+            weights_vec.push(synth_q4k_weight(
+                &ctx,
+                &format!("{s}.attn_output.weight"),
+                h,
+                hq * hd,
+                seed_base + 4,
+                0.004,
+            ));
+            weights_vec.push(synth_raw_f32(
+                &ctx,
+                &format!("{s}.attn_q_norm.weight"),
+                &ones_hd,
+            ));
+            weights_vec.push(synth_raw_f32(
+                &ctx,
+                &format!("{s}.attn_k_norm.weight"),
+                &ones_hd,
+            ));
+            weights_vec.push(synth_raw_f32(
+                &ctx,
+                &format!("{s}.post_attention_norm.weight"),
+                &ones_h,
+            ));
+            weights_vec.push(synth_raw_f32(
+                &ctx,
+                &format!("{s}.ffn_norm.weight"),
+                &ones_h,
+            ));
+            weights_vec.push(synth_q4k_weight(
+                &ctx,
+                &format!("{s}.ffn_gate.weight"),
+                ffn,
+                h,
+                seed_base + 5,
+                0.004,
+            ));
+            weights_vec.push(synth_q4k_weight(
+                &ctx,
+                &format!("{s}.ffn_up.weight"),
+                ffn,
+                h,
+                seed_base + 6,
+                0.004,
+            ));
+            weights_vec.push(synth_q4k_weight(
+                &ctx,
+                &format!("{s}.ffn_down.weight"),
+                h,
+                ffn,
+                seed_base + 7,
+                0.004,
+            ));
+            weights_vec.push(synth_raw_f32(
+                &ctx,
+                &format!("{s}.post_ffw_norm.weight"),
+                &ones_h,
+            ));
+        }
+        let loaded = CudaWeights::from_weights(weights_vec).expect("synth weights");
+        let embeds: Vec<f32> = (0..vocab * h).map(|_| 0.25 * lcg_f32(&mut rng)).collect();
+        let gather = |toks: &[u32]| -> Result<Vec<f32>, EngError> {
+            let mut rows = Vec::with_capacity(toks.len() * h);
+            for &tok in toks {
+                let idx = (tok as usize) % vocab;
+                rows.extend_from_slice(&embeds[idx * h..(idx + 1) * h]);
+            }
+            norm_embed_rows(&mut rows, h, spec.eps);
+            Ok(rows)
+        };
+
+        let slack = 16usize;
+        let desc = spec.step_spec(slack, false).expect("step_spec");
+        let mut no_experts = None;
+        let mut step = LoopStep::open_spec_with_dormant_plan(
+            Rc::clone(&ctx),
+            &loaded,
+            desc,
+            spec.context,
+            false,
+            None,
+            (None, None),
+            &mut no_experts,
+            false,
+            spec.context,
+            16,
+            None,
+            (4, 0),
+        )
+        .expect("open synthetic LoopStep");
+        step.set_batched_window(true);
+        assert!(
+            step.can_batch_window(),
+            "synthetic Muse-geometry step must be eligible for batched window"
+        );
+
+        let prefix = 40usize;
+        let windows = 8usize;
+        let total = prefix + windows;
+        let streams: Vec<Vec<u32>> = (0..4usize)
+            .map(|s| window_parity::hashed_ids(total, vocab, s as u32 + 1))
+            .collect();
+
+        let feed_one = |step: &mut LoopStep<'_>, part: &mut LoopPart, ids: &[u32]| {
+            step.swap_part(part);
+            let mut out = Vec::with_capacity(ids.len());
+            for (pos, &tok) in ids.iter().enumerate() {
+                let row = gather(&[tok]).expect("gather");
+                step.decode(&row, pos).expect("single decode");
+                out.push(read_logits_row(step.stream(), step.logits_row(), vocab).expect("logits"));
+            }
+            step.swap_part(part);
+            part.fed = ids.len();
+            out
+        };
+
+        let mut refs = Vec::with_capacity(streams.len());
+        for s in &streams {
+            let mut part = step.new_part(total).expect("ref part");
+            refs.push(feed_one(&mut step, &mut part, s));
+        }
+
+        let greedy = Sampler::greedy();
+        for width in [2usize, 4] {
+            let mut parts: Vec<LoopPart> = (0..width)
+                .map(|s| {
+                    let mut p = step.new_part(total).expect("window part");
+                    let _ = feed_one(&mut step, &mut p, &streams[s][..prefix]);
+                    p
+                })
+                .collect();
+            let samplers: Vec<&Sampler> = (0..width).map(|_| &greedy).collect();
+            let mut max_abs_diff = 0.0_f32;
+            let mut greedy_flips = 0usize;
+            for w in 0..windows {
+                let toks: Vec<u32> = (0..width).map(|s| streams[s][prefix + w]).collect();
+                let mut refs_mut: Vec<&mut LoopPart> = parts.iter_mut().collect();
+                let drawn = step
+                    .step_parts_drawn(&mut refs_mut, &toks, &samplers, vocab, gather)
+                    .expect("step_parts_drawn");
+                let rows = step.window_logits_rows(width).expect("window_logits_rows");
+                for s in 0..width {
+                    let expected = &refs[s][prefix + w];
+                    let got = &rows[s];
+                    for (&a, &b) in got.iter().zip(expected) {
+                        max_abs_diff = max_abs_diff.max((a - b).abs());
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "width={width} session={s} win={w}: logit bit mismatch got={a} exp={b}"
+                        );
+                    }
+                    let exp_tok = top5(expected)[0].0 as u32;
+                    if drawn[s] != exp_tok {
+                        greedy_flips += 1;
+                    }
+                    assert_eq!(
+                        drawn[s], exp_tok,
+                        "width={width} session={s} win={w}: greedy mismatch"
+                    );
+                }
+            }
+            eprintln!(
+                "synthetic_muse_window width={width}: prefix={prefix} windows={windows} greedy_flips={greedy_flips} max_abs_diff={max_abs_diff}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs MUSE_GLIMMER_GGUF_FILE and a CUDA GPU"]
+    fn real_gguf_pooled_batched_window_parity() {
+        use crate::family::step::pooled_host::PooledDeviceStep;
+        use crate::family::step::window_parity;
+        let path = PathBuf::from(
+            std::env::var("MUSE_GLIMMER_GGUF_FILE")
+                .expect("set MUSE_GLIMMER_GGUF_FILE to Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"),
+        );
+        let limits = GgufLimits {
+            max_header_bytes: 128 << 20,
+            max_tensor_bytes: 8 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&path, limits, None).expect("open gguf"));
+        let spec = MuseGlimmerGgufSpec::from_weights(&gguf).expect("parse muse-glimmer spec");
+        let ctx = Rc::new(CudaContext::with_admission(&served_admission()).expect("cuda ctx"));
+        let model_layers = spec.layers();
+        let all_names = tensors(&model_layers);
+        let dense = dense_tensors(&model_layers, Some("output.weight"));
+        let fuses = gate_fuses(&model_layers, spec.head_dim);
+        let (keep_free, _) = embed_table_keep_free(&gguf, true);
+        let kv_per_cell = LoopStep::swa_kv_bytes_per_cell_for(
+            &spec.is_swa,
+            spec.heads_q,
+            spec.heads_kv,
+            spec.head_dim,
+        )
+        .expect("kv_per_cell");
+        let piece = 16usize;
+        let slack = piece.max(16);
+        let requested = Some(4096usize);
+        let swa_layers = spec.is_swa.iter().filter(|&&swa| swa).count();
+        let reserve_bytes = swa_kv_device_reserve(
+            ARCH,
+            keep_free,
+            swa_layers,
+            spec.sliding_window,
+            slack,
+            spec.heads_kv,
+            spec.head_dim,
+            kv_per_cell,
+            4096,
+        )
+        .expect("reserve");
+        let (mut loaded, _plan) = load_planned_native_dense_uninterleave_qk(
+            ARCH,
+            &ctx,
+            &gguf,
+            &model_layers,
+            &all_names,
+            &dense,
+            &fuses,
+            reserve_bytes,
+            &[],
+            spec.head_dim,
+        )
+        .expect("load weights");
+        let scale = spec.logit_scale.expect("logit_scale");
+        loaded
+            .scale_raw_f32(&ctx, "output_norm.weight", scale)
+            .expect("scale output_norm");
+        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let init = spec.step_spec(slack, false).expect("step_spec");
+        let mut no_experts = None;
+        let mut step = LoopStep::open_spec_planned(
+            Rc::clone(&ctx),
+            loaded,
+            init.plan_spec,
+            spec.context,
+            requested,
+            keep_free,
+            4,
+            true,
+            &mut no_experts,
+            piece,
+            |q8| spec.step_spec(slack, q8),
+        )
+        .expect("open LoopStep");
+        step.set_batched_window(true);
+        step.configure_dormant_identity(gguf.header(), true)
+            .expect("dormant identity");
+        let mut card =
+            CardDevice::new_for_shape(step, &gguf, spec.vocab, spec.hidden, 0).expect("CardDevice");
+        assert!(
+            card.batched(),
+            "Muse Glimmer CardDevice must report batched"
+        );
+        let prefix = 48usize;
+        let windows = 8usize;
+        let streams: Vec<Vec<u32>> = (0..4usize)
+            .map(|s| window_parity::hashed_ids(prefix + windows, spec.vocab, s as u32 + 1))
+            .collect();
+        let mut feed = |card: &mut CardDevice,
+                        part: &mut crate::family::step::loop_step::step::LoopPart,
+                        ids: &[u32],
+                        pos: usize| {
+            card.swap_part(part);
+            let rows: Result<window_parity::WindowRows, EngError> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| card.logits(id, pos + i))
+                .collect();
+            card.swap_part(part);
+            *CardDevice::part_cursor_mut(part).0 = pos + ids.len();
+            rows
+        };
+        let arms = [vec![0, 1], vec![0, 1, 2, 3]];
+        let report = window_parity::pooled(
+            &mut card,
+            &mut feed,
+            &mut CardDevice::window_logits_rows,
+            &streams,
+            prefix,
+            windows,
+            &arms,
+            spec.vocab,
+        )
+        .expect("pooled parity");
+        let mut max_abs = 0.0_f32;
+        let mut greedy_flips = 0usize;
+        for arm in &report.arms {
+            eprintln!(
+                "muse_pooled_parity sessions={:?} secs={:.2} prefix_equal={:?} diffs={:?}",
+                arm.sessions,
+                arm.seconds,
+                arm.prefix_equal,
+                arm.differences
+                    .iter()
+                    .map(|d| d.as_ref().map(|d| (
+                        d.positions.len(),
+                        d.greedy_flips.len(),
+                        d.max_abs
+                    )))
+                    .collect::<Vec<_>>(),
+            );
+            for d in arm.differences.iter().flatten() {
+                max_abs = max_abs.max(d.max_abs);
+                greedy_flips += d.greedy_flips.len();
+            }
+        }
+        eprintln!(
+            "muse_pooled_parity parts_repeat_equal={:?} repeat_equal={} greedy_flips={greedy_flips} max_abs_diff={max_abs:.6}",
+            report.parts_repeat_equal, report.repeat_equal
+        );
+        assert!(report.repeat_equal, "repeated arm differed");
+        assert!(
+            report.parts_repeat_equal.iter().all(|&b| b),
+            "single-row parts repeat differed"
+        );
+        assert_eq!(greedy_flips, 0, "greedy flips occurred in pooled windows");
+        assert!(
+            max_abs <= 1e-5,
+            "pooled window max_abs_diff={max_abs} exceeded 1e-5"
+        );
+    }
 }

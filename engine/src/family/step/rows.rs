@@ -948,6 +948,23 @@ pub(crate) fn norm_f32_uses_vec128(n: usize, d: usize) -> bool {
     n <= WIDE_ROWS && (d == 256 || ((512..=8192).contains(&d) && d.is_multiple_of(512)))
 }
 
+/// Dispatches fused add+RMSNorm+Q8_1 using the shared row and width capability rule.
+/// Keeps single-row and multi-row decode on the identical reduction kernel.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn launch_rmsnorm_q8(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    call: AddNormQ8Call<'_>,
+) -> Result<(), EngError> {
+    if norm_uses_vec128(call.rows, call.n) {
+        return ctx.add_rmsnorm_q8_vec128(stream, call);
+    }
+    if call.rows <= WIDE_ROWS && call.n >= WIDE_NORM {
+        return ctx.add_rmsnorm_q8_wide(stream, call);
+    }
+    ctx.add_rmsnorm_q8(stream, call)
+}
+
 /// One RMS norm: rows of `d` values at `x`, plus the rows at `delta` when given, scaled by
 /// `weight`. With `delta`, the sum also lands back in `x`.
 pub(crate) struct Norm<'x, 'w, D: Device = DefaultDevice> {
@@ -1925,7 +1942,6 @@ impl Device for Cuda {
         y: DeviceRange<'_>,
         q8_out: DeviceRange<'_>,
     ) -> Result<(), EngError> {
-        let wide = n <= WIDE_ROWS && norm.d >= WIDE_NORM;
         let call = AddNormQ8Call {
             n: norm.d,
             eps: norm.eps,
@@ -1936,13 +1952,7 @@ impl Device for Cuda {
             q8: q8_out,
             rows: n,
         };
-        if norm_uses_vec128(n, norm.d) {
-            return io.ctx.add_rmsnorm_q8_vec128(io.stream, call);
-        }
-        if wide {
-            return io.ctx.add_rmsnorm_q8_wide(io.stream, call);
-        }
-        io.ctx.add_rmsnorm_q8(io.stream, call)
+        launch_rmsnorm_q8(io.ctx, io.stream, call)
     }
 
     fn norm_f32(
