@@ -998,16 +998,9 @@ pub(crate) fn servable_family(model_dir: &Path) -> Result<String, String> {
 /// The model type the spec table gives Flash-Next is what names it.
 pub(crate) fn flash_next_family(model_dir: &Path) -> Option<&'static str> {
     let inspection = inspect::inspect(model_dir, model_dir).ok()?;
-    let spec = &crate::family::spec::QWEN3_8_FLASH_NEXT;
-    spec.model_types
-        .iter()
-        .any(|claimed| {
-            inspection
-                .config_model_types
-                .iter()
-                .any(|seen| seen == claimed)
-        })
-        .then_some(spec.name)
+    let spec = crate::family::qwen::identity::by_model_type(&inspection.config_model_types)?;
+    (crate::family::qwen::identity::shape_of(spec) == crate::family::qwen::identity::Shape::Next)
+        .then_some(crate::family::qwen::identity::Shape::Next.family())
 }
 
 /// The memory one engine of a downloaded snapshot needs, including the
@@ -1396,7 +1389,8 @@ mod tests {
     #[test]
     fn a_flash_next_pack_is_named_by_its_model_type() {
         let flash = crate::family::spec::QWEN3_8_FLASH_NEXT;
-        for model_type in flash.model_types {
+        let qwen4 = crate::family::spec::QWEN4_35B_A3B;
+        for model_type in flash.model_types.iter().chain(qwen4.model_types.iter()) {
             let pack = model_dir(Some(model_type), false, true);
             assert_eq!(flash_next_family(pack.path()), Some(flash.name));
             // The listing's special case holds only while serve --model
@@ -2017,7 +2011,7 @@ mod tests {
         for (architecture, reason) in [
             ("clip", "vision projector"),
             ("dflash", "draft model"),
-            ("qwen4exp", "quantization kernels"),
+            ("qwen4exp", "FIFI_FLASH_NEXT_GGUF=1"),
         ] {
             let file = dir.path().join(format!("{architecture}.gguf"));
             write_architecture(&file, architecture);

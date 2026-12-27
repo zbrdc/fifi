@@ -35,7 +35,7 @@ pub(in crate::family::qwen::flash_next) fn observed_pin(
     Ok(crate::tokenizer::TokenizerPin {
         tokenizer_json: digest("tokenizer.json")?,
         tokenizer_config_json: digest("tokenizer_config.json")?,
-        chat_template_jinja: digest("chat_template_jinja")?,
+        chat_template_jinja: digest("chat_template.jinja")?,
         generation_config_json: digest("generation_config.json")?,
         vocab_size: vocab,
     })
@@ -267,5 +267,14 @@ mod tests {
             "{error:?}"
         );
         assert!(check_slots(10, 10).is_ok());
+    }
+
+    #[test]
+    fn observed_pin_hashes_chat_template_dot_jinja_and_ignores_underscore_typo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("chat_template.jinja"), b"template").expect("write");
+        std::fs::write(dir.path().join("chat_template_jinja"), b"wrong").expect("write");
+        let pin = observed_pin(dir.path(), 8).expect("observed pin");
+        assert_eq!(pin.chat_template_jinja, sha256_bytes(b"template"));
     }
 }

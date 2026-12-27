@@ -328,52 +328,27 @@ impl Dims {
     /// The lineage fields of the geometry with the checkpoint's value and the spec's where they
     /// differ; empty when the checkpoint has the spec's geometry.
     pub(in crate::family::qwen) fn differences_from(&self, spec: &FamilySpec) -> Vec<String> {
-        fn field(differences: &mut Vec<String>, name: &str, seen: u32, expected: u32) {
-            if seen != expected {
-                differences.push(format!("{name} {seen} (spec {expected})"));
+        let mut differences = Vec::new();
+        for (name, seen, want) in [
+            ("hidden_size", self.hidden, spec.hidden),
+            ("num_hidden_layers", self.kinds.len() as u32, spec.layers),
+            ("num_attention_heads", self.heads_q, spec.heads_q),
+            ("num_key_value_heads", self.heads_kv, spec.heads_kv),
+            ("head_dim", self.head_dim, spec.head_dim),
+            ("vocab_size", self.vocab, spec.vocab),
+            ("num_experts", self.experts, spec.experts),
+            ("num_experts_per_tok", self.top_k, spec.top_k),
+            ("moe_intermediate_size", self.moe_inter, spec.moe_inter),
+            (
+                "shared_expert_intermediate_size",
+                self.shared_inter,
+                spec.shared_inter,
+            ),
+        ] {
+            if seen != want {
+                differences.push(format!("{name} {seen} (spec {want})"));
             }
         }
-        let mut differences = Vec::new();
-        field(&mut differences, "hidden_size", self.hidden, spec.hidden);
-        field(
-            &mut differences,
-            "num_hidden_layers",
-            self.kinds.len() as u32,
-            spec.layers,
-        );
-        field(
-            &mut differences,
-            "num_attention_heads",
-            self.heads_q,
-            spec.heads_q,
-        );
-        field(
-            &mut differences,
-            "num_key_value_heads",
-            self.heads_kv,
-            spec.heads_kv,
-        );
-        field(&mut differences, "head_dim", self.head_dim, spec.head_dim);
-        field(&mut differences, "vocab_size", self.vocab, spec.vocab);
-        field(&mut differences, "num_experts", self.experts, spec.experts);
-        field(
-            &mut differences,
-            "num_experts_per_tok",
-            self.top_k,
-            spec.top_k,
-        );
-        field(
-            &mut differences,
-            "moe_intermediate_size",
-            self.moe_inter,
-            spec.moe_inter,
-        );
-        field(
-            &mut differences,
-            "shared_expert_intermediate_size",
-            self.shared_inter,
-            spec.shared_inter,
-        );
         if self.theta != spec.rope_theta {
             differences.push(format!(
                 "rope_theta {} (spec {})",
@@ -396,40 +371,39 @@ impl Dims {
             differences.push("layer_types (the attention layers differ from the spec's)".into());
         }
         if let Some(linear) = &spec.linear {
-            field(
-                &mut differences,
-                "linear_num_key_heads",
-                self.key_heads,
-                linear.key_heads,
-            );
-            field(
-                &mut differences,
-                "linear_key_head_dim",
-                self.key_dim,
-                linear.key_head_dim,
-            );
-            field(
-                &mut differences,
-                "linear_num_value_heads",
-                self.value_heads,
-                linear.value_heads,
-            );
-            field(
-                &mut differences,
-                "linear_value_head_dim",
-                self.value_dim,
-                linear.value_head_dim,
-            );
-            field(
-                &mut differences,
-                "linear_conv_kernel_dim",
-                self.conv_kernel,
-                linear.conv_kernel,
-            );
+            for (name, seen, want) in [
+                ("linear_num_key_heads", self.key_heads, linear.key_heads),
+                ("linear_key_head_dim", self.key_dim, linear.key_head_dim),
+                (
+                    "linear_num_value_heads",
+                    self.value_heads,
+                    linear.value_heads,
+                ),
+                (
+                    "linear_value_head_dim",
+                    self.value_dim,
+                    linear.value_head_dim,
+                ),
+                (
+                    "linear_conv_kernel_dim",
+                    self.conv_kernel,
+                    linear.conv_kernel,
+                ),
+            ] {
+                if seen != want {
+                    differences.push(format!("{name} {seen} (spec {want})"));
+                }
+            }
         }
         if let Some(hyper) = &spec.hyper {
-            field(&mut differences, "hc_count", self.branches, hyper.branches);
-            field(&mut differences, "hc_lowrank", self.rank, hyper.rank);
+            for (name, seen, want) in [
+                ("hc_count", self.branches, hyper.branches),
+                ("hc_lowrank", self.rank, hyper.rank),
+            ] {
+                if seen != want {
+                    differences.push(format!("{name} {seen} (spec {want})"));
+                }
+            }
         }
         differences
     }
@@ -460,7 +434,6 @@ impl Dims {
                 "tensor inventory disagrees with config.json: {what}"
             ))
         };
-        let prefix = "model.language_model.layers.";
         let mut layers = BTreeSet::new();
         let mut ple = BTreeSet::new();
         let mut shards = 0usize;
@@ -468,7 +441,10 @@ impl Dims {
         let mut numbered: std::collections::BTreeMap<u32, BTreeSet<u32>> =
             std::collections::BTreeMap::new();
         for name in names {
-            let Some(rest) = name.strip_prefix(prefix) else {
+            let Some(rest) = name
+                .strip_prefix("model.language_model.layers.")
+                .or_else(|| name.strip_prefix("language_model.model.layers."))
+            else {
                 continue;
             };
             let Some((layer, tail)) = rest.split_once('.') else {
@@ -480,12 +456,19 @@ impl Dims {
             layers.insert(layer);
             if tail.starts_with("ple.") {
                 ple.insert(layer);
-                if tail.starts_with("ple.ple_embedding.ngram_embedding.shard_") {
+                if tail.starts_with("ple.ple_embedding.ngram_embedding.shard_")
+                    || (tail.starts_with("ple.ple_embedding.ngram_embedding.shards.")
+                        && tail.ends_with(".weight"))
+                {
                     shards += 1;
                 }
             }
-            // A fused stack (`gate_up_proj`, `down_proj`) stands for all the experts of a layer;
-            // a per-expert file numbers them.
+            if tail.starts_with("mlp.switch_mlp.gate_proj.")
+                || tail.starts_with("mlp.switch_mlp.down_proj.")
+            {
+                fused.insert(layer);
+                continue;
+            }
             let Some(expert) = tail.strip_prefix("mlp.experts.") else {
                 continue;
             };
@@ -692,6 +675,71 @@ mod tests {
             .describe();
         assert!(
             text.contains("layer 1 has no PLE block for ple_layer_ids [2]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_config_accepts_an_mlx_pack_tensor_inventory_and_rejects_mismatches() {
+        let write_mlx_index = |dir: &Path, layers: usize, ple_layer: usize, shards: usize| {
+            let mut weight_map = serde_json::Map::new();
+            let mut add = |name: String| {
+                weight_map.insert(
+                    name,
+                    Value::String("model-00001-of-00001.safetensors".into()),
+                );
+            };
+            add("language_model.lm_head.weight".into());
+            add("language_model.model.embed_tokens.weight".into());
+            for layer in 0..layers {
+                let at = format!("language_model.model.layers.{layer}.");
+                for proj in ["gate_proj", "up_proj", "down_proj"] {
+                    for suffix in ["weight", "scales", "biases"] {
+                        add(format!("{at}mlp.switch_mlp.{proj}.{suffix}"));
+                    }
+                }
+                if layer == ple_layer {
+                    add(format!("{at}ple.key_proj.weight"));
+                    for shard in 0..shards {
+                        for suffix in ["weight", "scales", "biases"] {
+                            add(format!(
+                                "{at}ple.ple_embedding.ngram_embedding.shards.{shard}.{suffix}"
+                            ));
+                        }
+                    }
+                }
+            }
+            std::fs::write(
+                dir.join("model.safetensors.index.json"),
+                serde_json::json!({ "weight_map": weight_map }).to_string(),
+            )
+            .expect("index");
+        };
+
+        let dir = config_dir(QWEN4_CONFIG);
+        write_mlx_index(dir.path(), 40, 1, 128);
+        assert_eq!(
+            identify(dir.path()).map(|spec| spec.name),
+            Ok("qwen4_35b_a3b")
+        );
+
+        let missing_shard = config_dir(QWEN4_CONFIG);
+        write_mlx_index(missing_shard.path(), 40, 1, 127);
+        let text = identify(missing_shard.path())
+            .expect_err("127 n-gram shards")
+            .describe();
+        assert!(
+            text.contains("n-gram table in 127 shards, split_ngram_parts is 128"),
+            "{text}"
+        );
+
+        let extra_layer = config_dir(QWEN4_CONFIG);
+        write_mlx_index(extra_layer.path(), 41, 1, 128);
+        let text = identify(extra_layer.path())
+            .expect_err("41 layers of tensors")
+            .describe();
+        assert!(
+            text.contains("layer 40 has tensors beyond num_hidden_layers 40"),
             "{text}"
         );
     }

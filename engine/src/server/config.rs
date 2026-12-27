@@ -51,7 +51,7 @@ pub(crate) const MINICPM5_ARCHITECTURE: &str = crate::family::minicpm::minicpm5:
 pub(crate) fn gguf_architecture_note(architecture: &str) -> Option<&'static str> {
     Some(match architecture {
         "qwen4exp" => {
-            "Flash-Next's loader stops on quantization kernels that do not exist yet (IQ2_S and others)"
+            "qwen4exp GGUFs require a --config file with family \"qwen\" and opt-in FIFI_FLASH_NEXT_GGUF=1 (or INFERENCE_FLASH_NEXT_GGUF_SERVE=1) on Linux CUDA until shared LoopStep/Metal serving lands"
         }
         SENSENOVA_ARCH => "SenseNova CPU serving is experimental; pass --family sensenova",
         "mellum" => {
