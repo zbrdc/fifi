@@ -14,7 +14,7 @@ use crate::tokenizer::TokenizerBundle;
 pub(crate) const DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 
 /// Maximum native context limit admitted by the opt-in Muse Glimmer native Metal launcher.
-pub(crate) const MAX_CONTEXT_LIMIT: u32 = 131_072;
+pub(crate) const MAX_CONTEXT_LIMIT: u32 = 262_144;
 
 const METAL_ENV: &str = "FIFI_MUSE_METAL";
 
@@ -157,4 +157,15 @@ pub(crate) fn start_muse_entry(
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     check_muse_metal_backend(context_limit)?;
     unreachable!("non-Metal Muse Glimmer start is rejected by check_muse_metal_backend")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_CONTEXT_LIMIT, MAX_CONTEXT_LIMIT};
+
+    #[test]
+    fn metal_context_limits_match_documented_ceiling() {
+        assert_eq!(DEFAULT_CONTEXT_LIMIT, 32_768);
+        assert_eq!(MAX_CONTEXT_LIMIT, 262_144);
+    }
 }
