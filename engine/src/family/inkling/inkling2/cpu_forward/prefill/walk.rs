@@ -41,6 +41,7 @@ use crate::family::step::{
     rows::StepIo,
     scratch::{Core, OnDevice},
     state::State,
+    stepper::{BatchedDenseHead, DenseHeadScratch},
     tail::Tail,
     walk::{self, Half},
 };
@@ -48,6 +49,7 @@ use crate::kernels::cuda::{
     CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
     prefill::gemm_q::M_MAX,
     resident::{
+        dense_gemv::DenseDtype,
         depth_attention::{MAX_BLOCKS, MAX_STATES},
         embed::EMBED_MAX_TOKENS,
         relative_prep::PrepShape,
@@ -1833,6 +1835,87 @@ pub(super) fn run_unified_chunk(
     )
 }
 
+fn unified_walk_eligible(forward: &CpuForward, weights: &GgufTextWeights, rows: usize) -> bool {
+    Switch::PrefillDeviceEmbed.on()
+        && Switch::PrefillDeviceOnlyExperts.on()
+        && Switch::PrefillOutputConv.on()
+        && Switch::PrefillResidentExpertConv.on()
+        && Switch::GroupedChainAttention.on()
+        && controller_batch_enabled()
+        && multirow_controllers_enabled()
+        && prefill::enabled()
+        && prefill_projection_batch_enabled()
+        && prefill::resident_query_enabled()
+        && resident_mlp::enabled()
+        && !forward.draft_window_enabled()
+        && forward.taps.is_empty()
+        && forward.math.sconv_kernel_size == 4
+        && !weights.observes_experts()
+        && !(std::env::var("FIFI_INKLING_DEBUG_PREFILL_ROUTES").as_deref() == Ok("1"))
+        && !(std::env::var("FIFI_INKLING_DEBUG_CHAIN_COMPARE").as_deref() == Ok("1"))
+        && (2..=MAX_STATES.min(EMBED_MAX_TOKENS)).contains(&rows)
+}
+
+fn device_conv_compatible(forward: &CpuForward, states_len: usize, visits: usize) -> bool {
+    Switch::PrefillKvPrep.on()
+        && states_len == visits
+        && forward
+            .visits
+            .iter()
+            .enumerate()
+            .all(|(i, v)| v.state_slot == i)
+        && forward.attention_head_dims(Attention::Local).2 == PrepShape::WIDTH
+        && forward.attention_head_dims(Attention::Global).2 == PrepShape::WIDTH
+}
+
+fn score_unified_chunk(
+    ws: &UnifiedPrefill,
+    forward: &CpuForward,
+    context: &CudaContext,
+    stream: &DeviceStream,
+    rows: usize,
+    req: &mut UnifiedScoreReq<'_>,
+    plan: (&DeviceBuffer, DenseDtype, usize, DenseHeadScratch),
+) -> Result<(), EngError> {
+    let (codes, dtype, vocab, scratch) = plan;
+    let mut score_guard = StreamDrain::new(stream);
+    let last = ws.visits - 1;
+    let seal = forward.visits[last]
+        .weight_layer
+        .is_multiple_of(forward.spec.n_layers_per_attn_res_block);
+    let hidden = ws.mlp.range(0, rows * ws.width * WORD)?;
+    ws.depth_site_view().mix(
+        context,
+        stream,
+        Mix {
+            query: Some(ws.constants.tail_vec(1)?),
+            norm: None,
+            first_block: 0,
+            out: hidden,
+            stride: ws.width,
+        },
+        (ws.planes[last], ws.blocks[last] + usize::from(seal)),
+        rows,
+    )?;
+    let cap = forward.math.final_logit_softcapping;
+    req.out = Some(scratch.score(BatchedDenseHead {
+        ctx: context,
+        stream,
+        hidden,
+        d: ws.width,
+        eps: forward.math.rms_norm_eps,
+        output_norm: ws.constants.tail_vec(2)?,
+        head_codes: codes.range(0, codes.bytes())?,
+        head_dtype: dtype,
+        vocab,
+        softcap: (cap.is_finite() && cap > 0.0).then_some(cap),
+        selected: req.selected,
+        sampler_vocab: req.sampler_vocab,
+    })?);
+    score_guard.disarm();
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_unified_chunk_inner(
     pooled: &mut Option<UnifiedPrefill>,
@@ -1846,25 +1929,7 @@ fn run_unified_chunk_inner(
     #[cfg(test)] observer: Option<&mut WalkObserver>,
 ) -> Result<bool, EngError> {
     let rows = tokens.len();
-    if !Switch::PrefillDeviceEmbed.on()
-        || !Switch::PrefillDeviceOnlyExperts.on()
-        || !Switch::PrefillOutputConv.on()
-        || !Switch::PrefillResidentExpertConv.on()
-        || !Switch::GroupedChainAttention.on()
-        || !controller_batch_enabled()
-        || !multirow_controllers_enabled()
-        || !prefill::enabled()
-        || !prefill_projection_batch_enabled()
-        || !prefill::resident_query_enabled()
-        || !resident_mlp::enabled()
-        || forward.draft_window_enabled()
-        || !forward.taps.is_empty()
-        || forward.math.sconv_kernel_size != 4
-        || weights.observes_experts()
-        || std::env::var("FIFI_INKLING_DEBUG_PREFILL_ROUTES").as_deref() == Ok("1")
-        || std::env::var("FIFI_INKLING_DEBUG_CHAIN_COMPARE").as_deref() == Ok("1")
-        || !(2..=MAX_STATES.min(EMBED_MAX_TOKENS)).contains(&rows)
-    {
+    if !unified_walk_eligible(forward, weights, rows) {
         return Ok(false);
     }
     let Some((context, attention)) = weights.resident_attention() else {
@@ -1884,59 +1949,41 @@ fn run_unified_chunk_inner(
     } else {
         None
     };
-    let peak = super::peak_blocks(forward, 0, 0);
-    if peak > MAX_BLOCKS {
+    let capacity = super::peak_blocks(forward, 0, 0);
+    if capacity > MAX_BLOCKS {
         return Ok(false);
     }
-    let capacity = peak.min(MAX_BLOCKS);
-    let gate_rank = forward.spec.core.gate_rank as usize;
     #[cfg(test)]
     let device_conv_switch = device_conv_override.unwrap_or_else(|| Switch::PrefillDeviceConv.on());
     #[cfg(not(test))]
     let device_conv_switch = Switch::PrefillDeviceConv.on();
-    let device_conv = device_conv_switch
-        && Switch::PrefillKvPrep.on()
-        && states.len() == visits
-        && forward
-            .visits
-            .iter()
-            .enumerate()
-            .all(|(i, v)| v.state_slot == i)
-        && forward.attention_head_dims(Attention::Local).2 == PrepShape::WIDTH
-        && forward.attention_head_dims(Attention::Global).2 == PrepShape::WIDTH;
+    let device_conv = device_conv_switch && device_conv_compatible(forward, states.len(), visits);
     // Drop any undersized or mode-mismatched pooled workspace BEFORE `can_admit_all_visits` so
     // old buffers never coexist in VRAM while expert or MLP controller workspaces grow.
     if pooled
         .as_ref()
-        .is_some_and(|existing| !existing.can_fit(rows, width, capacity, visits, device_conv))
+        .is_some_and(|ws| !ws.can_fit(rows, width, capacity, visits, device_conv))
     {
         *pooled = None;
     }
-    let has_banked = pooled
-        .as_ref()
-        .is_some_and(|existing| existing.controls.is_some());
+    let has_banked = pooled.as_ref().is_some_and(|ws| ws.controls.is_some());
     // When a pooled `UnifiedPrefill` already fits `rows` (and `resident_mlp` fits when banked),
     // every layer's immutable resident weights, controllers, and expert stacks were already
     // validated on initial allocation — skip repeating the 48-visit / 3072-expert pre-flight scan,
     // unless runtime per-expert eviction has compacted any layer since admission.
     let already_admitted = !weights.has_evicted_experts()
         && pooled.is_some()
-        && (!has_banked || resident_mlp.fits([rows, width, gate_rank]));
+        && (!has_banked || resident_mlp.fits([rows, width, forward.spec.core.gate_rank as usize]));
     if !already_admitted
         && !can_admit_all_visits(forward, weights, resident_mlp, rows, device_conv)?
     {
         return Ok(false);
     }
-    let ws = match pooled.take() {
-        Some(existing) => existing,
-        None => {
-            let Some(fresh) =
-                UnifiedPrefill::allocate(forward, weights, context, rows, capacity, device_conv)?
-            else {
-                return Ok(false);
-            };
-            fresh
-        }
+    let Some(ws) = (match pooled.take() {
+        Some(existing) => Some(existing),
+        None => UnifiedPrefill::allocate(forward, weights, context, rows, capacity, device_conv)?,
+    }) else {
+        return Ok(false);
     };
     // Pre-reserve both convolution buffer sets before advancing any causal state so tight VRAM
     // (e.g. 512K or a short tail chunk missing exact-size conv pool reuse) declines cleanly
@@ -1947,18 +1994,11 @@ fn run_unified_chunk_inner(
         attention.prewarm_prefill_conv_external(context, [rows, width])?
     };
     if !prewarmed {
-        drop(ws);
         return Ok(false);
     }
     let score_plan = if let Some((codes, dtype, vocab)) = score_head {
-        let Some(scratch) = crate::family::step::stepper::DenseHeadScratch::admit(
-            context,
-            DEVICE_HEADROOM,
-            rows,
-            width,
-            vocab,
-            dtype,
-        )?
+        let Some(scratch) =
+            DenseHeadScratch::admit(context, DEVICE_HEADROOM, rows, width, vocab, dtype)?
         else {
             return Ok(false);
         };
@@ -1968,88 +2008,50 @@ fn run_unified_chunk_inner(
     };
     // From here on the walk advances causal K/V and convolution state; any error fails the chunk
     // transactionally and drains the stream before dropping local buffers.
-    let result = {
-        let step = PrefillStep {
-            f: forward,
-            weights,
-            ctx: context,
-            attention,
-            ws: &ws,
-            tokens,
-            states: RefCell::new(states),
-            resident_mlp: RefCell::new(resident_mlp),
-            pending: RefCell::new(PendingVisit::empty()),
-            hist_lens: RefCell::new([Vec::new(), Vec::new(), Vec::new()]),
-            #[cfg(test)]
-            observer: observer.map(RefCell::new),
-        };
-        let ran = weights
-            .fence_moe_heat_stream(attention.stream())
-            .and_then(|()| walk::visits(&mut Walk(&step), rows, forward.position, |_, _| Ok(())))
-            .and_then(|()| step.finish_and_commit_chunk(rows));
-        if ran.is_err() {
-            step.drain_on_error();
-        }
+    let step = PrefillStep {
+        f: forward,
+        weights,
+        ctx: context,
+        attention,
+        ws: &ws,
+        tokens,
+        states: RefCell::new(states),
+        resident_mlp: RefCell::new(resident_mlp),
+        pending: RefCell::new(PendingVisit::empty()),
+        hist_lens: RefCell::new([Vec::new(), Vec::new(), Vec::new()]),
         #[cfg(test)]
-        if ran.is_ok()
-            && let Some(observer) = &step.observer
-        {
-            let last = ws.visits - 1;
-            let seal = forward.visits[last]
-                .weight_layer
-                .is_multiple_of(forward.spec.n_layers_per_attn_res_block);
-            let blocks = ws.blocks[last] + usize::from(seal);
-            let plane = ws.planes[last];
-            let depth = ws.depth_site_view();
-            observer.borrow_mut().end_streams = Some(tests::download_depth_states(
-                &depth,
-                attention.stream(),
-                plane,
-                blocks,
-                rows,
-            ));
-        }
-        ran
+        observer: observer.map(RefCell::new),
     };
-    result?;
-    if let (Some(req), Some((codes, dtype, vocab, scratch))) = (score, score_plan) {
-        let mut score_guard = StreamDrain::new(attention.stream());
+    let ran = weights
+        .fence_moe_heat_stream(attention.stream())
+        .and_then(|()| walk::visits(&mut Walk(&step), rows, forward.position, |_, _| Ok(())))
+        .and_then(|()| step.finish_and_commit_chunk(rows));
+    if ran.is_err() {
+        step.drain_on_error();
+    }
+    #[cfg(test)]
+    if ran.is_ok()
+        && let Some(observer) = &step.observer
+    {
         let last = ws.visits - 1;
         let seal = forward.visits[last]
             .weight_layer
             .is_multiple_of(forward.spec.n_layers_per_attn_res_block);
-        let hidden = ws.mlp.range(0, rows * width * WORD)?;
-        ws.depth_site_view().mix(
-            context,
+        let blocks = ws.blocks[last] + usize::from(seal);
+        let plane = ws.planes[last];
+        let depth = ws.depth_site_view();
+        observer.borrow_mut().end_streams = Some(tests::download_depth_states(
+            &depth,
             attention.stream(),
-            Mix {
-                query: Some(ws.constants.tail_vec(1)?),
-                norm: None,
-                first_block: 0,
-                out: hidden,
-                stride: width,
-            },
-            (ws.planes[last], ws.blocks[last] + usize::from(seal)),
+            plane,
+            blocks,
             rows,
-        )?;
-        let cap = forward.math.final_logit_softcapping;
-        req.out = Some(
-            scratch.score(crate::family::step::stepper::BatchedDenseHead {
-                ctx: context,
-                stream: attention.stream(),
-                hidden,
-                d: width,
-                eps: forward.math.rms_norm_eps,
-                output_norm: ws.constants.tail_vec(2)?,
-                head_codes: codes.range(0, codes.bytes())?,
-                head_dtype: dtype,
-                vocab,
-                softcap: (cap.is_finite() && cap > 0.0).then_some(cap),
-                selected: req.selected,
-                sampler_vocab: req.sampler_vocab,
-            })?,
-        );
-        score_guard.disarm();
+        ));
+    }
+    drop(step);
+    ran?;
+    if let (Some(req), Some(plan)) = (score, score_plan) {
+        score_unified_chunk(&ws, forward, context, attention.stream(), rows, req, plan)?;
     }
     weights.on_moe_heat_step_end(attention.stream(), true)?;
     *pooled = Some(ws);
