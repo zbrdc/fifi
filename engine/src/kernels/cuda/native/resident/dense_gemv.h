@@ -46,11 +46,15 @@ typedef struct inference_cuda_dense_gemv_args {
 /* The single-row split kernels: one CTA per output with K across four warps.
  * INFERENCE_CUDA_DENSE_GEMV_FP_TC selects the Ampere TF32 Tensor Core prefill GEMM
  * for F32/BF16/F16 weights with m >= 16 (FIFI_CUDA_GEMM_FP_TC, fail-safe default on via
- * crate::env_switch::env_allows_default_on; 0/off/false/malformed rolls back to SIMT FP32). */
+ * crate::env_switch::env_allows_default_on; 0/off/false/malformed rolls back to SIMT FP32).
+ * INFERENCE_CUDA_DENSE_GEMV_FP_WMMA selects the pre-Ampere (sm_70..sm_75) WMMA FP16->FP32
+ * prefill GEMM for BF16/F16 weights with m >= 16 (FIFI_CUDA_GEMM_FP_WMMA, opt-in default off
+ * via crate::env_switch::eval_scoped_switch). */
 enum {
     INFERENCE_CUDA_DENSE_GEMV_DECODE_SPLIT = 1,
     INFERENCE_CUDA_DENSE_GEMV_FP_TC = 2,
     INFERENCE_CUDA_DENSE_GEMV_NVFP4_DOWN_COOP = 4,
+    INFERENCE_CUDA_DENSE_GEMV_FP_WMMA = 8,
 };
 
 int inference_cuda_dense_gemv_launch(const inference_cuda_dense_gemv_args *args, void *stream,

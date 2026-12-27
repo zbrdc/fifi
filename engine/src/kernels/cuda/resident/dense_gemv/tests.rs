@@ -1293,6 +1293,308 @@ fn dense_gemv_fp_tc_matches_fp64_reference_and_sentinels() {
     }
 }
 
+#[test]
+fn dense_gemv_fp_wmma_matches_fp64_reference_and_sentinels() {
+    if !testkit::device_present("dense_gemv_fp_wmma_matches_fp64_reference_and_sentinels") {
+        return;
+    }
+    let rig = Rig::new();
+    let cc = rig
+        .ctx
+        .device_attributes_cached()
+        .expect("device attributes")
+        .compute_capability;
+    if cc.0 < 7 {
+        return;
+    }
+
+    // Covers BN=32 narrow boundaries (m=16, cols=16; m=19, 32), first BN=64 tile (m=33),
+    // odd m/rows tails, cols % 64 != 0, non-trivial ld_x/ld_y strides, and a multi-tile shape.
+    let shapes = [
+        DenseGemvShape {
+            m: 16,
+            rows: 17,
+            cols: 16,
+            ld_x: 16,
+            ld_y: 23,
+        },
+        DenseGemvShape {
+            m: 19,
+            rows: 19,
+            cols: 48,
+            ld_x: 52,
+            ld_y: 27,
+        },
+        DenseGemvShape {
+            m: 32,
+            rows: 137,
+            cols: 80,
+            ld_x: 84,
+            ld_y: 149,
+        },
+        DenseGemvShape {
+            m: 33,
+            rows: 65,
+            cols: 64,
+            ld_x: 68,
+            ld_y: 71,
+        },
+        DenseGemvShape {
+            m: 67,
+            rows: 131,
+            cols: 112,
+            ld_x: 116,
+            ld_y: 149,
+        },
+        DenseGemvShape {
+            m: 131,
+            rows: 643,
+            cols: 256,
+            ld_x: 256,
+            ld_y: 651,
+        },
+    ];
+
+    for (si, &shape) in shapes.iter().enumerate() {
+        let mut rng = Rng::new(0x7F16_0001 + si as u64 * 131);
+        let x_len = (shape.m - 1) * shape.ld_x + shape.cols;
+        let x_host = draw(&mut rng, x_len, 0.5);
+        let x_pad = Padded::new(&rig.ctx, &f32_bytes(&x_host), 0);
+
+        for dtype in [DenseDtype::Bf16, DenseDtype::F16] {
+            let w_f32 = draw(&mut rng, shape.rows * shape.cols, 0.25);
+            let codes = narrow(dtype, &w_f32);
+            let w_ref = widen(dtype, &codes);
+            let w_pad = Padded::new(&rig.ctx, &code_bytes(&codes), 0);
+            let y_len = (shape.m - 1) * shape.ld_y + shape.rows;
+            let y_pad = Padded::new(&rig.ctx, &sentinel(y_len * 4), 0);
+
+            rig.ctx
+                .dense_gemv_fp_wmma(
+                    &rig.stream,
+                    DenseGemvCall {
+                        shape,
+                        dtype,
+                        w: w_pad.all(),
+                        x: x_pad.all(),
+                        y: y_pad.all(),
+                    },
+                )
+                .unwrap_or_else(|e| panic!("fp_wmma {dtype:?} {shape:?} launch failed: {e:?}"));
+            rig.stream.synchronize().expect("sync");
+
+            let _ = w_pad.read(&rig.ctx, "fp_wmma weight");
+            let _ = x_pad.read(&rig.ctx, "fp_wmma input");
+            let y_bytes = y_pad.read(&rig.ctx, "fp_wmma output");
+            let y_got = testkit::floats(&y_bytes);
+
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for t in 0..shape.m {
+                let x_row = &x_host[t * shape.ld_x..t * shape.ld_x + shape.cols];
+                for r in 0..shape.rows {
+                    let g = f64::from(y_got[t * shape.ld_y + r]);
+                    assert!(
+                        g.is_finite(),
+                        "fp_wmma {dtype:?} {shape:?}: non-finite at ({t},{r})"
+                    );
+                    let w_row = &w_ref[r * shape.cols..(r + 1) * shape.cols];
+                    let want: f64 = w_row
+                        .iter()
+                        .zip(x_row)
+                        .map(|(&wv, &xv)| wv * f64::from(xv))
+                        .sum();
+                    let d = g - want;
+                    num += d * d;
+                    den += want * want;
+                }
+                if t + 1 < shape.m {
+                    for r in shape.rows..shape.ld_y {
+                        assert_eq!(
+                            y_got[t * shape.ld_y + r].to_bits(),
+                            u32::from_le_bytes(SENT),
+                            "fp_wmma {dtype:?} {shape:?}: corrupted ld_y padding at ({t},{r})"
+                        );
+                    }
+                }
+            }
+            let nmse = num / den;
+            assert!(
+                nmse < 5e-5,
+                "fp_wmma {dtype:?} {shape:?}: NMSE {nmse:.3e} >= 5e-5"
+            );
+        }
+    }
+
+    // Saturation safety: out-of-range finite and +-Inf activations clamp to +-65504.0 (not 0).
+    let sat_shape = DenseGemvShape::packed(16, 32, 32);
+    let mut rng = Rng::new(0x7F16_5A70);
+    let mut x_sat = draw(&mut rng, sat_shape.m * sat_shape.cols, 0.5);
+    x_sat[0] = 100_000.0;
+    x_sat[1] = -100_000.0;
+    x_sat[sat_shape.cols + 7] = f32::INFINITY;
+    x_sat[2 * sat_shape.cols + 3] = f32::NEG_INFINITY;
+    let x_sat_clamped: Vec<f64> = x_sat
+        .iter()
+        .map(|&v| f64::from(v.clamp(-65_504.0, 65_504.0)))
+        .collect();
+    let x_sat_pad = Padded::new(&rig.ctx, &f32_bytes(&x_sat), 0);
+    for dtype in [DenseDtype::Bf16, DenseDtype::F16] {
+        let w_f32 = draw(&mut rng, sat_shape.rows * sat_shape.cols, 0.25);
+        let codes = narrow(dtype, &w_f32);
+        let w_ref = widen(dtype, &codes);
+        let w_pad = Padded::new(&rig.ctx, &code_bytes(&codes), 0);
+        let y_pad = Padded::new(&rig.ctx, &sentinel(sat_shape.m * sat_shape.rows * 4), 0);
+        rig.ctx
+            .dense_gemv_fp_wmma(
+                &rig.stream,
+                DenseGemvCall {
+                    shape: sat_shape,
+                    dtype,
+                    w: w_pad.all(),
+                    x: x_sat_pad.all(),
+                    y: y_pad.all(),
+                },
+            )
+            .unwrap();
+        rig.stream.synchronize().expect("sync sat");
+        let y_got = testkit::floats(&y_pad.read(&rig.ctx, "fp_wmma sat output"));
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for t in 0..sat_shape.m {
+            let x_row = &x_sat_clamped[t * sat_shape.cols..(t + 1) * sat_shape.cols];
+            for r in 0..sat_shape.rows {
+                let g = f64::from(y_got[t * sat_shape.rows + r]);
+                assert!(
+                    g.is_finite(),
+                    "fp_wmma {dtype:?} saturation test produced non-finite value at ({t},{r})"
+                );
+                let w_row = &w_ref[r * sat_shape.cols..(r + 1) * sat_shape.cols];
+                let want: f64 = w_row.iter().zip(x_row).map(|(&wv, &xv)| wv * xv).sum();
+                let d = g - want;
+                num += d * d;
+                den += want * want;
+            }
+        }
+        let sat_nmse = num / den;
+        assert!(
+            sat_nmse < 5e-5,
+            "fp_wmma {dtype:?} saturation NMSE {sat_nmse:.3e} >= 5e-5"
+        );
+    }
+
+    // Negative eligibility fallback: ineligible calls stay on SIMT FP32 with no error or latch.
+    let fallbacks = [
+        (DenseGemvShape::packed(15, 32, 32), DenseDtype::Bf16, 0, 0),
+        (DenseGemvShape::packed(16, 32, 24), DenseDtype::Bf16, 0, 0),
+        (
+            DenseGemvShape {
+                m: 16,
+                rows: 32,
+                cols: 32,
+                ld_x: 34,
+                ld_y: 32,
+            },
+            DenseDtype::F16,
+            0,
+            0,
+        ),
+        (DenseGemvShape::packed(16, 32, 32), DenseDtype::Bf16, 2, 0),
+        (DenseGemvShape::packed(16, 32, 32), DenseDtype::F16, 0, 4),
+        (DenseGemvShape::packed(16, 32, 32), DenseDtype::F32, 0, 0),
+    ];
+    for (shape, dtype, w_off, x_off) in fallbacks {
+        let x_host = draw(&mut rng, (shape.m - 1) * shape.ld_x + shape.cols, 0.5);
+        let w_f32 = draw(&mut rng, shape.rows * shape.cols, 0.25);
+        let codes = narrow(dtype, &w_f32);
+        let w_ref = widen(dtype, &codes);
+        let w_pad = Padded::new(&rig.ctx, &code_bytes(&codes), w_off);
+        let x_pad = Padded::new(&rig.ctx, &f32_bytes(&x_host), x_off);
+        let y_pad = Padded::new(
+            &rig.ctx,
+            &sentinel(((shape.m - 1) * shape.ld_y + shape.rows) * 4),
+            0,
+        );
+        rig.ctx
+            .dense_gemv_fp_wmma(
+                &rig.stream,
+                DenseGemvCall {
+                    shape,
+                    dtype,
+                    w: w_pad.all(),
+                    x: x_pad.all(),
+                    y: y_pad.all(),
+                },
+            )
+            .unwrap_or_else(|e| panic!("fallback {dtype:?} {shape:?} failed: {e:?}"));
+        rig.stream.synchronize().expect("sync fallback");
+        rig.ctx.ensure_usable().expect("context stayed usable");
+        let y_got = testkit::floats(&y_pad.read(&rig.ctx, "fp_wmma fallback output"));
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for t in 0..shape.m {
+            let x_row = &x_host[t * shape.ld_x..t * shape.ld_x + shape.cols];
+            for r in 0..shape.rows {
+                let w_row = &w_ref[r * shape.cols..(r + 1) * shape.cols];
+                let want: f64 = w_row
+                    .iter()
+                    .zip(x_row)
+                    .map(|(&wv, &xv)| wv * f64::from(xv))
+                    .sum();
+                let d = f64::from(y_got[t * shape.ld_y + r]) - want;
+                num += d * d;
+                den += want * want;
+            }
+        }
+        let fb_nmse = num / den;
+        assert!(
+            fb_nmse < 1e-10,
+            "fp_wmma fallback {dtype:?} {shape:?} (w_off={w_off}, x_off={x_off}) NMSE {fb_nmse:.3e}"
+        );
+    }
+
+    // Exact route isolation: dense_gemv_exact stays on SIMT FP32 even on FP16-WMMA-eligible shapes.
+    let exact_shape = DenseGemvShape::packed(32, 64, 64);
+    let x_exact = draw(&mut rng, exact_shape.m * exact_shape.cols, 0.5);
+    let w_exact_f32 = draw(&mut rng, exact_shape.rows * exact_shape.cols, 0.25);
+    let codes = narrow(DenseDtype::Bf16, &w_exact_f32);
+    let w_ref = widen(DenseDtype::Bf16, &codes);
+    let x_pad = Padded::new(&rig.ctx, &f32_bytes(&x_exact), 0);
+    let w_pad = Padded::new(&rig.ctx, &code_bytes(&codes), 0);
+    let y_pad = Padded::new(&rig.ctx, &sentinel(exact_shape.m * exact_shape.rows * 4), 0);
+    rig.ctx
+        .dense_gemv_exact(
+            &rig.stream,
+            DenseGemvCall {
+                shape: exact_shape,
+                dtype: DenseDtype::Bf16,
+                w: w_pad.all(),
+                x: x_pad.all(),
+                y: y_pad.all(),
+            },
+        )
+        .unwrap();
+    rig.stream.synchronize().expect("sync exact");
+    let y_got = testkit::floats(&y_pad.read(&rig.ctx, "exact output"));
+    let (mut num, mut den) = (0.0f64, 0.0f64);
+    for t in 0..exact_shape.m {
+        let x_row = &x_exact[t * exact_shape.cols..(t + 1) * exact_shape.cols];
+        for r in 0..exact_shape.rows {
+            let w_row = &w_ref[r * exact_shape.cols..(r + 1) * exact_shape.cols];
+            let want: f64 = w_row
+                .iter()
+                .zip(x_row)
+                .map(|(&wv, &xv)| wv * f64::from(xv))
+                .sum();
+            let d = f64::from(y_got[t * exact_shape.rows + r]) - want;
+            num += d * d;
+            den += want * want;
+        }
+    }
+    let exact_nmse = num / den;
+    assert!(
+        exact_nmse < 1e-10,
+        "dense_gemv_exact NMSE {exact_nmse:.3e} >= 1e-10"
+    );
+}
+
 /// One NVFP4 expert call at the guarded geometry (eight rows, a 2304 x 1152 expert, eight
 /// device picks) with `nvfp4_down_coop` set as asked; the result bytes.
 fn nvfp4_down_coop_call(rig: &Rig, down_coop: bool) -> Vec<u8> {

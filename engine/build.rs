@@ -356,6 +356,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/prefill/gemm_dq_decoders.cuh",
     "src/kernels/cuda/native/prefill/gemm_q.h",
     "src/kernels/cuda/native/prefill/gemm_fp_tc.cuh",
+    "src/kernels/cuda/native/prefill/gemm_fp_wmma.cuh",
     "src/kernels/cuda/native/prefill/gemm_q4k.cuh",
     "src/kernels/cuda/native/prefill/gemm_q_common.cuh",
     "src/kernels/cuda/native/prefill/gemm_q_codebook.cuh",

@@ -15,6 +15,7 @@
 #include "abi.h"
 #include "device.h"
 #include "prefill/gemm_fp_tc.cuh"
+#include "prefill/gemm_fp_wmma.cuh"
 #include "resident/dense_gemv.h"
 #include "resident/gguf_gemv.cuh"
 #include "resident/k4_scales.cuh"
@@ -693,6 +694,16 @@ void launch(const inference_cuda_dense_gemv_args &a, cudaStream_t s, Failure &fa
                                                 a.ld_y, s, &tc_err)) {
                 failure.record(tc_err, INFERENCE_CUDA_STAGE_LAUNCH);
                 return;
+            }
+        }
+        if constexpr (!std::is_same_v<W, float>) {
+            if ((a.flags & INFERENCE_CUDA_DENSE_GEMV_FP_WMMA) != 0) {
+                cudaError_t wmma_err = cudaSuccess;
+                if (gemm_fp_wmma::try_launch_fp_wmma<W>(a.w, a.x, a.y, a.rows, a.cols, a.m,
+                                                        a.ld_x, a.ld_y, s, &wmma_err)) {
+                    failure.record(wmma_err, INFERENCE_CUDA_STAGE_LAUNCH);
+                    return;
+                }
             }
         }
         if (vector && a.m >= 16) {

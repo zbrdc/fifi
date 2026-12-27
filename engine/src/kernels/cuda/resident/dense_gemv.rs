@@ -186,7 +186,7 @@ impl CudaContext {
         self.launch_on(stream, move |stream_raw| dense_gemv_launch(stream_raw, raw))
     }
 
-    /// Projects `call` without TF32 Tensor Core acceleration, keeping the exact SIMT FP32 path
+    /// Projects `call` without Tensor Core acceleration, keeping the exact SIMT FP32 path
     /// for callers on the exact route.
     pub(crate) fn dense_gemv_exact(
         &self,
@@ -196,6 +196,7 @@ impl CudaContext {
         self.ensure_usable()?;
         let mut raw = self.plan_dense_gemv(&call)?;
         raw.fp_tc = false;
+        raw.fp_wmma = false;
         self.launch_on(stream, move |stream_raw| dense_gemv_launch(stream_raw, raw))
     }
 
@@ -209,6 +210,21 @@ impl CudaContext {
         self.ensure_usable()?;
         let mut raw = self.plan_dense_gemv(&call)?;
         raw.fp_tc = true;
+        raw.fp_wmma = false;
+        self.launch_on(stream, move |stream_raw| dense_gemv_launch(stream_raw, raw))
+    }
+
+    /// Direct opt-in WMMA FP16-to-FP32 launch for unit tests without global env mutation.
+    #[cfg(test)]
+    pub(crate) fn dense_gemv_fp_wmma(
+        &self,
+        stream: &DeviceStream,
+        call: DenseGemvCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let mut raw = self.plan_dense_gemv(&call)?;
+        raw.fp_tc = false;
+        raw.fp_wmma = true;
         self.launch_on(stream, move |stream_raw| dense_gemv_launch(stream_raw, raw))
     }
 
@@ -455,6 +471,10 @@ impl CudaContext {
             )
             && self.is_ampere().unwrap_or(false)
             && fp_tc_enabled();
+        let fp_wmma = !fp_tc
+            && call.shape.m >= 16
+            && matches!(call.dtype, DenseDtype::Bf16 | DenseDtype::F16)
+            && fp_wmma_enabled(self);
         Ok(DenseGemvRaw {
             dims: call.shape.dims(),
             dtype: call.dtype,
@@ -464,6 +484,7 @@ impl CudaContext {
             weight_visit: self.dense_group_policy().weight_visit,
             decode_split: self.dense_group_policy().decode_split,
             fp_tc,
+            fp_wmma,
         })
     }
 }
@@ -474,6 +495,21 @@ impl CudaContext {
 /// to SIMT FP32).
 pub(crate) fn fp_tc_enabled() -> bool {
     crate::env_switch::env_allows_default_on("FIFI_CUDA_GEMM_FP_TC")
+}
+
+/// Capability-scoped opt-in policy for pre-Ampere (`sm_70`/`sm_72`/`sm_75`) WMMA FP16-to-FP32
+/// prefill GEMM (`BF16`/`F16` weights, `m >= 16`). Default off until qualified.
+pub(crate) fn fp_wmma_enabled_for(cc: (u32, u32), env: Option<&std::ffi::OsStr>) -> bool {
+    cc.0 == 7 && crate::env_switch::eval_scoped_switch("FIFI_CUDA_GEMM_FP_WMMA", env, false)
+}
+
+/// Reports whether `ctx` enables pre-Ampere WMMA FP16-to-FP32 prefill GEMM.
+pub(crate) fn fp_wmma_enabled(ctx: &CudaContext) -> bool {
+    let Ok(attrs) = ctx.device_attributes_cached() else {
+        return false;
+    };
+    let env = std::env::var_os("FIFI_CUDA_GEMM_FP_WMMA");
+    fp_wmma_enabled_for(attrs.compute_capability, env.as_deref())
 }
 
 mod moe;
@@ -763,6 +799,46 @@ mod group_tests {
             assert!(
                 !crate::env_switch::env_allows_value(rollback),
                 "expected {rollback:?} to roll back FIFI_CUDA_GEMM_FP_TC to SIMT FP32"
+            );
+        }
+    }
+
+    #[test]
+    fn fp_wmma_switch_is_opt_in_and_scoped_to_sm7x() {
+        use std::ffi::OsStr;
+        #[cfg(unix)]
+        let non_utf8: Option<&OsStr> = {
+            use std::os::unix::ffi::OsStrExt;
+            Some(OsStr::from_bytes(b"\xff"))
+        };
+        #[cfg(not(unix))]
+        let non_utf8: Option<&OsStr> = None;
+
+        for cc in [(7, 0), (7, 2), (7, 5)] {
+            for off in [
+                None,
+                Some(OsStr::new("0")),
+                Some(OsStr::new("false")),
+                Some(OsStr::new("off")),
+                Some(OsStr::new("invalid")),
+                non_utf8,
+            ] {
+                assert!(
+                    !fp_wmma_enabled_for(cc, off),
+                    "expected {off:?} to keep FIFI_CUDA_GEMM_FP_WMMA off on {cc:?}"
+                );
+            }
+            for on in ["1", "true", "on", " TRUE "] {
+                assert!(
+                    fp_wmma_enabled_for(cc, Some(OsStr::new(on))),
+                    "expected {on:?} to enable FIFI_CUDA_GEMM_FP_WMMA on {cc:?}"
+                );
+            }
+        }
+        for cc in [(6, 1), (8, 0), (8, 6), (8, 9), (9, 0)] {
+            assert!(
+                !fp_wmma_enabled_for(cc, Some(OsStr::new("1"))),
+                "expected FIFI_CUDA_GEMM_FP_WMMA to stay off outside sm_7x on {cc:?}"
             );
         }
     }

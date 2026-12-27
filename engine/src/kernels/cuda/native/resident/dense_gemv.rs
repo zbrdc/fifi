@@ -110,10 +110,14 @@ struct DenseGemvArgsRaw {
 const DECODE_SPLIT: c_int = 1;
 /// `INFERENCE_CUDA_DENSE_GEMV_FP_TC` in dense_gemv.h.
 const FP_TC: c_int = 2;
+/// `INFERENCE_CUDA_DENSE_GEMV_FP_WMMA` in dense_gemv.h.
+const FP_WMMA: c_int = 8;
 
 /// The native flag bits of a call.
 fn flags(call: &DenseGemvRaw<'_>) -> c_int {
-    (if call.decode_split { DECODE_SPLIT } else { 0 }) | (if call.fp_tc { FP_TC } else { 0 })
+    (if call.decode_split { DECODE_SPLIT } else { 0 })
+        | (if call.fp_tc { FP_TC } else { 0 })
+        | (if call.fp_wmma { FP_WMMA } else { 0 })
 }
 
 const _: () = assert!(
@@ -235,6 +239,8 @@ pub(in crate::kernels::cuda) struct DenseGemvRaw<'a> {
     pub(in crate::kernels::cuda) decode_split: bool,
     /// Ampere TF32 Tensor Core prefill GEMM (default on; `FIFI_CUDA_GEMM_FP_TC=0` rolls back).
     pub(in crate::kernels::cuda) fp_tc: bool,
+    /// Pre-Ampere (`sm_70`..`sm_75`) WMMA FP16->FP32 prefill GEMM (`FIFI_CUDA_GEMM_FP_WMMA=1`).
+    pub(in crate::kernels::cuda) fp_wmma: bool,
 }
 
 /// Bytes each range of a launch must hold.
