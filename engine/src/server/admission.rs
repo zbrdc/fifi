@@ -1472,6 +1472,23 @@ fn plan_nemotron35_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, 
 }
 
 fn plan_nemotron_h_moe_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String> {
+    let host_spill = resolve_host_expert_bytes_override(&["FIFI_HOST_EXPERT_BYTES"], |var| {
+        std::env::var_os(var)
+    })
+    .map_err(|e| map_eng_err(engine, e))?
+    .0;
+    plan_nemotron_h_moe_demand_with(
+        engine,
+        cfg!(all(feature = "native-cuda", target_os = "linux")),
+        host_spill,
+    )
+}
+
+fn plan_nemotron_h_moe_demand_with(
+    engine: &EngineConfig,
+    cuda_route: bool,
+    host_spill: Option<u64>,
+) -> Result<RuntimeMemoryDemand, String> {
     let gguf_path = nemotron_h_moe::weights::select_gguf(&engine.model_dir)
         .map_err(|e| map_eng_err(engine, e))?;
     let header =
@@ -1482,24 +1499,66 @@ fn plan_nemotron_h_moe_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDema
     let file_bytes = std::fs::metadata(&gguf_path)
         .map(|m| m.len())
         .map_err(|e| refuse_plan(engine, format!("stat {}: {e}", gguf_path.display())))?;
-    let ctx = engine.context_limit.unwrap_or(INITIAL_CELLS as u32);
+    let ctx = engine
+        .context_limit
+        .unwrap_or(INITIAL_CELLS as u32)
+        .min(spec.context_length);
     let state_bytes = spec
         .canonical_state_layout(ctx)
         .and_then(|l| l.standalone_bytes())
         .map_err(|e| map_eng_err(engine, e))?;
+
+    let (
+        weights_device_bytes,
+        expansion_and_repack_bytes,
+        inference_state_bytes,
+        workspace_and_peak_bytes,
+        persistent_and_staging_bytes,
+        host_pinned_and_staging_bytes,
+        host_persistent_bytes,
+    ) = if cuda_route {
+        // Matches nemotron_h_moe::serve::start_cuda_engine (token_embd stays in embed reserve).
+        let (dense_bytes, expert_bytes, expansion_bytes, _, _) =
+            account_gguf_split_tensors(&header, None, &["token_embd.weight"], true)
+                .map_err(|e| map_eng_err(engine, e))?;
+        let kept_experts = match host_spill {
+            Some(spill) => expert_bytes.saturating_sub(spill),
+            None => expert_bytes,
+        };
+        let spilled_experts = expert_bytes.saturating_sub(kept_experts);
+        (
+            dense_bytes.saturating_add(kept_experts),
+            expansion_bytes,
+            state_bytes,
+            embed_table_keep_free_bytes(&header),
+            DEVICE.load_unplanned,
+            spilled_experts.saturating_add(file_bytes.min(DEVICE.part_charge)),
+            spilled_experts,
+        )
+    } else {
+        (
+            0,
+            0,
+            0,
+            0,
+            0,
+            state_bytes,
+            file_bytes.saturating_add(state_bytes),
+        )
+    };
 
     Ok(RuntimeMemoryDemand {
         family: engine.family.clone(),
         referenced_files: vec![gguf_path],
         unique_file_bytes: file_bytes,
         deduplicated_links: 0,
-        weights_device_bytes: 0,
-        expansion_and_repack_bytes: 0,
-        inference_state_bytes: 0,
-        workspace_and_peak_bytes: 0,
-        persistent_and_staging_bytes: 0,
-        host_pinned_and_staging_bytes: state_bytes,
-        host_persistent_bytes: file_bytes.saturating_add(state_bytes),
+        weights_device_bytes,
+        expansion_and_repack_bytes,
+        inference_state_bytes,
+        workspace_and_peak_bytes,
+        persistent_and_staging_bytes,
+        host_pinned_and_staging_bytes,
+        host_persistent_bytes,
         headroom_bytes: DEVICE.load_headroom,
     })
 }
@@ -4240,5 +4299,46 @@ mod tests {
             assert!(demand.weights_device_bytes > 0);
             assert!(demand.inference_state_bytes > 0);
         }
+    }
+
+    #[test]
+    fn nemotron_h_moe_demand_accounts_cuda_weights_state_spill_and_cpu_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("nemotron_h_moe.gguf");
+        nemotron_h_moe::step::tests::write_tiny_gguf_with_ctx(&gguf, -0.5, 64);
+
+        let mut engine = test_engine("nemotron", nemotron_h_moe::FAMILY, dir.path().to_path_buf());
+        engine.context_limit = Some(32);
+
+        let cuda = plan_nemotron_h_moe_demand_with(&engine, true, None).expect("cuda demand");
+        assert!(cuda.weights_device_bytes > 0);
+        assert!(cuda.inference_state_bytes > 0);
+        assert!(cuda.workspace_and_peak_bytes > 0);
+        assert_eq!(cuda.persistent_and_staging_bytes, DEVICE.load_unplanned);
+        assert_eq!(cuda.host_persistent_bytes, 0);
+
+        // Explicit host expert spill shifts routed bytes from device to host accounting.
+        let spill = 4096u64;
+        let spilled =
+            plan_nemotron_h_moe_demand_with(&engine, true, Some(spill)).expect("spilled demand");
+        assert_eq!(
+            spilled
+                .weights_device_bytes
+                .saturating_add(spilled.host_persistent_bytes),
+            cuda.weights_device_bytes
+        );
+        assert_eq!(spilled.host_persistent_bytes, spill);
+        assert_eq!(
+            spilled.host_pinned_and_staging_bytes,
+            cuda.host_pinned_and_staging_bytes.saturating_add(spill)
+        );
+
+        let cpu = plan_nemotron_h_moe_demand_with(&engine, false, None).expect("cpu demand");
+        assert_eq!(cpu.weights_device_bytes, 0);
+        assert_eq!(cpu.expansion_and_repack_bytes, 0);
+        assert_eq!(cpu.inference_state_bytes, 0);
+        assert_eq!(cpu.workspace_and_peak_bytes, 0);
+        assert_eq!(cpu.persistent_and_staging_bytes, 0);
+        assert!(cpu.host_persistent_bytes >= cpu.unique_file_bytes);
     }
 }

@@ -228,12 +228,23 @@ pub(crate) struct Step {
 
 impl Step {
     pub(crate) fn open(weights: Weights, capacity: usize) -> Result<Self, EngError> {
+        Self::open_with_ledger(
+            weights,
+            capacity,
+            crate::family::mem::resource_ledger::ResourceLedger::host_arc(),
+        )
+    }
+
+    pub(crate) fn open_with_ledger(
+        weights: Weights,
+        capacity: usize,
+        ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) -> Result<Self, EngError> {
         let layout = weights.spec().canonical_state_layout(
             u32::try_from(capacity).map_err(|_| err("context capacity overflow"))?,
         )?;
         let kept_bytes = layout.standalone_bytes()?;
-        let ledger = crate::family::mem::resource_ledger::ResourceLedger::host_arc();
-        let domain = crate::family::mem::resource_ledger::PhysicalMemoryDomain::HostRam;
+        let domain = ledger.canonical_host_domain();
         let kv_state = crate::family::step::host_state::HostStepState::try_new_with_ledger(
             layout.clone(),
             &ledger,
@@ -859,7 +870,7 @@ pub(super) mod tests {
         b
     }
 
-    pub(in super::super) fn write_tiny_gguf_with_ctx(
+    pub(crate) fn write_tiny_gguf_with_ctx(
         path: &std::path::Path,
         ssm_a_val: f32,
         context_length: u32,
@@ -1132,20 +1143,56 @@ pub(super) mod tests {
 
     #[test]
     fn resource_ledger_tracks_state_expert_staging_and_workspace() {
-        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+        use crate::family::mem::resource_ledger::ResourceCategory;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.gguf");
         write_tiny_gguf(&path, -0.5);
 
         let weights = Weights::open(&path).unwrap();
         let step = Step::open(weights, 16).unwrap();
-        let snap = step.resource_ledger_arc().snapshot();
-        let dom = PhysicalMemoryDomain::HostRam.index();
+        let ledger = step.resource_ledger_arc();
+        let snap = ledger.snapshot();
+        let dom = ledger.canonical_host_domain().index();
 
         assert!(snap.categories[dom][ResourceCategory::RecurrentState.index()].backed_bytes > 0);
         assert!(snap.categories[dom][ResourceCategory::StagingBuffers.index()].backed_bytes > 0);
         assert!(
             snap.categories[dom][ResourceCategory::ExecutionWorkspace.index()].backed_bytes > 0
         );
+    }
+
+    #[test]
+    fn resource_ledger_opens_cleanly_on_unified_topology() {
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unified_ledger.gguf");
+        write_tiny_gguf(&path, -0.5);
+
+        let ledger = std::sync::Arc::new(ResourceLedger::unified(256 << 20, Some(128 << 20)));
+        let weights = Weights::open(&path).unwrap();
+        let step = Step::open_with_ledger(weights, 16, std::sync::Arc::clone(&ledger)).unwrap();
+        let snap = step.resource_ledger_arc().snapshot();
+        let uma = PhysicalMemoryDomain::UnifiedMemory.index();
+        let host = PhysicalMemoryDomain::HostRam.index();
+
+        assert!(snap.categories[uma][ResourceCategory::RecurrentState.index()].backed_bytes > 0);
+        assert!(snap.categories[uma][ResourceCategory::StagingBuffers.index()].backed_bytes > 0);
+        assert!(
+            snap.categories[uma][ResourceCategory::ExecutionWorkspace.index()].backed_bytes > 0
+        );
+        assert_eq!(snap.domain(PhysicalMemoryDomain::HostRam).backed_bytes, 0);
+        assert_eq!(
+            snap.categories[host][ResourceCategory::RecurrentState.index()].backed_bytes,
+            0
+        );
+
+        let tight = std::sync::Arc::new(ResourceLedger::unified(1, Some(1)));
+        let weights_tight = Weights::open(&path).unwrap();
+        assert!(matches!(
+            Step::open_with_ledger(weights_tight, 16, tight),
+            Err(EngError::MemoryPlan(_))
+        ));
     }
 }
