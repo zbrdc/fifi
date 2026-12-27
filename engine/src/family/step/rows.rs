@@ -1256,6 +1256,97 @@ pub(crate) const VERIFY_WINDOW_ROWS: usize = EXACT_BATCH_ROWS;
 /// The most rows the CUDA dense matvec takes, including strided destinations.
 #[cfg(feature = "native-cuda")]
 pub(crate) const MATVEC_ROWS: usize = EXACT_BATCH_ROWS;
+/// Environment switch selecting the minimum row count for CUDA `gemm_q` below `MATVEC_ROWS`.
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(dead_code, reason = "CUDA crossover switch validated by host tests")
+)]
+pub(crate) const GEMM_Q_MIN_ROWS_ENV: &str = "FIFI_CUDA_GEMM_Q_MIN_ROWS";
+/// Lowest allowed `gemm_q` crossover row count.
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(dead_code, reason = "CUDA crossover bound validated by host tests")
+)]
+pub(crate) const GEMM_Q_MIN_ROWS_FLOOR: usize = 2;
+/// Default `gemm_q` crossover row count (above `EXACT_BATCH_ROWS` while experimental).
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(dead_code, reason = "CUDA crossover default validated by host tests")
+)]
+pub(crate) const GEMM_Q_MIN_ROWS_DEFAULT: usize = super::EXACT_BATCH_ROWS + 1;
+
+/// Parse `FIFI_CUDA_GEMM_Q_MIN_ROWS` with tri-state fallback to `qualified_default`.
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(dead_code, reason = "CUDA crossover parser validated by host tests")
+)]
+pub(crate) fn parse_gemm_q_min_rows(
+    raw: Option<&str>,
+    qualified_default: usize,
+) -> Result<usize, String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(qualified_default);
+    };
+    if text.eq_ignore_ascii_case("0")
+        || text.eq_ignore_ascii_case("off")
+        || text.eq_ignore_ascii_case("false")
+    {
+        return Ok(GEMM_Q_MIN_ROWS_DEFAULT);
+    }
+    let parsed = text.parse::<usize>().map_err(|_| {
+        format!(
+            "{GEMM_Q_MIN_ROWS_ENV} expects {GEMM_Q_MIN_ROWS_FLOOR}..={GEMM_Q_MIN_ROWS_DEFAULT} or 0, got {text:?}"
+        )
+    })?;
+    if !(GEMM_Q_MIN_ROWS_FLOOR..=GEMM_Q_MIN_ROWS_DEFAULT).contains(&parsed) {
+        return Err(format!(
+            "{GEMM_Q_MIN_ROWS_ENV} expects {GEMM_Q_MIN_ROWS_FLOOR}..={GEMM_Q_MIN_ROWS_DEFAULT} or 0, got {parsed}"
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Resolve `FIFI_CUDA_GEMM_Q_MIN_ROWS`, failing closed to `GEMM_Q_MIN_ROWS_DEFAULT`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "pure fail-closed resolver exercised by host tests"
+    )
+)]
+pub(crate) fn resolve_gemm_q_min_rows(raw: Option<&str>, qualified_default: usize) -> usize {
+    parse_gemm_q_min_rows(raw, qualified_default).unwrap_or(GEMM_Q_MIN_ROWS_DEFAULT)
+}
+
+/// Decide whether a non-exact dense projection uses `gemm_q` below `matvec_rows`.
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(dead_code, reason = "CUDA crossover gate validated by host tests")
+)]
+pub(crate) fn admits_gemm_q_below_matvec(
+    n: usize,
+    min_rows: usize,
+    matvec_rows: usize,
+    gemm_q_capable: bool,
+    scratch_fits: bool,
+) -> bool {
+    gemm_q_capable && scratch_fits && n >= min_rows && n <= matvec_rows
+}
+
+#[cfg(feature = "native-cuda")]
+fn gemm_q_min_rows() -> usize {
+    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let raw = std::env::var(GEMM_Q_MIN_ROWS_ENV).ok();
+        match parse_gemm_q_min_rows(raw.as_deref(), GEMM_Q_MIN_ROWS_DEFAULT) {
+            Ok(v) => v,
+            Err(msg) => {
+                eprintln!("fifi: {msg}; falling back to {GEMM_Q_MIN_ROWS_DEFAULT}");
+                GEMM_Q_MIN_ROWS_DEFAULT
+            }
+        }
+    })
+}
 
 /// Width from which a row's norm takes the wide block, and the most rows of a chunk that do: a
 /// few rows then norm with the bits of a one-row step, and faster than in the narrow block.
@@ -5818,11 +5909,33 @@ impl StepIo<'_, Cuda> {
         self.ctx.block_op(self.stream, op)
     }
 
-    fn batched(&self, weight: &NativeWeight, n: usize) -> Option<gemm_q::DenseProduct> {
-        if n <= MATVEC_ROWS {
-            return None;
+    fn has_gemm_q_scratch(&self, k: usize, n: usize) -> bool {
+        gemm_q_act_bytes(k, n).is_ok_and(|need| self.product_q8.bytes() >= need)
+            && self
+                .ctx
+                .gemm_q_fixup_bytes()
+                .is_ok_and(|need| self.fixup.bytes() >= need)
+    }
+
+    fn batched_with_min_rows(
+        &self,
+        weight: &NativeWeight,
+        n: usize,
+        min_rows: usize,
+    ) -> Option<gemm_q::DenseProduct> {
+        if n > MATVEC_ROWS {
+            return gemm_q::dense_product(self.ctx, weight);
         }
-        gemm_q::dense_product(self.ctx, weight)
+        let capable = gemm_q::dense_gemm_q_serves(self.ctx, weight);
+        let fits = self.has_gemm_q_scratch(weight.k(), n);
+        if admits_gemm_q_below_matvec(n, min_rows, MATVEC_ROWS, capable, fits) {
+            return Some(gemm_q::DenseProduct::GemmQ);
+        }
+        None
+    }
+
+    fn batched(&self, weight: &NativeWeight, n: usize) -> Option<gemm_q::DenseProduct> {
+        self.batched_with_min_rows(weight, n, gemm_q_min_rows())
     }
 
     /// [`Self::project_into`] through the matvec for rows that land apart. The matvec writes its
@@ -9368,6 +9481,44 @@ mod metal_gdn_tests {
                 (got - want_f32).abs() <= 1e-4 * want_f32.abs().max(1.0),
                 "state idx={idx}: got={got} want={want_f32}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod gemm_q_min_rows_tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_resolve_respect_tri_state_rollback_and_bounds() {
+        assert_eq!(parse_gemm_q_min_rows(None, 9), Ok(9));
+        assert_eq!(parse_gemm_q_min_rows(Some(""), 4), Ok(4));
+        assert_eq!(parse_gemm_q_min_rows(Some("   "), 4), Ok(4));
+        for rollback in ["0", "off", "OFF", "false", "False"] {
+            assert_eq!(parse_gemm_q_min_rows(Some(rollback), 4), Ok(9));
+        }
+        for valid in 2..=9 {
+            let text = format!(" {valid} ");
+            assert_eq!(parse_gemm_q_min_rows(Some(&text), 9), Ok(valid));
+        }
+        for bad in ["1", "10", "-1", "abc"] {
+            assert!(parse_gemm_q_min_rows(Some(bad), 4).is_err(), "{bad:?}");
+            assert_eq!(resolve_gemm_q_min_rows(Some(bad), 4), 9);
+        }
+    }
+
+    #[test]
+    fn admits_gemm_q_below_matvec_checks_capabilities_and_range() {
+        for n in 0..=10 {
+            let want_min4 = (4..=8).contains(&n);
+            assert_eq!(
+                admits_gemm_q_below_matvec(n, 4, 8, true, true),
+                want_min4,
+                "n={n}"
+            );
+            assert!(!admits_gemm_q_below_matvec(n, 9, 8, true, true));
+            assert!(!admits_gemm_q_below_matvec(n, 4, 8, false, true));
+            assert!(!admits_gemm_q_below_matvec(n, 4, 8, true, false));
         }
     }
 }
