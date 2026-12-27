@@ -890,11 +890,11 @@ mod cuda_compact_decode_tests {
         kv_str(&mut metadata, "general.architecture", "nemochonk");
         kv_u32(&mut metadata, "nemochonk.block_count", 2);
         kv_u32(&mut metadata, "nemochonk.context_length", 8);
-        kv_u32(&mut metadata, "nemochonk.embedding_length", 32);
+        kv_u32(&mut metadata, "nemochonk.embedding_length", 64);
         kv_u32(&mut metadata, "nemochonk.vocab_size", 32);
         kv_u32(&mut metadata, "nemochonk.attention.head_count", 4);
-        kv_u32(&mut metadata, "nemochonk.attention.key_length", 8);
-        kv_u32(&mut metadata, "nemochonk.attention.value_length", 8);
+        kv_u32(&mut metadata, "nemochonk.attention.key_length", 16);
+        kv_u32(&mut metadata, "nemochonk.attention.value_length", 16);
         kv_f32(
             &mut metadata,
             "nemochonk.attention.layer_norm_rms_epsilon",
@@ -915,19 +915,19 @@ mod cuda_compact_decode_tests {
         kv_bool(&mut metadata, "nemochonk.expert_weights_norm", true);
         kv_u32(&mut metadata, "nemochonk.expert_gating_func", 2);
         kv_str(&mut metadata, "nemochonk.router_bias_space", "score");
-        kv_u32(&mut metadata, "nemochonk.moe_latent_size", 32);
+        kv_u32(&mut metadata, "nemochonk.moe_latent_size", 64);
         kv_u32(&mut metadata, "nemochonk.ssm.group_count", 2);
-        kv_u32(&mut metadata, "nemochonk.ssm.state_size", 16);
+        kv_u32(&mut metadata, "nemochonk.ssm.state_size", 32);
         kv_u32(&mut metadata, "nemochonk.ssm.time_step_rank", 2);
-        kv_u32(&mut metadata, "nemochonk.ssm.inner_size", 32);
+        kv_u32(&mut metadata, "nemochonk.ssm.inner_size", 64);
         kv_u32(&mut metadata, "nemochonk.ssm.conv_kernel", 4);
         kv_u32(&mut metadata, "nemochonk.hyper_connection.count", 3);
         kv_f32(&mut metadata, "nemochonk.rope.freq_base", 10_000.0);
-        kv_i32s(&mut metadata, "nemochonk.feed_forward_length", &[0, 32]);
+        kv_i32s(&mut metadata, "nemochonk.feed_forward_length", &[0, 64]);
         kv_i32s(
             &mut metadata,
             "nemochonk.expert_feed_forward_length",
-            &[32, 0],
+            &[64, 0],
         );
         kv_i32s(&mut metadata, "nemochonk.attention.head_count_kv", &[1, 0]);
         metadata
@@ -935,44 +935,44 @@ mod cuda_compact_decode_tests {
 
     fn cuda_tensors() -> Vec<Tensor> {
         let mut tensors = vec![
-            q8_matrix("token_embd.weight", 32, 32, 1, 0.2),
-            q8_matrix("output.weight", 32, 32, 2, 0.2),
-            norm("output_norm.weight", 32, 3),
+            q8_matrix("token_embd.weight", 32, 64, 1, 0.2),
+            q8_matrix("output.weight", 32, 64, 2, 0.2),
+            norm("output_norm.weight", 64, 3),
             f32_tensor("hc_head_read.weight", &[3], &[0.5, 0.3, 0.2]),
         ];
         // Block 0: sparse MQA + DSA indexer + latent MoE.
-        tensors.push(norm("blk.0.attn_norm.weight", 32, 4));
+        tensors.push(norm("blk.0.attn_norm.weight", 64, 4));
         connection(&mut tensors, "blk.0", 8);
-        tensors.push(q8_matrix("blk.0.attn_q.weight", 32, 32, 5, 0.08));
-        tensors.push(q8_matrix("blk.0.attn_k.weight", 8, 32, 6, 0.08));
-        tensors.push(q8_matrix("blk.0.attn_v.weight", 8, 32, 7, 0.08));
-        tensors.push(q8_matrix("blk.0.attn_output.weight", 32, 32, 8, 0.08));
-        tensors.push(q8_matrix("blk.0.indexer.attn_k.weight", 8, 32, 9, 0.08));
-        tensors.push(q8_matrix("blk.0.indexer.attn_q_b.weight", 16, 32, 10, 0.08));
-        tensors.push(q8_matrix("blk.0.indexer.proj.weight", 2, 32, 11, 0.08));
-        tensors.push(norm("blk.0.indexer.q_norm.weight", 32, 12));
-        tensors.push(vector("blk.0.indexer.q_norm.bias", 32, 13, 0.02, 0.0));
+        tensors.push(q8_matrix("blk.0.attn_q.weight", 64, 64, 5, 0.08));
+        tensors.push(q8_matrix("blk.0.attn_k.weight", 16, 64, 6, 0.08));
+        tensors.push(q8_matrix("blk.0.attn_v.weight", 16, 64, 7, 0.08));
+        tensors.push(q8_matrix("blk.0.attn_output.weight", 64, 64, 8, 0.08));
+        tensors.push(q8_matrix("blk.0.indexer.attn_k.weight", 8, 64, 9, 0.08));
+        tensors.push(q8_matrix("blk.0.indexer.attn_q_b.weight", 16, 64, 10, 0.08));
+        tensors.push(q8_matrix("blk.0.indexer.proj.weight", 2, 64, 11, 0.08));
+        tensors.push(norm("blk.0.indexer.q_norm.weight", 64, 12));
+        tensors.push(vector("blk.0.indexer.q_norm.bias", 64, 13, 0.02, 0.0));
         tensors.push(norm("blk.0.indexer.k_norm.weight", 8, 14));
         tensors.push(vector("blk.0.indexer.k_norm.bias", 8, 15, 0.02, 0.0));
-        tensors.push(norm("blk.0.ffn_norm.weight", 32, 16));
-        tensors.push(norm("blk.0.ffn_pre_exp_norm.weight", 32, 17));
+        tensors.push(norm("blk.0.ffn_norm.weight", 64, 16));
+        tensors.push(norm("blk.0.ffn_pre_exp_norm.weight", 64, 17));
         tensors.push(f32_tensor(
             "blk.0.hc_moe_read.weight",
             &[3],
             &[0.35, 0.35, 0.3],
         ));
-        tensors.push(matrix("blk.0.ffn_gate_inp.weight", 4, 32, 18, 0.08));
+        tensors.push(matrix("blk.0.ffn_gate_inp.weight", 4, 64, 18, 0.08));
         tensors.push(vector("blk.0.exp_probs_b.bias", 4, 19, 0.02, 0.0));
-        tensors.push(q8_matrix("blk.0.ffn_latent_down.weight", 32, 32, 20, 0.05));
-        tensors.push(q8_matrix("blk.0.ffn_latent_up.weight", 32, 32, 21, 0.05));
-        tensors.push(norm("blk.0.ffn_routed_norm.weight", 32, 22));
-        tensors.push(q8_matrix("blk.0.ffn_up_shexp.weight", 32, 32, 23, 0.05));
-        tensors.push(q8_matrix("blk.0.ffn_down_shexp.weight", 32, 32, 24, 0.05));
+        tensors.push(q8_matrix("blk.0.ffn_latent_down.weight", 64, 64, 20, 0.05));
+        tensors.push(q8_matrix("blk.0.ffn_latent_up.weight", 64, 64, 21, 0.05));
+        tensors.push(norm("blk.0.ffn_routed_norm.weight", 64, 22));
+        tensors.push(q8_matrix("blk.0.ffn_up_shexp.weight", 64, 64, 23, 0.05));
+        tensors.push(q8_matrix("blk.0.ffn_down_shexp.weight", 64, 64, 24, 0.05));
         tensors.push(mxfp4_stack(
             "blk.0.ffn_up_exps.weight",
             4,
-            32,
-            32,
+            64,
+            64,
             |expert, _row, col| match expert {
                 1 => 2,
                 2 => 9,
@@ -983,8 +983,8 @@ mod cuda_compact_decode_tests {
         tensors.push(mxfp4_stack(
             "blk.0.ffn_down_exps.weight",
             4,
-            32,
-            32,
+            64,
+            64,
             |expert, row, col| {
                 if (expert + row + col) % 5 == 0 {
                     2
@@ -996,26 +996,26 @@ mod cuda_compact_decode_tests {
             },
         ));
         // Block 1: GDP + dense clamped-relu2 FFN.
-        tensors.push(norm("blk.1.attn_norm.weight", 32, 25));
+        tensors.push(norm("blk.1.attn_norm.weight", 64, 25));
         connection(&mut tensors, "blk.1", 8);
-        tensors.push(q8_matrix("blk.1.attn_q.weight", 32, 32, 26, 0.06));
-        tensors.push(q8_matrix("blk.1.attn_k.weight", 96, 32, 27, 0.06));
-        tensors.push(q8_matrix("blk.1.attn_v.weight", 96, 32, 28, 0.06));
-        tensors.push(q8_matrix("blk.1.attn_output.weight", 32, 32, 29, 0.06));
-        tensors.push(q8_matrix("blk.1.attn_gate.weight", 32, 32, 30, 0.06));
-        tensors.push(q8_matrix("blk.1.ssm_alpha.weight", 2, 32, 31, 0.05));
-        tensors.push(q8_matrix("blk.1.ssm_beta.weight", 6, 32, 32, 0.05));
+        tensors.push(q8_matrix("blk.1.attn_q.weight", 64, 64, 26, 0.06));
+        tensors.push(q8_matrix("blk.1.attn_k.weight", 192, 64, 27, 0.06));
+        tensors.push(q8_matrix("blk.1.attn_v.weight", 192, 64, 28, 0.06));
+        tensors.push(q8_matrix("blk.1.attn_output.weight", 64, 64, 29, 0.06));
+        tensors.push(q8_matrix("blk.1.attn_gate.weight", 64, 64, 30, 0.06));
+        tensors.push(q8_matrix("blk.1.ssm_alpha.weight", 2, 64, 31, 0.05));
+        tensors.push(q8_matrix("blk.1.ssm_beta.weight", 6, 64, 32, 0.05));
         tensors.push(f32_tensor("blk.1.ssm_a.weight", &[2], &[-0.6, -0.8]));
         tensors.push(f32_tensor("blk.1.ssm_dt.bias", &[2], &[0.1, -0.1]));
-        tensors.push(norm("blk.1.ssm_norm.weight", 32, 33));
+        tensors.push(norm("blk.1.ssm_norm.weight", 64, 33));
         tensors.push(f32_tensor(
             "blk.1.ssm_conv1d.weight",
-            &[4, 224],
-            &values(34, 4 * 224, 0.03, 0.0),
+            &[4, 448],
+            &values(34, 4 * 448, 0.03, 0.0),
         ));
-        tensors.push(norm("blk.1.ffn_norm.weight", 32, 35));
-        tensors.push(q8_matrix("blk.1.ffn_up.weight", 32, 32, 36, 0.05));
-        tensors.push(q8_matrix("blk.1.ffn_down.weight", 32, 32, 37, 0.05));
+        tensors.push(norm("blk.1.ffn_norm.weight", 64, 35));
+        tensors.push(q8_matrix("blk.1.ffn_up.weight", 64, 64, 36, 0.05));
+        tensors.push(q8_matrix("blk.1.ffn_down.weight", 64, 64, 37, 0.05));
         tensors
     }
 
