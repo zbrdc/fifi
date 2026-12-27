@@ -1674,7 +1674,7 @@ fn gguf_matvec_mxfp4_e2m1_lut_subnormal_scales_and_refusals() {
         .collect();
     let max_w_buf = ctx.upload(&max_w).unwrap();
     let tiny_x_buf = upload_f32s(&ctx, &tiny_x);
-    let max_y_buf = upload_f32s(&ctx, &vec![-55.0f32; 2]);
+    let max_y_buf = upload_f32s(&ctx, &[-55.0f32; 2]);
     let mut f = ctx.frame();
     f.gguf_matvec_mode(
         GgufMatvecCall {
