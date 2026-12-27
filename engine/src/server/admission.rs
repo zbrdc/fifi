@@ -1905,6 +1905,13 @@ fn plan_minicpm5_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, St
     plan_minicpm5_from_parts(engine, model.header(), model.spec(), resolved)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NemoCudaHost {
+    Off,
+    Discrete,
+    Unified,
+}
+
 fn nemochonk_cuda_enabled() -> bool {
     nemochonk::serve::cuda_enabled_for_gguf()
 }
@@ -1913,17 +1920,24 @@ fn plan_nemochonk_demand(
     engine: &EngineConfig,
     budget: PhysicalAdmissionBudget,
 ) -> Result<RuntimeMemoryDemand, String> {
-    plan_nemochonk_demand_with_cuda(engine, budget, nemochonk_cuda_enabled())
+    let cuda_host = if !nemochonk_cuda_enabled() {
+        NemoCudaHost::Off
+    } else if crate::family::mem::is_integrated_uma_host() {
+        NemoCudaHost::Unified
+    } else {
+        NemoCudaHost::Discrete
+    };
+    plan_nemochonk_demand_with_cuda(engine, budget, cuda_host)
 }
 
 fn plan_nemochonk_demand_with_cuda(
     engine: &EngineConfig,
     budget: PhysicalAdmissionBudget,
-    cuda_enabled: bool,
+    cuda_host: NemoCudaHost,
 ) -> Result<RuntimeMemoryDemand, String> {
     match nemochonk::serve::select_backend(&engine.model_dir).map_err(|e| map_eng_err(engine, e))? {
         nemochonk::serve::Backend::Gguf(path) => {
-            plan_nemochonk_gguf_demand(engine, &path, budget, cuda_enabled)
+            plan_nemochonk_gguf_demand(engine, &path, budget, cuda_host)
         }
         nemochonk::serve::Backend::Checkpoint(directory) => {
             plan_nemochonk_checkpoint_demand_at(engine, &directory, budget)
@@ -1935,7 +1949,7 @@ fn plan_nemochonk_gguf_demand(
     engine: &EngineConfig,
     path: &Path,
     budget: PhysicalAdmissionBudget,
-    cuda_enabled: bool,
+    cuda_host: NemoCudaHost,
 ) -> Result<RuntimeMemoryDemand, String> {
     let (weights, files) = resolve_single_or_split_gguf_any_type(path, nemochonk::weights::LIMITS)
         .map_err(|e| map_eng_err(engine, e))?;
@@ -1961,7 +1975,7 @@ fn plan_nemochonk_gguf_demand(
         state_bytes,
         files,
         budget,
-        cuda_enabled,
+        cuda_host,
     )
 }
 
@@ -1972,10 +1986,10 @@ fn plan_nemochonk_gguf_parts(
     state_bytes: u64,
     files: ResolvedFileSet,
     budget: PhysicalAdmissionBudget,
-    cuda_enabled: bool,
+    cuda_host: NemoCudaHost,
 ) -> Result<RuntimeMemoryDemand, String> {
     let no_promotion: HashSet<&str> = HashSet::new();
-    if !cuda_enabled {
+    if cuda_host == NemoCudaHost::Off {
         let (dense_bytes, expert_bytes, expansion, _, _) =
             account_gguf_split_tensors(header, Some(&no_promotion), &[], false)
                 .map_err(|e| map_eng_err(engine, e))?;
@@ -2008,7 +2022,7 @@ fn plan_nemochonk_gguf_parts(
     }
 
     if matches!(budget.topology, PlacementTopology::Unified { .. })
-        || crate::family::mem::is_integrated_uma_host()
+        || cuda_host == NemoCudaHost::Unified
     {
         return Err(refuse_plan(
             engine,
@@ -3730,9 +3744,12 @@ mod tests {
         let state_bytes = nemochonk::step::state_bytes_at(&geometry, 32);
         let plan_geom = cuda_demand_geometry(4, 64, 32, 32, 32, 32, 2).unwrap();
         let layer_bytes = plan_geom.layer_bytes;
-        let no_budget =
-            plan_nemochonk_demand_with_cuda(&engine, PhysicalAdmissionBudget::default(), true)
-                .expect("NemoChonk CUDA plan without budget");
+        let no_budget = plan_nemochonk_demand_with_cuda(
+            &engine,
+            PhysicalAdmissionBudget::default(),
+            NemoCudaHost::Discrete,
+        )
+        .expect("NemoChonk CUDA plan without budget");
         assert!(no_budget.weights_device_bytes > 4 * layer_bytes);
         assert_eq!(no_budget.inference_state_bytes, state_bytes);
         assert_eq!(no_budget.persistent_and_staging_bytes, 0);
@@ -3754,7 +3771,7 @@ mod tests {
                 free_device_bytes: Some(fixed_device_no_stage + 4 * layer_bytes),
                 ..Default::default()
             },
-            true,
+            NemoCudaHost::Discrete,
         )
         .expect("all MoE layers fit resident");
         assert_eq!(all_fit.weights_device_bytes, no_budget.weights_device_bytes);
@@ -3769,7 +3786,7 @@ mod tests {
                 free_device_bytes: Some(fixed_with_stage + layer_bytes),
                 ..Default::default()
             },
-            true,
+            NemoCudaHost::Discrete,
         )
         .expect("one resident layer with staging banks");
         assert_eq!(
@@ -3791,7 +3808,7 @@ mod tests {
                 free_device_bytes: Some(fixed_with_stage - 1),
                 ..Default::default()
             },
-            true,
+            NemoCudaHost::Discrete,
         )
         .expect_err("one byte below fixed staged device demand refuses");
         assert!(tight.starts_with("memory_plan: "), "{tight}");
@@ -3805,7 +3822,7 @@ mod tests {
                 host_available_bytes: Some(fixed_host + ring + layer_bytes),
                 ..Default::default()
             },
-            true,
+            NemoCudaHost::Discrete,
         )
         .expect("host budget for one pinned layer");
         assert_eq!(accepted.host_persistent_bytes, layer_bytes);
@@ -3822,7 +3839,7 @@ mod tests {
                 host_available_bytes: Some(fixed_host - 1),
                 ..Default::default()
             },
-            true,
+            NemoCudaHost::Discrete,
         )
         .expect_err("host budget below fixed host demand refuses");
         assert!(refused_host.starts_with("memory_plan: "), "{refused_host}");
@@ -3846,7 +3863,7 @@ mod tests {
                 host_available_bytes: Some(1024 * MIB),
                 ..Default::default()
             },
-            true,
+            NemoCudaHost::Discrete,
         )
         .expect("bounded host demand");
         assert!(bounded.total_host_bytes() < huge / 16);
@@ -3863,10 +3880,22 @@ mod tests {
                 },
                 ..Default::default()
             },
-            true,
+            NemoCudaHost::Discrete,
         )
         .expect_err("unified topology must be refused");
         assert!(unified.starts_with("memory_plan: "), "{unified}");
+
+        let unified_host = plan_nemochonk_demand_with_cuda(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(8 * 1024 * MIB),
+                host_available_bytes: Some(8 * 1024 * MIB),
+                ..Default::default()
+            },
+            NemoCudaHost::Unified,
+        )
+        .expect_err("integrated UMA host must be refused");
+        assert!(unified_host.starts_with("memory_plan: "), "{unified_host}");
     }
 
     #[test]
@@ -3878,9 +3907,12 @@ mod tests {
         let engine = nemochonk_fixture_engine(dir.path());
         let plan_geom = cuda_demand_geometry(4, 64, 32, 32, 32, 32, 2).unwrap();
         let layer_bytes = plan_geom.layer_bytes;
-        let all =
-            plan_nemochonk_demand_with_cuda(&engine, PhysicalAdmissionBudget::default(), true)
-                .expect("unconstrained four-MoE plan");
+        let all = plan_nemochonk_demand_with_cuda(
+            &engine,
+            PhysicalAdmissionBudget::default(),
+            NemoCudaHost::Discrete,
+        )
+        .expect("unconstrained four-MoE plan");
         assert!(all.weights_device_bytes > 4 * layer_bytes);
         let fixed_with_stage =
             all.total_device_bytes() - 4 * layer_bytes + plan_geom.stage_vram_bytes;
@@ -3900,8 +3932,8 @@ mod tests {
             budget.host_available_bytes,
             Some(fixed_host + ring + layer_bytes)
         );
-        let demand =
-            plan_nemochonk_demand_with_cuda(&engine, budget, true).expect("supervised plan");
+        let demand = plan_nemochonk_demand_with_cuda(&engine, budget, NemoCudaHost::Discrete)
+            .expect("supervised plan");
         assert_eq!(
             demand.weights_device_bytes + 3 * layer_bytes,
             all.weights_device_bytes
@@ -3941,9 +3973,12 @@ mod tests {
         let plan_geometry = cuda_demand_geometry(4, 64, 32, 32, 32, 32, 2).unwrap();
         let layer_bytes = plan_geometry.layer_bytes;
         let ring = crate::family::mem::layer_rung::STAGE_CHUNK_RING_BYTES;
-        let all =
-            plan_nemochonk_demand_with_cuda(&engine, PhysicalAdmissionBudget::default(), true)
-                .expect("unconstrained four-MoE plan");
+        let all = plan_nemochonk_demand_with_cuda(
+            &engine,
+            PhysicalAdmissionBudget::default(),
+            NemoCudaHost::Discrete,
+        )
+        .expect("unconstrained four-MoE plan");
         let fixed_with_stage =
             all.total_device_bytes() - 4 * layer_bytes + plan_geometry.stage_vram_bytes;
         let fixed_host = plan_geometry.stage_host_ring_bytes + CUDA_HOST_STAGING_RESERVE;
@@ -3962,8 +3997,8 @@ mod tests {
         let budget = admission_budget_from_ledger(&ledger, PhysicalBackendDomain::DiscreteGpu);
         assert_eq!(budget.free_device_bytes, Some(fixed_with_stage));
         assert_eq!(budget.host_available_bytes, Some(loader_payload_spare));
-        let demand =
-            plan_nemochonk_demand_with_cuda(&engine, budget, true).expect("cgroup ledger plan");
+        let demand = plan_nemochonk_demand_with_cuda(&engine, budget, NemoCudaHost::Discrete)
+            .expect("cgroup ledger plan");
         let planned_pinned = demand.host_persistent_bytes / layer_bytes;
         assert_eq!(planned_pinned, 1);
         let loader_spare = loader_payload_spare
@@ -4007,7 +4042,7 @@ mod tests {
                 host_available_bytes: Some(8 * 1024 * MIB),
                 ..Default::default()
             },
-            false,
+            NemoCudaHost::Off,
         )
         .expect("host-only NemoChonk plan");
         assert_eq!(cpu.weights_device_bytes, 0);
@@ -4027,7 +4062,7 @@ mod tests {
                 host_available_bytes: Some(8 * 1024 * MIB),
                 ..Default::default()
             },
-            true,
+            NemoCudaHost::Discrete,
         )
         .expect("checkpoint plan");
         assert_eq!(checkpoint.weights_device_bytes, 0);
@@ -4043,7 +4078,7 @@ mod tests {
                 host_available_bytes: Some(1024 * MIB),
                 ..Default::default()
             },
-            true,
+            NemoCudaHost::Discrete,
         )
         .expect("mixed model selects GGUF");
         assert!(mixed.weights_device_bytes > 0);
