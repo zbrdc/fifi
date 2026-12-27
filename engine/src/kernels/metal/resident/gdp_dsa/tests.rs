@@ -228,13 +228,13 @@ fn gdp_step_matches_cpu_two_steps_with_and_without_decay_min_and_refuses_bad_arg
             let cs_before = read_f32s(&d_cs, conv_dim * 3);
             let rs_before = read_f32s(&d_rs, inner * d);
             let d_raw = upload_f32s(&ctx, &vec![0.1f32; conv_dim]);
-            let make_call = |conv_kernel: usize,
-                             v_heads: usize,
-                             hh: usize,
-                             eps: f32,
-                             dm: Option<f32>,
-                             mixed_buf: &DeviceBuffer| {
-                GdpStepCall {
+            let run_refused = |conv_kernel: usize,
+                               v_heads: usize,
+                               hh: usize,
+                               eps: f32,
+                               dm: Option<f32>,
+                               mixed_buf: &DeviceBuffer| {
+                ctx.gdp_step(GdpStepCall {
                     qk_heads: qkh,
                     d,
                     v_heads,
@@ -255,34 +255,34 @@ fn gdp_step_matches_cpu_two_steps_with_and_without_decay_min_and_refuses_bad_arg
                     rec_state: d_rs.range(0, d_rs.bytes()).unwrap(),
                     out: d_out.range(0, d_out.bytes()).unwrap(),
                     mixed: mixed_buf.range(0, d_mix.bytes()).unwrap(),
-                }
+                })
             };
             assert!(matches!(
-                ctx.gdp_step(make_call(3, vh, hh, eps, decay_min, &d_mix)),
+                run_refused(3, vh, hh, eps, decay_min, &d_mix),
                 Err(EngError::BadRequest(_))
             ));
             assert!(matches!(
-                ctx.gdp_step(make_call(4, vh + 1, hh, eps, decay_min, &d_mix)),
+                run_refused(4, vh + 1, hh, eps, decay_min, &d_mix),
                 Err(EngError::BadRequest(_))
             ));
             assert!(matches!(
-                ctx.gdp_step(make_call(4, vh, 0, eps, decay_min, &d_mix)),
+                run_refused(4, vh, 0, eps, decay_min, &d_mix),
                 Err(EngError::BadRequest(_))
             ));
             assert!(matches!(
-                ctx.gdp_step(make_call(4, vh, 9, eps, decay_min, &d_mix)),
+                run_refused(4, vh, 9, eps, decay_min, &d_mix),
                 Err(EngError::BadRequest(_))
             ));
             assert!(matches!(
-                ctx.gdp_step(make_call(4, vh, hh, 0.0, decay_min, &d_mix)),
+                run_refused(4, vh, hh, 0.0, decay_min, &d_mix),
                 Err(EngError::BadRequest(_))
             ));
             assert!(matches!(
-                ctx.gdp_step(make_call(4, vh, hh, eps, Some(f32::NAN), &d_mix)),
+                run_refused(4, vh, hh, eps, Some(f32::NAN), &d_mix),
                 Err(EngError::BadRequest(_))
             ));
             assert!(matches!(
-                ctx.gdp_step(make_call(4, vh, hh, eps, decay_min, &d_raw)),
+                run_refused(4, vh, hh, eps, decay_min, &d_raw),
                 Err(EngError::BadRequest(_))
             ));
             assert_eq!(read_f32s(&d_cs, conv_dim * 3), cs_before);

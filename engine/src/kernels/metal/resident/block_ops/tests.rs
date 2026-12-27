@@ -1,5 +1,8 @@
 use super::super::super::{DeviceBuffer, MetalContext};
-use super::{ClampedRelu2Call, HcStaticReadCall, RmsPlainCall, SigmoidBiasRouteCall};
+use super::{
+    ClampedRelu2Call, HcStaticReadCall, LayerNormCall, RmsPlainCall, SigmoidBiasRouteCall,
+    VecAddCall,
+};
 use crate::EngError;
 
 fn upload_f32s(ctx: &MetalContext, values: &[f32]) -> DeviceBuffer {
@@ -598,6 +601,30 @@ fn layer_norm_rows_matches_cpu_and_refuses_bad_args() {
                 w: w_buf.range(0, w_buf.bytes()).unwrap(),
                 b: b_buf.range(0, b_buf.bytes()).unwrap(),
                 out: x_buf.range(0, x_buf.bytes()).unwrap(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            ctx.layer_norm_rows(LayerNormCall {
+                rows,
+                dim,
+                eps,
+                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                w: out_buf.range(0, w_buf.bytes()).unwrap(),
+                b: b_buf.range(0, b_buf.bytes()).unwrap(),
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            ctx.layer_norm_rows(LayerNormCall {
+                rows,
+                dim,
+                eps,
+                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                b: out_buf.range(0, b_buf.bytes()).unwrap(),
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
             }),
             Err(EngError::BadRequest(_))
         ));

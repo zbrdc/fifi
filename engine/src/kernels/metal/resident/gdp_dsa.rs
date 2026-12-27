@@ -664,6 +664,10 @@ impl Frame {
         let shared = self.shared();
         let plan = plan_dsa_append_score(shared, &call)?;
         let append_kernel = shared.kernel(KERNEL_DSA_APPEND, SOURCE)?;
+        let score_kernel = match plan.score_rows {
+            Some(rows) => Some((rows, shared.kernel(KERNEL_DSA_SCORE, SOURCE)?)),
+            None => None,
+        };
         let append_grid: Grid = [plan.copy_n.div_ceil(WIDE_THREADS) * WIDE_THREADS, 1, 1];
         self.encode(
             &append_kernel,
@@ -673,11 +677,10 @@ impl Frame {
             [WIDE_THREADS, 1, 1],
             1,
         )?;
-        if let Some(rows) = plan.score_rows {
-            let score_kernel = shared.kernel(KERNEL_DSA_SCORE, SOURCE)?;
+        if let Some((rows, kernel)) = score_kernel {
             let score_grid: Grid = [rows.div_ceil(WIDE_THREADS) * WIDE_THREADS, 1, 1];
             self.encode(
-                &score_kernel,
+                &kernel,
                 &plan.score_bindings,
                 &plan.score_params,
                 score_grid,
