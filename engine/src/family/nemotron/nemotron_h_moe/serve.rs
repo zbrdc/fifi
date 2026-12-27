@@ -130,11 +130,7 @@ fn step_spec_from_nemotron_h_moe(
     Ok(StepSpec {
         family: ARCH,
         shape,
-        routing: Routing {
-            pre_scale: 1.0,
-            iterations: 1,
-            fixed_identity: true,
-        },
+        routing: Routing::PLAIN,
         layers,
         experts: has_moe.then_some((spec.expert_count, spec.expert_used_count)),
         gated_shared: false,
@@ -153,6 +149,7 @@ fn step_spec_from_nemotron_h_moe(
             floor,
             scale: spec.routed_scaling_factor,
         }),
+        extensions: Default::default(),
         plan_spec,
     })
 }

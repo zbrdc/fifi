@@ -161,6 +161,10 @@ pub(crate) struct LoopStep<'a> {
     softcap: Option<f32>,
     embed_norm_eps: Option<f32>,
     shape: LoopShape,
+    streams: usize,
+    mixed_site: Option<MixedSiteConfig>,
+    ffn_join: crate::family::step::ffn::Join,
+    derived_weights: Option<CudaWeights>,
     family: &'static str,
     routing: Routing,
     /// The widths and the rows of a routed feed-forward, for a model that has one.
@@ -266,6 +270,78 @@ pub(crate) struct Routing {
     pub(crate) fixed_identity: bool,
 }
 
+impl Routing {
+    pub(crate) const PLAIN: Self = Self {
+        pre_scale: 1.0,
+        iterations: 1,
+        fixed_identity: true,
+    };
+}
+
+/// Parameters for a four-stream [`crate::family::step::recipe::Site::Mixed`] residual site.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MixedSiteConfig {
+    pub(crate) eps: f32,
+    pub(crate) magnitude: f32,
+}
+
+/// Optional capability-driven trunk extensions shared across model families in [`LoopStep`].
+pub(crate) struct StepExtensions {
+    pub(crate) streams: usize,
+    pub(crate) mixed_site: Option<MixedSiteConfig>,
+    pub(crate) ffn_join: crate::family::step::ffn::Join,
+    pub(crate) channel_delta: Option<crate::family::step::scratch::ChannelDeltaScratchSpec>,
+    pub(crate) derived_weights: Option<CudaWeights>,
+}
+
+impl Default for StepExtensions {
+    fn default() -> Self {
+        Self {
+            streams: 1,
+            mixed_site: None,
+            ffn_join: crate::family::step::ffn::Join::Swiglu,
+            channel_delta: None,
+            derived_weights: None,
+        }
+    }
+}
+
+impl StepExtensions {
+    pub(crate) fn validate(&self, family: &str) -> Result<(), EngError> {
+        if self.streams == 0 {
+            return Err(EngError::BadRequest(format!(
+                "{family}: LoopStep streams must be at least 1"
+            )));
+        }
+        if let Some(cfg) = self.mixed_site {
+            if self.streams != crate::family::step::site::MIXED {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: Site::Mixed requires {} streams, got {}",
+                    crate::family::step::site::MIXED,
+                    self.streams
+                )));
+            }
+            if !cfg.eps.is_finite()
+                || cfg.eps <= 0.0
+                || !cfg.magnitude.is_finite()
+                || cfg.magnitude <= 0.0
+            {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: Site::Mixed eps and magnitude must be finite and positive"
+                )));
+            }
+        }
+        if let Some(d) = self.channel_delta
+            && (d.time_step_rank == 0 || d.heads == 0 || d.width == 0)
+        {
+            return Err(EngError::BadRequest(format!(
+                "{family}: channel_delta dims must all be non-zero"
+            )));
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct DecodeHeatGuard<'b>(&'b Cell<bool>);
 impl Drop for DecodeHeatGuard<'_> {
     fn drop(&mut self) {
@@ -279,6 +355,36 @@ fn native<'a>(
     name: &str,
 ) -> Result<&'a NativeWeight, EngError> {
     crate::family::step::rows::native(weights, family, name)
+}
+
+fn resolve_step_whole_stack_residency(
+    family: &'static str,
+    weights: &CudaWeights,
+    layers: &[Layer],
+    tiered_experts: bool,
+) -> Result<Option<WholeStackExpertResidency>, EngError> {
+    ensure_whole_stack_experts_exclusive(
+        family,
+        tiered_experts,
+        weights.host_mapped_bytes() as u64,
+    )?;
+    if tiered_experts {
+        return Ok(None);
+    }
+    let residency = whole_stack_routed_expert_residency(layers, |name| {
+        let weight = native(weights, family, name)?;
+        Ok((
+            weight.bytes() as u64,
+            weight.buffer().physical_device_bytes() as u64,
+            weight.buffer().host_mapped_bytes() as u64,
+        ))
+    })?;
+    validate_whole_stack_host_mapped_bytes(
+        family,
+        weights.host_mapped_bytes() as u64,
+        residency.host_mapped_bytes,
+    )?;
+    Ok((residency.host_mapped_bytes > 0).then_some(residency))
 }
 
 /// An F32 tensor the loader copied as read: the conv, `ssm_a`, the biases and every norm.
@@ -379,6 +485,7 @@ pub(crate) struct StepSpec {
     pub(crate) mamba_dims: Option<mamba::MambaDims>,
     /// Optional sigmoid routing rule for `Forward::RoutedUngated` 2-matrix ReLU² MoE layers.
     pub(crate) ungated_moe_rule: Option<moe::SigmoidRule>,
+    pub(crate) extensions: StepExtensions,
     pub(crate) plan_spec: StepPlanSpec,
 }
 
@@ -429,6 +536,7 @@ impl StepSpec {
             embed_norm_eps: None,
             mamba_dims: None,
             ungated_moe_rule: None,
+            extensions: StepExtensions::default(),
             plan_spec,
         })
     }
@@ -466,11 +574,7 @@ impl StepSpec {
         Ok(Self {
             family,
             shape,
-            routing: Routing {
-                pre_scale: 1.0,
-                iterations: 1,
-                fixed_identity: true,
-            },
+            routing: Routing::PLAIN,
             layers,
             experts,
             gated_shared: false,
@@ -486,6 +590,7 @@ impl StepSpec {
             embed_norm_eps,
             mamba_dims: None,
             ungated_moe_rule: None,
+            extensions: StepExtensions::default(),
             plan_spec,
         })
     }
@@ -1502,13 +1607,15 @@ impl<'a> LoopStep<'a> {
             embed_norm_eps,
             mamba_dims,
             ungated_moe_rule,
+            extensions,
             plan_spec: mut spec,
         } = desc;
+        extensions.validate(family)?;
         let h = shape.hidden;
         let map = Map {
             family,
             weights,
-            derived: None,
+            derived: extensions.derived_weights.as_ref(),
         };
         let moe_dims = experts.map(|(experts, used)| moe::Dims {
             hidden: h,
@@ -1522,29 +1629,8 @@ impl<'a> LoopStep<'a> {
             layer.check_with_external_routed(&map, delta_dims, Some(slot_attn), external_routed)?;
         }
         let tiered_experts = external_routed || expert_store.is_some();
-        ensure_whole_stack_experts_exclusive(
-            family,
-            tiered_experts,
-            weights.host_mapped_bytes() as u64,
-        )?;
-        let whole_stack_expert_residency = if tiered_experts {
-            None
-        } else {
-            let residency = whole_stack_routed_expert_residency(&layers, |name| {
-                let weight = native(weights, family, name)?;
-                Ok((
-                    weight.bytes() as u64,
-                    weight.buffer().physical_device_bytes() as u64,
-                    weight.buffer().host_mapped_bytes() as u64,
-                ))
-            })?;
-            validate_whole_stack_host_mapped_bytes(
-                family,
-                weights.host_mapped_bytes() as u64,
-                residency.host_mapped_bytes,
-            )?;
-            (residency.host_mapped_bytes > 0).then_some(residency)
-        };
+        let whole_stack_expert_residency =
+            resolve_step_whole_stack_residency(family, weights, &layers, tiered_experts)?;
         let discrete_ampere_or_newer = ctx.is_ampere().unwrap_or(false)
             && !crate::kernels::cuda::device_is_integrated_on(ctx.device()).unwrap_or(true);
         let kv_pair = if let Some(pair) = spec.kv_pair {
@@ -1693,6 +1779,7 @@ impl<'a> LoopStep<'a> {
             prefill::indexer_scratch(&layers, cache_rows),
             moe_dims,
             mamba_dims,
+            &extensions,
         )?;
         let mamba_scan = mamba_dims
             .map(|d| {
@@ -1760,6 +1847,10 @@ impl<'a> LoopStep<'a> {
             trace_active: Cell::new(false),
             rows,
             shape,
+            streams: extensions.streams,
+            mixed_site: extensions.mixed_site,
+            ffn_join: extensions.ffn_join,
+            derived_weights: extensions.derived_weights,
             family,
             routing,
             moe,
@@ -2909,5 +3000,108 @@ mod kv_request_tests {
             LoopStep::step_kv_request_from_raw(Some("f16")).unwrap(),
             KvStepRequest::ExplicitReference
         );
+    }
+}
+
+#[cfg(test)]
+mod step_extensions_tests {
+    use super::{MixedSiteConfig, StepExtensions};
+    use crate::EngError;
+    use crate::family::step::ffn::Join;
+    use crate::family::step::scratch::ChannelDeltaScratchSpec;
+
+    #[test]
+    fn default_and_valid_mixed_situ_channel_delta_extensions_validate() {
+        let def = StepExtensions::default();
+        assert_eq!(def.streams, 1);
+        assert_eq!(def.mixed_site, None);
+        assert_eq!(def.ffn_join, Join::Swiglu);
+        assert_eq!(def.channel_delta, None);
+        assert!(def.derived_weights.is_none());
+        def.validate("test").expect("default extensions valid");
+
+        let ext = StepExtensions {
+            streams: crate::family::step::site::MIXED,
+            mixed_site: Some(MixedSiteConfig {
+                eps: 1e-6,
+                magnitude: 1.0,
+            }),
+            ffn_join: Join::Situ {
+                beta: 4.0,
+                linear_beta: 25.0,
+            },
+            channel_delta: Some(ChannelDeltaScratchSpec {
+                time_step_rank: 128,
+                heads: 40,
+                width: 5120,
+            }),
+            derived_weights: None,
+        };
+        ext.validate("test")
+            .expect("mixed+situ+channel_delta valid");
+    }
+
+    #[test]
+    fn invalid_step_extensions_fail_closed() {
+        let cases = [
+            StepExtensions {
+                streams: 0,
+                ..StepExtensions::default()
+            },
+            StepExtensions {
+                streams: 2,
+                mixed_site: Some(MixedSiteConfig {
+                    eps: 1e-6,
+                    magnitude: 1.0,
+                }),
+                ..StepExtensions::default()
+            },
+            StepExtensions {
+                streams: crate::family::step::site::MIXED,
+                mixed_site: Some(MixedSiteConfig {
+                    eps: f32::NAN,
+                    magnitude: 1.0,
+                }),
+                ..StepExtensions::default()
+            },
+            StepExtensions {
+                streams: crate::family::step::site::MIXED,
+                mixed_site: Some(MixedSiteConfig {
+                    eps: 1e-6,
+                    magnitude: 0.0,
+                }),
+                ..StepExtensions::default()
+            },
+            StepExtensions {
+                channel_delta: Some(ChannelDeltaScratchSpec {
+                    time_step_rank: 0,
+                    heads: 4,
+                    width: 128,
+                }),
+                ..StepExtensions::default()
+            },
+            StepExtensions {
+                channel_delta: Some(ChannelDeltaScratchSpec {
+                    time_step_rank: 8,
+                    heads: 0,
+                    width: 128,
+                }),
+                ..StepExtensions::default()
+            },
+            StepExtensions {
+                channel_delta: Some(ChannelDeltaScratchSpec {
+                    time_step_rank: 8,
+                    heads: 4,
+                    width: 0,
+                }),
+                ..StepExtensions::default()
+            },
+        ];
+        for ext in cases {
+            assert!(
+                matches!(ext.validate("test"), Err(EngError::BadRequest(_))),
+                "expected BadRequest for invalid StepExtensions"
+            );
+        }
     }
 }

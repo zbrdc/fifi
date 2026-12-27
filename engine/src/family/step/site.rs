@@ -46,7 +46,7 @@ const ROUTE_CELL: usize = 6;
 
 /// Streams of one mixed-site row.
 #[cfg(feature = "native-cuda")]
-const MIXED: usize = 4;
+pub(crate) const MIXED: usize = 4;
 
 #[cfg(feature = "native-cuda")]
 fn floats(buffer: &DeviceBuffer, at: usize, len: usize) -> Result<DeviceRange<'_>, EngError> {

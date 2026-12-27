@@ -695,12 +695,22 @@ pub(crate) struct LoopStepIndexerDims {
     pub(crate) budget_blocks: usize,
 }
 
+/// Optional channel-decay DeltaNet scratch geometry (`RuleNames::Channels`).
+#[cfg(feature = "native-cuda")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChannelDeltaScratchSpec {
+    pub(crate) time_step_rank: usize,
+    pub(crate) heads: usize,
+    pub(crate) width: usize,
+}
+
 /// Shape and feature specification for a shared `LoopStep` CUDA execution scratch arena.
 #[cfg(feature = "native-cuda")]
 #[derive(Clone, Copy)]
 pub(crate) struct LoopStepScratchSpec {
     pub(crate) rows: usize,
     pub(crate) hidden: usize,
+    pub(crate) streams: usize,
     pub(crate) ff: usize,
     pub(crate) proj_width: usize,
     pub(crate) conv_width: usize,
@@ -710,8 +720,30 @@ pub(crate) struct LoopStepScratchSpec {
     pub(crate) vocab: usize,
     pub(crate) fixup: usize,
     pub(crate) q8_kv: bool,
+    pub(crate) mixed_site: bool,
+    pub(crate) channel_delta: Option<ChannelDeltaScratchSpec>,
     pub(crate) indexer: Option<LoopStepIndexerDims>,
     pub(crate) moe: Option<super::moe::Dims>,
+}
+
+/// Optional multi-stream mixed-site scratch buffers (`Site::Mixed`).
+#[cfg(feature = "native-cuda")]
+pub(crate) struct LoopStepMixedSiteRows<B = DeviceBuffer> {
+    pub(crate) branch: B,
+    pub(crate) post: B,
+    pub(crate) comb: B,
+}
+
+/// Optional channel-decay DeltaNet scratch buffers (`RuleNames::Channels`).
+#[cfg(feature = "native-cuda")]
+pub(crate) struct LoopStepChannelDeltaRows<B = DeviceBuffer> {
+    pub(crate) low: B,
+    pub(crate) decay_in: B,
+    pub(crate) decay: B,
+    pub(crate) gate_in: B,
+    pub(crate) beta: B,
+    pub(crate) delta: B,
+    pub(crate) strengths: B,
 }
 
 /// Optional QSA sparse-attention indexer scratch buffers (`queries`, `scores`, `chosen`).
@@ -722,8 +754,9 @@ pub(crate) struct LoopStepIndexerRows<B = DeviceBuffer> {
     pub(crate) chosen: B,
 }
 
-/// All transient execution scratch buffers of a shared `LoopStep` CUDA runner (rows + optional
-/// QSA indexer + optional MoE scratch), backed by a single lifetime-aliased `LoopArena` slab.
+/// Transient execution scratch buffers for a shared `LoopStep` CUDA runner.
+/// Covers base rows, optional mixed-site, channel-decay DeltaNet, QSA indexer, and MoE scratch.
+/// One lifetime-aliased `LoopArena` slab backs all buffers.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct LoopStepScratch<B = DeviceBuffer> {
     pub(crate) core: Core<B>,
@@ -741,6 +774,8 @@ pub(crate) struct LoopStepScratch<B = DeviceBuffer> {
     pub(crate) q8f: B,
     pub(crate) part: B,
     pub(crate) kv_q8: Option<(B, B)>,
+    pub(crate) mixed_site: Option<LoopStepMixedSiteRows<B>>,
+    pub(crate) channel_delta: Option<LoopStepChannelDeltaRows<B>>,
     pub(crate) indexer: Option<LoopStepIndexerRows<B>>,
     pub(crate) moe: Option<super::moe::Scratch<B>>,
 }
@@ -766,6 +801,25 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
     use crate::kernels::cuda::prefill::gemm_q::gemm_q_act_bytes;
     use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 
+    if s.streams == 0 {
+        return Err(EngError::BadRequest(
+            "loop_step scratch: streams must be at least 1".to_owned(),
+        ));
+    }
+    if s.mixed_site && s.streams != super::site::MIXED {
+        return Err(EngError::BadRequest(format!(
+            "loop_step scratch: Site::Mixed requires {} streams, got {}",
+            super::site::MIXED,
+            s.streams
+        )));
+    }
+    if let Some(d) = s.channel_delta
+        && (d.time_step_rank == 0 || d.heads == 0 || d.width == 0)
+    {
+        return Err(EngError::BadRequest(
+            "loop_step scratch: channel_delta dims must all be non-zero".to_owned(),
+        ));
+    }
     let rows = s.rows;
     let h = s.hidden;
     let router_q8_bytes = q8_1_bytes(2 * h, rows)
@@ -775,7 +829,7 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
         Widths {
             rows,
             hidden: h,
-            streams: 1,
+            streams: s.streams,
             proj: s.proj_width,
             conv: s.conv_width,
             read: s.value_width,
@@ -785,8 +839,18 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
         },
         [(0, usize::MAX), (1, 1), (1, 1)],
     )?;
-    let (streams, routed, router_normed, router_q8, router_logits, route_cell) =
-        a.in_phase(0, usize::MAX, |a| {
+    let (streams, routed, router_normed, router_q8, router_logits, route_cell, mixed_site) = a
+        .in_phase(0, usize::MAX, |a| {
+            let mixed_site = s
+                .mixed_site
+                .then(|| {
+                    Ok::<_, EngError>(LoopStepMixedSiteRows {
+                        branch: a.floats(rows * h)?,
+                        post: a.floats(rows * s.streams)?,
+                        comb: a.floats(rows * s.streams * s.streams)?,
+                    })
+                })
+                .transpose()?;
             Ok((
                 a.floats(rows * 2 * h)?,
                 a.floats(rows * h)?,
@@ -794,13 +858,28 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
                 a.bytes(router_q8_bytes)?,
                 a.floats(rows * 8)?,
                 a.floats(rows * 6)?,
+                mixed_site,
             ))
         })?;
-    let (attn_out, q_out, q8a, part, kv_q8, indexer) = a.in_phase(1, 1, |a| {
+    let (attn_out, q_out, q8a, part, kv_q8, channel_delta, indexer) = a.in_phase(1, 1, |a| {
         let kv_q8 = s
             .q8_kv
             .then(|| {
                 Ok::<_, EngError>((a.floats(rows * s.kv_width)?, a.floats(rows * s.kv_width)?))
+            })
+            .transpose()?;
+        let channel_delta = s
+            .channel_delta
+            .map(|d| {
+                Ok::<_, EngError>(LoopStepChannelDeltaRows {
+                    low: a.floats(rows * d.time_step_rank)?,
+                    decay_in: a.floats(rows * d.width)?,
+                    decay: a.floats(rows * d.width)?,
+                    gate_in: a.floats(rows * d.width)?,
+                    beta: a.floats(rows * d.heads)?,
+                    delta: a.floats(rows * d.heads)?,
+                    strengths: a.floats(rows * (d.width + d.heads))?,
+                })
             })
             .transpose()?;
         let indexer = s
@@ -819,6 +898,7 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
             a.bytes(gemm_q_act_bytes(s.q_width, rows)?)?,
             a.bytes(CPF_ATTN_PART_CAP)?,
             kv_q8,
+            channel_delta,
             indexer,
         ))
     })?;
@@ -850,6 +930,8 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
         q8f,
         part,
         kv_q8,
+        mixed_site,
+        channel_delta,
         indexer,
         moe,
     })
@@ -1060,6 +1142,7 @@ mod tests {
                 LoopStepScratchSpec {
                     rows: 1024,
                     hidden: 2048,
+                    streams: 1,
                     ff: 1536,
                     proj_width: 8192,
                     conv_width: 1,
@@ -1069,6 +1152,8 @@ mod tests {
                     vocab: 151_936,
                     fixup: 1_048_576,
                     q8_kv: true,
+                    mixed_site: false,
+                    channel_delta: None,
                     indexer: None,
                     moe: Some(super::super::moe::Dims {
                         hidden: 2048,
@@ -1085,6 +1170,7 @@ mod tests {
                 LoopStepScratchSpec {
                     rows: 1024,
                     hidden: 2048,
+                    streams: 1,
                     ff: 1024,
                     proj_width: 12_288,
                     conv_width: 8192,
@@ -1094,6 +1180,8 @@ mod tests {
                     vocab: 248_320,
                     fixup: 1_048_576,
                     q8_kv: true,
+                    mixed_site: false,
+                    channel_delta: None,
                     indexer: Some(LoopStepIndexerDims {
                         heads: 4,
                         dim: 128,
@@ -1115,6 +1203,7 @@ mod tests {
                 LoopStepScratchSpec {
                     rows: 1024,
                     hidden: 2048,
+                    streams: 1,
                     ff: 6144,
                     proj_width: 12_288,
                     conv_width: 8192,
@@ -1124,6 +1213,8 @@ mod tests {
                     vocab: 151_936,
                     fixup: 1_048_576,
                     q8_kv: true,
+                    mixed_site: false,
+                    channel_delta: None,
                     indexer: None,
                     moe: None,
                 },
@@ -1179,6 +1270,7 @@ mod tests {
         let spec = LoopStepScratchSpec {
             rows: 64,
             hidden: 2048,
+            streams: 1,
             ff: 1024,
             proj_width: 8192,
             conv_width: 4096,
@@ -1188,6 +1280,8 @@ mod tests {
             vocab: 32_768,
             fixup: 262_144,
             q8_kv: true,
+            mixed_site: false,
+            channel_delta: None,
             indexer: Some(LoopStepIndexerDims {
                 heads: 4,
                 dim: 128,
@@ -1221,5 +1315,109 @@ mod tests {
         let gu_off = sc.gu.range(0, 4).unwrap().offset();
         assert_ne!(fix_off, part_off);
         assert_ne!(fix_off, gu_off);
+    }
+
+    #[test]
+    fn loop_step_scratch_mixed_site_and_channel_delta_plans_deterministically() {
+        let base = LoopStepScratchSpec {
+            rows: 64,
+            hidden: 256,
+            streams: 1,
+            ff: 512,
+            proj_width: 512,
+            conv_width: 512,
+            value_width: 256,
+            q_width: 256,
+            kv_width: 128,
+            vocab: 4096,
+            fixup: 65_536,
+            q8_kv: false,
+            mixed_site: false,
+            channel_delta: None,
+            indexer: None,
+            moe: None,
+        };
+        let mixed = LoopStepScratchSpec {
+            streams: super::super::site::MIXED,
+            mixed_site: true,
+            ..base
+        };
+        let both = LoopStepScratchSpec {
+            channel_delta: Some(ChannelDeltaScratchSpec {
+                time_step_rank: 16,
+                heads: 4,
+                width: 256,
+            }),
+            ..mixed
+        };
+        let b0 = plan_loop_step_scratch_bytes(&base).expect("base plan");
+        let b1 = plan_loop_step_scratch_bytes(&mixed).expect("mixed plan");
+        let b2 = plan_loop_step_scratch_bytes(&both).expect("mixed+channel plan");
+        assert!(b1 > b0, "mixed 4-stream scratch must grow ({b1} <= {b0})");
+        assert!(b2 > b1, "channel_delta scratch must grow ({b2} <= {b1})");
+        assert_eq!(b2, plan_loop_step_scratch_bytes(&both).expect("repeat"));
+    }
+
+    #[test]
+    fn loop_step_scratch_rejects_invalid_stream_mixed_and_channel_specs() {
+        let base = LoopStepScratchSpec {
+            rows: 16,
+            hidden: 128,
+            streams: 1,
+            ff: 256,
+            proj_width: 256,
+            conv_width: 128,
+            value_width: 128,
+            q_width: 128,
+            kv_width: 64,
+            vocab: 1024,
+            fixup: 4096,
+            q8_kv: false,
+            mixed_site: false,
+            channel_delta: None,
+            indexer: None,
+            moe: None,
+        };
+        let bad = [
+            LoopStepScratchSpec { streams: 0, ..base },
+            LoopStepScratchSpec {
+                streams: 2,
+                mixed_site: true,
+                ..base
+            },
+            LoopStepScratchSpec {
+                channel_delta: Some(ChannelDeltaScratchSpec {
+                    time_step_rank: 0,
+                    heads: 4,
+                    width: 128,
+                }),
+                ..base
+            },
+            LoopStepScratchSpec {
+                channel_delta: Some(ChannelDeltaScratchSpec {
+                    time_step_rank: 8,
+                    heads: 0,
+                    width: 128,
+                }),
+                ..base
+            },
+            LoopStepScratchSpec {
+                channel_delta: Some(ChannelDeltaScratchSpec {
+                    time_step_rank: 8,
+                    heads: 4,
+                    width: 0,
+                }),
+                ..base
+            },
+        ];
+        for spec in bad {
+            assert!(
+                matches!(
+                    plan_loop_step_scratch_bytes(&spec),
+                    Err(EngError::BadRequest(_))
+                ),
+                "expected BadRequest for invalid spec"
+            );
+        }
     }
 }

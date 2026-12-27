@@ -120,6 +120,7 @@ pub(super) fn open_rows_and_moe(
     indexer: Option<IndexerScratch>,
     moe_dims: Option<moe::Dims>,
     mamba_dims: Option<crate::family::step::mamba::MambaDims>,
+    ext: &super::StepExtensions,
 ) -> Result<(Rows, Option<(moe::Dims, moe::Scratch)>), EngError> {
     let h = shape.hidden;
     let ff = shape.feed_forward.max(dense_ff).max(shared_ff);
@@ -134,6 +135,7 @@ pub(super) fn open_rows_and_moe(
     let spec = LoopStepScratchSpec {
         rows: piece_rows,
         hidden: h,
+        streams: ext.streams,
         ff,
         proj_width,
         conv_width: shape
@@ -146,6 +148,8 @@ pub(super) fn open_rows_and_moe(
         vocab: shape.vocab,
         fixup,
         q8_kv,
+        mixed_site: ext.mixed_site.is_some(),
+        channel_delta: ext.channel_delta,
         indexer,
         moe: moe_dims,
     };
@@ -457,19 +461,43 @@ impl LoopStep<'_> {
     }
 
     fn ffn_scratch(&self, n: usize, ff: usize) -> Result<(ffn::Join, ffn::Scratch<'_>), EngError> {
-        let gu = floats(&self.rows.gu, 0, n * 2 * ff)?;
-        let half = |col_off| StepOut {
-            dst: gu,
-            ld: 2 * ff,
-            col_off,
+        let (gate, up) = match self.ffn_join {
+            ffn::Join::Swiglu => {
+                let gu = floats(&self.rows.gu, 0, n * 2 * ff)?;
+                let half = |col_off| StepOut {
+                    dst: gu,
+                    ld: 2 * ff,
+                    col_off,
+                };
+                (half(0), half(ff))
+            }
+            ffn::Join::Situ { .. } | ffn::Join::GeluTanh => {
+                let gate = StepOut {
+                    dst: floats(&self.rows.gu, 0, n * ff)?,
+                    ld: ff,
+                    col_off: 0,
+                };
+                let up = StepOut {
+                    dst: floats(&self.rows.gu, n * ff, n * ff)?,
+                    ld: ff,
+                    col_off: 0,
+                };
+                (gate, up)
+            }
+            ffn::Join::ClampedRelu2 { .. } => {
+                return Err(EngError::BadRequest(format!(
+                    "{}: ClampedRelu2 is ungated and uses routed_ungated",
+                    self.family
+                )));
+            }
         };
         let scratch = ffn::Scratch {
-            gate: half(0),
-            up: half(ff),
+            gate,
+            up,
             // The matvec route reads these q8_1 rows; the batched route reads the f32 rows.
             act: StepRows::both(&self.rows.q8f, &self.rows.act),
         };
-        Ok((ffn::Join::Swiglu, scratch))
+        Ok((self.ffn_join, scratch))
     }
 }
 
@@ -479,7 +507,7 @@ impl Model for LoopStep<'_> {
     }
 
     fn can_defer_forward_delta(&self, visit: usize) -> bool {
-        if self.trace_active.get() {
+        if self.streams != 1 || self.trace_active.get() {
             return false;
         }
         self.layers.get(visit + 1).is_some_and(|next| {
@@ -497,7 +525,7 @@ impl Model for LoopStep<'_> {
             ctx: &self.ctx,
             stream: &self.stream,
             weights: self.weights,
-            derived: None,
+            derived: self.derived_weights.as_ref(),
             product_q8: &self.rows.core.product_q8,
             fixup: &self.rows.core.fixup,
             exact,
@@ -587,7 +615,37 @@ impl Model for LoopStep<'_> {
     }
 
     fn delta(&self) -> Result<(delta::Dims, Option<delta::ChannelRows<'_>>), EngError> {
-        Ok((self.delta_dims, None))
+        let channels = self
+            .rows
+            .channel_delta
+            .as_ref()
+            .map(|c| delta::ChannelRows {
+                low: &c.low,
+                decay_in: &c.decay_in,
+                decay: &c.decay,
+                gate_in: &c.gate_in,
+                beta: &c.beta,
+                delta: &c.delta,
+                strengths: &c.strengths,
+            });
+        Ok((self.delta_dims, channels))
+    }
+
+    fn mixed_site(&self) -> Result<site::Mixed<'_>, EngError> {
+        let (Some(cfg), Some(ms)) = (self.mixed_site, self.rows.mixed_site.as_ref()) else {
+            return Err(EngError::BadRequest(format!(
+                "{}: this step has no Site::Mixed scratch",
+                self.family
+            )));
+        };
+        Ok(site::Mixed {
+            hidden: self.shape.hidden,
+            eps: cfg.eps,
+            magnitude: cfg.magnitude,
+            input: &ms.branch,
+            post: &ms.post,
+            comb: &ms.comb,
+        })
     }
 
     fn mamba(&self, visit: usize, slot: usize, n: usize, _p0: usize) -> Result<(), EngError> {

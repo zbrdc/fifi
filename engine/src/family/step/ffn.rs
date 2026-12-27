@@ -8,7 +8,7 @@ use crate::EngError;
 use crate::family::step::rows::{DefaultDevice, Device, Out, Rows, StepIo};
 
 /// How the gate and the up rows join.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Join {
     /// `silu(gate) * up`. The gate and up rows share one buffer, the up values at their own
     /// column offset of each row.

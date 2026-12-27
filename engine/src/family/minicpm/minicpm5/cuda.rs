@@ -287,11 +287,7 @@ fn minicpm5_step_spec(
     Ok(StepSpec {
         family: MINICPM5_FAMILY,
         shape,
-        routing: Routing {
-            pre_scale: 1.0,
-            iterations: 1,
-            fixed_identity: true,
-        },
+        routing: Routing::PLAIN,
         layers,
         experts: (spec.leading_dense < spec.layers)
             .then_some((spec.experts as usize, spec.experts_used as usize)),
@@ -308,6 +304,7 @@ fn minicpm5_step_spec(
         embed_norm_eps: None,
         mamba_dims: None,
         ungated_moe_rule: None,
+        extensions: Default::default(),
         plan_spec,
     })
 }
