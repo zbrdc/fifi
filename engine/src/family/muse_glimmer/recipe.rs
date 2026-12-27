@@ -1208,7 +1208,7 @@ mod cuda_tests {
         vals: &[f32],
     ) -> crate::family::project::cuda::CudaWeight {
         use crate::family::project::cuda::CudaWeight;
-        use crate::family::step::loop_step::step::le_f32;
+        use crate::family::step::dormant_exec::le_f32;
         use crate::weights::GgufType;
         CudaWeight::Raw {
             name: name.to_owned(),
