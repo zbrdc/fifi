@@ -878,9 +878,7 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn observe_routed(&self, _visit: usize, _n: usize) -> Result<(), EngError> {
         Ok(())
     }
-    /// Notifies the model when a captured trunk-graph phase retries after capture refusal or
-    /// replays without executing the body closure (no-op by default).
-    #[cfg(feature = "native-cuda")]
+    /// Notifies the model of trunk-graph phase retry or replay events (no-op by default).
     fn on_trunk_graph_phase(
         &self,
         _visit: usize,
