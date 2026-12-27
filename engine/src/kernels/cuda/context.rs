@@ -226,7 +226,7 @@ pub(crate) struct CudaContext {
     /// Whether a call larger than the workspace may grow it.
     growth: Growth,
     /// Test-only cross-device Q4_K reduction plan; never changes admission or hardware facts.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
     pub(crate) q4k_partition_sms: Cell<Option<i32>>,
     /// Static native device attributes of this context's device, read at most once.
     device_attrs: OnceCell<native::device_info::DeviceAttributes>,
@@ -502,7 +502,7 @@ impl CudaContext {
             lease,
             workspace: RefCell::new(workspace),
             growth,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "cuda-arms-qualification"))]
             q4k_partition_sms: Cell::new(None),
             device_attrs: OnceCell::new(),
             integrated: OnceCell::new(),

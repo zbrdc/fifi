@@ -231,24 +231,7 @@ extern "C" int inference_cuda_gemm_q_quantize(const inference_cuda_gemm_q_quanti
     }
 }
 
-#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
-extern "C" int inference_cuda_gemm_q_dense_full_k(const inference_cuda_gemm_q_dense_args *args,
-                                                  void *stream, int *out_stage) {
-    // The normal entry catches exceptions and selects all launches on this host thread.
-    const bool previous = gemm_q_ampere::dense_full_k;
-    gemm_q_ampere::dense_full_k = true;
-    const int status = inference_cuda_gemm_q_dense(args, stream, out_stage);
-    gemm_q_ampere::dense_full_k = previous;
-    return status;
-}
-#endif
-
-extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_args *args,
-                                           void *stream, int *out_stage) {
-    return inference_cuda_gemm_q_dense_partitioned(args, stream, out_stage, 0);
-}
-
-extern "C" int inference_cuda_gemm_q_dense_partitioned(
+static int launch_dense_impl(
         const inference_cuda_gemm_q_dense_args *args, void *stream, int *out_stage, int partition_sms) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
@@ -262,6 +245,7 @@ extern "C" int inference_cuda_gemm_q_dense_partitioned(
         if (failure.ok() && (dev.cc_major < 8 || dev.nsm <= 0)) {
             failure.record(cudaErrorNotSupported, INFERENCE_CUDA_STAGE_LAUNCH);
         }
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
         // Keep the device query and all capacity checks. Only the reduction partition
         // changes, and the Stream-K grid must still fit the actual device.
         if (failure.ok() && partition_sms != 0) {
@@ -270,6 +254,9 @@ extern "C" int inference_cuda_gemm_q_dense_partitioned(
             }
             dev.nsm = partition_sms;
         }
+#else
+        (void)partition_sms;
+#endif
         if (failure.ok()) {
             size_t required = 0u;
             cudaError_t req_err = cudaSuccess;
@@ -451,3 +438,26 @@ extern "C" int inference_cuda_gemm_q_dense_partitioned(
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }
+
+extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_args *args,
+                                           void *stream, int *out_stage) {
+    return launch_dense_impl(args, stream, out_stage, 0);
+}
+
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+extern "C" int inference_cuda_gemm_q_dense_full_k(const inference_cuda_gemm_q_dense_args *args,
+                                                  void *stream, int *out_stage) {
+    // The normal entry catches exceptions and selects all launches on this host thread.
+    const bool previous = gemm_q_ampere::dense_full_k;
+    gemm_q_ampere::dense_full_k = true;
+    const int status = inference_cuda_gemm_q_dense(args, stream, out_stage);
+    gemm_q_ampere::dense_full_k = previous;
+    return status;
+}
+
+extern "C" int inference_cuda_gemm_q_dense_partitioned(
+    const inference_cuda_gemm_q_dense_args *args, void *stream, int *out_stage,
+    int partition_sms) {
+    return launch_dense_impl(args, stream, out_stage, partition_sms);
+}
+#endif

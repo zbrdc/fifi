@@ -1107,8 +1107,17 @@ mod cuda_tests {
             2 => Some(1),
             _ => unreachable!(),
         };
-        a.q4k_partition_sms.set(partition);
-        b.q4k_partition_sms.set(partition);
+        #[cfg(feature = "cuda-arms-qualification")]
+        {
+            a.q4k_partition_sms.set(partition);
+            b.q4k_partition_sms.set(partition);
+        }
+        #[cfg(not(feature = "cuda-arms-qualification"))]
+        if partition.is_some() {
+            return Err(crate::EngError::BadRequest(
+                "muse_glimmer: partitioned gemm requires cuda-arms-qualification".into(),
+            ));
+        }
         eprintln!("partition={partition:?} align_attn={align_attn} width={width} piece={piece}");
         assert_eq!(first.visit_count() + last.visit_count(), spec.block_count);
         let rows = first.cache_rows().min(last.cache_rows());

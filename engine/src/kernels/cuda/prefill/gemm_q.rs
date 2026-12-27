@@ -732,12 +732,30 @@ impl CudaContext {
             Some(ys) => Some(self.raw_range(ys)?),
             None => None,
         };
+        #[cfg(all(test, feature = "cuda-arms-qualification"))]
+        let partition_sms = match self.q4k_partition_sms.get() {
+            Some(sms) if call.ty == GemmQType::Q4K => {
+                if crate::kernels::cuda::native::prefill::gemm_q::full_k_requested() {
+                    return Err(rule(
+                        "partition_sms",
+                        "partition_sms is mutually exclusive with FIFI_TEST_GEMM_Q_FULL_K",
+                    ));
+                }
+                let max_sms = i32::try_from(attrs.sm_count)
+                    .map_err(|_| rule("partition_sms", "device SM count overflows i32"))?;
+                if !(1..=max_sms).contains(&sms) {
+                    return Err(rule(
+                        "partition_sms",
+                        &format!("partition_sms {sms} outside 1..={max_sms}"),
+                    ));
+                }
+                Some(sms)
+            }
+            _ => None,
+        };
         let raw = GemmQDenseRaw {
-            #[cfg(test)]
-            partition_sms: self
-                .q4k_partition_sms
-                .get()
-                .filter(|_| call.ty == GemmQType::Q4K),
+            #[cfg(all(test, feature = "cuda-arms-qualification"))]
+            partition_sms,
             w: self.raw_range(&call.w)?,
             y: self.raw_range(&call.y)?,
             dst: self.raw_range(&call.dst)?,
