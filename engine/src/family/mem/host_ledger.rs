@@ -3255,4 +3255,83 @@ mod property_window {
             );
         }
     }
+
+    #[test]
+    fn headroom_for_self_strict_grant_subtracts_only_self_quarantine() {
+        let dev = "cuda:ord:0";
+        let parent_state = LocalPhysicalState {
+            healthy_backed_bytes: [2048, 0, 0, 0],
+            issued_grants: vec![IssuedGrantSpec {
+                grant_id: 7,
+                device_key: Some(dev.to_owned()),
+                strict_ceiling: true,
+                authorized_bytes: [1024, 0, 0, 0],
+                parent_backed_bytes: [512, 0, 0, 0],
+                ..IssuedGrantSpec::default()
+            }],
+            ..LocalPhysicalState::default()
+        };
+        let parent_peer = PeerPhysicalRecord {
+            pid: 100,
+            instance_id: 1,
+            device_key: Some(dev.to_owned()),
+            topology: CrossProcessTopologyKind::Discrete,
+            state: parent_state,
+        };
+        let self_state = LocalPhysicalState {
+            healthy_backed_bytes: [256, 0, 0, 0],
+            claim_grant: Some((1, 7)),
+            ..LocalPhysicalState::default()
+        };
+        let claim_spec = WorkerGrantSpec {
+            directory: PathBuf::from("/tmp/host-ledger-quarantine-unit"),
+            parent_pid: 100,
+            parent_instance_id: 1,
+            grant_id: 7,
+            device_key: Some(dev.to_owned()),
+            strict_ceiling: true,
+            authorized_bytes: [1024, 0, 0, 0],
+            unified_accel_authorized: 0,
+            commitment_version: 1,
+        };
+        let mk_quar = |instance_id: u64, handle_id: u64, bytes: u64| CrossProcessQuarantineRecord {
+            owner_pid: 100 + instance_id as u32,
+            instance_id,
+            handle_id,
+            owner_id: instance_id,
+            domain: 0,
+            slot_dom: 0,
+            category: 0,
+            device_key: Some(dev.to_owned()),
+            bytes,
+            unified_accel: false,
+            reason: "unit test".to_owned(),
+        };
+        let self_quar = mk_quar(2, 1, 128);
+        let peer_quar = mk_quar(3, 2, 384);
+
+        let headroom = |quarantines: Vec<CrossProcessQuarantineRecord>| {
+            CrossProcessSnapshot {
+                peers: vec![parent_peer.clone()],
+                quarantines,
+            }
+            .headroom_for_self(
+                2,
+                Some(dev),
+                &self_state,
+                Some(&claim_spec),
+                CrossProcessPool::DiscreteDevice,
+                8192,
+                0,
+                0,
+            )
+        };
+
+        // Strict ceiling 1024 - self quarantine 128 - self backed 256 = 640 (peer 384 excluded).
+        assert_eq!(headroom(vec![self_quar.clone(), peer_quar.clone()]), 640);
+        // Only self quarantine still subtracts 128.
+        assert_eq!(headroom(vec![self_quar]), 640);
+        // Only peer quarantine leaves the strict grant ceiling at 1024 - 256 = 768.
+        assert_eq!(headroom(vec![peer_quar]), 768);
+    }
 }
