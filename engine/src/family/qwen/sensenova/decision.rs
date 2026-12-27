@@ -696,7 +696,7 @@ impl DecisionEngine {
 
     /// The hidden rows of `tokens` after the last block: on the device the engine holds, else
     /// on the host.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "native-cuda"))]
     fn hidden_rows(
         &self,
         projector: &mut impl Projector<Weight = GgufMatrix>,
@@ -780,7 +780,7 @@ impl DecisionEngine {
     ) -> Result<Option<Vec<Vec<f32>>>, EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if let Some(device) = &self.device {
-            let sequences: Vec<Vec<u32>> = prepared.iter().map(|(_, _, t)| t.clone()).collect();
+            let sequences: Vec<&[u32]> = prepared.iter().map(|(_, _, t)| t.as_slice()).collect();
             return device.readout_rows_batch(projector, &self.weights, &sequences, cancel);
         }
         let mut readouts = Vec::with_capacity(prepared.len());
@@ -1588,7 +1588,7 @@ mod tests {
 
     /// Batched multi-question GPU pass matches single-question readouts and releases
     /// `ExecutionWorkspace` bytes from `ResourceLedger` after completion.
-    #[cfg(feature = "native-cuda")]
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     #[test]
     #[ignore = "needs SENSENOVA_DECISION_GGUF, the released checkpoint, and a CUDA device"]
     fn batched_multi_question_matches_single_question_readouts() {
@@ -1641,8 +1641,9 @@ mod tests {
         assert_eq!(before, STAGED_WEIGHT_BYTES as u64);
         let cancel = AtomicBool::new(false);
         let t_batch = std::time::Instant::now();
+        let seq_refs: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
         let batched = device
-            .readout_rows_batch(&mut projector, &engine.weights, &sequences, &cancel)
+            .readout_rows_batch(&mut projector, &engine.weights, &seq_refs, &cancel)
             .unwrap()
             .unwrap();
         let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;

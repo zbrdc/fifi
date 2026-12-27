@@ -155,57 +155,115 @@ fn row_bytes(tokens: usize, width: usize) -> Result<usize, EngError> {
         .ok_or_else(|| EngError::MemoryPlan("sensenova-decision: workspace size overflows".into()))
 }
 
+struct WorkLayout {
+    delta_ld: usize,
+    conv_dim: usize,
+    q_width: usize,
+    kv_width: usize,
+    attn_ld: usize,
+    ffn_width: usize,
+    core_width: usize,
+    conv_state: usize,
+    scan_state: usize,
+    pack: usize,
+    total_bytes: usize,
+}
+
+impl WorkLayout {
+    fn new(tokens: usize, shape: &LoopShape) -> Result<Self, EngError> {
+        let overflow =
+            || EngError::MemoryPlan("sensenova-decision: workspace size overflows".into());
+        let delta_inner = shape
+            .delta_value_heads
+            .checked_mul(shape.delta_value_dim)
+            .ok_or_else(overflow)?;
+        let conv_k = shape
+            .delta_key_heads
+            .checked_mul(shape.delta_key_dim)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(overflow)?;
+        let conv_dim = conv_k.checked_add(delta_inner).ok_or_else(overflow)?;
+        let qkvz_dim = conv_dim.checked_add(delta_inner).ok_or_else(overflow)?;
+        let beta_alpha = shape
+            .delta_value_heads
+            .checked_mul(2)
+            .ok_or_else(overflow)?;
+        let delta_ld = qkvz_dim.checked_add(beta_alpha).ok_or_else(overflow)?;
+        let conv_state = conv_bytes(ConvShape {
+            m: 1,
+            channels: conv_dim,
+            ld: delta_ld,
+        })?
+        .state;
+        let scan_state = shape
+            .delta_value_heads
+            .checked_mul(shape.delta_key_dim)
+            .and_then(|n| n.checked_mul(shape.delta_value_dim))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(overflow)?;
+        let q_width = shape
+            .heads_q
+            .checked_mul(shape.head_dim)
+            .ok_or_else(overflow)?;
+        let kv_width = shape
+            .heads_kv
+            .checked_mul(shape.head_dim)
+            .ok_or_else(overflow)?;
+        let attn_ld = q_width
+            .checked_add(kv_width)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(overflow)?;
+        let ffn_width = shape.feed_forward.checked_mul(2).ok_or_else(overflow)?;
+        let core_width = delta_inner.max(q_width);
+        let pack = tokens
+            .checked_mul(shape.hidden)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(overflow)?
+            .max(PACK_BYTES);
+        let widths = [
+            shape.hidden,
+            shape.hidden,
+            shape.hidden,
+            core_width,
+            delta_ld,
+            conv_dim,
+            attn_ld,
+            q_width,
+            kv_width,
+            kv_width,
+            ffn_width,
+            shape.feed_forward,
+        ];
+        let mut total_bytes = 0usize;
+        for width in widths {
+            total_bytes = total_bytes
+                .checked_add(round_16(row_bytes(tokens, width)?)?)
+                .ok_or_else(overflow)?;
+        }
+        for fixed in [conv_state, scan_state, pack] {
+            total_bytes = total_bytes
+                .checked_add(round_16(fixed)?)
+                .ok_or_else(overflow)?;
+        }
+        Ok(Self {
+            delta_ld,
+            conv_dim,
+            q_width,
+            kv_width,
+            attn_ld,
+            ffn_width,
+            core_width,
+            conv_state,
+            scan_state,
+            pack,
+            total_bytes,
+        })
+    }
+}
+
 /// Computes the exact 16-byte-rounded device bytes of all 15 `Work` buffers.
 pub(crate) fn work_bytes(tokens: usize, shape: &LoopShape) -> Result<usize, EngError> {
-    let overflow = || EngError::MemoryPlan("sensenova-decision: workspace size overflows".into());
-    let delta_ld = shape
-        .qkvz_dim()
-        .checked_add(2 * shape.delta_value_heads)
-        .ok_or_else(overflow)?;
-    let conv_state = conv_bytes(ConvShape {
-        m: 1,
-        channels: shape.conv_dim(),
-        ld: delta_ld,
-    })?
-    .state;
-    let scan_state = shape
-        .delta_value_heads
-        .checked_mul(shape.delta_key_dim)
-        .and_then(|n| n.checked_mul(shape.delta_value_dim))
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(overflow)?;
-    let q_width = shape.heads_q * shape.head_dim;
-    let kv_width = shape.heads_kv * shape.head_dim;
-    let attn_ld = 2 * (q_width + kv_width);
-    let pack = tokens
-        .checked_mul(shape.hidden)
-        .and_then(|n| n.checked_mul(2))
-        .ok_or_else(overflow)?
-        .max(PACK_BYTES);
-    let widths = [
-        shape.hidden,
-        shape.hidden,
-        shape.hidden,
-        shape.delta_inner().max(q_width),
-        delta_ld,
-        shape.conv_dim(),
-        attn_ld,
-        q_width,
-        kv_width,
-        kv_width,
-        2 * shape.feed_forward,
-        shape.feed_forward,
-    ];
-    let mut total = 0usize;
-    for width in widths {
-        total = total
-            .checked_add(round_16(row_bytes(tokens, width)?)?)
-            .ok_or_else(overflow)?;
-    }
-    for fixed in [conv_state, scan_state, pack] {
-        total = total.checked_add(round_16(fixed)?).ok_or_else(overflow)?;
-    }
-    Ok(total)
+    Ok(WorkLayout::new(tokens, shape)?.total_bytes)
 }
 
 /// Returns true for a shape whose per-sequence slice strides are 16-byte aligned.
@@ -225,8 +283,9 @@ pub(crate) fn can_batch_slices(shape: &LoopShape) -> bool {
 /// Computes the largest batch token count fitting `free_bytes` minus safety margin.
 pub(crate) fn max_batch_tokens_for_free(free_bytes: usize, shape: &LoopShape) -> usize {
     let budget = free_bytes.saturating_sub(WORK_FREE_MARGIN_BYTES);
-    if work_bytes(1, shape).is_err_and(|_| true) || work_bytes(1, shape).is_ok_and(|b| b > budget) {
-        return 0;
+    match work_bytes(1, shape) {
+        Ok(b) if b <= budget => {}
+        _ => return 0,
     }
     let (mut lo, mut hi) = (1usize, MAX_BATCH_TOKENS);
     while lo < hi {
@@ -511,77 +570,45 @@ struct Work {
 impl Work {
     fn new(
         ctx: &CudaContext,
-        ledger: &ResourceLedger,
+        ledger: &Arc<ResourceLedger>,
         owner: ResourceOwnerId,
         tokens: usize,
         shape: &LoopShape,
     ) -> Result<Self, EngError> {
-        let total = work_bytes(tokens, shape)?;
+        let layout = WorkLayout::new(tokens, shape)?;
         let reservation = ledger
             .try_reserve(
                 owner,
                 ledger.canonical_device_domain(),
                 ResourceCategory::ExecutionWorkspace,
-                total as u64,
+                layout.total_bytes as u64,
             )
             .map_err(|err| EngError::MemoryPlan(format!("sensenova-decision: {err}")))?;
-        let pack = row_bytes(tokens, shape.hidden)?
-            .checked_div(2)
-            .ok_or_else(|| EngError::MemoryPlan("sensenova-decision: pack size overflows".into()))?
-            .max(PACK_BYTES);
         let buffer =
             |bytes: usize| -> Result<DeviceBuffer, EngError> { ctx.allocate(round_16(bytes)?) };
         let rows =
             |width: usize| -> Result<DeviceBuffer, EngError> { buffer(row_bytes(tokens, width)?) };
-        let delta_ld = shape.qkvz_dim() + 2 * shape.delta_value_heads;
-        let conv_state_bytes = conv_bytes(ConvShape {
-            m: 1,
-            channels: shape.conv_dim(),
-            ld: delta_ld,
-        })?
-        .state;
-        let scan_state_bytes =
-            shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim * 4;
         let work = Self {
             tokens,
             residual: rows(shape.hidden)?,
             normed: rows(shape.hidden)?,
             mixer: rows(shape.hidden)?,
-            core: rows(shape.delta_inner().max(shape.heads_q * shape.head_dim))?,
-            delta_proj: rows(delta_ld)?,
-            conv_rows: rows(shape.conv_dim())?,
+            core: rows(layout.core_width)?,
+            delta_proj: rows(layout.delta_ld)?,
+            conv_rows: rows(layout.conv_dim)?,
             // The byte count is the conv kernel's own: its state ring holds three taps a channel.
-            conv_state: buffer(conv_state_bytes)?,
-            scan_state: buffer(scan_state_bytes)?,
-            attn_proj: rows(2 * (shape.heads_q + shape.heads_kv) * shape.head_dim)?,
-            q_rows: rows(shape.heads_q * shape.head_dim)?,
-            k_rows: rows(shape.heads_kv * shape.head_dim)?,
-            v_rows: rows(shape.heads_kv * shape.head_dim)?,
-            ffn: rows(2 * shape.feed_forward)?,
+            conv_state: buffer(layout.conv_state)?,
+            scan_state: buffer(layout.scan_state)?,
+            attn_proj: rows(layout.attn_ld)?,
+            q_rows: rows(layout.q_width)?,
+            k_rows: rows(layout.kv_width)?,
+            v_rows: rows(layout.kv_width)?,
+            ffn: rows(layout.ffn_width)?,
             gated: rows(shape.feed_forward)?,
-            pack: buffer(pack)?,
+            pack: buffer(layout.pack)?,
             _alloc: reservation.commit(),
         };
         Ok(work)
-    }
-}
-
-/// Zero bytes for the two recurrent states of a block: `conv` is as long as the staged conv
-/// state buffer.
-struct Zeros {
-    conv: Vec<u8>,
-    scan: Vec<u8>,
-}
-
-impl Zeros {
-    fn new(shape: &LoopShape, conv_state: usize) -> Self {
-        Self {
-            conv: vec![0u8; conv_state],
-            scan: vec![
-                0u8;
-                shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim * 4
-            ],
-        }
     }
 }
 
@@ -698,13 +725,13 @@ impl DecisionDevice {
         &self,
         projector: &mut impl Projector<Weight = GgufMatrix>,
         weights: &DecisionWeights,
-        sequences: &[Vec<u32>],
+        sequences: &[&[u32]],
         cancel: &AtomicBool,
     ) -> Result<Option<Vec<Vec<f32>>>, EngError> {
         if sequences.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let lengths: Vec<usize> = sequences.iter().map(Vec::len).collect();
+        let lengths: Vec<usize> = sequences.iter().map(|s| s.len()).collect();
         for &len in &lengths {
             if len == 0 {
                 return Err(EngError::BadRequest(
@@ -772,10 +799,9 @@ impl DecisionDevice {
             .flat_map(|value| value.to_le_bytes())
             .collect();
         work.residual.write_at(&self.stream, 0, &bytes)?;
-        let zeros = Zeros::new(&self.shape, work.conv_state.bytes());
         let spans = token_offsets(lengths);
         for (at, block) in self.blocks.iter().enumerate() {
-            self.block_batch(&work, at, block, &spans, &zeros)?;
+            self.block_batch(&work, at, block, &spans)?;
         }
         // The last FFN output joins the residual. The kernel always writes a norm; the readout
         // takes the residual, so no f32 norm output is asked for.
@@ -842,7 +868,6 @@ impl DecisionDevice {
         at: usize,
         block: &Block,
         spans: &[(usize, usize)],
-        zeros: &Zeros,
     ) -> Result<(), EngError> {
         let rows = work.tokens * self.shape.hidden * 4;
         let delta = (at > 0).then(|| work.mixer.range(0, rows)).transpose()?;
@@ -850,9 +875,7 @@ impl DecisionDevice {
         let normed = work.normed.range(0, rows)?;
         let mixer = work.mixer.range(0, rows)?;
         match &block.mixer {
-            MixerWeights::Delta { .. } => {
-                self.delta_batch(work, block, normed, mixer, spans, zeros)?
-            }
+            MixerWeights::Delta { .. } => self.delta_batch(work, block, normed, mixer, spans)?,
             MixerWeights::Attn { .. } => self.attention_batch(work, block, normed, mixer, spans)?,
         }
         self.norm(work, Some(mixer), &block.post_norm, true)?;
@@ -867,7 +890,6 @@ impl DecisionDevice {
         normed: DeviceRange<'_>,
         mixer: DeviceRange<'_>,
         spans: &[(usize, usize)],
-        zeros: &Zeros,
     ) -> Result<(), EngError> {
         let MixerWeights::Delta {
             qkvz,
@@ -905,7 +927,9 @@ impl DecisionDevice {
                 .conv_rows
                 .range(off * conv_dim * 4, len * conv_dim * 4)?;
             let core_s = work.core.range(off * inner * 4, len * inner * 4)?;
-            work.conv_state.write_at(stream, 0, &zeros.conv)?;
+            let conv_state_bytes = work.conv_state.bytes();
+            let scan_state_bytes = work.scan_state.bytes();
+            work.conv_state.zero_at(stream, 0, conv_state_bytes)?;
             ctx.gdn_conv(
                 stream,
                 ConvCall {
@@ -916,11 +940,11 @@ impl DecisionDevice {
                     },
                     proj: proj_s,
                     weights: conv.range(0, conv.bytes())?,
-                    state: work.conv_state.range(0, zeros.conv.len())?,
+                    state: work.conv_state.range(0, conv_state_bytes)?,
                     out: conv_out_s,
                 },
             )?;
-            work.scan_state.write_at(stream, 0, &zeros.scan)?;
+            work.scan_state.zero_at(stream, 0, scan_state_bytes)?;
             let scan = ScanShape {
                 m: len,
                 p0: 0,
@@ -946,7 +970,7 @@ impl DecisionDevice {
                         dt_bias: dt_bias.range(0, dt_bias.bytes())?,
                         norm_w: norm.range(0, norm.bytes())?,
                     },
-                    state: work.scan_state.range(0, zeros.scan.len())?,
+                    state: work.scan_state.range(0, scan_state_bytes)?,
                     o_out: core_s,
                     status: None,
                 },
