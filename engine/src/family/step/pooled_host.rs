@@ -29,7 +29,7 @@ use crate::{
         mem::{
             phase_residency::{KvContractionStep, KvGrowthStep, PhaseDecision},
             residency_transition::{
-                KvGrowthPlan, KvResizeOutcome, ResidencyTransitionTarget,
+                ExpertGrowthLimit, KvGrowthPlan, KvResizeOutcome, ResidencyTransitionTarget,
                 WholeLayerPromotionOutcome, execute_kv_growth, execute_phase_decision,
             },
             resource_cost::{MemoryHeadroomInput, SharedResourceCost},
@@ -520,6 +520,7 @@ impl<D: PooledDeviceStep> PooledStepHost<D> {
 struct PooledStepTransitionTarget<'a, D: PooledDeviceStep> {
     dev: &'a mut D,
     runtime_floor: u64,
+    expert_budget_bytes: u64,
     kv_context: usize,
     initial_kv_context: usize,
     kv_bytes: u64,
@@ -589,7 +590,14 @@ impl<D: PooledDeviceStep> ResidencyTransitionTarget for PooledStepTransitionTarg
 
     fn refill_disposable_cache(&mut self) -> Result<(u64, usize), EngError> {
         let free = self.free_device_bytes().unwrap_or(0);
-        let slack_bytes = free.saturating_sub(self.runtime_floor);
+        // The pooled refill restores the same compacted banks as whole-layer promotion.
+        let limit = ExpertGrowthLimit {
+            headroom_bytes: self.runtime_floor,
+            max_growth_bytes: self
+                .expert_budget_bytes
+                .saturating_sub(self.resident_expert_bytes()),
+        };
+        let slack_bytes = limit.remaining(free, 0);
         if slack_bytes == 0 {
             return Ok((0, 0));
         }
@@ -678,10 +686,10 @@ impl<D: PooledDeviceStep> ResidencyTransitionTarget for PooledStepTransitionTarg
 
     fn promote_whole_layers(
         &mut self,
-        headroom_bytes: u64,
+        limit: ExpertGrowthLimit,
     ) -> Result<WholeLayerPromotionOutcome, (Vec<u32>, EngError)> {
         self.dev
-            .run_expert_residency_op(ExpertResidencyOp::PromoteWholeLayers { headroom_bytes })
+            .run_expert_residency_op(ExpertResidencyOp::PromoteWholeLayers(limit))
             .map(|res| res.promotion)
     }
 
@@ -1392,6 +1400,7 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         let mut target = PooledStepTransitionTarget {
             dev: self.stepper.device_mut(),
             runtime_floor,
+            expert_budget_bytes: step.new_expert_budget_bytes,
             kv_context,
             initial_kv_context: initial_kv,
             kv_bytes: step.new_kv_bytes.saturating_sub(step.added_kv_bytes),
@@ -1420,39 +1429,26 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
             return Ok(());
         }
         if self.stepper.device().free_device_bytes().is_some()
-            && self
-                .progressive_kv
-                .as_mut()
-                .and_then(StepProgressiveKvCoordinator::phase_runtime_mut)
-                .is_some()
+            && let Some(coord) = self.progressive_kv.as_mut()
+            && coord.phase_runtime_mut().is_some()
         {
             let runtime_floor = crate::family::mem::DEVICE
                 .runtime_overhead_floor
                 .saturating_add(decision.transition_cost.temp_headroom_bytes);
-            let (initial_kv, kv_bytes) = self.progressive_kv.as_ref().map_or_else(
-                || (self.stepper.device().context_cells(), 0),
-                |c| (c.initial_physical_tokens(), c.current_kv_bytes()),
-            );
             let kv_context = self.stepper.device().ceiling_cells();
             let mut target = PooledStepTransitionTarget {
                 dev: self.stepper.device_mut(),
                 runtime_floor,
+                expert_budget_bytes: coord.current_expert_budget_bytes(),
                 kv_context,
-                initial_kv_context: initial_kv,
-                kv_bytes,
+                initial_kv_context: coord.initial_physical_tokens(),
+                kv_bytes: coord.current_kv_bytes(),
                 planned_growth: None,
                 pending_kv_step: None,
             };
-            let transitioned_bytes = {
-                let rt = self
-                    .progressive_kv
-                    .as_mut()
-                    .and_then(StepProgressiveKvCoordinator::phase_runtime_mut);
-                execute_phase_decision(rt, &mut target, decision)?
-            };
-            if let Some(coord) = self.progressive_kv.as_mut() {
-                coord.record_phase_transition_bytes(transitioned_bytes);
-            }
+            let transitioned_bytes =
+                execute_phase_decision(coord.phase_runtime_mut(), &mut target, decision)?;
+            coord.record_phase_transition_bytes(transitioned_bytes);
         }
         self.stepper
             .device_mut()
@@ -2277,7 +2273,9 @@ mod tests {
                             ..ExpertResidencyOpResult::default()
                         })
                     }
-                    ExpertResidencyOp::PromoteWholeLayers { headroom_bytes } => {
+                    ExpertResidencyOp::PromoteWholeLayers(limit) => {
+                        let headroom_bytes = limit.headroom_bytes;
+                        assert!(limit.max_growth_bytes >= 256 << 20);
                         s.ops.push(format!("promote_whole:{headroom_bytes}"));
                         if s.fail_promote {
                             return Err((
@@ -2534,18 +2532,24 @@ mod tests {
             let mut target = PooledStepTransitionTarget {
                 dev: host.stepper.device_mut(),
                 runtime_floor: crate::family::mem::DEVICE.runtime_overhead_floor,
+                expert_budget_bytes: 0,
                 kv_context: 65_536,
                 initial_kv_context: 16_384,
                 kv_bytes: 0,
                 planned_growth: None,
                 pending_kv_step: None,
             };
+            let before = st.borrow().ops.len();
+            assert_eq!(target.refill_disposable_cache().unwrap(), (0, 0));
+            assert_eq!(st.borrow().ops.len(), before);
+            target.expert_budget_bytes = target.resident_expert_bytes() + (16 << 20);
             st.borrow_mut().refill_partial_err =
                 Some(EngError::MemoryPlan("vram floor reached on layer 9".into()));
             let (bytes, slots) = target
                 .refill_disposable_cache()
                 .expect("best-effort MemoryPlan stop must not fail request");
             assert_eq!((bytes, slots), (16 << 20, 2));
+            assert_eq!(st.borrow().ops[before], format!("refill:{}", 16 << 20));
 
             st.borrow_mut().refill_partial_err = Some(EngError::Backend {
                 operation: "expert_restore",

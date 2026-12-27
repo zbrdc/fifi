@@ -55,7 +55,7 @@ For `fifisrv check` on a GGUF directory, pass `--tokenizer-dir` explicitly.
 | `FIFI_INKLING_CONTEXT_TOKENS` | auto-planned on CUDA (`8192` on CPU / DSpark) | Context limit override (`1` to `1,048,576`. `context_limit` in the engine JSON entry sets the same bound). |
 | `FIFI_INKLING_CPU_REFERENCE` | off | `1` forces CPU execution (`1` on both CPU and CUDA flags fails startup). |
 | `FIFI_INKLING_CUDA_REFERENCE` | off | `1` forces CUDA execution. |
-| `FIFI_INKLING_CUDA_RESIDENT_EXPERT_MIB` | unlimited | Caps VRAM budget for resident packed expert banks (`0` streams all experts). |
+| `FIFI_INKLING_CUDA_RESIDENT_EXPERT_MIB` | unlimited | Caps the combined size of resident packed experts and adaptive cache banks, including prefill promotions (`0` streams all experts). This is not a limit on total device memory. |
 | `FIFI_INKLING_CUDA_RAM_EXPERT_MIB` | auto | Unset or `auto` sizes host-RAM warming via authoritative host headroom for cold layers (`0` forces demand paging. Positive MiB caps warming). |
 | `FIFI_INKLING_CUDA_PREFILL_ROWS` | auto (`512`–`2048`) | Prompt tokens grouped per prefill chunk (`1` runs single-token prefill. Values above `4096` clamp to `4096`). |
 | `FIFI_INKLING_DSPARK_GGUF` | unset | Path to the Inkling 2 Mini DSpark sidecar GGUF for speculative decoding. |

@@ -48,6 +48,22 @@ pub(crate) struct KvResizeOutcome {
     pub(crate) min_free_bytes: u64,
 }
 
+/// Free device memory and the planned expert allowance are independent limits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExpertGrowthLimit {
+    pub(crate) headroom_bytes: u64,
+    pub(crate) max_growth_bytes: u64,
+}
+
+impl ExpertGrowthLimit {
+    /// Live free memory already reflects earlier uploads. Subtract them only from the plan.
+    pub(crate) fn remaining(self, free_bytes: u64, migrated_bytes: u64) -> u64 {
+        free_bytes
+            .saturating_sub(self.headroom_bytes)
+            .min(self.max_growth_bytes.saturating_sub(migrated_bytes))
+    }
+}
+
 /// Completed whole-layer promotion reported by a backend for `PrefillWholeLayer`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WholeLayerPromotionOutcome {
@@ -345,12 +361,12 @@ pub(crate) trait ResidencyTransitionTarget {
     /// Contracts physical KV rings back to the initial rung on an empty reset, if configured.
     fn contract_physical_kv_to_initial(&mut self) -> Result<Option<KvResizeOutcome>, EngError>;
 
-    /// Promotes cold whole layers into remaining headroom for `PrefillWholeLayer`.
+    /// Promote only within both the device floor and the remaining planned whole-layer bytes.
     /// On error or cancellation, returns `(partially_promoted_layers, err)` so the shared driver
     /// can roll back every partially promoted layer and restore the disposable cache cleanly.
     fn promote_whole_layers(
         &mut self,
-        headroom_bytes: u64,
+        limit: ExpertGrowthLimit,
     ) -> Result<WholeLayerPromotionOutcome, (Vec<u32>, EngError)>;
     /// Evicts the specified whole layers (zero host writeback) and returns freed bytes.
     fn evict_whole_layers(&mut self, layers: &[u32]) -> u64;
@@ -558,7 +574,16 @@ fn run_prefill_promotion<T: ResidencyTransitionTarget>(
     let released_workspace_bytes = target.release_transient_workspace();
     let (cleared_cache_bytes, cleared_cache_slots) = target.clear_disposable_cache();
 
-    let outcome = match target.promote_whole_layers(headroom) {
+    let plan = rt
+        .controller
+        .allocation_for(ResidencyMode::PrefillWholeLayer);
+    let limit = ExpertGrowthLimit {
+        headroom_bytes: headroom,
+        max_growth_bytes: plan
+            .whole_bytes
+            .saturating_sub(target.resident_expert_bytes()),
+    };
+    let outcome = match target.promote_whole_layers(limit) {
         Ok(o) => o,
         Err((partial_promoted, err)) => {
             // Transactional rollback: synchronize, drop any partially promoted layers, and
@@ -1106,7 +1131,7 @@ mod tests {
 
         fn promote_whole_layers(
             &mut self,
-            headroom_bytes: u64,
+            limit: ExpertGrowthLimit,
         ) -> Result<WholeLayerPromotionOutcome, (Vec<u32>, EngError)> {
             let mut promoted = Vec::new();
             let mut bytes = 0u64;
@@ -1122,7 +1147,7 @@ mod tests {
                         },
                     ));
                 }
-                if self.free_bytes < self.layer_bytes + headroom_bytes {
+                if self.layer_bytes > limit.remaining(self.free_bytes, bytes) {
                     break;
                 }
                 self.free_bytes -= self.layer_bytes;
@@ -1195,6 +1220,25 @@ mod tests {
             ResidencyMode::DecodeAdaptiveCache,
         );
         PhaseTransitionRuntime::new(ctrl)
+    }
+
+    #[test]
+    fn prefill_cannot_spend_free_device_bytes_beyond_the_whole_layer_plan() {
+        let mut target = FakeTarget::new();
+        let mut rt = make_runtime(None);
+        target.whole_layers.extend([4, 5]);
+        target.free_bytes -= 2 * target.layer_bytes;
+        let before = target.resident_expert_bytes();
+        let limit = rt
+            .controller
+            .allocation_for(ResidencyMode::PrefillWholeLayer)
+            .whole_bytes;
+        let out =
+            execute_prefill_transition(Some(&mut rt), &mut target, 0, 8192, 8192, None).unwrap();
+        let promo = out.promotion.expect("free VRAM exceeds the remaining plan");
+        assert_eq!(promo.bytes_migrated, limit - before);
+        assert_eq!(target.resident_expert_bytes(), limit);
+        assert!(target.cache_bytes > target.layer_bytes);
     }
 
     #[test]

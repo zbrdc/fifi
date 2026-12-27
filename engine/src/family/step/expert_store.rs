@@ -46,7 +46,7 @@ use crate::family::mem::moe_evict::{
     plan_and_assess_eviction_demand,
 };
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
-use crate::family::mem::residency_transition::WholeLayerPromotionOutcome;
+use crate::family::mem::residency_transition::{ExpertGrowthLimit, WholeLayerPromotionOutcome};
 use crate::family::mem::resource_cost::{
     OwnedTransferFlightGuard, SharedResourceCost, TransferChannel,
 };
@@ -3880,7 +3880,7 @@ impl CompactedExpertStore {
         Ok(changed)
     }
 
-    /// Promotes compacted routed layers back to full whole-layer residency under `headroom_bytes`.
+    /// Promotes compacted routed layers to full residency within the shared growth limit.
     /// On partial failure, returns `(promoted_layers_to_roll_back, err)` matching
     /// [`ResidencyTransitionTarget::promote_whole_layers`].
     pub(crate) fn promote_whole_layers_for_headroom(
@@ -3888,7 +3888,7 @@ impl CompactedExpertStore {
         ctx: &CudaContext,
         stream: &DeviceStream,
         heat: &MoeHeatEpochTracker,
-        headroom_bytes: u64,
+        limit: ExpertGrowthLimit,
         invalidate: impl FnOnce(),
     ) -> Result<WholeLayerPromotionOutcome, (Vec<u32>, EngError)> {
         if !self.any_compacted() {
@@ -3899,9 +3899,7 @@ impl CompactedExpertStore {
             l.pressure_headroom(Some(free_now), 0, self.runtime_active_sessions.get().max(1))
         });
         let outstanding = ph.as_ref().map_or(0, |p| p.outstanding_commitment_bytes);
-        let slack_bytes = free_now
-            .saturating_sub(headroom_bytes)
-            .saturating_sub(outstanding);
+        let slack_bytes = limit.remaining(free_now.saturating_sub(outstanding), 0);
         if slack_bytes == 0 {
             return Ok(WholeLayerPromotionOutcome::default());
         }
@@ -3915,6 +3913,7 @@ impl CompactedExpertStore {
         };
         let plan = self.plan(heat, demand);
         if plan.is_noop()
+            || plan.restore_bytes > slack_bytes
             || self
                 .assess_plan_feasibility(ctx, &plan, outstanding, false)
                 .is_err()
@@ -12567,19 +12566,29 @@ mod tests {
         assert_eq!(occ.draining_bytes, 0);
         assert_eq!(occ.poisoned_bytes, 0);
 
-        // Unsatisfiable headroom floor must refuse promotion without mutating residency or fencing.
+        // Neither device pressure nor exhausted expert budget should mutate residency or fence.
         let full_compacted = store.full_layer_count();
-        let refused = store
-            .promote_whole_layers_for_headroom(&ctx, &stream, &heat, u64::MAX, || {
-                invalidations += 1;
-            })
-            .expect("unsatisfiable headroom returns empty no-op promotion");
-        assert!(refused.promoted_layers.is_empty());
-        assert_eq!(invalidations, 1);
-        assert_eq!(store.full_layer_count(), full_compacted);
+        for (headroom_bytes, max_growth_bytes) in [(u64::MAX, u64::MAX), (0, 0)] {
+            let limit = ExpertGrowthLimit {
+                headroom_bytes,
+                max_growth_bytes,
+            };
+            let refused = store
+                .promote_whole_layers_for_headroom(&ctx, &stream, &heat, limit, || {
+                    invalidations += 1;
+                })
+                .expect("no headroom or budget returns empty promotion");
+            assert!(refused.promoted_layers.is_empty());
+            assert_eq!(invalidations, 1);
+            assert_eq!(store.full_layer_count(), full_compacted);
+        }
 
+        let limit = ExpertGrowthLimit {
+            headroom_bytes: 64 << 20,
+            max_growth_bytes: u64::MAX,
+        };
         let outcome = store
-            .promote_whole_layers_for_headroom(&ctx, &stream, &heat, 64 << 20, || {
+            .promote_whole_layers_for_headroom(&ctx, &stream, &heat, limit, || {
                 invalidations += 1;
             })
             .expect("promote via PinnedUploader");

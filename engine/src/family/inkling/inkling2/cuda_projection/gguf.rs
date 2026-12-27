@@ -23,6 +23,7 @@ use crate::{
             MoeEvictReport, RebalancePlan,
         },
         mem::moe_heat::{MoeHeatConfig, MoeHeatGeometry, MoeHeatReport},
+        mem::residency_transition::{ExpertGrowthLimit, WholeLayerPromotionOutcome},
         mem::resource_cost::resolve_cuda_context_link,
         step::moe_heat_gpu::StepMoeHeat,
     },
@@ -388,11 +389,9 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
 
     fn promote_whole_layers(
         &mut self,
-        headroom_bytes: u64,
-    ) -> Result<
-        crate::family::mem::residency_transition::WholeLayerPromotionOutcome,
-        (Vec<u32>, EngError),
-    > {
+        limit: ExpertGrowthLimit,
+    ) -> Result<WholeLayerPromotionOutcome, (Vec<u32>, EngError)> {
+        let headroom_bytes = limit.headroom_bytes;
         let Some(file) = self.file else {
             return Ok(Default::default());
         };
@@ -423,12 +422,7 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
 
         let mut promoted = Vec::new();
         let mut bytes_migrated = 0u64;
-        let mut min_free_bytes = self
-            .cuda
-            .context
-            .memory_info()
-            .map(|i| i.free as u64)
-            .unwrap_or(0);
+        let mut min_free_bytes = self.cuda.free_device_bytes().unwrap_or(0);
         let mut pinned_dma = false;
         let mut uploader = self
             .aux
@@ -437,11 +431,11 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
         let mut resident = self.cuda.resident.borrow_mut();
         for layer_ref in candidates {
             let need: u64 = layer_ref.parts.iter().map(|p| p.bytes.len() as u64).sum();
-            let free = match self.cuda.context.memory_info() {
-                Ok(i) => i.free as u64,
+            let free = match self.cuda.free_device_bytes() {
+                Ok(free) => free,
                 Err(err) => return Err((promoted, err)),
             };
-            if free < need.saturating_add(headroom_bytes) {
+            if need > limit.remaining(free, bytes_migrated) {
                 continue;
             }
             let ok = if let Some(up) = uploader.as_deref_mut() {
@@ -472,12 +466,7 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
                     false,
                 ) {
                     Ok(()) => {
-                        let after = self
-                            .cuda
-                            .context
-                            .memory_info()
-                            .map(|i| i.free as u64)
-                            .unwrap_or(0);
+                        let after = self.cuda.free_device_bytes().unwrap_or(0);
                         if after < headroom_bytes {
                             let _ = resident.evict_whole_layer(layer_ref.layer);
                             break;
@@ -491,12 +480,7 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
                 }
             };
             if ok {
-                let after = self
-                    .cuda
-                    .context
-                    .memory_info()
-                    .map(|i| i.free as u64)
-                    .unwrap_or(0);
+                let after = self.cuda.free_device_bytes().unwrap_or(0);
                 min_free_bytes = min_free_bytes.min(after);
                 bytes_migrated = bytes_migrated.saturating_add(need);
                 promoted.push(layer_ref.layer);
@@ -507,14 +491,12 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
         {
             return Err((promoted, err));
         }
-        Ok(
-            crate::family::mem::residency_transition::WholeLayerPromotionOutcome {
-                promoted_layers: promoted,
-                bytes_migrated,
-                min_free_bytes,
-                pinned_dma,
-            },
-        )
+        Ok(WholeLayerPromotionOutcome {
+            promoted_layers: promoted,
+            bytes_migrated,
+            min_free_bytes,
+            pinned_dma,
+        })
     }
 
     fn evict_whole_layers(&mut self, layers: &[u32]) -> u64 {

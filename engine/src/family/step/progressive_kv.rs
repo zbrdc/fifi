@@ -24,7 +24,7 @@ use crate::family::mem::phase_residency::{
     PhaseResidencyController, PhaseThroughput, ProgressiveKvArbitrator, ProgressiveKvConfig,
     ResidencyGeometry, ResidencyMode, TransitionCostModel, WorkloadTurn,
 };
-use crate::family::mem::residency_transition::PhaseTransitionRuntime;
+use crate::family::mem::residency_transition::{ExpertGrowthLimit, PhaseTransitionRuntime};
 
 /// Shared expert-residency action dispatched from [`super::pooled_host::PooledStepHost`] to
 /// [`super::pooled_host::PooledDeviceStep`] without exposing CUDA-only types in host traits.
@@ -33,9 +33,7 @@ pub(crate) enum ExpertResidencyOp<'a> {
     EvictWholeLayers {
         deficit_bytes: u64,
     },
-    PromoteWholeLayers {
-        headroom_bytes: u64,
-    },
+    PromoteWholeLayers(ExpertGrowthLimit),
     EvictSpecificLayers {
         layers: &'a [u32],
     },
@@ -1303,9 +1301,21 @@ fn moe_assess_demand_plan(
         Some((_, false)) => None,
         _ => Some(ctx),
     };
-    super::expert_store::CompactedExpertStore::assess_demand(
+    let assessed = super::expert_store::CompactedExpertStore::assess_demand(
         store, heat, check_ctx, demand, protected,
-    )
+    );
+    // A disabled eviction policy can propose restoring everything, regardless of slack.
+    if let (Some((slack, _)), Some(plan)) = (slack_restore, &assessed.0)
+        && plan.restore_bytes > slack
+    {
+        return (
+            None,
+            ReclaimDisposition::ResourceConstrained {
+                reason: "expert_restore_exceeds_slack",
+            },
+        );
+    }
+    assessed
 }
 
 #[cfg(feature = "native-cuda")]
@@ -1455,14 +1465,14 @@ pub(crate) fn moe_evict_whole_layers(
     .map(Option::unwrap_or_default)
 }
 
-/// Shared CUDA helper promoting compacted routed layers back to full residency under `headroom_bytes`.
+/// Shared CUDA helper promoting compacted routed layers within the shared growth limit.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn moe_promote_whole_layers(
     store: Option<&mut super::expert_store::CompactedExpertStore>,
     heat: Option<&super::moe_heat_gpu::StepMoeHeat>,
     ctx: &crate::kernels::cuda::CudaContext,
     stream: &crate::kernels::cuda::DeviceStream,
-    headroom_bytes: u64,
+    limit: ExpertGrowthLimit,
     invalidate: impl FnOnce(),
 ) -> Result<
     crate::family::mem::residency_transition::WholeLayerPromotionOutcome,
@@ -1472,7 +1482,7 @@ pub(crate) fn moe_promote_whole_layers(
         return Ok(Default::default());
     };
     match heat.with_epoch_tracker(|tracker| {
-        store.promote_whole_layers_for_headroom(ctx, stream, tracker, headroom_bytes, invalidate)
+        store.promote_whole_layers_for_headroom(ctx, stream, tracker, limit, invalidate)
     }) {
         Some(res) => res,
         None => Ok(Default::default()),
@@ -1511,15 +1521,9 @@ pub(crate) fn run_cuda_expert_residency_op(
                 ..ExpertResidencyOpResult::default()
             })
         }
-        ExpertResidencyOp::PromoteWholeLayers { headroom_bytes } => {
-            let promotion = moe_promote_whole_layers(
-                store.as_mut(),
-                heat,
-                ctx,
-                stream,
-                headroom_bytes,
-                invalidate,
-            )?;
+        ExpertResidencyOp::PromoteWholeLayers(limit) => {
+            let promotion =
+                moe_promote_whole_layers(store.as_mut(), heat, ctx, stream, limit, invalidate)?;
             Ok(ExpertResidencyOpResult {
                 bytes: promotion.bytes_migrated,
                 promotion,
