@@ -473,6 +473,13 @@ impl<B: StepVerifyBackend> TokenStepper for StepWindowModel<B> {
     }
 }
 
+// Outputs produced by one backend verify-window evaluation before state commit.
+struct WindowEval {
+    logits: Vec<Vec<f32>>,
+    greedy: Option<Vec<u32>>,
+    device_only: bool,
+}
+
 impl<B: StepVerifyBackend> StepWindowModel<B> {
     fn abort_and_latch(&mut self, ring_opened: bool) {
         if ring_opened && let Some(ring) = &mut self.rollback_ring {
@@ -481,7 +488,7 @@ impl<B: StepVerifyBackend> StepWindowModel<B> {
         self.latch_failure();
     }
 
-    fn run_window_inner(&mut self, inputs: &[u32], mode: WindowMode) -> Result<(), EngError> {
+    fn validate_window_start(&self, inputs: &[u32]) -> Result<(), EngError> {
         if inputs.is_empty() {
             return Err(EngError::BadRequest(
                 "step verify adapter: verify window requires at least one input token".to_owned(),
@@ -502,21 +509,99 @@ impl<B: StepVerifyBackend> StepWindowModel<B> {
                 spec.slack.saturating_add(1),
             )));
         }
+        Ok(())
+    }
 
-        let pre_window_kept =
-            if !self.backend.handles_window_rollback() && self.backend.kept_bytes() > 0 {
-                match self.backend.keep(self.pos) {
-                    Ok(kept) => Some(kept),
-                    Err(err) => {
-                        if !matches!(err, EngError::MemoryPlan(_)) {
-                            self.latch_failure();
-                        }
-                        return Err(err);
-                    }
+    fn snapshot_pre_window(&mut self) -> Result<Option<Kept>, EngError> {
+        if self.backend.handles_window_rollback() || self.backend.kept_bytes() == 0 {
+            return Ok(None);
+        }
+        match self.backend.keep(self.pos) {
+            Ok(kept) => Ok(Some(kept)),
+            Err(err) => {
+                if !matches!(err, EngError::MemoryPlan(_)) {
+                    self.latch_failure();
                 }
-            } else {
-                None
-            };
+                Err(err)
+            }
+        }
+    }
+
+    fn eval_window_greedy(
+        &mut self,
+        inputs: &[u32],
+        vocab: usize,
+    ) -> Result<Option<Vec<u32>>, EngError> {
+        let Some(tokens) = self.backend.verify_rows_greedy(inputs, self.pos, vocab)? else {
+            return Ok(None);
+        };
+        if tokens.len() != inputs.len() || tokens.iter().any(|&t| (t as usize) >= vocab) {
+            return Err(EngError::Backend {
+                operation: B::OPERATION,
+                message: format!(
+                    "verify_rows_greedy returned invalid tokens (len={}, expected={}, vocab={vocab})",
+                    tokens.len(),
+                    inputs.len()
+                ),
+            });
+        }
+        Ok(Some(tokens))
+    }
+
+    fn eval_window_logits(&mut self, inputs: &[u32]) -> Result<Vec<Vec<f32>>, EngError> {
+        let rows = self.backend.verify_rows_logits(inputs, self.pos)?;
+        if rows.len() != inputs.len() {
+            return Err(EngError::Backend {
+                operation: B::OPERATION,
+                message: format!(
+                    "verify_rows_logits returned {} rows for {} inputs",
+                    rows.len(),
+                    inputs.len()
+                ),
+            });
+        }
+        Ok(rows)
+    }
+
+    fn eval_window_backend(
+        &mut self,
+        inputs: &[u32],
+        mode: WindowMode,
+    ) -> Result<WindowEval, EngError> {
+        let mut greedy = None;
+        let mut device_only = false;
+        match mode {
+            WindowMode::Greedy(vocab) => {
+                greedy = self.eval_window_greedy(inputs, vocab)?;
+            }
+            WindowMode::DeviceExact {
+                sampler_vocab,
+                params,
+            } => {
+                device_only = self.backend.verify_rows_device_only(
+                    inputs,
+                    self.pos,
+                    sampler_vocab,
+                    params,
+                )?;
+            }
+            WindowMode::Logits => {}
+        }
+        let logits = if greedy.is_none() && !device_only {
+            self.eval_window_logits(inputs)?
+        } else {
+            Vec::new()
+        };
+        Ok(WindowEval {
+            logits,
+            greedy,
+            device_only,
+        })
+    }
+
+    fn run_window_inner(&mut self, inputs: &[u32], mode: WindowMode) -> Result<(), EngError> {
+        self.validate_window_start(inputs)?;
+        let pre_window_kept = self.snapshot_pre_window()?;
 
         let mut ring_opened = false;
         if let Some(ring) = &mut self.rollback_ring {
@@ -526,71 +611,13 @@ impl<B: StepVerifyBackend> StepWindowModel<B> {
 
         self.begin();
         let start = Instant::now();
-        let mut window_greedy = None;
-        let mut window_device_only = false;
-        let mut window_logits = Vec::new();
-        match mode {
-            WindowMode::Greedy(vocab) => {
-                match self.backend.verify_rows_greedy(inputs, self.pos, vocab) {
-                    Ok(Some(tokens)) => {
-                        if tokens.len() != inputs.len()
-                            || tokens.iter().any(|&t| (t as usize) >= vocab)
-                        {
-                            self.abort_and_latch(ring_opened);
-                            return Err(EngError::Backend {
-                                operation: B::OPERATION,
-                                message: format!(
-                                    "verify_rows_greedy returned invalid tokens (len={}, expected={}, vocab={vocab})",
-                                    tokens.len(),
-                                    inputs.len()
-                                ),
-                            });
-                        }
-                        window_greedy = Some(tokens);
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        self.abort_and_latch(ring_opened);
-                        return Err(err);
-                    }
-                }
-            }
-            WindowMode::DeviceExact {
-                sampler_vocab,
-                params,
-            } => match self
-                .backend
-                .verify_rows_device_only(inputs, self.pos, sampler_vocab, params)
-            {
-                Ok(true) => window_device_only = true,
-                Ok(false) => {}
-                Err(err) => {
-                    self.abort_and_latch(ring_opened);
-                    return Err(err);
-                }
-            },
-            WindowMode::Logits => {}
-        }
-        if window_greedy.is_none() && !window_device_only {
-            window_logits = match self.backend.verify_rows_logits(inputs, self.pos) {
-                Ok(rows) => rows,
-                Err(err) => {
-                    self.abort_and_latch(ring_opened);
-                    return Err(err);
-                }
-            };
-            if window_logits.len() != inputs.len() {
+        let eval = match self.eval_window_backend(inputs, mode) {
+            Ok(eval) => eval,
+            Err(err) => {
                 self.abort_and_latch(ring_opened);
-                return Err(EngError::Backend {
-                    operation: B::OPERATION,
-                    message: format!(
-                        "verify_rows_logits returned {} rows for {} inputs",
-                        window_logits.len(),
-                        inputs.len()
-                    ),
-                });
+                return Err(err);
             }
-        }
+        };
         // On `WindowMode::DeviceExact`, this records the forward pass only; `driver.rs` records
         // the full `run_and_commit` span including `verify_onehot_rows` and tap readback.
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -601,9 +628,9 @@ impl<B: StepVerifyBackend> StepWindowModel<B> {
         self.active_window = Some(ActiveWindow {
             base_pos: self.pos,
             pending_inputs: inputs.to_vec(),
-            window_logits,
-            window_greedy,
-            window_device_only,
+            window_logits: eval.logits,
+            window_greedy: eval.greedy,
+            window_device_only: eval.device_only,
             pre_window_kept,
             ring_opened,
         });
