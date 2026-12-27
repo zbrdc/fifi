@@ -2323,27 +2323,12 @@ mod decision_admission_tests {
     fn decision_cuda_mode_honors_tri_state_and_vram_fallback() {
         let req = 7_410_462_720u64;
         for word in ["0", "false", "off"] {
-            assert_eq!(
-                resolve_decision_cuda_mode(Some(word), true, Some(req * 2), req).unwrap(),
-                false
-            );
+            assert!(!resolve_decision_cuda_mode(Some(word), true, Some(req * 2), req).unwrap());
         }
-        assert_eq!(
-            resolve_decision_cuda_mode(Some("1"), true, Some(1024), req).unwrap(),
-            true
-        );
-        assert_eq!(
-            resolve_decision_cuda_mode(None, true, Some(req - 1), req).unwrap(),
-            false
-        );
-        assert_eq!(
-            resolve_decision_cuda_mode(None, true, Some(req), req).unwrap(),
-            true
-        );
-        assert_eq!(
-            resolve_decision_cuda_mode(None, false, Some(req * 2), req).unwrap(),
-            false
-        );
+        assert!(resolve_decision_cuda_mode(Some("1"), true, Some(1024), req).unwrap());
+        assert!(!resolve_decision_cuda_mode(None, true, Some(req - 1), req).unwrap());
+        assert!(resolve_decision_cuda_mode(None, true, Some(req), req).unwrap());
+        assert!(!resolve_decision_cuda_mode(None, false, Some(req * 2), req).unwrap());
         assert!(resolve_decision_cuda_mode(Some("maybe"), true, Some(req), req).is_err());
     }
 }
