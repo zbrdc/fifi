@@ -13756,9 +13756,9 @@ mod tests {
             accel,
             cat,
             6 * GIB,
-            6 * GIB,
             5 * GIB,
             4 * GIB,
+            3 * GIB,
         );
         alloc.active = false;
         let reserved_after_commit = ledger.unified_accel_reserved.load(Ordering::Relaxed);
@@ -13770,15 +13770,15 @@ mod tests {
             accel,
             cat,
             6 * GIB,
-            6 * GIB,
             5 * GIB,
             4 * GIB,
+            3 * GIB,
         );
         drop(_pub);
         let st = book.owners.get(&owner).cloned().expect("owner present");
         drop(book);
         assert_eq!(reserved_after_commit, 0);
-        assert_eq!(backed_after_commit, 6 * GIB);
+        assert_eq!(backed_after_commit, 5 * GIB);
         let snap = ledger.snapshot().category(slot_dom, cat);
         assert_eq!(snap.outstanding_credits, 6 * GIB);
         assert_eq!(snap.backed_bytes, 0);
@@ -13862,16 +13862,18 @@ mod tests {
         drop(book3);
         assert_eq!(reserved_after_zero_commit, 6 * GIB);
         assert_eq!(backed_after_zero_commit, 3 * GIB);
+        // Step 2 left 2 GiB reserved on HostRam, which shares the unified pool slot.
         let snap3 = ledger.snapshot().category(slot_dom, cat);
-        assert_eq!(snap3.outstanding_credits, 6 * GIB);
+        assert_eq!(snap3.outstanding_credits, 8 * GIB);
         assert_eq!(snap3.backed_bytes, 0);
         assert_eq!(
             ledger.unified_accel_reserved.load(Ordering::Relaxed),
             6 * GIB
         );
         assert_eq!(ledger.unified_accel_backed.load(Ordering::Relaxed), 0);
-        assert_eq!(st3.reserved_credits_bytes, 6 * GIB);
+        assert_eq!(st3.reserved_credits_bytes, 8 * GIB);
         assert_eq!(st3.domain_reserved[accel.index()], 6 * GIB);
+        assert_eq!(st3.domain_reserved[host.index()], 2 * GIB);
         assert_eq!(st3.backed_bytes, 0);
         assert_eq!(st3.domain_backed[accel.index()], 0);
     }
