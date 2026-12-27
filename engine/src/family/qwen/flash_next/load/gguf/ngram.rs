@@ -11,7 +11,7 @@
 
 // The read-ahead hint. Only Linux has `posix_fadvise`, and this module is compiled by the test
 // build on every system (`load.rs`), so the import and the call exist here alone.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(test, feature = "native-cuda")))]
 use rustix::fs::{Advice, fadvise};
 use std::{
     fs::File,
