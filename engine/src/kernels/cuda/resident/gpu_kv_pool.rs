@@ -156,6 +156,8 @@ pub(crate) struct GpuKvShrinkReport {
     pub(crate) backing_generation: u64,
 }
 
+type EvacuationTargets = (Vec<u32>, Vec<u32>);
+
 #[derive(Debug, Clone, Copy)]
 struct VmmSlabPlan {
     mode: GpuKvSlabBackingMode,
@@ -1603,28 +1605,114 @@ impl GpuKvBlockPool {
             ));
         };
         let old_blocks = self.shape.total_blocks;
+        let Some(effective_target) = self.resolve_shrink_target(
+            plan,
+            old_blocks,
+            target_mapped_blocks,
+            live_handles,
+            transient_blocks,
+            cancelled,
+        )?
+        else {
+            return Ok(self.noop_shrink_report(old_blocks, 0, 0));
+        };
+
+        // Pre-validate VMM unmap readiness across every target plane BEFORE evicting prefix leaves,
+        // evacuating live blocks, or mutating logical pool capacity (B3: prevents logical-before-
+        // physical desync if an active backing lease, capture window, poison, or terminal state
+        // would refuse unmap cleanly).
+        let pre_code_chunks =
+            plan.delta_code_chunk_indices(self.shape, effective_target, old_blocks);
+        let pre_scale_chunks =
+            plan.delta_scale_chunk_indices(self.shape, effective_target, old_blocks);
+        self.check_vmm_unmap_readiness(&pre_code_chunks, &pre_scale_chunks)?;
+
+        // Step 1: Evict idle cached prefix leaves strictly in the tail `[effective_target..old]`.
+        let mut evicted_prefix_blocks = self.evict_tail_prefix_blocks(effective_target)?;
+
+        // Step 2: Identify remaining live blocks in the tail and evacuate them into free low slots.
+        let live_tail = self.pool.live_blocks_above(effective_target);
+        let mut evacuated_live_blocks = 0usize;
+        if !live_tail.is_empty() {
+            // Check that every live tail block is accounted for by either `live_handles`,
+            // `caches`, or `transient_blocks`; if there are unattached/unknown live pins we cannot
+            // safely rewrite their block tables, so refuse contraction cleanly.
+            if !self.tail_blocks_fully_accounted(&live_tail, live_handles, transient_blocks) {
+                return Ok(self.noop_shrink_report(old_blocks, evicted_prefix_blocks, 0));
+            }
+            let Some((remaining_tail, dst_blocks)) = self.allocate_evacuation_targets(
+                live_tail,
+                effective_target,
+                &mut evicted_prefix_blocks,
+            )?
+            else {
+                return Ok(self.noop_shrink_report(old_blocks, evicted_prefix_blocks, 0));
+            };
+            if cancelled() {
+                let _ = self.pool.release_all(&dst_blocks);
+                return Err(vmm_cancelled_error());
+            }
+            self.copy_tail_blocks_to_targets(ctx, stream, &remaining_tail, &dst_blocks)?;
+            self.rewrite_relocated_tail_refs(stream, live_handles, &remaining_tail, &dst_blocks)?;
+            evacuated_live_blocks = remaining_tail.len();
+            self.evacuation_copies = self
+                .evacuation_copies
+                .saturating_add(evacuated_live_blocks as u64);
+        }
+
+        if !self.pool.can_shrink_to(effective_target) {
+            return Ok(self.noop_shrink_report(
+                old_blocks,
+                evicted_prefix_blocks,
+                evacuated_live_blocks,
+            ));
+        }
+
+        let reclaimed_physical_bytes =
+            self.unmap_and_commit_shrink(stream, plan, effective_target, old_blocks)?;
+        Ok(GpuKvShrinkReport {
+            old_blocks,
+            new_blocks: effective_target,
+            evicted_prefix_blocks,
+            evacuated_live_blocks,
+            reclaimed_physical_bytes,
+            backing_generation: self.backing_generation,
+        })
+    }
+
+    fn noop_shrink_report(
+        &self,
+        old_blocks: usize,
+        evicted_prefix_blocks: usize,
+        evacuated_live_blocks: usize,
+    ) -> GpuKvShrinkReport {
+        GpuKvShrinkReport {
+            old_blocks,
+            new_blocks: old_blocks,
+            evicted_prefix_blocks,
+            evacuated_live_blocks,
+            reclaimed_physical_bytes: 0,
+            backing_generation: self.backing_generation,
+        }
+    }
+
+    fn resolve_shrink_target(
+        &self,
+        plan: VmmSlabPlan,
+        old_blocks: usize,
+        target_mapped_blocks: usize,
+        live_handles: &[&mut GpuKvSequenceHandle],
+        transient_blocks: &[u32],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<usize>, EngError> {
         let aligned_target = plan.aligned_shrink_boundary(self.shape, target_mapped_blocks);
         if aligned_target >= old_blocks {
-            return Ok(GpuKvShrinkReport {
-                old_blocks,
-                new_blocks: old_blocks,
-                evicted_prefix_blocks: 0,
-                evacuated_live_blocks: 0,
-                reclaimed_physical_bytes: 0,
-                backing_generation: self.backing_generation,
-            });
+            return Ok(None);
         }
         if self.pool.pending_unpins() > 0 {
             // Active async fork fence may pin high blocks; defer contraction cleanly without
             // disrupting live sequences.
-            return Ok(GpuKvShrinkReport {
-                old_blocks,
-                new_blocks: old_blocks,
-                evicted_prefix_blocks: 0,
-                evacuated_live_blocks: 0,
-                reclaimed_physical_bytes: 0,
-                backing_generation: self.backing_generation,
-            });
+            return Ok(None);
         }
         if cancelled() {
             return Err(vmm_cancelled_error());
@@ -1638,14 +1726,7 @@ impl GpuKvBlockPool {
             owner_blocks.extend_from_slice(handle.host_blocks());
         }
         let Some(owner_pins) = self.verify_owner_pins(&owner_blocks, &[], transient_blocks) else {
-            return Ok(GpuKvShrinkReport {
-                old_blocks,
-                new_blocks: old_blocks,
-                evicted_prefix_blocks: 0,
-                evacuated_live_blocks: 0,
-                reclaimed_physical_bytes: 0,
-                backing_generation: self.backing_generation,
-            });
+            return Ok(None);
         };
 
         // Respect verified owner pins and committed private admission reservations so contraction
@@ -1662,238 +1743,16 @@ impl GpuKvBlockPool {
                 .iter()
                 .any(|&block| block != NULL_BLOCK && block as usize >= effective_target)
         {
-            return Ok(GpuKvShrinkReport {
-                old_blocks,
-                new_blocks: old_blocks,
-                evicted_prefix_blocks: 0,
-                evacuated_live_blocks: 0,
-                reclaimed_physical_bytes: 0,
-                backing_generation: self.backing_generation,
-            });
+            return Ok(None);
         }
-        // Pre-validate VMM unmap readiness across every target plane BEFORE evicting prefix leaves,
-        // evacuating live blocks, or mutating logical pool capacity (B3: prevents logical-before-
-        // physical desync if an active backing lease, capture window, poison, or terminal state
-        // would refuse unmap cleanly).
-        let pre_code_chunks =
-            plan.delta_code_chunk_indices(self.shape, effective_target, old_blocks);
-        let pre_scale_chunks =
-            plan.delta_scale_chunk_indices(self.shape, effective_target, old_blocks);
-        for layer in &self.layers {
-            if !pre_code_chunks.is_empty() {
-                layer
-                    .k_codes
-                    .vmm()
-                    .expect("VMM k_codes")
-                    .check_unmap_ready()?;
-                layer
-                    .v_codes
-                    .vmm()
-                    .expect("VMM v_codes")
-                    .check_unmap_ready()?;
-            }
-            if !pre_scale_chunks.is_empty() {
-                layer
-                    .k_scales
-                    .vmm()
-                    .expect("VMM k_scales")
-                    .check_unmap_ready()?;
-                layer
-                    .v_scales
-                    .vmm()
-                    .expect("VMM v_scales")
-                    .check_unmap_ready()?;
-            }
-        }
+        Ok(Some(effective_target))
+    }
 
-        // Step 1: Evict idle cached prefix leaves strictly in the tail `[effective_target..old]`.
-        let mut evicted_prefix_blocks = 0usize;
-        for cache in self.caches.values_mut() {
-            evicted_prefix_blocks +=
-                cache.evict_lru_above(&mut self.pool, effective_target as u32)?;
-        }
-        self.evictions_total = self
-            .evictions_total
-            .saturating_add(evicted_prefix_blocks as u64);
-
-        // Step 2: Identify remaining live blocks in the tail and evacuate them into free low slots.
-        let live_tail = self.pool.live_blocks_above(effective_target);
-        let mut evacuated_live_blocks = 0usize;
-        if !live_tail.is_empty() {
-            // Check that every live tail block is accounted for by either `live_handles` or
-            // `caches`; if there are unattached/unknown live pins we cannot safely rewrite their
-            // block tables, so refuse contraction cleanly.
-            for &old_pb in &live_tail {
-                let handle_refs: u32 = live_handles
-                    .iter()
-                    .map(|h| h.host_blocks.iter().filter(|&&b| b == old_pb).count() as u32)
-                    .sum();
-                let cache_refs: u32 = self
-                    .caches
-                    .values()
-                    .filter(|c| c.contains_physical_block(old_pb))
-                    .count() as u32;
-                let transient_refs =
-                    transient_blocks.iter().filter(|&&b| b == old_pb).count() as u32;
-                let actual_rc = self.pool.refcount(old_pb).unwrap_or(0);
-                if actual_rc
-                    > handle_refs
-                        .saturating_add(cache_refs)
-                        .saturating_add(transient_refs)
-                {
-                    return Ok(GpuKvShrinkReport {
-                        old_blocks,
-                        new_blocks: old_blocks,
-                        evicted_prefix_blocks,
-                        evacuated_live_blocks: 0,
-                        reclaimed_physical_bytes: 0,
-                        backing_generation: self.backing_generation,
-                    });
-                }
-            }
-
-            // Ensure enough free low blocks `< effective_target` exist (evicting idle low leaves
-            // only when strictly required to relocate active tail blocks).
-            let mut remaining_tail = live_tail;
-            let dst_blocks = match self
-                .pool
-                .allocate_below(remaining_tail.len(), effective_target as u32)
-            {
-                Ok(b) => b,
-                Err(_) => {
-                    // Evict idle prefix leaves across caches to free low slots.
-                    let need_total = self.pool.available_blocks() + remaining_tail.len();
-                    let extra_evicted = self.evict_lru(need_total)?;
-                    evicted_prefix_blocks += extra_evicted;
-                    remaining_tail = self.pool.live_blocks_above(effective_target);
-                    match self
-                        .pool
-                        .allocate_below(remaining_tail.len(), effective_target as u32)
-                    {
-                        Ok(b) => b,
-                        Err(_) => {
-                            // Not enough free low blocks to evacuate; leave capacity unchanged.
-                            return Ok(GpuKvShrinkReport {
-                                old_blocks,
-                                new_blocks: old_blocks,
-                                evicted_prefix_blocks,
-                                evacuated_live_blocks: 0,
-                                reclaimed_physical_bytes: 0,
-                                backing_generation: self.backing_generation,
-                            });
-                        }
-                    }
-                }
-            };
-
-            if cancelled() {
-                let _ = self.pool.release_all(&dst_blocks);
-                return Err(vmm_cancelled_error());
-            }
-
-            // Queue full-block D2D copies across all layers under active VMM leases.
-            for (&src_pb, &dst_pb) in remaining_tail.iter().zip(dst_blocks.iter()) {
-                for layer_idx in 0..self.layers.len() {
-                    if let Err(err) = self.with_leased_layer_slab(ctx, stream, layer_idx, |slab| {
-                        ctx.kv8_bt_copy_block(
-                            stream,
-                            Kv8BtCopyBlockCall {
-                                slab,
-                                src_block: src_pb,
-                                dst_block: dst_pb,
-                                valid_tokens: KV8_BT_BLOCK_TOKENS,
-                            },
-                        )
-                    }) {
-                        let _ = self.pool.release_all(&dst_blocks);
-                        self.rollbacks_total = self.rollbacks_total.saturating_add(1);
-                        return Err(err);
-                    }
-                }
-            }
-            if !remaining_tail.is_empty()
-                && let Err(err) = stream.synchronize()
-            {
-                let _ = self.pool.release_all(&dst_blocks);
-                self.rollbacks_total = self.rollbacks_total.saturating_add(1);
-                return Err(err);
-            }
-
-            // Atomically update every live sequence's host + device block tables BEFORE releasing
-            // old tail blocks, rolling back cleanly if any H2D table upload fails.
-            let remap_map: BTreeMap<u32, u32> = remaining_tail
-                .iter()
-                .copied()
-                .zip(dst_blocks.iter().copied())
-                .collect();
-            let mut touched_handles: Vec<(usize, Vec<u32>)> = Vec::new();
-            for (idx, handle) in live_handles.iter_mut().enumerate() {
-                if handle.host_blocks.iter().any(|b| remap_map.contains_key(b)) {
-                    let prev = handle.host_blocks.clone();
-                    for b in &mut handle.host_blocks {
-                        if let Some(&new_pb) = remap_map.get(b) {
-                            *b = new_pb;
-                        }
-                    }
-                    if let Err(err) = handle.upload_table(stream) {
-                        handle.host_blocks = prev;
-                        for (t_idx, old_vec) in touched_handles.into_iter().rev() {
-                            live_handles[t_idx].host_blocks = old_vec;
-                            let _ = live_handles[t_idx].upload_table(stream);
-                        }
-                        let _ = stream.synchronize();
-                        let _ = self.pool.release_all(&dst_blocks);
-                        self.rollbacks_total = self.rollbacks_total.saturating_add(1);
-                        return Err(err);
-                    }
-                    touched_handles.push((idx, prev));
-                }
-            }
-            if !touched_handles.is_empty()
-                && let Err(err) = stream.synchronize()
-            {
-                for (t_idx, old_vec) in touched_handles.into_iter().rev() {
-                    live_handles[t_idx].host_blocks = old_vec;
-                    let _ = live_handles[t_idx].upload_table(stream);
-                }
-                let _ = stream.synchronize();
-                let _ = self.pool.release_all(&dst_blocks);
-                self.rollbacks_total = self.rollbacks_total.saturating_add(1);
-                return Err(err);
-            }
-
-            // Commit trie remaps and refcount transfers (now guaranteed consistent with device
-            // block tables).
-            for (&src_pb, &dst_pb) in remaining_tail.iter().zip(dst_blocks.iter()) {
-                for cache in self.caches.values_mut() {
-                    let _ = cache.remap_physical_block(src_pb, dst_pb)?;
-                }
-                self.pool.remap_live_block(src_pb, dst_pb)?;
-            }
-            evacuated_live_blocks = remaining_tail.len();
-            self.evacuation_copies = self
-                .evacuation_copies
-                .saturating_add(evacuated_live_blocks as u64);
-        }
-
-        if !self.pool.can_shrink_to(effective_target) {
-            return Ok(GpuKvShrinkReport {
-                old_blocks,
-                new_blocks: old_blocks,
-                evicted_prefix_blocks,
-                evacuated_live_blocks,
-                reclaimed_physical_bytes: 0,
-                backing_generation: self.backing_generation,
-            });
-        }
-
-        // Step 3: Commit logical contraction before irreversible multi-layer physical unmap/release
-        // (guaranteed zero live tail blocks and zero pending unpins above). If any layer encounters
-        // a driver unmap/release failure, VmmBackingCore quarantines unresolved handles with
-        // conservative physical accounting while `self.pool` and every `layer.shape` remain
-        // consistent at `effective_target` so no future allocation can address tail blocks.
-        let code_chunks = plan.delta_code_chunk_indices(self.shape, effective_target, old_blocks);
-        let scale_chunks = plan.delta_scale_chunk_indices(self.shape, effective_target, old_blocks);
+    fn check_vmm_unmap_readiness(
+        &self,
+        code_chunks: &[usize],
+        scale_chunks: &[usize],
+    ) -> Result<(), EngError> {
         for layer in &self.layers {
             if !code_chunks.is_empty() {
                 layer
@@ -1920,6 +1779,293 @@ impl GpuKvBlockPool {
                     .check_unmap_ready()?;
             }
         }
+        Ok(())
+    }
+
+    fn evict_tail_prefix_blocks(&mut self, effective_target: usize) -> Result<usize, EngError> {
+        let mut evicted_prefix_blocks = 0usize;
+        for cache in self.caches.values_mut() {
+            evicted_prefix_blocks +=
+                cache.evict_lru_above(&mut self.pool, effective_target as u32)?;
+        }
+        self.evictions_total = self
+            .evictions_total
+            .saturating_add(evicted_prefix_blocks as u64);
+        Ok(evicted_prefix_blocks)
+    }
+
+    fn tail_blocks_fully_accounted(
+        &self,
+        live_tail: &[u32],
+        live_handles: &[&mut GpuKvSequenceHandle],
+        transient_blocks: &[u32],
+    ) -> bool {
+        for &old_pb in live_tail {
+            let handle_refs: u32 = live_handles
+                .iter()
+                .map(|h| h.host_blocks.iter().filter(|&&b| b == old_pb).count() as u32)
+                .sum();
+            let cache_refs: u32 = self
+                .caches
+                .values()
+                .filter(|c| c.contains_physical_block(old_pb))
+                .count() as u32;
+            let transient_refs = transient_blocks.iter().filter(|&&b| b == old_pb).count() as u32;
+            let actual_rc = self.pool.refcount(old_pb).unwrap_or(0);
+            if actual_rc
+                > handle_refs
+                    .saturating_add(cache_refs)
+                    .saturating_add(transient_refs)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn allocate_evacuation_targets(
+        &mut self,
+        mut remaining_tail: Vec<u32>,
+        effective_target: usize,
+        evicted_prefix_blocks: &mut usize,
+    ) -> Result<Option<EvacuationTargets>, EngError> {
+        // Ensure enough free low blocks `< effective_target` exist (evicting idle low leaves
+        // only when strictly required to relocate active tail blocks).
+        if let Ok(dst_blocks) = self
+            .pool
+            .allocate_below(remaining_tail.len(), effective_target as u32)
+        {
+            return Ok(Some((remaining_tail, dst_blocks)));
+        }
+        // Evict idle prefix leaves across caches to free low slots.
+        let need_total = self.pool.available_blocks() + remaining_tail.len();
+        let extra_evicted = self.evict_lru(need_total)?;
+        *evicted_prefix_blocks += extra_evicted;
+        remaining_tail = self.pool.live_blocks_above(effective_target);
+        match self
+            .pool
+            .allocate_below(remaining_tail.len(), effective_target as u32)
+        {
+            Ok(dst_blocks) => Ok(Some((remaining_tail, dst_blocks))),
+            // Not enough free low blocks to evacuate; leave capacity unchanged.
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn copy_tail_blocks_to_targets(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        remaining_tail: &[u32],
+        dst_blocks: &[u32],
+    ) -> Result<(), EngError> {
+        // Queue full-block D2D copies across all layers under active VMM leases.
+        for (&src_pb, &dst_pb) in remaining_tail.iter().zip(dst_blocks.iter()) {
+            for layer_idx in 0..self.layers.len() {
+                if let Err(err) = self.with_leased_layer_slab(ctx, stream, layer_idx, |slab| {
+                    ctx.kv8_bt_copy_block(
+                        stream,
+                        Kv8BtCopyBlockCall {
+                            slab,
+                            src_block: src_pb,
+                            dst_block: dst_pb,
+                            valid_tokens: KV8_BT_BLOCK_TOKENS,
+                        },
+                    )
+                }) {
+                    let _ = self.pool.release_all(dst_blocks);
+                    self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+                    return Err(err);
+                }
+            }
+        }
+        if !remaining_tail.is_empty()
+            && let Err(err) = stream.synchronize()
+        {
+            let _ = self.pool.release_all(dst_blocks);
+            self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn rollback_handle_tables(
+        &mut self,
+        stream: &DeviceStream,
+        live_handles: &mut [&mut GpuKvSequenceHandle],
+        touched_handles: Vec<(usize, Vec<u32>)>,
+        dst_blocks: &[u32],
+    ) {
+        for (t_idx, old_vec) in touched_handles.into_iter().rev() {
+            live_handles[t_idx].host_blocks = old_vec;
+            let _ = live_handles[t_idx].upload_table(stream);
+        }
+        let _ = stream.synchronize();
+        let _ = self.pool.release_all(dst_blocks);
+        self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+    }
+
+    fn rewrite_relocated_tail_refs(
+        &mut self,
+        stream: &DeviceStream,
+        live_handles: &mut [&mut GpuKvSequenceHandle],
+        remaining_tail: &[u32],
+        dst_blocks: &[u32],
+    ) -> Result<(), EngError> {
+        // Atomically update every live sequence's host + device block tables BEFORE releasing
+        // old tail blocks, rolling back cleanly if any H2D table upload fails.
+        let remap_map: BTreeMap<u32, u32> = remaining_tail
+            .iter()
+            .copied()
+            .zip(dst_blocks.iter().copied())
+            .collect();
+        let mut touched_handles: Vec<(usize, Vec<u32>)> = Vec::new();
+        for idx in 0..live_handles.len() {
+            if !live_handles[idx]
+                .host_blocks
+                .iter()
+                .any(|b| remap_map.contains_key(b))
+            {
+                continue;
+            }
+            let prev = live_handles[idx].host_blocks.clone();
+            for b in &mut live_handles[idx].host_blocks {
+                if let Some(&new_pb) = remap_map.get(b) {
+                    *b = new_pb;
+                }
+            }
+            if let Err(err) = live_handles[idx].upload_table(stream) {
+                live_handles[idx].host_blocks = prev;
+                self.rollback_handle_tables(stream, live_handles, touched_handles, dst_blocks);
+                return Err(err);
+            }
+            touched_handles.push((idx, prev));
+        }
+        if !touched_handles.is_empty()
+            && let Err(err) = stream.synchronize()
+        {
+            self.rollback_handle_tables(stream, live_handles, touched_handles, dst_blocks);
+            return Err(err);
+        }
+
+        // Commit trie remaps and refcount transfers (now guaranteed consistent with device
+        // block tables).
+        for (&src_pb, &dst_pb) in remaining_tail.iter().zip(dst_blocks.iter()) {
+            for cache in self.caches.values_mut() {
+                let _ = cache.remap_physical_block(src_pb, dst_pb)?;
+            }
+            self.pool.remap_live_block(src_pb, dst_pb)?;
+        }
+        Ok(())
+    }
+
+    fn unmap_vmm_pair(
+        first_plane: &mut DeviceBuffer,
+        second_plane: &mut DeviceBuffer,
+        chunks: &[usize],
+        labels: (&str, &str),
+        first_err: &mut Option<EngError>,
+    ) {
+        if chunks.is_empty() {
+            return;
+        }
+        let never_cancel = || false;
+        for (plane, label) in [(first_plane, labels.0), (second_plane, labels.1)] {
+            if let Err(err) = plane
+                .vmm_mut()
+                .expect(label)
+                .unmap_chunk_list(chunks, &never_cancel)
+            {
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+
+    fn unmap_vmm_tail_chunks(
+        &mut self,
+        code_chunks: &[usize],
+        scale_chunks: &[usize],
+    ) -> Result<(), EngError> {
+        let mut first_err: Option<EngError> = None;
+        for layer in &mut self.layers {
+            Self::unmap_vmm_pair(
+                &mut layer.k_codes,
+                &mut layer.v_codes,
+                code_chunks,
+                ("VMM k_codes", "VMM v_codes"),
+                &mut first_err,
+            );
+            Self::unmap_vmm_pair(
+                &mut layer.k_scales,
+                &mut layer.v_scales,
+                scale_chunks,
+                ("VMM k_scales", "VMM v_scales"),
+                &mut first_err,
+            );
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn zero_conventional_scale_tail(
+        &self,
+        stream: &DeviceStream,
+        plan: VmmSlabPlan,
+        effective_target: usize,
+        old_blocks: usize,
+    ) -> Result<(), EngError> {
+        // Sanitize reclaimed tail slots in conventional fixed scale sidecars so evicted
+        // tenant metadata cannot linger across subsequent elastic regrow.
+        let scale_block_per_head = KV8_BT_BLOCK_TOKENS * (self.shape.head_dim / 32) * 2;
+        let tail_blocks = old_blocks - effective_target;
+        match self.shape.layout {
+            Kv8BtSlabLayout::BlockMajor => {
+                let block_bytes = self.shape.n_kv_head * scale_block_per_head;
+                let off = effective_target * block_bytes;
+                let len = tail_blocks * block_bytes;
+                if len == 0 {
+                    return Ok(());
+                }
+                for layer in &self.layers {
+                    layer.k_scales.zero_at(stream, off, len)?;
+                    layer.v_scales.zero_at(stream, off, len)?;
+                }
+            }
+            Kv8BtSlabLayout::HeadMajor => {
+                let len = tail_blocks * scale_block_per_head;
+                if len == 0 {
+                    return Ok(());
+                }
+                for layer in &self.layers {
+                    for h in 0..self.shape.n_kv_head {
+                        let off =
+                            h * plan.scale_head_va_bytes + effective_target * scale_block_per_head;
+                        layer.k_scales.zero_at(stream, off, len)?;
+                        layer.v_scales.zero_at(stream, off, len)?;
+                    }
+                }
+            }
+        }
+        stream.synchronize()
+    }
+
+    fn unmap_and_commit_shrink(
+        &mut self,
+        stream: &DeviceStream,
+        plan: VmmSlabPlan,
+        effective_target: usize,
+        old_blocks: usize,
+    ) -> Result<u64, EngError> {
+        // Step 3: Commit logical contraction before irreversible multi-layer physical unmap/release
+        // (guaranteed zero live tail blocks and zero pending unpins above). If any layer encounters
+        // a driver unmap/release failure, VmmBackingCore quarantines unresolved handles with
+        // conservative physical accounting while `self.pool` and every `layer.shape` remain
+        // consistent at `effective_target` so no future allocation can address tail blocks.
+        let code_chunks = plan.delta_code_chunk_indices(self.shape, effective_target, old_blocks);
+        let scale_chunks = plan.delta_scale_chunk_indices(self.shape, effective_target, old_blocks);
+        self.check_vmm_unmap_readiness(&code_chunks, &scale_chunks)?;
         let before_phys = self.total_vram_bytes() as u64;
         let _ = self.pool.shrink_capacity(effective_target)?;
         self.shape.total_blocks = effective_target;
@@ -1932,97 +2078,13 @@ impl GpuKvBlockPool {
         }
         self.backing_generation = self.backing_generation.saturating_add(1);
 
-        let never_cancel = || false;
-        let mut first_err: Option<EngError> = None;
-        for layer in &mut self.layers {
-            if !code_chunks.is_empty() {
-                if let Err(err) = layer
-                    .k_codes
-                    .vmm_mut()
-                    .expect("VMM k_codes")
-                    .unmap_chunk_list(&code_chunks, &never_cancel)
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
-                if let Err(err) = layer
-                    .v_codes
-                    .vmm_mut()
-                    .expect("VMM v_codes")
-                    .unmap_chunk_list(&code_chunks, &never_cancel)
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
-            }
-            if !scale_chunks.is_empty() {
-                if let Err(err) = layer
-                    .k_scales
-                    .vmm_mut()
-                    .expect("VMM k_scales")
-                    .unmap_chunk_list(&scale_chunks, &never_cancel)
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
-                if let Err(err) = layer
-                    .v_scales
-                    .vmm_mut()
-                    .expect("VMM v_scales")
-                    .unmap_chunk_list(&scale_chunks, &never_cancel)
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
+        self.unmap_vmm_tail_chunks(&code_chunks, &scale_chunks)?;
         if !plan.mode.scale_vmm() && effective_target < old_blocks {
-            // Sanitize reclaimed tail slots in conventional fixed scale sidecars so evicted
-            // tenant metadata cannot linger across subsequent elastic regrow.
-            let scale_block_per_head = KV8_BT_BLOCK_TOKENS * (self.shape.head_dim / 32) * 2;
-            let tail_blocks = old_blocks - effective_target;
-            match self.shape.layout {
-                Kv8BtSlabLayout::BlockMajor => {
-                    let block_bytes = self.shape.n_kv_head * scale_block_per_head;
-                    let off = effective_target * block_bytes;
-                    let len = tail_blocks * block_bytes;
-                    if len > 0 {
-                        for layer in &self.layers {
-                            layer.k_scales.zero_at(stream, off, len)?;
-                            layer.v_scales.zero_at(stream, off, len)?;
-                        }
-                        stream.synchronize()?;
-                    }
-                }
-                Kv8BtSlabLayout::HeadMajor => {
-                    let len = tail_blocks * scale_block_per_head;
-                    if len > 0 {
-                        for layer in &self.layers {
-                            for h in 0..self.shape.n_kv_head {
-                                let off = h * plan.scale_head_va_bytes
-                                    + effective_target * scale_block_per_head;
-                                layer.k_scales.zero_at(stream, off, len)?;
-                                layer.v_scales.zero_at(stream, off, len)?;
-                            }
-                        }
-                        stream.synchronize()?;
-                    }
-                }
-            }
+            self.zero_conventional_scale_tail(stream, plan, effective_target, old_blocks)?;
         }
         let after_phys = self.total_vram_bytes() as u64;
         self.shrink_ops = self.shrink_ops.saturating_add(1);
-        Ok(GpuKvShrinkReport {
-            old_blocks,
-            new_blocks: effective_target,
-            evicted_prefix_blocks,
-            evacuated_live_blocks,
-            reclaimed_physical_bytes: before_phys.saturating_sub(after_phys),
-            backing_generation: self.backing_generation,
-        })
+        Ok(before_phys.saturating_sub(after_phys))
     }
 
     /// Computes safely reclaimable physical tail bytes strictly respecting live sequence pins,
