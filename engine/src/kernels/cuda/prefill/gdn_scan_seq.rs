@@ -493,7 +493,7 @@ pub(crate) fn scan_cols_for(setting: Option<usize>, m: usize) -> Option<usize> {
 
 /// The setting of this process, read once: restart to change. The first read logs what was parsed, so a
 /// misspelt value is visible in the server log instead of silently running the original kernel.
-fn scan_cols_setting() -> Option<usize> {
+pub(crate) fn scan_cols_setting() -> Option<usize> {
     static SETTING: OnceLock<Option<usize>> = OnceLock::new();
     *SETTING.get_or_init(|| {
         let raw = std::env::var_os("FIFI_GDN_SCAN_COLS");
@@ -525,7 +525,7 @@ pub(crate) fn parse_scan_chunk(raw: Option<&OsStr>) -> Option<()> {
 /// explicitly set, the first read logs what was parsed ([`gdn_switch::note`], with `1`
 /// standing for "on"), so an explicit opt-out or misspelt value is visible in the server log;
 /// unset (the default) prints nothing.
-fn scan_chunk_setting() -> Option<()> {
+pub(crate) fn scan_chunk_setting() -> Option<()> {
     static SETTING: OnceLock<Option<()>> = OnceLock::new();
     *SETTING.get_or_init(|| {
         let raw = std::env::var_os("FIFI_GDN_SCAN_CHUNK");

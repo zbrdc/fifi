@@ -141,7 +141,7 @@ pub(crate) fn parse_prefill_setting(value: Option<&OsStr>) -> Option<usize> {
 }
 
 /// The setting of this process, read once: restart to change. The first read logs what was parsed.
-fn prefill_setting() -> Option<usize> {
+pub(crate) fn prefill_setting() -> Option<usize> {
     static SETTING: OnceLock<Option<usize>> = OnceLock::new();
     *SETTING.get_or_init(|| {
         let raw = std::env::var_os("FIFI_GDN_CONV_PREFILL");

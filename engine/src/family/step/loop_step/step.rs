@@ -3725,6 +3725,11 @@ impl<'a> LoopStep<'a> {
         &self.stream
     }
 
+    /// The resolved plan specification of this loaded step.
+    pub(crate) fn resolved_spec(&self) -> &StepPlanSpec {
+        &self.spec
+    }
+
     #[cfg(test)]
     pub(crate) fn spec_for_test(&self) -> &StepPlanSpec {
         &self.spec
