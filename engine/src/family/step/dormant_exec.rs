@@ -8044,14 +8044,11 @@ impl StepPlanSpec {
         self
     }
 
-    /// The one indexer geometry the built layers' sparse visits agree on, or `None` when every
-    /// attention visit is dense. One plan carries one indexer for all its attention slots, so
-    /// visits that mix indexed and dense attention, or that name two geometries, are refused by
-    /// name: a plan must not give a dense visit a pooled key plane, nor guess which of two
-    /// geometries a slot runs.
-    pub(crate) fn indexer_of_layers(layers: &[Layer]) -> Result<Option<QsaIndexerSpec>, EngError> {
-        let mut found: Option<(QsaIndexerSpec, u32)> = None;
-        let mut index_format: Option<crate::family::step::layout::QsaIndexFormat> = None;
+    /// Returns the indexer `(ratio, idx_dim)` shared by all sparse visits.
+    /// Returns `None` for dense-only attention visits.
+    /// Refuses mixed dense and sparse visits, multi-head keys, and conflicting geometries.
+    fn indexer_geometry_of_layers(layers: &[Layer]) -> Result<Option<(u32, u32)>, EngError> {
+        let mut found: Option<(u32, u32, u32)> = None;
         let (mut dense, mut sparse) = (0usize, 0usize);
         for layer in layers {
             let Mixer::Attend { scoring, .. } = &layer.mixer else {
@@ -8069,18 +8066,11 @@ impl StepPlanSpec {
                     g.key_heads
                 )));
             }
-            let format = match index_format {
-                Some(fmt) => fmt,
-                None => {
-                    let fmt = crate::family::step::layout::QsaIndexFormat::from_env()?;
-                    index_format = Some(fmt);
-                    fmt
-                }
-            };
-            let spec = QsaIndexerSpec::with_format(g.ratio, g.head_dim, format)?;
             match found {
-                None => found = Some((spec, g.heads)),
-                Some((prev, heads)) if prev != spec || heads != g.heads => {
+                None => found = Some((g.ratio, g.head_dim, g.heads)),
+                Some((ratio, idx_dim, heads))
+                    if (ratio, idx_dim, heads) != (g.ratio, g.head_dim, g.heads) =>
+                {
                     return Err(EngError::BadRequest(
                         "the visits name two indexer geometries; one plan carries one".to_owned(),
                     ));
@@ -8094,7 +8084,21 @@ impl StepPlanSpec {
                  plan carries one indexer"
             )));
         }
-        Ok(found.map(|(spec, _)| spec))
+        Ok(found.map(|(ratio, idx_dim, _)| (ratio, idx_dim)))
+    }
+
+    /// The one indexer geometry the built layers' sparse visits agree on, or `None` when every
+    /// attention visit is dense. One plan carries one indexer for all its attention slots, so
+    /// visits that mix indexed and dense attention, or that name two geometries, are refused by
+    /// name: a plan must not give a dense visit a pooled key plane, nor guess which of two
+    /// geometries a slot runs.
+    #[cfg(test)]
+    pub(crate) fn indexer_of_layers(layers: &[Layer]) -> Result<Option<QsaIndexerSpec>, EngError> {
+        let Some((ratio, idx_dim)) = Self::indexer_geometry_of_layers(layers)? else {
+            return Ok(None);
+        };
+        let format = crate::family::step::layout::QsaIndexFormat::from_env()?;
+        Ok(Some(QsaIndexerSpec::with_format(ratio, idx_dim, format)?))
     }
 
     /// d3: the planned decision a sparse plan embodies, in the shared row the capability
@@ -8106,12 +8110,23 @@ impl StepPlanSpec {
         self.indexer.map(|i| i.decision(self.attend_slots))
     }
 
-    /// Sets the plan's indexer from the layers it places, so a builder that hands the plan its
-    /// recipe — rather than a hand-set field — still yields the pooled key plane the sparse read
-    /// needs, and only where a visit scores sparsely.
+    /// Sets the plan's indexer from the layers it places.
+    /// An existing explicit indexer keeps its format on matching `ratio` and `idx_dim`.
+    /// A mismatch returns an error.
     pub(crate) fn with_layers_of(mut self, layers: &[Layer]) -> Result<Self, EngError> {
-        if let Some(indexer) = Self::indexer_of_layers(layers)? {
-            self = self.with_indexer(indexer);
+        if let Some((ratio, idx_dim)) = Self::indexer_geometry_of_layers(layers)? {
+            if let Some(existing) = self.indexer {
+                if existing.ratio != ratio || existing.idx_dim != idx_dim {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: explicit indexer ({}, {}) does not match layer indexer ({}, {})",
+                        self.family, existing.ratio, existing.idx_dim, ratio, idx_dim
+                    )));
+                }
+            } else {
+                let format = crate::family::step::layout::QsaIndexFormat::from_env()?;
+                let inferred = QsaIndexerSpec::with_format(ratio, idx_dim, format)?;
+                self = self.with_indexer(inferred);
+            }
         }
         Ok(self)
     }
@@ -11135,6 +11150,67 @@ mod tests {
             "{}",
             err.describe()
         );
+    }
+
+    #[test]
+    fn with_layers_of_preserves_explicit_indexer_format_and_validates_geometry() {
+        use crate::family::spec::IndexerGeometry;
+        use crate::family::step::indexer::{Indexer, IndexerNames};
+        use crate::family::step::layout::QsaIndexFormat;
+        use crate::family::step::recipe::{Forward, Layer, Mixer, Scoring, Site};
+
+        let layers = vec![Layer {
+            norms: [None, None],
+            site: Site::Plain,
+            mixer: Mixer::Attend {
+                scoring: Scoring::Sparse {
+                    attend: Box::new(Scoring::rotary("blk.0".to_owned(), None, true)),
+                    indexer: Box::new(Indexer {
+                        names: IndexerNames {
+                            query: "blk.0.indexer.q_proj.weight".to_owned(),
+                            key: "blk.0.indexer.k_proj.weight".to_owned(),
+                            q_norm: "blk.0.indexer.q_norm.weight".to_owned(),
+                            k_norm: "blk.0.indexer.k_norm.weight".to_owned(),
+                        },
+                        geometry: IndexerGeometry {
+                            heads: 2,
+                            key_heads: 1,
+                            head_dim: 32,
+                            ratio: 4,
+                            budget: 4,
+                        },
+                    }),
+                },
+                slot: 0,
+            },
+            forward: Forward::None,
+        }];
+
+        for fmt in [QsaIndexFormat::Int8G32, QsaIndexFormat::F32] {
+            let explicit = QsaIndexerSpec::with_format(4, 32, fmt).expect("explicit indexer");
+            let spec = qwen36_plan_spec()
+                .with_indexer(explicit)
+                .with_layers_of(&layers)
+                .expect("matching explicit indexer preserved");
+            assert_eq!(spec.indexer, Some(explicit));
+        }
+
+        for mismatch in [
+            QsaIndexerSpec::with_format(8, 32, QsaIndexFormat::F32).expect("ratio mismatch"),
+            QsaIndexerSpec::with_format(4, 64, QsaIndexFormat::F32).expect("idx_dim mismatch"),
+        ] {
+            let err = qwen36_plan_spec()
+                .with_indexer(mismatch)
+                .with_layers_of(&layers)
+                .expect_err("geometry mismatch must be rejected");
+            assert!(matches!(err, EngError::BadRequest(_)));
+        }
+
+        let inferred = qwen36_plan_spec()
+            .with_layers_of(&layers)
+            .expect("layers populate indexer when unset");
+        let got = inferred.indexer.expect("indexer populated from layers");
+        assert_eq!((got.ratio, got.idx_dim), (4, 32));
     }
 
     /// Capacity planning prices the indexer the way the state allocates it: the per-position rate
