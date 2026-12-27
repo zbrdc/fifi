@@ -981,65 +981,10 @@ impl Context {
         if let Some(tensor) = sinks {
             check_owner(label, state, tensor)?;
         }
-        let [1, hq, rows, d] = queries.shape() else {
-            return Err(EngError::BadRequest(
-                "fused sdpa needs Q [1, Hq, T, D]".into(),
-            ));
-        };
-        let [1, hkv, s_len, d_kv] = keys.shape() else {
-            return Err(EngError::BadRequest(
-                "fused sdpa needs KV [1, Hkv, S, D]".into(),
-            ));
-        };
-        let (hq, rows, d, hkv, s_len, d_kv) = (*hq, *rows, *d, *hkv, *s_len, *d_kv);
-        if hq == 0
-            || rows == 0
-            || d == 0
-            || hkv == 0
-            || s_len == 0
-            || d_kv != d
-            || !hq.is_multiple_of(hkv)
-            || values.shape() != keys.shape()
-        {
-            return Err(EngError::BadRequest(
-                "fused sdpa float KV must match D and divide Hq".into(),
-            ));
-        }
-        let dtype = queries.dtype();
-        if !matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16)
-            || keys.dtype() != dtype
-            || values.dtype() != dtype
-        {
-            return Err(EngError::BadRequest(
-                "fused sdpa Q, K and V must have matching float dtypes".into(),
-            ));
-        }
-        if let Some(tensor) = mask {
-            let float = matches!(tensor.dtype(), Dtype::F32 | Dtype::Bf16 | Dtype::F16);
-            let promotable = float && (dtype == Dtype::F32 || tensor.dtype() == dtype);
-            if tensor.shape() != [rows, s_len] || !promotable {
-                return Err(EngError::BadRequest(
-                    "fused sdpa mask must be [T, S] additive in a promotable float dtype".into(),
-                ));
-            }
-        }
-        if let Some(tensor) = sinks {
-            // The vendor kernel promotes sinks to the OUTPUT dtype (raw F32 is
-            // right for F32 output; BF16 output needs pre-cast sinks - the
-            // caller owns that rounding). Accept any float dtype that
-            // promotes, exactly like the mask rule above.
-            let float = matches!(tensor.dtype(), Dtype::F32 | Dtype::Bf16 | Dtype::F16);
-            let promotable = float && (dtype == Dtype::F32 || tensor.dtype() == dtype);
-            if tensor.shape() != [hq] || !promotable {
-                return Err(EngError::BadRequest(
-                    "fused sdpa sinks must be [Hq] raw logits in a promotable float dtype".into(),
-                ));
-            }
-        }
-        check_positive(label, "scale", scale)?;
+        let (hq, rows, d, hkv, s_len, dtype) = validate_fused_sdpa_qkv(queries, keys, values)?;
+        validate_fused_sdpa_aux(mask, sinks, hq, rows, s_len, dtype, scale)?;
         let mode = std::ffi::CString::new(mask_mode)
             .map_err(|_| EngError::BadRequest("fused sdpa mask mode holds a NUL byte".into()))?;
-        let _ = s_len;
         let mut operands: Vec<&ExecutionTensor> = vec![queries, keys, values];
         if let Some(tensor) = mask {
             operands.push(tensor);
@@ -3893,6 +3838,82 @@ fn check_positive(operation: &'static str, name: &str, value: f32) -> Result<(),
     Err(EngError::BadRequest(format!(
         "{operation}: {name} must be finite and positive"
     )))
+}
+
+fn is_promotable_float(tensor_dtype: Dtype, target_dtype: Dtype) -> bool {
+    matches!(tensor_dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16)
+        && (target_dtype == Dtype::F32 || tensor_dtype == target_dtype)
+}
+
+fn validate_fused_sdpa_qkv(
+    queries: &ExecutionTensor,
+    keys: &ExecutionTensor,
+    values: &ExecutionTensor,
+) -> Result<(u32, u32, u32, u32, u32, Dtype), EngError> {
+    let [1, hq, rows, d] = queries.shape() else {
+        return Err(EngError::BadRequest(
+            "fused sdpa needs Q [1, Hq, T, D]".into(),
+        ));
+    };
+    let [1, hkv, s_len, d_kv] = keys.shape() else {
+        return Err(EngError::BadRequest(
+            "fused sdpa needs KV [1, Hkv, S, D]".into(),
+        ));
+    };
+    let (hq, rows, d, hkv, s_len, d_kv) = (*hq, *rows, *d, *hkv, *s_len, *d_kv);
+    if hq == 0
+        || rows == 0
+        || d == 0
+        || hkv == 0
+        || s_len == 0
+        || d_kv != d
+        || !hq.is_multiple_of(hkv)
+        || values.shape() != keys.shape()
+    {
+        return Err(EngError::BadRequest(
+            "fused sdpa float KV must match D and divide Hq".into(),
+        ));
+    }
+    let dtype = queries.dtype();
+    if !matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16)
+        || keys.dtype() != dtype
+        || values.dtype() != dtype
+    {
+        return Err(EngError::BadRequest(
+            "fused sdpa Q, K and V must have matching float dtypes".into(),
+        ));
+    }
+    Ok((hq, rows, d, hkv, s_len, dtype))
+}
+
+fn validate_fused_sdpa_aux(
+    mask: Option<&ExecutionTensor>,
+    sinks: Option<&ExecutionTensor>,
+    hq: u32,
+    rows: u32,
+    s_len: u32,
+    dtype: Dtype,
+    scale: f32,
+) -> Result<(), EngError> {
+    if let Some(tensor) = mask
+        && (tensor.shape() != [rows, s_len] || !is_promotable_float(tensor.dtype(), dtype))
+    {
+        return Err(EngError::BadRequest(
+            "fused sdpa mask must be [T, S] additive in a promotable float dtype".into(),
+        ));
+    }
+    if let Some(tensor) = sinks {
+        // The vendor kernel promotes sinks to the OUTPUT dtype (raw F32 is
+        // right for F32 output; BF16 output needs pre-cast sinks - the
+        // caller owns that rounding). Accept any float dtype that
+        // promotes, exactly like the mask rule above.
+        if tensor.shape() != [hq] || !is_promotable_float(tensor.dtype(), dtype) {
+            return Err(EngError::BadRequest(
+                "fused sdpa sinks must be [Hq] raw logits in a promotable float dtype".into(),
+            ));
+        }
+    }
+    check_positive("fused sdpa", "scale", scale)
 }
 
 fn check_index(
