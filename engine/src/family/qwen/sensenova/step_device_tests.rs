@@ -1539,6 +1539,7 @@ fn chained_verify_windows_give_the_same_rows_with_and_without_graphs() {
     ));
     let shape = &model.shape;
     let ids = window_parity::stream_ids(&path, 144, shape.vocab).unwrap();
+    assert_eq!(ids.len(), 144, "a shorter prompt does not cross a KV block");
     let windows = |graphs: bool, k: usize| {
         let mut step =
             LoopStep::open_model(ctx.clone(), loaded, &model, routing, ids.len() + 1).unwrap();
