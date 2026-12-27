@@ -465,8 +465,6 @@ pub(crate) fn specialist_state_kv8_append(
     )
 }
 
-/// Executes batched multi-sequence F16 or Q8 append + decode attention + Hadamard transform when
-/// armed, refusing non-native/non-fused carrier transforms or F16 transforms fail-closed.
 /// Returns the split-KV minimum key granularity matching single-row decode for the active KV format.
 pub(crate) const fn multi_row_attend_min_keys(q8_kv: bool) -> usize {
     if q8_kv {
@@ -476,6 +474,8 @@ pub(crate) const fn multi_row_attend_min_keys(q8_kv: bool) -> usize {
     }
 }
 
+/// Executes batched multi-sequence F16 or Q8 append + decode attention + Hadamard transform when
+/// armed, refusing non-native/non-fused carrier transforms or F16 transforms fail-closed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn multi_row_attend(
     ctx: &CudaContext,

@@ -1600,6 +1600,11 @@ mod cuda_tests {
                     )))
                     .collect::<Vec<_>>(),
             );
+            assert!(
+                arm.prefix_equal.iter().all(|&b| b),
+                "prefix replay differed for sessions {:?}",
+                arm.sessions
+            );
             for d in arm.differences.iter().flatten() {
                 max_abs = max_abs.max(d.max_abs);
                 greedy_flips += d.greedy_flips.len();
