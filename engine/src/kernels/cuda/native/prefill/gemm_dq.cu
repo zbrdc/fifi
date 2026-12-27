@@ -278,7 +278,6 @@ __global__ void __launch_bounds__(kThreads, 2)
                 s_yoff[col] = 0;
             }
         }
-        ncols = count;
     }
     gguf::stage_table<D::kTabWords, kThreads>(tab, stab);
     const int tx = threadIdx.x;      /* 0..255 */
