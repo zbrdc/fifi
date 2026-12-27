@@ -96,6 +96,144 @@ fn same_scope(a: &PageKey, b: &PageKey) -> bool {
     (a.tenant, a.slot, a.visit, a.kv_head) == (b.tenant, b.slot, b.visit, b.kv_head)
 }
 
+struct BatchHeader<'a> {
+    head_dim: usize,
+    rows_per_page: usize,
+    k_row_words: usize,
+    v_row_words: usize,
+    inv_len: usize,
+    k0_key: &'a PageKey,
+    k0_inv8: &'a [i8],
+    k0_aux: &'a [f32],
+    v0_inv8: &'a [i8],
+    v0_aux: &'a [f32],
+}
+
+fn validate_page_pair(
+    hdr: &BatchHeader<'_>,
+    k_page: &DerivedPage,
+    v_page: &DerivedPage,
+    table_shared: &mut bool,
+    exact_k2v1: &mut bool,
+) -> Result<(u64, u64), EngError> {
+    let end = page_pair_ends(k_page, v_page, hdr.head_dim)?;
+    let ki = k_page.inputs();
+    let vi = v_page.inputs();
+    if ki.key.tenant != vi.key.tenant
+        || ki.key.slot != vi.key.slot
+        || !same_scope(hdr.k0_key, &ki.key)
+    {
+        return Err(bad(
+            "derived page batch mixes tenants, slots, visits, or KV heads",
+        ));
+    }
+    if ki.key.rows != hdr.rows_per_page
+        || k_page.row_words() != hdr.k_row_words
+        || v_page.row_words() != hdr.v_row_words
+    {
+        return Err(bad(
+            "derived page batch requires uniform rows and row_words across pages",
+        ));
+    }
+    let k_need = hdr
+        .rows_per_page
+        .checked_mul(hdr.k_row_words)
+        .ok_or_else(|| bad("derived key packed size overflow"))?;
+    let v_need = hdr
+        .rows_per_page
+        .checked_mul(hdr.v_row_words)
+        .ok_or_else(|| bad("derived value packed size overflow"))?;
+    if k_page.packed_rows().len() != k_need || v_page.packed_rows().len() != v_need {
+        return Err(bad("derived page packed buffer length mismatch"));
+    }
+    let (k_inv8, k_aux) = k_page.table_words();
+    let (v_inv8, v_aux) = v_page.table_words();
+    if k_inv8.len() != hdr.inv_len || v_inv8.len() != hdr.inv_len {
+        return Err(bad("derived page inv8 buffer length mismatch"));
+    }
+    *exact_k2v1 &= validate_aux_and_words(k_aux, hdr.head_dim, hdr.k_row_words, false, 2)?;
+    *exact_k2v1 &= validate_aux_and_words(v_aux, hdr.head_dim, hdr.v_row_words, true, 1)?;
+    if *table_shared
+        && (k_inv8 != hdr.k0_inv8
+            || v_inv8 != hdr.v0_inv8
+            || !f32_slices_bitwise_eq(k_aux, hdr.k0_aux)
+            || !f32_slices_bitwise_eq(v_aux, hdr.v0_aux))
+    {
+        *table_shared = false;
+    }
+    Ok((ki.key.first_row, end))
+}
+
+fn check_disjoint_ranges(mut ranges: Vec<(u64, u64)>) -> Result<(), EngError> {
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(bad("derived page batch contains overlapping row ranges"));
+        }
+    }
+    Ok(())
+}
+
+fn copy_batch_buffers(
+    pages: &[(&DerivedPage, &DerivedPage)],
+    hdr: &BatchHeader<'_>,
+    table_shared: bool,
+    exact_k2v1: bool,
+) -> Result<DerivedPageBatch, EngError> {
+    let n_pages = pages.len();
+    let k_total_words = n_pages
+        .checked_mul(hdr.rows_per_page)
+        .and_then(|r| r.checked_mul(hdr.k_row_words))
+        .ok_or_else(|| bad("derived batch key buffer overflow"))?;
+    let v_total_words = n_pages
+        .checked_mul(hdr.rows_per_page)
+        .and_then(|r| r.checked_mul(hdr.v_row_words))
+        .ok_or_else(|| bad("derived batch value buffer overflow"))?;
+    let table_pages = if table_shared { 1 } else { n_pages };
+    let inv_total = table_pages
+        .checked_mul(hdr.inv_len)
+        .ok_or_else(|| bad("derived batch inv8 buffer overflow"))?;
+    let aux_total = table_pages
+        .checked_mul(3 * hdr.head_dim)
+        .ok_or_else(|| bad("derived batch aux buffer overflow"))?;
+
+    let mut k_packed = Vec::with_capacity(k_total_words);
+    let mut v_packed = Vec::with_capacity(v_total_words);
+    let mut k_inv8 = Vec::with_capacity(inv_total);
+    let mut v_inv8 = Vec::with_capacity(inv_total);
+    let mut k_aux = Vec::with_capacity(aux_total);
+    let mut v_aux = Vec::with_capacity(aux_total);
+
+    for (idx, &(k_page, v_page)) in pages.iter().enumerate() {
+        k_packed.extend_from_slice(k_page.packed_rows());
+        v_packed.extend_from_slice(v_page.packed_rows());
+        if !table_shared || idx == 0 {
+            let (ki, ka) = k_page.table_words();
+            let (vi, va) = v_page.table_words();
+            k_inv8.extend_from_slice(ki);
+            k_aux.extend_from_slice(ka);
+            v_inv8.extend_from_slice(vi);
+            v_aux.extend_from_slice(va);
+        }
+    }
+
+    Ok(DerivedPageBatch {
+        head_dim: hdr.head_dim,
+        rows_per_page: hdr.rows_per_page,
+        n_pages,
+        k_row_words: hdr.k_row_words,
+        v_row_words: hdr.v_row_words,
+        table_shared,
+        exact_k2v1,
+        k_packed,
+        k_inv8,
+        k_aux,
+        v_packed,
+        v_inv8,
+        v_aux,
+    })
+}
+
 impl DerivedPageBatch {
     /// Validates and packs disjoint `(K, V)` page pairs belonging to one
     /// `(tenant, slot, visit, kv_head)` into contiguous multi-page device buffers
@@ -121,123 +259,39 @@ impl DerivedPageBatch {
         if rows_per_page == 0 {
             return Err(bad("derived page batch rows_per_page must be positive"));
         }
-        let k_row_words = k0.row_words();
-        let v_row_words = v0.row_words();
         let (k0_inv8, k0_aux) = k0.table_words();
         let (v0_inv8, v0_aux) = v0.table_words();
         let inv_len = head_dim
             .checked_mul(head_dim)
             .ok_or_else(|| bad("derived page inv8 size overflow"))?;
+        let hdr = BatchHeader {
+            head_dim,
+            rows_per_page,
+            k_row_words: k0.row_words(),
+            v_row_words: v0.row_words(),
+            inv_len,
+            k0_key: &k0_in.key,
+            k0_inv8,
+            k0_aux,
+            v0_inv8,
+            v0_aux,
+        };
 
         let mut ranges = Vec::with_capacity(n_pages);
         let mut table_shared = true;
         let mut exact_k2v1 = true;
-
         for &(k_page, v_page) in pages {
-            let end = page_pair_ends(k_page, v_page, head_dim)?;
-            let ki = k_page.inputs();
-            let vi = v_page.inputs();
-            if ki.key.tenant != vi.key.tenant
-                || ki.key.slot != vi.key.slot
-                || !same_scope(&k0_in.key, &ki.key)
-            {
-                return Err(bad(
-                    "derived page batch mixes tenants, slots, visits, or KV heads",
-                ));
-            }
-            if ki.key.rows != rows_per_page
-                || k_page.row_words() != k_row_words
-                || v_page.row_words() != v_row_words
-            {
-                return Err(bad(
-                    "derived page batch requires uniform rows and row_words across pages",
-                ));
-            }
-            let k_need = rows_per_page
-                .checked_mul(k_row_words)
-                .ok_or_else(|| bad("derived key packed size overflow"))?;
-            let v_need = rows_per_page
-                .checked_mul(v_row_words)
-                .ok_or_else(|| bad("derived value packed size overflow"))?;
-            if k_page.packed_rows().len() != k_need || v_page.packed_rows().len() != v_need {
-                return Err(bad("derived page packed buffer length mismatch"));
-            }
-            let (k_inv8, k_aux) = k_page.table_words();
-            let (v_inv8, v_aux) = v_page.table_words();
-            if k_inv8.len() != inv_len || v_inv8.len() != inv_len {
-                return Err(bad("derived page inv8 buffer length mismatch"));
-            }
-            exact_k2v1 &= validate_aux_and_words(k_aux, head_dim, k_row_words, false, 2)?;
-            exact_k2v1 &= validate_aux_and_words(v_aux, head_dim, v_row_words, true, 1)?;
-            if table_shared
-                && (k_inv8 != k0_inv8
-                    || v_inv8 != v0_inv8
-                    || !f32_slices_bitwise_eq(k_aux, k0_aux)
-                    || !f32_slices_bitwise_eq(v_aux, v0_aux))
-            {
-                table_shared = false;
-            }
-            ranges.push((ki.key.first_row, end));
+            ranges.push(validate_page_pair(
+                &hdr,
+                k_page,
+                v_page,
+                &mut table_shared,
+                &mut exact_k2v1,
+            )?);
         }
 
-        ranges.sort_unstable();
-        for pair in ranges.windows(2) {
-            if pair[0].1 > pair[1].0 {
-                return Err(bad("derived page batch contains overlapping row ranges"));
-            }
-        }
-
-        let k_total_words = n_pages
-            .checked_mul(rows_per_page)
-            .and_then(|r| r.checked_mul(k_row_words))
-            .ok_or_else(|| bad("derived batch key buffer overflow"))?;
-        let v_total_words = n_pages
-            .checked_mul(rows_per_page)
-            .and_then(|r| r.checked_mul(v_row_words))
-            .ok_or_else(|| bad("derived batch value buffer overflow"))?;
-        let table_pages = if table_shared { 1 } else { n_pages };
-        let inv_total = table_pages
-            .checked_mul(inv_len)
-            .ok_or_else(|| bad("derived batch inv8 buffer overflow"))?;
-        let aux_total = table_pages
-            .checked_mul(3 * head_dim)
-            .ok_or_else(|| bad("derived batch aux buffer overflow"))?;
-
-        let mut k_packed = Vec::with_capacity(k_total_words);
-        let mut v_packed = Vec::with_capacity(v_total_words);
-        let mut k_inv8 = Vec::with_capacity(inv_total);
-        let mut v_inv8 = Vec::with_capacity(inv_total);
-        let mut k_aux = Vec::with_capacity(aux_total);
-        let mut v_aux = Vec::with_capacity(aux_total);
-
-        for (idx, &(k_page, v_page)) in pages.iter().enumerate() {
-            k_packed.extend_from_slice(k_page.packed_rows());
-            v_packed.extend_from_slice(v_page.packed_rows());
-            if !table_shared || idx == 0 {
-                let (ki, ka) = k_page.table_words();
-                let (vi, va) = v_page.table_words();
-                k_inv8.extend_from_slice(ki);
-                k_aux.extend_from_slice(ka);
-                v_inv8.extend_from_slice(vi);
-                v_aux.extend_from_slice(va);
-            }
-        }
-
-        Ok(Self {
-            head_dim,
-            rows_per_page,
-            n_pages,
-            k_row_words,
-            v_row_words,
-            table_shared,
-            exact_k2v1,
-            k_packed,
-            k_inv8,
-            k_aux,
-            v_packed,
-            v_inv8,
-            v_aux,
-        })
+        check_disjoint_ranges(ranges)?;
+        copy_batch_buffers(pages, &hdr, table_shared, exact_k2v1)
     }
 
     pub(crate) fn table_pages(&self) -> usize {
