@@ -10,7 +10,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -417,20 +417,31 @@ fn a_split_gives_every_thread_a_run_and_the_runs_cover_the_rows_once() {
 #[test]
 fn reads_in_flight_together_spread_over_the_pool_instead_of_queuing_on_the_first_workers() {
     // 8 workers, 4 rows per read: the parts of read A sit on workers 0-3 and the parts of read B on
-    // workers 4-7, so both finish after one delay. Without the rotation B queues behind A and
-    // needs two delays.
-    let delay = Duration::from_millis(300);
-    let reader = named_reader(8, delay);
-    let start = std::time::Instant::now();
+    // workers 4-7. Each part waits for all 8 to be in flight. Without the rotation, B queues behind
+    // A and the eighth part never arrives. The time limit only ends a failing run.
+    let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let counter = Arc::clone(&in_flight);
+    let reader = RowReader::with_reader(
+        Arc::new(move |rows: &[u64]| {
+            let (count, arrived) = &*counter;
+            let mut count = count.lock().unwrap();
+            *count += 1;
+            arrived.notify_all();
+            let (_count, limit) = arrived
+                .wait_timeout_while(count, Duration::from_secs(20), |count| *count < 8)
+                .unwrap();
+            if limit.timed_out() {
+                return Err(EngError::Checkpoint("the reads queued".into()));
+            }
+            Ok(vec![0.0; rows.len() * ROW_DIM])
+        }),
+        8,
+    )
+    .unwrap();
     let a = reader.submit(&[1, 2, 3, 4]).unwrap();
     let b = reader.submit(&[5, 6, 7, 8]).unwrap();
     let (b, a) = (b.wait().unwrap(), a.wait().unwrap());
-    let elapsed = start.elapsed();
     assert_eq!((a.len(), b.len()), (4, 4));
-    assert!(
-        elapsed < delay * 3 / 2,
-        "{elapsed:?} for two reads of one delay each"
-    );
 }
 
 #[test]
