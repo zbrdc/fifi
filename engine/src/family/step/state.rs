@@ -695,8 +695,15 @@ impl<B> State<B> {
     /// The indexer state of attention slot `slot`: its pooled keys, the visits' raw rings and
     /// this visit's offset in them. Refused for a visit the layout gives no indexer.
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        expect(dead_code, reason = "indexer state accessor used on CUDA and tests")
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(
+            dead_code,
+            reason = "indexer state accessor used on CUDA, Metal, and tests"
+        )
     )]
     pub(crate) fn indexer_cache_for<D: Device<Buffer = B>>(
         &self,
@@ -758,11 +765,18 @@ impl<B> State<B> {
         (self.ring.as_mut(), self.record.as_mut(), visits)
     }
 
-    /// The pooled keys of attention slot `slot`, `f32 [cap_blocks][head_dim]`; refused for a
-    /// visit the layout gives no indexer.
+    /// The pooled keys of attention slot `slot`, `f32 [cap_blocks][head_dim]`.
+    /// Refused for a visit the layout gives no indexer.
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        expect(dead_code, reason = "indexer state accessor used on CUDA and tests")
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(
+            dead_code,
+            reason = "indexer state accessor used on CUDA, Metal, and tests"
+        )
     )]
     pub(crate) fn indexer_key_plane(&self, slot: usize) -> Result<&B, EngError> {
         if self.visit_spec(slot)?.indexer.is_none() {
@@ -777,8 +791,15 @@ impl<B> State<B> {
     /// The bytes of attention slot `slot` in the raw rings, `f32 [ratio][head_dim]` for the
     /// visits with an indexer in visit order.
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        expect(dead_code, reason = "indexer state accessor used on CUDA and tests")
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(
+            dead_code,
+            reason = "indexer state accessor used on CUDA, Metal, and tests"
+        )
     )]
     pub(crate) fn indexer_ring(&self, slot: usize) -> Result<std::ops::Range<usize>, EngError> {
         let indexer = self

@@ -29,12 +29,12 @@ pub(crate) const QSA_ATTN_PART_STRIDE: usize = QSA_ATTN_HEAD + 2;
 pub(crate) const QSA_ATTN_STATUS_INVALID_STEP_STATE: i32 = 4;
 
 const MAX_M: usize = 32_768;
-const MAX_KV_HEADS: usize = 64;
-const MAX_GROUP: usize = 32;
-const MAX_ROWS: usize = (1 << 30) - 1;
-const MAX_RATIO: usize = 64;
-const MAX_BUDGET: usize = 1 << 24;
-const MAX_SPLITS: usize = 128;
+pub(crate) const MAX_KV_HEADS: usize = 64;
+pub(crate) const MAX_GROUP: usize = 32;
+pub(crate) const MAX_ROWS: usize = (1 << 30) - 1;
+pub(crate) const MAX_RATIO: usize = 64;
+pub(crate) const MAX_BUDGET: usize = 1 << 24;
+pub(crate) const MAX_SPLITS: usize = 128;
 const MAX_WARPS_PER_TG: usize = 8;
 
 const WIDE_ALIGN: usize = 16;

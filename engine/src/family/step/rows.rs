@@ -208,6 +208,56 @@ pub(crate) type DefaultDevice = Metal;
 /// Default device buffer type on this build target.
 pub(crate) type DefaultBuffer = <DefaultDevice as Device>::Buffer;
 
+/// Weight encoding of a gated hyper-connection residual site.
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[allow(
+    dead_code,
+    reason = "shared across Metal and CUDA; BF16 norm staging and CUDA gated-hyper family callers land in follow-up slices (#166)"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HyperDtype {
+    F16,
+    Bf16,
+    Q80AndF16,
+}
+
+/// Geometry of a gated hyper-connection residual read.
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HyperSiteShape {
+    pub(crate) m: usize,
+    pub(crate) branches: usize,
+    pub(crate) hidden: usize,
+    pub(crate) rank: usize,
+}
+
+/// Device ranges for one gated hyper-connection residual read.
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) struct HyperSiteRead<'a, D: Device> {
+    pub(crate) shape: HyperSiteShape,
+    pub(crate) eps: f32,
+    pub(crate) x: D::Range<'a>,
+    pub(crate) dtype: HyperDtype,
+    pub(crate) norm: D::Range<'a>,
+    pub(crate) down: D::Range<'a>,
+    pub(crate) up: D::Range<'a>,
+    pub(crate) inject: Option<D::Range<'a>>,
+    pub(crate) normed: D::Range<'a>,
+    pub(crate) low: D::Range<'a>,
+    pub(crate) mix: D::Range<'a>,
+    pub(crate) mixed: D::Range<'a>,
+    pub(crate) gate: Option<D::Range<'a>>,
+}
+
 /// Backend boundary of the shared resident step.
 pub(crate) trait Device: Copy + 'static {
     type Context;
@@ -999,6 +1049,34 @@ pub(crate) trait Device: Copy + 'static {
     ) -> Result<(), EngError> {
         Err(EngError::BadRequest(format!(
             "{}: this backend does not implement absorbed latent attention",
+            io.family
+        )))
+    }
+
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    fn hyper_read(io: &StepIo<'_, Self>, _call: HyperSiteRead<'_, Self>) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement gated hyper-connection sites",
+            io.family
+        )))
+    }
+
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    fn hyper_apply(
+        io: &StepIo<'_, Self>,
+        _shape: HyperSiteShape,
+        _x: Self::Range<'_>,
+        _gate: Self::Range<'_>,
+        _block: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement gated hyper-connection sites",
             io.family
         )))
     }
@@ -4899,6 +4977,68 @@ impl Device for Cuda {
         )
     }
 
+    fn hyper_read(io: &StepIo<'_, Cuda>, call: HyperSiteRead<'_, Cuda>) -> Result<(), EngError> {
+        use crate::kernels::cuda::resident::hyper::{
+            HyperDtype as CudaHyperDtype, HyperReadCall, HyperScratch, HyperShape, HyperWeights,
+        };
+        let dtype = match call.dtype {
+            HyperDtype::F16 => CudaHyperDtype::F16,
+            HyperDtype::Bf16 => CudaHyperDtype::Bf16,
+            HyperDtype::Q80AndF16 => CudaHyperDtype::Q80AndF16,
+        };
+        io.ctx.hyper_read(
+            io.stream,
+            HyperReadCall {
+                shape: HyperShape {
+                    m: call.shape.m,
+                    branches: call.shape.branches,
+                    hidden: call.shape.hidden,
+                    rank: call.shape.rank,
+                },
+                eps: call.eps,
+                x: call.x,
+                weights: HyperWeights {
+                    dtype,
+                    norm: call.norm,
+                    down: call.down,
+                    up: call.up,
+                    inject: call.inject,
+                },
+                scratch: HyperScratch {
+                    normed: call.normed,
+                    low: call.low,
+                    mix: call.mix,
+                },
+                mixed: call.mixed,
+                gate: call.gate,
+            },
+        )
+    }
+
+    fn hyper_apply(
+        io: &StepIo<'_, Cuda>,
+        shape: HyperSiteShape,
+        x: DeviceRange<'_>,
+        gate: DeviceRange<'_>,
+        block: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        use crate::kernels::cuda::resident::hyper::{HyperApplyCall, HyperShape};
+        io.ctx.hyper_apply(
+            io.stream,
+            HyperApplyCall {
+                shape: HyperShape {
+                    m: shape.m,
+                    branches: shape.branches,
+                    hidden: shape.hidden,
+                    rank: shape.rank,
+                },
+                x,
+                gate,
+                block,
+            },
+        )
+    }
+
     fn quantize_q8_1_rows(
         io: &StepIo<'_, Cuda>,
         x: DeviceRange<'_>,
@@ -5214,6 +5354,8 @@ impl Device for Metal {
     type AnePending = ();
 
     const EXPERT_READS_F32: bool = true;
+
+    const SPARSE_ATTEND: bool = true;
 
     fn buffer_bytes(buffer: &MetalBuffer) -> usize {
         buffer.bytes()
@@ -6578,6 +6720,271 @@ impl Device for Metal {
         p0: usize,
     ) -> Result<(), EngError> {
         metal_mla_attend(io, d, rows, n, p0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_attend(
+        io: &StepIo<'_, Metal>,
+        dims: attend::Dims,
+        indexer: attend::IndexerDims,
+        read: attend::IndexerRead<'_, Metal>,
+        cache: attend::Cache<'_, Metal>,
+        ld: usize,
+        n: usize,
+        at: attend::At<'_, Metal>,
+        proj: MetalRange<'_>,
+        norms: Option<(MetalRange<'_>, MetalRange<'_>)>,
+        inv_freq: MetalRange<'_>,
+        query: MetalRange<'_>,
+        part: &MetalBuffer,
+        attended: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        use crate::kernels::metal::resident::qsa_attn::{
+            MAX_SPLITS as QSA_ATTN_MAX_SPLITS, QSA_ATTN_PART_STRIDE, QsaAttnCall, QsaAttnShape,
+        };
+        use crate::kernels::metal::resident::qsa_index::{
+            QsaIndexCall, QsaIndexDims, QsaIndexKeyFormat, QsaIndexRope, QsaIndexRows, QsaScoreCall,
+        };
+        use crate::kernels::metal::resident::qsa_select::{QsaSelectCall, QsaSelectShape};
+
+        // Preflight every host check before encoding `attn_prep*` so a refusal leaves the frame clean.
+        let cache_rows = cache.rows;
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let p0_i32 = match at {
+            attend::At::Row { .. } => 0i32,
+            attend::At::Chunk { p0, .. } => i32::try_from(p0).map_err(|_| {
+                EngError::BadRequest(format!("{}: position {p0} exceeds i32::MAX", io.family))
+            })?,
+        };
+        let spec = read.cache.spec;
+        let (ratio, cap_blocks) = (spec.ratio as usize, spec.cap_blocks(cache_rows));
+        let idx_dims = QsaIndexDims {
+            heads: indexer.heads as usize,
+            dim: indexer.head_dim as usize,
+            ratio,
+            cap_blocks,
+        };
+        let idx_cols = idx_dims.heads * idx_dims.dim + idx_dims.dim;
+        if ld < idx_cols {
+            return Err(EngError::BadRequest(format!(
+                "{}: the attention row of {ld} values cannot hold the indexer's {idx_cols}",
+                io.family
+            )));
+        }
+        let format = match spec.format {
+            super::layout::QsaIndexFormat::F32 => QsaIndexKeyFormat::F32,
+            super::layout::QsaIndexFormat::Int8G32 => QsaIndexKeyFormat::Int8G32,
+        };
+        let keys = read
+            .cache
+            .keys
+            .range(0, spec.index_key_bytes(cache_rows)?)?;
+        let ring = read
+            .cache
+            .rings
+            .range(read.cache.ring_off, spec.raw_ring_bytes()?)?;
+        let max_splits = {
+            let per_split = n
+                .saturating_mul(hq)
+                .saturating_mul(QSA_ATTN_PART_STRIDE)
+                .saturating_mul(4);
+            let fits = part.bytes().checked_div(per_split).unwrap_or(1);
+            fits.clamp(1, dims.row_splits.min(QSA_ATTN_MAX_SPLITS))
+        };
+        let part_bytes = n
+            .checked_mul(hq)
+            .and_then(|v| v.checked_mul(max_splits))
+            .and_then(|v| v.checked_mul(QSA_ATTN_PART_STRIDE))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| {
+                EngError::BadRequest(format!("{}: QSA part bytes overflow", io.family))
+            })?;
+        let part_range = part.range(0, part_bytes)?;
+        let (k_cache, v_cache) = (
+            cache.k.range(0, cache.k.bytes())?,
+            cache.v.range(0, cache.v.bytes())?,
+        );
+        let prep_shape = MetalAttnPrepShape {
+            m: n,
+            n_head: hq,
+            n_kv_head: hkv,
+            head_dim: hd,
+            n_rot: dims.rot_dims,
+            has_gate: true,
+            slot: MetalSlotMode::Position,
+            rows: cache_rows,
+            ld,
+        };
+        let rope = MetalRopeParams {
+            eps: dims.eps,
+            rope_base: dims.freq_base,
+        };
+        let (q_norm, k_norm) = match norms {
+            Some((q, k)) => (Some(q), Some(k)),
+            None => (None, None),
+        };
+        let mut frame = io.stream.borrow_mut();
+        let (pos0, pos, status) = match at {
+            attend::At::Row { pos, status, .. } => {
+                frame.attn_prep(MetalAttnPrepCall {
+                    shape: prep_shape,
+                    rope,
+                    proj,
+                    q_norm,
+                    k_norm,
+                    inv_freq: Some(inv_freq),
+                    k_cache,
+                    v_cache,
+                    q: query,
+                    pos,
+                    status,
+                })?;
+                (0i32, Some(pos), Some(status))
+            }
+            attend::At::Chunk { p0, .. } => {
+                frame.attn_prep_chunk(MetalAttnPrepChunkCall {
+                    shape: prep_shape,
+                    rope,
+                    p0,
+                    proj,
+                    q_norm,
+                    k_norm,
+                    inv_freq: Some(inv_freq),
+                    k_cache,
+                    v_cache,
+                    q: query,
+                })?;
+                (p0_i32, None, None)
+            }
+        };
+        frame.qsa_index(QsaIndexCall {
+            dims: idx_dims,
+            rows: QsaIndexRows {
+                m: n,
+                ld,
+                col_off: ld - idx_cols,
+            },
+            rope: QsaIndexRope {
+                rotary_dim: indexer.rotary_dim as usize,
+                theta: indexer.theta,
+                eps: indexer.eps,
+            },
+            pos0,
+            format,
+            proj,
+            q_norm: read.q_norm,
+            k_norm: read.k_norm,
+            queries: read.queries,
+            ring,
+            keys,
+            pos,
+            status,
+            inv_freq: Some(inv_freq),
+        })?;
+        frame.qsa_score(QsaScoreCall {
+            dims: idx_dims,
+            m: n,
+            pos0,
+            format,
+            queries: read.queries,
+            keys,
+            scores: read.scores,
+            pos,
+            status,
+        })?;
+        frame.qsa_select(QsaSelectCall {
+            shape: QsaSelectShape {
+                m: n,
+                ratio,
+                cap_blocks,
+                budget_blocks: read.budget_blocks,
+            },
+            pos0,
+            scores: read.scores,
+            blocks: read.chosen,
+            pos,
+            status,
+        })?;
+        frame.qsa_attn(QsaAttnCall {
+            shape: QsaAttnShape {
+                m: n,
+                n_head: hq,
+                n_kv_head: hkv,
+                rows: cache_rows,
+                ratio,
+                budget_blocks: read.budget_blocks,
+                max_splits,
+            },
+            ld,
+            scale: dims.scale,
+            pos0,
+            kv_f32: false,
+            q: query,
+            proj,
+            k_cache,
+            v_cache,
+            chosen: read.chosen,
+            pos,
+            part: part_range,
+            out: attended,
+            status,
+        })
+    }
+
+    fn hyper_read(io: &StepIo<'_, Metal>, call: HyperSiteRead<'_, Metal>) -> Result<(), EngError> {
+        use crate::kernels::metal::resident::hyper::{
+            HyperDtype as MetalHyperDtype, HyperReadCall, HyperScratch, HyperShape, HyperWeights,
+        };
+        let dtype = match call.dtype {
+            HyperDtype::F16 => MetalHyperDtype::F16,
+            HyperDtype::Bf16 => MetalHyperDtype::Bf16,
+            HyperDtype::Q80AndF16 => MetalHyperDtype::Q80AndF16,
+        };
+        io.stream.borrow_mut().hyper_read(HyperReadCall {
+            shape: HyperShape {
+                m: call.shape.m,
+                branches: call.shape.branches,
+                hidden: call.shape.hidden,
+                rank: call.shape.rank,
+            },
+            eps: call.eps,
+            x: call.x,
+            weights: HyperWeights {
+                dtype,
+                norm: call.norm,
+                down: call.down,
+                up: call.up,
+                inject: call.inject,
+            },
+            scratch: HyperScratch {
+                normed: call.normed,
+                low: call.low,
+                mix: call.mix,
+            },
+            mixed: call.mixed,
+            gate: call.gate,
+        })
+    }
+
+    fn hyper_apply(
+        io: &StepIo<'_, Metal>,
+        shape: HyperSiteShape,
+        x: MetalRange<'_>,
+        gate: MetalRange<'_>,
+        block: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        use crate::kernels::metal::resident::hyper::{HyperApplyCall, HyperShape};
+        io.stream.borrow_mut().hyper_apply(HyperApplyCall {
+            shape: HyperShape {
+                m: shape.m,
+                branches: shape.branches,
+                hidden: shape.hidden,
+                rank: shape.rank,
+            },
+            x,
+            gate,
+            block,
+        })
     }
 }
 

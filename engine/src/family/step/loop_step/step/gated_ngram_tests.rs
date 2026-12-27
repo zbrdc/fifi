@@ -20,9 +20,9 @@ use crate::family::step::indexer::{Indexer, IndexerNames};
 use crate::family::step::input_rows::{LoopStepNgramSpec, NgramRowSource, RowPlan};
 use crate::family::step::layout::{QsaIndexFormat, QsaIndexerSpec};
 use crate::family::step::recipe::{Forward, Layer, Mixer, Scoring, Site};
+use crate::family::step::rows::HyperDtype;
 use crate::family::step::site::GatedSpec;
 use crate::kernels::cuda::resident::dense_gemv::DenseDtype;
-use crate::kernels::cuda::resident::hyper::HyperDtype;
 use crate::kernels::cuda::{CudaContext, QuantTensor, device_present};
 use crate::weights::{GgufType, KVALUES_IQ4NL, dequantize};
 

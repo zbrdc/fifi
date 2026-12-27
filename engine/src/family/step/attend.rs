@@ -80,7 +80,10 @@ impl Scoring {
             (Self::Sparse { attend, indexer }, dims) => {
                 Self::check_sparse_inner(attend)?;
                 Self::check_sparse_device::<DefaultDevice>(map.family)?;
-                #[cfg(feature = "native-cuda")]
+                #[cfg(any(
+                    feature = "native-cuda",
+                    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+                ))]
                 if let Some(dims) = dims {
                     let idx = IndexerDims::of(&indexer.geometry, dims)?;
                     sparse_geometry_ok(dims, idx, None)?;
@@ -268,18 +271,44 @@ pub(crate) fn resolve_indexer_on<'a, D: Device>(
 /// limit the geometry breaks, so a load stops before any allocation. `cache_rows: None` means the
 /// cache is not admitted yet; a caller that knows it (`Some(rows)`, the walk and the opens that
 /// take a cache capacity) gets the cache-dependent bounds too, and `Some(0)` is refused.
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 pub(crate) fn sparse_geometry_ok(
     dims: Dims,
     indexer: IndexerDims,
     cache_rows: Option<usize>,
 ) -> Result<(), EngError> {
+    #[cfg(feature = "native-cuda")]
     use crate::kernels::cuda::resident::qsa_attn::{
         QSA_ATTN_HEAD, QSA_ATTN_MAX_BUDGET, QSA_ATTN_MAX_GROUP, QSA_ATTN_MAX_KV_HEADS,
         QSA_ATTN_MAX_RATIO, QSA_ATTN_MAX_ROWS,
     };
+    #[cfg(feature = "native-cuda")]
     use crate::kernels::cuda::resident::qsa_index::{
         QSA_MAX_CAP_BLOCKS, QSA_MAX_DIM, QSA_MAX_HEADS, QSA_MAX_QUERY_FLOATS, QSA_MAX_RATIO,
+    };
+    #[cfg(all(
+        not(feature = "native-cuda"),
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    use crate::kernels::metal::resident::qsa_attn::{
+        MAX_BUDGET as QSA_ATTN_MAX_BUDGET, MAX_GROUP as QSA_ATTN_MAX_GROUP,
+        MAX_KV_HEADS as QSA_ATTN_MAX_KV_HEADS, MAX_RATIO as QSA_ATTN_MAX_RATIO,
+        MAX_ROWS as QSA_ATTN_MAX_ROWS, QSA_ATTN_HEAD,
+    };
+    #[cfg(all(
+        not(feature = "native-cuda"),
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    use crate::kernels::metal::resident::qsa_index::{
+        MAX_CAP_BLOCKS as QSA_MAX_CAP_BLOCKS, MAX_DIM as QSA_MAX_DIM, MAX_HEADS as QSA_MAX_HEADS,
+        MAX_QUERY_FLOATS as QSA_MAX_QUERY_FLOATS, MAX_RATIO as QSA_MAX_RATIO,
     };
 
     let (heads, dim, ratio) = (
@@ -1791,7 +1820,10 @@ mod tests {
         assert!(format!("{error:?}").contains("scores the rotary gated attention only"));
     }
 
-    #[cfg(feature = "native-cuda")]
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     #[test]
     fn the_sparse_geometry_admits_qwen4_and_names_what_it_refuses() {
         let dims = Dims {
@@ -1863,33 +1895,20 @@ mod tests {
     /// projection carries every indexer head (`heads * head_dim` rows), the key projection one
     /// pooled key head (`head_dim`). A checkpoint that stores either at another width stops the
     /// load, not the first token — Qwen4's 4 x 128 and 128 are the admitted shape.
-    /// d4: the Metal device does not run the sparse read, and the capability check refuses an
-    /// indexer-scored visit by name before any allocation. The static half holds today — `impl
-    /// Device for Metal` (`step/rows.rs`) states no `SPARSE_ATTEND`, so it keeps the trait default
-    /// `false`, and the const has exactly two impls (the default and CUDA's `true`). The
-    /// executable half is attached to the Metal build: it compiles only for `native-metal` on
-    /// macOS aarch64, which no machine on this fleet can produce, so it runs the day such a target
-    /// exists rather than never.
+    /// The Metal device implements the shared sparse QSA read (`attn_prep`, `qsa_index`,
+    /// `qsa_score`, `qsa_select`, `qsa_attn`), so `SPARSE_ATTEND` is enabled and the capability
+    /// check admits an indexer-scored visit.
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     #[test]
-    fn the_metal_device_refuses_an_indexer_scored_visit_by_name() {
+    fn the_metal_device_admits_an_indexer_scored_visit() {
         const {
             assert!(
-                !<super::super::rows::Metal as Device>::SPARSE_ATTEND,
-                "the Metal device keeps the capability default"
+                <super::super::rows::Metal as Device>::SPARSE_ATTEND,
+                "the Metal device enables sparse QSA attention"
             );
         }
-        let text = Scoring::check_sparse_device::<super::super::rows::Metal>("qwen")
-            .expect_err("a Metal device refuses the sparse read")
-            .describe();
-        assert!(
-            text.starts_with("qwen:"),
-            "the refusal names the family: {text}"
-        );
-        assert!(
-            text.contains("an indexer-scored attention does not run on this device"),
-            "the refusal names the capability: {text}"
-        );
+        Scoring::check_sparse_device::<super::super::rows::Metal>("qwen")
+            .expect("the Metal device admits the sparse read");
     }
 
     #[test]

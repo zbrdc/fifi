@@ -13,20 +13,25 @@ use super::delta::{self, ChannelRows, DeltaNames, DeltaRows};
 use super::depth::{BankRead, DepthSite};
 use super::ffn;
 use super::moe;
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+use super::rows::HyperDtype;
 #[cfg(feature = "native-cuda")]
 use super::rows::raw;
 use super::rows::{DefaultDevice, Device, Map, Norm, Rows, StepIo, q8};
 use super::scratch::Core;
 use super::site;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 use super::site::GatedWeights;
 use super::site::MixWeights;
 use super::state::State;
 use super::walk::{Half, Visits};
 use crate::EngError;
-#[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::hyper::HyperDtype;
-#[cfg(feature = "native-cuda")]
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::row_scale::RowScaleCall;
 use crate::weights::query_gate::GateFuse;
@@ -1052,8 +1057,11 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     }
     /// The gated site: how many streams a row holds, the low rank of their mix, and the buffers a
     /// read leaves for the branch and for the matching apply.
-    #[cfg(feature = "native-cuda")]
-    fn gated_site(&self) -> Result<site::Gated<'_>, EngError> {
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    fn gated_site(&self) -> Result<site::Gated<'_, D>, EngError> {
         unsupported(self.family(), "a gated residual site")
     }
     /// Static hyper-connection site whose `input` buffer must alias `core.normed`.
@@ -1061,10 +1069,12 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn static_hyper_site(&self) -> Result<site::StaticHyper<'_>, EngError> {
         unsupported(self.family(), "a static-hyper residual site")
     }
-    /// How the weights of a gated site's `half` reached the device. The kernels decode `down` and
-    /// `up` as stored when they are Q8_0 ([`HyperDtype::Q80AndF16`]), so a decoded weight is not
-    /// rounded a second time; a step stages them and answers here.
-    #[cfg(feature = "native-cuda")]
+    /// Weight encoding for a gated site's `half` on the device.
+    /// Kernels decode stored Q8_0 `down` and `up` weights directly ([`HyperDtype::Q80AndF16`]).
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     fn gated_dtype(&self, _half: Half) -> Result<HyperDtype, EngError> {
         unsupported(self.family(), "a gated residual site")
     }
@@ -1841,8 +1851,43 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 mixed.read(&io, weights, cur, n)?;
                 (D::buffer_range(mixed.input, 0, n * h * 4)?, None)
             }
-            Site::Gated { .. } => {
-                return unsupported(m.family(), "a gated residual site on this device");
+            Site::Gated { halves } => {
+                #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+                {
+                    if layer.norms[half as usize].is_some() {
+                        return Err(EngError::BadRequest(format!(
+                            "{}: a gated residual site carries no layer norm",
+                            m.family()
+                        )));
+                    }
+                    let gated = m.gated_site()?;
+                    if gated.hidden != h || !std::ptr::eq(gated.input, &core.normed) {
+                        return Err(EngError::BadRequest(format!(
+                            "{}: gated site input must alias core.normed with width {h} (got {})",
+                            m.family(),
+                            gated.hidden
+                        )));
+                    }
+                    let [norm, down, up, inject] = &halves[half as usize];
+                    let weights = GatedWeights {
+                        dtype: m.gated_dtype(half)?,
+                        norm: io.raw(norm)?,
+                        down: io.raw(down)?,
+                        up: io.raw(up)?,
+                        inject: Some(io.raw(inject)?),
+                    };
+                    gated.read(&io, weights, cur, n)?;
+                    return m.tap(visit, half, Stage::Read);
+                }
+                #[cfg(not(all(
+                    feature = "native-metal",
+                    target_os = "macos",
+                    target_arch = "aarch64"
+                )))]
+                {
+                    let _ = halves;
+                    return unsupported(m.family(), "a gated residual site on this device");
+                }
             }
             Site::DepthAttention { queries, seal, .. } => {
                 if m.depth_custom_read(visit, half, n) {
@@ -1940,7 +1985,66 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     }
                     attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
                     attend::Scoring::Dsa(names) => m.dsa(visit, names, *slot, n, p0)?,
-                    attend::Scoring::Sparse { .. } => return Err(attend::sparse_unrun(visit)),
+                    attend::Scoring::Sparse { attend, indexer } => {
+                        #[cfg(all(
+                            feature = "native-metal",
+                            target_os = "macos",
+                            target_arch = "aarch64"
+                        ))]
+                        {
+                            let attend::Scoring::Rotary {
+                                stem,
+                                gate,
+                                norms,
+                                sinks,
+                            } = attend.as_ref()
+                            else {
+                                return Err(EngError::BadRequest(format!(
+                                    "{}: visit {visit} scores by an indexer over a read the step does not run",
+                                    m.family()
+                                )));
+                            };
+                            let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
+                            let resolved = attend::resolve_on(
+                                &io.map(),
+                                stem,
+                                dims,
+                                gate.is_some(),
+                                *norms,
+                                sinks.as_deref(),
+                            )?;
+                            let indexer_dims =
+                                super::indexer::IndexerDims::of(&indexer.geometry, dims)?;
+                            let resolved_indexer =
+                                attend::resolve_indexer_on(&io.map(), indexer, indexer_dims)?;
+                            let mut cache = m.state().cache_for::<D>(*slot)?;
+                            if let Some(window) = m.attend_window(*slot) {
+                                cache.window = Some(window);
+                            }
+                            let keys = m.state().indexer_cache_for::<D>(*slot)?;
+                            attend::sparse_geometry_ok(dims, indexer_dims, Some(cache.rows))?;
+                            attend::mix_sparse(
+                                &io,
+                                &resolved,
+                                &resolved_indexer,
+                                indexer_dims,
+                                &rows,
+                                cache,
+                                keys,
+                                n,
+                                at,
+                            )?;
+                        }
+                        #[cfg(not(all(
+                            feature = "native-metal",
+                            target_os = "macos",
+                            target_arch = "aarch64"
+                        )))]
+                        {
+                            let _ = (attend, indexer);
+                            return Err(attend::sparse_unrun(visit));
+                        }
+                    }
                 },
             },
             Half::Forward => match &layer.forward {
@@ -2041,6 +2145,16 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 core.cur.set(next);
             }
             Site::Gated { .. } => {
+                #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+                {
+                    let gated = m.gated_site()?;
+                    gated.apply(&io, &core.resid[cur], branch, n)?;
+                }
+                #[cfg(not(all(
+                    feature = "native-metal",
+                    target_os = "macos",
+                    target_arch = "aarch64"
+                )))]
                 return unsupported(m.family(), "a gated residual site on this device");
             }
             Site::DepthAttention { seal, .. } => {

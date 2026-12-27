@@ -3199,3 +3199,603 @@ fn metal_walk_mixed_site_channel_delta_and_latent_matches_decode() {
         "output unexpectedly identical to input embedding (max_change={max_change})"
     );
 }
+
+fn read_i32(buffer: &MetalBuffer, count: usize) -> Vec<i32> {
+    let raw = buffer.read(0, count * 4).expect("read i32 Metal buffer");
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| i32::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn f16_vec(values: &[f32]) -> (Vec<u8>, Vec<f64>) {
+    let mut bytes = Vec::with_capacity(values.len() * 2);
+    let mut exact = Vec::with_capacity(values.len());
+    for &v in values {
+        let h = f16::from_f32(v);
+        bytes.extend_from_slice(&h.to_bits().to_le_bytes());
+        exact.push(f64::from(h.to_f32()));
+    }
+    (bytes, exact)
+}
+
+fn pseudo_vec(len: usize, seed: u32, scale: f32) -> Vec<f32> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 16) as f32 / 32767.5 - 1.0) * scale
+        })
+        .collect()
+}
+
+fn sigmoid_f64(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn centered_rms_rope_f64(
+    x: &[f32],
+    w: &[f32],
+    eps: f32,
+    rotary_dim: usize,
+    inv_freq: &[f32],
+    at: usize,
+) -> Vec<f32> {
+    let dim = x.len();
+    let mean_sq: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / dim as f64;
+    let denom = (mean_sq + f64::from(eps)).sqrt();
+    let normed: Vec<f64> = x
+        .iter()
+        .zip(w)
+        .map(|(&v, &wv)| f64::from(v) * (1.0 + f64::from(wv)) / denom)
+        .collect();
+    let mut out: Vec<f32> = normed.iter().map(|&v| v as f32).collect();
+    let half = rotary_dim / 2;
+    for pair in 0..half {
+        let (sn, cs) = (at as f64 * f64::from(inv_freq[pair])).sin_cos();
+        let x0 = normed[pair];
+        let x1 = normed[pair + half];
+        out[pair] = (x0 * cs - x1 * sn) as f32;
+        out[pair + half] = (x0 * sn + x1 * cs) as f32;
+    }
+    out
+}
+
+fn round_trip_int8g32(key: &[f32]) -> Vec<f32> {
+    let mut out = vec![0.0f32; key.len()];
+    for (g, chunk) in key.as_chunks::<32>().0.iter().enumerate() {
+        let peak = chunk.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        let scale = f16::from_f32(if peak == 0.0 { 1.0 } else { peak / 127.0 }).to_f32();
+        for lane in 0..32 {
+            let q = (chunk[lane] / scale).round_ties_even().clamp(-127.0, 127.0) as i8;
+            out[g * 32 + lane] = f32::from(q) * scale;
+        }
+    }
+    out
+}
+
+fn unsigned_select_ref(scores: &[f32], take: usize) -> Vec<i32> {
+    let mut ranked: Vec<(usize, f32)> = scores
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, s)| {
+            let v = if s.is_nan() || s.is_sign_negative() {
+                0.0f32
+            } else {
+                s
+            };
+            (i, v)
+        })
+        .collect();
+    ranked.sort_by(|&(ia, a), &(ib, b)| b.to_bits().cmp(&a.to_bits()).then(ia.cmp(&ib)));
+    let mut chosen: Vec<i32> = ranked
+        .into_iter()
+        .take(take)
+        .map(|(i, _)| i as i32)
+        .collect();
+    chosen.sort_unstable();
+    chosen
+}
+
+fn assert_f32_close(label: &str, got: &[f32], want: &[f32], tol: f32) {
+    assert_eq!(got.len(), want.len(), "{label}: len mismatch");
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let diff = (g - w).abs();
+        assert!(
+            g.is_finite() && diff <= tol * w.abs().max(1.0),
+            "{label}[{i}]: got={g} want={w} diff={diff}"
+        );
+    }
+}
+
+#[test]
+fn metal_gated_site_read_and_apply_match_host_reference() {
+    use super::rows::HyperDtype;
+    use super::site::{Gated, GatedWeights};
+
+    let (branches, hidden, rank, m) = (4usize, 32usize, 16usize, 2usize);
+    let width = branches * hidden;
+    let eps = 1e-6f32;
+
+    let ctx = MetalContext::new().expect("Metal device");
+    let frame = MetalFrame::new(ctx.frame());
+    let weights_map = MetalWeights::default();
+    let product_q8 = ctx.allocate(4).expect("product_q8");
+    let fixup = ctx.allocate(16).expect("fixup");
+
+    let resid_vals = pseudo_vec(m * width, 0x11a0_0001, 1.0);
+    let branch_vals = pseudo_vec(m * hidden, 0x11a0_0002, 0.75);
+    let (norm_b, norm_f) = f16_vec(&pseudo_vec(width, 0x11a0_0003, 0.25));
+    let (down_b, down_f) = f16_vec(&pseudo_vec(rank * width, 0x11a0_0004, 0.15));
+    let (up_b, up_f) = f16_vec(&pseudo_vec(width * rank, 0x11a0_0005, 0.15));
+    let (inj_b, inj_f) = f16_vec(&pseudo_vec(branches * width, 0x11a0_0006, 0.15));
+
+    let resid = ctx.upload(&f32_bytes(&resid_vals)).expect("resid");
+    let branch = ctx.upload(&f32_bytes(&branch_vals)).expect("branch");
+    let norm_buf = ctx.upload(&norm_b).expect("norm");
+    let down_buf = ctx.upload(&down_b).expect("down");
+    let up_buf = ctx.upload(&up_b).expect("up");
+    let inj_buf = ctx.upload(&inj_b).expect("inject");
+
+    let input = ctx.allocate(m * hidden * 4).expect("input");
+    let gate = ctx.allocate(m * branches * 4).expect("gate");
+    let normed = ctx.allocate(m * width * 4).expect("normed");
+    let low = ctx.allocate(m * rank * 4).expect("low");
+    let mix = ctx.allocate(m * width * 4).expect("mix");
+
+    let gated = Gated::<Metal> {
+        branches,
+        hidden,
+        rank,
+        eps,
+        input: &input,
+        gate: &gate,
+        normed: &normed,
+        low: &low,
+        mix: &mix,
+    };
+    let io = StepIo::<Metal> {
+        family: "metal-gated-test",
+        ctx: &ctx,
+        stream: &frame,
+        weights: &weights_map,
+        derived: None,
+        product_q8: &product_q8,
+        fixup: &fixup,
+        exact: false,
+    };
+    let gw = GatedWeights::<Metal> {
+        dtype: HyperDtype::F16,
+        norm: norm_buf.range(0, norm_b.len()).expect("norm range"),
+        down: down_buf.range(0, down_b.len()).expect("down range"),
+        up: up_buf.range(0, up_b.len()).expect("up range"),
+        inject: Some(inj_buf.range(0, inj_b.len()).expect("inject range")),
+    };
+    gated.read(&io, gw, &resid, m).expect("gated read");
+    gated.apply(&io, &resid, &branch, m).expect("gated apply");
+    frame.drain().expect("drain gated site");
+
+    let mut want_normed = vec![0.0f64; m * width];
+    let mut want_low = vec![0.0f64; m * rank];
+    let mut want_mix = vec![0.0f64; m * width];
+    let mut want_input = vec![0.0f64; m * hidden];
+    let mut want_gate = vec![0.0f64; m * branches];
+    let mut want_resid = vec![0.0f32; m * width];
+    let bf = branches as f64;
+    for t in 0..m {
+        for b in 0..branches {
+            let off = t * width + b * hidden;
+            let row = &resid_vals[off..off + hidden];
+            let sum_sq: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let denom = (sum_sq / hidden as f64 + f64::from(eps)).sqrt();
+            for d in 0..hidden {
+                want_normed[off + d] = f64::from(row[d]) * (1.0 + norm_f[b * hidden + d]) / denom;
+            }
+        }
+        let n_row = &want_normed[t * width..(t + 1) * width];
+        for r in 0..rank {
+            let dot: f64 = down_f[r * width..(r + 1) * width]
+                .iter()
+                .zip(n_row)
+                .map(|(w, x)| w * x)
+                .sum();
+            let scaled = dot / bf;
+            want_low[t * rank + r] = scaled * sigmoid_f64(scaled);
+        }
+        for b in 0..branches {
+            let dot: f64 = inj_f[b * width..(b + 1) * width]
+                .iter()
+                .zip(n_row)
+                .map(|(w, x)| w * x)
+                .sum();
+            want_gate[t * branches + b] = 2.0 * sigmoid_f64(dot / bf);
+        }
+        let l_row = &want_low[t * rank..(t + 1) * rank];
+        for d in 0..hidden {
+            let mut sum = 0.0f64;
+            for b in 0..branches {
+                let row = b * hidden + d;
+                let dot: f64 = up_f[row * rank..(row + 1) * rank]
+                    .iter()
+                    .zip(l_row)
+                    .map(|(w, l)| w * l)
+                    .sum();
+                let at = t * width + row;
+                want_mix[at] = dot;
+                sum += sigmoid_f64(dot) * want_normed[at];
+                want_resid[at] = (f64::from(resid_vals[at])
+                    + want_gate[t * branches + b] * f64::from(branch_vals[t * hidden + d]))
+                    as f32;
+            }
+            want_input[t * hidden + d] = sum / bf;
+        }
+    }
+
+    let to_f32 = |v: Vec<f64>| v.into_iter().map(|x| x as f32).collect::<Vec<f32>>();
+    assert_f32_close(
+        "normed",
+        &read_f32(&normed, m * width),
+        &to_f32(want_normed),
+        1e-3,
+    );
+    assert_f32_close("low", &read_f32(&low, m * rank), &to_f32(want_low), 1e-3);
+    assert_f32_close("mix", &read_f32(&mix, m * width), &to_f32(want_mix), 1e-3);
+    assert_f32_close(
+        "input",
+        &read_f32(&input, m * hidden),
+        &to_f32(want_input),
+        1e-3,
+    );
+    assert_f32_close(
+        "gate",
+        &read_f32(&gate, m * branches),
+        &to_f32(want_gate),
+        1e-3,
+    );
+    assert_f32_close("resid", &read_f32(&resid, m * width), &want_resid, 1e-3);
+}
+
+#[test]
+fn metal_sparse_attend_matches_host_reference() {
+    use super::attend::{Cache, Dims, IndexerCache, IndexerDims, IndexerRead};
+    use super::layout::{QsaIndexFormat, QsaIndexerSpec};
+    use super::rows::Device;
+    use crate::kernels::metal::resident::qsa_attn::QSA_ATTN_PART_STRIDE;
+
+    let (hq, hkv, hd, rot_dims) = (4usize, 2usize, 256usize, 64usize);
+    let (idx_heads, idx_dim, ratio) = (2usize, 64usize, 4usize);
+    let (cache_rows, cap_blocks, budget_blocks) = (16usize, 4usize, 2usize);
+    let (eps, freq_base) = (1e-6f32, 10_000.0f32);
+    let scale = (hd as f32).sqrt().recip();
+    let q_rows = hq * 2 * hd;
+    let kv_rows = hkv * hd;
+    let idx_q_cols = idx_heads * idx_dim;
+    let idx_k_cols = idx_dim;
+    let ld = q_rows + 2 * kv_rows + idx_q_cols + idx_k_cols;
+    let idx_col_off = ld - (idx_q_cols + idx_k_cols);
+    let dims = Dims {
+        heads: hq,
+        kv_heads: hkv,
+        head_dim: hd,
+        scale,
+        eps,
+        rot_dims,
+        freq_base,
+        row_splits: 2,
+    };
+    let idx_dims = IndexerDims::new(
+        idx_heads as u32,
+        idx_dim as u32,
+        ratio as u32,
+        (budget_blocks * ratio) as u32,
+        rot_dims as u32,
+        freq_base,
+        eps,
+    )
+    .expect("indexer dims");
+    let inv_freq_vals: Vec<f32> = (0..rot_dims / 2)
+        .map(|j| 1.0 / freq_base.powf((2 * j) as f32 / rot_dims as f32))
+        .collect();
+    let q_norm_vals = pseudo_vec(hd, 0x22b0_0001, 0.2)
+        .into_iter()
+        .map(|v| 1.0 + v)
+        .collect::<Vec<_>>();
+    let k_norm_vals = pseudo_vec(hd, 0x22b0_0002, 0.2)
+        .into_iter()
+        .map(|v| 1.0 + v)
+        .collect::<Vec<_>>();
+    let idx_q_norm_vals = pseudo_vec(idx_dim, 0x22b0_0003, 0.2);
+    let idx_k_norm_vals = pseudo_vec(idx_dim, 0x22b0_0004, 0.2);
+    let all_proj = pseudo_vec(13 * ld, 0x22b0_0005, 0.45);
+
+    for format in [QsaIndexFormat::F32, QsaIndexFormat::Int8G32] {
+        let tag = format!("{format:?}");
+        let spec = QsaIndexerSpec::with_format(ratio as u32, idx_dim as u32, format).expect("spec");
+        let ctx = MetalContext::new().expect("Metal device");
+        let frame = MetalFrame::new(ctx.frame());
+        let weights_map = MetalWeights::default();
+        let product_q8 = ctx.allocate(4).expect("product_q8");
+        let fixup = ctx.allocate(16).expect("fixup");
+        let io = StepIo::<Metal> {
+            family: "metal-sparse-test",
+            ctx: &ctx,
+            stream: &frame,
+            weights: &weights_map,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+
+        let q_norm = ctx.upload(&f32_bytes(&q_norm_vals)).expect("q_norm");
+        let k_norm = ctx.upload(&f32_bytes(&k_norm_vals)).expect("k_norm");
+        let idx_q_norm = ctx
+            .upload(&f32_bytes(&idx_q_norm_vals))
+            .expect("idx_q_norm");
+        let idx_k_norm = ctx
+            .upload(&f32_bytes(&idx_k_norm_vals))
+            .expect("idx_k_norm");
+        let inv_freq = ctx.upload(&f32_bytes(&inv_freq_vals)).expect("inv_freq");
+        let k_cache = ctx
+            .upload(&vec![0u8; cache_rows * kv_rows * 2])
+            .expect("k_cache");
+        let v_cache = ctx
+            .upload(&vec![0u8; cache_rows * kv_rows * 2])
+            .expect("v_cache");
+        let keys_buf = ctx
+            .upload(&vec![
+                0u8;
+                spec.index_key_bytes(cache_rows).expect("key bytes")
+            ])
+            .expect("keys");
+        let rings_buf = ctx
+            .upload(&vec![0u8; spec.raw_ring_bytes().expect("ring bytes")])
+            .expect("rings");
+
+        let mut k_ref = vec![vec![0.0f64; kv_rows]; cache_rows];
+        let mut v_ref = vec![vec![0.0f64; kv_rows]; cache_rows];
+        let mut ring_ref = vec![0.0f32; ratio * idx_dim];
+        let mut keys_ref = vec![vec![0.0f32; idx_dim]; cap_blocks];
+        let group = hq / hkv;
+        let half_rot = rot_dims / 2;
+
+        for (phase, p0, n, use_row) in [
+            ("chunk", 0usize, 10usize, false),
+            ("row-10", 10usize, 1usize, true),
+            ("row-11-ring-complete", 11usize, 1usize, true),
+            ("row-12-drop-block", 12usize, 1usize, true),
+        ] {
+            let proj_slice = &all_proj[p0 * ld..(p0 + n) * ld];
+            let proj = ctx.upload(&f32_bytes(proj_slice)).expect("proj");
+            let query = ctx.allocate(n * hq * hd * 4).expect("query");
+            let attended = ctx.allocate(n * hq * hd * 4).expect("attended");
+            let idx_queries = ctx
+                .allocate(n * idx_heads * idx_dim * 4)
+                .expect("idx_queries");
+            let scores = ctx.allocate(n * cap_blocks * 4).expect("scores");
+            let chosen = ctx
+                .upload(&vec![0u8; n * budget_blocks * 4])
+                .expect("chosen");
+            let part = ctx
+                .allocate(n * hq * dims.row_splits * QSA_ATTN_PART_STRIDE * 4)
+                .expect("part");
+            let pos_buf = ctx.upload(&(p0 as i32).to_le_bytes()).expect("pos");
+            let kv_len_buf = ctx
+                .upload(&((p0 + 1) as i32).to_le_bytes())
+                .expect("kv_len");
+            let status_buf = ctx.upload(&0i32.to_le_bytes()).expect("status");
+
+            let at = if use_row {
+                At::Row {
+                    pos: pos_buf.range(0, 4).expect("pos range"),
+                    kv_len: kv_len_buf.range(0, 4).expect("kv_len range"),
+                    status: status_buf.range(0, 4).expect("status range"),
+                }
+            } else {
+                At::Chunk { p0, sm_count: 1 }
+            };
+            let read = IndexerRead::<Metal> {
+                cache: IndexerCache {
+                    spec,
+                    keys: &keys_buf,
+                    rings: &rings_buf,
+                    ring_off: 0,
+                },
+                budget_blocks,
+                q_norm: idx_q_norm.range(0, idx_dim * 4).expect("iqn"),
+                k_norm: idx_k_norm.range(0, idx_dim * 4).expect("ikn"),
+                queries: idx_queries
+                    .range(0, n * idx_heads * idx_dim * 4)
+                    .expect("iq"),
+                scores: scores.range(0, n * cap_blocks * 4).expect("sc"),
+                chosen: chosen.range(0, n * budget_blocks * 4).expect("ch"),
+            };
+            let cache = Cache::<Metal> {
+                slot: 0,
+                k: &k_cache,
+                v: &v_cache,
+                rows: cache_rows,
+                window: None,
+                ring: 0,
+            };
+            Metal::sparse_attend(
+                &io,
+                dims,
+                idx_dims,
+                read,
+                cache,
+                ld,
+                n,
+                at,
+                proj.range(0, proj_slice.len() * 4).expect("proj range"),
+                Some((
+                    q_norm.range(0, hd * 4).expect("qn"),
+                    k_norm.range(0, hd * 4).expect("kn"),
+                )),
+                inv_freq.range(0, inv_freq_vals.len() * 4).expect("inv"),
+                query.range(0, n * hq * hd * 4).expect("q range"),
+                &part,
+                attended.range(0, n * hq * hd * 4).expect("att range"),
+            )
+            .expect("sparse_attend");
+            frame.drain().expect("drain sparse_attend");
+            if use_row {
+                assert_eq!(read_i32(&status_buf, 1)[0], 0, "{tag} {phase} status");
+            }
+
+            let apply_rope = |vec: &mut [f32], pos: usize| {
+                for j in 0..half_rot {
+                    let (sn, cs) = (pos as f64 * f64::from(inv_freq_vals[j])).sin_cos();
+                    let a = f64::from(vec[j]);
+                    let b = f64::from(vec[j + half_rot]);
+                    vec[j] = (a * cs - b * sn) as f32;
+                    vec[j + half_rot] = (a * sn + b * cs) as f32;
+                }
+            };
+            let key_col = idx_col_off + idx_q_cols;
+            let last_end = p0 + n;
+            for (b, key_dst) in keys_ref
+                .iter_mut()
+                .enumerate()
+                .take(cap_blocks)
+                .skip(p0 / ratio)
+            {
+                if (b + 1) * ratio > last_end {
+                    break;
+                }
+                let mut pooled = vec![0.0f32; idx_dim];
+                for r in 0..ratio {
+                    let p = b * ratio + r;
+                    for (d, slot) in pooled.iter_mut().enumerate() {
+                        let raw = if p >= p0 {
+                            proj_slice[(p - p0) * ld + key_col + d]
+                        } else {
+                            ring_ref[(p % ratio) * idx_dim + d]
+                        };
+                        *slot += raw / ratio as f32;
+                    }
+                }
+                let k_normed = centered_rms_rope_f64(
+                    &pooled,
+                    &idx_k_norm_vals,
+                    eps,
+                    rot_dims,
+                    &inv_freq_vals,
+                    b * ratio,
+                );
+                *key_dst = match format {
+                    QsaIndexFormat::F32 => k_normed,
+                    QsaIndexFormat::Int8G32 => round_trip_int8g32(&k_normed),
+                };
+            }
+            for t in n.saturating_sub(ratio)..n {
+                let slot = (p0 + t) % ratio;
+                ring_ref[slot * idx_dim..(slot + 1) * idx_dim]
+                    .copy_from_slice(&proj_slice[t * ld + key_col..t * ld + key_col + idx_dim]);
+            }
+
+            let got_chosen = read_i32(&chosen, n * budget_blocks);
+            let got_attended = read_f32(&attended, n * hq * hd);
+            let mut want_attended = vec![0.0f32; n * hq * hd];
+            for t in 0..n {
+                let pos = p0 + t;
+                let row = &proj_slice[t * ld..(t + 1) * ld];
+                for kh in 0..hkv {
+                    let mut k_h = cpu_rms_norm(
+                        &row[q_rows + kh * hd..q_rows + (kh + 1) * hd],
+                        &k_norm_vals,
+                        eps,
+                    );
+                    apply_rope(&mut k_h, pos);
+                    let v_h = &row[q_rows + kv_rows + kh * hd..q_rows + kv_rows + (kh + 1) * hd];
+                    for d in 0..hd {
+                        k_ref[pos][kh * hd + d] = f64::from(f16::from_f32(k_h[d]).to_f32());
+                        v_ref[pos][kh * hd + d] = f64::from(f16::from_f32(v_h[d]).to_f32());
+                    }
+                }
+                let blocks_done = (pos + 1) / ratio;
+                let take = blocks_done.min(budget_blocks);
+                let mut iq = Vec::with_capacity(idx_heads * idx_dim);
+                for ih in 0..idx_heads {
+                    let s = idx_col_off + ih * idx_dim;
+                    iq.extend(centered_rms_rope_f64(
+                        &row[s..s + idx_dim],
+                        &idx_q_norm_vals,
+                        eps,
+                        rot_dims,
+                        &inv_freq_vals,
+                        pos,
+                    ));
+                }
+                let mut row_scores = vec![0.0f32; blocks_done];
+                for (b, dst) in row_scores.iter_mut().enumerate() {
+                    let mut total = 0.0f64;
+                    for ih in 0..idx_heads {
+                        let qh = &iq[ih * idx_dim..(ih + 1) * idx_dim];
+                        let dot: f64 = qh
+                            .iter()
+                            .zip(&keys_ref[b])
+                            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                            .sum();
+                        total += dot.max(0.0);
+                    }
+                    *dst = total as f32;
+                }
+                let want_blocks = unsigned_select_ref(&row_scores, take);
+                assert_eq!(
+                    &got_chosen[t * budget_blocks..t * budget_blocks + take],
+                    want_blocks.as_slice(),
+                    "{tag} {phase} t={t} chosen blocks"
+                );
+                let mut attend_rows = Vec::with_capacity(take * ratio + ratio);
+                for &b in &want_blocks {
+                    for r in 0..ratio {
+                        attend_rows.push(b as usize * ratio + r);
+                    }
+                }
+                for r in (blocks_done * ratio)..=pos {
+                    attend_rows.push(r);
+                }
+                for h in 0..hq {
+                    let mut q_h =
+                        cpu_rms_norm(&row[h * 2 * hd..h * 2 * hd + hd], &q_norm_vals, eps);
+                    apply_rope(&mut q_h, pos);
+                    let kh = h / group;
+                    let attn_scores: Vec<f64> = attend_rows
+                        .iter()
+                        .map(|&r| {
+                            let dot: f64 = q_h
+                                .iter()
+                                .zip(&k_ref[r][kh * hd..(kh + 1) * hd])
+                                .map(|(&a, &b)| f64::from(a) * b)
+                                .sum();
+                            dot * f64::from(scale)
+                        })
+                        .collect();
+                    let peak = attn_scores
+                        .iter()
+                        .copied()
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let weights: Vec<f64> = attn_scores.iter().map(|&s| (s - peak).exp()).collect();
+                    let mass: f64 = weights.iter().sum();
+                    for d in 0..hd {
+                        let mut acc = 0.0f64;
+                        for (w, &r) in weights.iter().zip(&attend_rows) {
+                            acc += (w / mass) * v_ref[r][kh * hd + d];
+                        }
+                        let gate = sigmoid_f64(f64::from(row[h * 2 * hd + hd + d]));
+                        want_attended[(t * hq + h) * hd + d] = (acc * gate) as f32;
+                    }
+                }
+            }
+            assert_f32_close(
+                &format!("{tag} {phase} attended"),
+                &got_attended,
+                &want_attended,
+                2e-3,
+            );
+        }
+    }
+}

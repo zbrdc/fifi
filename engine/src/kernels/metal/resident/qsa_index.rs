@@ -25,11 +25,11 @@ const THREADS: usize = 256;
 const SCORE_WARPS: usize = THREADS / 32;
 const MAX_SCORE_BLOCKS: usize = 1024;
 const MAX_M: usize = 32_768;
-const MAX_HEADS: usize = 64;
-const MAX_DIM: usize = 1024;
-const MAX_QUERY_FLOATS: usize = 8192;
-const MAX_RATIO: usize = 64;
-const MAX_CAP_BLOCKS: usize = 1 << 24;
+pub(crate) const MAX_HEADS: usize = 64;
+pub(crate) const MAX_DIM: usize = 1024;
+pub(crate) const MAX_QUERY_FLOATS: usize = 8192;
+pub(crate) const MAX_RATIO: usize = 64;
+pub(crate) const MAX_CAP_BLOCKS: usize = 1 << 24;
 const WORD_BYTES: usize = 4;
 
 const FLAG_HAS_POS: u32 = 1;

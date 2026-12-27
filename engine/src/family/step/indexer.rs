@@ -87,7 +87,10 @@ impl IndexerDims {
 
     /// The dims of a checkpoint's `geometry` under the attention of `dims`: the indexer takes the
     /// attention's rotary rule (its width, theta and epsilon) over its own heads.
-    #[cfg(feature = "native-cuda")]
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     pub(crate) fn of(
         geometry: &IndexerGeometry,
         dims: super::attend::Dims,

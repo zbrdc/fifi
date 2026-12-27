@@ -14,6 +14,7 @@ use super::*;
 use crate::family::speculate::taps::FeatureTapBuffer;
 use crate::family::step::layout::QsaIndexerSpec;
 use crate::family::step::recipe::{Layer, Mixer, Model, Walk};
+use crate::family::step::rows::HyperDtype;
 use crate::family::step::rows::{FEW_ROWS, Out as StepOut, Rows as StepRows, StepIo};
 use crate::family::step::scratch::{
     Core, LoopStepDsaDims, LoopStepGatedDims, LoopStepIndexerDims as IndexerScratch,
@@ -28,7 +29,6 @@ use crate::family::step::spec_host::{
 use crate::family::step::state::{RunningCheckpoints, State};
 use crate::family::step::walk::{self, Half, Visits};
 use crate::family::step::{attend, delta, ffn, mamba, site};
-use crate::kernels::cuda::resident::hyper::HyperDtype;
 use crate::weights::GgufHeader;
 
 /// Rows of one chunk unless the admitted geometry selects another size
