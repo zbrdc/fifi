@@ -56,11 +56,7 @@ impl HostFacts {
     /// container the probe cannot parse must keep serving on the figure it always served on, and
     /// a memory refusal where a smaller setting fits is a defect. Only an unreadable or
     /// inconsistent `/proc/meminfo` is an error.
-    #[cfg(any(test, target_os = "linux"))]
-    #[allow(
-        dead_code,
-        reason = "the callers are Linux-only; the macOS test build exercises read_in"
-    )]
+    #[cfg(target_os = "linux")]
     pub(crate) fn read(label: &'static str, root_label: &'static str) -> Result<Self, EngError> {
         Self::read_in(
             label,
@@ -114,7 +110,7 @@ impl HostFacts {
     /// The host facts of a Mac: the unified memory the machine has, read by the one Mac reader
     /// ([`super::physical_memory_bytes`]) and floored by the one Mac rule ([`super::host_budget`]).
     /// There is no cgroup and no `MemAvailable`: the pool is the whole physical memory.
-    #[cfg(not(any(test, target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn read(label: &'static str, _root_label: &'static str) -> Result<Self, EngError> {
         let physical = super::physical_memory_bytes().ok_or_else(|| {
             EngError::MemoryPlan(format!(
@@ -158,7 +154,7 @@ impl HostFacts {
 
     /// `MemTotal` alone, from `/proc/meminfo`: what a plan that only needs the machine's size
     /// asks for (the unified-memory fractions), with no cgroup read.
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(all(not(target_os = "macos"), any(test, target_os = "linux")))]
     pub(crate) fn physical_total() -> Option<u64> {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
         meminfo_bytes("the host", &text, "MemTotal:").ok()
@@ -2642,5 +2638,39 @@ mod tests {
                 "rollback after stage.update failure must withdraw the initial stage entry"
             );
         });
+    }
+
+    #[test]
+    fn host_facts_read_matches_live_platform_topology() {
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceLedger};
+
+        let facts = HostFacts::read("host_facts_test", "host_facts_test").expect("live host facts");
+        assert!(facts.budget() > 0, "expected positive live host budget");
+
+        let ledger = ResourceLedger::host_arc();
+        let domain = ledger.canonical_host_domain();
+        let headroom = ledger.domain_headroom(domain);
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                matches!(facts.provenance(), Provenance::Unified),
+                "expected unified provenance on macOS, got {:?}",
+                facts.provenance()
+            );
+            assert_eq!(domain, PhysicalMemoryDomain::UnifiedMemory);
+        }
+        #[cfg(target_os = "linux")]
+        assert!(
+            matches!(
+                domain,
+                PhysicalMemoryDomain::HostRam | PhysicalMemoryDomain::UnifiedMemory
+            ),
+            "unexpected Linux host domain {domain:?}"
+        );
+        assert!(
+            headroom > 0,
+            "expected positive headroom on {domain:?}, got 0"
+        );
     }
 }
