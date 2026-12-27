@@ -611,20 +611,31 @@ impl Recipe {
     }
 }
 
-/// The builds that compile the step's recipe; the builder below names its types.
+/// Shared step layers and optional n-gram input rows resolved from a [`Recipe`].
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[allow(
+    dead_code,
+    reason = "consumed by LoopStep and MetalStepRunner Qwen4 openers in later slices"
+)]
+pub(crate) struct StepPlan {
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) input_rows: Option<NgramInput>,
+}
+
+/// The builds that compile the step's recipe.
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 impl Recipe {
-    /// The step's layers, one per visit, each tensor named through `map`: the naming convention
-    /// stays the map's and the step reads names. A file that fuses the delta rule's inputs, or a
-    /// site's down and inject matrices, names the fused tensor twice. Refuses by stored layer
-    /// and role the first tensor the map lacks, and what the step does not place from a recipe:
-    /// a `Sliding` visit, a `Qsa` visit without an indexer ([`FamilySpec::indexer`]), n-gram
-    /// input rows, a visit without a feed-forward, and a router that does not renormalize or
-    /// has no shared expert. The state slots are [`Self::stateful_visits`], delta and attention
-    /// counted apart.
+    /// Returns the step's layers, one per visit, each tensor named through `map`.
+    /// Refuses by stored layer and role the first tensor the map lacks.
+    /// Refuses `Sliding` visits, `Qsa` visits without an indexer, n-gram input rows,
+    /// visits without a feed-forward, and routers that do not renormalize or lack a shared expert.
+    /// Callers that support n-gram input rows use [`Self::step_plan`].
     #[allow(
         dead_code,
         reason = "a model opens from a recipe in a later slice; its tests call it until then"
@@ -635,6 +646,22 @@ impl Recipe {
                 "n-gram rows after stored layer {layer}: the step has no input rows yet"
             )));
         }
+        self.build_layers(map)
+    }
+
+    /// Returns the step's layers and optional n-gram input rows named through `map`.
+    /// Refuses by stored layer and role any missing layer or n-gram tensor.
+    #[allow(
+        dead_code,
+        reason = "consumed by LoopStep and MetalStepRunner Qwen4 openers in later slices"
+    )]
+    pub(crate) fn step_plan(&self, map: &dyn WeightMap) -> Result<StepPlan, EngError> {
+        let input_rows = self.input_rows(map)?;
+        let layers = self.build_layers(map)?;
+        Ok(StepPlan { layers, input_rows })
+    }
+
+    fn build_layers(&self, map: &dyn WeightMap) -> Result<Vec<Layer>, EngError> {
         // The rotary scoring names a block's tensors from its stem, so the map's names must be
         // that block's.
         fn rotary(map: &dyn WeightMap, stored: u32) -> Result<Scoring, EngError> {
@@ -1807,6 +1834,83 @@ mod tests {
                 error.contains(&format!("mix {sparse_left} indexer-scored and 1 dense")),
                 "{error}"
             );
+        }
+
+        #[test]
+        fn step_plan_resolves_qwen4_layers_and_ngram_input_rows() {
+            let recipe = Recipe::from_spec(&QWEN4_35B_A3B)
+                .unwrap()
+                .with_ngram_rows(1)
+                .unwrap();
+            let map = qwen4_whole(&recipe);
+            let plan = recipe.step_plan(&map).expect("step_plan resolves qwen4");
+            assert_eq!(plan.layers.len(), 40);
+            let (delta, sparse) =
+                plan.layers
+                    .iter()
+                    .fold((0, 0), |(d, s), layer| match &layer.mixer {
+                        Mixer::Delta { .. } => (d + 1, s),
+                        Mixer::Attend {
+                            scoring: Scoring::Sparse { .. },
+                            ..
+                        } => (d, s + 1),
+                        Mixer::Attend { .. } => panic!("unexpected non-sparse attention mixer"),
+                        Mixer::Mamba { .. } => panic!("unexpected mamba mixer"),
+                        Mixer::None => panic!("unexpected none mixer"),
+                    });
+            assert_eq!((delta, sparse), (30, 10));
+            let rows = plan.input_rows.expect("layer 1 n-gram input rows");
+            assert_eq!(rows.layer, 1);
+            assert_eq!(rows.key, "blk.1.ple_key.weight");
+            assert_eq!(rows.value, "blk.1.ple_value.weight");
+            assert_eq!(rows.norm_key, "blk.1.ple_norm_key.weight");
+            assert_eq!(rows.norm_query, "blk.1.ple_norm_query.weight");
+            assert_eq!(rows.norm_conv, "blk.1.ple_norm_conv.weight");
+            assert_eq!(rows.conv, "blk.1.ple_conv1d.weight");
+            assert_eq!(rows.table, "per_layer_token_embd.weight");
+
+            let mut missing_ple = qwen4_whole(&recipe);
+            missing_ple
+                .layers
+                .0
+                .retain(|(layer, role, _)| !(*layer == 1 && *role == Role::PleKey));
+            let err = recipe
+                .step_plan(&missing_ple)
+                .err()
+                .expect("missing PleKey must fail")
+                .describe();
+            assert!(err.contains("stored layer 1 has no PleKey"), "{err}");
+
+            struct WithoutNgramTable<'a>(&'a Published);
+            impl WeightMap for WithoutNgramTable<'_> {
+                fn layer(&self, layer: u32, role: Role) -> Option<String> {
+                    self.0.layer(layer, role)
+                }
+                fn global(&self, role: Global) -> Option<String> {
+                    if role == Global::NgramTable {
+                        None
+                    } else {
+                        self.0.global(role)
+                    }
+                }
+                fn storage(&self, layer: u32, role: Role) -> Option<GgufType> {
+                    self.0.storage(layer, role)
+                }
+            }
+            let err = recipe
+                .step_plan(&WithoutNgramTable(&map))
+                .err()
+                .expect("missing NgramTable must fail")
+                .describe();
+            assert!(err.contains("the checkpoint has no NgramTable"), "{err}");
+
+            let no_ngram_recipe = Recipe::from_spec(&QWEN4_35B_A3B).unwrap();
+            let no_ngram_map = qwen4_whole(&no_ngram_recipe);
+            let no_ngram_plan = no_ngram_recipe
+                .step_plan(&no_ngram_map)
+                .expect("step_plan resolves recipe without n-gram rows");
+            assert_eq!(no_ngram_plan.layers.len(), 40);
+            assert!(no_ngram_plan.input_rows.is_none());
         }
     }
 }

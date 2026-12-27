@@ -13,9 +13,9 @@
 //!
 //! What the shared recipe already carries for this checkpoint: forty visits with a QSA layer
 //! every fourth, the gated hyper-connection site over `hc_*`, the fused delta inputs, the routed
-//! feed-forward over `ffn_*`, and the indexer's projections and norms. What it refuses is named
-//! by [`ngram_rows_gap`]. What a step stages to fold those rows in is named by
-//! [`step::qwen4_input_rows`].
+//! feed-forward over `ffn_*`, and the indexer's projections and norms.
+//! [`step::qwen4_step_plan`] resolves both the forty shared layers and the layer-1 n-gram input
+//! rows. [`step::qwen4_input_rows`] names the input rows on their own.
 
 #![cfg_attr(
     not(test),
@@ -47,7 +47,7 @@ mod step {
     use crate::{
         EngError,
         family::{
-            recipe::NgramInput,
+            recipe::{NgramInput, StepPlan},
             step::{
                 delta::RuleNames,
                 recipe::{Forward, Layer, Mixer, Scoring, Site},
@@ -71,17 +71,11 @@ mod step {
             .ok_or_else(|| EngError::Checkpoint("the qwen4 recipe names no input rows".to_owned()))
     }
 
-    /// What the shared path cannot express yet: n-gram rows are described by the recipe
-    /// (`InputRows::Ngram`) but `Recipe::layers` refuses them, because no step takes input rows.
-    /// Qwen4 needs them at layer 1 (`qwen4exp.ple.layers = [1]`).
-    pub(in super::super::super) fn ngram_rows_gap(model: &GgufModel) -> Result<String, EngError> {
-        match qwen4_recipe()?.with_ngram_rows(1)?.layers(model.map()) {
-            Ok(_) => Ok("the shared step took n-gram rows".to_owned()),
-            // The refusal names what the step cannot take; which error carries it is the
-            // recipe's business, not this module's.
-            Err(EngError::BadRequest(message) | EngError::Checkpoint(message)) => Ok(message),
-            Err(other) => Err(other),
-        }
+    /// The shared step plan for `model`: forty layers plus layer-1 n-gram input rows.
+    pub(in super::super::super) fn qwen4_step_plan(
+        model: &GgufModel,
+    ) -> Result<StepPlan, EngError> {
+        qwen4_recipe()?.with_ngram_rows(1)?.step_plan(model.map())
     }
 
     /// What a layer list holds, counted by the variants the shared step dispatches on.
@@ -214,11 +208,42 @@ mod tests {
         assert_eq!(rows.conv, "blk.1.ple_conv1d.weight");
         assert_eq!(rows.table, "per_layer_token_embd.weight");
 
-        let gap = step::ngram_rows_gap(&model).expect("the n-gram refusal is a request error");
-        eprintln!("qwen4 n-gram rows: {gap}");
-        assert!(
-            gap.contains("n-gram rows"),
-            "the shared step must state what it cannot take: {gap}"
+        let plan = step::qwen4_step_plan(&model).expect("the shared step plan resolves qwen4");
+        assert_eq!(plan.layers.len(), 40);
+        assert_eq!(plan.input_rows, Some(rows));
+    }
+
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn the_synthetic_qwen4_checkpoint_opens_as_a_shared_step_plan() {
+        let geometry = super::super::testkit::Geometry::qwen4();
+        let written = super::super::testkit::write_full(
+            &super::super::testkit::Spec::for_geometry(&geometry),
+            &geometry,
         );
+        let model = super::super::GgufModel::open(&written.first)
+            .expect("open")
+            .expect("a qwen4exp model");
+        let plan = step::qwen4_step_plan(&model).expect("the shared step plan resolves qwen4");
+        let shape = step::shape_of(&plan.layers);
+        assert_eq!(shape.layers, 40);
+        assert_eq!(shape.gated_sites, 40);
+        assert_eq!(shape.delta_visits, 30);
+        assert_eq!(shape.sparse_visits, 10);
+        assert_eq!(shape.rotary_visits, 0);
+        assert_eq!(shape.routed_forwards, 40);
+        assert_eq!(shape.fused_delta_inputs, 30);
+        let rows = plan.input_rows.expect("layer 1 n-gram input rows");
+        assert_eq!(rows.layer, 1);
+        assert_eq!(rows.key, "blk.1.ple_key.weight");
+        assert_eq!(rows.value, "blk.1.ple_value.weight");
+        assert_eq!(rows.norm_key, "blk.1.ple_norm_key.weight");
+        assert_eq!(rows.norm_query, "blk.1.ple_norm_query.weight");
+        assert_eq!(rows.norm_conv, "blk.1.ple_norm_conv.weight");
+        assert_eq!(rows.conv, "blk.1.ple_conv1d.weight");
+        assert_eq!(rows.table, "per_layer_token_embd.weight");
     }
 }
