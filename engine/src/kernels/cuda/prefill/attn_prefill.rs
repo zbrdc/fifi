@@ -1360,6 +1360,97 @@ pub(crate) struct AttnBlockTable<'a> {
     pub(crate) max_blocks: usize,
 }
 
+const PAGED_BLOCK_TOKENS: usize = 128;
+
+fn paged_d128_group_ok(n_head: usize, n_kv_head: usize) -> bool {
+    n_head == 2 * n_kv_head
+        || n_head == 4 * n_kv_head
+        || n_head == 8 * n_kv_head
+        || n_head == 16 * n_kv_head
+}
+
+fn check_paged_header(
+    call: &AttnPrefillCall<'_>,
+    paged: &AttnBlockTable<'_>,
+) -> Result<(), EngError> {
+    if call.shape.head_dim != CPF_ATTN_WIDE_HEAD_DIM
+        && call.shape.head_dim != 256
+        && call.shape.head_dim != 128
+    {
+        return Err(rule(
+            "paged",
+            &format!("paged prefill requires head_dim 128, 256, or {CPF_ATTN_WIDE_HEAD_DIM}"),
+        ));
+    }
+    if call.shape.head_dim == 128 && !paged_d128_group_ok(call.shape.n_head, call.shape.n_kv_head) {
+        return Err(rule(
+            "paged",
+            "paged head_dim 128 prefill requires GQA group 2, 4, 8, or 16",
+        ));
+    }
+    if call.span.window != 0 || call.span.ring != 0 {
+        return Err(rule("paged", "paged prefill requires zero window and ring"));
+    }
+    if paged.max_blocks == 0 {
+        return Err(rule("paged", "max_blocks must be >= 1"));
+    }
+    if call.shape.cache_rows < PAGED_BLOCK_TOKENS
+        || !call.shape.cache_rows.is_multiple_of(PAGED_BLOCK_TOKENS)
+    {
+        return Err(rule(
+            "paged",
+            "physical slab cache_rows must be a positive multiple of 128",
+        ));
+    }
+    check_storage(call.storage, call.shape.head_dim)?;
+    if !matches!(call.storage, AttnKvStorage::Q8Affine { .. }) || call.kv_views.is_none() {
+        return Err(rule(
+            "kv_views",
+            "paged prefill requires Q8 affine KV plane views",
+        ));
+    }
+    Ok(())
+}
+
+fn check_paged_bounds(
+    call: &AttnPrefillCall<'_>,
+    paged: &AttnBlockTable<'_>,
+) -> Result<(), EngError> {
+    let logical_end = usize::try_from(call.shape.p0)
+        .ok()
+        .and_then(|p0| p0.checked_add(call.shape.m))
+        .ok_or_else(|| rule("p0", "p0 + m overflows"))?;
+    let logical_cap = paged
+        .max_blocks
+        .checked_mul(PAGED_BLOCK_TOKENS)
+        .ok_or_else(|| rule("paged", "max_blocks * 128 overflows"))?;
+    if logical_end > logical_cap {
+        return Err(rule(
+            "p0",
+            &format!("p0 + m is {logical_end}, above paged capacity {logical_cap}"),
+        ));
+    }
+    check_span_split(call)?;
+    if call.shape.head_dim == CPF_ATTN_WIDE_HEAD_DIM
+        && call.split.max_splits.saturating_mul(call.split.min_keys) < logical_end
+    {
+        return Err(rule(
+            "wide split",
+            &format!(
+                "paged wide prefill needs max_splits * min_keys >= {logical_end}, got {} * {}",
+                call.split.max_splits, call.split.min_keys
+            ),
+        ));
+    }
+    let bytes = cpf_attn_part_bytes(geometry(&call.shape), plan_of(&call.split))?;
+    if bytes > CPF_ATTN_PART_CAP {
+        return Err(EngError::MemoryPlan(format!(
+            "attn_prefill: part cap: paged partials need {bytes} bytes, above {CPF_ATTN_PART_CAP}"
+        )));
+    }
+    Ok(())
+}
+
 impl CudaContext {
     /// Queues the chunked-prefill attention of `call` on `stream`: the part kernel (one
     /// partial per query row per active split; on sm_80 and later the head_dim-quarter
@@ -1596,95 +1687,14 @@ impl CudaContext {
         })
     }
 
-    /// Queues paged `head_dim` in `{128, 256, 512}` chunked-prefill attention over 128-token KV8 slab blocks
-    /// indexed by `paged.block_table`, sharing the `sm_80+` MMA part and combine kernels with
-    /// [`Self::attn_prefill`].
-    pub(crate) fn attn_prefill_paged(
+    fn check_paged_ranges(
         &self,
-        stream: &DeviceStream,
-        call: AttnPrefillCall<'_>,
-        paged: AttnBlockTable<'_>,
+        call: &AttnPrefillCall<'_>,
+        paged: &AttnBlockTable<'_>,
     ) -> Result<(), EngError> {
-        const BLOCK_TOKENS: usize = 128;
-        if call.shape.head_dim != CPF_ATTN_WIDE_HEAD_DIM
-            && call.shape.head_dim != 256
-            && call.shape.head_dim != 128
-        {
-            return Err(rule(
-                "paged",
-                &format!("paged prefill requires head_dim 128, 256, or {CPF_ATTN_WIDE_HEAD_DIM}"),
-            ));
-        }
-        if call.shape.head_dim == 128
-            && call.shape.n_head != 2 * call.shape.n_kv_head
-            && call.shape.n_head != 4 * call.shape.n_kv_head
-            && call.shape.n_head != 8 * call.shape.n_kv_head
-            && call.shape.n_head != 16 * call.shape.n_kv_head
-        {
-            return Err(rule(
-                "paged",
-                "paged head_dim 128 prefill requires GQA group 2, 4, 8, or 16",
-            ));
-        }
-        if call.span.window != 0 || call.span.ring != 0 {
-            return Err(rule("paged", "paged prefill requires zero window and ring"));
-        }
-        if paged.max_blocks == 0 {
-            return Err(rule("paged", "max_blocks must be >= 1"));
-        }
-        if call.shape.cache_rows < BLOCK_TOKENS
-            || !call.shape.cache_rows.is_multiple_of(BLOCK_TOKENS)
-        {
-            return Err(rule(
-                "paged",
-                "physical slab cache_rows must be a positive multiple of 128",
-            ));
-        }
-        check_storage(call.storage, call.shape.head_dim)?;
-        if !matches!(call.storage, AttnKvStorage::Q8Affine { .. }) || call.kv_views.is_none() {
-            return Err(rule(
-                "kv_views",
-                "paged prefill requires Q8 affine KV plane views",
-            ));
-        }
-        self.ensure_usable()?;
-        let mut ints = check_shape_mode(&call.shape, call.q_tile, true, call.storage)?;
-        let logical_end = usize::try_from(call.shape.p0)
-            .ok()
-            .and_then(|p0| p0.checked_add(call.shape.m))
-            .ok_or_else(|| rule("p0", "p0 + m overflows"))?;
-        let logical_cap = paged
-            .max_blocks
-            .checked_mul(BLOCK_TOKENS)
-            .ok_or_else(|| rule("paged", "max_blocks * 128 overflows"))?;
-        if logical_end > logical_cap {
-            return Err(rule(
-                "p0",
-                &format!("p0 + m is {logical_end}, above paged capacity {logical_cap}"),
-            ));
-        }
-        ints.ld = if call.proj.is_some() { ints.ld } else { 0 };
-        check_span_split(&call)?;
-        if call.shape.head_dim == CPF_ATTN_WIDE_HEAD_DIM
-            && call.split.max_splits.saturating_mul(call.split.min_keys) < logical_end
-        {
-            return Err(rule(
-                "wide split",
-                &format!(
-                    "paged wide prefill needs max_splits * min_keys >= {logical_end}, got {} * {}",
-                    call.split.max_splits, call.split.min_keys
-                ),
-            ));
-        }
-        let bytes = cpf_attn_part_bytes(geometry(&call.shape), plan_of(&call.split))?;
-        if bytes > CPF_ATTN_PART_CAP {
-            return Err(EngError::MemoryPlan(format!(
-                "attn_prefill: part cap: paged partials need {bytes} bytes, above {CPF_ATTN_PART_CAP}"
-            )));
-        }
-        let need = needs(&call)?;
-        check_fit(&call, &need)?;
-        check_apart(&call, &need)?;
+        let need = needs(call)?;
+        check_fit(call, &need)?;
+        check_apart(call, &need)?;
         let table_bytes = paged
             .max_blocks
             .checked_mul(4)
@@ -1696,18 +1706,36 @@ impl CudaContext {
         if let Some(status) = &call.status {
             require_apart(&bt_claim, &Claim::of("status", status, 4))?;
         }
-        check_kv_views(self, &call, &need)?;
+        check_kv_views(self, call, &need)?;
         if call.shape.head_dim == 128 {
             let views = call
                 .kv_views
                 .as_ref()
                 .ok_or_else(|| rule("kv_views", "paged prefill requires Q8 affine KV views"))?;
-            let (group, fast_signed_f16) = check_d128_paged(&call, views)?;
+            let (group, fast_signed_f16) = check_d128_paged(call, views)?;
             self.check_d128_paged_device(group, fast_signed_f16)?;
         }
         if call.shape.head_dim == CPF_ATTN_WIDE_HEAD_DIM {
             self.check_wide_device()?;
         }
+        Ok(())
+    }
+
+    /// Queues paged `head_dim` in `{128, 256, 512}` chunked-prefill attention over 128-token KV8 slab blocks
+    /// indexed by `paged.block_table`, sharing the `sm_80+` MMA part and combine kernels with
+    /// [`Self::attn_prefill`].
+    pub(crate) fn attn_prefill_paged(
+        &self,
+        stream: &DeviceStream,
+        call: AttnPrefillCall<'_>,
+        paged: AttnBlockTable<'_>,
+    ) -> Result<(), EngError> {
+        check_paged_header(&call, &paged)?;
+        self.ensure_usable()?;
+        let mut ints = check_shape_mode(&call.shape, call.q_tile, true, call.storage)?;
+        ints.ld = if call.proj.is_some() { ints.ld } else { 0 };
+        check_paged_bounds(&call, &paged)?;
+        self.check_paged_ranges(&call, &paged)?;
         ints.max_splits = to_int("max_splits", call.split.max_splits)?;
         ints.min_keys = to_int("min_keys", call.split.min_keys)?;
         ints.window = 0;
@@ -1752,7 +1780,7 @@ impl CudaContext {
                 AttnBlockTableRaw {
                     block_table,
                     max_blocks,
-                    block_tokens: BLOCK_TOKENS as c_int,
+                    block_tokens: PAGED_BLOCK_TOKENS as c_int,
                 },
             )
         })
