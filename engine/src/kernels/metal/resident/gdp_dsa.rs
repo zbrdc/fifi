@@ -15,7 +15,7 @@ use super::super::context::{Grid, Shared};
 use super::super::frame::Frame;
 use super::super::native::Binding;
 use super::super::{DeviceRange, MetalContext};
-use super::{RANGE_ALIGN, overlaps, require_range};
+use super::{RANGE_ALIGN, checked_byte_len, overlaps, require_range, write_words};
 
 const SOURCE: &str = include_str!("../native/gdp_dsa.metal");
 const KERNEL_GDP_CONV: &str = "gdp_conv";
@@ -187,19 +187,7 @@ struct DsaGqaPlan {
 }
 
 fn byte_len(factors: &[usize]) -> Result<usize, EngError> {
-    factors
-        .iter()
-        .try_fold(1usize, |acc, f| acc.checked_mul(*f))
-        .ok_or_else(|| EngError::BadRequest("Metal gdp_dsa byte size overflows".to_owned()))
-}
-
-fn write_words<const B: usize>(words: &[u32]) -> [u8; B] {
-    debug_assert_eq!(words.len() * 4, B);
-    let mut out = [0u8; B];
-    for (slot, &w) in words.iter().enumerate() {
-        out[slot * 4..slot * 4 + 4].copy_from_slice(&w.to_le_bytes());
-    }
-    out
+    checked_byte_len("gdp_dsa", factors)
 }
 
 fn check_written_disjoint(
