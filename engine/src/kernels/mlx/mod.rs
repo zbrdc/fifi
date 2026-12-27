@@ -1874,7 +1874,12 @@ impl MlxKernels {
         let (hkv, s, d_kv) = (*hkv, *s, *d_kv);
         // hkv == 0 FIRST (the modulus), then the match checks; and the KV span must not overflow
         // (the mask builder indexes key_origin + j).
-        if hkv == 0 || s == 0 || hq % hkv != 0 || d_kv != d || values.shape() != keys.shape() {
+        if hkv == 0
+            || s == 0
+            || !hq.is_multiple_of(hkv)
+            || d_kv != d
+            || values.shape() != keys.shape()
+        {
             return Err(EngError::BadRequest(
                 "shared attention float KV needs positive Hkv/S, matching D and Hkv dividing Hq"
                     .into(),
@@ -1974,7 +1979,7 @@ impl MlxKernels {
             ));
         }
         let hkv = keys.codes.shape()[1];
-        if hkv == 0 || hq % hkv != 0 {
+        if hkv == 0 || !hq.is_multiple_of(hkv) {
             return Err(EngError::BadRequest(
                 "shared attention needs a non-empty Hkv dividing Hq (GQA)".into(),
             ));

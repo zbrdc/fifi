@@ -998,7 +998,7 @@ impl Context {
             || hkv == 0
             || s_len == 0
             || d_kv != d
-            || hq % hkv != 0
+            || !hq.is_multiple_of(hkv)
             || values.shape() != keys.shape()
         {
             return Err(EngError::BadRequest(
@@ -1126,7 +1126,7 @@ impl Context {
             ));
         }
         // hkv == 0 FIRST: the modulus must never divide by zero.
-        if hkv == 0 || hq % hkv != 0 || d_kv != d {
+        if hkv == 0 || !hq.is_multiple_of(hkv) || d_kv != d {
             return Err(EngError::BadRequest(
                 "flash prefill float: KV must match D and divide Hq (non-empty)".into(),
             ));
@@ -2484,7 +2484,11 @@ impl Context {
             recurrent.share(),
         ];
         // The WY envelope: B 1, Dk % 64, Dv % 128.
-        if qs[0] != 1 || ks[3] % 64 != 0 || vs[3] % 128 != 0 || vs[2] % ks[2] != 0 {
+        if qs[0] != 1
+            || !ks[3].is_multiple_of(64)
+            || !vs[3].is_multiple_of(128)
+            || !vs[2].is_multiple_of(ks[2])
+        {
             return Err(EngError::BadRequest(
                 "flash delta needs batch one, Dk % 64, Dv % 128, Hv % Hk (the WY envelope)".into(),
             ));
@@ -4701,7 +4705,7 @@ mod gather_sorted_tests {
         ids.iter()
             .enumerate()
             .flat_map(|(p, &e)| {
-                let head = (if p % 2 == 0 { 8 } else { 6 }) * (4 + e);
+                let head = (if p.is_multiple_of(2) { 8 } else { 6 }) * (4 + e);
                 (0..ROWS).map(move |r| (head + 4 * r) as f32)
             })
             .collect()
