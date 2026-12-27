@@ -1351,6 +1351,8 @@ __global__ void __launch_bounds__(256, 2)
 constexpr int kFa2Threads = 256;
 constexpr int kFa2Tile = 32;
 constexpr int kFa2QRows = 128;
+
+#if __CUDA_ARCH__ >= 800
 constexpr float kFa2Log2e = 1.4426950408889634f;
 
 __device__ __forceinline__ float fa2_exp_score_delta(float delta) {
@@ -1360,6 +1362,7 @@ __device__ __forceinline__ float fa2_exp_score_delta(float delta) {
 __device__ __forceinline__ float fa2_normalizer_weight(bool visible, float score, float weight) {
     return visible && !isfinite(score) ? NAN : weight;
 }
+#endif
 
 template <int D>
 __device__ __forceinline__ unsigned fa2_swz(int row, int chunk) {
