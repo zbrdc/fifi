@@ -22,6 +22,8 @@ use super::super::rows::FEW_ROWS;
 use super::super::rows::{DefaultDevice, Device, Map, Rows, StepIo};
 use crate::EngError;
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::DeviceBuffer;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::block_ops::{BlockOp, MLA_GROUP, MlaShape};
 
 #[cfg(not(feature = "native-cuda"))]
@@ -108,7 +110,7 @@ impl Names {
 }
 
 /// The widths of the layers.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Dims {
     pub(crate) heads: usize,
     pub(crate) head_dim: usize,
@@ -121,6 +123,75 @@ pub(crate) struct Dims {
     pub(crate) query_rank: usize,
     pub(crate) scale: f32,
     pub(crate) eps: f32,
+}
+
+/// Dequantized absorbed-attention factors for one physical latent layer (`attn_k_b`, `attn_v_b`).
+#[cfg(feature = "native-cuda")]
+pub(crate) struct LatentFactors {
+    pub(crate) wk_b: DeviceBuffer,
+    pub(crate) wv_b: DeviceBuffer,
+}
+
+/// Shared capability extension carrying latent-attention geometry and per-layer factors.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct LatentExtension {
+    pub(crate) dims: Dims,
+    pub(crate) factors: Vec<LatentFactors>,
+    pub(crate) slot_to_factor: Vec<usize>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl LatentExtension {
+    /// Checks latent dimensions, numeric constants, and `slot_to_factor` indices before allocation.
+    pub(crate) fn validate(&self, family: &str) -> Result<(), EngError> {
+        let d = self.dims;
+        if d.heads == 0
+            || d.head_dim == 0
+            || d.key_dim == 0
+            || d.rank == 0
+            || d.rot_dims == 0
+            || d.query_rank == 0
+        {
+            return Err(EngError::BadRequest(format!(
+                "{family}: latent dims must all be non-zero"
+            )));
+        }
+        if !d.scale.is_finite() || d.scale <= 0.0 || !d.eps.is_finite() || d.eps <= 0.0 {
+            return Err(EngError::BadRequest(format!(
+                "{family}: latent scale and eps must be finite and positive"
+            )));
+        }
+        if self.factors.is_empty() {
+            return Err(EngError::BadRequest(format!(
+                "{family}: latent extension requires at least one factor entry"
+            )));
+        }
+        if let Some((slot, &idx)) = self
+            .slot_to_factor
+            .iter()
+            .enumerate()
+            .find(|&(_, &idx)| idx >= self.factors.len())
+        {
+            return Err(EngError::BadRequest(format!(
+                "{family}: latent slot {slot} references factor {idx} of {}",
+                self.factors.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns the arena scratch geometry derived from this extension's dimensions.
+    pub(crate) fn scratch_spec(&self) -> crate::family::step::scratch::LatentScratchSpec {
+        let d = self.dims;
+        crate::family::step::scratch::LatentScratchSpec {
+            heads: d.heads,
+            head_dim: d.head_dim,
+            key_dim: d.key_dim,
+            rank: d.rank,
+            rot_dims: d.rot_dims,
+            query_rank: d.query_rank,
+        }
+    }
 }
 
 /// The rows a visit works in, the layer's two factors and its cache.

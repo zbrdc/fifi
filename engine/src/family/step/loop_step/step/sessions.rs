@@ -542,18 +542,23 @@ impl LoopStep<'_> {
             }
         }
         for layer in &self.layers {
-            if !matches!(
-                layer.site,
-                Site::Plain | Site::PostNorm { .. } | Site::Routed { .. }
-            ) {
-                return Err(EngError::BadRequest(
-                    "engine config: max_seqs above 1 requires plain, post-norm, or routed residual sites"
-                        .into(),
-                ));
+            match layer.site {
+                Site::Plain | Site::PostNorm { .. } | Site::Routed { .. } => {}
+                Site::Mixed { .. }
+                    if self.mixed_site.is_some() && self.rows.mixed_site.is_some() => {}
+                _ => {
+                    return Err(EngError::BadRequest(
+                        "engine config: max_seqs above 1 requires plain, post-norm, routed, or initialized mixed residual sites"
+                            .into(),
+                    ));
+                }
             }
             match &layer.mixer {
                 Mixer::Delta { names, .. }
                     if matches!(names.rule, DeltaRuleNames::Heads { .. }) => {}
+                Mixer::Delta { names, .. }
+                    if matches!(names.rule, DeltaRuleNames::Channels { .. })
+                        && self.rows.channel_delta.is_some() => {}
                 Mixer::Mamba { .. } if self.mamba_dims.is_some() && self.mamba_scan.is_some() => {}
                 Mixer::None => {}
                 Mixer::Attend {
@@ -570,9 +575,13 @@ impl LoopStep<'_> {
                     && self.dormant.is_none()
                     && self.cow_pool.is_none()
                     && matches!(attend.as_ref(), attend::Scoring::Rotary { sinks: None, .. }) => {}
+                Mixer::Attend {
+                    scoring: attend::Scoring::Latent(_),
+                    ..
+                } if self.latent.is_some() && self.rows.latent.is_some() => {}
                 _ => {
                     return Err(EngError::BadRequest(
-                        "engine config: max_seqs above 1 requires rotary/NoPE attention, per-head DeltaNet, or initialized Mamba-2"
+                        "engine config: max_seqs above 1 requires rotary/NoPE/initialized-latent attention, initialized DeltaNet, or initialized Mamba-2"
                             .into(),
                     ));
                 }

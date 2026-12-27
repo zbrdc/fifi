@@ -7850,6 +7850,8 @@ pub(crate) struct StepPlanSpec {
     pub(crate) visit_kv_pairs: Option<Vec<crate::family::kv_format::KvPlanePair>>,
     /// True when any attention visit carries learned attention sinks (`attn_sinks`).
     pub(crate) has_sinks: bool,
+    /// Enables single-plane F16 latent KV storage (`Scoring::Latent`).
+    pub(crate) single_plane_kv: bool,
     /// `(rot_dims, sections, freq_base, factor, original_context)`.
     pub(crate) rope_params: (usize, [usize; 4], f32, f32, usize),
     pub(crate) model_digest: [u8; 32],
@@ -7940,6 +7942,7 @@ impl StepPlanSpec {
             sliding_per_slot: None,
             visit_kv_pairs: None,
             has_sinks: false,
+            single_plane_kv: false,
             rope_params,
             model_digest,
             tokenizer_digest: Sha256::digest(b"fifi-default-tokenizer-v1").into(),
@@ -8039,12 +8042,25 @@ impl StepPlanSpec {
         }
     }
 
-    /// Fails closed when dormant KV recall is requested for a topology that dormant kernels do
-    /// not yet support (sliding-window rings or learned attention sinks).
+    /// Marks attention visits as single-plane F16 latent KV (`Scoring::Latent`).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "consumed by Raon-1 LoopStep migration in #164 Slice 2.3"
+        )
+    )]
+    pub(crate) const fn with_single_plane_kv(mut self) -> Self {
+        self.single_plane_kv = true;
+        self
+    }
+
+    /// Fails closed when dormant KV recall runs on an unsupported topology (single-plane latent
+    /// KV, sliding-window rings, or learned attention sinks).
     pub(crate) fn check_dormant_topology_support(&self) -> Result<(), EngError> {
-        if self.has_sliding_windows() || self.has_sinks {
+        if self.single_plane_kv || self.has_sliding_windows() || self.has_sinks {
             return Err(EngError::BadRequest(format!(
-                "{}: FIFI_KV_DORMANT_RECALL=1 does not yet support sliding-window rings or learned attention sinks",
+                "{}: FIFI_KV_DORMANT_RECALL=1 does not yet support single-plane latent KV, sliding-window rings, or learned attention sinks",
                 self.family
             )));
         }
@@ -8181,7 +8197,7 @@ impl StepPlanSpec {
         if let Some(pair) = self.kv_pair {
             return Ok(pair);
         }
-        if self.indexer.is_some() {
+        if self.single_plane_kv || self.indexer.is_some() {
             return Ok(KvPlanePair::uniform(KvFormat::F16, KvTransformMeta::NONE));
         }
         super::step_kv_plane_pair_with_default(
@@ -8206,7 +8222,7 @@ impl StepPlanSpec {
     /// True when the active representation uses quantized/packed KV storage (allocating f32 k/v
     /// row scratch alongside packed planes rather than F16 direct append).
     pub(crate) fn q8_kv(&self) -> Result<bool, EngError> {
-        if self.indexer.is_some() {
+        if self.single_plane_kv || self.indexer.is_some() {
             return Ok(false);
         }
         // The authoritative pair resolver refuses a malformed override here too, so
@@ -8311,6 +8327,35 @@ impl StepPlanSpec {
             );
         }
         if self.attend_slots > 0 {
+            if self.single_plane_kv {
+                if q8_kv
+                    || self
+                        .kv_pair
+                        .is_some_and(|p| p != crate::family::kv_format::KvPlanePair::F16)
+                {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: single-plane latent KV requires f16 KV, not {:?}",
+                        self.family, self.kv_pair
+                    )));
+                }
+                if self.indexer.is_some()
+                    || self.sliding_per_slot.is_some()
+                    || self.visit_kv_pairs.is_some()
+                {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: single-plane latent KV cannot be combined with indexer, sliding windows, or per-visit KV overrides",
+                        self.family
+                    )));
+                }
+                let shape = KvRowShape {
+                    heads_kv: self.heads_kv as u64,
+                    head_dim: self.head_dim as u64,
+                };
+                builder = (0..self.attend_slots).fold(builder, |b, _| {
+                    b.push_attention(AttentionSpec::single_plane(KvFormat::F16, shape, None))
+                });
+                return builder.finalize();
+            }
             // The sparse read refuses 8-bit keys and values by name (attend::mix_sparse); an
             // indexed plan that asked for them would build a state that cannot run a token.
             if self.indexer.is_some() && q8_kv {
@@ -10762,17 +10807,27 @@ pub(crate) fn open_step_state_and_dormant_with_plan(
         spec.check_dormant_topology_support()?;
     }
     if spec.delta_slots > 0 && spec.recurrent_kind != RecurrentKind::Mamba {
-        attend::check_loop_geometry(
-            spec.heads_q,
-            spec.heads_kv,
-            spec.head_dim,
-            delta_key_dim,
-            delta_value_dim,
-            conv_kernel,
-            hidden,
-            feed_forward,
-            row_splits,
-        )?;
+        if spec.single_plane_kv {
+            attend::check_delta_mlp_geometry(
+                delta_key_dim,
+                delta_value_dim,
+                conv_kernel,
+                hidden,
+                feed_forward,
+            )?;
+        } else {
+            attend::check_loop_geometry(
+                spec.heads_q,
+                spec.heads_kv,
+                spec.head_dim,
+                delta_key_dim,
+                delta_value_dim,
+                conv_kernel,
+                hidden,
+                feed_forward,
+                row_splits,
+            )?;
+        }
     }
     let layout = spec.state_layout(cache_rows, q8_kv)?;
     let bounded_rows = match dormant_plan.map(|p| p.backing) {
@@ -16669,5 +16724,66 @@ mod tests {
         ] {
             verify_sub64_sparse_case(&io, dims, &status_buf, bt, high, low, tag);
         }
+    }
+
+    #[test]
+    fn single_plane_latent_kv_layout_and_fail_closed_checks() {
+        use crate::family::kv_format::{KvFormat, KvPlanePair};
+        let base = StepPlanSpec::from_parts(
+            "latent_test",
+            [18, 15_360, 16 * 128 * 128, 7],
+            [40, 1, 576],
+            true,
+            (64, [0; 4], 10_000.0, 1.0, 262_144),
+        )
+        .with_single_plane_kv();
+        assert!(!base.q8_kv().unwrap());
+        assert!(!base.is_int8_g32_kv().expect("single-plane int8 check"));
+        assert_eq!(base.resolved_kv_pair().unwrap(), KvPlanePair::F16);
+        let layout = base.state_layout(32, false).expect("single-plane layout");
+        assert_eq!(layout.attention().len(), 7);
+        for v in layout.attention() {
+            assert!(v.is_single_plane());
+            assert_eq!(v.k_format, KvFormat::F16);
+        }
+        assert_eq!(layout.kv_bytes_per_position().unwrap(), 7 * 576 * 2);
+        assert!(matches!(
+            base.state_layout(32, true),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            base.clone()
+                .with_kv_pair(KvPlanePair::INT8_G32)
+                .state_layout(32, false),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            base.check_dormant_topology_support(),
+            Err(EngError::BadRequest(_))
+        ));
+        let idx = QsaIndexerSpec::with_format(
+            64,
+            128,
+            crate::family::step::layout::QsaIndexFormat::Int8G32,
+        )
+        .unwrap();
+        assert!(matches!(
+            base.clone().with_indexer(idx).state_layout(32, false),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            base.clone()
+                .with_sliding_per_slot(vec![None; 7])
+                .unwrap()
+                .state_layout(32, false),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            base.clone()
+                .with_visit_kv_pairs(vec![KvPlanePair::F16; 7])
+                .unwrap()
+                .state_layout(32, false),
+            Err(EngError::BadRequest(_))
+        ));
     }
 }

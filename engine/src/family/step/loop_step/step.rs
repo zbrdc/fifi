@@ -77,6 +77,8 @@ use crate::family::yarn_policy::YarnPolicy;
 mod dsa_step_tests;
 #[cfg(all(test, feature = "native-cuda"))]
 mod gated_ngram_tests;
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod latent_mixed_tests;
 mod prefill;
 mod sessions;
 
@@ -154,6 +156,7 @@ pub(crate) struct LoopStep<'a> {
     shape: LoopShape,
     streams: usize,
     mixed_site: Option<MixedSiteConfig>,
+    latent: Option<attend::latent::LatentExtension>,
     ffn_join: crate::family::step::ffn::Join,
     derived_weights: Option<CudaWeights>,
     family: &'static str,
@@ -290,6 +293,7 @@ pub(crate) struct StepExtensions {
     pub(crate) ffn_join: crate::family::step::ffn::Join,
     pub(crate) channel_delta: Option<crate::family::step::scratch::ChannelDeltaScratchSpec>,
     pub(crate) dsa_dims: Option<attend::dsa::Dims>,
+    pub(crate) latent: Option<attend::latent::LatentExtension>,
     pub(crate) derived_weights: Option<CudaWeights>,
 }
 
@@ -304,6 +308,7 @@ impl Default for StepExtensions {
             ffn_join: crate::family::step::ffn::Join::Swiglu,
             channel_delta: None,
             dsa_dims: None,
+            latent: None,
             derived_weights: None,
         }
     }
@@ -362,8 +367,190 @@ impl StepExtensions {
         if let Some(d) = self.dsa_dims {
             attend::dsa::check_dims(family, d, 1, 0)?;
         }
+        match self.ffn_join {
+            crate::family::step::ffn::Join::ClampedRelu2 { .. } => {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: ffn_join ClampedRelu2 is ungated and must use Forward::RoutedUngated"
+                )));
+            }
+            crate::family::step::ffn::Join::Situ { beta, linear_beta }
+                if !beta.is_finite() || !linear_beta.is_finite() =>
+            {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: ffn_join Situ betas must be finite"
+                )));
+            }
+            _ => {}
+        }
+        if let Some(lat) = &self.latent {
+            lat.validate(family)?;
+        }
         Ok(())
     }
+}
+
+fn validate_step_extensions_for_layers(
+    family: &str,
+    layers: &[Layer],
+    delta_dims: delta::Dims,
+    spec: &StepPlanSpec,
+    q8_kv: bool,
+    ext: &StepExtensions,
+) -> Result<(), EngError> {
+    if ext.streams > 1 && ext.mixed_site.is_none() && ext.gated_site.is_none() {
+        return Err(EngError::BadRequest(format!(
+            "{family}: streams > 1 requires mixed_site or gated_site"
+        )));
+    }
+    let delta_width = delta_dims
+        .value_heads
+        .checked_mul(delta_dims.value_dim)
+        .ok_or_else(|| EngError::BadRequest(format!("{family}: delta width overflows")))?;
+    for (idx, layer) in layers.iter().enumerate() {
+        if matches!(layer.site, crate::family::step::recipe::Site::Mixed { .. })
+            && ext.mixed_site.is_none()
+        {
+            return Err(EngError::BadRequest(format!(
+                "{family}: layer {idx} uses Site::Mixed without extensions.mixed_site"
+            )));
+        }
+        match &layer.mixer {
+            Mixer::Delta { names, .. }
+                if matches!(names.rule, delta::RuleNames::Channels { .. }) =>
+            {
+                let Some(cd) = ext.channel_delta else {
+                    return Err(EngError::BadRequest(format!(
+                        "{family}: layer {idx} uses channel-decay DeltaNet without extensions.channel_delta"
+                    )));
+                };
+                if cd.heads != delta_dims.value_heads || cd.width != delta_width {
+                    return Err(EngError::BadRequest(format!(
+                        "{family}: channel_delta ({}, {}) does not match delta_dims ({}, {})",
+                        cd.heads, cd.width, delta_dims.value_heads, delta_width
+                    )));
+                }
+            }
+            Mixer::Attend {
+                slot,
+                scoring: attend::Scoring::Latent(_),
+                ..
+            } => {
+                let Some(lat) = &ext.latent else {
+                    return Err(EngError::BadRequest(format!(
+                        "{family}: layer {idx} uses Scoring::Latent without extensions.latent"
+                    )));
+                };
+                if *slot >= lat.slot_to_factor.len() {
+                    return Err(EngError::BadRequest(format!(
+                        "{family}: latent slot {slot} exceeds slot_to_factor len {}",
+                        lat.slot_to_factor.len()
+                    )));
+                }
+                let expected_row =
+                    lat.dims
+                        .rank
+                        .checked_add(lat.dims.rot_dims)
+                        .ok_or_else(|| {
+                            EngError::BadRequest(format!("{family}: latent row width overflows"))
+                        })?;
+                if !spec.single_plane_kv
+                    || q8_kv
+                    || spec.heads_kv != 1
+                    || spec.head_dim != expected_row
+                {
+                    return Err(EngError::BadRequest(format!(
+                        "{family}: Scoring::Latent requires single_plane_kv, f16 KV, heads_kv=1, head_dim={expected_row}"
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn step_derived_eligible(
+    spec: &StepPlanSpec,
+    q8_kv: bool,
+    has_dormant: bool,
+    has_cow: bool,
+) -> bool {
+    !q8_kv
+        && !spec.single_plane_kv
+        && spec.kv_transform.is_none()
+        && !has_dormant
+        && !has_cow
+        && spec.indexer.is_none()
+        && drv_rt::eligible_geometry(spec.heads_q, spec.heads_kv, spec.head_dim)
+}
+
+fn resolve_step_kv_pair_and_transform(
+    ctx: &CudaContext,
+    spec: &StepPlanSpec,
+    shape: &LoopShape,
+    q8_kv: bool,
+    has_dormant: bool,
+    explicit_kv_transform: Option<crate::family::kv_format::KvTransformMeta>,
+) -> Result<
+    (
+        crate::family::kv_format::KvPlanePair,
+        bool,
+        crate::family::kv_format::KvTransformMeta,
+    ),
+    EngError,
+> {
+    let discrete_ampere_or_newer = ctx.is_ampere().unwrap_or(false)
+        && !crate::kernels::cuda::device_is_integrated_on(ctx.device()).unwrap_or(true);
+    let kv_pair = if let Some(pair) = spec.kv_pair {
+        pair
+    } else if q8_kv {
+        let resolved = spec.resolved_kv_pair()?;
+        if !resolved.k.is_float() {
+            resolved
+        } else {
+            crate::family::kv_format::KvPlanePair::INT8_G32
+        }
+    } else {
+        crate::family::kv_format::KvPlanePair::F16
+    };
+    let is_packed = crate::family::step::is_packed_kv_pair(kv_pair);
+    let kv_transform = attend::resolve_step_kv_transform_for_pair(
+        explicit_kv_transform,
+        discrete_ampere_or_newer,
+        kv_pair,
+        shape.heads_q,
+        shape.heads_kv,
+        shape.head_dim,
+        spec.indexer.is_some(),
+        has_dormant,
+    )?;
+    Ok((kv_pair, is_packed, kv_transform))
+}
+
+fn step_moe_heat_kv_bytes(
+    spec: &StepPlanSpec,
+    layers: &[Layer],
+    attn_slot_window: &[Option<usize>],
+    kv_pair: crate::family::kv_format::KvPlanePair,
+) -> Result<u64, EngError> {
+    if spec.single_plane_kv {
+        return spec.state_layout(1, false)?.kv_bytes_per_position();
+    }
+    let full_attend_slots = if attn_slot_window.is_empty() {
+        spec.attend_slots
+    } else {
+        layers
+            .iter()
+            .filter(|layer| {
+                matches!(
+                    layer.mixer,
+                    Mixer::Attend { slot, .. }
+                        if attn_slot_window.get(slot).copied().flatten().is_none()
+                )
+            })
+            .count()
+    };
+    attend::kv_pair_bytes_per_cell(full_attend_slots, spec.heads_kv, spec.head_dim, kv_pair)
 }
 
 pub(super) struct DecodeHeatGuard<'b>(&'b Cell<bool>);
@@ -623,6 +810,7 @@ impl StepSpec {
 fn cow_eligible_for(
     cache_rows: usize,
     is_packed: bool,
+    single_plane_kv: bool,
     attn_slot_window: &[Option<usize>],
     has_indexer: bool,
     has_gated: bool,
@@ -630,6 +818,7 @@ fn cow_eligible_for(
 ) -> bool {
     cache_rows > 1
         && !is_packed
+        && !single_plane_kv
         && !attn_slot_window.iter().any(Option::is_some)
         && !has_indexer
         && !has_gated
@@ -1643,6 +1832,14 @@ impl<'a> LoopStep<'a> {
             plan_spec: mut spec,
         } = desc;
         extensions.validate(family)?;
+        validate_step_extensions_for_layers(
+            family,
+            &layers,
+            delta_dims,
+            &spec,
+            q8_kv,
+            &extensions,
+        )?;
         let h = shape.hidden;
         let map = Map {
             family,
@@ -1663,30 +1860,13 @@ impl<'a> LoopStep<'a> {
         let tiered_experts = external_routed || expert_store.is_some();
         let whole_stack_expert_residency =
             resolve_step_whole_stack_residency(family, weights, &layers, tiered_experts)?;
-        let discrete_ampere_or_newer = ctx.is_ampere().unwrap_or(false)
-            && !crate::kernels::cuda::device_is_integrated_on(ctx.device()).unwrap_or(true);
-        let kv_pair = if let Some(pair) = spec.kv_pair {
-            pair
-        } else if q8_kv {
-            let resolved = spec.resolved_kv_pair()?;
-            if !resolved.k.is_float() {
-                resolved
-            } else {
-                crate::family::kv_format::KvPlanePair::INT8_G32
-            }
-        } else {
-            crate::family::kv_format::KvPlanePair::F16
-        };
-        let is_packed = crate::family::step::is_packed_kv_pair(kv_pair);
-        let kv_transform = attend::resolve_step_kv_transform_for_pair(
-            explicit_kv_transform,
-            discrete_ampere_or_newer,
-            kv_pair,
-            shape.heads_q,
-            shape.heads_kv,
-            shape.head_dim,
-            spec.indexer.is_some(),
+        let (kv_pair, is_packed, kv_transform) = resolve_step_kv_pair_and_transform(
+            &ctx,
+            &spec,
+            &shape,
+            q8_kv,
             dormant_cfg.is_some(),
+            explicit_kv_transform,
         )?;
         spec = spec.with_kv_pair(kv_pair).with_kv_transform(kv_transform);
         attend::dsa::validate_step(
@@ -1710,18 +1890,15 @@ impl<'a> LoopStep<'a> {
         let cow_eligible = cow_eligible_for(
             cache_rows,
             is_packed,
+            spec.single_plane_kv,
             &attn_slot_window,
             spec.indexer.is_some(),
             extensions.gated_site.is_some(),
             extensions.ngram.is_some(),
         );
         let derived_ring_rows = (crate::family::step::derived_state::enabled()
-            && !q8_kv
             && !is_packed
-            && kv_transform.is_none()
-            && dormant_cfg.is_none()
-            && spec.indexer.is_none()
-            && drv_rt::eligible_geometry(spec.heads_q, spec.heads_kv, spec.head_dim)
+            && step_derived_eligible(&spec, q8_kv, dormant_cfg.is_some(), false)
             && layers.iter().any(|l| {
                 matches!(
                     l.mixer,
@@ -1777,26 +1954,8 @@ impl<'a> LoopStep<'a> {
         // and logs once for the served step.
         let moe_heat = match moe_dims {
             Some(moe_dims) if routed_count > 0 && cache_rows > 1 => {
-                let full_attend_slots = if attn_slot_window.is_empty() {
-                    spec.attend_slots
-                } else {
-                    layers
-                        .iter()
-                        .filter(|layer| {
-                            matches!(
-                                layer.mixer,
-                                Mixer::Attend { slot, .. }
-                                    if attn_slot_window.get(slot).copied().flatten().is_none()
-                            )
-                        })
-                        .count()
-                };
-                let kv_bytes_per_cell = attend::kv_pair_bytes_per_cell(
-                    full_attend_slots,
-                    spec.heads_kv,
-                    spec.head_dim,
-                    kv_pair,
-                )?;
+                let kv_bytes_per_cell =
+                    step_moe_heat_kv_bytes(&spec, &layers, &attn_slot_window, kv_pair)?;
                 StepMoeHeat::open_with_default_granule(
                     &ctx,
                     family,
@@ -1830,6 +1989,7 @@ impl<'a> LoopStep<'a> {
             dense_ff,
             shared_ff,
             has_gate,
+            &layers,
             ctx.device_multiprocessors()?,
             q8_kv || state.has_quantized_visit(),
             prefill_rows,
@@ -1858,13 +2018,12 @@ impl<'a> LoopStep<'a> {
             .transpose()?;
         let mamba_ssd = mamba::open_ssd_scratch(&ctx, family, mamba_dims, prefill_rows)?;
         let kv_transform = spec.kv_transform;
-        let eligible = !q8_kv
-            && !state.has_quantized_visit()
-            && kv_transform.is_none()
-            && dormant.is_none()
-            && active_cow.is_none()
-            && spec.indexer.is_none()
-            && drv_rt::eligible_geometry(spec.heads_q, spec.heads_kv, spec.head_dim);
+        let eligible = step_derived_eligible(
+            &spec,
+            q8_kv || state.has_quantized_visit(),
+            dormant.is_some(),
+            active_cow.is_some(),
+        );
         let derived = drv_rt::StepDerived::open(
             &ctx,
             &layers,
@@ -1932,6 +2091,7 @@ impl<'a> LoopStep<'a> {
             shape,
             streams: extensions.streams,
             mixed_site: extensions.mixed_site,
+            latent: extensions.latent,
             ffn_join: extensions.ffn_join,
             derived_weights: extensions.derived_weights,
             family,
@@ -2190,6 +2350,7 @@ impl<'a> LoopStep<'a> {
             && self.gated_site.is_none()
             && self.ngram.is_none()
             && self.dsa_dims.is_none()
+            && self.latent_graph_ok()
             && step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos);
         let (heat_disables, store_disables) = self.graph_disablers();
         let use_graph = can_capture && !(heat_disables || store_disables);
@@ -2356,6 +2517,25 @@ impl<'a> LoopStep<'a> {
     /// Gives the step the embedding table of the file, on the device: a decode step can then
     /// take a token id and leave the id of the largest logit, and prefill chunks can gather
     /// rows on the device via [`Self::prefill_tokens`].
+    pub(super) fn latent_graph_ok(&self) -> bool {
+        self.latent.as_ref().is_none_or(|l| {
+            !self.dq
+                && (crate::kernels::cuda::resident::block_ops::MLA_GROUP..=256)
+                    .contains(&l.dims.heads)
+        })
+    }
+
+    pub(super) fn reject_unsupported_verify(&self, op: &str) -> Result<(), EngError> {
+        self.reject_gated_or_ngram(op)?;
+        if self.mixed_site.is_some() || self.latent.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: {op} is unsupported on mixed-site or latent-attention steps",
+                self.family
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn reject_gated_or_ngram(&self, op: &str) -> Result<(), EngError> {
         if self.gated_site.is_some() || self.ngram.is_some() {
             return Err(EngError::BadRequest(format!(
@@ -2412,7 +2592,7 @@ impl<'a> LoopStep<'a> {
     /// Allocates multi-layout CUDA verify graphs, on-device per-row recurrent checkpoints,
     /// device tap staging, and batched verify logits/argmax scratch up to `max_drafts + 1` rows.
     pub(crate) fn enable_verify_spec(&mut self, max_drafts: usize) -> Result<(), EngError> {
-        self.reject_gated_or_ngram("speculative verify")?;
+        self.reject_unsupported_verify("speculative verify")?;
         if self.dsa_dims.is_some() {
             return Err(EngError::BadRequest(format!(
                 "{}: speculative verify is unsupported on DSA steps",
@@ -2465,8 +2645,19 @@ impl<'a> LoopStep<'a> {
         self.record_tok(pos, Some(token), &[])?;
         let exec_res = self.exec_decode_step(pos, true, |s| {
             let tail = s.tail.as_ref().expect("checked tail");
-            let row = s.rows.core.resid[0].range(0, h * 4)?;
-            tail.gather(&s.ctx, &s.stream, &s.params, row)?;
+            if let Some(ms) = &s.rows.mixed_site {
+                tail.gather_step_streams(
+                    &s.ctx,
+                    &s.stream,
+                    &s.params,
+                    (s.streams, h),
+                    &ms.branch,
+                    &s.rows.core.resid[0],
+                )?;
+            } else {
+                let row = s.rows.core.resid[0].range(0, h * 4)?;
+                tail.gather(&s.ctx, &s.stream, &s.params, row)?;
+            }
             s.visits(1, pos, None)?;
             s.head(0, s.dq)?;
             tail.pick(&s.ctx, &s.stream, &s.rows.core.logits, vocab, &s.params)
@@ -3325,6 +3516,24 @@ mod step_extensions_tests {
                 }),
                 ..StepExtensions::default()
             },
+            StepExtensions {
+                ffn_join: Join::ClampedRelu2 { clamp: 1.0 },
+                ..StepExtensions::default()
+            },
+            StepExtensions {
+                ffn_join: Join::Situ {
+                    beta: f32::NAN,
+                    linear_beta: 25.0,
+                },
+                ..StepExtensions::default()
+            },
+            StepExtensions {
+                ffn_join: Join::Situ {
+                    beta: 4.0,
+                    linear_beta: f32::INFINITY,
+                },
+                ..StepExtensions::default()
+            },
         ];
         for ext in cases {
             assert!(
@@ -3332,5 +3541,156 @@ mod step_extensions_tests {
                 "expected BadRequest for invalid StepExtensions"
             );
         }
+    }
+
+    #[test]
+    fn validate_step_extensions_for_layers_checks_mixed_channel_and_latent() {
+        use super::validate_step_extensions_for_layers;
+        use crate::family::step::dormant_exec::StepPlanSpec;
+        use crate::family::step::recipe::{Forward, Layer, Mixer, Scoring, Site};
+        use crate::family::step::{attend, delta};
+
+        let delta_dims = delta::Dims {
+            key_heads: 8,
+            key_dim: 128,
+            value_heads: 8,
+            value_dim: 128,
+            conv_kernel: 4,
+            conv_dim: 3072,
+        };
+        let make_mixed = || Layer {
+            norms: [Some("a".into()), Some("b".into())],
+            site: Site::Mixed {
+                halves: [
+                    ["h0".into(), "h1".into(), "h2".into()],
+                    ["h3".into(), "h4".into(), "h5".into()],
+                ],
+            },
+            mixer: Mixer::Delta {
+                slot: 0,
+                names: Box::new(delta::DeltaNames {
+                    rule: delta::RuleNames::Channels {
+                        inputs: ["q".into(), "k".into(), "v".into(), "g".into()],
+                        decay_a: "da".into(),
+                        decay_b: "db".into(),
+                        rank: 64,
+                        beta: "be".into(),
+                        delta: "de".into(),
+                        lower_bound: -5.0,
+                        norm_eps: 1e-6,
+                    },
+                    out: "o".into(),
+                    conv: "c".into(),
+                    a: "sa".into(),
+                    dt_bias: "dt".into(),
+                    norm: "sn".into(),
+                }),
+            },
+            forward: Forward::Dense(["fg".into(), "fu".into(), "fd".into()]),
+        };
+        let make_latent = || Layer {
+            norms: [Some("a".into()), Some("b".into())],
+            site: Site::Plain,
+            mixer: Mixer::Attend {
+                slot: 0,
+                scoring: Scoring::Latent(Box::new(attend::latent::Names {
+                    query_low: "ql".into(),
+                    query_norm: "qn".into(),
+                    query: "q".into(),
+                    latent: "l".into(),
+                    latent_norm: "ln".into(),
+                    gate: "g".into(),
+                    out: "o".into(),
+                })),
+            },
+            forward: Forward::Dense(["fg".into(), "fu".into(), "fd".into()]),
+        };
+        let single_spec = StepPlanSpec::from_parts(
+            "t",
+            [1, 1, 1, 1],
+            [8, 1, 576],
+            false,
+            (64, [0; 4], 1e4, 1.0, 64),
+        )
+        .with_single_plane_kv();
+        let bad_cases: [(Vec<Layer>, StepPlanSpec, bool, StepExtensions); 5] = [
+            (
+                vec![],
+                single_spec.clone(),
+                false,
+                StepExtensions {
+                    streams: 4,
+                    ..StepExtensions::default()
+                },
+            ),
+            (
+                vec![make_mixed()],
+                single_spec.clone(),
+                false,
+                StepExtensions::default(),
+            ),
+            (
+                vec![make_mixed()],
+                single_spec.clone(),
+                false,
+                StepExtensions {
+                    streams: 4,
+                    mixed_site: Some(MixedSiteConfig {
+                        eps: 1e-6,
+                        magnitude: 1.0,
+                    }),
+                    ..StepExtensions::default()
+                },
+            ),
+            (
+                vec![make_mixed()],
+                single_spec.clone(),
+                false,
+                StepExtensions {
+                    streams: 4,
+                    mixed_site: Some(MixedSiteConfig {
+                        eps: 1e-6,
+                        magnitude: 1.0,
+                    }),
+                    channel_delta: Some(ChannelDeltaScratchSpec {
+                        time_step_rank: 64,
+                        heads: 4,
+                        width: 1024,
+                    }),
+                    ..StepExtensions::default()
+                },
+            ),
+            (
+                vec![make_latent()],
+                single_spec,
+                false,
+                StepExtensions::default(),
+            ),
+        ];
+        for (layers, spec, q8, ext) in bad_cases {
+            assert!(
+                matches!(
+                    validate_step_extensions_for_layers("t", &layers, delta_dims, &spec, q8, &ext),
+                    Err(EngError::BadRequest(_))
+                ),
+                "expected BadRequest for mismatched extensions/layers"
+            );
+        }
+        let non_latent = StepPlanSpec::from_parts(
+            "t",
+            [0, 0, 0, 1],
+            [8, 1, 576],
+            false,
+            (64, [0; 4], 1e4, 1.0, 64),
+        );
+        assert!(!crate::family::step::cow_kv::step_can_batch_window_caps(
+            &non_latent,
+            &[make_latent()],
+            [8, 1, 576, 0, 0],
+            [false, true, false, false, true],
+            crate::family::kv_format::KvTransformMeta::NONE,
+            None,
+            None,
+        ));
     }
 }

@@ -126,6 +126,7 @@ pub(super) fn open_rows_and_moe(
     dense_ff: usize,
     shared_ff: usize,
     has_gate: bool,
+    layers: &[Layer],
     nsm: usize,
     q8_kv: bool,
     piece_rows: usize,
@@ -140,12 +141,34 @@ pub(super) fn open_rows_and_moe(
     let h = shape.hidden;
     let ff = shape.feed_forward.max(dense_ff).max(shared_ff);
     let value_width = (shape.delta_value_heads * shape.delta_value_dim)
-        .max(mamba_dims.map_or(0, |d| d.inner_size()));
-    let q_width = shape.heads_q * shape.head_dim;
+        .max(mamba_dims.map_or(0, |d| d.inner_size()))
+        .max(
+            ext.latent
+                .as_ref()
+                .map_or(0, |l| l.dims.heads * l.dims.head_dim),
+        );
+    let has_standard_attend = layers.iter().any(|l| {
+        matches!(
+            &l.mixer,
+            Mixer::Attend { scoring, .. }
+                if !matches!(scoring, attend::Scoring::Latent(_))
+        )
+    });
+    let q_width = if has_standard_attend {
+        shape.heads_q * shape.head_dim
+    } else {
+        0
+    };
     let idx_cols = indexer.map_or(0, |i| i.heads * i.dim + i.dim);
+    let attn_proj = if has_standard_attend {
+        attn_row_for(shape, has_gate) + idx_cols
+    } else {
+        0
+    };
     let proj_width = (qkvz_row(shape) + 2 * shape.delta_value_heads)
-        .max(attn_row_for(shape, has_gate) + idx_cols)
-        .max(mamba_dims.map_or(0, |d| d.proj_dim()));
+        .max(attn_proj)
+        .max(mamba_dims.map_or(0, |d| d.proj_dim()))
+        .max(1);
     let fixup = crate::kernels::cuda::prefill::gemm_q::gemm_q_fixup_bytes_for_sm(nsm)?;
     let spec = LoopStepScratchSpec {
         rows: piece_rows,
@@ -165,6 +188,10 @@ pub(super) fn open_rows_and_moe(
         q8_kv,
         mixed_site: ext.mixed_site.is_some(),
         channel_delta: ext.channel_delta,
+        latent: ext
+            .latent
+            .as_ref()
+            .map(attend::latent::LatentExtension::scratch_spec),
         indexer,
         dsa,
         moe: moe_dims,
@@ -294,9 +321,20 @@ impl LoopStep<'_> {
             let _drv = self.derived.scope(true, Some(chunk_p0 + m));
             if by_tok {
                 self.ensure_cow_writable(chunk_p0, chunk_p0 + m)?;
-                let dst = self.rows.core.resid[0].range(0, m * h * F32)?;
                 let tail = self.tail.as_ref().expect("checked tail");
-                tail.gather_chunk_rows(&self.ctx, &self.stream, &tokens[cur..cur + m], h, dst)?;
+                if let Some(ms) = &self.rows.mixed_site {
+                    tail.gather_chunk(
+                        &self.ctx,
+                        &self.stream,
+                        &tokens[cur..cur + m],
+                        (self.streams, h),
+                        &ms.branch,
+                        &self.rows.core.resid[0],
+                    )?;
+                } else {
+                    let dst = self.rows.core.resid[0].range(0, m * h * F32)?;
+                    tail.gather_chunk_rows(&self.ctx, &self.stream, &tokens[cur..cur + m], h, dst)?;
+                }
                 if self.at_step_position(m) {
                     let params = StepParams::new(0, chunk_p0 as i32)?;
                     self.params
@@ -338,6 +376,9 @@ impl LoopStep<'_> {
 
     /// Maximum rows per prefill chunk for the active attention geometry.
     pub(crate) fn prefill_piece_rows(&self) -> Result<usize, EngError> {
+        if self.latent.is_some() || self.rows.part.bytes() == 0 {
+            return Ok(self.rows.piece_rows);
+        }
         if self.exact_chunks {
             let one = self.attn_dims.row_part_bytes(1)?;
             Ok((self.rows.part.bytes() / one)
@@ -398,16 +439,34 @@ impl LoopStep<'_> {
             d.note_prefill_chunk(p0, m);
             d.seal_prefill(&self.ctx, &self.stream, &mut self.state, p0, m)?;
         }
-        let hidden = self.rows.core.resid[self.rows.core.cur.get()].range(0, m * h * F32)?;
+        let hidden = if let Some(ms) = &self.rows.mixed_site {
+            self.ctx.hc_mean_rows(
+                &self.stream,
+                &self.rows.core.resid[self.rows.core.cur.get()],
+                &ms.branch,
+                m,
+                self.streams,
+                h,
+            )?;
+            ms.branch.range(0, m * h * F32)?
+        } else {
+            self.rows.core.resid[self.rows.core.cur.get()].range(0, m * h * F32)?
+        };
         // Pick the largest idle post-walk scratch buffer (disjoint from `resid`) so wide-vocab
         // models with small FFN `gu` (e.g. Qwen3.6 shared_ff=512 -> 4 MiB) still reach full
         // batched-head tile width (`b=64` inside the 64 MiB `part` buffer) with zero extra VRAM.
-        let scratch_candidates = [&self.rows.part, &self.rows.gu, &self.rows.core.proj];
-        let scratch_sizes = scratch_candidates.map(|buf| buf.bytes());
+        // Latent-only steps keep `part` empty and reuse Phase-2 `latent.absorbed` instead.
+        let scratch_candidates = [
+            Some(&self.rows.part),
+            Some(&self.rows.gu),
+            Some(&self.rows.core.proj),
+            self.rows.latent.as_ref().map(|l| &l.absorbed),
+        ];
+        let scratch_sizes = scratch_candidates.map(|buf| buf.map_or(0, DeviceBuffer::bytes));
         let scratch_idx =
             crate::family::step::stepper::select_largest_scratch_index(&scratch_sizes)
                 .expect("non-empty scratch candidates");
-        let scratch_buf = scratch_candidates[scratch_idx];
+        let scratch_buf = scratch_candidates[scratch_idx].expect("largest scratch is present");
         let rows = if let Some(batched) =
             crate::family::step::stepper::score_native_head_rows_batched(
                 crate::family::step::stepper::BatchedNativeHead {
@@ -451,6 +510,7 @@ impl LoopStep<'_> {
     pub(super) fn head(&self, row: usize, exact: bool) -> Result<(), EngError> {
         site::dispatch_native_head_row(
             &self.io(exact),
+            self.rows.mixed_site.as_ref(),
             self.gated_site.as_ref(),
             self.output_norm,
             self.rows.gated.as_ref(),
@@ -507,7 +567,22 @@ impl LoopStep<'_> {
     pub(super) fn feed(&self, embed: &[u8], m: usize, p0: usize) -> Result<(), EngError> {
         // Behind the last chunk's kernels: a blocking copy would land at once, and the
         // chunk before would write its final residual over it.
-        self.rows.core.resid[0].write_at_enqueue(&self.stream, 0, embed)?;
+        if let Some(ms) = &self.rows.mixed_site {
+            let h = self.shape.hidden;
+            ms.branch.write_at_enqueue(&self.stream, 0, embed)?;
+            self.ctx.block_op(
+                &self.stream,
+                crate::kernels::cuda::resident::block_ops::BlockOp::hc_broadcast(
+                    m,
+                    self.streams,
+                    h,
+                    ms.branch.range(0, m * h * F32)?,
+                    self.rows.core.resid[0].range(0, m * self.streams * h * F32)?,
+                )?,
+            )?;
+        } else {
+            self.rows.core.resid[0].write_at_enqueue(&self.stream, 0, embed)?;
+        }
         if self.at_step_position(m) {
             let params = StepParams::new(0, p0 as i32)?;
             self.params
@@ -762,6 +837,56 @@ impl Model for LoopStep<'_> {
 
     fn delta_heads_form(&self) -> delta::GdnHeadsForm {
         self.gdn_form
+    }
+
+    fn latent(
+        &self,
+        slot: usize,
+        n: usize,
+    ) -> Result<(attend::latent::Dims, attend::latent::LatentRows<'_>), EngError> {
+        let (Some(ext), Some(lr)) = (self.latent.as_ref(), self.rows.latent.as_ref()) else {
+            return Err(EngError::BadRequest(format!(
+                "{}: this step has no Scoring::Latent scratch",
+                self.family
+            )));
+        };
+        let factors = ext
+            .slot_to_factor
+            .get(slot)
+            .and_then(|&idx| ext.factors.get(idx))
+            .ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "{}: no latent attention in slot {slot}",
+                    self.family
+                ))
+            })?;
+        let d = ext.dims;
+        let layer_cache = self.cache_rows * (d.rank + d.rot_dims) * 2;
+        let step_pos = (n == 1
+            && !self.exact(n)
+            && (crate::kernels::cuda::resident::block_ops::MLA_GROUP..=256).contains(&d.heads))
+        .then(|| self.params_word(OFFSET_POS))
+        .transpose()?;
+        let rows = attend::latent::LatentRows {
+            input: self.rows.core.normed_rows(),
+            query_low: &lr.query_low,
+            query_low_q8: &lr.query_low_q8,
+            query: &lr.query,
+            latent: &lr.latent,
+            absorbed: &lr.absorbed,
+            part: &lr.part,
+            mixed: &lr.mixed,
+            attended: &lr.attended,
+            gate: &lr.gate,
+            gated: StepRows::both(&self.rows.core.read_q8, &lr.gated),
+            out: &self.rows.core.mix_out,
+            key_factor: StepIo::whole(&factors.wk_b)?,
+            value_factor: StepIo::whole(&factors.wv_b)?,
+            cache: self.state.key_buffer(slot)?.range(0, layer_cache)?,
+            cells: self.cache_rows,
+            step_pos,
+        };
+        Ok((d, rows))
     }
 
     fn mixed_site(&self) -> Result<site::Mixed<'_>, EngError> {
@@ -1066,18 +1191,13 @@ impl StepModelHost for LoopStep<'static> {
         self.dq
     }
     fn host_prefill_piece(&self) -> Result<usize, EngError> {
-        Ok(if self.exact_chunks {
-            (self.rows.part.bytes() / self.attn_dims.row_part_bytes(1)?)
-                .clamp(1, attend::ROW_ATTENTION_ROWS)
-                .min(self.rows.piece_rows)
-        } else {
-            self.rows.piece_rows
-        })
+        self.prefill_piece_rows()
     }
     fn host_can_graph(&self, pos: usize) -> bool {
         self.gated_site.is_none()
             && self.ngram.is_none()
             && self.dsa_dims.is_none()
+            && self.latent_graph_ok()
             && !self.moe_heat_disables_graph()
             && super::step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos)
     }
@@ -1145,7 +1265,7 @@ impl TappedStep for LoopStep<'static> {
         pos: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<(), EngError> {
-        self.reject_gated_or_ngram("feed_tapped")?;
+        self.reject_unsupported_verify("feed_tapped")?;
         feed_tapped_model(self, embed_rows, pos, taps)?;
         self.finish_moe_heat_step(true)
     }
@@ -1155,7 +1275,7 @@ impl TappedStep for LoopStep<'static> {
         pos: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<Vec<f32>, EngError> {
-        self.reject_gated_or_ngram("decode_tapped")?;
+        self.reject_unsupported_verify("decode_tapped")?;
         let out = self.with_decode_heat(|s| decode_tapped_model(s, embed_row, pos, taps))?;
         self.finish_moe_heat_step(false)?;
         Ok(out)
@@ -1167,7 +1287,7 @@ impl TappedStep for LoopStep<'static> {
         taps: &mut FeatureTapBuffer,
         vocab: usize,
     ) -> Result<Option<u32>, EngError> {
-        self.reject_gated_or_ngram("decode_greedy_tapped")?;
+        self.reject_unsupported_verify("decode_greedy_tapped")?;
         let out =
             self.with_decode_heat(|s| decode_greedy_tapped_model(s, embed_row, pos, taps, vocab))?;
         if out.is_some() {
@@ -1182,7 +1302,7 @@ impl TappedStep for LoopStep<'static> {
         taps: &mut FeatureTapBuffer,
         vocab: usize,
     ) -> Result<Option<Vec<u32>>, EngError> {
-        self.reject_gated_or_ngram("verify_rows_greedy_tapped")?;
+        self.reject_unsupported_verify("verify_rows_greedy_tapped")?;
         let out = self.with_decode_heat(|s| {
             verify_rows_greedy_tapped_model(s, embed_rows, pos, taps, vocab)
         })?;
@@ -1197,13 +1317,15 @@ impl TappedStep for LoopStep<'static> {
         pos: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<Vec<Vec<f32>>, EngError> {
-        self.reject_gated_or_ngram("verify_rows_tapped")?;
+        self.reject_unsupported_verify("verify_rows_tapped")?;
         let out = self.with_decode_heat(|s| verify_rows_tapped_model(s, embed_rows, pos, taps))?;
         self.finish_moe_heat_step(false)?;
         Ok(out)
     }
     fn can_verify_rows_exact(&self, rows: usize, pos: usize, sampler_vocab: usize) -> bool {
-        can_run_verify_spec_host(self, rows, pos)
+        self.mixed_site.is_none()
+            && self.latent.is_none()
+            && can_run_verify_spec_host(self, rows, pos)
             && self
                 .host_verify_spec()
                 .is_some_and(|spec| sampler_vocab > 0 && sampler_vocab <= spec.vocab())
@@ -1214,7 +1336,7 @@ impl TappedStep for LoopStep<'static> {
         pos: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<bool, EngError> {
-        self.reject_gated_or_ngram("verify_rows_device_only_tapped")?;
+        self.reject_unsupported_verify("verify_rows_device_only_tapped")?;
         let ran =
             self.with_decode_heat(|s| verify_rows_device_only_model(s, embed_rows, pos, taps))?;
         if ran {

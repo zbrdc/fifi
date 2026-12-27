@@ -424,11 +424,13 @@ pub(crate) fn gated_dtype_opt(
     })
 }
 
-/// Dispatches either a gated head read or standard `output_norm.weight` head row.
+/// Dispatches either a mixed-stream head collapse, gated head read, or standard
+/// `output_norm.weight` head row.
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_native_head_row(
     io: &StepIo<'_>,
+    mixed_rows: Option<&super::scratch::LoopStepMixedSiteRows>,
     gated_spec: Option<&GatedSpec>,
     output_norm: Option<&DeviceBuffer>,
     gated_rows: Option<&super::scratch::LoopStepGatedRows>,
@@ -439,6 +441,23 @@ pub(crate) fn dispatch_native_head_row(
     core: &super::scratch::Core,
     row: usize,
 ) -> Result<(), EngError> {
+    if let Some(ms) = mixed_rows {
+        let output_norm = output_norm.ok_or_else(|| {
+            EngError::BadRequest(format!("{}: missing output_norm.weight", io.family))
+        })?;
+        let resid = floats(&core.resid[core.cur.get()], 0, (row + 1) * MIXED * hidden)?;
+        let collapsed = floats(&ms.head, 0, hidden)?;
+        io.run(BlockOp::hc_mean(row, hidden, resid, collapsed)?)?;
+        let head_op = super::head::Head {
+            norm: Some(StepIo::whole(output_norm)?),
+            eps,
+            weight: super::head::HeadWeight::Native(head),
+            softcap,
+            normed: core.normed_rows(),
+            logits: &core.logits,
+        };
+        return head_op.logits(io, collapsed);
+    }
     if let Some(spec) = gated_spec {
         let gated = spec.site(io.family, hidden, eps, core, gated_rows)?;
         return gated_native_head_row(io, &gated, spec, head, softcap, core, row);

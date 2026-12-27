@@ -1195,6 +1195,29 @@ fn step_kv_transform_geometry_ok(heads: usize, kv_heads: usize, head_dim: usize)
     kv_heads > 0 && head_dim == 256 && (heads == 8 * kv_heads || heads == 4 * kv_heads)
 }
 
+/// Checks DeltaNet and MLP alignment invariants for LoopStep executions.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn check_delta_mlp_geometry(
+    delta_key_dim: usize,
+    delta_value_dim: usize,
+    conv_kernel: usize,
+    hidden: usize,
+    feed_forward: usize,
+) -> Result<(), EngError> {
+    let refuse = |what: &str| {
+        Err(EngError::BadRequest(format!(
+            "the Loop shape is not the pinned geometry: {what}"
+        )))
+    };
+    if delta_key_dim != 128 || delta_value_dim != 128 || conv_kernel != 4 {
+        return refuse("the GDN geometry is not kd=vd=128, ck=4");
+    }
+    if !hidden.is_multiple_of(256) || !feed_forward.is_multiple_of(32) {
+        return refuse("hidden or feed_forward breaks the norm or swiglu units");
+    }
+    Ok(())
+}
+
 /// Pinned-geometry guard for Loop step kernels, shared out of the family crate.
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -1220,12 +1243,13 @@ pub(crate) fn check_loop_geometry(
     if heads_q != 4 * heads_kv && heads_q != 8 * heads_kv {
         return refuse("the attention is not 4 or 8 query heads per kv head");
     }
-    if delta_key_dim != 128 || delta_value_dim != 128 || conv_kernel != 4 {
-        return refuse("the GDN geometry is not kd=vd=128, ck=4");
-    }
-    if !hidden.is_multiple_of(256) || !feed_forward.is_multiple_of(32) {
-        return refuse("hidden or feed_forward breaks the norm or swiglu units");
-    }
+    check_delta_mlp_geometry(
+        delta_key_dim,
+        delta_value_dim,
+        conv_kernel,
+        hidden,
+        feed_forward,
+    )?;
     let part_need = if heads_q == 8 * heads_kv {
         attn_part_bytes(super::rows::FEW_ROWS, heads_kv, head_dim, row_splits, 8)?
     } else {

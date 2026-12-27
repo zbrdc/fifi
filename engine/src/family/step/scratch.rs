@@ -737,6 +737,18 @@ pub(crate) struct ChannelDeltaScratchSpec {
     pub(crate) width: usize,
 }
 
+/// Optional latent-attention scratch geometry (`Scoring::Latent`).
+#[cfg(feature = "native-cuda")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LatentScratchSpec {
+    pub(crate) heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) key_dim: usize,
+    pub(crate) rank: usize,
+    pub(crate) rot_dims: usize,
+    pub(crate) query_rank: usize,
+}
+
 /// Optional gated multi-stream hyper-connection scratch dimensions for a shared `LoopStep` arena.
 #[cfg(feature = "native-cuda")]
 #[derive(Debug, Clone, Copy)]
@@ -773,6 +785,7 @@ pub(crate) struct LoopStepScratchSpec {
     pub(crate) q8_kv: bool,
     pub(crate) mixed_site: bool,
     pub(crate) channel_delta: Option<ChannelDeltaScratchSpec>,
+    pub(crate) latent: Option<LatentScratchSpec>,
     pub(crate) indexer: Option<LoopStepIndexerDims>,
     pub(crate) dsa: Option<LoopStepDsaDims>,
     pub(crate) moe: Option<super::moe::Dims>,
@@ -807,6 +820,22 @@ pub(crate) struct LoopStepMixedSiteRows<B = DeviceBuffer> {
     pub(crate) branch: B,
     pub(crate) post: B,
     pub(crate) comb: B,
+    pub(crate) head: B,
+}
+
+/// Optional latent-attention scratch buffers (`Scoring::Latent`).
+#[cfg(feature = "native-cuda")]
+pub(crate) struct LoopStepLatentRows<B = DeviceBuffer> {
+    pub(crate) query_low: B,
+    pub(crate) query_low_q8: B,
+    pub(crate) query: B,
+    pub(crate) latent: B,
+    pub(crate) absorbed: B,
+    pub(crate) part: B,
+    pub(crate) mixed: B,
+    pub(crate) attended: B,
+    pub(crate) gate: B,
+    pub(crate) gated: B,
 }
 
 /// Optional channel-decay DeltaNet scratch buffers (`RuleNames::Channels`).
@@ -867,6 +896,7 @@ pub(crate) struct LoopStepScratch<B = DeviceBuffer> {
     pub(crate) kv_q8: Option<(B, B)>,
     pub(crate) mixed_site: Option<LoopStepMixedSiteRows<B>>,
     pub(crate) channel_delta: Option<LoopStepChannelDeltaRows<B>>,
+    pub(crate) latent: Option<LoopStepLatentRows<B>>,
     pub(crate) indexer: Option<LoopStepIndexerRows<B>>,
     pub(crate) dsa: Option<LoopStepDsaRows<B>>,
     pub(crate) moe: Option<super::moe::Scratch<B>>,
@@ -878,6 +908,85 @@ pub(crate) struct LoopStepScratch<B = DeviceBuffer> {
 fn checked_scratch_elems(what: &str, a: usize, b: usize) -> Result<usize, EngError> {
     a.checked_mul(b)
         .ok_or_else(|| EngError::BadRequest(format!("loop step scratch {what} overflows")))
+}
+
+#[cfg(feature = "native-cuda")]
+fn checked_scratch_add(what: &str, a: usize, b: usize) -> Result<usize, EngError> {
+    a.checked_add(b)
+        .ok_or_else(|| EngError::BadRequest(format!("loop step scratch {what} overflows")))
+}
+
+#[cfg(feature = "native-cuda")]
+fn alloc_latent_rows<A: PhasedAlloc>(
+    a: &A,
+    rows: usize,
+    d: LatentScratchSpec,
+) -> Result<LoopStepLatentRows<A::Buf>, EngError> {
+    use super::attend::latent::{PART_ROWS, UNABSORBED_TILE_KEYS};
+    use crate::kernels::cuda::resident::block_ops::MLA_GROUP;
+
+    if d.heads == 0
+        || d.head_dim == 0
+        || d.key_dim == 0
+        || d.rank == 0
+        || d.rot_dims == 0
+        || d.query_rank == 0
+    {
+        return Err(EngError::BadRequest(
+            "loop_step scratch: latent dims must all be non-zero".to_owned(),
+        ));
+    }
+    let row = checked_scratch_add("latent row", d.rank, d.rot_dims)?;
+    let q_row = checked_scratch_add("latent query row", d.key_dim, d.rot_dims)?;
+    let width = checked_scratch_elems("latent width", d.heads, d.head_dim)?;
+    let kv_tile = checked_scratch_elems(
+        "latent kv_tile",
+        checked_scratch_elems("latent kv_tile rows", UNABSORBED_TILE_KEYS, width)?,
+        2,
+    )?;
+    let min_absorbed = checked_scratch_elems(
+        "latent absorbed bytes",
+        checked_scratch_elems("latent absorbed elems", d.heads, row)?,
+        size_of::<f32>(),
+    )?;
+    let min_mixed = checked_scratch_elems(
+        "latent mixed bytes",
+        checked_scratch_elems("latent mixed elems", d.heads, d.rank)?,
+        size_of::<f32>(),
+    )?;
+    let part_groups = checked_scratch_elems("latent part groups", PART_ROWS, MLA_GROUP)?;
+    let part_a = checked_scratch_elems(
+        "latent part",
+        part_groups,
+        checked_scratch_add("latent part cols", d.rank, 4)?,
+    )?;
+    let part_b = checked_scratch_elems(
+        "latent part chunk",
+        checked_scratch_elems("latent part rows", rows, d.heads)?,
+        2,
+    )?;
+    let q_elems = checked_scratch_elems(
+        "latent query",
+        checked_scratch_elems("latent query heads", rows, d.heads)?,
+        q_row,
+    )?;
+    let w_elems = checked_scratch_elems("latent width rows", rows, width)?;
+    Ok(LoopStepLatentRows {
+        query_low: a.floats(checked_scratch_elems(
+            "latent query_low",
+            rows,
+            d.query_rank,
+        )?)?,
+        query_low_q8: a.bytes(q8_act_or_gemm_bytes(d.query_rank, rows)?)?,
+        query: a.floats(q_elems)?,
+        latent: a.floats(checked_scratch_elems("latent rows", rows, row)?)?,
+        absorbed: a.bytes(kv_tile.max(min_absorbed))?,
+        part: a.floats(part_a.max(part_b))?,
+        mixed: a.bytes(kv_tile.max(min_mixed))?,
+        attended: a.floats(w_elems)?,
+        gate: a.floats(w_elems)?,
+        gated: a.floats(w_elems)?,
+    })
 }
 
 #[cfg(feature = "native-cuda")]
@@ -931,15 +1040,19 @@ fn declare_dsa_rows<A: Alloc>(
     }))
 }
 
-/// Declares all shared `LoopStep` execution scratch buffers across four lifetime classes:
+/// Declares all shared `LoopStep` execution scratch buffers across four (or five with latent)
+/// lifetime classes:
 /// - Phase `(0, usize::MAX)` persistent: residual ping-pong, norms, branch outputs, `product_q8`,
-///   `fixup`, `logits`, `shortlist`, mHC/gated routing buffers, and load-time-zeroed MoE buffers
-///   (`status`, `gated.1`, `shared` pinned automatically by [`ArenaCount::zeroed`]).
-/// - Phase `(1, 1)` mixer (Attention / Gated DeltaNet / QSA): `core.{proj, conv_out, read,
-///   read_q8}`, `attn_out`, `q_out`, `q8a`, `part`, `kv_q8`, `channel_delta`, and `indexer`.
-/// - Phase `(2, 2)` FFN / MoE: `gu`, `act`, `q8f`, and non-zeroed `moe::Scratch` buffers.
-/// - Phase `(3, 3)` n-gram PLE input rows: `raw`, `rows`, `keys`, `projected`, `gated`, `normed`,
-///   and `update`.
+///   `fixup`, `logits`, `shortlist`, mHC/gated routing buffers (and `mixed_site.head`), and
+///   load-time-zeroed MoE buffers (`status`, `gated.1`, `shared` pinned automatically by
+///   [`ArenaCount::zeroed`]).
+/// - Phase `(1, 1)` mixer (Attention / Gated DeltaNet / QSA): `core.{proj, conv_out, read}`,
+///   `attn_out`, `q_out`, `q8a`, `part`, `kv_q8`, `channel_delta`, and `indexer` (`core.read_q8`
+///   spans `(1, 2)` for latent steps so Phase-2 latent attention reuses it safely).
+/// - Optional Phase `(2, 2)` latent attention for latent specs (shifting FFN/MoE to
+///   `(3, 3)` and n-gram PLE to `(4, 4)`, leaving non-latent packing byte-for-byte unchanged).
+/// - FFN / MoE: `gu`, `act`, `q8f`, and non-zeroed `moe::Scratch` buffers.
+/// - n-gram PLE input rows: `raw`, `rows`, `keys`, `projected`, `gated`, `normed`, and `update`.
 ///
 /// Mixer, FFN/MoE, and n-gram PLE phases run sequentially and never overlap (even under
 /// `FIFI_CUDA_AUX_STREAM`, which overlaps only within-phase shared+routed FFN or Q/K/V work),
@@ -989,6 +1102,10 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
     let h = s.hidden;
     let router_q8_bytes = q8_1_bytes(2 * h, rows)
         .ok_or_else(|| EngError::BadRequest("a q8 rows size overflows".to_owned()))?;
+    let has_latent = s.latent.is_some();
+    let read_q8_phase = if has_latent { (1, 2) } else { (1, 1) };
+    let ffn_phase = if has_latent { 3 } else { 2 };
+    let ngram_phase = if has_latent { 4 } else { 3 };
     let core = Core::new_phased(
         a,
         Widths {
@@ -1002,17 +1119,23 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
             vocab: s.vocab,
             fixup: s.fixup,
         },
-        [(0, usize::MAX), (1, 1), (1, 1)],
+        [(0, usize::MAX), (1, 1), read_q8_phase],
     )?;
     let (streams, routed, router_normed, router_q8, router_logits, route_cell, mixed_site, gated) =
         a.in_phase(0, usize::MAX, |a| {
             let mixed_site = s
                 .mixed_site
                 .then(|| {
+                    let s2 = checked_scratch_elems("mixed_site streams^2", s.streams, s.streams)?;
                     Ok::<_, EngError>(LoopStepMixedSiteRows {
-                        branch: a.floats(rows * h)?,
-                        post: a.floats(rows * s.streams)?,
-                        comb: a.floats(rows * s.streams * s.streams)?,
+                        branch: a.floats(checked_scratch_elems("mixed_site branch", rows, h)?)?,
+                        post: a.floats(checked_scratch_elems(
+                            "mixed_site post",
+                            rows,
+                            s.streams,
+                        )?)?,
+                        comb: a.floats(checked_scratch_elems("mixed_site comb", rows, s2)?)?,
+                        head: a.floats(h)?,
                     })
                 })
                 .transpose()?;
@@ -1050,14 +1173,25 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
             let channel_delta = s
                 .channel_delta
                 .map(|d| {
+                    let w = checked_scratch_elems("channel_delta width", rows, d.width)?;
+                    let hd = checked_scratch_elems("channel_delta heads", rows, d.heads)?;
+                    let wh = checked_scratch_add("channel_delta width+heads", d.width, d.heads)?;
                     Ok::<_, EngError>(LoopStepChannelDeltaRows {
-                        low: a.floats(rows * d.time_step_rank)?,
-                        decay_in: a.floats(rows * d.width)?,
-                        decay: a.floats(rows * d.width)?,
-                        gate_in: a.floats(rows * d.width)?,
-                        beta: a.floats(rows * d.heads)?,
-                        delta: a.floats(rows * d.heads)?,
-                        strengths: a.floats(rows * (d.width + d.heads))?,
+                        low: a.floats(checked_scratch_elems(
+                            "channel_delta low",
+                            rows,
+                            d.time_step_rank,
+                        )?)?,
+                        decay_in: a.floats(w)?,
+                        decay: a.floats(w)?,
+                        gate_in: a.floats(w)?,
+                        beta: a.floats(hd)?,
+                        delta: a.floats(hd)?,
+                        strengths: a.floats(checked_scratch_elems(
+                            "channel_delta strengths",
+                            rows,
+                            wh,
+                        )?)?,
                     })
                 })
                 .transpose()?;
@@ -1074,18 +1208,31 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
                 })
                 .transpose()?;
             let dsa = declare_dsa_rows(a, s.dsa, rows, h, s.kv_width)?;
+            let (attn_out, q_out, q8a, part) = if s.q_width == 0 {
+                (a.floats(0)?, a.floats(0)?, a.bytes(0)?, a.bytes(0)?)
+            } else {
+                (
+                    a.floats(rows * s.q_width)?,
+                    a.floats(rows * s.q_width)?,
+                    a.bytes(q8_act_or_gemm_bytes(s.q_width, rows)?)?,
+                    a.bytes(CPF_ATTN_PART_CAP)?,
+                )
+            };
             Ok((
-                a.floats(rows * s.q_width)?,
-                a.floats(rows * s.q_width)?,
-                a.bytes(q8_act_or_gemm_bytes(s.q_width, rows)?)?,
-                a.bytes(CPF_ATTN_PART_CAP)?,
+                attn_out,
+                q_out,
+                q8a,
+                part,
                 kv_q8,
                 channel_delta,
                 indexer,
                 dsa,
             ))
         })?;
-    let (gu, act, q8f, moe) = a.in_phase(2, 2, |a| {
+    let latent = a.in_phase(2, 2, |a| {
+        s.latent.map(|d| alloc_latent_rows(a, rows, d)).transpose()
+    })?;
+    let (gu, act, q8f, moe) = a.in_phase(ffn_phase, ffn_phase, |a| {
         let moe = s
             .moe
             .map(|dims| super::moe::Scratch::new(a, dims, rows))
@@ -1097,7 +1244,7 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
             moe,
         ))
     })?;
-    let ngram = a.in_phase(3, 3, |a| {
+    let ngram = a.in_phase(ngram_phase, ngram_phase, |a| {
         s.ngram
             .map(|ng| {
                 let width = checked_scratch_elems("ngram width", ng.branches, h)?;
@@ -1132,6 +1279,7 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
         kv_q8,
         mixed_site,
         channel_delta,
+        latent,
         indexer,
         dsa,
         moe,
@@ -1357,6 +1505,7 @@ mod tests {
                     q8_kv: true,
                     mixed_site: false,
                     channel_delta: None,
+                    latent: None,
                     indexer: None,
                     dsa: None,
                     moe: Some(super::super::moe::Dims {
@@ -1388,6 +1537,7 @@ mod tests {
                     q8_kv: true,
                     mixed_site: false,
                     channel_delta: None,
+                    latent: None,
                     indexer: Some(LoopStepIndexerDims {
                         heads: 4,
                         dim: 128,
@@ -1434,6 +1584,7 @@ mod tests {
                     q8_kv: true,
                     mixed_site: false,
                     channel_delta: None,
+                    latent: None,
                     indexer: None,
                     dsa: None,
                     moe: None,
@@ -1499,6 +1650,7 @@ mod tests {
                 q8_kv: false,
                 mixed_site: false,
                 channel_delta: None,
+                latent: None,
                 indexer: None,
                 dsa: None,
                 moe: None,
@@ -1551,6 +1703,7 @@ mod tests {
             q8_kv: true,
             mixed_site: false,
             channel_delta: None,
+            latent: None,
             indexer: Some(LoopStepIndexerDims {
                 heads: 4,
                 dim: 128,
@@ -1608,6 +1761,7 @@ mod tests {
             q8_kv: false,
             mixed_site: false,
             channel_delta: None,
+            latent: None,
             indexer: None,
             dsa: None,
             moe: None,
@@ -1667,6 +1821,7 @@ mod tests {
             q8_kv: false,
             mixed_site: false,
             channel_delta: None,
+            latent: None,
             indexer: None,
             dsa: None,
             moe: None,
@@ -1731,6 +1886,17 @@ mod tests {
                 ..base
             },
             LoopStepScratchSpec {
+                latent: Some(LatentScratchSpec {
+                    heads: 0,
+                    head_dim: 128,
+                    key_dim: 128,
+                    rank: 512,
+                    rot_dims: 64,
+                    query_rank: 128,
+                }),
+                ..base
+            },
+            LoopStepScratchSpec {
                 dsa: Some(LoopStepDsaDims {
                     dsa_heads: 4,
                     dsa_head_dim: 0,
@@ -1757,6 +1923,12 @@ mod tests {
                 }),
                 ..base
             },
+            LoopStepScratchSpec {
+                rows: usize::MAX / 2,
+                streams: 4,
+                mixed_site: true,
+                ..base
+            },
         ];
         for spec in bad {
             assert!(
@@ -1767,5 +1939,94 @@ mod tests {
                 "expected BadRequest for invalid spec"
             );
         }
+    }
+
+    #[test]
+    fn loop_step_scratch_latent_aliases_channel_delta_and_moe_phases() {
+        let lat = LatentScratchSpec {
+            heads: 16,
+            head_dim: 128,
+            key_dim: 128,
+            rank: 512,
+            rot_dims: 64,
+            query_rank: 256,
+        };
+        let spec = LoopStepScratchSpec {
+            rows: 64,
+            hidden: 256,
+            streams: super::super::site::MIXED,
+            ff: 512,
+            proj_width: 768,
+            conv_width: 768,
+            value_width: 2048,
+            q_width: 0,
+            kv_width: 576,
+            vocab: 4096,
+            fixup: 65_536,
+            q8_kv: false,
+            mixed_site: true,
+            channel_delta: Some(ChannelDeltaScratchSpec {
+                time_step_rank: 16,
+                heads: 4,
+                width: 256,
+            }),
+            latent: Some(lat),
+            indexer: None,
+            dsa: None,
+            moe: Some(super::super::moe::Dims {
+                hidden: 256,
+                inner: 256,
+                experts: 32,
+                used: 4,
+                gated_shared: false,
+            }),
+            gated: None,
+            ngram: None,
+        };
+        let count = ArenaCount::default();
+        let _ = declare_loop_step_scratch(&count, &spec).expect("latent+mixed+moe");
+        let plan = count.plan().expect("plan");
+        let packed = plan.total as u64;
+        let unaliased = count.unaliased_total();
+        assert!(
+            packed < unaliased,
+            "expected latent phase aliasing savings (packed={packed}, unaliased={unaliased})"
+        );
+        assert_eq!(packed, plan_loop_step_scratch_bytes(&spec).unwrap());
+        assert_eq!(
+            count
+                .entries
+                .borrow()
+                .iter()
+                .filter(|e| e.is_none())
+                .count(),
+            4,
+            "expected attn_out, q_out, q8a, and part to be 0-byte slots when q_width == 0"
+        );
+        let with_std_q = LoopStepScratchSpec {
+            q_width: 256,
+            ..spec
+        };
+        assert!(
+            plan_loop_step_scratch_bytes(&with_std_q).expect("std q_width plan") > packed,
+            "q_width == 0 should omit standard-attention scratch"
+        );
+
+        // 64-head MLA exceeds gemm_q's 32,768 K cap if q_width is populated (64 * 576 = 36,864);
+        // latent-only specs keep q_width == 0 and plan cleanly.
+        let wide_lat = LoopStepScratchSpec {
+            q_width: 0,
+            value_width: 64 * 128,
+            latent: Some(LatentScratchSpec {
+                heads: 64,
+                head_dim: 128,
+                key_dim: 128,
+                rank: 512,
+                rot_dims: 64,
+                query_rank: 576,
+            }),
+            ..spec
+        };
+        assert!(plan_loop_step_scratch_bytes(&wide_lat).expect("64-head latent plan") > packed);
     }
 }
