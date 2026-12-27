@@ -422,8 +422,12 @@ impl CudaContext {
                 "row score batch output buffer is too small".to_owned(),
             ));
         }
+        let checked = out.slice(0, total)?;
+        let _ = self.raw_range(&checked)?;
         let mut bytes = vec![0u8; total];
-        out.buffer().read_at(stream, out.offset(), &mut bytes)?;
+        checked
+            .buffer()
+            .read_at(stream, checked.offset(), &mut bytes)?;
         let mut scores = Vec::with_capacity(count);
         for slot in bytes.as_chunks::<60>().0 {
             scores.push(decode_row_score(slot, n)?);
@@ -578,6 +582,54 @@ mod tests {
         for (idx, (&(vals, sel), got)) in rows.iter().zip(batch).enumerate() {
             assert_decoded_matches_host(got, vals, sel, &format!("batch row {idx}"));
         }
+
+        // Non-zero offset slice reads rows 1..3 cleanly in one 120-byte D2H transfer.
+        let offset_total = 2 * 60;
+        let offset_d2h_before = ctx
+            .buffer_requests()
+            .ranged_d2h
+            .get(&offset_total)
+            .copied()
+            .unwrap_or(0);
+        let tail = ctx
+            .row_score_batch_readback_range(
+                &stream,
+                out.range(60, offset_total).expect("offset range"),
+                2,
+                n,
+            )
+            .expect("offset batch readback");
+        assert_eq!(
+            ctx.buffer_requests()
+                .ranged_d2h
+                .get(&offset_total)
+                .copied()
+                .unwrap_or(0),
+            offset_d2h_before + 1
+        );
+        assert_eq!(tail.len(), 2);
+        for (idx, (&(vals, sel), got)) in rows[1..].iter().zip(tail).enumerate() {
+            assert_decoded_matches_host(got, vals, sel, &format!("offset batch row {}", idx + 1));
+        }
+
+        // Reject a buffer and stream belonging to another adapter without latching TERMINAL.
+        let other = CudaContext::new().expect("foreign context");
+        let foreign_stream = other.stream().expect("foreign stream");
+        let foreign_out = other.allocate(60).expect("foreign out");
+        let err = ctx
+            .row_score_batch_readback_range(
+                &foreign_stream,
+                foreign_out.range(0, 60).expect("foreign range"),
+                1,
+                n,
+            )
+            .expect_err("foreign adapter must be refused");
+        assert!(
+            matches!(err, EngError::BadRequest(ref msg) if msg.contains("another adapter")),
+            "unexpected error: {err:?}"
+        );
+        assert!(ctx.ensure_usable().is_ok());
+        assert!(other.ensure_usable().is_ok());
     }
 
     #[test]
