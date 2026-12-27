@@ -498,6 +498,76 @@ fn can_use_fused_swiglu(
         && q.inner.is_multiple_of(32)
 }
 
+fn estimate_regime_launches(
+    m: usize,
+    gu_grouped: bool,
+    dn_grouped: bool,
+    can_fused_swiglu: bool,
+    has_cold: bool,
+    staged_batches: f64,
+) -> f64 {
+    // 1. Kernel launches (`build_ids`, quantize/gather, matvec/mmid, join, combine).
+    let mut launches = 0.0;
+    if gu_grouped || dn_grouped {
+        // One `build_ids` + `quantize_gather` setup if resident; compacted uses host bounds.
+        launches += if !has_cold { 2.0 } else { 1.0 + staged_batches };
+    }
+    if gu_grouped {
+        // `gate` + `up` grouped + `ffn::joined`
+        launches += if !has_cold {
+            3.0
+        } else {
+            3.0 + 2.0 * staged_batches
+        };
+    } else if can_fused_swiglu {
+        launches += (m as f64) + if dn_grouped { 0.0 } else { 1.0 };
+    } else {
+        launches += 2.0 * (m as f64) + 1.0;
+    }
+    if dn_grouped {
+        launches += if !has_cold { 2.0 } else { 1.0 + staged_batches };
+    } else {
+        launches += m as f64;
+    }
+    launches
+}
+
+fn estimate_grouped_setup_us(
+    q: &MoeDispatchQuery,
+    params: &AdaptiveModelParams,
+    slots: f64,
+    has_cold: bool,
+) -> f64 {
+    let sort_us = if has_cold {
+        slots * params.grouped_sort_per_slot_us + (q.n_experts as f64) * 0.01
+    } else {
+        params.grouped_sort_base_us
+            + slots * params.grouped_sort_per_slot_us
+            + (q.n_experts as f64) * params.grouped_sort_per_expert_us
+    };
+    let ws_us = if q.workspace_preallocated {
+        0.0
+    } else {
+        params.workspace_alloc_base_us
+    };
+    sort_us + ws_us
+}
+
+fn estimate_cold_diff_us(
+    params: &AdaptiveModelParams,
+    gu_grouped: bool,
+    dn_grouped: bool,
+    staged_batches: f64,
+    cold_hits: usize,
+) -> f64 {
+    if gu_grouped && dn_grouped {
+        staged_batches * params.cold_stage_batch_us
+    } else {
+        staged_batches * (params.cold_stage_batch_us * 0.4)
+            + (cold_hits as f64) * params.cold_loop_per_hit_us
+    }
+}
+
 fn score_dispatch_regime(
     q: &MoeDispatchQuery,
     params: &AdaptiveModelParams,
@@ -545,29 +615,14 @@ fn score_dispatch_regime(
     };
     let has_cold = staged_cold_u > 0;
 
-    // 1. Kernel launches (`build_ids`, quantize/gather, matvec/mmid, join, combine).
-    let mut launches = 0.0;
-    if gu_grouped || dn_grouped {
-        // One `build_ids` + `quantize_gather` setup if resident; compacted uses host bounds.
-        launches += if !has_cold { 2.0 } else { 1.0 + staged_batches };
-    }
-    if gu_grouped {
-        // `gate` + `up` grouped + `ffn::joined`
-        launches += if !has_cold {
-            3.0
-        } else {
-            3.0 + 2.0 * staged_batches
-        };
-    } else if can_fused_swiglu {
-        launches += (q.m as f64) + if dn_grouped { 0.0 } else { 1.0 };
-    } else {
-        launches += 2.0 * (q.m as f64) + 1.0;
-    }
-    if dn_grouped {
-        launches += if !has_cold { 2.0 } else { 1.0 + staged_batches };
-    } else {
-        launches += q.m as f64;
-    }
+    let launches = estimate_regime_launches(
+        q.m,
+        gu_grouped,
+        dn_grouped,
+        can_fused_swiglu,
+        has_cold,
+        staged_batches,
+    );
 
     // 2. Gate/Up weight & activation traffic cost (us).
     let gu_cost_us = if gu_grouped {
@@ -599,31 +654,14 @@ fn score_dispatch_regime(
 
     // 4. Shared sort/scatter/workspace setup when either side runs grouped.
     let setup_us = if gu_grouped || dn_grouped {
-        let sort_us = if has_cold {
-            slots * params.grouped_sort_per_slot_us + (q.n_experts as f64) * 0.01
-        } else {
-            params.grouped_sort_base_us
-                + slots * params.grouped_sort_per_slot_us
-                + (q.n_experts as f64) * params.grouped_sort_per_expert_us
-        };
-        let ws_us = if q.workspace_preallocated {
-            0.0
-        } else {
-            params.workspace_alloc_base_us
-        };
-        sort_us + ws_us
+        estimate_grouped_setup_us(q, params, slots, has_cold)
     } else {
         0.0
     };
 
     // 5. Cold staging & scatter differential for `CompactedStaged`.
     let cold_diff_us = if has_cold {
-        if gu_grouped && dn_grouped {
-            staged_batches * params.cold_stage_batch_us
-        } else {
-            staged_batches * (params.cold_stage_batch_us * 0.4)
-                + (cold_hits as f64) * params.cold_loop_per_hit_us
-        }
+        estimate_cold_diff_us(params, gu_grouped, dn_grouped, staged_batches, cold_hits)
     } else {
         0.0
     };
