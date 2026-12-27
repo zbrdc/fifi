@@ -1238,4 +1238,96 @@ fn q5_0_matmul_wrapper_rejects_unsound_calls_before_launching() {
     ctx.ensure_usable()
         .expect("the refusals leave the backend usable");
 }
+
+#[test]
+fn host_sync_guard_blocks_cuda_syncs_without_latching_and_allows_nested_override() {
+    if !testkit::device_present(
+        "host_sync_guard_blocks_cuda_syncs_without_latching_and_allows_nested_override",
+    ) {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let event = ctx.event().expect("event");
+    let buf = ctx.allocate(16).expect("16-byte buffer");
+    let src = [0x42u8; 16];
+    let mut out = [0u8; 16];
+    stream.record(&event).expect("initial event record");
+    // BLOCKING_CALLS is process-global; this check relies on the CUDA suite's --test-threads=1 contract.
+    let blocked_before = DeviceStream::blocking_calls();
+
+    {
+        let _forbid = crate::kernels::sync_guard::forbid_host_sync();
+        let stream_err = stream.synchronize().expect_err("stream sync blocked");
+        assert!(
+            matches!(
+                stream_err,
+                EngError::Backend {
+                    operation: "cuda.stream.synchronize",
+                    ..
+                }
+            ),
+            "unexpected stream error: {stream_err:?}"
+        );
+        let event_err = event.synchronize().expect_err("event sync blocked");
+        assert!(
+            matches!(
+                event_err,
+                EngError::Backend {
+                    operation: "cuda.event.synchronize",
+                    ..
+                }
+            ),
+            "unexpected event error: {event_err:?}"
+        );
+        let read_err = buf
+            .read_at(&stream, 0, &mut out)
+            .expect_err("read_at blocked");
+        assert!(
+            matches!(
+                read_err,
+                EngError::Backend {
+                    operation: "cuda.buffer.read_at",
+                    ..
+                }
+            ),
+            "unexpected read_at error: {read_err:?}"
+        );
+        let write_err = buf
+            .write_at(&stream, 0, &src)
+            .expect_err("write_at blocked");
+        assert!(
+            matches!(
+                write_err,
+                EngError::Backend {
+                    operation: "cuda.buffer.write_at",
+                    ..
+                }
+            ),
+            "unexpected write_at error: {write_err:?}"
+        );
+        assert_eq!(
+            DeviceStream::blocking_calls(),
+            blocked_before,
+            "refused syncs must not increment blocking_calls"
+        );
+        ctx.ensure_usable()
+            .expect("sync guard refusals leave CUDA usable");
+
+        let _allow = crate::kernels::sync_guard::allow_host_sync();
+        buf.write_at(&stream, 0, &src).expect("allowed write_at");
+        stream.record(&event).expect("record after write");
+        event.synchronize().expect("allowed event sync");
+        buf.read_at(&stream, 0, &mut out).expect("allowed read_at");
+        stream.synchronize().expect("allowed stream sync");
+        assert_eq!(out, src, "round-trip bytes match");
+    }
+
+    assert!(
+        DeviceStream::blocking_calls() > blocked_before,
+        "allowed syncs must increment blocking_calls"
+    );
+    ctx.ensure_usable()
+        .expect("backend stays usable after sync guard test");
+}
 mod repeat;

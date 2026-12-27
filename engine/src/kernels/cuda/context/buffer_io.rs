@@ -376,9 +376,10 @@ impl DeviceBuffer {
         offset: usize,
         out: &mut [u8],
     ) -> Result<(), EngError> {
-        super::stream::note_blocking();
         let vmm_lease = self.acquire_sync_vmm_lease(stream, "read", offset, out.len())?;
         self.io_range_with_lease(stream, "read", offset, out.len(), vmm_lease.as_ref())?;
+        crate::kernels::sync_guard::check_host_sync("cuda.buffer.read_at")?;
+        super::stream::note_blocking();
         #[cfg(test)]
         if out.len() == 4
             && let Some((_, status)) =
@@ -432,9 +433,10 @@ impl DeviceBuffer {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), EngError> {
-        super::stream::note_blocking();
         let vmm_lease = self.acquire_sync_vmm_lease(stream, "write", offset, bytes.len())?;
         self.io_range_with_lease(stream, "write", offset, bytes.len(), vmm_lease.as_ref())?;
+        crate::kernels::sync_guard::check_host_sync("cuda.buffer.write_at")?;
+        super::stream::note_blocking();
         let mut staging = pageable_staging(bytes.len())?;
         for (index, chunk) in bytes.chunks(CHUNK_LIMIT).enumerate() {
             staging.clear();

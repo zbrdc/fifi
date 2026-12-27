@@ -192,9 +192,10 @@ impl DeviceStream {
     /// Blocks until all work queued on this stream has finished. A fault in
     /// that work surfaces here and latches the backend.
     pub(crate) fn synchronize(&self) -> Result<(), EngError> {
-        note_blocking();
         ensure_usable(&TERMINAL)?;
         ensure_closed("a stream synchronize")?;
+        crate::kernels::sync_guard::check_host_sync("cuda.stream.synchronize")?;
+        note_blocking();
         let raw = self.raw()?;
         let seq = self.enqueued.get();
         let _dispatch = enter_on(self.lease.device())?;
@@ -658,9 +659,10 @@ impl Drop for L2WindowGuard<'_> {
 impl DeviceEvent {
     /// Blocks the host until the last record of this event has completed.
     pub(crate) fn synchronize(&self) -> Result<(), EngError> {
-        note_blocking();
         ensure_usable(&TERMINAL)?;
         ensure_closed("an event synchronize")?;
+        crate::kernels::sync_guard::check_host_sync("cuda.event.synchronize")?;
+        note_blocking();
         self.ensure_host_waitable()?;
         let raw = self.raw()?;
         let _dispatch = enter_on(self.lease.device())?;

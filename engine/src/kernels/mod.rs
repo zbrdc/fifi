@@ -49,6 +49,14 @@ pub mod nvfp4;
 pub mod nvfp4_cpu;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) mod row_launches;
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(
+        dead_code,
+        reason = "CUDA blocking sync paths enforce sync_guard; Metal and future backends adopt it incrementally"
+    )
+)]
+pub(crate) mod sync_guard;
 pub(crate) mod vmm_core;
 
 /// Device arena placement alignment: every packed tensor region starts at a

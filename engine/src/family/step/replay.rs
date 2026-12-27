@@ -25,9 +25,6 @@ use std::collections::HashMap;
 #[cfg(feature = "native-cuda")]
 use std::hash::Hash;
 
-use std::cell::Cell;
-use std::marker::PhantomData;
-
 use crate::EngError;
 #[cfg(feature = "native-cuda")]
 use crate::family::speculate::planner::VerifyStepKind;
@@ -36,87 +33,13 @@ use crate::kernels::cuda::{
     ArenaHold, CapturePlan, CudaContext, DeviceStream, GraphExec, is_capture_refusal,
 };
 
-thread_local! {
-    static NO_SYNC_SCOPE_DEPTH: Cell<usize> = const { Cell::new(0) };
-}
-
-/// RAII scope guard entered by [`enter_no_sync_scope`] (or [`HostSyncGuard::enter`]).
-///
-/// While at least one guard is live on the current thread, [`check_host_sync`] fails closed with
-/// [`EngError::Backend`]. Dropping the guard decrements the thread-local nesting counter cleanly
-/// even during stack unwinding.
-#[derive(Debug)]
-struct NoSyncScopeGuard {
-    _thread_confined: PhantomData<*const ()>,
-}
-
-impl Drop for NoSyncScopeGuard {
-    fn drop(&mut self) {
-        NO_SYNC_SCOPE_DEPTH.with(|depth| {
-            let current = depth.get();
-            depth.set(current.saturating_sub(1));
-        });
-    }
-}
-
-/// Thread-local guard enforcing that non-blocking launch scopes never execute a blocking host
-/// synchronization call.
-#[derive(Clone, Copy, Debug)]
-struct HostSyncGuard;
-
-impl HostSyncGuard {
-    fn enter() -> NoSyncScopeGuard {
-        enter_no_sync_scope()
-    }
-
-    #[cfg(test)]
-    fn is_active() -> bool {
-        Self::depth() > 0
-    }
-
-    #[cfg(test)]
-    fn depth() -> usize {
-        NO_SYNC_SCOPE_DEPTH.with(Cell::get)
-    }
-}
-
-fn enter_no_sync_scope() -> NoSyncScopeGuard {
-    NO_SYNC_SCOPE_DEPTH.with(|depth| {
-        let next = depth
-            .get()
-            .checked_add(1)
-            .expect("no-sync scope depth overflow");
-        depth.set(next);
-    });
-    NoSyncScopeGuard {
-        _thread_confined: PhantomData,
-    }
-}
-
-#[cfg(test)]
-#[inline]
-fn check_host_sync(operation: &'static str) -> Result<(), EngError> {
-    let depth = NO_SYNC_SCOPE_DEPTH.with(Cell::get);
-    if depth == 0 {
-        return Ok(());
-    }
-    Err(EngError::Backend {
-        operation,
-        message: format!(
-            "blocking host synchronization `{operation}` is forbidden inside a no-sync launch scope \
-             (nesting depth {depth})"
-        ),
-    })
-}
-
-/// Executes `body` inside a [`HostSyncGuard`] no-sync scope so any accidental blocking host
+/// Executes `body` inside a shared no-sync scope so any accidental blocking host
 /// synchronization during graph capture fails closed immediately and unwinds the scope cleanly
 /// on normal return, error, or panic.
 pub(crate) fn run_capture_guarded<T>(
     body: impl FnOnce() -> Result<T, EngError>,
 ) -> Result<T, EngError> {
-    let _guard = HostSyncGuard::enter();
-    body()
+    crate::kernels::sync_guard::run_no_sync(body)
 }
 
 /// Default VRAM price assigned to each captured graph node (10 KiB per node).
@@ -916,13 +839,18 @@ mod tests {
 
     #[test]
     fn capture_guard_blocks_host_sync_and_unwinds_cleanly_on_error_and_panic() {
-        assert_eq!(HostSyncGuard::depth(), 0);
+        use crate::kernels::sync_guard::{
+            check_host_sync, forbid_depth, is_forbidden, run_allow_sync,
+        };
+
+        assert!(!is_forbidden());
+        assert_eq!(forbid_depth(), 0);
         assert!(check_host_sync("cuda.stream.before").is_ok());
 
         // Inside the capture guard, blocking host sync fails closed and nesting unwinds cleanly.
         let value = run_capture_guarded(|| {
-            assert!(HostSyncGuard::is_active());
-            assert_eq!(HostSyncGuard::depth(), 1);
+            assert!(is_forbidden());
+            assert_eq!(forbid_depth(), 1);
             let denied = check_host_sync("cuda.stream.sync").unwrap_err();
             assert!(matches!(
                 denied,
@@ -931,22 +859,29 @@ mod tests {
                     ..
                 }
             ));
+            let inner = run_allow_sync(|| {
+                assert!(!is_forbidden());
+                check_host_sync("cuda.stream.allow_inner")?;
+                Ok(3usize)
+            })?;
+            assert!(is_forbidden());
             let nested = run_capture_guarded(|| {
-                assert_eq!(HostSyncGuard::depth(), 2);
+                assert_eq!(forbid_depth(), 2);
                 assert!(check_host_sync("cuda.stream.nested_sync").is_err());
                 Ok(7usize)
             })?;
-            assert_eq!(HostSyncGuard::depth(), 1);
-            Ok(nested + 1)
+            assert_eq!(forbid_depth(), 1);
+            Ok(inner + nested + 1)
         })
         .unwrap();
-        assert_eq!(value, 8);
-        assert_eq!(HostSyncGuard::depth(), 0);
+        assert_eq!(value, 11);
+        assert!(!is_forbidden());
+        assert_eq!(forbid_depth(), 0);
         assert!(check_host_sync("cuda.stream.after_ok").is_ok());
 
         // Returning Err unwinds the guard cleanly.
         let err = run_capture_guarded::<()>(|| {
-            assert_eq!(HostSyncGuard::depth(), 1);
+            assert_eq!(forbid_depth(), 1);
             check_host_sync("cuda.stream.err_sync")?;
             Ok(())
         })
@@ -958,18 +893,20 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(HostSyncGuard::depth(), 0);
+        assert!(!is_forbidden());
+        assert_eq!(forbid_depth(), 0);
         assert!(check_host_sync("cuda.stream.after_err").is_ok());
 
         // Panicking inside the guarded closure still drops the RAII guard and restores depth to 0.
         let panicked = std::panic::catch_unwind(|| {
             let _ = run_capture_guarded::<()>(|| {
-                assert_eq!(HostSyncGuard::depth(), 1);
+                assert_eq!(forbid_depth(), 1);
                 panic!("simulated capture body panic");
             });
         });
         assert!(panicked.is_err());
-        assert_eq!(HostSyncGuard::depth(), 0);
+        assert!(!is_forbidden());
+        assert_eq!(forbid_depth(), 0);
         assert!(check_host_sync("cuda.stream.after_panic").is_ok());
     }
 
