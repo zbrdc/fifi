@@ -5489,10 +5489,7 @@ fn inflight_coalescing_saves_block_checkpoint_when_semantic_anchors_armed_withou
 fn a_batch_job_reports_its_transitions_under_its_request_id() {
     let path = std::env::temp_dir().join(format!("fifi-worker-trace-{}.jsonl", std::process::id()));
     let id = format!("req-adoption-batch-{}", std::process::id());
-    assert!(crate::server::trace::install_for_test(
-        &path,
-        "fifi::sched::worker"
-    ));
+    assert!(crate::trace::install_for_test(&path, "fifi::sched::worker"));
     let log = Log::default();
     let (engine, release) = start(WindowFake::new(&log));
     let (mut first, first_events) = job(&[0, 0], 1);
@@ -5600,10 +5597,7 @@ fn two_batch_jobs_report_only_their_own_transitions() {
     let path = std::env::temp_dir().join(format!("fifi-worker-trace-{}.jsonl", std::process::id()));
     let first_id = format!("req-adoption-batch-tenant-a-{}", std::process::id());
     let second_id = format!("req-adoption-batch-tenant-b-{}", std::process::id());
-    assert!(crate::server::trace::install_for_test(
-        &path,
-        "fifi::sched::worker"
-    ));
+    assert!(crate::trace::install_for_test(&path, "fifi::sched::worker"));
     let log = Log::default();
     let (engine, release) = start(WindowFake::new(&log));
     let (mut first, first_events) = job(&[0, 0], 1);
@@ -5649,10 +5643,7 @@ fn two_batch_jobs_report_only_their_own_transitions() {
 fn a_batch_job_cancelled_before_it_starts_reports_one_cancellation() {
     let path = std::env::temp_dir().join(format!("fifi-worker-trace-{}.jsonl", std::process::id()));
     let id = format!("req-adoption-batch-cancelled-{}", std::process::id());
-    assert!(crate::server::trace::install_for_test(
-        &path,
-        "fifi::sched::worker"
-    ));
+    assert!(crate::trace::install_for_test(&path, "fifi::sched::worker"));
     let log = Log::default();
     let (engine, release) = start(WindowFake::new(&log));
     let (mut first, first_events) = job(&[0, 0], 1);

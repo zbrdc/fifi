@@ -1,7 +1,7 @@
-//! Opt-in structured diagnostics for `fifisrv`: levels, timestamps, spans and request correlation,
-//! off by default and on only through `FIFI_TRACE`.
+//! Opt-in structured diagnostics for the engine and `fifisrv`: levels, timestamps, spans and
+//! request correlation, off by default and on only through `FIFI_TRACE`.
 //!
-//! Rules: the request log's rule (`super::reqlog`) — counts, timings, codes, names and clocks only,
+//! Rules: the request log's rule (`server::reqlog`) — counts, timings, codes, names and clocks only,
 //! never prompt text, reply text, a key or a header value. A field whose name is not on
 //! [`FIELD_ALLOWLIST`] is written as `"[redacted]"`, so an event a later slice adds cannot leak by
 //! accident. A line is one JSON object on standard error or in `FIFI_TRACE_FILE`. It never goes to
@@ -926,7 +926,7 @@ mod tests {
     #[test]
     fn the_switch_reads_the_process_environment_in_child_processes() {
         const CHILD: &str =
-            "server::trace::tests::the_switch_reads_the_process_environment_in_child_processes";
+            "trace::tests::the_switch_reads_the_process_environment_in_child_processes";
         if std::env::var_os("TRACE_CHILD").is_none() {
             for (value, expected) in [
                 (None, false),
@@ -1202,7 +1202,7 @@ mod tests {
     #[test]
     fn install_from_env_twice_is_quiet_when_the_switch_is_absent() {
         const CHILD: &str =
-            "server::trace::tests::install_from_env_twice_is_quiet_when_the_switch_is_absent";
+            "trace::tests::install_from_env_twice_is_quiet_when_the_switch_is_absent";
         if std::env::var_os("TRACE_INSTALL_CHILD").is_none() {
             let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
                 .args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])

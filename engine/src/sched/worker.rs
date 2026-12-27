@@ -8478,7 +8478,7 @@ mod tests {
         let path = worker_trace_file();
         let id = format!("req-adoption-transitions-{}", std::process::id());
         assert!(
-            crate::server::trace::install_for_test(&path, "fifi::sched::worker"),
+            crate::trace::install_for_test(&path, "fifi::sched::worker"),
             "the worker tracing tests need the process subscriber"
         );
         let log: Log = Arc::new(Mutex::new(Vec::new()));
@@ -8509,10 +8509,7 @@ mod tests {
     fn a_job_cancelled_before_it_starts_reports_one_cancellation() {
         let path = worker_trace_file();
         let id = format!("req-adoption-cancelled-{}", std::process::id());
-        assert!(crate::server::trace::install_for_test(
-            &path,
-            "fifi::sched::worker"
-        ));
+        assert!(crate::trace::install_for_test(&path, "fifi::sched::worker"));
         let log: Log = Arc::new(Mutex::new(Vec::new()));
         let engine = start_spy(2, Spy::new(vec![vec![0]], &log));
         let handle = engine.handle();
@@ -8546,10 +8543,7 @@ mod tests {
     fn a_submit_the_queue_refuses_reports_its_reason() {
         let path = worker_trace_file();
         let id = format!("req-adoption-refused-{}", std::process::id());
-        assert!(crate::server::trace::install_for_test(
-            &path,
-            "fifi::sched::worker"
-        ));
+        assert!(crate::trace::install_for_test(&path, "fifi::sched::worker"));
         let (handle, receiver) = queue_for_test(1);
         drop(receiver);
         let (mut job, _events) = job(&[7]);
@@ -8572,7 +8566,7 @@ mod tests {
     fn two_jobs_report_only_their_own_transitions() {
         let path = worker_trace_file();
         assert!(
-            crate::server::trace::install_for_test(&path, "fifi::sched::worker"),
+            crate::trace::install_for_test(&path, "fifi::sched::worker"),
             "the worker tracing tests need the process subscriber"
         );
         let first_id = format!("req-adoption-tenant-a-{}", std::process::id());
@@ -8622,10 +8616,7 @@ mod tests {
     #[test]
     fn a_transition_event_carries_no_prompt_reply_token_or_counter() {
         let path = worker_trace_file();
-        assert!(crate::server::trace::install_for_test(
-            &path,
-            "fifi::sched::worker"
-        ));
+        assert!(crate::trace::install_for_test(&path, "fifi::sched::worker"));
         let id = format!("req-adoption-redaction-{}", std::process::id());
         let log: Log = Arc::new(Mutex::new(Vec::new()));
         let engine = start_spy(2, Spy::new(vec![vec![0], vec![EOS]], &log));
