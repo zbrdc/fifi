@@ -11,7 +11,7 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::prefill::gemm_dq::{
-    GemmDqMmidRaw, gemm_dq_mmid_launch, gemm_dq_mmid_type,
+    GemmDqMmidRaw, gemm_dq_mmid_launch, gemm_dq_mmid_type, grouped_tiles_fit,
 };
 use crate::kernels::cuda::prefill::gemm_q::{GemmQIds, GemmQIdsShape, check_build_ids_rules};
 use crate::kernels::cuda::resident::matvec_q::QuantType;
@@ -209,6 +209,12 @@ impl CudaContext {
                     "x row stride {} is not a multiple of 4 or column tile {} is not 0, 64 or 128",
                     call.x_row_stride, call.col_tile
                 ),
+            ));
+        }
+        if !grouped_tiles_fit(total_cols, call.experts, call.col_tile) {
+            return Err(rule(
+                "tiles",
+                "grouped column tiles exceed the 65535 grid limit",
             ));
         }
         require_fit("y", &call.y, need_y, 4)?;

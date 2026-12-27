@@ -672,6 +672,32 @@ impl GemmDqMmidExtents {
     }
 }
 
+/// Reports whether the grouped grid fits CUDA's 65,535-tile Y cap.
+/// Mirrors `gemm_dq.cu`: `col_tile == 0` picks 128 at `total_cols >= 96 * n_experts`, else 64.
+pub(in crate::kernels::cuda) fn grouped_tiles_fit(
+    total_cols: usize,
+    n_experts: usize,
+    col_tile: usize,
+) -> bool {
+    let (Ok(total_cols), Ok(n_experts)) = (c_int::try_from(total_cols), c_int::try_from(n_experts))
+    else {
+        return false;
+    };
+    if total_cols <= 0 || n_experts <= 0 {
+        return false;
+    }
+    let total_cols = i64::from(total_cols);
+    let n_experts = i64::from(n_experts);
+    let bn = match col_tile {
+        0 if total_cols >= 96 * n_experts => 128,
+        0 | 64 => 64,
+        128 => 128,
+        _ => return false,
+    };
+    let tiles = (total_cols + bn - 1) / bn + n_experts;
+    tiles <= 65_535
+}
+
 fn check_gemm_dq_mmid_dims(
     call: &GemmDqMmidRaw<'_>,
     qk: usize,
@@ -706,6 +732,7 @@ fn check_gemm_dq_mmid_dims(
         || call.y_row_stride < call.rows
         || !call.k.is_multiple_of(qk)
         || !call.k.is_multiple_of(64)
+        || !grouped_tiles_fit(call.total_cols, call.n_experts, call.col_tile)
     {
         return Err(invalid_argument());
     }
@@ -790,4 +817,65 @@ pub(in crate::kernels::cuda) fn gemm_dq_mmid_launch(
         )
     };
     checked(status, stage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grouped_tiles_fit;
+
+    fn fits_k256_stride_bound(total_cols: usize) -> bool {
+        total_cols
+            .checked_mul(256)
+            .is_some_and(|n| n <= i32::MAX as usize)
+    }
+
+    #[test]
+    fn grouped_tiles_fit_respects_explicit_col_tile_cap() {
+        // Explicit BN=64 with n_experts=1: 65_534 * 64 -> 65_535 tiles; +1 -> 65_536.
+        let bn64_max = 65_534 * 64;
+        assert!(fits_k256_stride_bound(bn64_max + 1));
+        assert!(grouped_tiles_fit(bn64_max, 1, 64));
+        assert!(!grouped_tiles_fit(bn64_max + 1, 1, 64));
+
+        // Explicit BN=128 with n_experts=1: 65_534 * 128 -> 65_535 tiles; +1 -> 65_536.
+        let bn128_max = 65_534 * 128;
+        assert!(fits_k256_stride_bound(bn128_max + 1));
+        assert!(grouped_tiles_fit(bn128_max, 1, 128));
+        assert!(!grouped_tiles_fit(bn128_max + 1, 1, 128));
+
+        // Invalid dimensions and tile selectors.
+        assert!(!grouped_tiles_fit(0, 1, 64));
+        assert!(!grouped_tiles_fit(1, 0, 64));
+        assert!(!grouped_tiles_fit(1, 1, 32));
+        assert!(!grouped_tiles_fit(usize::MAX, 1, 64));
+        assert!(!grouped_tiles_fit(1, usize::MAX, 64));
+    }
+
+    #[test]
+    fn grouped_tiles_fit_mirrors_auto_col_tile_selection() {
+        // Auto BN=64 branch: total_cols < 96 * n_experts (96 * 64_535 = 6_195_360).
+        // ceil(64_000 / 64) + 64_535 = 65_535; ceil(64_001 / 64) + 64_535 = 65_536
+        // (whereas BN=128 would yield 65_036 and erroneously accept).
+        assert!(fits_k256_stride_bound(64_001));
+        assert!(grouped_tiles_fit(64_000, 64_535, 0));
+        assert!(!grouped_tiles_fit(64_001, 64_535, 0));
+
+        // Exact 96 * n_experts auto-selection threshold (37_448 * 96 = 3_595_008):
+        // -1 selects BN=64 -> 93_620 tiles (reject); exact selects BN=128 -> 65_534 (accept).
+        let threshold = 96 * 37_448;
+        assert!(fits_k256_stride_bound(threshold));
+        assert!(!grouped_tiles_fit(threshold - 1, 37_448, 0));
+        assert!(grouped_tiles_fit(threshold, 37_448, 0));
+
+        // Auto BN=128 branch: n_experts=1, total_cols >= 96.
+        let bn128_max = 65_534 * 128;
+        assert!(fits_k256_stride_bound(bn128_max + 1));
+        assert!(grouped_tiles_fit(bn128_max, 1, 0));
+        assert!(!grouped_tiles_fit(bn128_max + 1, 1, 0));
+
+        // Expert-count boundary and large i32::MAX overflow guard (96 * i32::MAX fits in i64).
+        assert!(grouped_tiles_fit(1, 65_534, 0));
+        assert!(!grouped_tiles_fit(1, 65_535, 0));
+        assert!(!grouped_tiles_fit(1, i32::MAX as usize, 0));
+    }
 }
