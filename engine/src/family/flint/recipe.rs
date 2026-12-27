@@ -85,6 +85,94 @@ fn decode_bool_array(
     header.decode_bool_array(ARCH, key, expected_len, read_array)
 }
 
+fn validate_moe_routing(header: &GgufHeader) -> Result<(), EngError> {
+    // Validate unbiased normalized sigmoid MoE routing semantics before serving.
+    if let Some(gating) = header.meta_u32(&format!("{ARCH}.expert_gating_func"))
+        && gating != 2
+    {
+        return Err(reject(format!(
+            "unsupported expert_gating_func {gating}; expected 2 (sigmoid)"
+        )));
+    }
+    match header.meta(&format!("{ARCH}.expert_weights_norm")) {
+        Some(MetaValue::Bool(true)) | Some(MetaValue::U32(1)) | None => {}
+        Some(MetaValue::Bool(false)) => {
+            return Err(reject(
+                "unsupported expert_weights_norm false; expected true (normalized top-k weights)",
+            ));
+        }
+        Some(MetaValue::U32(norm)) => {
+            return Err(reject(format!(
+                "unsupported expert_weights_norm {norm}; expected 1 (normalized top-k weights)"
+            )));
+        }
+        Some(other) => {
+            return Err(reject(format!(
+                "unsupported expert_weights_norm metadata type {other:?}; expected bool true or u32 1"
+            )));
+        }
+    }
+    if let Some(MetaValue::F32(scale)) = header.meta(&format!("{ARCH}.expert_weights_scale"))
+        && (scale - 1.0).abs() > 1e-6
+    {
+        return Err(reject(format!(
+            "unsupported expert_weights_scale {scale}; expected 1.0"
+        )));
+    }
+    Ok(())
+}
+
+fn collect_block_sinks(
+    header: &GgufHeader,
+    block_count: usize,
+    leading_dense: usize,
+    shared_ff: usize,
+) -> Result<Vec<bool>, EngError> {
+    let mut has_sinks = Vec::with_capacity(block_count);
+    for i in 0..block_count {
+        let stem = format!("blk.{i}");
+        if header.tensor(&format!("{stem}.attn_gate.weight")).is_some() {
+            return Err(reject(format!(
+                "{stem}.attn_gate.weight present; Flint path serves ungated attention"
+            )));
+        }
+        has_sinks.push(
+            header
+                .tensor(&format!("{stem}.attn_sinks.weight"))
+                .is_some(),
+        );
+        if i >= leading_dense {
+            if header.tensor(&format!("{stem}.exp_probs_b.bias")).is_some() {
+                return Err(reject(format!(
+                    "{stem}.exp_probs_b.bias present; expected unbiased sigmoid routing"
+                )));
+            }
+            if header
+                .tensor(&format!("{stem}.ffn_gate_inp_shexp.weight"))
+                .is_some()
+            {
+                return Err(reject(format!(
+                    "{stem}.ffn_gate_inp_shexp.weight present; expected ungated shared expert"
+                )));
+            }
+            let layer_shared = header
+                .tensor(&format!("{stem}.ffn_gate_shexp.weight"))
+                .is_some();
+            if layer_shared && shared_ff == 0 {
+                return Err(reject(format!(
+                    "{stem}.ffn_gate_shexp.weight present while expert_shared_feed_forward_length is 0"
+                )));
+            }
+            if !layer_shared {
+                return Err(reject(format!(
+                    "{stem}.ffn_gate_shexp.weight is missing; routed layers require shared expert tensors"
+                )));
+            }
+        }
+    }
+    Ok(has_sinks)
+}
+
 impl FlintGgufSpec {
     /// Parses from an already-opened [`GgufWeights`] without mapping tensor payloads.
     pub(crate) fn from_weights(weights: &GgufWeights) -> Result<Self, EngError> {
@@ -178,39 +266,7 @@ impl FlintGgufSpec {
         let expert_ff = meta_usize(header, "expert_feed_forward_length")?;
         let shared_ff = meta_usize_or(header, "expert_shared_feed_forward_length", 0);
 
-        // Validate unbiased normalized sigmoid MoE routing semantics before serving.
-        if let Some(gating) = header.meta_u32(&format!("{ARCH}.expert_gating_func"))
-            && gating != 2
-        {
-            return Err(reject(format!(
-                "unsupported expert_gating_func {gating}; expected 2 (sigmoid)"
-            )));
-        }
-        match header.meta(&format!("{ARCH}.expert_weights_norm")) {
-            Some(MetaValue::Bool(true)) | Some(MetaValue::U32(1)) | None => {}
-            Some(MetaValue::Bool(false)) => {
-                return Err(reject(
-                    "unsupported expert_weights_norm false; expected true (normalized top-k weights)",
-                ));
-            }
-            Some(MetaValue::U32(norm)) => {
-                return Err(reject(format!(
-                    "unsupported expert_weights_norm {norm}; expected 1 (normalized top-k weights)"
-                )));
-            }
-            Some(other) => {
-                return Err(reject(format!(
-                    "unsupported expert_weights_norm metadata type {other:?}; expected bool true or u32 1"
-                )));
-            }
-        }
-        if let Some(MetaValue::F32(scale)) = header.meta(&format!("{ARCH}.expert_weights_scale"))
-            && (scale - 1.0).abs() > 1e-6
-        {
-            return Err(reject(format!(
-                "unsupported expert_weights_scale {scale}; expected 1.0"
-            )));
-        }
+        validate_moe_routing(header)?;
 
         let is_swa = decode_bool_array(
             header,
@@ -233,48 +289,7 @@ impl FlintGgufSpec {
             meta_usize_or(header, "attention.sliding_window", 0)
         };
 
-        let mut has_sinks = Vec::with_capacity(block_count);
-        for i in 0..block_count {
-            let stem = format!("blk.{i}");
-            if header.tensor(&format!("{stem}.attn_gate.weight")).is_some() {
-                return Err(reject(format!(
-                    "{stem}.attn_gate.weight present; Flint path serves ungated attention"
-                )));
-            }
-            has_sinks.push(
-                header
-                    .tensor(&format!("{stem}.attn_sinks.weight"))
-                    .is_some(),
-            );
-            if i >= leading_dense {
-                if header.tensor(&format!("{stem}.exp_probs_b.bias")).is_some() {
-                    return Err(reject(format!(
-                        "{stem}.exp_probs_b.bias present; expected unbiased sigmoid routing"
-                    )));
-                }
-                if header
-                    .tensor(&format!("{stem}.ffn_gate_inp_shexp.weight"))
-                    .is_some()
-                {
-                    return Err(reject(format!(
-                        "{stem}.ffn_gate_inp_shexp.weight present; expected ungated shared expert"
-                    )));
-                }
-                let layer_shared = header
-                    .tensor(&format!("{stem}.ffn_gate_shexp.weight"))
-                    .is_some();
-                if layer_shared && shared_ff == 0 {
-                    return Err(reject(format!(
-                        "{stem}.ffn_gate_shexp.weight present while expert_shared_feed_forward_length is 0"
-                    )));
-                }
-                if !layer_shared {
-                    return Err(reject(format!(
-                        "{stem}.ffn_gate_shexp.weight is missing; routed layers require shared expert tensors"
-                    )));
-                }
-            }
-        }
+        let has_sinks = collect_block_sinks(header, block_count, leading_dense, shared_ff)?;
 
         Ok(Self {
             block_count,
