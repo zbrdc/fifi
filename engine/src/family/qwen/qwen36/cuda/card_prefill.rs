@@ -57,8 +57,11 @@ use super::{
 use crate::family::decode_step::mixer_geometry::MixerGeometry;
 use crate::{
     EngError,
+    family::AttentionKind,
+    family::decode_step::shapes::chunk_combine_shape,
     family::qwen::qwen36::host::MoeDims as HostMoeDims,
     kernels::cuda::peer_ring::{MAX_VALUES, RingMode},
+    kernels::cuda::resident::moe_combine::{CombineCall, CombineOut, SharedTerm},
     kernels::cuda::{
         DeviceBuffer, NativeWeight, plan_arena, prefill::attn_prefill::CPF_ATTN_PART_CAP,
     },
@@ -664,159 +667,161 @@ where
 }
 
 fn run_card_chunk_layer(
-    drive: &LayerDrive<'_, '_, '_, '_>,
+    d: &LayerDrive<'_, '_, '_, '_>,
     layer: usize,
-    kind: crate::family::AttentionKind,
+    kind: AttentionKind,
     ordinal: usize,
     mut timing: Option<&mut [RoutedTiming]>,
 ) -> Result<(), EngError> {
-    let LayerDrive {
-        stack,
-        chunk,
-        runs,
-        views,
-        launches,
-        status,
-        m,
-        hidden,
-    } = drive;
-    let (m, hidden) = (*m, *hidden);
-    let cards = stack.shards().len();
+    let cards = d.stack.shards().len();
     let stages = layer_stages(kind)?;
     for stage in stages {
         match stage {
             Stage::NormF => {
                 // The mixer output exchange precedes the norm that reads it.
-                exchange_slot(stack, views, status, ChunkSlot::Delta, m * hidden)?;
+                exchange_slot(d.stack, d.views, d.status, ChunkSlot::Delta, d.m * d.hidden)?;
                 for card in 0..cards {
-                    let ctx = layer_ctx(launches, chunk, status, card, layer, kind, ordinal)?;
-                    norm_f(&runs[card], &ctx)?;
+                    let ctx = layer_ctx(d.launches, d.chunk, d.status, card, layer, kind, ordinal)?;
+                    norm_f(&d.runs[card], &ctx)?;
                 }
             }
             Stage::Route => {
                 // Card 0 routes; the picks broadcast to every card.
                 {
-                    let ctx = layer_ctx(launches, chunk, status, 0, layer, kind, ordinal)?;
-                    chunk_route(&runs[0], &ctx)?;
+                    let ctx = layer_ctx(d.launches, d.chunk, d.status, 0, layer, kind, ordinal)?;
+                    chunk_route(&d.runs[0], &ctx)?;
                 }
                 for slot in [
                     ChunkSlot::TopkId,
                     ChunkSlot::TopkWeight,
                     ChunkSlot::SharedGate,
                 ] {
-                    let src = views[0].get(slot)?;
+                    let src = d.views[0].get(slot)?;
                     let outs: Vec<_> = (0..cards)
-                        .map(|card| views[card].get(slot))
+                        .map(|card| d.views[card].get(slot))
                         .collect::<Result<_, EngError>>()?;
                     let count = match slot {
                         ChunkSlot::TopkId | ChunkSlot::TopkWeight => {
-                            m * chunk.cards[0].model.moe_dims().top_k
+                            d.m * d.chunk.cards[0].model.moe_dims().top_k
                         }
-                        _ => m,
+                        _ => d.m,
                     };
                     // Consecutive broadcasts have one publisher, so the
                     // publisher's stream alone cannot prove the other cards
                     // consumed a parity slot before it is reused. Join every
                     // consumer here even when the eager path's optional
                     // broadcast synchronization is off.
-                    stack.broadcast_synchronized(0, src, &outs, status, count)?;
+                    d.stack
+                        .broadcast_synchronized(0, src, &outs, d.status, count)?;
                 }
             }
-            Stage::Moe => {
-                // The shared expert and the routed GEMMs per card, then
-                // the asymmetric combine and the Hidden exchange.
-                for card in 0..cards {
-                    let io = moe_io(&runs[card], &status[card], m)?;
-                    run_chunk_shared(&launches[card], &chunk.cards[card].moe[layer], &io)?;
-                    if let Some(timing) = timing.as_deref_mut() {
-                        run_chunk_routed_timed(
-                            &launches[card],
-                            &chunk.cards[card].moe[layer],
-                            &io,
-                            Some(&mut timing[card]),
-                        )?;
-                    } else {
-                        run_chunk_routed(&launches[card], &chunk.cards[card].moe[layer], &io)?;
-                    }
-                    if card == 0 {
-                        combine_chunk_moe(&launches[card], &io)?;
-                    } else {
-                        // The partial alone: combine into the dead Delta
-                        // row reading the permanent Zero row as residual.
-                        let zero = views[card].get(ChunkSlot::Zero)?;
-                        let delta = views[card].get(ChunkSlot::Delta)?;
-                        launches[card].ctx.moe_combine(
-                            launches[card].stream,
-                            crate::kernels::cuda::resident::moe_combine::CombineCall {
-                                shape: crate::family::decode_step::shapes::chunk_combine_shape(
-                                    &io.dims, m,
-                                ),
-                                res: zero,
-                                down: views[card].get(ChunkSlot::Down)?,
-                                weights: views[card].get(ChunkSlot::TopkWeight)?,
-                                shared: Some(
-                                    crate::kernels::cuda::resident::moe_combine::SharedTerm {
-                                        gate: views[card].get(ChunkSlot::SharedGate)?,
-                                        row: views[card].get(ChunkSlot::ShOut)?,
-                                    },
-                                ),
-                                out: crate::kernels::cuda::resident::moe_combine::CombineOut::To(
-                                    delta,
-                                ),
-                            },
-                        )?;
-                    }
-                }
-                // Card 0 publishes Hidden (residual + partial), the others
-                // Delta (partial alone): the sum is the correct new row.
-                let partials: Vec<_> = (0..cards)
-                    .map(|card| {
-                        views[card].get(if card == 0 {
-                            ChunkSlot::Hidden
-                        } else {
-                            ChunkSlot::Delta
-                        })
-                    })
-                    .collect::<Result<_, EngError>>()?;
-                let outs: Vec<_> = (0..cards)
-                    .map(|card| views[card].get(ChunkSlot::Hidden))
-                    .collect::<Result<_, EngError>>()?;
-                stack.exchange_sum(&partials, &outs, status, m * hidden, RingMode::F32)?;
-            }
-            other => {
-                // The card-local stages, driven on every card.
-                for card in 0..cards {
-                    let ctx = layer_ctx(launches, chunk, status, card, layer, kind, ordinal)?;
-                    match other {
-                        Stage::NormA => norm_a(&runs[card], &ctx)?,
-                        Stage::QuantA => quant_a(&runs[card], &ctx)?,
-                        Stage::DeltaProj => delta_proj(&runs[card], &ctx)?,
-                        Stage::Conv => delta_conv(&runs[card], &ctx)?,
-                        Stage::Scan => delta_scan(&runs[card], &ctx)?,
-                        Stage::QuantDOut => quant_d_out(&runs[card], &ctx)?,
-                        Stage::SsmOut => ssm_out(&runs[card], &ctx)?,
-                        Stage::AttnProj => attn_proj(&runs[card], &ctx)?,
-                        Stage::Prep => attn_prep(&runs[card], &ctx)?,
-                        Stage::Flash => flash_stage(drive, card, &ctx)?,
-                        Stage::QuantAOut => quant_a_out(&runs[card], &ctx)?,
-                        Stage::AttnOut => attn_out(&runs[card], &ctx)?,
-                        Stage::NormF | Stage::Route | Stage::Moe => unreachable!("handled above"),
-                        // Tiered-chunk MoE split stages: only the single-card
-                        // Q36_TIERED_CHUNK plan names them; a P2P plan never does.
-                        Stage::MoeStart
-                        | Stage::MoeShared
-                        | Stage::MoeStage
-                        | Stage::MoeScatter
-                        | Stage::MoeBankUp
-                        | Stage::MoeColdUp
-                        | Stage::MoeSwiglu
-                        | Stage::MoeGather
-                        | Stage::MoeBankDown
-                        | Stage::MoeColdDown
-                        | Stage::MoeCombine => unreachable!("tiered chunk stage"),
-                    }
-                }
-            }
+            Stage::Moe => run_card_chunk_moe(d, layer, timing.as_deref_mut())?,
+            other => run_card_chunk_local_stage(d, other, layer, kind, ordinal)?,
+        }
+    }
+    Ok(())
+}
+
+fn run_card_chunk_moe(
+    d: &LayerDrive<'_, '_, '_, '_>,
+    layer: usize,
+    mut timing: Option<&mut [RoutedTiming]>,
+) -> Result<(), EngError> {
+    let cards = d.stack.shards().len();
+    // The shared expert and the routed GEMMs per card, then
+    // the asymmetric combine and the Hidden exchange.
+    for card in 0..cards {
+        let io = moe_io(&d.runs[card], &d.status[card], d.m)?;
+        run_chunk_shared(&d.launches[card], &d.chunk.cards[card].moe[layer], &io)?;
+        if let Some(timing) = timing.as_deref_mut() {
+            run_chunk_routed_timed(
+                &d.launches[card],
+                &d.chunk.cards[card].moe[layer],
+                &io,
+                Some(&mut timing[card]),
+            )?;
+        } else {
+            run_chunk_routed(&d.launches[card], &d.chunk.cards[card].moe[layer], &io)?;
+        }
+        if card == 0 {
+            combine_chunk_moe(&d.launches[card], &io)?;
+        } else {
+            // The partial alone: combine into the dead Delta
+            // row reading the permanent Zero row as residual.
+            let zero = d.views[card].get(ChunkSlot::Zero)?;
+            let delta = d.views[card].get(ChunkSlot::Delta)?;
+            d.launches[card].ctx.moe_combine(
+                d.launches[card].stream,
+                CombineCall {
+                    shape: chunk_combine_shape(&io.dims, d.m),
+                    res: zero,
+                    down: d.views[card].get(ChunkSlot::Down)?,
+                    weights: d.views[card].get(ChunkSlot::TopkWeight)?,
+                    shared: Some(SharedTerm {
+                        gate: d.views[card].get(ChunkSlot::SharedGate)?,
+                        row: d.views[card].get(ChunkSlot::ShOut)?,
+                    }),
+                    out: CombineOut::To(delta),
+                },
+            )?;
+        }
+    }
+    // Card 0 publishes Hidden (residual + partial), the others
+    // Delta (partial alone): the sum is the correct new row.
+    let partials: Vec<_> = (0..cards)
+        .map(|card| {
+            d.views[card].get(if card == 0 {
+                ChunkSlot::Hidden
+            } else {
+                ChunkSlot::Delta
+            })
+        })
+        .collect::<Result<_, EngError>>()?;
+    let outs: Vec<_> = (0..cards)
+        .map(|card| d.views[card].get(ChunkSlot::Hidden))
+        .collect::<Result<_, EngError>>()?;
+    d.stack
+        .exchange_sum(&partials, &outs, d.status, d.m * d.hidden, RingMode::F32)?;
+    Ok(())
+}
+
+fn run_card_chunk_local_stage(
+    d: &LayerDrive<'_, '_, '_, '_>,
+    stage: Stage,
+    layer: usize,
+    kind: AttentionKind,
+    ordinal: usize,
+) -> Result<(), EngError> {
+    // The card-local stages, driven on every card.
+    for card in 0..d.stack.shards().len() {
+        let ctx = layer_ctx(d.launches, d.chunk, d.status, card, layer, kind, ordinal)?;
+        match stage {
+            Stage::NormA => norm_a(&d.runs[card], &ctx)?,
+            Stage::QuantA => quant_a(&d.runs[card], &ctx)?,
+            Stage::DeltaProj => delta_proj(&d.runs[card], &ctx)?,
+            Stage::Conv => delta_conv(&d.runs[card], &ctx)?,
+            Stage::Scan => delta_scan(&d.runs[card], &ctx)?,
+            Stage::QuantDOut => quant_d_out(&d.runs[card], &ctx)?,
+            Stage::SsmOut => ssm_out(&d.runs[card], &ctx)?,
+            Stage::AttnProj => attn_proj(&d.runs[card], &ctx)?,
+            Stage::Prep => attn_prep(&d.runs[card], &ctx)?,
+            Stage::Flash => flash_stage(d, card, &ctx)?,
+            Stage::QuantAOut => quant_a_out(&d.runs[card], &ctx)?,
+            Stage::AttnOut => attn_out(&d.runs[card], &ctx)?,
+            Stage::NormF | Stage::Route | Stage::Moe => unreachable!("handled above"),
+            // Tiered-chunk MoE split stages: only the single-card
+            // Q36_TIERED_CHUNK plan names them; a P2P plan never does.
+            Stage::MoeStart
+            | Stage::MoeShared
+            | Stage::MoeStage
+            | Stage::MoeScatter
+            | Stage::MoeBankUp
+            | Stage::MoeColdUp
+            | Stage::MoeSwiglu
+            | Stage::MoeGather
+            | Stage::MoeBankDown
+            | Stage::MoeColdDown
+            | Stage::MoeCombine => unreachable!("tiered chunk stage"),
         }
     }
     Ok(())
