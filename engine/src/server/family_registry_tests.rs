@@ -362,7 +362,15 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
     let preflight_kinds: Vec<(&str, family_registry::PreflightKind)> =
         family_registry::FAMILY_METADATA
             .iter()
-            .map(|e| (e.name, e.preflight))
+            .map(|e| {
+                assert_eq!(
+                    family_registry::preflight_kind(e.name),
+                    e.preflight,
+                    "preflight_kind({}) disagreed with FAMILY_METADATA",
+                    e.name
+                );
+                (e.name, e.preflight)
+            })
             .collect();
     assert_eq!(
         preflight_kinds,

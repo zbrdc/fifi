@@ -1,8 +1,8 @@
 //! Single declarative metadata table for all model families recognized by `fifisrv`.
 //!
-//! `server/config.rs`, `server/model_serve.rs`, and `server/run.rs` read family flags and
-//! capability bits from [`FAMILY_METADATA`] so adding or changing a family cannot silently
-//! drift across separate lists and matches.
+//! `server/config.rs`, `server/model_serve.rs`, `server/run.rs`, and `capability/preflight.rs`
+//! read family flags and capability bits from [`FAMILY_METADATA`] so adding or changing a family
+//! cannot silently drift across separate lists and matches.
 
 use crate::family::{
     QWEN_FAMILY, QWEN3_6_35B_A3B, QWEN3_8_27B_DENSE, flint,

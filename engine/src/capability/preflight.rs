@@ -371,7 +371,7 @@ fn dispatch_family_preflight(
                     checks,
                 );
             }
-            // A GGUF directory with no tokenizer files starts from the vocabulary in the weights.
+            // If tokenizer files are missing, read the vocabulary from the GGUF weights.
             gguf_tokenizer_check(ctx.inspection, &mut checks);
             checks.push(
                 match crate::family::gemma::gemma4::serve::check_checkpoint(ctx.model_dir) {
