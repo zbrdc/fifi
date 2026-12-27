@@ -86,7 +86,8 @@ impl<'a> View<'a> {
         (word >> ((col % per_word) as u32 * self.bits)) & ((1u32 << self.bits) - 1)
     }
 
-    /// `sum_c x[c] * (scale * q + bias)` for one row; `group_sums[g]` is the sum of `x` over group `g`.
+    /// `sum_c x[c] * (scale * q + bias)` for one row. `group_sums[g]` is the sum of `x` over
+    /// group `g`.
     fn dot_row(&self, row: usize, x: &[f32], group_sums: &[f32]) -> f32 {
         let groups = self.cols / self.group;
         let mut total = 0.0f64;

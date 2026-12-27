@@ -1,8 +1,8 @@
 //! The tensor inventory a GGUF family checks a checkpoint against.
 //!
-//! A family's spec generates the inventory of expected tensors; this module owns the
-//! check, so every family that uses it rejects a file for the same reasons, in the
-//! same order, with the same words.
+//! A family's spec generates the inventory of expected tensors. This module owns the check.
+//! Thus every family that uses the module rejects a file for the same reasons, in the same order,
+//! with the same words.
 
 use crate::{
     EngError,
@@ -17,8 +17,8 @@ pub struct Expected {
     pub dims: Vec<u64>,
 }
 
-/// A quantized role takes any type a kernel reads, so other quantizations and fine-tunes open;
-/// a float role takes only its own type.
+/// A quantized role takes any type a kernel reads, so other quantizations and fine-tunes open. A
+/// float role takes only its own type.
 fn type_accepted(published: GgufType, found: GgufType) -> bool {
     if published.is_tiled_block_quant() {
         found.is_tiled_block_quant()

@@ -86,8 +86,8 @@ fn check_source_origin(s: &Kv8DequantShape, origin: usize) -> Result<i32, EngErr
 }
 
 impl CudaContext {
-    /// Expands only the active prefix; source heads retain the full capacity stride.
-    /// No allocation, synchronization or host transfer occurs in this launch.
+    /// Expands only the active prefix. Source heads retain the full capacity stride. No allocation,
+    /// synchronization or host transfer occurs in this launch.
     pub(crate) fn kv8_dequant(
         &self,
         stream: &DeviceStream,

@@ -1,11 +1,10 @@
 //! Raw FFI to the in-house Ampere INT8 Tensor Core dense prefill quantized GEMM
 //! and universal Q8_1 quantizer in `native/prefill/gemm_q.cu` (`gemm_q.h`).
 //!
-//! Child module of `native/prefill.rs`, inheriting `allow(unsafe_code)`.
-//! Safety invariants:
+//! Child module of `native/prefill.rs`, inheriting `allow(unsafe_code)`. Safety invariants:
 //! - Every `RawRange` is proved inside its live allocation before reaching this module.
-//! - `check_quantize` and `check_dense` re-prove capacities, alignments, and disjointness
-//!   of written ranges (`y` for quantize; `dst` and `fixup` for dense) before any native call.
+//! - `check_quantize` and `check_dense` re-prove capacities, alignments, and disjointness of
+//!   written ranges (`y` for quantize, and `dst` and `fixup` for dense) before any native call.
 //! - Both launch entries only enqueue on `stream` and never allocate or synchronize.
 //! - No raw pointer or unsafe function leaves this module.
 

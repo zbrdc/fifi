@@ -41,9 +41,9 @@ fn fixture() -> Fixture {
     }
 }
 
-/// The host selection rule over the device's own scores: the top_k largest candidate bit
-/// patterns, value descending then ascending index, then sinks and window (the reference
-/// `deterministic_top_k` tie rule on identical inputs, so equality is exact).
+/// The host selection rule over the device's own scores: the top_k largest candidate bit patterns,
+/// value descending then ascending index, then sinks and window. On identical inputs, the selection
+/// rule is the reference `deterministic_top_k` tie rule, so equality is exact.
 fn host_selection(
     scores: &[f32],
     head: usize,

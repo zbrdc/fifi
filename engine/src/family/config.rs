@@ -281,9 +281,10 @@ impl FamilySpec {
         Ok(())
     }
 
-    /// A family that fixes no bit width takes affine bits and group size from the pack. The pack
-    /// is refused only for a combination the shared quantized matmul does not support, or one
-    /// whose projection widths do not split into whole groups and whole 32-bit words.
+    /// A family that fixes no bit width takes affine bits and group size from the pack. The family
+    /// refuses the pack only in two cases. In the first case, the shared quantized matmul does not
+    /// support the combination. In the second case, the projection widths do not split into whole
+    /// groups and whole 32-bit words.
     fn check_declared_quantization(&self, declared: QuantizationSpec) -> Result<(), EngError> {
         let combination = format!(
             "{:?} {} bits in groups of {}",

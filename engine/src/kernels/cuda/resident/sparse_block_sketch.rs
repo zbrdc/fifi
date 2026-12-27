@@ -1,6 +1,6 @@
 //! Safe launch wrappers for Level-2 Quest-style min/max block-summary sketches.
 //!
-//! All entries enqueue strictly on `stream` with zero allocations, zero copies, and zero syncs;
+//! All entries enqueue strictly on `stream` with zero allocations, zero copies, and zero syncs.
 //! `sparse_block_sketch_score` clears `block_scores` on `stream` before running the multi-query
 //! upper-bound softmax reduction.
 
@@ -52,7 +52,8 @@ pub(crate) fn score_split_partials_bytes(
 }
 
 /// Picks a split factor targeting up to 128 total CTAs while keeping at least 512 sub-blocks per
-/// split (and capping at 32 splits so per-CTA `Q*basis` recomputation never dominates).
+/// split. The function caps the split factor at 32 splits so per-CTA `Q*basis` recomputation
+/// never dominates.
 pub(crate) fn sketch_score_split_count(
     n_kv_head: usize,
     n_samples: usize,

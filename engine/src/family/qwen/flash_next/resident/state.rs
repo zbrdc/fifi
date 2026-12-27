@@ -260,9 +260,9 @@ fn fixed_bytes(layers: &[LayerState], ple_ring: &ExecutionTensor) -> Result<u64,
     Ok(total.total())
 }
 
-/// A committed `ResidentState` held by shared handles. Its arrays are immutable while shared.
-/// One growth permit charges all allocated bytes to the
-/// session budget and releases them when the snapshot drops.
+/// A committed `ResidentState` held by shared handles. Its arrays are immutable while shared. One
+/// growth permit charges all allocated bytes to the session budget and releases them on the drop of
+/// the snapshot.
 pub(crate) struct ResidentSnapshot {
     layers: Vec<LayerState>,
     ple_ring: ExecutionTensor,
@@ -597,7 +597,8 @@ impl ResidentSnapshot {
     }
 }
 
-/// Resident state of one sequence. It mirrors the host `ModelState`; the PLE ring is `[W, (PCK - 1) * ngram]`.
+/// Resident state of one sequence. It mirrors the host `ModelState`. The PLE ring is
+/// `[W, (PCK - 1) * ngram]`.
 pub(super) struct ResidentState {
     layers: Vec<LayerState>,
     ple_ring: ExecutionTensor,
@@ -764,9 +765,9 @@ impl ResidentState {
         self.commit_rows(1, layers, ple_ring, history, permit)
     }
 
-    /// Publishes a step of `rows` tokens after its `evaluate` and readbacks succeeded (plan
-    /// section 1, step 3). It keeps `permit` only if the total charge equals the stored QSA
-    /// bytes. Otherwise it returns `MemoryPlan`, drops `permit`, and changes nothing.
+    /// Publishes a step of `rows` tokens after its `evaluate` and readbacks succeeded (plan section
+    /// 1, step 3). It keeps `permit` only for a total charge that equals the stored QSA bytes.
+    /// Otherwise it returns `MemoryPlan`, drops `permit`, and changes nothing.
     pub(super) fn commit_rows(
         &mut self,
         rows: u32,

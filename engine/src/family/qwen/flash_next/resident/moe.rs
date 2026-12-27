@@ -2,7 +2,7 @@
 //!
 //! The router runs on the device. The host reads the probabilities once and selects the experts
 //! with `moe::select`. `step_paged` reads the selected expert slices into one page set of the pool
-//! and imports them in place with the gates, so each call synchronizes exactly once: the router
+//! and imports them in place with the gates. Thus each call synchronizes exactly once: the router
 //! readback. It returns the host selection and probabilities with its output, so that the test-only
 //! route recorder needs no extra readback.
 
@@ -149,13 +149,14 @@ fn shared(ctx: &mut Ctx<'_>, w: &RMoe, x: &ExecutionTensor) -> Result<ExecutionT
     ctx.kernels.binary(BinaryOp::Mul, &gs, &so)
 }
 
-/// Runs one resident MoE step on `x` `[1, H]` with the expert stacks in a page set of `slots` and
-/// returns `[1, H]` (moe.rs:156-190) with the host selection that chose the experts. It
+/// Runs one resident MoE step on `x` `[1, H]` with the expert stacks in a page set of `slots`. The
+/// function returns `[1, H]` (moe.rs:156-190) with the host selection that chose the experts. It
 /// synchronizes exactly once: the router readback.
 ///
-/// The router readback evaluates `x`. Every set that `slots` lent before is released right after
-/// it, so the caller must make every earlier MoE output that is not yet evaluated an ancestor of
-/// `x`, as consecutive layers are. The set of this call stays lent until the next release.
+/// The router readback evaluates `x`. Right after the readback, the function releases every set
+/// that `slots` lent before. Thus the caller must make every earlier MoE output that is not yet
+/// evaluated an ancestor of `x`, as consecutive layers are. The set of this call stays lent
+/// until the next release.
 pub(super) fn step_paged(
     ctx: &mut Ctx<'_>,
     ckpt: &StreamedCheckpoint,

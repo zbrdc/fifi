@@ -1,9 +1,9 @@
 //! Raw FFI to inference_cuda_sample_launch of native/resident/sample.cu.
 //!
-//! Safety invariants: RawRange::new proved each range in bounds; this module
-//! re-proves sizes, alignment, parameter ranges and the separation of the three
-//! outputs and the scratch row from the logits; the C entry repeats them.
-//! Launch-only, under the dispatch guard (decisions 0023 and 0024).
+//! Safety invariants: RawRange::new proved each range in bounds. This module re-proves sizes,
+//! alignment, parameter ranges and the separation of the three outputs and the scratch row from the
+//! logits. The C entry repeats them. Launch-only, under the dispatch guard (decisions 0023
+//! and 0024).
 
 use std::ffi::{c_int, c_void};
 use std::mem::offset_of;

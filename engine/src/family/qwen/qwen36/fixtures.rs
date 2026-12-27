@@ -17,7 +17,8 @@ pub(super) fn val(tag: u64, i: u64) -> f32 {
     (((hash32(tag, i) >> 7) % 17) as f32 - 8.0) / 8.0
 }
 
-/// The two little-endian bytes of a BF16 value. Panics when the value needs more than 8 mantissa bits.
+/// The two little-endian bytes of a BF16 value. Panics for a value that needs more than 8
+/// mantissa bits.
 pub(super) fn bf16(value: f32) -> [u8; 2] {
     let bits = value.to_bits();
     assert_eq!(bits & 0xFFFF, 0, "{value} is not exact in BF16");

@@ -1,12 +1,11 @@
 //! SenseNova Loop decode-step math, mirroring the vendor graph
 //! (`sensenova-loop.cpp`, `qwen35.cpp`, `delta-net-base.cpp`).
 //!
-//! One token per call. The GDN core keeps the vendor's transposed state
-//! layout (`mem[j * kd + i] = S[i][j]`), the attention layers carry a
-//! growing K/V cache, and mHC layers route two residual streams through
-//! Sinkhorn-normalized mixing matrices. Positions use text-mode MRoPE:
-//! every section shares one position, so the rotation is a partial YaRN
-//! rope over the first `rope.dims` dims of each head.
+//! One token per call. The GDN core keeps the vendor's transposed state layout
+//! (`mem[j * kd + i] = S[i][j]`). The attention layers carry a growing K/V cache. mHC layers route
+//! two residual streams through Sinkhorn-normalized mixing matrices. Positions use text-mode MRoPE:
+//! every section shares one position, so the rotation is a partial YaRN rope over the first
+//! `rope.dims` dims of each head.
 
 use crate::{
     EngError,
@@ -318,10 +317,9 @@ pub(crate) fn delta_core<W>(
     Ok(core)
 }
 
-/// One full-attention layer step with the packed `[query | gate]` q
-/// projection, partial YaRN rope over the leading rotary dims, GQA over
-/// the cached keys and values, and the sigmoid output gate. The token's
-/// own key and value join the cache before scoring.
+/// This is one full-attention layer step with the packed `[query | gate]` q projection and partial
+/// YaRN rope over the leading rotary dims. The step applies GQA over the cached keys and values
+/// and the sigmoid output gate. The token's own key and value join the cache before scoring.
 pub(crate) fn attn_step<P: Projector>(
     projector: &mut P,
     shape: &LoopShape,
@@ -393,9 +391,9 @@ pub(super) fn softmax_in_place(scores: &mut [f32]) {
     }
 }
 
-/// Partial YaRN rope over the leading `rope.dims` values, NEOX pairing
-/// `(i, i + dims/2)`. Fast pairs keep the original frequency; slow pairs
-/// stretch by the YaRN factor. The vendor context cancels the kernel's mscale.
+/// Partial YaRN rope over the leading `rope.dims` values, NEOX pairing `(i, i + dims/2)`. Fast
+/// pairs keep the original frequency. Slow pairs stretch by the YaRN factor. The vendor context
+/// cancels the kernel's mscale.
 pub(crate) fn apply_yarn(head: &mut [f32], rope: &RopePlan, pos: u32) {
     let dims = rope.dims;
     let half = dims / 2;

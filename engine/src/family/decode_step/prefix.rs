@@ -78,15 +78,16 @@ pub(crate) struct PendingPrefix {
     pub(crate) path: (CudaPrefillPath, PrefixIdentity),
     pub(crate) state: PendingPinned,
 }
-/// The numeric prefill path that built a saved entry: a state restores only under the path that
-/// built it, because a batched prefill matches one-token steps only within a tolerance. The key
-/// also binds the actual KV format before native restore validation; chunked prefill must add
-/// `Chunked(n)` and pass it here, exactly like the Flash-Next twin.
+/// This type is the numeric prefill path that built a saved entry. A state restores only under the
+/// path that built it, because a batched prefill matches one-token steps only within a tolerance.
+/// The key also binds the actual KV format before native restore validation. Chunked prefill must
+/// add `Chunked(n)` and pass it here, exactly like the Flash-Next twin.
 ///
-/// Neither this path nor `StateIdentity` covers the WEIGHT LAYOUT: an entry matches the device
-/// buffers it was exported from only while it lives in memory, inside one step's lifetime (one
-/// process, one loaded model, where the layout cannot change). Persisting an entry, or a store
-/// shared by several steps, must add the weight layout to what a restore checks.
+/// Neither this path nor `StateIdentity` covers the WEIGHT LAYOUT. The reason is that an entry
+/// matches the device buffers it was exported from only while it lives in memory. That lifetime is
+/// one step's, inside one process with one loaded model, and the layout cannot change in it.
+/// Persisting an entry, or a store shared by several steps, must add the weight layout to what a
+/// restore checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CudaPrefillPath {
     Steps(KvMode),

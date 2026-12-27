@@ -1,14 +1,14 @@
 //! The logit softcap of the Gemma 4 Humanizer head: one launch computing
 //! out = cap * tanh(x / cap) (the pinned model uses cap 30).
 //!
-//! [CudaContext::softcap] queues the kernel on a [DeviceStream] and returns when it
-//! is queued. It allocates nothing, copies nothing and never synchronizes.
+//! [CudaContext::softcap] queues the kernel on a [DeviceStream] and returns without waiting for the
+//! kernel. It allocates nothing, copies nothing and never synchronizes.
 //!
-//! Every refusal is a BadRequest and happens before any native call: the backend is
-//! usable, the cap is finite and above zero, n is a multiple of 32 in 32..=4194304,
-//! both ranges hold n floats at 4-byte alignment, and out overlaps no byte of x.
-//! [`CudaContext::softcap_in_place`] accepts any nonempty width up to the same
-//! maximum and preserves nonfinite inputs for the caller's validation.
+//! Every refusal is a BadRequest and happens before any native call. The function requires a usable
+//! backend, a cap that is finite and above zero, and n a multiple of 32 in 32..=4194304. The
+//! function requires that both ranges hold n floats at 4-byte alignment and that out overlaps no
+//! byte of x. [`CudaContext::softcap_in_place`] accepts any nonempty width up to the same maximum
+//! and preserves nonfinite inputs for the caller's validation.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{

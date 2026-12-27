@@ -8,17 +8,17 @@
 //! Optional: `Q36_PROMPT` (default `The capital of France is`), `Q36_GREEDY_TOKENS` (default 32),
 //! `Q36_THREADS` (default: all cores), `Q36_SOURCE_COMMIT` (default: `git rev-parse HEAD` of the checkout).
 //!
-//! Input identity: before any compute, the run hashes `config.json`, the index, `tokenizer.json`, and
-//! every shard, and compares size and SHA-256 with the pins of `engine/testdata/mac-phase0a.json`
-//! (included at compile time). A mismatch fails the run. `host-ref.json` records every file name, size,
-//! and SHA-256 and the source commit.
+//! Input identity: before any compute, the run hashes `config.json`, the index, `tokenizer.json`,
+//! and every shard. The run compares size and SHA-256 with the pins of
+//! `engine/testdata/mac-phase0a.json` (included at compile time). A mismatch fails the run.
+//! `host-ref.json` records every file name, size, and SHA-256 and the source commit.
 //!
 //! Limit of this evidence: the oracle, the unit tests, and a later resident decoder all follow one
 //! reading of the mlx-lm sources. A shared misreading passes all of them. Examples are the plain
-//! norm convention on the real values, the value-to-key head map, the per-head `[query, gate]` row
-//! order, the rotary pair layout at rotary 64, and the packed-slice offsets shared with the
-//! Flash-Next path. The external check is a one-time mlx-lm top-5 comparison, and it serves as a
-//! sanity check only.
+//! norm convention on the real values, the value-to-key head map, and the per-head `[query, gate]`
+//! row order. Further examples are the rotary pair layout at rotary 64 and the packed-slice offsets
+//! shared with the Flash-Next path. The external check is a one-time mlx-lm top-5 comparison,
+//! and it serves as a sanity check only.
 
 use std::{
     fs::File,

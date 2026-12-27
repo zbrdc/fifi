@@ -1,8 +1,8 @@
-//! Numerical qualification trace (Dan, 2026-12-05): one token sequence on the CPU serial
-//! path or on the CUDA path, writing per-position logits and per-visit state fingerprints so
-//! the comparator can place the earliest divergence between residency configurations. The
-//! sequence is the same file for every path, so token ids, positions, weights and numerical
-//! configuration are matched by construction. Test-only tooling.
+//! Numerical qualification trace (Dan, 2026-12-05): one token sequence on the CPU serial path or on
+//! the CUDA path. The trace writes per-position logits and per-visit state fingerprints so the
+//! comparator can place the earliest divergence between residency configurations. The sequence is
+//! the same file for every path, so token ids, positions, weights and numerical configuration are
+//! matched by construction. Test-only tooling.
 
 use super::CpuForward;
 use std::{env, fs, path::Path};

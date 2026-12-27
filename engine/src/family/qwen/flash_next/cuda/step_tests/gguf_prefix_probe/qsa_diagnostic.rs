@@ -139,7 +139,7 @@ fn projection_errors(
     assert_eq!(offset, actual.len());
 }
 
-/// Recompute raw projections with actual and host inputs; neither changes the live input/state.
+/// Recompute raw projections with actual and host inputs. Neither changes the live input/state.
 pub(super) fn before(step: &FlashStep<'_>, reference: &Reference, position: usize, layer: usize) {
     let x = step.slot(Slot::Mixed(Site::Attn)).unwrap();
     assert_eq!(reference.input.len(), step.geometry.hidden);
@@ -256,7 +256,7 @@ fn matched_history_step(
     (core, output, q8)
 }
 
-/// Independently project the captured host core without modifying the QSA cache.
+/// Independently project the captured host core without changing the QSA cache.
 fn host_core_projection(step: &FlashStep<'_>, core: &[f32]) -> serde_json::Value {
     use crate::family::{qwen::flash_next::cuda::step::project_q6_f32, step::rows::NativeRow};
     let name = layer_name(3, "self_attn.o_proj");

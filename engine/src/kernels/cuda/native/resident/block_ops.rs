@@ -3,9 +3,10 @@
 //!
 //! Safety invariants this module relies on:
 //! - RawRange::new proved each range in bounds. This module re-proves that each slot the call
-//!   uses holds the bytes the wrapper named and that no range the kernel writes shares a byte
-//!   with another slot. The C entry repeats the per-operation checks on the addresses.
-//! - Launch-only: a fault surfaces at the next synchronize; allocations stay valid until then
+//!   uses holds the bytes the wrapper named. The module also re-proves that no range the kernel
+//!   writes shares a byte with another slot. The C entry repeats the per-operation checks on
+//!   the addresses.
+//! - Launch-only: a fault surfaces at the next synchronize. Allocations stay valid until then
 //!   because inference_cuda_free synchronizes the device first.
 //! - Every call runs under the process dispatch guard on the owning thread. No raw pointer
 //!   leaves this module.

@@ -1,10 +1,10 @@
 //! Shared card-short lower-rung planner for routed-expert CUDA starts.
 //!
-//! When a card cannot carry the full resident checkpoint, [`decide_for`] asks the shared expert
-//! bank ladder ([`choose_tier`]) whether card + host (or card + disk page-cache streaming) can
-//! serve the tiered path, funding up to the target session count beside the banks without giving
-//! up more than [`crate::family::card_fit::SESSION_SLOT_GIVE_UP_PERCENT`]% of the single-session
-//! slots.
+//! For a card that cannot carry the full resident checkpoint, [`decide_for`] puts one question to
+//! the shared expert bank ladder ([`choose_tier`]). The question is whether card + host (or card +
+//! disk page-cache streaming) can serve the tiered path. The planner funds up to the target session
+//! count beside the banks without giving up more
+//! than [`crate::family::card_fit::SESSION_SLOT_GIVE_UP_PERCENT`]% of the single-session slots.
 
 use crate::family::expert_bank::bank_tier::{CardBudget, TierBudget, TierChoice, choose_tier};
 
@@ -16,8 +16,9 @@ const HOST_OVERHEAD_BYTES: u64 = crate::family::mem::HOST_HEADROOM_BYTES;
 /// while no session does.
 const TIERED_IDLE_PARTS: usize = 1;
 
-/// Device bytes a tiered start keeps beside its banks for `sessions` sessions: the planner sizes
-/// the slots against it and the bank attach leaves the exact same figure.
+/// The return value is the device bytes a tiered start keeps beside its banks for `sessions`
+/// sessions. The planner sizes the slots against this figure. The bank attach leaves the exact
+/// same figure.
 pub(crate) fn tiered_session_reserve(part_bytes: u64, sessions: usize) -> Option<u64> {
     crate::family::card_fit::session_reserve_bytes(part_bytes, sessions, TIERED_IDLE_PARTS)
 }
@@ -88,7 +89,7 @@ impl CardShort {
         )
     }
 
-    /// Startup announcement line once the banks exist.
+    /// Startup announcement line after the banks exist.
     pub(crate) fn line(&self, slots: usize, context: usize) -> String {
         let experts = if self.from_disk {
             format!(

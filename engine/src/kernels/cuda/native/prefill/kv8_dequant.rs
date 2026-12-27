@@ -1,7 +1,7 @@
-//! Raw KV8-prefix expansion launch. Raw ranges are live allocation slices; size,
-//! alignment and output/read disjointness are checked here and by the C entry.
-//! launch_on owns the stream dispatch guard, and allocation free drains queued work.
-//! Pointers and unsafe calls never leave this native child.
+//! Raw KV8-prefix expansion launch. Raw ranges are live allocation slices. Size, alignment
+//! and output/read disjointness are checked here and by the C entry. launch_on owns the stream
+//! dispatch guard, and allocation free drains queued work. Pointers and unsafe calls never leave
+//! this native child.
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 use std::ffi::{c_int, c_void};

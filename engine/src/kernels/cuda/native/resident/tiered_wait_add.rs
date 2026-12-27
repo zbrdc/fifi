@@ -10,13 +10,13 @@
 //! - Every range is a `RawRange`, which `RawRange::new` proved inside its live allocation.
 //! - Shape, sizes, alignment and disjointness are proved again here (`super::Span` for the
 //!   overlaps), so a bad call is refused with `invalid_argument` and never reaches the device. The
-//!   ranges the kernel writes (`resid`, `word`) share no byte with any other range; the read ranges
+//!   ranges the kernel writes (`resid`, `word`) share no byte with any other range. The read ranges
 //!   may alias one another.
 //! - The C struct is built in one `unsafe` block that cites those checks.
 //! - Every allocation stays valid until queued work finishes, because `inference_cuda_free`
-//!   synchronizes the whole device before `cudaFree`; the launch is asynchronous.
-//! - The extern declaration, the `repr(C)` mirror and every raw pointer stay private to this file;
-//!   nothing is re-exported.
+//!   synchronizes the whole device before `cudaFree`. The launch is asynchronous.
+//! - The extern declaration, the `repr(C)` mirror and every raw pointer stay private to this file.
+//!   The file re-exports nothing.
 
 use std::ffi::{c_int, c_void};
 use std::mem::offset_of;

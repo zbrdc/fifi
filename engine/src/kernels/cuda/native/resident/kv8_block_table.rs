@@ -3,10 +3,10 @@
 //! inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - Every launch entry is called only through `CudaContext::launch_on`, on the owning thread and
-//!   under the dispatch guard. Every entry is launch-only and never synchronizes.
+//! - Every launch entry is called only through `CudaContext::launch_on`, on the owning thread
+//!   and under the dispatch guard. Every entry is launch-only and never synchronizes.
 //! - Every `RawRange` is proved inside a live allocation. Extents, alignment and disjointness
-//!   (`super::Span`) are proved here before each call; the C entries repeat pointer, alignment
+//!   (`super::Span`) are proved here before each call. The C entries repeat pointer, alignment
 //!   and scalar checks before any launch.
 //! - Device row tables (`Kv8BtRowRaw`) are populated exclusively by the safe wrapper
 //!   (`resident::kv8_block_table`), which proves every referenced `block_table` and `StepParams`

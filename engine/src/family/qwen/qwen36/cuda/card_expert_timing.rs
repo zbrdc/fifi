@@ -79,7 +79,7 @@ impl Marks {
     }
 }
 
-/// Exactly three pairs per card; allocated outside the chunk's layer walk.
+/// Exactly three pairs per card. The caller allocates them outside the chunk's layer walk.
 pub(super) struct RoutedTiming {
     marks: [Marks; 3],
 }
@@ -145,7 +145,7 @@ impl RoutedTiming {
     }
 }
 
-/// Print no partial timing batch if any card has incomplete or invalid marks.
+/// Print no partial timing batch for incomplete or invalid marks on any card.
 pub(super) fn report(layers: &[(usize, Vec<RoutedTiming>)], rows: usize) -> Result<(), EngError> {
     let phases: Vec<Vec<[Phase; 3]>> = layers
         .iter()

@@ -3,7 +3,7 @@
 
 /// Parameter-free RMSNorm over each `hidden`-wide embedding row: `x / sqrt(mean(x^2) + eps)`.
 ///
-/// The model's embedding lookup returns raw rows; applying this before the trunk matches a
+/// The model's embedding lookup returns raw rows. Applying this before the trunk matches a
 /// reference `RMSNorm(with_scale = false)`. Rows are normalized in place without scaling weights.
 pub(crate) fn norm_embed_rows(rows: &mut [f32], hidden: usize, eps: f32) {
     if hidden == 0 {

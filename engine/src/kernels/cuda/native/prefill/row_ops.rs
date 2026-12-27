@@ -1,5 +1,5 @@
-//! Private FFI for shared F32 row operations. Checked live ranges and the explicit
-//! stream arrive through launch_on; C repeats shape, alignment and overlap checks.
+//! Private FFI for shared F32 row operations. Checked live ranges and the explicit stream arrive
+//! through launch_on. C repeats shape, alignment and overlap checks.
 
 // No serving start launches these since the Flint CUDA executor was removed; the staged Flint
 // GGUF frame and the kernel tests do.

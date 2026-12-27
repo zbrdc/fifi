@@ -23,7 +23,8 @@ fn already_built() -> EngError {
     )
 }
 
-/// Takes the one-engine process guard; released on drop unless committed after first leak.
+/// Takes the one-engine process guard. The drop releases the guard, except for a guard committed
+/// after the first leak.
 pub(in crate::family) struct BuildGuard {
     committed: bool,
 }

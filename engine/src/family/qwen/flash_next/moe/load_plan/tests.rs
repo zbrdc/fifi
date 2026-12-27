@@ -1,6 +1,7 @@
-//! The load plan from the real Flash-Next config and a header-walk report with the sizes the walk
-//! found on the 3.05 bpw pack (2026-11-04: 74,041 matrices, 51.37 GB of device bytes), and from
-//! the sparse pack's own headers when `FIFI_FLASH_NEXT_EXL3_PACK` names it.
+//! The load plan comes from the real Flash-Next config and a header-walk report. The report has the
+//! sizes the walk found on the 3.05 bpw pack (2026-11-04: 74,041 matrices, 51.37 GB of device
+//! bytes). For a `FIFI_FLASH_NEXT_EXL3_PACK` value that names the sparse pack, the load plan also
+//! comes from the sparse pack's own headers.
 
 use super::*;
 use crate::family::qwen::flash_next::load::model_shape;

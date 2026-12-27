@@ -154,8 +154,8 @@ fn exact_rows(flat: &[f32]) -> Vec<Vec<f64>> {
         .collect()
 }
 
-/// The rows the reference attends: decoded where a page stands, exact for the resident set
-/// and from `tail_start` on; `exact` gives one exact row pair per position.
+/// The rows the reference attends: decoded where a page stands, exact for the resident set and from
+/// `tail_start` on. `exact` gives one exact row pair per position.
 fn expected_rows(
     pages: &[(&DerivedPage, &DerivedPage)],
     resident: &[u64],

@@ -1,13 +1,12 @@
 //! One started engine: the operator's configured name and a runtime identity that is unique to
 //! this start (design: `doc/explanation/identity-contracts.md`, R2a).
 //!
-//! The configured id (`x-engine`) is the operator's name; it is reused across restarts and may
-//! exist in several processes, so it identifies no running engine. The instance id is minted
-//! once per started engine by the process that runs it and never repeats. A supervised child
-//! mints its own and reports it on its `/v1/engines` row, which the front's health poll reads.
-//! Neither id is a compatibility digest or a tenant boundary, and no admission, reuse or
-//! compatibility decision reads them. Everything a consumer can see is behind
-//! `FIFI_ENGINE_IDENTITY`, default off.
+//! The configured id (`x-engine`) is the operator's name. The id is reused across restarts and may
+//! exist in several processes, so it identifies no running engine. The instance id is minted once
+//! per started engine by the process that runs it and never repeats. A supervised child mints its
+//! own and reports it on its `/v1/engines` row, which the front's health poll reads. Neither id is
+//! a compatibility digest or a tenant boundary, and no admission, reuse or compatibility decision
+//! reads them. Everything a consumer can see is behind `FIFI_ENGINE_IDENTITY`, default off.
 
 use super::switch_table::switch_table;
 use serde::Serialize;
@@ -23,8 +22,8 @@ switch_table! {
     }
 }
 
-/// One started engine. `configured_id` is the operator's name; `instance_id` is unique to this
-/// start.
+/// One started engine. `configured_id` is the operator's name. `instance_id` is unique to
+/// this start.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct EngineInstance {
     pub(crate) configured_id: String,

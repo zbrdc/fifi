@@ -3,12 +3,12 @@
 //! MLX has no `conv1d` entry point here, and a convolution with `K` taps is `K` shifted slices.
 //! DeltaNet uses `CK - 1 = 3` past taps one row apart and one tap for the current row.
 //!
-//! The dtypes: `ring`, `taps`, and `last` stay F32, and `x` carries the
-//! activation dtype, so a BF16 chunk meets the F32 ring inside `seq` and the F32 taps inside every
-//! product. MLX promotes a mixed F32 and BF16 operand set to F32, which is numerically identical
-//! to casting `x` to F32 first: the convolution runs in F32 whatever the activation dtype, and
-//! the pre-activation and the new ring come back F32. The test
-//! `a_bf16_chunk_convolves_against_the_f32_ring_in_f32` pins the promotion and the values.
+//! The dtypes: `ring`, `taps`, and `last` stay F32, and `x` carries the activation dtype. Thus a
+//! BF16 chunk meets the F32 ring inside `seq` and the F32 taps inside every product. MLX promotes a
+//! mixed F32 and BF16 operand set to F32, which is numerically identical to casting `x` to F32
+//! first. The convolution thus runs in F32 whatever the activation dtype, and the pre-activation
+//! and the new ring come back F32. The test `a_bf16_chunk_convolves_against_the_f32_ring_in_f32`
+//! pins the promotion and the values.
 
 use crate::{
     EngError,
@@ -27,9 +27,9 @@ fn bad(message: &str) -> EngError {
 /// `last[c] * x[t][c] + sum over k of taps[c][k] * seq[c][t + k]`, where `seq` is the ring followed
 /// by `x` along time. `taps` is `[W, taps]` and `last` is `[W]`.
 ///
-/// `x` may hold the activation dtype while `ring`, `taps`, and `last` stay F32: the mixed
-/// `concatenate` and the mixed products promote to F32, so the outputs are F32 (see the module
-/// doc).
+/// `x` may hold the activation dtype while `ring`, `taps`, and `last` stay F32. The mixed
+/// `concatenate` and the mixed products promote to F32, so the outputs are F32 (see the
+/// module doc).
 ///
 /// Returns the pre-activation `[T, W]` and the new ring `[W, taps]`, which is the last `taps`
 /// columns of `seq`. The function builds lazy graphs only. A shape error returns `BadRequest`

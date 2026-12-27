@@ -278,9 +278,10 @@ pub(crate) fn serving_components_from_payloads(
     })
 }
 
-/// Cgroup-aware host budget from [`crate::family::mem::HostFacts`], less the bytes the other
-/// live fifisrv processes promised inside their load window: the figure a streamed host
-/// check takes, so it subtracts the promises the one admission check subtracts.
+/// The return value is the cgroup-aware host budget from [`crate::family::mem::HostFacts`],
+/// less the bytes the other live fifisrv processes promised inside their load window. A
+/// streamed host check takes this figure. Thus the budget subtracts the promises that the one
+/// admission check subtracts.
 pub(crate) fn host_available_bytes_for(
     label: &'static str,
     root_label: &'static str,
@@ -554,7 +555,8 @@ pub(crate) mod cuda {
         (held.host, held.device)
     }
 
-    /// Process-wide CUDA reservation ticket; ordinary `Drop` retains credit until proven cleanup.
+    /// This type is a process-wide CUDA reservation ticket. Ordinary `Drop` retains the credit
+    /// until cleanup is proven.
     #[derive(Debug)]
     pub(crate) struct CudaAdmission {
         plan: CudaPlan,

@@ -1,8 +1,8 @@
-//! Explicit-stream NVFP4 grouped launch facade. Setup allocates/uploads immutable
-//! descriptors separately; enqueue allocates/copies/frees nothing and never waits.
-//! `n` is expert/token pairs, not unique experts or weight output rows. Repeated
-//! consecutive descriptors are grouped by the existing kernel, including n=1.
-//! This approximate FP16-operand path still requires the prefill quality gate.
+//! Explicit-stream NVFP4 grouped launch facade. Setup allocates/uploads immutable descriptors
+//! separately. Enqueue allocates/copies/frees nothing and never waits. `n` is expert/token pairs,
+//! not unique experts or weight output rows. The existing kernel groups repeated consecutive
+//! descriptors, including n=1. This approximate FP16-operand path still requires the prefill
+//! quality gate.
 //!
 //! Each outstanding enqueue needs its own status slot. Completion must be checked
 //! before consuming output. An unchecked slot cannot be reused, and dropping one
@@ -29,7 +29,7 @@ pub(crate) struct Nvfp4WeightRange<'a> {
     shape: [usize; 2],
 }
 
-/// Private immutable descriptor tables; payload owners stay borrowed for its life.
+/// Private immutable descriptor tables. Payload owners stay borrowed for the life of the plan.
 pub(crate) struct Nvfp4GroupedPlan<'a> {
     weights: Vec<Nvfp4WeightRange<'a>>,
     packed: DeviceBuffer,
@@ -283,9 +283,9 @@ impl Nvfp4LaunchStatus<'_> {
         4
     }
 
-    /// Blocking completion outside enqueue. The event must be recorded on the
-    /// launch stream after this enqueue. A transport failure leaves pending set;
-    /// a checked numerical rejection returns BadRequest and invalidates output.
+    /// Blocking completion outside enqueue. The event must be recorded on the launch stream
+    /// after this enqueue. A transport failure leaves pending set. A checked numerical rejection
+    /// returns BadRequest and invalidates output.
     pub(crate) fn check(
         &mut self,
         stream: &DeviceStream,

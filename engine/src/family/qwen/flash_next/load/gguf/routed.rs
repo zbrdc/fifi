@@ -263,7 +263,7 @@ impl<'a> PersistentRouted<'a> {
         self.ledger = Some(std::sync::Arc::clone(ledger));
     }
 
-    /// Consumes the caller's GPU router output in rank order; the shared expert output and gate
+    /// Consumes the caller's GPU router output in rank order. The shared expert output and gate
     /// must already be queued on this stream. Returns the actual bank hit/miss plan.
     pub(in super::super::super) fn run(
         &mut self,
@@ -521,8 +521,9 @@ fn up_range<'a>(bufs: &'a Exl3MoeBufs<'a>, inter: usize) -> Result<DeviceRange<'
     )
 }
 
-/// Runs `gate`, `up`, and SwiGLU in one shared `glu_gate` launch when eligible, falling back
-/// to separate projections + `swiglu_rows` when gate/up encodings or stack layouts differ.
+/// Runs `gate`, `up`, and SwiGLU in one shared `glu_gate` launch for an eligible gate/up pair. The
+/// function falls back to separate projections + `swiglu_rows` for gate/up encodings or stack
+/// layouts that differ.
 fn launch_gate_up(
     owner: &PersistentRouted<'_>,
     gate: ExpertProjection<'_>,

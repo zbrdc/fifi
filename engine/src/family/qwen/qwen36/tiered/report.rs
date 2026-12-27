@@ -1,10 +1,9 @@
 //! The per-token counters of the tiered decode.
 //!
-//! One [`TokenReport`] aggregates what a decode token cost in the tier split: which
-//! routed experts their layer bank served, which the CPU served, how many serves fell
-//! through the page cache to the SSD, and the swaps the token boundary decided. The
-//! report is plain data for the caller's accounting; the tiered host fills it and the
-//! gate prints it.
+//! One [`TokenReport`] aggregates what a decode token cost in the tier split: which routed experts
+//! their layer bank served and which the CPU served. The report also aggregates how many serves
+//! fell through the page cache to the SSD and the swaps the token boundary decided. The report is
+//! plain data for the caller's accounting. The tiered host fills it and the gate prints it.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TokenReport {
@@ -18,8 +17,9 @@ pub struct TokenReport {
     /// Bank changes executed at the token boundary: warm-up fills plus swaps.
     pub swaps: u32,
     pub ssd_bytes: u64,
-    /// Router weight of every routed pick, in millionths (a weight of 0.25 adds 250,000): the weight mass the layer
-    /// outputs are built from. WHY: the CPU share of PICKS says little when the popular experts are the missed ones.
+    /// Router weight of every routed pick, in millionths (a weight of 0.25 adds 250,000): the
+    /// weight mass the layer outputs are built from. WHY: with the popular experts as the missed
+    /// ones, the CPU share of PICKS says little.
     pub routed_weight_ppm: u64,
     pub cpu_weight_ppm: u64,
     /// Router weight of the cold-staged picks, in millionths (the staging share of mass).

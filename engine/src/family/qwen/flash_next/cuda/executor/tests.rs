@@ -132,13 +132,12 @@ fn the_unarmed_defaults_stay_mainline() {
     );
 }
 
-/// The trait methods themselves, with the executor's captured switch state pinned UNARMED
-/// (`with_armed_for_tests(false)`) while the process-global switch stays armed from the
-/// worker tests: the call sites `resume_limits(self.armed)` and
-/// `resume_spacing(self.armed, ..)` are what stands between an armed worker's plan and an
-/// engine that saves nothing. Mutation line: make `prefix_limits` answer `RESUME_LIMITS`
-/// unconditionally and this test fails (the trait would report the two-entry armed store
-/// for an unarmed engine).
+/// This test calls the trait methods themselves. The test pins the executor's captured switch state
+/// UNARMED (`with_armed_for_tests(false)`), while the process-global switch stays armed from the
+/// worker tests. The call sites `resume_limits(self.armed)` and `resume_spacing(self.armed, ..)`
+/// are what stands between an armed worker's plan and an engine that saves nothing. Mutation line:
+/// make `prefix_limits` answer `RESUME_LIMITS` unconditionally and this test fails (the trait would
+/// report the two-entry armed store for an unarmed engine).
 #[test]
 fn the_trait_answers_mainline_with_the_executor_pinned_unarmed() {
     use crate::family::session::StoreLimits;

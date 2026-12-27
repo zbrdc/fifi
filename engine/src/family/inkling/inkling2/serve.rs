@@ -420,8 +420,9 @@ fn cuda_forward(
     ))
 }
 
-/// The prompt rows a CUDA prefill group reserves at the floor unless `FIFI_INKLING_CUDA_PREFILL_ROWS`
-/// sets them; the post-KV planner may automatically scale up to [`CUDA_PREFILL_ROWS_MAX`].
+/// A CUDA prefill group reserves these prompt rows at the floor without an explicit setting. The
+/// setting `FIFI_INKLING_CUDA_PREFILL_ROWS` sets the floor in place of these rows. The post-KV
+/// planner may automatically scale up to [`CUDA_PREFILL_ROWS_MAX`].
 pub(super) const CUDA_PREFILL_ROWS: usize = 512;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 const CUDA_PREFILL_ROWS_MAX: usize = 2048;

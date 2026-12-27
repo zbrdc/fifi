@@ -1,12 +1,12 @@
 //! The GELU-tanh gated activation of the Gemma 4 Humanizer feed-forward block:
 //! one launch computing out = 0.5*g*(1 + tanh(sqrt(2/pi)*(g + 0.044715 g^3)))*u.
 //!
-//! [CudaContext::gelu_ffn] queues the kernel on a [DeviceStream] and returns when it
-//! is queued. It allocates nothing, copies nothing and never synchronizes.
+//! [CudaContext::gelu_ffn] queues the kernel on a [DeviceStream] and returns without waiting for
+//! the kernel. It allocates nothing, copies nothing and never synchronizes.
 //!
-//! Every refusal is a BadRequest and happens before any native call: the backend is
-//! usable, m is in 1..=65535, n is a multiple of 32 in 32..=65536, the three ranges
-//! hold m*n floats at 4-byte alignment, and out overlaps neither gate nor up.
+//! Every refusal is a BadRequest and happens before any native call. The function requires a usable
+//! backend, m in 1..=65535, and n a multiple of 32 in 32..=65536. The function requires that the
+//! three ranges hold m*n floats at 4-byte alignment and that out overlaps neither gate nor up.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{
@@ -61,7 +61,7 @@ impl CudaContext {
         self.launch_on(stream, |stream_raw| gelu_ffn_q8_launch(stream_raw, &raw))
     }
 
-    /// Runs [`Self::gelu_ffn_q8`] when `call.fused` is true, or [`Self::gelu_ffn`] into
+    /// Runs [`Self::gelu_ffn_q8`] for a call with `call.fused` set, or [`Self::gelu_ffn`] into
     /// `call.mixed` followed by [`Self::quantize_q8_1`] into `call.q8` otherwise.
     pub(crate) fn gelu_ffn_quantized(
         &self,

@@ -5,10 +5,10 @@
 //!
 //! `sum_r p_r * x_r[i] = (sum_r p_r) * mu_v[i] + sum_c ((u_acc[c] + off_v[c] * pg_sum) * aux_v[c]) * inv8_v[c, i]`
 //!
-//! where `u_acc[c] = sum_r (p_r * gain_r) * u_v[r, c]` and `off_v[c] = 0.5 - 2^(b_v[c] - 1)`.
-//! This eliminates per-row `D x D` inverse transforms (`8192/33 = 248.2424x` fewer V-transform MACs
-//! at `D=256, R=8192`) while reading strictly `(packed_rows, inv8, aux)` — matching the CUDA
-//! code-domain kernel contract bit-for-bit in algebra and keeping `FIFI_KVQ_DERIVED_STATE`
+//! where `u_acc[c] = sum_r (p_r * gain_r) * u_v[r, c]` and `off_v[c] = 0.5 - 2^(b_v[c] - 1)`. This
+//! eliminates per-row `D x D` inverse transforms (`8192/33 = 248.2424x` fewer V-transform MACs at
+//! `D=256, R=8192`) while reading strictly `(packed_rows, inv8, aux)`. The reader matches the CUDA
+//! code-domain kernel contract bit-for-bit in algebra and keeps `FIFI_KVQ_DERIVED_STATE`
 //! independent of any full-precision `Table` copy.
 
 use super::{AttentionPartial, Partitions, Query, bad, dot, page_pair_ends};

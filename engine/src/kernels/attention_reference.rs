@@ -1,8 +1,8 @@
-//! The f64 oracle of the shared attention contract (mistral.rs study, item 3):
-//! exact SDPA with the API's geometry, the tolerance reference for every format
-//! cell. Portable pure Rust - it runs on every test build, and the native
-//! contract tests (the sink-drop guard, the 513 edge, the per-format tolerances)
-//! compare against it. No MLX/CUDA bit-identity claims anywhere.
+//! The f64 oracle of the shared attention contract (mistral.rs study, item 3) is exact SDPA with
+//! the API's geometry. The oracle is the tolerance reference for every format cell. It is
+//! portable pure Rust. It runs on every test build. The native contract tests (the sink-drop
+//! guard, the 513 edge, the per-format tolerances) compare against the oracle. No MLX/CUDA
+//! bit-identity claims anywhere.
 
 #[cfg(test)]
 pub(crate) mod oracle {

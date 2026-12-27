@@ -1,6 +1,5 @@
-//! The Qwen3.6 half of the layer table: the constructor from [`StepDims`] and the
-//! inventory. The table itself moved to [`crate::family::exl3::layer_table`]; its paths
-//! re-export from here.
+//! The Qwen3.6 half of the layer table: the constructor from [`StepDims`] and the inventory. The
+//! table itself moved to [`crate::family::exl3::layer_table`]. Its paths re-export from here.
 
 use super::dims::StepDims;
 use crate::{

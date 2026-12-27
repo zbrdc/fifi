@@ -1,12 +1,12 @@
 //! The resident Qwen3.6 CUDA decode step: the pure host planning, the state owner, the mixers, the
 //! MoE block and the token loop. Chunked prefill has its own plan beside the decode plan.
 //!
-//! `dims` holds the checked dimensions and the session options; `step_plan` derives the
-//! activation tensors of a decode step and their lifetimes; `state_layout` fixes the byte offsets
-//! and the element order of the persistent state and words (read its module doc for the layout,
-//! its transposes against llama.cpp and the export contract). No model number is written in this
-//! module: everything comes from the layout record (`HostShape`), the inventory roles and the
-//! kernel wrappers' own size functions.
+//! `dims` holds the checked dimensions and the session options. `step_plan` derives the activation
+//! tensors of a decode step and their lifetimes. `state_layout` fixes the byte offsets and the
+//! element order of the persistent state and words. Read its module doc for the layout, its
+//! transposes against llama.cpp and the export contract. No model number is written in this module:
+//! everything comes from the layout record (`HostShape`), the inventory roles and the kernel
+//! wrappers' own size functions.
 
 #[cfg(all(test, feature = "research-activation"))]
 mod activation_device_tests;

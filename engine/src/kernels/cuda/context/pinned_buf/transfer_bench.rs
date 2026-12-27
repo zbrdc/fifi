@@ -1,4 +1,4 @@
-//! Manual calibration of completed owned copies; not a model-throughput benchmark.
+//! Manual calibration of completed owned copies. This module is not a model-throughput benchmark.
 use std::time::Instant;
 
 use super::*;

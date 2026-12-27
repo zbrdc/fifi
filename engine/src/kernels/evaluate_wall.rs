@@ -1,4 +1,4 @@
-//! Bounded, thread-local qualification samples; never a GPU execution timer.
+//! Bounded, thread-local qualification samples, never a GPU execution timer.
 
 use std::{cell::RefCell, marker::PhantomData, rc::Rc};
 

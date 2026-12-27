@@ -15,9 +15,9 @@ pub(super) struct TokenIdentity {
     pub(super) id: u32,
 }
 
-/// A speculative set for the next layer of the same input token.
-/// Each occupied entry is one predicted id; the fixed array bounds the set without allocation.
-/// This record has no session identity and must not be consumed across steps or restores.
+/// A speculative set for the next layer of the same input token. Each occupied entry is one
+/// predicted id. The fixed array bounds the set without allocation. This record has no session
+/// identity and must not be consumed across steps or restores.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "Staging hints is a later slice.")
@@ -59,7 +59,7 @@ impl Default for Prefetch {
 }
 
 impl Prefetch {
-    /// Calls neither seam when disabled or after the final layer.
+    /// Calls neither seam with the dispatch disabled or after the final layer.
     pub(super) fn after_layer(
         &self,
         layer: usize,

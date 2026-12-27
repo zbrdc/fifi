@@ -1,4 +1,4 @@
-//! Test-only propagated residual intervention; rows record live values before any substitution.
+//! Test-only propagated residual intervention. Rows record live values before any substitution.
 use super::*;
 
 const END: usize = 5; // Includes the fixture's first divergent layer, not model geometry.

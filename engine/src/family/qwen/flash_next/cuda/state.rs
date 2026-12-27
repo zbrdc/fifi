@@ -26,7 +26,7 @@ const F32: usize = size_of::<f32>();
 
 /// Head size of the Gated DeltaNet scan (`GDN_SCAN_HEAD_DIM`).
 const GDN_HEAD_DIM: usize = 128;
-/// Conv taps of the resident conv kernel; its ring holds `GDN_CONV_KERNEL - 1` input rows.
+/// Conv taps of the resident conv kernel. The kernel's ring holds `GDN_CONV_KERNEL - 1` input rows.
 const GDN_CONV_KERNEL: usize = 4;
 
 pub(super) fn overflow() -> EngError {

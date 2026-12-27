@@ -1,6 +1,6 @@
 //! CPU sizing tests and RTX 3090 CUDA hardware tests for Walsh-Hadamard (`H_128` / `H_256`) KV
-//! transforms, asymmetric Int4G32 Fp16 round-trip, sink preservation, and real nibble-packed
-//! symmetric Int4G32 storage + direct split-K decode parity and bandwidth benchmarks.
+//! transforms, asymmetric Int4G32 Fp16 round-trip, and sink preservation. The tests also cover real
+//! nibble-packed symmetric Int4G32 storage + direct split-K decode parity and bandwidth benchmarks.
 
 use super::{
     AttnDecodeQ4Call, HADAMARD_SKIP_SEED, HadamardRowsCall, Kv4PackCall, KvAsym4Fp16Call,
@@ -118,11 +118,13 @@ fn kv4_packed_and_scale_byte_counts_pin_qwen36_and_inkling() {
 }
 
 /// Verifies on RTX 3090:
-/// 1. Exact involution `D H_d (H_d D x) == x` for BOTH `head_dim = 256` (Qwen3.6) and
-///    `head_dim = 128` (Inkling 2), for both `seed = 0` (`H_d`) and randomized `D*H_d`.
+/// 1. Exact involution `D H_d (H_d D x) == x` for BOTH `head_dim = 256` (Qwen3.6)
+///    and `head_dim = 128` (Inkling 2), for both `seed = 0` (`H_d`) and randomized `D*H_d`.
 /// 2. Exact gated-attention invariance: rotating `Q, K, V`, running ungated attention, then
-///    applying fused inverse `D*H_d * sigmoid(gate)` matches standard gated attention (`< 1e-4`).
-/// 3. `kv_int4_carrier_chunk` sink preservation (`pos < 4` uses `[-127..127]`, `pos >= 4` uses `[-7..7]`).
+///    applying fused inverse `D*H_d * sigmoid(gate)` matches standard gated attention
+///    (`< 1e-4`).
+/// 3. `kv_int4_carrier_chunk` sink preservation (`pos < 4` uses `[-127..127]`, `pos >= 4`
+///    uses `[-7..7]`).
 /// 4. `kv_asym4_fp16_chunk` on `[pos][kvh][D]` Fp16 layout matches host reference (`< 1e-3`).
 #[test]
 #[ignore = "requires CUDA device via fifi-gpu-run"]
@@ -755,9 +757,9 @@ fn kv4_packed_storage_decode_parity_and_bandwidth_bench() {
 
 /// P0 Objective C.9: verifies exact numerical parity between fused zero-extra-launch
 /// (`kv8_append_hadamard` + `attn_decode_q8_hadamard`) and unfused (4 extra FWHT launches/layer)
-/// `Int8G32 + D*H_D` across both `D=256 (G=8, Qwen3.6, multi-tile > 1024 keys)` and
-/// `D=128 (G=4)` geometries, then benchmarks baseline `Int8G32`, unfused `Int8G32 + D*H_256`,
-/// and fused `Int8G32 + D*H_256` on RTX 3090 across `1K..256K` tokens.
+/// `Int8G32 + D*H_D` across both `D=256 (G=8, Qwen3.6, multi-tile > 1024 keys)` and `D=128 (G=4)`
+/// geometries. The test then benchmarks baseline `Int8G32`, unfused `Int8G32 + D*H_256`, and fused
+/// `Int8G32 + D*H_256` on RTX 3090 across `1K..256K` tokens.
 #[test]
 #[ignore = "requires CUDA device via fifi-gpu-run"]
 fn kv8_hadamard_fused_vs_unfused_rtx3090_bench() {

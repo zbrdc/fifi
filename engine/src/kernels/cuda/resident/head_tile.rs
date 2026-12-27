@@ -1,6 +1,6 @@
-//! A checked, bit-exact grouped-to-tiled value-head permutation for one device row.
-//! Queues one kernel without allocating or synchronizing. Source and destination must be
-//! disjoint; invalid geometry and ranges are refused before a native call.
+//! A checked, bit-exact grouped-to-tiled value-head permutation for one device row. Queues one
+//! kernel without allocating or synchronizing. Source and destination must be disjoint. Invalid
+//! geometry and ranges are refused before a native call.
 use crate::EngError;
 use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,

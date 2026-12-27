@@ -3,16 +3,15 @@
 //! the allow(unsafe_code) of native.rs.
 //!
 //! Safety invariants this module relies on:
-//! - A device range is proved in bounds by RawRange::new before it gets here. This module
-//!   proves, again and on the sizes of the call, that out and x hold m*n floats each, are
-//!   4-byte aligned, and that out, which the kernel writes, shares no byte with x. The C
-//!   entry repeats these checks on the addresses.
-//! - The launch entry only queues work on the stream it is given and returns the launch
-//!   status; a fault in the kernel surfaces at the next synchronize.
-//! - The allocations stay valid until the queued launch finishes because
-//!   inference_cuda_free synchronizes the whole device before cudaFree.
-//! - Every call runs under the process dispatch guard and on the thread that owns the
-//!   context.
+//! - A device range is proved in bounds by RawRange::new before it gets here. This module proves,
+//!   again and on the sizes of the call, that out and x hold m*n floats each and are 4-byte
+//!   aligned. The module also proves again, on the sizes of the call, that out, which the kernel
+//!   writes, shares no byte with x. The C entry repeats these checks on the addresses.
+//! - The launch entry only queues work on the stream it is given and returns the launch status. A
+//!   fault in the kernel surfaces at the next synchronize.
+//! - The allocations stay valid until the queued launch finishes because inference_cuda_free
+//!   synchronizes the whole device before cudaFree.
+//! - Every call runs under the process dispatch guard and on the thread that owns the context.
 //! - No raw pointer and no unsafe function leaves this module.
 
 use std::ffi::{c_int, c_void};

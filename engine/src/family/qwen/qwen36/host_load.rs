@@ -139,10 +139,10 @@ fn invalid(message: &str) -> EngError {
     EngError::Checkpoint(format!("rope configuration: {message}"))
 }
 
-/// Reads the RoPE rotary dimension from the configuration and checks the fields that
-/// [`FamilySpec::check_config`] skips (TODO S7): the partial rotary factor must give a whole even
-/// dimension, `mrope_section` must cover half of it, and the rope type must be `default`.
-/// Text positions are equal in all three mrope axes, so interleaved mrope equals plain RoPE.
+/// Reads the RoPE rotary dimension from the configuration and checks the fields
+/// that [`FamilySpec::check_config`] skips (TODO S7). The partial rotary factor must give a whole
+/// even dimension. `mrope_section` must cover half of it. The rope type must be `default`. Text
+/// positions are equal in all three mrope axes, so interleaved mrope equals plain RoPE.
 pub(crate) fn rotary_dim(config: &[u8], head_dim: u32) -> Result<u32, EngError> {
     let root = serde_json::from_slice::<UniqueValue>(config)
         .map_err(|error| EngError::Checkpoint(format!("configuration JSON: {error}")))?

@@ -3,8 +3,8 @@
 //! Safety invariants:
 //! - Every `RawRange` is proved in-bounds by `RawRange::new`. Each launch wrapper re-checks exact
 //!   byte sizes, 4-byte alignment, and read/write disjointness via `Span::apart` before calling
-//!   into the native entry; the C++ entry repeats these checks on the raw addresses.
-//! - Launches only enqueue work on `stream`; allocations stay live until queued work drains
+//!   into the native entry. The C++ entry repeats these checks on the raw addresses.
+//! - Launches only enqueue work on `stream`. Allocations stay live until queued work drains
 //!   because `inference_cuda_free` synchronizes the device first.
 //! - No raw pointer and no unsafe function leaves this module.
 

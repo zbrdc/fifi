@@ -141,9 +141,9 @@ impl<'a> StatePlan<'a> {
 }
 
 impl GgufModel {
-    /// Uploads grouped convolution and per-head state weights; GGUF decay is already in
-    /// the negative-exponential form consumed by the scan and must not be transformed again.
-    /// This staged helper does not enable GGUF execution.
+    /// Uploads grouped convolution and per-head state weights. GGUF decay is already in the
+    /// negative-exponential form consumed by the scan and must not be transformed again. This
+    /// staged helper does not enable GGUF execution.
     pub(in super::super::super) fn upload_delta_state(
         &self,
         layer: usize,

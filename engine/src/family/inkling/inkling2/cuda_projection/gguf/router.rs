@@ -159,9 +159,9 @@ impl RouteScratch {
         ])
     }
 
-    /// The router logits and the selected ids of the routed layer that just completed. The
-    /// scratch holds the logits first and the ids right after them; the download of the layer's
-    /// output ordered the kernels that wrote both.
+    /// The router logits and the selected ids of the routed layer that just completed. The scratch
+    /// holds the logits first and the ids right after them. The download of the layer's output
+    /// ordered the kernels that wrote both.
     #[cfg(test)]
     fn read_back(&self, context: &CudaContext) -> Result<(Vec<f32>, Vec<u32>), EngError> {
         let picks = self.shape.top_k * size_of::<f32>();
@@ -353,9 +353,9 @@ impl GgufCuda {
         }
     }
 
-    /// The same read-back for a resident decode visit, whose MLP half is enqueue-only and
-    /// routes through the same scratch: the caller invokes this after the visit's completion
-    /// fence has synchronized its stream.
+    /// This is the same read-back for a resident decode visit. The MLP half of the visit is
+    /// enqueue-only and routes through the same scratch. The caller invokes this after the visit's
+    /// completion fence has synchronized its stream.
     #[cfg(test)]
     pub(in crate::family::inkling::inkling2) fn trace_resident_route(&self, layer: u32) {
         if let Some(work) = self.route_scratch.as_ref() {
@@ -389,7 +389,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Takes the last routed layer's `(layer, logits, ids)`; `None` while the read-back is off.
+/// Takes the last routed layer's `(layer, logits, ids)`. Returns `None` while the read-back is off.
 #[cfg(test)]
 pub(in crate::family::inkling::inkling2) fn take_device_route() -> Option<DeviceRoute> {
     DEVICE_ROUTE.with_borrow_mut(std::mem::take)

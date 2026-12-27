@@ -1,10 +1,10 @@
 //! Shared immutable dense-weight and attention-projection block descriptors and placement
 //! evaluation over existing [`LayerBlockTable`], [`BlockGranularity`], and [`Visit`] contracts.
 //!
-//! Phase 1 separates immutable block registration from physical memory ownership so existing
-//! resident allocations (`CudaWeights`, `ResourceCategory::DenseWeights`) are accounted once
-//! per unique physical block (across looped visits) without double counting or creating a second
-//! weight store or replacement controller.
+//! Phase 1 separates immutable block registration from physical memory ownership. Thus the existing
+//! resident allocations (`CudaWeights`, `ResourceCategory::DenseWeights`) are accounted once per
+//! unique physical block (across looped visits). Nothing is counted twice, and no second weight
+//! store or replacement controller is created.
 
 use std::collections::{BTreeMap, BTreeSet};
 

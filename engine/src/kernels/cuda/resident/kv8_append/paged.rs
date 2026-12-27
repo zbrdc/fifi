@@ -1,4 +1,4 @@
-//! Paged decode preflights both kernels before either can enqueue; the quantizer is unchanged.
+//! Paged decode preflights both kernels before either can enqueue. The quantizer is unchanged.
 use super::*;
 use crate::kernels::cuda::{
     native::resident::paged_position,

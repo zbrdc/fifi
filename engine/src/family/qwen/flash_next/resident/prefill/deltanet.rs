@@ -70,9 +70,9 @@ fn token(m: &mut MlxKernels, x: &ExecutionTensor, i: u32) -> Result<ExecutionTen
 ///
 /// Each step is the operation sequence of `step` in `resident/deltanet.rs`, on operands with a
 /// leading axis of size 1. It returns the readout of every token, `[T, VH, 1, VD]`, and the final
-/// state `[1, VH, KD, VD]`. At real dimensions each token drops about 9 MiB of state-sized
-/// tensors (the decayed state, the outer product, and the replaced state), which the retire list
-/// counts against its cap.
+/// state `[1, VH, KD, VD]`. At real dimensions each token drops about 9 MiB of state-sized tensors
+/// (the decayed state, the outer product, and the replaced state). The retire list counts these
+/// tensors against its cap.
 fn recurrence(
     m: &mut MlxKernels,
     rec: &ExecutionTensor,

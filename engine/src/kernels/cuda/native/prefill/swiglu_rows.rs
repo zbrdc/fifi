@@ -3,16 +3,17 @@
 //! `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that
-//!   owns the context and under the dispatch guard. It only enqueues and returns; the
-//!   stream is live for the call.
-//! - Both ranges are `RawRange`s, proved inside a live allocation by `raw_range`. Their sizes,
-//!   their 16-byte alignment and the disjointness of the written `act` extent from the read
-//!   `gu` extent (`super::Span`) are proved again here before the call; the C entry repeats
-//!   the pointer, alignment, shape and overlap checks on the addresses.
+//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns the
+//!   context and under the dispatch guard. It only enqueues and returns. The stream is live for
+//!   the call.
+//! - Both ranges are `RawRange`s, proved inside a live allocation by `raw_range`. This file proves
+//!   again the sizes and the 16-byte alignment of both ranges before the call. The file also
+//!   proves again the disjointness of the written `act` extent from the read `gu` extent
+//!   (`super::Span`) before the call. The C entry repeats the pointer, alignment, shape
+//!   and overlap checks on the addresses.
 //! - The C argument struct is built in one `unsafe` block that cites those checks.
-//! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes
-//!   the device before `cudaFree`.
+//! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
+//!   device before `cudaFree`.
 //! - The `extern` declaration, the `repr(C)` mirror and every raw pointer are private to this
 //!   file. Nothing is re-exported.
 

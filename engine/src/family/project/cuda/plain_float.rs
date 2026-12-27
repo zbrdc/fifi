@@ -1,10 +1,11 @@
 //! A dense role the file stores as F32, F16 or BF16, loaded as Q8_0 blocks.
 //!
-//! The decode matvec, the prefill GEMMs and the shard planner read the file's own quantized
-//! blocks of every dense role; a plain float matrix (the DeltaNet gates of an Unsloth dynamic
-//! file are F32) gets there by a host encode at load, the same Q8_0 form any Q8_0 file holds.
-//! The encode runs one run of whole rows at a time inside the upload's own chunking, so the
-//! source rows, their f32 values and the encoded rows exist together only for one chunk.
+//! The decode matvec, the prefill GEMMs and the shard planner read the file's own quantized blocks
+//! of every dense role. A plain float matrix (the DeltaNet gates of an Unsloth dynamic file are
+//! F32) reaches those readers by a host encode at load. The encode yields the same Q8_0 form any
+//! Q8_0 file holds. The encode runs one run of whole rows at a time inside the upload's own
+//! chunking. Thus the source rows, their f32 values and the encoded rows exist together only for
+//! one chunk.
 use super::{CudaWeight, LoadKnobs, SliceReader};
 use crate::{
     EngError,

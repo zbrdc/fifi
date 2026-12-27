@@ -250,8 +250,8 @@ impl GgufTextWeights {
         cuda.prefill_device_experts(&mut source, layer, operands, dtypes, caps, route_weight)
     }
 
-    /// Routes prompt rows on the device and runs their experts; `None` when the device does
-    /// not route this layer, before any device work.
+    /// Routes prompt rows on the device and runs their experts. Returns `None` for a layer that the
+    /// device does not route, before any device work.
     pub(in crate::family::inkling::inkling2) fn route_device_experts(
         &self,
         names: [&str; 2],

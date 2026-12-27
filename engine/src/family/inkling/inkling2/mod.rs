@@ -124,8 +124,8 @@ impl TextBackend {
         target_pointer_width = "64"
     ));
 
-    /// The backend of an unset choice: CUDA in a native-cuda Linux build, else the CPU on a
-    /// 64-bit build; `None` where neither serves.
+    /// The backend of an unset choice: CUDA in a native-cuda Linux build, else the CPU on a 64-bit
+    /// build. The function returns `None` where neither serves.
     fn default_backend() -> Option<Self> {
         if Self::NATIVE_CUDA_64 {
             Some(Self::Cuda)

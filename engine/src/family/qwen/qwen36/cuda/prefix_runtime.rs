@@ -44,7 +44,7 @@ impl QwenResidentStep<'_> {
         self.prefix_identity.clone()
     }
 
-    /// Import refills the report; freeze lookup facts afterward, before later saves replace it.
+    /// Import refills the report. Freeze lookup facts afterward, before later saves replace it.
     pub(crate) fn record_prefix_lookup(&mut self, prompt: &[u32], covered: usize) {
         self.prefill_report
             .observe_prefix_lookup(&self.prefix, prompt, covered);

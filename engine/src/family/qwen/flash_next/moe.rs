@@ -93,8 +93,8 @@ pub(crate) struct MoeWeights<'a, W> {
 }
 
 /// Selects the top `top_k` experts from router probabilities, highest first, the lowest index on
-/// ties, with gates renormalized over the selection when `shape.renorm` is set and over all
-/// probabilities otherwise. Selection stays on the host.
+/// ties. The function renormalizes the gates over the selection with `shape.renorm` set, and over
+/// all probabilities otherwise. Selection stays on the host.
 pub(crate) fn select(shape: &MoeShape, probs: &[f32]) -> Result<Vec<(u32, f32)>, EngError> {
     expect_len(probs, shape.experts, "moe probabilities")?;
     if probs.iter().any(|v| !v.is_finite()) {

@@ -10,7 +10,7 @@ use std::mem::{align_of, offset_of, size_of};
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, checked};
 
-/// Sentinel `sign_seed` skipping FWHT inside `kv4_pack_launch` when inputs are already rotated.
+/// Sentinel `sign_seed` that skips FWHT inside `kv4_pack_launch` for already rotated inputs.
 pub(in crate::kernels::cuda) const HADAMARD_SKIP_SEED: u64 = u64::MAX;
 
 #[repr(C)]

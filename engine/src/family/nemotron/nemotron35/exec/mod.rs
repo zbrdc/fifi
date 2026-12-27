@@ -41,9 +41,8 @@ pub struct PackedExpert {
     pub shape: [u32; 2],
 }
 
-/// One dense weight in its stored checkpoint form. M2 rule: the stored bytes
-/// stay stored on every path; only a backend without a stored-dtype kernel
-/// decodes, and it decodes exactly as before.
+/// One dense weight in its stored checkpoint form. M2 rule: the stored bytes stay stored on every
+/// path. Only a backend without a stored-dtype kernel decodes, and it decodes exactly as before.
 #[derive(Clone, Debug)]
 pub enum StoredWeight {
     F32(Tensor),
@@ -68,11 +67,11 @@ impl StoredWeight {
     }
 }
 
-/// The loader lane owns checkpoint reading and dequantization behind this interface.
-/// Supplies host-backed, finite F32 tensors with `[out, in]` projection storage.
-/// Dense names are exact checkpoint names, including `language_model.` prefixes.
-/// Implementations must reject unknown, MTP, vision, and audio names with `Checkpoint`.
-/// Scalars and convolution parameters use `dense`; experts are fetched only after routing.
+/// The loader lane owns checkpoint reading and dequantization behind this interface. Supplies
+/// host-backed, finite F32 tensors with `[out, in]` projection storage. Dense names are exact
+/// checkpoint names, including `language_model.` prefixes. Implementations must reject unknown,
+/// MTP, vision, and audio names with `Checkpoint`. Scalars and convolution parameters use `dense`.
+/// Experts are fetched only after routing.
 pub trait WeightSource {
     fn dense(&mut self, name: &str) -> Result<Tensor, EngError>;
 
@@ -116,7 +115,7 @@ pub trait WeightSource {
         ))
     }
 
-    /// Optional file-cache advice; it must not change placement or read dense weights.
+    /// Optional file-cache advice. It must not change placement or read dense weights.
     fn prefetch_routed_experts(&mut self, _layer: u32, _experts: &[u32]) -> Result<(), EngError> {
         Ok(())
     }

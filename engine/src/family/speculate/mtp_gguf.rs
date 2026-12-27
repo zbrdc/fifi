@@ -5,14 +5,14 @@
 //! checkpoints):
 //!
 //! 1. `eh = eh_proj * concat(RMSNorm(embed(token), enorm), RMSNorm(hidden, hnorm))`
-//! 2. One full-attention decoder block (`attn_norm`, Q/K/V/O with QK-norm, partial RoPE, and
-//!    optional interleaved Q-gate, plus `post_attention_norm` and SwiGLU `ffn_{gate,up,down}`) with
-//!    its own rollback-safe KV cache.
-//! 3. `logits = target_lm_head * RMSNorm(hidden_out, shared_head_norm)` -> greedy argmax +
-//!    softmax probability (`HeadStep`).
+//! 2. One full-attention decoder block (`attn_norm`, Q/K/V/O with QK-norm, partial RoPE,
+//!    and optional interleaved Q-gate, plus `post_attention_norm` and SwiGLU `ffn_{gate,up,down}`)
+//!    with its own rollback-safe KV cache.
+//! 3. `logits = target_lm_head * RMSNorm(hidden_out, shared_head_norm)` -> greedy argmax + softmax
+//!    probability (`HeadStep`).
 //!
 //! Weight matrices stay in their GGUF quantization (`Q4_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`, `F32`)
-//! and project through [`GgufProjector`], so any family on CPU, CUDA, or Mac/Metal can load an
+//! and project through [`GgufProjector`]. Thus any family on CPU, CUDA, or Mac/Metal can load an
 //! embedded GGUF MTP head without format-specific conversion.
 
 #![cfg_attr(

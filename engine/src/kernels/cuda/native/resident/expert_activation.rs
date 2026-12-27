@@ -3,12 +3,12 @@
 //! inherits the allow(unsafe_code) of native.rs.
 //!
 //! Safety invariants this module relies on (as row_scale.rs):
-//! - Ranges are proved in bounds by RawRange::new before they get here; this module
-//!   re-proves sizes, 4-byte alignment and write disjointness. The C entry
-//!   repeats the checks on the addresses.
-//! - Launch-only: work queues on the given stream; a fault surfaces at the next
-//!   synchronize. Allocations stay valid because inference_cuda_free synchronizes
-//!   the whole device before cudaFree.
+//! - Ranges are proved in bounds by RawRange::new before they get here. This module
+//!   re-proves sizes, 4-byte alignment and write disjointness. The C entry repeats the
+//!   checks on the addresses.
+//! - Launch-only: work queues on the given stream. A fault surfaces at the next synchronize.
+//!   Allocations stay valid because inference_cuda_free synchronizes the whole device
+//!   before cudaFree.
 //! - Every call runs under the process dispatch guard and on the context-owning thread.
 //! - No raw pointer and no unsafe function leaves this module.
 

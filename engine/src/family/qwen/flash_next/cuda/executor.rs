@@ -223,8 +223,8 @@ impl<S: ResumesState> FlashCudaExecutor<S> {
         Self::open_with_disk(driver, rules, identity, None)
     }
 
-    /// Builds the shared [`SerialDecode`] executor and attaches an opt-in `step-state-v2` disk
-    /// tier when `kv_cache` (or `FIFI_KV_CACHE=1` / `FIFI_KV_CACHE_DIR`) and prefix resume are on.
+    /// Builds the shared [`SerialDecode`] executor. With `kv_cache` (or `FIFI_KV_CACHE=1` /
+    /// `FIFI_KV_CACHE_DIR`) and prefix resume on, attaches an opt-in `step-state-v2` disk tier.
     pub(in super::super) fn open_with_disk(
         driver: S,
         rules: CudaRules,

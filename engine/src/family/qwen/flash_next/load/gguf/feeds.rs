@@ -1,10 +1,11 @@
-//! The host feeds of a token from a Flash-Next GGUF: the embedding row (decoded from the
-//! quantized table) and the PLE block (the norms, the convolution, the two projections and the
-//! n-gram rows), assembled into the same feed the EXL3 pack uses.
+//! The host feeds of a token from a Flash-Next GGUF are the embedding row (decoded from the
+//! quantized table) and the PLE block. The PLE block holds the norms, the convolution, the
+//! two projections and the n-gram rows. The module assembles both into the same feed the EXL3
+//! pack uses.
 //!
 //! The PLE projections run on the host as F32 matvecs over the decoded matrices (131 MB for the
-//! two), as the EXL3 feed does by default. The norms are stored as `1 + w` in the file and the
-//! step applies the 1 itself, so they are returned to `w` on read.
+//! two). The EXL3 feed does the same by default. The norms are stored as `1 + w` in the file
+//! and the step applies the 1 itself, so they are returned to `w` on read.
 
 use super::{
     GgufModel,

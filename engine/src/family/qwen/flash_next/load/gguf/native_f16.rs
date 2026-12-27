@@ -120,7 +120,7 @@ fn layout(
     })
 }
 
-/// Check every rank and construct all spans before launching any GEMM. `input_per_slot` reads
+/// Check every rank and construct all spans before any GEMM runs. `input_per_slot` reads
 /// `[used][k]` activations (the down projection) instead of one shared row (gate and up).
 pub(in super::super::super) fn plan<'a>(
     projection: &ExpertProjection<'a>,

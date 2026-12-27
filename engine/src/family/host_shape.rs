@@ -1,7 +1,7 @@
-//! The checked dimensions of a model that mixes gated-DeltaNet and full-attention layers, read
-//! from a [`FamilySpec`]: hidden width, vocabulary, the attention kind of every layer, the
-//! DeltaNet, attention and mixture-of-experts sizes. Pure host arithmetic, shared by the host
-//! reference forward, the card step plans and the settings.
+//! The checked dimensions of a model that mixes gated-DeltaNet and full-attention layers, read from
+//! a [`FamilySpec`]. The dimensions are the hidden width, the vocabulary, the attention kind of
+//! every layer, and the DeltaNet, attention and mixture-of-experts sizes. Pure host arithmetic,
+//! shared by the host reference forward, the card step plans and the settings.
 
 use crate::EngError;
 use crate::family::spec::{AttentionKind, FamilySpec, Router};

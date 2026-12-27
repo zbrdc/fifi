@@ -2039,7 +2039,7 @@ fn two_real_expert_slots_match_host() {
     assert!(norm > 0.0 && combined_l2 <= 0.05);
 }
 
-/// The token loop and unquantized operators stay on the host; this is not a serving test.
+/// The token loop and unquantized operators stay on the host. This is not a serving test.
 #[test]
 #[ignore = "requires the complete pinned GGUF and an admitted CUDA device"]
 fn checkpoint_greedy_rows_with_cuda_projections() {
@@ -2134,7 +2134,7 @@ fn checkpoint_greedy_rows_with_cuda_projections() {
     }
 }
 
-/// Records or compares first-token per-layer residuals; diagnostic, not parity qualification.
+/// Records or compares first-token per-layer residuals. Diagnostic, not parity qualification.
 #[test]
 #[ignore = "requires the pinned GGUF and optionally an admitted CUDA device"]
 fn checkpoint_first_token_layer_trace() {

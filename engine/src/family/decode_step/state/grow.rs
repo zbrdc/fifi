@@ -1,10 +1,11 @@
 //! A state that holds the same sequence in a larger cache.
 //!
 //! A session starts with the cells its prompt needs and grows as it decodes. The planes are one
-//! allocation with a stride per layer, so more cells mean a new allocation: the new state is
-//! built at the larger size and the device copies the committed prefix of every layer, plane and
-//! head, and the DeltaNet state, from the old planes into the new ones on the owning stream. The
-//! old state is released when the caller replaces it, after the copies, which the free orders.
+//! allocation with a stride per layer, so more cells mean a new allocation. This module builds the
+//! new state at the larger size. The device copies the committed prefix of every layer, plane
+//! and head, and the DeltaNet state, from the old planes into the new ones. The copies run on the
+//! owning stream. The caller replaces the old state and so releases it. The release comes after the
+//! copies, which the free orders.
 
 use super::{ResidentState, export::IMPORT_REWRITES_WORDS};
 use crate::family::graph_state::book::Health;

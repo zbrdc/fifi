@@ -1,8 +1,7 @@
 //! The Inkling quality leg: teacher-forced scoring of a fixed token stream on one GGUF file,
-//! through the CUDA forward the server runs. Each window's prompt goes in the served prompt
-//! chunks (`FIFI_INKLING_CUDA_PREFILL_ROWS`, 512 when unset) and each scored position is a decode
-//! token, so the process's switches select the arm. The sidecars are those of
-//! `family::teacher_forced`.
+//! through the CUDA forward the server runs. Each window's prompt goes in the served prompt chunks
+//! (`FIFI_INKLING_CUDA_PREFILL_ROWS`, 512 by default) and each scored position is a decode token.
+//! Thus the process's switches select the arm. The sidecars are those of `family::teacher_forced`.
 
 use super::CpuForward;
 use crate::family::{

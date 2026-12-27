@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// Report payload sizes only. Allocator/context overhead, host allocations, transient staging,
-/// and a safety margin must still be admitted; this does not initialize a CUDA device.
+/// and a safety margin must still be admitted. The test does not initialize a CUDA device.
 #[test]
 #[ignore = "requires the verified pinned GGUF checkpoint"]
 fn pinned_full_staged_payload_report() {

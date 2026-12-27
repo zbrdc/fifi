@@ -1,10 +1,10 @@
 //! Lossless certified quantized greedy head screening on an explicit [`DeviceStream`].
 //!
-//! [`CudaContext::cert_head_screen`] screens every vocabulary row at `int8` weight bandwidth
-//! using precomputed per-row `f64` quantization residual bounds (`err_l2`, `err_linf`), computes
-//! sound `[lower, upper]` logit intervals and the global maximum lower bound in `f64`, and
-//! compacts all rows with `upper >= best_lb` into `cand_ids` while recording the full surviving
-//! count in `cand_count`.
+//! [`CudaContext::cert_head_screen`] screens every vocabulary row at `int8` weight bandwidth using
+//! precomputed per-row `f64` quantization residual bounds (`err_l2`, `err_linf`). The function
+//! computes sound `[lower, upper]` logit intervals and the global maximum lower bound in `f64`. The
+//! function compacts all rows with `upper >= best_lb` into `cand_ids` while recording the full
+//! surviving count in `cand_count`.
 //!
 //! Launch-only: allocates nothing, copies nothing, and never synchronizes. Every refusal is a
 //! `BadRequest` raised before any native call.
@@ -127,11 +127,13 @@ pub(crate) struct CertHeadScreenCall<'b> {
     pub(crate) x: DeviceRange<'b>,
     /// Scratch storing `[lower[v], upper[v]]` per row, `[vocab * 2]` `f64`, 8-byte aligned (written).
     pub(crate) bounds_out: DeviceRange<'b>,
-    /// Device screening state (`STATE_BYTES` bytes), 8-byte aligned (written; initialized on device).
+    /// Device screening state (`STATE_BYTES` bytes), 8-byte aligned (written and initialized on
+    /// the device).
     pub(crate) state: DeviceRange<'b>,
     /// Compacted surviving vocabulary ids, `[max_candidates]` `u32`, 4-byte aligned (written).
     pub(crate) cand_ids: DeviceRange<'b>,
-    /// Total surviving candidate count (even if `> max_candidates`), `[1]` `u32`, 4-byte aligned (written).
+    /// Total surviving candidate count (even a count `> max_candidates`), `[1]` `u32`, 4-byte
+    /// aligned (written).
     pub(crate) cand_count: DeviceRange<'b>,
     pub(crate) vocab: usize,
     pub(crate) hidden: usize,

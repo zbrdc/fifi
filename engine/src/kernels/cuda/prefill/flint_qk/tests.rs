@@ -188,10 +188,10 @@ fn analytic_norm_rope_and_read_only_gamma_alias() {
     );
 }
 
-/// A tall launch (more than eight rows) shares each row's angle across its heads and runs the
-/// norm one vector per lane; the rows it writes are the bits a run of narrow launches writes. The
-/// cases put a non-finite value in Q, in K and in a gamma so the zeroed outputs and the latched
-/// flag are compared as well.
+/// A tall launch (more than eight rows) shares each row's angle across its heads and runs the norm
+/// one vector per lane. The rows a tall launch writes are the bits that a run of narrow launches
+/// writes. The cases put a non-finite value in Q, in K and in a gamma. Thus the test compares the
+/// zeroed outputs and the latched flag as well.
 #[test]
 fn a_tall_launch_writes_the_bits_of_narrow_launches() {
     if !testkit::device_present("D128 Q/K tall rope") {

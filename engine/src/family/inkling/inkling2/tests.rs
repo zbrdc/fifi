@@ -512,12 +512,12 @@ mod cuda_restart_tests {
         drop(engine2.shutdown());
     }
 
-    /// Live multi-length NVMe restore cost-gate sweep on Inkling 2 CUDA
-    /// (`Inkling-2-Mini-UD-IQ1_M.gguf`) across short (`1,088` cached / `1,184` prompt), medium
-    /// (`3,072` cached / `3,168` prompt), and long (`6,144` cached / `6,240` prompt) prefixes:
-    /// records both uncalibrated cold-boot behavior and calibrated predicted vs. actual
-    /// `T_restore`, `T_delta_prefill`, and `T_cold_prefill` alongside gate vs. ground-truth
-    /// decisions.
+    /// Live multi-length NVMe restore cost-gate sweep on Inkling 2 CUDA with the
+    /// `Inkling-2-Mini-UD-IQ1_M.gguf` checkpoint. The sweep covers short (`1,088` cached / `1,184`
+    /// prompt), medium (`3,072` cached / `3,168` prompt), and long (`6,144` cached / `6,240`
+    /// prompt) prefixes. The sweep records both uncalibrated cold-boot behavior and calibrated
+    /// predicted vs. actual `T_restore`, `T_delta_prefill`, and `T_cold_prefill`, alongside gate
+    /// vs. ground-truth decisions.
     #[test]
     #[ignore = "needs INKLING_GGUF, INKLING_TOKENIZER_DIR, and a CUDA device; run with --ignored"]
     fn inkling_measure_nvme_cost_gate_short_medium_long() {
@@ -820,12 +820,12 @@ mod cuda_restart_tests {
         }
     }
 
-    /// Inkling2 CUDA Honeycomb hardware qualification gate on RTX 3090 + Samsung 990 PRO:
+    /// Inkling2 CUDA Honeycomb hardware qualification gate on RTX 3090 + Samsung 990 PRO. The gate
     /// verifies GPU-direct mixed-visit Honeycomb (`Global` 128-tok NVMe blocks + `LocalWindow`
-    /// modular ring + `ConvOnly`) with `ProgressiveGlobalKv` contraction/growth, exact greedy
-    /// continuation parity (both prefill-after-restore and direct CUDA-graph resident-token
-    /// decode-after-restore), multi-session fork isolation, `FIFI_INKLING_CUDA_DEVICE_ONLY_KV=1`
-    /// compatibility, and SHA-256 NVMe corruption recovery.
+    /// modular ring + `ConvOnly`) with `ProgressiveGlobalKv` contraction/growth. The gate verifies
+    /// exact greedy continuation parity (both prefill-after-restore and direct CUDA-graph
+    /// resident-token decode-after-restore) and multi-session fork isolation. The gate verifies
+    /// `FIFI_INKLING_CUDA_DEVICE_ONLY_KV=1` compatibility and SHA-256 NVMe corruption recovery.
     #[test]
     #[ignore = "requires CUDA RTX 3090 and local Inkling2 GGUF checkpoint (INKLING_GGUF)"]
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]

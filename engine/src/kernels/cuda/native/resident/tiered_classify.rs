@@ -5,18 +5,19 @@
 //! Original code.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns the
-//!   context and under the dispatch guard.
+//! - The launch entry is called only through `CudaContext::launch_on`, on the thread
+//!   that owns the context and under the dispatch guard.
 //! - Every range is a `RawRange`, which `RawRange::new` proved inside its live allocation.
 //! - Shape, sizes, alignment and disjointness are proved again here (`super::Span` for the
-//!   overlaps), so a bad call is refused with `invalid_argument` and never reaches the device. The
-//!   ranges the kernel writes (`slot_ids_out`, `weights_out`, `log_out`, `ctrl`, `word`, `mbox_req`,
-//!   `mbox_row`) share no byte with any other range; the four inputs may alias one another.
+//!   overlaps), so a bad call is refused with `invalid_argument` and never reaches the
+//!   device. The ranges the kernel writes (`slot_ids_out`, `weights_out`, `log_out`, `ctrl`,
+//!   `word`, `mbox_req`, `mbox_row`) share no byte with any other range. The four inputs may
+//!   alias one another.
 //! - The C struct is built in one `unsafe` block that cites those checks.
 //! - Every allocation stays valid until queued work finishes, because `inference_cuda_free`
-//!   synchronizes the whole device before `cudaFree`; the launch is asynchronous.
-//! - The extern declaration, the `repr(C)` mirror and every raw pointer stay private to this file;
-//!   nothing is re-exported.
+//!   synchronizes the whole device before `cudaFree`. The launch is asynchronous.
+//! - The extern declaration, the `repr(C)` mirror and every raw pointer stay private to this
+//!   file. The file re-exports nothing.
 
 use std::ffi::{c_int, c_void};
 use std::mem::offset_of;

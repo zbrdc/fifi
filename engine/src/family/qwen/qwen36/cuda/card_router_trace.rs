@@ -1,12 +1,11 @@
 //! Opt-in first-fault diagnostics for the pair's eager one-row router.
 //!
-//! `Q36_P2P_ROUTER_TRACE=1` reads the sticky step status after each card-0
-//! router launch. This synchronizes the stream and can change timing or hide a
-//! race; a stalled CUDA operation can also stall the diagnostic. It is
-//! unsuitable for performance measurements. On the first router
-//! fault of a token it logs only indices and finiteness counts, never tensor
-//! values or token text. Device-side softmax sums are not captured, so finite
-//! inputs do not identify the GPU predicate that set the fault bit.
+//! `Q36_P2P_ROUTER_TRACE=1` reads the sticky step status after each card-0 router launch. This
+//! synchronizes the stream and can change timing or hide a race. A stalled CUDA operation can also
+//! stall the diagnostic. It is unsuitable for performance measurements. On the first router fault
+//! of a token it logs only indices and finiteness counts, never tensor values or token text.
+//! Device-side softmax sums are not captured, so finite inputs do not identify the GPU predicate
+//! that set the fault bit.
 
 use std::sync::OnceLock;
 

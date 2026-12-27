@@ -1,4 +1,4 @@
-//! Real LoopStep inputs. Capture is blocking and eager; replay alone times arithmetic.
+//! Real LoopStep inputs. Capture is blocking and eager. Replay alone times arithmetic.
 use super::*;
 use crate::family::step::rows::{native, projection_capture};
 use crate::kernels::cuda::prefill::gemm_q::measure_projection;

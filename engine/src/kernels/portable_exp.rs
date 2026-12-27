@@ -16,9 +16,9 @@ const EXP2_TERMS: [u64; 10] = [
 /// 1 / ln 2 as double bits.
 const INV_LN2: u64 = 0x3ff7_1547_652b_82fe;
 
-/// e^x from IEEE double additions and multiplications only, so every host and the CUDA kernels
-/// that share it (`portable_exp` in depth_attention.cu) compute the same bits, whatever the
-/// platform's libm. Within one float ulp of e^x.
+/// The value e^x comes from IEEE double additions and multiplications only. Thus every host and the
+/// CUDA kernels that share it (`portable_exp` in depth_attention.cu) compute the same bits,
+/// whatever the platform's libm. Within one float ulp of e^x.
 pub(crate) fn portable_exp(x: f32) -> f32 {
     // Adding and removing 1.5 * 2^52 rounds a double of magnitude below 2^51 to an integer.
     const SHIFT: f64 = 6_755_399_441_055_744.0;

@@ -60,10 +60,10 @@ fn whole_token_logits_agree_after_warm_host_row() {
     assert!(max <= 0.02 && rel <= 0.001);
 }
 
-/// The logits of the whole-token chain over a short prompt and greedy continuation, kept as
-/// bytes. With `FIFI_INKLING_CHAIN_BYTES` naming a missing file the run writes it; naming an
-/// existing one, every logit must keep its bits: the proof that a change of how the chain is
-/// driven left its numbers alone.
+/// The logits of the whole-token chain over a short prompt and greedy continuation, kept as bytes.
+/// With `FIFI_INKLING_CHAIN_BYTES` naming a missing file, the run writes the file. With the
+/// variable naming an existing file, every logit must keep its bits. That is the proof that a
+/// change of how the chain is driven left its numbers alone.
 #[test]
 #[ignore = "requires leased CUDA and fully resident Inkling Mini GGUF"]
 fn the_token_chain_keeps_the_bits_of_its_logits() {

@@ -1,4 +1,4 @@
-//! Preflight of the page-local control; the KV8 composite queues both checked entries.
+//! Preflight of the page-local control. The KV8 composite queues both checked entries.
 use crate::{
     EngError,
     kernels::cuda::{

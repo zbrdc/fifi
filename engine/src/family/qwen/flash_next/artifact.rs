@@ -49,10 +49,10 @@ pub(crate) fn tokenizer_pin(manifest: &[u8], vocab_size: u32) -> Result<Tokenize
     })
 }
 
-/// The load identity of the prefix store's path: the pinned `tokenizer.json` digest and the
-/// digest of the loaded pack (`weights::pack_digest`). Constant for one loaded pack, so folding
-/// it into a path leaves live save/restore behaviour unchanged; a persisted store refuses entries
-/// another load wrote.
+/// The load identity of the prefix store's path: the pinned `tokenizer.json` digest and the digest
+/// of the loaded pack (`weights::pack_digest`). The identity is constant for one loaded pack,
+/// so folding it into a path leaves live save/restore behaviour unchanged. A persisted store
+/// refuses entries another load wrote.
 pub(crate) fn pack_identity(pack: &Path, pin: &TokenizerPin) -> Result<PrefixIdentity, EngError> {
     let weights = crate::weights::pack_digest(pack, crate::weights::Hidden::Counted)?;
     Ok(PrefixIdentity::pinned(

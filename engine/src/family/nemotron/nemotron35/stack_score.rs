@@ -1,8 +1,8 @@
 //! Serial scoring adapter for [`NemotronStack`], which owns a host logits row.
 //!
-//! The adapter is only the [`TokenStepper`] seam: feeding, one-token logits, position, and
-//! reset. The reductions, request validation, cancellation, and prompt/continuation walk stay
-//! in `family::executor` and `family::scoring`; no family-specific score math lives here.
+//! The adapter is only the [`TokenStepper`] seam: feeding, one-token logits, position, and reset.
+//! The reductions, request validation, cancellation, and prompt/continuation walk stay in
+//! `family::executor` and `family::scoring`. No family-specific score math lives here.
 
 use super::exec::{NemotronStack, WeightSource};
 use crate::{EngError, family::session::TokenStepper};

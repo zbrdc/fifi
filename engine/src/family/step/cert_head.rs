@@ -1,8 +1,8 @@
 //! Lossless certified quantized greedy output head.
 //!
-//! Full-vocabulary projection on every greedy decode step spends most of its bandwidth scoring
-//! rows that cannot beat the winning logit. This module builds an 8-bit symmetric row-quantized
-//! screening table alongside exact per-row quantization error norms so greedy argmax can prune
+//! Full-vocabulary projection on every greedy decode step spends most of its bandwidth scoring rows
+//! that cannot beat the winning logit. This module builds an 8-bit symmetric row-quantized
+//! screening table alongside exact per-row quantization error norms. Thus greedy argmax can prune
 //! provably losing rows and rescore only the surviving candidates with the exact head weights.
 //!
 //! # Mathematical soundness
@@ -279,8 +279,8 @@ impl CertifiedHeadScreen {
 
     /// Computes the exact greedy argmax over the vocabulary with lowest-id tie breaking.
     ///
-    /// Screens every row with the 8-bit table and invokes `exact_row(v)` only for rows whose
-    /// sound upper bound is at least the best lower bound across all rows.
+    /// Screens every row with the 8-bit table. The method invokes `exact_row(v)` only for rows
+    /// whose sound upper bound is at least the best lower bound across all rows.
     pub(crate) fn certify_argmax(
         &self,
         x: &[f32],

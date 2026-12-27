@@ -13,10 +13,9 @@ mod hyper;
 pub(crate) mod load;
 pub(crate) use load::model_shape;
 
-/// The preflight rows entry of this build: the family's own function where
-/// the CUDA load path is compiled in, `None` everywhere else — those builds
-/// keep the shallow report, because a family that
-/// exists on one backend must not cost the capability a build split.
+/// The preflight rows entry of this build is the family's own function where the CUDA load path is
+/// compiled in. The entry is `None` everywhere else. Those builds keep the shallow report,
+/// because a family that exists on one backend must not cost the capability a build split.
 pub(crate) fn preflight_rows_entry() -> Option<crate::family::plan_rows::RowsSource> {
     #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
     {

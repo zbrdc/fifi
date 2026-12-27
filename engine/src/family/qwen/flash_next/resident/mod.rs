@@ -250,10 +250,11 @@ impl<'c> ResidentDecoder<'c> {
     }
 
     /// Runs `tokens` as a prefill and publishes the state after them. Up to the dense QSA limit
-    /// the tokens run as one chunk. The sparse suffix uses bounded batches when admitted, and
-    /// one-token steps otherwise. The last token runs in `mode`: `Prompt` runs no head, `Generate` also returns the
-    /// greedy token, and `Record` adds the logits and the post-MoE residual of every layer, all
-    /// for the last row only. See `prefill::step::prefill`.
+    /// the tokens run as one chunk. The sparse suffix uses bounded batches for an admitted
+    /// workspace allowance, and one-token steps otherwise. The last token runs in `mode`.
+    /// `Prompt` runs no head, `Generate` also returns the greedy token, and `Record` adds the
+    /// logits and the post-MoE residual of every layer. All of this is for the last row only.
+    /// See `prefill::step::prefill`.
     fn prefill(
         &mut self,
         state: &mut ResidentState,

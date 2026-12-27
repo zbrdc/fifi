@@ -1,9 +1,8 @@
 //! Checked byte-extent and file-slice arithmetic for Metal safetensors projection and decode.
 //!
-//! Shared between [`super::metal`] and [`super::metal_decode`] on Apple Silicon
-//! Metal builds and compiled/tested across all host targets so truncated shards or overflowing
-//! dimensions return structured [`EngError::BadRequest`] errors instead of slicing or arithmetic
-//! panics.
+//! Shared between [`super::metal`] and [`super::metal_decode`] on Apple Silicon Metal builds
+//! and compiled/tested across all host targets. Thus truncated shards or overflowing dimensions
+//! return structured [`EngError::BadRequest`] errors instead of slicing or arithmetic panics.
 
 use std::ops::Range;
 
@@ -69,8 +68,8 @@ pub(super) fn checked_strided_aligned_span(
     checked_aligned_span(abs, total, context)
 }
 
-/// Validates byte subrange `[element * elem_len .. +elem_len)` within `tensor_range` and
-/// `file_len`, returning the absolute offset in `file_bytes`.
+/// Checks byte subrange `[element * elem_len .. +elem_len)` within `tensor_range` and `file_len`,
+/// returning the absolute offset in `file_bytes`.
 pub(super) fn checked_tensor_subrange(
     tensor_range: &Range<usize>,
     element: usize,
@@ -105,7 +104,7 @@ pub(super) fn checked_tensor_subrange(
     Ok(abs_start)
 }
 
-/// Parameters for validating a 3D packed MoE code and scale stack against safetensors bounds.
+/// Parameters for checking a 3D packed MoE code and scale stack against safetensors bounds.
 pub(super) struct MoeExtentCheck<'a> {
     pub(super) n_experts: usize,
     pub(super) code_len: usize,
@@ -116,8 +115,8 @@ pub(super) struct MoeExtentCheck<'a> {
     pub(super) name: &'a str,
 }
 
-/// Validates packed 3D MoE code and scale stack byte extents against shard metadata ranges and
-/// `file_len`, returning `(codes_abs, code_bytes_total, scales_abs, scale_bytes_total)`.
+/// Checks packed 3D MoE code and scale stack byte extents against shard metadata ranges
+/// and `file_len`, returning `(codes_abs, code_bytes_total, scales_abs, scale_bytes_total)`.
 pub(super) fn checked_moe_stack_extents(
     spec: MoeExtentCheck<'_>,
 ) -> Result<(usize, usize, usize, usize), EngError> {

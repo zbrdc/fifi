@@ -3,11 +3,12 @@
 //!
 //! Safety invariants this module relies on:
 //! - `RawRange::new` proved each range lies inside its live device allocation. This module
-//!   re-proves that `logits` holds `rows * vocab` f32 values at 4-byte alignment, `bitmask` holds
-//!   `rows * mask_words` u32 words at 4-byte alignment with `mask_words == vocab.div_ceil(32)`,
-//!   and the written `logits` span shares no byte with the read `bitmask` span. The C entry
-//!   repeats the null, dimension, overflow, alignment, and disjointness checks on the addresses.
-//! - Launch-only: a fault in queued work surfaces at the next synchronize; allocations stay valid
+//!   re-proves that `logits` holds `rows * vocab` f32 values at 4-byte alignment. It also re-proves
+//!   that `bitmask` holds `rows * mask_words` u32 words at 4-byte alignment with
+//!   `mask_words == vocab.div_ceil(32)`. This module also re-proves that the written `logits` span
+//!   shares no byte with the read `bitmask` span. The C entry repeats the null, dimension,
+//!   overflow, alignment, and disjointness checks on the addresses.
+//! - Launch-only: a fault in queued work surfaces at the next synchronize. Allocations stay valid
 //!   until then because `inference_cuda_free` synchronizes the device first.
 //! - Every call runs under the process dispatch guard on the thread that owns the context. No raw
 //!   pointer and no unsafe function leaves this module.

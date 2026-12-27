@@ -1,4 +1,4 @@
-//! Flash-Next's chunk-family binding. The driver keeps token state; this wrapper only borrows it.
+//! Flash-Next's chunk-family binding. The driver keeps token state. This wrapper only borrows it.
 
 use super::{
     ChunkDevice, ChunkDriver, ChunkHead, ChunkOut, DriverShape, Result, TokenFeeds,

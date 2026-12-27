@@ -1,10 +1,10 @@
 //! A native quantized weight applied to a run of q8_1 activation rows.
 //!
 //! The matvec launch takes at most eight activation columns. This entry takes any row count: it
-//! splits the run into groups of eight and queues one launch per group, so a caller with a chunk
-//! of `m` rows (a prefill piece) and a caller with one row (decode) use the same call. It
-//! assembles the weight's type, shape and byte range from the [`NativeWeight`] itself, which
-//! every user of the matvec otherwise repeats at its call site.
+//! splits the run into groups of eight and queues one launch per group. Thus a caller with a chunk
+//! of `m` rows (a prefill piece) and a caller with one row (decode) use the same call. The entry
+//! assembles the weight's type, shape and byte range from the [`NativeWeight`] itself, which every
+//! user of the matvec otherwise repeats at its call site.
 
 use crate::EngError;
 use crate::kernels::cuda::NativeWeight;
@@ -78,9 +78,9 @@ impl CudaContext {
         self.matvec_native_inner(stream, weight, x_q8, y, ncols, false)
     }
 
-    /// Column-invariant [`Self::matvec_native`]: routes through [`Self::matvec_q_invariant`] so
-    /// each column is bit-identical to a 1-column launch and batches up to 16 columns in one
-    /// launch on Q4_K, Q5_0, Q6_K and Q8_0.
+    /// Column-invariant [`Self::matvec_native`]: routes through [`Self::matvec_q_invariant`]
+    /// so each column is bit-identical to a 1-column launch. The entry batches up to 16 columns in
+    /// one launch on Q4_K, Q5_0, Q6_K and Q8_0.
     pub(crate) fn matvec_native_invariant(
         &self,
         stream: &DeviceStream,

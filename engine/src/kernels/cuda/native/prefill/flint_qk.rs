@@ -1,5 +1,5 @@
-//! Private D128 Q/K FFI. Checked live ranges enter through launch_on;
-//! C repeats geometry, alignment and overlap checks before touching the stream.
+//! Private D128 Q/K FFI. Checked live ranges enter through launch_on. C repeats geometry, alignment
+//! and overlap checks before touching the stream.
 
 // No serving start launches these since the Flint CUDA executor was removed; the staged Flint
 // GGUF frame and the kernel tests do.

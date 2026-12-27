@@ -1,6 +1,6 @@
-//! Without a message bank there are no controllers: norm the mixed rows
-//! directly into caller scratch and project from there. A local visit shares
-//! the normalized Q input; a global visit mixes and normalizes all roles.
+//! Without a message bank there are no controllers: norm the mixed rows directly into caller
+//! scratch and project from there. A local visit shares the normalized Q input. A global visit
+//! mixes and normalizes all roles.
 use super::*;
 use crate::kernels::cuda::resident::dense_gemv::{DenseGemvCall, DenseGemvShape};
 impl GgufCuda {

@@ -7,7 +7,7 @@ use crate::EngError;
 
 /// The numeric path of a chunked prefill. A saved prefix restores only under the path that built
 /// it: a restore under `Chunked(n)` matches a full recompute only within the chunk-parity
-/// tolerance, and only the `Steps` path is bitwise.
+/// tolerance. Only the `Steps` path is bitwise.
 #[allow(
     dead_code,
     reason = "shared resident prefill path used by MLX resident executors and host tests"
@@ -46,10 +46,10 @@ pub(crate) enum FeedPiece<'a> {
     Chunk { rows: &'a [u32], width: u32 },
 }
 
-/// Feeds `tokens` under the planned chunk path. A single-row piece takes the per-token prompt
-/// path; a multi-row piece goes to the family's chunk path with the planned width. The family
-/// owns its decoder call, recurrent/attention state, position handling, page-set lifecycle and
-/// test observation through `visit`.
+/// Feeds `tokens` under the planned chunk path. A single-row piece takes the per-token prompt path.
+/// A multi-row piece goes to the family's chunk path with the planned width. The family owns its
+/// decoder call, recurrent/attention state, position handling, page-set lifecycle and test
+/// observation through `visit`.
 #[allow(
     dead_code,
     reason = "shared resident prompt feeder used by MLX resident executors and host tests"

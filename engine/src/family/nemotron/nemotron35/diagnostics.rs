@@ -1,4 +1,4 @@
-//! Scoped wall diagnostics can overlap; they are not an on-CPU latency partition.
+//! Scoped wall diagnostics can overlap. They are not an on-CPU latency partition.
 
 use std::{
     io::Write,

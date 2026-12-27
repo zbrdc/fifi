@@ -1,8 +1,8 @@
-//! Device tests of the resident MLP chain on a synthetic `GgufCuda` built through `load`:
-//! Q8_0 expert stacks, an F32 router and F32 controllers of one layer, with the host entry
+//! Device tests of the resident MLP chain on a synthetic `GgufCuda` built through `load`: Q8_0
+//! expert stacks, an F32 router and F32 controllers of one layer. The tests use the host entry
 //! `routed_expert_group` as the oracle. `load` chains the layer only under
-//! `FIFI_INKLING_CUDA_BATCH_EXPERTS=1` and `FIFI_INKLING_CUDA_DEVICE_ROUTING=1`, which the
-//! test run must set (edition 2024 forbids `set_var` and the crate denies unsafe code).
+//! `FIFI_INKLING_CUDA_BATCH_EXPERTS=1` and `FIFI_INKLING_CUDA_DEVICE_ROUTING=1`, which the test run
+//! must set (edition 2024 forbids `set_var` and the crate denies unsafe code).
 
 use std::{
     borrow::Cow,
@@ -117,8 +117,8 @@ fn normalized(row: &[f32], eps: f32) -> Vec<f32> {
     row.iter().map(|v| v * scale).collect()
 }
 
-/// One layer with Q8_0 experts over a zero file of the stack size, an F32 router and
-/// controllers, and a dummy wide F32 projection that gives the arena room for the chain.
+/// One layer has Q8_0 experts over a zero file of the stack size, an F32 router and controllers,
+/// and a dummy wide F32 projection. The dummy wide projection gives the arena room for the chain.
 fn load() -> GgufCuda {
     static FILES: AtomicU32 = AtomicU32::new(0);
     assert!(

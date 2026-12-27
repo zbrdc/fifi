@@ -1,6 +1,6 @@
-//! D128 Q/K preparation in F32 storage. Caller supplies BF16-published projections;
-//! full layers use None, sliding layers use Some(pos0). No V or F16 KV conversion.
-//! Launch-only: retain owners and consume outputs only after completion and flag==0.
+//! D128 Q/K preparation in F32 storage. Caller supplies BF16-published projections. Full layers use
+//! None. Sliding layers use Some(pos0). No V or F16 KV conversion. Launch-only: retain owners
+//! and consume outputs only after completion and flag==0.
 
 // No serving start launches these since the Flint CUDA executor was removed; the staged Flint
 // GGUF frame and the kernel tests do.
@@ -47,10 +47,10 @@ fn raw<'a>(
 }
 
 impl CudaContext {
-    /// F64 ordered head RMSNorm -> shared BF16 publication -> optional split-half
-    /// F64 RoPE(theta10000, pos0+row) -> second shared BF16 publication.
-    /// Invalid geometry/ownership/aliases refuse before any launch. Numeric errors
-    /// latch shared mask8 without clearing existing status; finite scratch is published.
+    /// F64 ordered head RMSNorm -> shared BF16 publication -> optional split-half F64
+    /// RoPE(theta10000, pos0+row) -> second shared BF16 publication. Invalid
+    /// geometry/ownership/aliases refuse before any launch. Numeric errors latch shared mask8
+    /// without clearing existing status. Finite scratch is published.
     pub(crate) fn flint_qk_producer(
         &self,
         stream: &DeviceStream,

@@ -23,12 +23,12 @@ pub(crate) struct ExpertPlacement {
     /// The pinned backing store, excluding staging and the disk victim cache.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ram_bytes: Option<u64>,
-    /// Stored expert tensor bytes, when disk is a serving source and the size is known.
+    /// Stored expert tensor bytes for a disk that is a serving source, with a known size.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) disk_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) slots_per_layer: Option<usize>,
-    /// Inclusive `(min_slots, max_slots)` range when layers hold heterogeneous slot counts.
+    /// Inclusive `(min_slots, max_slots)` range for layers with heterogeneous slot counts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) layer_slots_min_max: Option<(usize, usize)>,
 }

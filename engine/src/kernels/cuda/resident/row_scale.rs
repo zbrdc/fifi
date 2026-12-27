@@ -1,8 +1,8 @@
 //! F32 row operations: constant scaling, per-row power-of-two normalization and
 //! restoration, and BF16-precision publication in F32 working storage.
 //!
-//! [CudaContext::row_scale] queues the kernel on a [DeviceStream] and returns when it is
-//! queued. It allocates nothing, copies nothing and never synchronizes.
+//! [CudaContext::row_scale] queues the kernel on a [DeviceStream] and returns without waiting for
+//! the kernel. It allocates nothing, copies nothing and never synchronizes.
 //!
 //! Argument errors return BadRequest before a native launch. Validation checks backend
 //! usability, buffer ownership, and checked size arithmetic first. It then checks a finite
@@ -82,8 +82,8 @@ impl CudaContext {
     }
 }
 
-/// Per-row power-of-two range guard and undo; publish only after stream completion
-/// and checking `flag & 1 == 0` in the caller-owned flag. This call never clears that flag.
+/// Per-row power-of-two range guard and undo. Publish only after stream completion and checking
+/// `flag & 1 == 0` in the caller-owned flag. This call never clears that flag.
 pub(crate) struct RowPow2Call<'b> {
     pub(crate) x: DeviceRange<'b>,
     pub(crate) out: DeviceRange<'b>,

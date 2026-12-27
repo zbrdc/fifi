@@ -1,12 +1,12 @@
-//! Real-checkpoint `Qwen3.8-Flash-Next` GGUF paired F32 vs Int8G32 QSA index qualification
-//! harness:
-//! 1. `real_flash_next_context_admission_and_allocation_ladder`: 4K..256K planning (`FlashLoadPlan`),
-//!    real GPU `StatePlan` allocation, exact saved VRAM, and real 48-layer `ArenaStatePlan`
-//!    snapshot round-trip + cross-format `Int8G32 -> F32` refusal.
-//! 2. `real_flash_next_gguf_paired_ab_run`: full 48-layer `Qwen3.8-Flash-Next-UD-IQ3_XXS` GGUF
-//!    paired A/B runner with per-layer QSA block-selection & score taps, full 248,320-vocab
-//!    teacher-forced logit dump, greedy retrieval output, CPU/RSS/VRAM/sync telemetry, and
-//!    in-place snapshot restore + cross-format refusal + cancellation/reset safety.
+//! Real-checkpoint `Qwen3.8-Flash-Next` GGUF paired F32 vs Int8G32 QSA index qualification harness:
+//! 1. `real_flash_next_context_admission_and_allocation_ladder`: 4K..256K planning
+//!    (`FlashLoadPlan`), real GPU `StatePlan` allocation, exact saved VRAM, and real 48-layer
+//!    `ArenaStatePlan` snapshot round-trip + cross-format `Int8G32 -> F32` refusal. 2.
+//!    `real_flash_next_gguf_paired_ab_run`: full 48-layer `Qwen3.8-Flash-Next-UD-IQ3_XXS` GGUF
+//!    paired A/B runner with per-layer QSA block-selection & score taps. The runner has a full
+//!    248,320-vocab teacher-forced logit dump, greedy retrieval output, and CPU/RSS/VRAM/sync
+//!    telemetry. The runner also covers in-place snapshot restore, cross-format refusal,
+//!    and cancellation/reset safety.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;

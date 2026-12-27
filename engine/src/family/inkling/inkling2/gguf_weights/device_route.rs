@@ -9,9 +9,9 @@ use crate::{
 };
 
 impl GgufTextWeights {
-    /// The packed GGUF kinds of the layer's expert gate (`w13`) and down (`w2`) stacks for
-    /// `ResidentMlpRequest::dtypes`; `None` when either tensor is not packed GGUF, the
-    /// condition `device_routed_experts` applies before it chains the layer.
+    /// These are the packed GGUF kinds of the layer's expert gate (`w13`) and down (`w2`) stacks
+    /// for `ResidentMlpRequest::dtypes`. Returns `None` for a gate or down tensor that is not
+    /// packed GGUF. `device_routed_experts` applies this condition before it chains the layer.
     pub(in crate::family::inkling::inkling2) fn resident_expert_dtypes(
         &self,
         prefix: &str,

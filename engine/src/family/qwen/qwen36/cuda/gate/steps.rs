@@ -1,7 +1,8 @@
 //! Which token is fed to each of the 128 decode steps (teacher forcing) and the logit of the reference token.
 //! Pure host code (U13).
 
-/// Number of decode steps per run; row `j` is the logit row after the prompt and `j` generated tokens.
+/// Number of decode steps per run. Row `j` is the logit row after the prompt and `j`
+/// generated tokens.
 pub(super) const N_STEPS: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -19,7 +19,7 @@ pub(super) fn flash_prefill_enabled() -> bool {
     *ON.get_or_init(|| !std::env::var_os("Q36_FLASH_PREFILL").is_some_and(|v| v == "0"))
 }
 
-/// Whether the REP 6 dense pad path runs (`Q36_FLASH_PREFILL=1` opts in; default off).
+/// Whether the REP 6 dense pad path runs. `Q36_FLASH_PREFILL=1` opts in, and the default is off.
 pub(super) fn flash_dense_pad_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("Q36_FLASH_PREFILL").as_deref() == Ok("1"))

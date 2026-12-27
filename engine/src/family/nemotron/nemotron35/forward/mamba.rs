@@ -21,13 +21,13 @@ pub struct MambaConfig {
     pub time_step_min: f32,
 }
 
-/// Run one unpadded token `[1, hidden_size]`, including pre-norm and residual.
-/// Projections use `[out, in]`, without biases. `a_log` is the stored log parameter.
-/// `conv_weight` is `[conv_dim, 1, kernel]`; `conv_bias` and `D` are mandatory.
-/// Borrow states `[conv_dim, kernel]` and `[heads, head_dim, state_size]` in F32,
-/// returning `(output, next_conv_state, next_ssm_state)` without modifying inputs.
-/// Start with zero states. Prefill callers loop over tokens and retain returned states;
-/// the reference's full-sequence branch uses a separate chunked scan (lines 472-553).
+/// Run one unpadded token `[1, hidden_size]`, including pre-norm and residual. Projections use
+/// `[out, in]`, without biases. `a_log` is the stored log parameter. `conv_weight` is
+/// `[conv_dim, 1, kernel]`. `conv_bias` and `D` are mandatory. Borrow states `[conv_dim, kernel]`
+/// and `[heads, head_dim, state_size]` in F32, returning
+/// `(output, next_conv_state, next_ssm_state)` without modifying inputs. Start with zero states.
+/// Prefill callers loop over tokens and retain returned states. The reference's full-sequence
+/// branch uses a separate chunked scan (lines 472-553).
 #[allow(clippy::too_many_arguments)]
 pub fn mamba_block_forward(
     norm_weight: &Tensor,

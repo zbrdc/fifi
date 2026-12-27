@@ -43,8 +43,9 @@ fn bad(detail: impl Into<String>) -> EngError {
 pub(crate) struct Dflash2Config {
     pub(crate) block_count: usize,
     pub(crate) hidden: usize,
-    /// Per-tap feature width exported by the target model (`dflash.target_hidden_size`, or
-    /// `hidden` when omitted — e.g. `4 * 2560 = 10240` for 4-stream hyper-connection targets).
+    /// Per-tap feature width exported by the target model (`dflash.target_hidden_size`, or `hidden`
+    /// for an omitted key). For example, the width is `4 * 2560 = 10240` for 4-stream
+    /// hyper-connection targets.
     pub(crate) target_hidden_size: usize,
     pub(crate) ffn_hidden: usize,
     pub(crate) heads_q: usize,
@@ -57,8 +58,8 @@ pub(crate) struct Dflash2Config {
     pub(crate) selector_rank: usize,
     pub(crate) conv_kernel_size: usize,
     pub(crate) conv_group_size: usize,
-    /// Optional final logit softcapping applied after selector correction (used by Inkling;
-    /// `None` for standard DFlash2 checkpoints such as SenseNova-Loop and Raon-1).
+    /// Optional final logit softcapping applied after selector correction (used by Inkling,
+    /// and `None` for standard DFlash2 checkpoints such as SenseNova-Loop and Raon-1).
     pub(crate) softcap: Option<f32>,
     pub(crate) rope_theta: f32,
     pub(crate) rms_eps: f32,
@@ -98,7 +99,8 @@ impl Dflash2Config {
 pub(crate) struct Dflash2Drafter {
     weights: GgufWeights,
     config: Dflash2Config,
-    /// Preloaded F32 norm and conv_base tensors (small; avoids repeated mmap reads per step).
+    /// Small preloaded F32 norm and conv_base tensors: the preload avoids repeated mmap reads
+    /// per step.
     preloaded: HashMap<String, Vec<f32>>,
     kv_cache: block::CachedDraftKv,
     accelerator: Option<Box<dyn Dflash2Accelerator + Send>>,

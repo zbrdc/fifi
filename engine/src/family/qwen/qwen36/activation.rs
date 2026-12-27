@@ -2,7 +2,7 @@
 //!
 //! Identities are declared frozen inputs, not proof of the files they describe. A collection
 //! harness must verify them against its frozen files before loading a model. Records contain
-//! prompt-derived information; this module has no filesystem, network or serving export.
+//! prompt-derived information. This module has no filesystem, network or serving export.
 
 use crate::EngError;
 use serde::Serialize;
@@ -34,8 +34,8 @@ impl Fingerprints {
     }
 }
 
-/// The supported path is always resident, eager, nonspeculative CUDA. The native adapter
-/// checks those conditions rather than changing the session's configured execution mode.
+/// The supported path is always resident, eager, nonspeculative CUDA. The native adapter verifies
+/// those conditions rather than changing the session's configured execution mode.
 #[derive(Debug, Clone, Serialize)]
 pub struct ExecutionSettings {
     pub weight_format: String,
@@ -132,8 +132,9 @@ impl CaptureRequest {
     }
 }
 
-/// A one-shot owned observation. Any failed observation invalidates the whole attempt,
-/// even if the caller ignores that error or the forward fails after the copy succeeded.
+/// A one-shot owned observation. Any failed observation invalidates the whole attempt. The attempt
+/// stays invalid for a caller that ignores that error. The attempt also stays invalid for a forward
+/// that fails after the copy succeeded.
 pub struct Capture {
     request: CaptureRequest,
     settings: ExecutionSettings,

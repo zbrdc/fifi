@@ -1,9 +1,8 @@
 //! Test-only attention dispatch counters, thread-local and release-absent.
 //!
-//! The decode-attention slice's RED/GREEN contract is a routing counter: at
-//! `rows == 1` the flagged path must dispatch the VENDOR fused SDPA and must
-//! NOT dispatch the prefill-shaped float flash. Release builds never link
-//! this module, so the default path is unchanged.
+//! The decode-attention slice's RED/GREEN contract is a routing counter. At `rows == 1` the flagged
+//! path must dispatch the VENDOR fused SDPA and must NOT dispatch the prefill-shaped float flash.
+//! Release builds never link this module, so the default path is unchanged.
 
 use std::cell::Cell;
 

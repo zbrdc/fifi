@@ -8,7 +8,8 @@ pub(crate) use crate::family::step::sparse_exec::{
     SparseConfig, SparseExec, SparseGeometry, plane_bytes, projection_basis,
 };
 
-/// Whether the sparse path is armed at all. Default off; read once per process.
+/// Whether the sparse path is armed at all. The default is off. The function reads the environment
+/// variable once per process.
 pub(crate) fn armed() -> bool {
     static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ARMED.get_or_init(|| std::env::var("INFERENCE_QWEN36_SPARSE_ATTN").as_deref() == Ok("1"))

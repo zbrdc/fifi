@@ -6,22 +6,22 @@
 //! AVX-512 (F, BW, VL, F16C, FMA) host-RAM KV8 cold-block attention.
 //!
 //! Computes exact FP32 online-softmax partial statistics `(m, l, acc)` directly over
-//! host-RAM-resident `Int8G32` KV blocks without transferring cold KV bytes over PCIe.
-//! Supports all power-of-two head dimensions `D in {64, 128, 256}` and arbitrary GQA
-//! ratios `G >= 1` (partitioned into register-blocked chunks of up to 8 query heads) so
-//! Qwen3.5/3.6, SenseNova, Flint, MiniCPM5, Nemotron, and other shared-KV families share
+//! host-RAM-resident `Int8G32` KV blocks without transferring cold KV bytes over PCIe. The
+//! module supports all power-of-two head dimensions `D in {64, 128, 256}` and arbitrary GQA
+//! ratios `G >= 1` (partitioned into register-blocked chunks of up to 8 query heads).
+//! Thus Qwen3.5/3.6, SenseNova, Flint, MiniCPM5, Nemotron, and other shared-KV families share
 //! one vectorized implementation.
 //!
-//! Data-locality and roofline design (zero double-scan, full DDR5 throughput even on
-//! uniform / QK-Norm attention distributions):
-//! - Phase 1 (`Q·K`): register-blocked 4-head × 4-token FP32 micro-kernel (<= 21 ZMMs,
-//!   zero stack spills) cuts L1d query loads by 4× and feeds independent FMA chains per pass.
-//! - Phase 2 (`softmax`): vectorized AVX-512 `exp_f32x16` (`vscalefps` + degree-5 Cody-Waite
-//!   Taylor polynomial, `< 2.5e-6` relative error) replaces scalar `libm::expf`,
-//!   skipping any head or block whose peak sits `< m_run - 24.0` (`exp(-24) = 3.775e-11`).
-//! - Phase 3 (`P·V`): 32-token L1d-tiled register-blocked accumulator loop holds all active
-//!   query heads' `acc` chunks in ZMM registers across each 32-token tile while skipping
-//!   zero-weight tokens via a `u128` bitmask.
+//! Data-locality and roofline design (zero double-scan, full DDR5 throughput even on uniform /
+//! QK-Norm attention distributions):
+//! - Phase 1 (`Q·K`): register-blocked 4-head × 4-token FP32 micro-kernel (<= 21 ZMMs, zero stack
+//!   spills) cuts L1d query loads by 4× and feeds independent FMA chains per pass.
+//! - Phase 2 (`softmax`): vectorized AVX-512 `exp_f32x16` (`vscalefps` + degree-5 Cody-Waite Taylor
+//!   polynomial, `< 2.5e-6` relative error) replaces scalar `libm::expf`, skipping any head
+//!   or block whose peak sits `< m_run - 24.0` (`exp(-24) = 3.775e-11`).
+//! - Phase 3 (`P·V`): 32-token L1d-tiled register-blocked accumulator loop holds all active query
+//!   heads' `acc` chunks in ZMM registers across each 32-token tile. The loop skips zero-weight
+//!   tokens via a `u128` bitmask.
 //! - Unsafe scope is strictly confined and bounded by `unsafe_is_confined_to_the_avx2_module`.
 
 #[cfg(target_arch = "x86_64")]
@@ -57,7 +57,8 @@ mod imp {
     const MAX_CHUNK_G: usize = 8;
     const QUANT: usize = 32;
     const MAX_BLOCK_TOKENS: usize = 128;
-    /// L2/L1-friendly block tile size when a KV head serves `G > 8` query heads (`e.g. G = 16`).
+    /// L2/L1-friendly block tile size for a KV head that serves `G > 8` query heads
+    /// (`e.g. G = 16`).
     const MULTI_PASS_BLOCK_TILE: usize = 16;
     /// Exact tail cutoff: `exp(-24.0) = 3.775e-11`, so even 500,000 skipped tokens contribute
     /// `< 1.9e-5` worst-case unnormalized weight (and `< 1e-8` on realistic attention tails).

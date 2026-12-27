@@ -1,5 +1,5 @@
-//! Staged GGUF prefix probes. The actual residual crosses the existing host PLE
-//! boundary; this is not production execution or a device-resident PLE.
+//! Staged GGUF prefix probes. The actual residual crosses the existing host PLE boundary. This is
+//! not production execution or a device-resident PLE.
 #[path = "gguf_prefix_probe/delta_diagnostic.rs"]
 mod delta_diagnostic;
 #[path = "gguf_prefix_probe/delta_projection_probe.rs"]
@@ -354,7 +354,7 @@ fn run_layer<'a>(step: &FlashStep<'a>, reference: &LayerReference, host: &[f32],
     assert!(input_error < 0.05 && shared_error < 0.08 && residual_error < 0.05);
 }
 
-/// Isolated host-input check; this is not a propagated FlashStep or a parity qualification.
+/// Isolated host-input check. This is not a propagated FlashStep or a parity qualification.
 #[test]
 #[ignore = "requires the pinned GGUF, layer-zero host capture and an admitted CUDA device"]
 fn pinned_matched_layer_zero_moe_diagnostic() {

@@ -17,10 +17,10 @@ pub(crate) struct LoopShape {
     pub(crate) heads_q: usize,
     pub(crate) heads_kv: usize,
     pub(crate) head_dim: usize,
-    /// GDN key heads (`ssm.group_count`); key dim is `ssm.state_size`.
+    /// GDN key heads (`ssm.group_count`). Key dim is `ssm.state_size`.
     pub(crate) delta_key_heads: usize,
     pub(crate) delta_key_dim: usize,
-    /// GDN value heads (`ssm.time_step_rank`); value dim is `inner / heads`.
+    /// GDN value heads (`ssm.time_step_rank`). Value dim is `inner / heads`.
     pub(crate) delta_value_heads: usize,
     pub(crate) delta_value_dim: usize,
     pub(crate) conv_kernel: usize,
@@ -183,10 +183,10 @@ fn meta_array_bytes(
     Ok(buf)
 }
 
-/// The per-pair inverse frequencies of the YaRN rope as a table: the same
-/// progressive powers and the same ramp blend the host reference applies inline,
-/// so a device table built here agrees with the host reference by construction
-/// (the kernel reads `pos * table[i]` where the host applies `theta * blend`).
+/// The per-pair inverse frequencies of the YaRN rope as a table. The table holds the same
+/// progressive powers and the same ramp blend the host reference applies inline. Thus a device
+/// table built here agrees with the host reference by construction (the kernel reads
+/// `pos * table[i]` where the host applies `theta * blend`).
 #[cfg_attr(
     all(not(test), not(feature = "native-cuda")),
     expect(

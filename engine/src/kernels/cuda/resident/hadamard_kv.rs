@@ -1,6 +1,6 @@
-//! Safe CUDA launch wrappers for opt-in post-RoPE / relative-attention orthogonal Walsh-Hadamard
-//! KV transforms (`H_128` for Inkling 2, `H_256` for Qwen3.6 / Raon-1) and real nibble-packed
-//! symmetric `Int4G32` KV storage + split-K decode attention.
+//! Safe CUDA launch wrappers for opt-in post-RoPE / relative-attention orthogonal Walsh-Hadamard KV
+//! transforms (`H_128` for Inkling 2, `H_256` for Qwen3.6 / Raon-1). The module also holds the real
+//! nibble-packed symmetric `Int4G32` KV storage + split-K decode attention.
 //!
 //! All entries remain opt-in until full-model numerical quality, memory safety, persistence,
 //! CoW compatibility, and live serving performance gates pass.
@@ -18,7 +18,7 @@ use crate::kernels::cuda::native::resident::hadamard_kv::{
 };
 use crate::kernels::cuda::resident::kv8_append::{GROUP, Kv8Data, Kv8Shape};
 
-/// Sentinel `sign_seed` skipping FWHT inside `kv4_pack_chunk` when inputs are already rotated.
+/// Sentinel `sign_seed` that skips FWHT inside `kv4_pack_chunk` for already rotated inputs.
 #[allow(
     dead_code,
     reason = "staged sentinel used by packed-Int4 qualification tests"

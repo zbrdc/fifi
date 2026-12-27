@@ -219,7 +219,7 @@ impl CudaContext {
     }
 
     /// Fast zero-memset grouped RMSNorm (1 CTA of 128 threads per group with warp-shuffle
-    /// reduction). Pass `gate: None` when `mamba_ssm_step_fast` already fused the SiLU gate.
+    /// reduction). For a SiLU gate that `mamba_ssm_step_fast` already fused, pass `gate: None`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mamba_gated_norm_fast(
         &self,
@@ -481,8 +481,8 @@ impl CudaContext {
         })
     }
 
-    /// Zero-memset batched grouped RMSNorm prefill across `n_rows` rows.
-    /// When `proj` is `None`, assumes `scan` already carries the fused SiLU gate.
+    /// Zero-memset batched grouped RMSNorm prefill across `n_rows` rows. For `proj` set to `None`,
+    /// assumes `scan` already carries the fused SiLU gate.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mamba_gated_norm_prefill(
         &self,

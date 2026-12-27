@@ -1,6 +1,5 @@
-//! Decision rows: the one shape a family's load plan renders — the same
-//! PlanDecision the capability preflight prints — with the load log line
-//! as the consumer that exists.
+//! Decision rows: the one shape a family's load plan renders — the same PlanDecision the capability
+//! preflight prints. The load log line is the consumer that exists.
 
 // The plain host build compiles no caller of the trait: the CUDA preflight
 // arm and the tests are the callers that exist.
@@ -16,14 +15,12 @@ pub(crate) trait PlanRows {
     fn plan_rows(&self) -> Vec<PlanDecision>;
 }
 
-/// Facts in, rows out: the shape a family's preflight entry implements —
-/// the rows the plan rendered, a one-line note the report appends, and the
-/// configured context's fit as data for the report, never text to parse
-/// back.
-/// One borrowed request for a family's preflight rows: the directories
-/// the candidate names, the candidate's own context and K/V dtype
-/// choices, and the probed hardware. A family reads the fields it needs;
-/// the shape never grows a field for one family alone.
+/// Facts in, rows out: the shape a family's preflight entry implements. The shape holds the rows
+/// the plan rendered and a one-line note the report appends. The shape also holds the configured
+/// context's fit as data for the report, never text to parse back. One borrowed request for a
+/// family's preflight rows: the directories the candidate names, the candidate's own context
+/// and K/V dtype choices, and the probed hardware. A family reads the fields it needs. The shape
+/// never grows a field for one family alone.
 pub(crate) struct RowsRequest<'a> {
     pub(crate) model_dir: &'a std::path::Path,
     #[allow(

@@ -1,8 +1,8 @@
 //! Portable FP32 DFlash2 forward pass, incremental KV cache, and [`Drafter`] implementation.
 //!
-//! Row-major batches; GGUF's first dimension is contiguous. All shapes are driven by
-//! [`Dflash2Config`], so the same implementation serves any target family on CPU, CUDA, or
-//! Mac/Metal through [`TargetConditioning`] and [`Dflash2Accelerator`].
+//! The batches are row-major. GGUF's first dimension is contiguous. All shapes are driven by
+//! [`Dflash2Config`], so the same implementation serves any target family on CPU, CUDA,
+//! or Mac/Metal through [`TargetConditioning`] and [`Dflash2Accelerator`].
 
 use std::collections::{HashMap, VecDeque};
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -38,9 +38,10 @@ struct LayerKv {
 
 /// Incremental per-layer committed K/V cache across CPU, Metal/Mac, and CUDA.
 ///
-/// Target conditioning enters each DFlash2 block exclusively through `fc -> enc.output_norm ->
-/// attn_k/attn_v`, so caching post-norm/post-RoPE `k` and `v` per layer is bit-for-bit identical
-/// to recomputing all committed rows while reducing per-step work from O(context) to O(accepted).
+/// Target conditioning enters each DFlash2 block exclusively through
+/// `fc -> enc.output_norm -> attn_k/attn_v`. Thus caching post-norm/post-RoPE `k` and `v` per layer
+/// is bit-for-bit identical to recomputing all committed rows. The cache reduces per-step work from
+/// O(context) to O(accepted).
 pub(super) struct CachedDraftKv {
     layers: Vec<LayerKv>,
     start: usize,

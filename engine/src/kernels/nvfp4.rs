@@ -17,7 +17,8 @@ pub(crate) const E2M1_VALUES: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 
-/// E4M3FN values, including signed zero and NaN at 0x7f/0xff; this format has no infinity.
+/// The table holds the E4M3FN values, including signed zero and NaN at 0x7f/0xff. This format has
+/// no infinity.
 pub const E4M3_VALUES: [f32; 256] = e4m3_table();
 
 const fn e4m3_table() -> [f32; 256] {

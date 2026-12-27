@@ -1,4 +1,4 @@
-//! Replay captured router inputs through the real CUDA router; no model trajectory is changed.
+//! Replay captured router inputs through the real CUDA router. No model trajectory is changed.
 use super::*;
 use crate::{
     family::qwen::flash_next::load::gguf::tests::pinned_router_host_data,

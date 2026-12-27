@@ -1,14 +1,14 @@
 //! Raw FFI to the split-KV decode attention entry of `native/resident/attn_decode_loop.cu`
-//! (declared in `native/resident/attn_decode_loop.h`), the SenseNova Loop geometry: 4 query
-//! heads per kv head, head_dim 256, linear fp16 cache. Child module of `native/resident.rs`,
-//! so it inherits the `allow(unsafe_code)` of `native.rs`.
+//! (declared in `native/resident/attn_decode_loop.h`). The geometry is that of SenseNova Loop:
+//! 4 query heads per kv head, head_dim 256, linear fp16 cache. The module is a child of
+//! `native/resident.rs`, so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on (as `attn_decode.rs`):
 //! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns
 //!   the context and under the dispatch guard.
-//! - Every range is a `RawRange`, proved inside its live allocation. Sizes, alignment and
-//!   disjointness (`super::Span`) are proved again here before the call. The C entry checks
-//!   pointer/scalar/alignment conditions, not allocation extents or overlap.
+//! - Every range is a `RawRange`, proved inside its live allocation. Sizes, alignment
+//!   and disjointness (`super::Span`) are proved again here before the call. The C entry
+//!   checks pointer/scalar/alignment conditions, not allocation extents or overlap.
 //! - The `extern` declarations, the `repr(C)` mirror and every raw pointer are private to this
 //!   file. Nothing is re-exported.
 

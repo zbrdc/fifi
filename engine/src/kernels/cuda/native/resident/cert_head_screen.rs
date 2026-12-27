@@ -3,11 +3,12 @@
 //!
 //! Safety invariants this module relies on:
 //! - `RawRange::new` proved every range inside its live device allocation. This module re-proves
-//!   the dimension limits, byte sizes, alignments, and that all four written spans (`bounds_out`,
-//!   `state`, `cand_ids`, `cand_count`) are mutually disjoint and disjoint from all five read
-//!   spans (`w_q`, `row_scale`, `err_l2`, `err_linf`, `x`). The C entry repeats these checks on
-//!   the raw device addresses before any CUDA call.
-//! - Launch-only: a fault in queued work surfaces at the next synchronize; allocations stay valid
+//!   the dimension limits, byte sizes and alignments. The module also re-proves that all four
+//!   written spans (`bounds_out`, `state`, `cand_ids`, `cand_count`) are mutually disjoint. The
+//!   module further re-proves that the written spans are disjoint from all five read spans (`w_q`,
+//!   `row_scale`, `err_l2`, `err_linf`, `x`). The C entry repeats these checks on the raw device
+//!   addresses before any CUDA call.
+//! - Launch-only: a fault in queued work surfaces at the next synchronize. Allocations stay valid
 //!   until then because `inference_cuda_free` synchronizes the device first.
 //! - Every call runs under the process dispatch guard on the thread that owns the context. No raw
 //!   pointer and no unsafe function leaves this module.

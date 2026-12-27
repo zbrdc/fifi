@@ -4,7 +4,7 @@
 //!
 //! - A failure with unknown completion is terminal. The adapter calls [`mark_failed`] before any
 //!   temporary array can drop, so `Array::drop` retains the array instead of freeing it.
-//! - A completed-host method recovers when its synchronization succeeds.
+//! - A completed-host method recovers after a successful synchronization of its own.
 //! - A resident method makes every native failure terminal, including a failure before submission.
 //!
 //! The flag is sticky for the whole process. Later calls return `Backend`, and adapter replacement
@@ -62,12 +62,12 @@ pub(super) fn has_failed() -> bool {
 
 /// Serializes native work across threads.
 ///
-/// The guard nests on one thread. An inner guard holds no lock and still runs its cleanup.
-/// Mutex poison and unwinding mark the owner terminal before any further native call.
-/// In the lib's own test builds neither does: an assertion panic is a local test failure,
-/// not evidence of damaged native state, and marking would cascade one failed assertion
-/// into every later native test in the process. Native failure paths still mark the
-/// owner terminal directly (see `mark_failed` call sites in `check`/`failure` callers).
+/// The guard nests on one thread. An inner guard holds no lock and still runs its cleanup. Mutex
+/// poison and unwinding mark the owner terminal before any further native call. In the lib's own
+/// test builds neither does: an assertion panic is a local test failure, not evidence of damaged
+/// native state. Marking the owner would also cascade one failed assertion into every later native
+/// test in the process. Native failure paths still mark the owner terminal directly (see
+/// `mark_failed` call sites in `check`/`failure` callers).
 pub(super) struct DispatchGuard {
     lock: Option<MutexGuard<'static, ()>>,
 }

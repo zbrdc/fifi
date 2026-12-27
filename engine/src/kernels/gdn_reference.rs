@@ -58,10 +58,10 @@ pub(crate) fn step(
 /// - `o_t = B_t·(q_tᵀS) + Σ_{s≤t} (B_t/B_s)·(q_tᵀk_s)·u_s` (against the sub-chunk's
 ///   START state `S`),
 ///
-/// which is the scalar recurrence of [`step`] unrolled (decay first, delta against the
-/// decayed state, output against the post-update state). Pinned against `step` by
-/// `chunk_scan_matches_the_step_reference` at f64 exactness; the CUDA kernel
-/// `gdn_scan_chunk_k` is this function in fp32.
+/// which is the scalar recurrence of [`step`] unrolled (decay first, delta against the decayed
+/// state, output against the post-update state). The test `chunk_scan_matches_the_step_reference`
+/// pins this form against `step` at f64 exactness. The CUDA kernel `gdn_scan_chunk_k` is this
+/// function in fp32.
 pub(crate) fn chunk_step(
     state: &mut [f64],
     q: &[Vec<f64>],

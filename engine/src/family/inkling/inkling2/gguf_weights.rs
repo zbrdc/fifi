@@ -268,8 +268,8 @@ impl Bindings<'_> {
         self.loop_queries(spec)
     }
 
-    /// Assemble the two cross-pass query tensors, one row per core layer and
-    /// stream: query and MLP rows in one, key and value rows in the other.
+    /// Assemble the two cross-pass query tensors, one row per core layer and stream. One tensor
+    /// holds the query and MLP rows, and the other holds the key and value rows.
     fn loop_queries(&mut self, spec: &TextSpec) -> Result<(), EngError> {
         let hidden = spec.hidden_size as usize;
         let (core_start, core_end) = (spec.core.core_start, spec.core.core_end);
@@ -885,7 +885,7 @@ impl GgufTextWeights {
         Ok((tensor, bytes))
     }
 
-    /// The embedding table and its bytes when a device gather reads it as stored.
+    /// The embedding table and its bytes for a device gather that reads it as stored.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     fn gathered_embedding(&self) -> Result<Option<(&Tensor, &[u8])>, EngError> {
         use crate::kernels::cuda::resident::embed::EmbedTable;
@@ -969,8 +969,8 @@ impl GgufTextWeights {
         project_rows(tensor, bytes, x, rows)
     }
 
-    /// `project` with the sum of each row in f64 over the same f32 values: the router's
-    /// decision reference of the numerical trace, for the test builds only.
+    /// This is `project` with the sum of each row in f64 over the same f32 values. The function is
+    /// the router's decision reference of the numerical trace, for the test builds only.
     #[cfg(test)]
     pub(super) fn project_f64(
         &self,

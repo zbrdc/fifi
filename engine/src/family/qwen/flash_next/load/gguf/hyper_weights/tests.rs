@@ -183,7 +183,7 @@ fn synthetic_mixed_types_upload_to_expected_f16() {
     );
 }
 
-/// A Q8_0 matrix is staged as stored, as many bytes as the file holds; the same tensor asked for
+/// A Q8_0 matrix is staged as stored, as many bytes as the file holds. The same tensor asked for
 /// as a vector would be widened.
 #[test]
 fn a_q80_matrix_is_kept_as_stored() {
@@ -244,8 +244,8 @@ fn a_q80_matrix_is_kept_as_stored() {
     assert!(Staging::new(&centered_q80, &[norm.dims[0]], true, false).is_err());
 }
 
-/// Q8_0 blocks of known bytes for a hyper tensor, patched into the file: a block's scale grows
-/// with its index and its lanes walk a short cycle.
+/// Q8_0 blocks of known bytes for a hyper tensor, patched into the file. A block's scale grows with
+/// its index and its lanes walk a short cycle.
 fn q80_blocks(file: &Written, entry: &Mapped) -> Vec<u8> {
     assert_eq!(entry.ty, GgufType::Q80);
     let blocks = entry.bytes as usize / 34;

@@ -1,6 +1,6 @@
-//! Conservative checks for this ignored, single-device experiment only.
-//! Not production admission: the weight upper bounds reflect the current uploader and
-//! reserves are deliberately large; allocator/driver peaks remain subject to the live guard.
+//! Conservative checks for this ignored, single-device experiment only. Not production admission:
+//! the weight upper bounds reflect the current uploader and reserves are deliberately large.
+//! Allocator/driver peaks remain subject to the live guard.
 use super::*;
 use crate::{
     family::qwen::flash_next::{

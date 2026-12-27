@@ -24,9 +24,9 @@ fn format_note(name: &str, raw: Option<&OsStr>, parsed: Option<usize>) -> Option
     Some(line)
 }
 
-/// Reports, at the first read of a switch, what its variable held and what the process will run, so a
-/// misspelt or out-of-range value is visible in the server log. Nothing is printed when the variable is
-/// unset (the default).
+/// Reports, at the first read of a switch, what its variable held and what the process will run.
+/// Thus a misspelt or out-of-range value is visible in the server log. Prints nothing for an unset
+/// variable (the default).
 pub(crate) fn note(name: &str, raw: Option<&OsStr>, parsed: Option<usize>) {
     if let Some(line) = format_note(name, raw, parsed) {
         eprintln!("{line}");

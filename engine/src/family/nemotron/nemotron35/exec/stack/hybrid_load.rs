@@ -154,7 +154,7 @@ impl<S: WeightSource> NemotronStack<S> {
         Ok(())
     }
 
-    /// The hybrid's placement and per-token split; `None` on the sequential path.
+    /// Returns the hybrid's placement and per-token split, or `None` on the sequential path.
     pub fn hybrid_report(&self) -> Option<HybridReport> {
         self.shared
             .hybrid
@@ -219,8 +219,8 @@ impl<S: WeightSource> NemotronStack<S> {
         0
     }
 
-    /// One decode row of a CPU-served MoE layer: the routed experts run on the pool while the
-    /// device computes the shared expert, then the latent down projection and residual follow.
+    /// One decode row of a CPU-served MoE layer. The routed experts run on the pool while the
+    /// device computes the shared expert. Then the latent down projection and residual follow.
     pub(super) fn moe_cpu_routed(
         &mut self,
         layer: u32,
@@ -495,9 +495,10 @@ impl<S: WeightSource> NemotronStack<S> {
     }
 }
 
-/// One MoE layer's routed experts as stored: 512 experts, an up and a down projection each,
-/// packed nibbles (`rows * columns / 2`) plus one scale byte per 16 columns. Allocation rounding
-/// comes on top; the tier replaces this with the measured cost after the first layer.
+/// One MoE layer's routed experts as stored: 512 experts, an up and a down projection each. Each
+/// projection's stored form is packed nibbles (`rows * columns / 2`) plus one scale byte per 16
+/// columns. Allocation rounding comes on top. The tier replaces this nominal size with the measured
+/// cost after the first layer.
 fn nominal_layer_bytes(experts: u32, intermediate: u32, latent: u32) -> u64 {
     let matrix = u64::from(intermediate) * u64::from(latent);
     let per_projection = matrix / 2 + matrix / 16;

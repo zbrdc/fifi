@@ -1,8 +1,8 @@
 //! Staged GGUF hyper-connection weights for the resident kernel. A vector (`norm`, `inject`)
-//! and any F16, BF16 or F32 tensor is widened to F16. A Q8_0 matrix (`down`, `up`) is kept as
-//! stored, 34 bytes a block of 32 values, which the kernels of dtype `Q80AndF16` decode value by
-//! value; an F16 copy of the decoded matrix would round every weight a second time.
-//! The expanded F16 allocations need their own admission charge before production use.
+//! and any F16, BF16 or F32 tensor is widened to F16. A Q8_0 matrix (`down`, `up`) is kept
+//! as stored, 34 bytes a block of 32 values. The kernels of dtype `Q80AndF16` decode the matrix
+//! value by value. An F16 copy of the decoded matrix would round every weight a second time. The
+//! expanded F16 allocations need their own admission charge before production use.
 
 use super::{
     GgufModel,
@@ -30,7 +30,7 @@ struct Staging<'a> {
     block_bytes: usize,
     output_bytes: usize,
     centered: bool,
-    /// A Q8_0 matrix kept as stored (`GgufType::Q80` on the device); any other tensor is F16.
+    /// A Q8_0 matrix kept as stored (`GgufType::Q80` on the device). Any other tensor is F16.
     stored: bool,
 }
 

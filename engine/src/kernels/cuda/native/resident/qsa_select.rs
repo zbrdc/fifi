@@ -3,17 +3,17 @@
 //! Child of `native::resident`, so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - The entry is called only through `CudaContext::launch_on`, on the owning thread and under
-//!   the dispatch guard. It only enqueues and returns the launch status.
-//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. Sizes,
-//!   alignment and disjointness (`super::Span`) are proved again here on the extents the kernel
-//!   touches; the C entry repeats the checks on the addresses.
-//! - `pos` and `status` may be absent; an absent one is passed as null.
+//! - The entry is called only through `CudaContext::launch_on`, on the owning thread and under the
+//!   dispatch guard. It only enqueues and returns the launch status.
+//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. This file
+//!   proves sizes, alignment and disjointness (`super::Span`) again on the extents the kernel
+//!   touches. The C entry repeats the checks on the addresses.
+//! - `pos` and `status` may be absent. The entry passes an absent one as null.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
-//! - The argument struct is a live local that the entry reads only during the call. Its
-//!   `repr(C)` mirror is private here and pinned by a `const` assert to the field order of
-//!   `qsa_select.h`. No raw pointer and no unsafe function leaves this module.
+//! - The argument struct is a live local that the entry reads only during the call. Its `repr(C)`
+//!   mirror is private here and pinned by a `const` assert to the field order of `qsa_select.h`. No
+//!   raw pointer and no unsafe function leaves this module.
 
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
@@ -73,7 +73,7 @@ pub(in crate::kernels::cuda) struct QsaSelectDims {
 }
 
 impl QsaSelectDims {
-    /// True when every dimension is inside the limits of `qsa_select.h`.
+    /// True for dimensions that are all inside the limits of `qsa_select.h`.
     pub(in crate::kernels::cuda) fn inside(self) -> bool {
         (1..=QSA_MAX_M).contains(&self.m)
             && (1..=QSA_MAX_RATIO).contains(&self.ratio)

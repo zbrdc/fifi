@@ -461,8 +461,9 @@ impl CpuForward {
         Ok(row)
     }
 
-    /// The Q/K/V controller inputs of many rows. The query weights are read once; each row's
-    /// mixes and norms read only its own stream and bank, so the rows are split over host threads.
+    /// The Q/K/V controller inputs of many rows. The function reads the query weights once. Each
+    /// row's mixes and norms read only its own stream and bank, so the function splits the rows
+    /// over host threads.
     fn prepare_attention_rows(
         &self,
         visit: LayerVisit,

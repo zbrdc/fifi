@@ -125,7 +125,7 @@ impl PleState {
     }
 
     /// Installs a saved `(history, ring)` pair, as a prefix restore brings the feed back to a
-    /// boundary. Refuses a ring of the wrong length; the history is whatever the boundary held.
+    /// boundary. Refuses a ring of the wrong length. The history is whatever the boundary held.
     pub(crate) fn resume(&mut self, history: &[u32], ring: &[f32]) -> Result<(), EngError> {
         if ring.len() != self.ring.len() {
             return Err(EngError::BadRequest(format!(
@@ -151,7 +151,8 @@ impl PleState {
         &self.ring
     }
 
-    /// The last tokens fed, at most two; empty at the start of a sequence and after end-of-sequence.
+    /// The last tokens fed, at most two. The history is empty at the start of a sequence
+    /// and after end-of-sequence.
     pub(crate) fn history(&self) -> &[u32] {
         &self.history
     }
@@ -409,7 +410,7 @@ pub(crate) fn step<P: Projector>(
     Ok(out)
 }
 
-/// The prefill profiler's slots, when the CUDA driver that dumps them is compiled in.
+/// The prefill profiler's slots for a build with the CUDA driver that dumps them compiled in.
 #[cfg(feature = "native-cuda")]
 mod step_prof {
     pub(super) fn on() -> bool {

@@ -26,7 +26,7 @@ pub(super) enum Remap {
         key_heads: usize,
         value_heads: usize,
     },
-    /// The input is value heads of `hd` values each, grouped; the file wants them tiled.
+    /// The input is value heads of `hd` values each, grouped. The file wants them tiled.
     ValueIn {
         hd: usize,
         key_heads: usize,

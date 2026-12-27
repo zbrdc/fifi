@@ -1,7 +1,7 @@
 //! Owned host bytes against one limit: a [`Quota`] and its RAII [`Charge`].
 //!
-//! One quota belongs to the owner that reserves the bytes, such as a paged KV host backing or
-//! a derived-page store. A charge releases its bytes when its last owner drops it.
+//! One quota belongs to the owner that reserves the bytes, such as a paged KV host backing or a
+//! derived-page store. A charge releases its bytes at the drop of its last owner.
 
 use std::sync::{
     Arc, Mutex,
@@ -48,7 +48,7 @@ impl Quota {
         quota
     }
 
-    /// Binds this quota's byte limit and live charges to a shared [`ResourceLedger`] if unbound.
+    /// Binds this unbound quota's byte limit and live charges to a shared [`ResourceLedger`].
     pub(crate) fn attach_resource_ledger(
         &self,
         ledger: Arc<ResourceLedger>,

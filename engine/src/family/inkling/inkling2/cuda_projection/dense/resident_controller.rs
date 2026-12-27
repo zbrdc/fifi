@@ -1,5 +1,5 @@
-//! Wide cross-pass MLP controller. Tile scratch is reused on one stream; the
-//! finished activation slab outlives it and feeds the router and expert gather.
+//! Wide cross-pass MLP controller. The controller reuses the tile scratch on one stream. The
+//! finished activation slab outlives the tile scratch and feeds the router and expert gather.
 
 use super::{
     ControllerWeights, bad,
@@ -195,8 +195,8 @@ impl ResidentController {
         self.transfer.synchronize(stream)
     }
 
-    /// Clears any pending pinned health transfer on `stream`, skipping synchronization when
-    /// `stream` has already drained.
+    /// Clears any pending pinned health transfer on `stream`. For a `stream` that has already
+    /// drained, the call skips the synchronization.
     pub(in crate::family::inkling::inkling2) fn complete_on(
         &mut self,
         stream: &DeviceStream,

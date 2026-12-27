@@ -1,12 +1,12 @@
-//! The teacher-forced quality leg of the lineage's step: a model of the lineage scored over a
-//! fixed id stream through [`crate::family::teacher_forced`], so `scripts/kld_vs_llamacpp` pairs
-//! its sidecars with another engine's or with its own exact route.
+//! The teacher-forced quality leg of the lineage's step is a model of the lineage scored over a
+//! fixed id stream through [`crate::family::teacher_forced`]. Thus `scripts/kld_vs_llamacpp` pairs
+//! the leg's sidecars with another engine's or with the leg's own exact route.
 //!
 //! The leg prefills each window's unscored tokens through the chunked prefill, then feeds one
 //! forced token per scored position through the decode step. With `KVQ_EXACT` set the products
-//! decode their weights over f32 rows and the prompt's attention scores in f32: that run is the
-//! reference the other arms are scored against. `KVQ_EXACT=chunks` or `=rows` does so for one
-//! of the two routes only.
+//! decode their weights over f32 rows and the prompt's attention scores in f32. That run is the
+//! reference the other arms are scored against. `KVQ_EXACT=chunks` or `=rows` does so for one of
+//! the two routes only.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use crate::family::teacher_forced::{Run, score_windows};
 use crate::kernels::cuda::CudaContext;
 use crate::weights::{GgufLimits, GgufWeights};
 
-/// Prompt rows fed per call; the step cuts them into its own chunks.
+/// Prompt rows fed per call. The step cuts them into its own chunks.
 const FEED_ROWS: usize = 1024;
 
 /// The step as a token stepper: embedding rows gathered on the host, the logits row read back.

@@ -27,7 +27,7 @@ fn stream_error(message: &str) -> EngError {
     EngError::MemoryPlan(format!("chunk expert stream: {message}"))
 }
 
-/// Mapped checkpoints are sized from headers; in-memory fixtures need only expert zero.
+/// Mapped checkpoints are sized from headers. In-memory fixtures need only expert zero.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(super) fn stream_plan<S: WeightSource>(
     source: &mut S,
@@ -128,7 +128,7 @@ fn stream_memory_plan(
     })
 }
 
-/// Reserve before context creation and hot placement; the unset/default path is unchanged.
+/// Reserve before context creation and hot placement. The unset/default path is unchanged.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(super) fn reserve_streaming<S: WeightSource>(
     spec: &super::NemotronExecSpec,
@@ -169,12 +169,11 @@ pub(super) fn reserve_streaming<S: WeightSource>(
     Ok(())
 }
 
-/// The prefill-chunk device arm: stream the layer's routed experts over PCIe
-/// once per layer per chunk and run the grouped NVFP4 kernel per (row, expert)
-/// pair — up, guarded device relu-squared, down, then the host weighted sum. The
-/// result contract matches the CPU pool's `routed_batch`: one latent row per
-/// input row. The banks are sized once (one layer's routed bytes) and reused
-/// for every later layer and chunk.
+/// The prefill-chunk device arm streams the layer's routed experts over PCIe once per layer per
+/// chunk. The arm runs the grouped NVFP4 kernel per (row, expert) pair: up, guarded device
+/// relu-squared, down, then the host weighted sum. The result contract matches the CPU pool's
+/// `routed_batch`: one latent row per input row. The arm sizes the banks once (one layer's routed
+/// bytes) and reuses the banks for every later layer and chunk.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(super) fn gpu_stream_routed<S: WeightSource>(
     cuda: &mut crate::family::nemotron::nemotron35::cuda_projection::CudaProjector,

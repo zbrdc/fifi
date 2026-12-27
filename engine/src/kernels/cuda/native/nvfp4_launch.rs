@@ -1,8 +1,8 @@
-//! Native boundary for the existing NVFP4 grouped launch; no kernel or ABI changes.
-//! Pointer encoding stays here. Context owns the uploaded tables, keeps payloads
-//! borrowed, and serializes each flag's reuse until its checked completion.
-//! Allocation/free synchronizes before reclaiming any queued allocation, as for
-//! the other resident launches. Call only under the context dispatch guard.
+//! Native boundary for the existing NVFP4 grouped launch. This boundary changes no kernel and no
+//! ABI. Pointer encoding stays here. Context owns the uploaded tables, keeps payloads borrowed,
+//! and serializes each flag's reuse until its checked completion. Allocation/free synchronizes
+//! before reclaiming any queued allocation, as for the other resident launches. Call only under the
+//! context dispatch guard.
 
 use super::resident::{RawRange, RawStream, Span};
 use super::{DeviceFailure, RawDevice, STAGE_NONE, WorkspaceRaw, checked, invalid_argument};

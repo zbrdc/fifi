@@ -1,13 +1,14 @@
 //! Shared Gemma-family per-layer input (PLE) block over existing CUDA kernels.
 //!
-//! Computes the token-conditioned per-layer residual block used by Bolt E4B (and any future
-//! Gemma 4 checkpoint with `hidden_size_per_layer_input > 0`):
+//! Computes the token-conditioned per-layer residual block used by Bolt E4B (and any future Gemma 4
+//! checkpoint with `hidden_size_per_layer_input > 0`):
 //! - Before layer 0 ([`GemmaPle::begin_chunk`]): projects the scaled embedding rows `h1` through
 //!   `per_layer_model_proj` into `[n, layers * dim]` and scales by `hidden^-0.5`.
-//! - After each layer's post-normed feed-forward sum `r2` ([`GemmaPle::apply_layer`]): norms that
-//!   layer's strided slice, gathers the per-layer token embedding row via `embed_native`, mixes
-//!   `(ple_norm + sqrt(dim) * ple_tbl) * 2^-0.5`, gates by `gelu_tanh(r2 @ inp_gate)`, projects
-//!   back to `hidden`, post-norms, adds to `r2`, and multiplies by `layer_output_scale`.
+//! - After each layer's post-normed feed-forward sum `r2` ([`GemmaPle::apply_layer`]): norms
+//!   that layer's strided slice and gathers the per-layer token embedding row via `embed_native`.
+//!   The block mixes `(ple_norm + sqrt(dim) * ple_tbl) * 2^-0.5`, gates by
+//!   `gelu_tanh(r2 @ inp_gate)`, projects back to `hidden`, post-norms, adds to `r2`,
+//!   and multiplies by `layer_output_scale`.
 //!
 //! All arithmetic reuses existing `add_rmsnorm_q8_strided`, `embed_native`, `row_scale`,
 //! `row_add`, `gelu_ffn_quantized`, and `StepIo` projections with zero new kernels.

@@ -1,5 +1,5 @@
-//! Test-only ten-pick routed MoE probe with GPU classification and staged disk refills.
-//! The host drives the existing bank policy; this is not a production executor.
+//! Test-only ten-pick routed MoE probe with GPU classification and staged disk refills. The host
+//! drives the existing bank policy. This probe is not a production executor.
 #[path = "routed_probe/matched_precision.rs"]
 mod matched_precision;
 
@@ -30,7 +30,7 @@ use crate::{
 
 pub(in super::super::super) struct Inputs<'a> {
     pub layer: usize,
-    /// The arithmetic the step under test runs; the probe's experts run the same one.
+    /// The arithmetic the step under test runs. The probe's experts run the same arithmetic.
     pub precision: GgufDecodePrecision,
     pub host_capture: &'a std::path::Path,
     pub x: DeviceRange<'a>,

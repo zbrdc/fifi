@@ -1,6 +1,6 @@
 //! Native page-local position control. Only the dispatch-guarded composite calls this entry.
-//! RawRange proves live allocation bounds; sizes, alignment, geometry and overlap are rechecked
-//! here and in CUDA. Device frees synchronize; no raw pointer leaves this module.
+//! RawRange proves live allocation bounds. This module and the CUDA entry recheck sizes, alignment,
+//! geometry and overlap. Device frees synchronize. No raw pointer leaves this module.
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 use std::{
     ffi::{c_int, c_void},

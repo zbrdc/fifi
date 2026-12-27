@@ -1,8 +1,8 @@
 //! Host-side logical-to-stored row plan for GGUF DeltaNet value heads.
 
-/// Map grouped logical rows to the file's tiled rows. The first `skip` rows
-/// are unchanged; the remainder must contain exactly `value_heads` heads.
-/// This is the row-level equivalent of `projector::untile`.
+/// Map grouped logical rows to the file's tiled rows. The first `skip` rows are unchanged.
+/// The remainder must contain exactly `value_heads` heads. This is the row-level equivalent
+/// of `projector::untile`.
 pub(super) fn delta_rows(
     skip: usize,
     head_dim: usize,

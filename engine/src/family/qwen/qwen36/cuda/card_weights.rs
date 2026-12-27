@@ -9,9 +9,9 @@ use crate::{
     weights::GgufWeights,
 };
 
-/// The `load_sliced` arguments of `card`'s manifest: whole tensors named
-/// whole, sliced tensors named with their slice, and the card-zero-only
-/// tensor (the embedding) named only on card 0.
+/// The `load_sliced` arguments of `card`'s manifest: whole tensors named whole, sliced tensors
+/// named with their slice. These arguments name the card-zero-only tensor (the embedding) only on
+/// card 0.
 pub(crate) fn card_upload_plan(load: &CardLoad, card: usize) -> CardUploadPlan {
     let mut plan = CardUploadPlan::default();
     for entry in &load.entries {

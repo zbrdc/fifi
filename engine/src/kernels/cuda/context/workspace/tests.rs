@@ -52,8 +52,8 @@ fn input(tokens: usize, k: usize) -> Vec<f32> {
         .collect()
 }
 
-/// The exact result for rows `first..first + rows`: every product and partial sum
-/// is an integer far below 2^24, so the device sum equals this one bit for bit.
+/// The exact result for rows `first..first + rows`: every product and partial sum is an integer far
+/// below 2^24. Thus the device sum equals this result bit for bit.
 fn expected(first: usize, rows: usize, x: &[f32], k: usize) -> Vec<f32> {
     x.chunks_exact(k)
         .flat_map(|token| {
@@ -263,8 +263,8 @@ fn a_nested_borrow_of_the_workspace_is_a_plain_error_and_does_not_latch() {
 const CHILD_ENV: &str = "INFERENCE_CUDA_WORKSPACE_CHILD";
 const CHILD_TEST: &str = "kernels::cuda::context::workspace::tests::a_failed_free_in_a_grow_child";
 
-/// A failed free latches the backend for the whole process, so the case runs in
-/// a child process: the parent re-runs this binary on the child test only.
+/// A failed free latches the backend for the whole process. Thus the case runs in a child process:
+/// the parent re-runs this binary on the child test only.
 #[test]
 fn a_failed_free_inside_a_grow_stops_the_call_in_flight() {
     if !device_present("a_failed_free_inside_a_grow_stops_the_call_in_flight") {

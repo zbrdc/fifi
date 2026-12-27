@@ -10,8 +10,8 @@ pub(super) enum BlockState {
         conv: Tensor,
         ssm: Tensor,
     },
-    /// The projected K/V caches live on the stack (mutable rows, one per
-    /// token); the state only tracks the geometry via the block kind.
+    /// The projected K/V caches live on the stack (mutable rows, one per token). The state only
+    /// tracks the geometry via the block kind.
     Attention,
     Moe,
 }

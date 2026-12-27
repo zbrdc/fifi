@@ -265,8 +265,8 @@ fn prepare_controller_gates_are_the_lane_order_rms_norm_bits() {
 }
 
 /// The rows entry (the caller's `[input, message, gamma, gain, forget, out]` per role) is the
-/// packed launch bit for bit, with the same health; an output row that shares a byte with a row
-/// of another role is refused before any launch.
+/// packed launch bit for bit, with the same health. An output row that shares a byte with a row of
+/// another role is refused before any launch.
 #[test]
 fn rows_controller_norm_equals_the_packed_launch_bit_for_bit() {
     use crate::EngError;

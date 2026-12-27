@@ -1,10 +1,10 @@
 //! The Nemotron configuration of the shared expert tier (`crate::expert_tier`).
 //!
-//! `NEM35_CPU_EXPERTS=1` turns the hybrid on: the routed experts of most MoE layers run on the
-//! host CPU from read-only mapped shards, a few layers stay resident on the GPU, and nothing is
-//! uploaded per token for a routed expert. This file holds only what is Nemotron's: the
-//! environment variables and the runtime state the stack carries; placement, residency, the CPU
-//! pool and the CPU/GPU hand-off are the tier's.
+//! `NEM35_CPU_EXPERTS=1` turns the hybrid on: the routed experts of most MoE layers run on the host
+//! CPU from read-only mapped shards. A few layers stay resident on the GPU. Nothing is uploaded per
+//! token for a routed expert. This file holds only what is Nemotron's: the environment variables
+//! and the runtime state the stack carries. Placement, residency, the CPU pool and the CPU/GPU
+//! hand-off are the tier's.
 
 use std::time::Duration;
 

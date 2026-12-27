@@ -43,8 +43,8 @@ pub(crate) fn expected_code_words(avg_bits: u8, hd: usize) -> usize {
         .max(1)
 }
 
-/// True when the geometry is supported by the native CUDA and Metal derived kernels
-/// (`gqa in 1..=16`, `head_dim` a multiple of `32` in `32..=256`).
+/// True for a geometry that the native CUDA and Metal derived kernels support (`gqa in 1..=16`,
+/// `head_dim` a multiple of `32` in `32..=256`).
 pub(crate) fn eligible_geometry(hq: usize, hkv: usize, hd: usize) -> bool {
     hkv > 0
         && hq.is_multiple_of(hkv)

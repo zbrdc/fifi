@@ -1,12 +1,12 @@
 //! The element-wise residual sum of the Gemma 4 Humanizer step: one launch computing
 //! out = x + y in f32.
 //!
-//! [CudaContext::row_add] queues the kernel on a [DeviceStream] and returns when it is
-//! queued. It allocates nothing, copies nothing and never synchronizes.
+//! [CudaContext::row_add] queues the kernel on a [DeviceStream] and returns without waiting for the
+//! kernel. It allocates nothing, copies nothing and never synchronizes.
 //!
-//! Every refusal is a BadRequest and happens before any native call: the backend is
-//! usable, n is a multiple of 32 in 32..=4194304, the three ranges hold n floats at
-//! 4-byte alignment, and out overlaps no byte of x or y.
+//! Every refusal is a BadRequest and happens before any native call. The function requires a usable
+//! backend and n a multiple of 32 in 32..=4194304. The function requires that the three ranges hold
+//! n floats at 4-byte alignment and that out overlaps no byte of x or y.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{
@@ -18,7 +18,7 @@ use crate::kernels::cuda::native::resident::row_add::{RowAddRaw, row_add_launch}
 pub(crate) const MAX_ROW_ADD_ELEMS: usize = 4_194_304;
 
 /// With `fused` set, `out` holds the published bf16 roundtrip (nonfinite sums become 0 with the
-/// flag's bit0 set) instead of the plain sum; `fused` requires `flag`.
+/// flag's bit0 set) instead of the plain sum. `fused` requires `flag`.
 pub(crate) struct RowAddCall<'b> {
     pub(crate) out: DeviceRange<'b>,
     pub(crate) x: DeviceRange<'b>,

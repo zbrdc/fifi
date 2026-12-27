@@ -6,8 +6,8 @@ use crate::kernels::{PackedWeight, QuantizationMode, QuantizationSpec};
 use crate::tensor::{Dtype, Tensor};
 use crate::weights::WeightSource;
 
-/// Validated at construction: payload, scale, and bias storage are checked against the
-/// logical shape and the quantization the weight plan resolved.
+/// Validated at construction: payload, scale, and bias storage are compared against the logical
+/// shape and the quantization the weight plan resolved.
 #[derive(Debug)]
 pub struct ProjectionWeights {
     packed: PackedWeight,

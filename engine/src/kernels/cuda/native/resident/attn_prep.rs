@@ -3,11 +3,12 @@
 //! `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns the
-//!   context and under the dispatch guard. It only enqueues and returns.
-//! - Every range is a `RawRange`, proved inside a live allocation by `raw_range`. Sizes, alignment
-//!   and disjointness (`super::Span`) are proved again here, on the extents the kernel touches,
-//!   before the call; the C entry repeats the alignment and shape checks on the addresses.
+//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns
+//!   the context and under the dispatch guard. It only enqueues and returns.
+//! - Every range is a `RawRange`, proved inside a live allocation by `raw_range`. Before the
+//!   call, this file proves again the sizes, the alignment and the disjointness (`super::Span`)
+//!   on the extents that the kernel touches. The C entry repeats the alignment and shape checks
+//!   on the addresses.
 //! - The C argument struct is built in one `unsafe` block that cites those checks.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.

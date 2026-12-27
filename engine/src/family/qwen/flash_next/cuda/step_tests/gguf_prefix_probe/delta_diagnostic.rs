@@ -1,5 +1,5 @@
-//! Test-only DeltaNet boundary reads. Recomputations reuse Q8 scratch when selected;
-//! the live core and mixer output are checked for preservation.
+//! Test-only DeltaNet boundary reads. Recomputations reuse Q8 scratch in the selected mode. The
+//! live core and mixer output are checked for preservation.
 use super::*;
 use crate::kernels::cuda::DeviceBuffer;
 

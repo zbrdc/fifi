@@ -1,13 +1,13 @@
 //! The embedding row of a token, read on the host.
 //!
 //! WHAT: [`embedding_row`] reads leading slice `token` of the pack's BF16 `embed_tokens` with
-//! `StreamedCheckpoint::read_slice_into` and widens it to F32 (exact); [`stream_row`] repeats it
-//! across the hyper-connection branches, the initial residual stream of one token.
-//! WHY this form: it is the gather every other family uses (Flint's `embedding_rows`, the Flint EXL3
-//! loader, the Qwen3.6 host path): one positioned read of 5 KiB per token, served from the page
-//! cache once warm, so the 1.18 GiB table is never staged and needs no second copy in RAM.
-//! The step adds `branches` copies of the row (`step.rs`, `run`), which the device takes as one
-//! 40 KiB upload.
+//! `StreamedCheckpoint::read_slice_into` and widens it to F32 (exact). [`stream_row`] repeats the
+//! row across the hyper-connection branches, the initial residual stream of one token. WHY this
+//! form: it is the gather every other family uses (Flint's `embedding_rows`, the Flint EXL3 loader,
+//! the Qwen3.6 host path). The gather is one positioned read of 5 KiB per token, served from the
+//! page cache after warm-up. Thus the 1.18 GiB table is never staged and needs no second copy in
+//! RAM. The step adds `branches` copies of the row (`step.rs`, `run`), which the device takes
+//! as one 40 KiB upload.
 
 use crate::{
     EngError,

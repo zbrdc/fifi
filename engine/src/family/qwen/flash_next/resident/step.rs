@@ -13,10 +13,10 @@
 //! permit makes no native call, so the synchronization budget does not change.
 //!
 //! Expert page sets: `moe::step_paged` releases the previous layer's set after its router readback.
-//! `step` releases the last set when `run` returns, with `run`'s graphs already dropped. In
+//! `step` releases the last set as soon as `run` returns, with `run`'s graphs already dropped. In
 //! `Generate` and `Record` the `evaluate` has consumed it. In `Prompt` the last layer's MoE output
-//! is never evaluated, and after an error the failed step's graphs are never evaluated either, so
-//! no evaluation can read or write those pages any more.
+//! is never evaluated. After an error the failed step's graphs are never evaluated either. Thus no
+//! evaluation can read or write those pages any more.
 
 use super::ops::{Ctx, linear, values};
 use super::prefetch::TokenIdentity;

@@ -1,4 +1,4 @@
-//! Staged GGUF shared-expert execution. One row runs the original path; an exact batched window
+//! Staged GGUF shared-expert execution. One row runs the original path. An exact batched window
 //! runs the shared expert once per row on that row's slices of the plan's slots.
 #![cfg_attr(
     not(test),
@@ -17,7 +17,8 @@ use crate::{
 };
 
 impl FlashStep<'_> {
-    /// Writes the ungated shared expert output to `SharedOut`; the MoE combine applies its gate.
+    /// Writes the ungated shared expert output to `SharedOut`. The MoE combine applies the shared
+    /// expert's gate.
     pub(super) fn gguf_shared_expert(&self, layer: usize) -> Result<(), EngError> {
         self.gguf_shared_expert_rows(layer, 1)
     }

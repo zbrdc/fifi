@@ -49,7 +49,7 @@ impl DeltaColumnReader {
         })
     }
 
-    /// Read complete logical rows; source offsets and lengths are encoded bytes.
+    /// Read complete logical rows. Source offsets and lengths are encoded bytes.
     pub(super) fn read(
         &self,
         offset: usize,

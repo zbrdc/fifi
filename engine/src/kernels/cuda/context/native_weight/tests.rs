@@ -1,11 +1,11 @@
 //! Host and device tests of the native-layout upload.
 //!
-//! Host: the shape gates of `checked_native` and the whole-row chunk arithmetic of
-//! `RowChunkPlan` (no chunk splits a row, the last chunk may be short, a row wider than the
-//! limit is its own chunk). Device (3090): the upload round trip of every type and a
-//! 16-expert stack through a small chunk limit, the free of a failed read (the live-byte
-//! count returns), and a Native weight through `matvec_q` against the integer reference.
-//! Device tests assume `--test-threads=1`.
+//! The host tests cover the shape gates of `checked_native`. They also cover the whole-row chunk
+//! arithmetic of `RowChunkPlan`. In that arithmetic, no chunk splits a row, and the last chunk may
+//! be short. A row wider than the limit is its own chunk. The device tests (3090) cover the upload
+//! round trip of every type and a 16-expert stack through a small chunk limit. They also cover the
+//! free of a failed read (the live-byte count returns). A last device test runs a Native weight
+//! through `matvec_q` against the integer reference. Device tests assume `--test-threads=1`.
 
 use super::*;
 use crate::kernels::cuda::resident::matvec_q::{MatvecCall, tests::reference};
@@ -324,8 +324,9 @@ fn the_upload_ring_grows_for_a_wider_chunk_and_the_bytes_still_land_in_file_orde
     );
 }
 
-/// The rates of the native and the tiled upload of one 576 MiB Q4_K tensor, read from memory so
-/// that the file is not the limit. Manual: run explicitly under the card lease.
+/// The test reports the rates of the native and the tiled upload of one 576 MiB Q4_K tensor. It
+/// reads the tensor from memory, so the file is not the limit. Manual: run explicitly under the
+/// card lease.
 #[test]
 #[ignore = "manual upload rate under the GPU lease"]
 fn the_native_and_tiled_uploads_report_their_rates() {

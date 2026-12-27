@@ -5,12 +5,12 @@
 use crate::family::decode_step::launch::Launch;
 use crate::{EngError, kernels::cuda::DeviceRange};
 
-/// How many rows of a prefill piece the trace keeps: the last five, enough to see the seam
-/// rows next to the far rows without dumping the whole piece.
+/// How many rows of a prefill piece the trace keeps: the last five. These rows are enough to see
+/// the seam rows next to the far rows without dumping the whole piece.
 const PREFILL_TRACE_ROWS: usize = 5;
 
 /// Reads one F32 range back to host values (little-endian). `read_at` orders the copy on the
-/// stream, so the values are final when it returns.
+/// stream, so the values are final after it returns.
 pub(super) fn f32_range(
     launch: &Launch<'_>,
     range: &DeviceRange<'_>,

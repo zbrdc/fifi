@@ -6,9 +6,9 @@
 //! Safety invariants this file relies on:
 //! - The entry is called only through `CudaContext::launch_on`, on the owning thread and under the
 //!   dispatch guard. It only enqueues and returns the launch status.
-//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. Sizes,
-//!   alignment and disjointness (`super::Span`) are proved again here, before the call, on the
-//!   extents the kernel touches; the C entry repeats the checks on the addresses.
+//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. This file
+//!   proves sizes, alignment and disjointness (`super::Span`) again, before the call, on the
+//!   extents the kernel touches. The C entry repeats the validation on the addresses.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
 //! - The C argument struct is a live local that the entry reads only during the call. Its `repr(C)`

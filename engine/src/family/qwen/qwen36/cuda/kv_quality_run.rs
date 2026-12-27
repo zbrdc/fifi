@@ -1,13 +1,13 @@
-//! The KV-cache-form quality leg: teacher-forced scoring of one cache form (fp16 or int8) over
-//! long windows of a fixed token stream, on the GGUF weights and the chunked prefill path the
-//! default start serves.
+//! The KV-cache-form quality leg: teacher-forced scoring of one cache form (fp16 or int8) over long
+//! windows of a fixed token stream. The scoring runs on the GGUF weights and the chunked prefill
+//! path the default start serves.
 //!
-//! One form per process, driven by the environment (the served API cannot return per-position
-//! log-probabilities). Every window prefills the tokens before its scored region through the
-//! chunked path, then feeds each true token one at a time and reads the full logits row of the
-//! next position. The rows are narrowed to the sampler vocabulary and scored into the per-window
-//! sidecars of `family::teacher_forced`, which also reads the stream, the windows and the
-//! reference run from the environment.
+//! The environment drives one form per process. The reason is that the served API cannot return
+//! per-position log-probabilities. Every window prefills the tokens before its scored region
+//! through the chunked path. The window then feeds each true token one at a time. The window reads
+//! the full logits row of the next position. The leg narrows the rows to the sampler vocabulary
+//! and scores them into the per-window sidecars of `family::teacher_forced`. That module also reads
+//! the stream, the windows and the reference run from the environment.
 //!
 //! The pairing, the bootstrap and the verdict run on the host from the sidecars of two runs.
 

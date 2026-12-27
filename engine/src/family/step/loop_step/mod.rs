@@ -1,5 +1,6 @@
 //! The CUDA step of the lineage: one executor over the shared step for every model the family's
-//! recipe describes, its device load, and the legs that score and check it on a card.
+//! recipe describes. The module also holds the model's device load and the legs that score
+//! and check the model on a card.
 
 #[cfg(feature = "native-cuda")]
 pub(crate) mod serve;

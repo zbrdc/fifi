@@ -604,8 +604,8 @@ impl DenseStep {
                 .is_ok_and(|out| logits <= out.bytes())
     }
 
-    /// Score packed FP32 rows already produced by a device stage. The producer
-    /// must have completed before this call; only scores cross back to the host.
+    /// Score packed FP32 rows already produced by a device stage. The producer must have completed
+    /// before this call. Only scores cross back to the host.
     pub(super) fn project_resident_router_rows(
         &self,
         context: &CudaContext,

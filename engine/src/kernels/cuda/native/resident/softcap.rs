@@ -2,13 +2,13 @@
 //! (declared in native/resident/softcap.h). Child of native::resident.
 //!
 //! Safety invariants this module relies on:
-//! - RawRange::new proved each range in bounds. This module re-proves that out and x
-//!   hold n floats each at 4-byte alignment, and that out, which the kernel writes,
-//!   is either exactly x or disjoint from x. The C entry repeats the address checks.
-//! - Launch-only: a fault surfaces at the next synchronize; allocations stay valid until
-//!   then because inference_cuda_free synchronizes the device first.
-//! - Every call runs under the process dispatch guard on the owning thread
-//!   (decisions 0023 and 0024). No raw pointer leaves this module.
+//! - RawRange::new proved each range in bounds. This module re-proves that out and x hold n floats
+//!   each at 4-byte alignment. The module also proves again that out, which the kernel writes, is
+//!   either exactly x or disjoint from x. The C entry repeats the address checks.
+//! - Launch-only: a fault surfaces at the next synchronize. Allocations stay valid until then
+//!   because inference_cuda_free synchronizes the device first.
+//! - Every call runs under the process dispatch guard on the owning thread (decisions 0023
+//!   and 0024). No raw pointer leaves this module.
 
 use std::ffi::{c_int, c_void};
 use std::mem::offset_of;

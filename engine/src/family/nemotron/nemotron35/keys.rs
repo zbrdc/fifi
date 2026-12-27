@@ -92,7 +92,7 @@ type KeyPart = (K, P);
 type BlockKey = (Option<u32>, K, P);
 
 impl NemotronTextSpec {
-    /// Classify one index name; this does not validate payloads or inventory completeness.
+    /// Classify one index name. This method does not validate payloads or inventory completeness.
     pub fn key_plan(&self, name: &str) -> Result<NemotronPlannedKey, EngError> {
         let err = |d: &str| key_error(name, d);
         for (p, m) in [

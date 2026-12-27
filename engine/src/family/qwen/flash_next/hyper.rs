@@ -73,7 +73,7 @@ pub(crate) struct HyperWeights<'a, W> {
 pub(crate) struct HyperRead {
     /// Mixed block input, length `hidden`.
     pub(crate) mixed: Vec<f32>,
-    /// Per-branch apply gate, length `branches`, when the weights have an inject projection.
+    /// Per-branch apply gate, length `branches`, for weights with an inject projection.
     pub(crate) gate: Option<Vec<f32>>,
 }
 

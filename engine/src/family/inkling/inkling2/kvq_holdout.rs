@@ -1,8 +1,8 @@
-//! The derived attention reference on real tensors: the inputs and the exact output of one
-//! global attention, captured from a CPU forward of the release weights on recorded prompt
-//! ids. Fitted pages are scored twice, through the codec's table and through the device
-//! kernel's int8 table. Ignored unless `FIFI_INKLING2_GGUF` (the weights) and
-//! `FIFI_KVQ_HOLDOUT_IDS` (a comma-separated token id file) are set; optional
+//! The derived attention reference on real tensors: the inputs and the exact output of one global
+//! attention. Both were captured from a CPU forward of the release weights on recorded prompt ids.
+//! Fitted pages are scored twice, through the codec's table and through the device kernel's int8
+//! table. The test is ignored without both `FIFI_INKLING2_GGUF` (the weights)
+//! and `FIFI_KVQ_HOLDOUT_IDS` (a comma-separated token id file) set. Optional
 //! `FIFI_KVQ_HOLDOUT_CHUNK` overrides the default `32`-row page size.
 
 use std::{fs, path::Path, sync::Arc};

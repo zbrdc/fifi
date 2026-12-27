@@ -1,9 +1,9 @@
 //! The request side of the canonical device sampler.
 //!
-//! The CUDA kernels and the Rust reference in
-//! `reference_tests` are to implement ONE definition of a draw and agree bit for bit. This
-//! file holds the part the executor needs at run time: the exact encoding of a request's
-//! `temperature` and `top_p` that the start block carries to the device.
+//! The CUDA kernels and the Rust reference in `reference_tests` are to implement ONE definition of
+//! a draw and agree bit for bit. This file holds the part the executor needs at run time: the
+//! exact encoding of a request's `temperature` and `top_p`. The start block carries that encoding
+//! to the device.
 //!
 //! - The device multiplies by `inv_t`, so the host rounds `1/T` once, in f64.
 //! - The nucleus threshold is `ceil(top_p_m * total / 2^top_p_e)` over exact integers. It needs

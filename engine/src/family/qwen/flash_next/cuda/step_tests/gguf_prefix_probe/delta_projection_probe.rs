@@ -1,4 +1,4 @@
-//! Test-only matched-input DeltaNet projections; no recurrent state or full model execution.
+//! Test-only matched-input DeltaNet projections. No recurrent state or full model execution.
 use super::*;
 use crate::{
     family::{

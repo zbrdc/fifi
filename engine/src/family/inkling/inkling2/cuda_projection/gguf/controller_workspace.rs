@@ -6,13 +6,13 @@ use crate::family::inkling::inkling2::switches::Switch;
 pub(super) const TILE_ROWS: usize = 8;
 const MAX_BYTES: usize = 4 << 20;
 
-/// The prompt tile sizes, widest first: the admission below steps down them by the free memory,
-/// and the exact projection kernels take a whole tile of one of them. 512 is the most rows one
+/// The prompt tile sizes, widest first: the admission below steps down them by the free memory. The
+/// exact projection kernels take a whole tile of one of these sizes. 512 is the most rows one
 /// relative attention snapshot serves.
 pub(in crate::family::inkling::inkling2) const PROMPT_TILES: [usize; 4] = [512, 256, 128, 64];
 
-/// The most rows a prompt tile takes: the widest prompt tile when both wide weight paths are on,
-/// else the legacy 8.
+/// The most rows a prompt tile takes: the widest prompt tile with both wide weight paths on, else
+/// the legacy 8.
 pub(super) fn target_rows() -> usize {
     if Switch::PrefillQ8Visit.on() && Switch::PrefillWeightWide.on() {
         PROMPT_TILES[0]

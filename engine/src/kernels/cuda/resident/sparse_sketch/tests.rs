@@ -30,8 +30,8 @@ fn reference(
     want
 }
 
-/// The kernel's f32 tree can land one fp16 quantum away from the exact f64 sum when the sum
-/// straddles a rounding boundary, so allow ~1.5 quanta of slack around it.
+/// For a sum that straddles a rounding boundary, the kernel's f32 tree can land one fp16 quantum
+/// away from the exact f64 sum. Thus allow ~1.5 quanta of slack around it.
 fn within(want: f64, got: f32) -> bool {
     (got as f64 - want).abs() <= want.abs() * (1.0 / 512.0) + 1e-4
 }

@@ -22,7 +22,7 @@ pub(super) struct ChunkStart {
     pub(super) hyper: ExecutionTensor,
     /// Scaled PLE embedding `[T, heads * head_dim]`.
     pub(super) emb: ExecutionTensor,
-    /// The n-gram history after the last token; the step commits it.
+    /// The n-gram history after the last token. The step commits the history.
     pub(super) history: Vec<u32>,
 }
 

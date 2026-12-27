@@ -1,5 +1,5 @@
-//! Opt-in layer-major prefill. Each chunk publishes state and its last prediction
-//! together; a failed chunk leaves the preceding committed chunk untouched.
+//! Opt-in layer-major prefill. Each chunk publishes state and its last prediction together. A
+//! failed chunk leaves the preceding committed chunk untouched.
 
 use std::ffi::OsStr;
 

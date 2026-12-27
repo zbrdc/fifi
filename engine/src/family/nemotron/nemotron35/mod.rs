@@ -25,7 +25,7 @@ pub use keys::{NemotronKeyClass, NemotronPlannedKey, NemotronTensorPart};
 use crate::{EngError, checkpoint_json::UniqueValue};
 use serde_json::Value;
 
-/// The pinned config declares no RoPE parameters; the reference attention does not rotate Q or K.
+/// The pinned config declares no RoPE parameters. The reference attention does not rotate Q or K.
 pub const NEMOTRON_ROTATION_PROVENANCE: &str = "transformers 5.10.0.dev0, models/nemotron_h/modeling_nemotron_h.py, NemotronHAttention.forward (lines 851-893); SHA-256 859ff78fae71fa3f8857e4ea0620c43aebea624e310e8422c124c507131398d2. No rotary application; apply_rotary_pos_emb has no callers.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,7 +224,7 @@ impl NemotronTextSpec {
         &self.excluded_members
     }
 
-    /// Check execution scope only; this does not resolve a configuration member.
+    /// Validate execution scope only. This method does not resolve a configuration member.
     pub fn validate_execution_member(&self, member: &str) -> Result<(), EngError> {
         for excluded in &self.excluded_members {
             if member == excluded

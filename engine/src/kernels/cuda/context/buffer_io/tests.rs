@@ -102,9 +102,9 @@ fn public_request_hooks_count_success_refuse_failures_and_exclude_upload() {
 
 /// Bytes of the fixed fragment-order `xf` buffer.
 const XF_FRAGMENT: usize = 1_048_592;
-/// Packs queued ahead of the call under test in the ordering test. A pack of 256
-/// tokens of 32768 values moves about 50 MB, so the backlog keeps the stream busy
-/// for far longer than the host needs to queue the call behind it.
+/// Packs queued ahead of the call under test in the ordering test. A pack of 256 tokens of 32768
+/// values moves about 50 MB. Thus the backlog keeps the stream busy for far longer than the host
+/// needs to queue the call behind the backlog.
 const BACKLOG_LAUNCHES: usize = 1000;
 
 /// A deterministic byte pattern: byte `i` is `i % 251`, so it never repeats within a page.

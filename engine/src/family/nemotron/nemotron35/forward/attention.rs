@@ -10,10 +10,10 @@ use crate::{
     tensor::{Dtype, Tensor},
 };
 
-/// Run a full causal sequence `[T, hidden_size]` through one attention block.
-/// All weights are F32; projections use `[out, in]` storage, without biases.
-/// The pinned geometry is 32 query heads, 2 KV heads, dimension 128, epsilon 1e-5.
-/// Smaller geometries use the same operation for portable reference checks.
+/// Run a full causal sequence `[T, hidden_size]` through one attention block. All weights are F32.
+/// Projections use `[out, in]` storage, without biases. The pinned geometry is 32 query heads, 2 KV
+/// heads, dimension 128, epsilon 1e-5. Smaller geometries use the same operation for portable
+/// reference checks.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_block_forward(
     norm_weight: &Tensor,
@@ -175,13 +175,12 @@ pub(crate) fn attention_block_forward_with_projector<P: Projector<Weight = Tenso
     )
 }
 
-/// One token through an attention block with incremental key/value caches
-/// (`keys`/`values` are `[capacity, kv_width]`; row `position` receives this
-/// token's projections). The per-row math is identical to
-/// `attention_block_forward_with_projector` — projections are row-independent
-/// (project_rows calls `linear` per row), and the causal loop reuses the same
-/// dot, softmax, and accumulation orders for this one position — so results
-/// are bit-identical to replaying the full prefix.
+/// One token through an attention block with incremental key/value caches (`keys`/`values` are
+/// `[capacity, kv_width]`, and row `position` receives this token's projections). The per-row math
+/// is identical to `attention_block_forward_with_projector`. Projections are row-independent
+/// (project_rows calls `linear` per row), and the causal loop reuses the same dot, softmax,
+/// and accumulation orders for this one position. Thus results are bit-identical to replaying the
+/// full prefix.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors the batch block function"

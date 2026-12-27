@@ -2,13 +2,13 @@
 //! (declared in native/resident/rope_gemma.h). Child of native::resident.
 //!
 //! Safety invariants this module relies on:
-//! - RawRange::new proved each range in bounds. This module re-proves the sizes,
-//!   alignment, and the read/write split: q and k are rotated in place, pos and the
-//!   optional factor table are read. The C entry repeats the checks on the addresses.
-//! - Launch-only: a fault surfaces at the next synchronize; allocations stay valid
-//!   until then because inference_cuda_free synchronizes the device first.
-//! - Every call runs under the process dispatch guard on the owning thread
-//!   (decisions 0023 and 0024). No raw pointer leaves this module.
+//! - RawRange::new proved each range in bounds. This module re-proves the sizes, alignment, and the
+//!   read/write split: q and k are rotated in place, pos and the optional factor table are read.
+//!   The C entry repeats the checks on the addresses.
+//! - Launch-only: a fault surfaces at the next synchronize. Allocations stay valid until then
+//!   because inference_cuda_free synchronizes the device first.
+//! - Every call runs under the process dispatch guard on the owning thread (decisions 0023
+//!   and 0024). No raw pointer leaves this module.
 
 use std::ffi::{c_int, c_void};
 use std::mem::offset_of;

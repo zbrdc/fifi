@@ -1,6 +1,7 @@
-//! One matrix of a checkpoint uploaded in the file's own blocks, whatever type it is stored in as
-//! long as a native kernel reads it: the entry a family uses for the tensors it holds outside the
-//! planned load (an embedding that is also the tied head, a per-layer table).
+//! This module uploads one matrix of a checkpoint in the file's own blocks. The stored type can be
+//! any type that a native kernel reads. For the tensors that a family holds outside the planned
+//! load, the matrix is the entry that family uses. Examples of such tensors are an embedding
+//! that is also the tied head and a per-layer table.
 use crate::{
     EngError,
     kernels::cuda::{CHUNK_LIMIT, CudaContext, NativeWeight, QuantTensor},

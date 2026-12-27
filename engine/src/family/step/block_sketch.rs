@@ -134,8 +134,8 @@ impl BlockSketchGeometry {
             .ok_or_else(|| rule("per_token_sketch byte size overflow".into()))
     }
 
-    /// Exact byte compression factor of block bounds relative to per-token sketches when
-    /// `capacity` is block-aligned (`block_tokens / 2`).
+    /// For a block-aligned `capacity`, the exact byte compression factor of block bounds relative
+    /// to per-token sketches (`block_tokens / 2`).
     pub(crate) fn compression_ratio(&self) -> f64 {
         let b = self.bounds_bytes().unwrap_or(0);
         if b == 0 {

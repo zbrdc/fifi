@@ -1,14 +1,14 @@
 //! Tests of the capture window and executable graphs: the Rust wrappers against the C entries
 //! against the vendored kernels, inside a capture.
 //!
-//! "Bytes equal" means `to_bits()` equality of every f32; every comparison against the blocking
-//! path is exact. A kernel's first launch loads its module, which a capture forbids, so every
+//! "Bytes equal" means `to_bits()` equality of every f32. Every comparison against the blocking
+//! path is exact. A kernel's first launch loads its module. A capture forbids that load. Thus every
 //! device test runs its body once eagerly before it captures (`warm`). The owner counts, the
-//! terminal flag and the queued work are process-wide, so these tests assume `--test-threads=1`,
-//! as the device suite is always run.
+//! terminal flag and the queued work are process-wide. Therefore these tests assume
+//! `--test-threads=1`, as the device suite is always run.
 //!
-//! The assertions on a refusal run after `capture` returns: a panic inside a body would unwind
-//! through the window and latch the backend for every later test.
+//! The assertions on a refusal run after `capture` returns. The reason is that a panic inside a
+//! body would unwind through the window and latch the backend for every later test.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -245,8 +245,7 @@ fn capture_statuses_form_the_closed_list() {
 }
 
 /// Nodes of a captured pack and matmul: the pack zeroes xf first for `m <= 16` (a memset and a
-/// kernel), and the matmul of a shape that splits along k zeroes y first (a 2D memset and a
-/// kernel).
+/// kernel). The matmul of a shape that splits along k zeroes y first (a 2D memset and a kernel).
 fn expected_nodes(m: usize, splits: bool) -> usize {
     let pack = if m <= 16 { 2 } else { 1 };
     pack + if splits { 2 } else { 1 }

@@ -1,4 +1,4 @@
-//! Pinned second-token DeltaNet boundaries; fixture layer numbers are not model dimensions.
+//! Pinned second-token DeltaNet boundaries. Fixture layer numbers are not model dimensions.
 #[path = "delta_history.rs"]
 mod delta_history;
 

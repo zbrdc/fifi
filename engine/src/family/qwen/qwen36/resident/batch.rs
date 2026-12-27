@@ -1,9 +1,8 @@
-//! M1 row-batched decode (the mistralrs design): the
-//! row-wise operations batch across the window's B slots (embedding, norms,
-//! projections, router, MoE including the shared expert, final norm, head) -
-//! the weight-read amortization - while attention and the DeltaNet recurrence
-//! run PER SLOT on each slot's own KV ring and state, inside the layer. A
-//! batched multi-sequence attention kernel is a later, profile-gated item only.
+//! M1 row-batched decode (the mistralrs design): the row-wise operations batch across the window's
+//! B slots. The batched operations are embedding, norms, projections, router, MoE including the
+//! shared expert, final norm, and head. This batching is the weight-read amortization. In contrast,
+//! attention and the DeltaNet recurrence run PER SLOT on each slot's own KV ring and state, inside
+//! the layer. A batched multi-sequence attention kernel is a later, profile-gated item only.
 //!
 //! `decode_rows` batches uncompiled host routing and explicitly prepared compiled
 //! device routing for Generate/Logits. Other windows keep the solo path.
@@ -26,9 +25,9 @@ std::thread_local! {
 }
 
 impl ResidentDecoder<'_> {
-    /// Returns results in slot order. Host refusals change nothing; a failure after
-    /// execution starts poisons the entire window, including any committed slots.
-    /// Compiled windows with 3/5/6/7 rows retain solo fallback and per-row weight reads.
+    /// Returns results in slot order. Host refusals change nothing. A failure after execution
+    /// starts poisons the entire window, including any committed slots. Compiled windows with
+    /// 3/5/6/7 rows retain solo fallback and per-row weight reads.
     pub(super) fn decode_rows(
         &mut self,
         states: &mut [&mut ResidentState],

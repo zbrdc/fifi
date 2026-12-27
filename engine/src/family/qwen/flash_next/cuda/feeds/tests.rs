@@ -1,9 +1,10 @@
 //! The feeds against the committed real rows of the Flash-Next n-gram table fixture.
 //!
 //! - Rows: `tests/fixtures/flash_next_exl3_ngram` carries the real hash metadata and the 80 real
-//!   decoded rows of a five-token prompt (16 per token). Hashing the prompt through `ple::plan_rows`
-//!   / `plan_chunk_rows` must land on the recorded global rows, and the pool read must return the
-//!   recorded decoded bits, for any thread count, any request order, and with repeats.
+//!   decoded rows of a five-token prompt (16 per token). Hashing the prompt through
+//!   `ple::plan_rows` / `plan_chunk_rows` must land on the recorded global rows. The pool read must
+//!   return the recorded decoded bits. Both requirements must hold for any thread count, any
+//!   request order, and with repeats.
 //! - Start block: a recording sink shows the write order and that a refusal writes nothing.
 
 use std::{
@@ -319,7 +320,8 @@ impl StartSink for Recorder {
 }
 
 /// A sampler vocabulary of 248,070 inside an embedding table of 248,320 rows: ids 248,070 to
-/// 248,319 are padding rows that would embed and run but that the argmax can never draw.
+/// 248,319 are padding rows. The padding rows would embed and run, but the argmax can never
+/// draw them.
 const SHAPE: StartShape = StartShape {
     sampler_vocab: 248_070,
     stream: 8,
@@ -383,8 +385,8 @@ fn global_rows_adds_the_start_of_each_table_and_refuses_a_missing_table() {
     assert!(global_rows(&[(0, 0)], &[u64::MAX, 1]).is_err());
 }
 
-/// A reader whose runs sleep, so reads submitted together are in flight together, and whose
-/// values name the row (`row as f32` repeated), so a block can be checked without a table.
+/// The reader's runs sleep, so reads submitted together are in flight together. The reader's values
+/// name the row (`row as f32` repeated), so a block can be checked without a table.
 fn named_reader(threads: usize, delay: Duration) -> RowReader {
     RowReader::with_reader(
         Arc::new(move |rows: &[u64]| {

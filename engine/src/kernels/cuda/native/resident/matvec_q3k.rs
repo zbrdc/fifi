@@ -3,14 +3,14 @@
 //! `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this module relies on (mirrors `matvec_q5k`):
-//! - A device range is proved in bounds by `RawRange::new` before it gets here. This module
-//!   proves, again and on the sizes of the call, that `w` holds `rows` rows of `k/256` native
-//!   Q3_K blocks (110 bytes each), that `x_q8` holds the padded blocks of `ncols` rows, that
-//!   `y` holds `ncols * rows` floats, that every range is 4-byte aligned, and that `y`, which
-//!   the kernel writes, shares no byte with `w` or `x_q8`. The C entry repeats the checks on
-//!   the addresses.
-//! - The launch entry only queues work on the stream it is given; a fault in the kernel
-//!   surfaces at the next synchronize.
+//! - A device range is proved in bounds by `RawRange::new` before it gets here. This module proves,
+//!   again and on the sizes of the call, that `w` holds `rows` rows of `k/256` native Q3_K blocks
+//!   (110 bytes each). It also proves, on the call's sizes, that `x_q8` holds the padded blocks of
+//!   `ncols` rows and that `y` holds `ncols * rows` floats. This module also proves that every
+//!   range is 4-byte aligned. It also proves that `y`, which the kernel writes, shares no byte with
+//!   `w` or `x_q8`. The C entry repeats the checks on the addresses.
+//! - The launch entry only queues work on the stream it is given. A fault in the kernel surfaces at
+//!   the next synchronize.
 //! - The allocations stay valid until the queued launch finishes because `inference_cuda_free`
 //!   synchronizes the whole device before `cudaFree`.
 //! - No raw pointer and no unsafe function leaves this module.

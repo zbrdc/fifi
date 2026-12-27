@@ -2,13 +2,13 @@
 //! (declared in native/resident/gelu_ffn.h). Child of native::resident.
 //!
 //! Safety invariants this module relies on:
-//! - RawRange::new proved each range in bounds. This module re-proves that out, gate and
-//!   up hold m*n floats each at 4-byte alignment, and that out, which the kernel writes,
+//! - RawRange::new proved each range in bounds. This module re-proves that out, gate and up hold
+//!   m*n floats each at 4-byte alignment. It also re-proves that out, which the kernel writes,
 //!   shares no byte with gate or up. The C entry repeats the checks on the addresses.
-//! - Launch-only: a fault surfaces at the next synchronize; allocations stay valid until
-//!   then because inference_cuda_free synchronizes the device first.
-//! - Every call runs under the process dispatch guard on the owning thread
-//!   (decisions 0023 and 0024). No raw pointer leaves this module.
+//! - Launch-only: a fault surfaces at the next synchronize. Allocations stay valid until then
+//!   because inference_cuda_free synchronizes the device first.
+//! - Every call runs under the process dispatch guard on the owning thread (decisions 0023
+//!   and 0024). No raw pointer leaves this module.
 
 use std::ffi::{c_int, c_void};
 use std::mem::offset_of;

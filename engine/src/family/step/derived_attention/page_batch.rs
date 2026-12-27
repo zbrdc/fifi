@@ -29,11 +29,11 @@ pub(crate) struct DerivedPageBatch {
     pub(crate) n_pages: usize,
     pub(crate) k_row_words: usize,
     pub(crate) v_row_words: usize,
-    /// True when every page pair carries bit-identical `(inv8, aux)` tables for both K and V,
-    /// so `k_inv8`/`v_inv8` hold one table instead of `n_pages`.
+    /// True for a batch whose every page pair carries bit-identical `(inv8, aux)` tables for both K
+    /// and V, so `k_inv8`/`v_inv8` hold one table instead of `n_pages`.
     pub(crate) table_shared: bool,
-    /// True when every key page encodes uniform 2-bit codes and every value page encodes
-    /// uniform 1-bit codes across all `head_dim` components.
+    /// True for a batch whose every key page encodes uniform 2-bit codes and whose every value page
+    /// encodes uniform 1-bit codes across all `head_dim` components.
     pub(crate) exact_k2v1: bool,
     pub(crate) k_packed: Vec<u32>,
     pub(crate) k_inv8: Vec<i8>,

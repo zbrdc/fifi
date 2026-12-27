@@ -22,7 +22,7 @@ pub(super) struct TokenStart {
     pub(super) hyper: ExecutionTensor,
     /// Scaled PLE embedding `[1, heads * head_dim]` (ple.rs:291-297).
     pub(super) emb: ExecutionTensor,
-    /// The n-gram history after the token; the step commits it.
+    /// The n-gram history after the token. The step commits the history.
     pub(super) history: Vec<u32>,
 }
 
@@ -104,8 +104,8 @@ pub(super) fn import_token(
     })
 }
 
-/// `sigmoid(s * sqrt(max(|d|, 1e-6)))` with `s = sign(sign(d) + 0.5)`: `d = 0` gives `s = +1`, as the
-/// host `copysign` does (ple.rs:313-314; plan finding 0.4).
+/// `sigmoid(s * sqrt(max(|d|, 1e-6)))` with `s = sign(sign(d) + 0.5)`: `d = 0` gives `s = +1`,
+/// as the host `copysign` does (ple.rs:313-314, plan finding 0.4).
 pub(super) fn gate(ctx: &mut Ctx<'_>, d: &ExecutionTensor) -> Result<ExecutionTensor, EngError> {
     let consts = ctx.consts;
     let sign = ctx.kernels.unary(UnaryOp::Sign, d)?;

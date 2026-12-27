@@ -31,9 +31,9 @@ pub(super) fn step_json(in_token: u32, s: &RowSummary, forced_logit: Option<f32>
 
 /// What the loop knows about one run besides the timing: the flags and clocks the evaluator checks.
 pub(super) struct RunMeta {
-    /// True only if the graph was captured and replayed in this run.
+    /// True only for a graph captured and replayed in this run.
     pub captured: bool,
-    /// True only if the graph was instantiated before the timed region started.
+    /// True only for a graph instantiated before the timed region started.
     pub graph_ready_before_timed: bool,
     pub analysis_ns: u64,
     pub syncs: u64,

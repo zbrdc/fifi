@@ -46,7 +46,7 @@ fn word_counts<'r, 'a: 'r>(
     .collect()
 }
 
-/// True when no written row shares a byte with another written row or a read row.
+/// True for written rows sharing no byte with another written row or a read row.
 fn written_apart(written: &[Span<'_>], read: &[Span<'_>]) -> bool {
     written.iter().enumerate().all(|(at, span)| {
         written[at + 1..].iter().all(|other| span.apart(other))

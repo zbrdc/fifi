@@ -1,6 +1,6 @@
 //! Grouped (per-expert) prefill GEMM support: shared weight descriptor, the in-house grouped
 //! dequantizing GEMM (`dq`), sparse row selection (`dq_rows`), and the routed-expert dispatcher
-//! (`routed`) that selects `gemm_q_mmid` on Ampere+ (`k % 256 == 0`) and `gemm_dq_mmid`
+//! (`routed`). The dispatcher selects `gemm_q_mmid` on Ampere+ (`k % 256 == 0`) and `gemm_dq_mmid`
 //! otherwise (pre-Ampere, off-grid `k`, or dequantizing-only quant types).
 
 pub(crate) mod dq;

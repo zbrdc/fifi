@@ -1,6 +1,6 @@
-//! FFI for a bit-exact grouped-to-tiled head permutation. Both ranges are rechecked for
-//! size, alignment and disjointness; the C entry repeats those checks before launch. The
-//! stream and allocations remain live through queued work; no raw pointer escapes this module.
+//! FFI for a bit-exact grouped-to-tiled head permutation. Both ranges are rechecked for size,
+//! alignment and disjointness. The C entry repeats those checks before launch. The stream
+//! and allocations remain live through queued work. No raw pointer escapes this module.
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 use std::{
     ffi::{c_int, c_void},

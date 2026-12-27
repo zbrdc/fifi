@@ -1,12 +1,13 @@
 //! Mutation hooks of the conv prefill and narrow-block scan switches.
 //!
 //! [`mutated`] answers whether the mutant `id` is the active one. Without the `cuda-gdn-mutants`
-//! feature it is the constant `false`, so the branches that ask it compile away and a build without
-//! the feature contains no mutant. With the feature a test selects one mutant at a time with [`select`]
-//! (ids 1 to 11 and 19 to 31 reach the kernels through `native/resident/gdn_mutants.h` — 23 is the
-//! bound guard, 24 to 31 the chunk-parallel scan; ids 12 to 18, 22 and 32 are Rust-side branches
-//! of the switch code) and the mutation tests check that the reference-pinned tests notice it.
-//! The ids are listed in the header.
+//! feature it is the constant `false`. Thus the branches that ask it compile away, and a build
+//! without the feature contains no mutant. With the feature, a test selects one mutant at a time
+//! with [`select`]. Ids 1 to 11 and 19 to 31 reach the kernels through
+//! `native/resident/gdn_mutants.h`. Of these ids, 23 is the bound guard, and 24 to 31 are the
+//! chunk-parallel scan. Ids 12 to 18, 22 and 32 are Rust-side branches of the switch code. The
+//! mutation tests check that the reference-pinned tests notice the mutant. The ids are listed in
+//! the header.
 
 /// The conv launch ignores the switch and always runs the vendored kernel.
 pub(crate) const ROUTE_IGNORED: u32 = 12;
@@ -67,7 +68,7 @@ mod active {
         QUICK.with(Cell::get)
     }
 
-    /// The mutant that is active until this guard drops; dropping selects none.
+    /// The mutant that is active until this guard drops. Dropping the guard selects none.
     #[cfg(test)]
     pub(crate) struct Selected(());
 

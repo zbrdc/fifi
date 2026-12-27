@@ -37,8 +37,8 @@ fn refusal(result: Result<(), crate::EngError>) -> String {
     format!("{:?}", result.unwrap_err())
 }
 
-/// Rows of 1, 70, 3 and 256 words with one-word gaps between them: a zero launch clears the rows
-/// and leaves the gaps, a copy launch moves the source rows' bits (NaN payloads included) into
+/// Rows of 1, 70, 3 and 256 words with one-word gaps between them: the zero kernel clears the rows
+/// and leaves the gaps. The copy kernel moves the source rows' bits (NaN payloads included) into
 /// the rows and leaves the gaps.
 #[test]
 fn word_rows_zero_and_copy_only_their_rows() {
@@ -82,9 +82,10 @@ fn word_rows_zero_and_copy_only_their_rows() {
     }
 }
 
-/// A part word, a pair of different sizes, a destination that shares bytes with its source, with
-/// another pair's source or with another destination, two zero rows that share bytes, an empty
-/// list and one row too many are refused, and a refused call changes nothing.
+/// A part word, a pair of different sizes and a destination that shares bytes with its source are
+/// refused. A destination that shares bytes with another pair's source or with another destination
+/// is refused. Two zero rows that share bytes, an empty list and one row too many are refused. A
+/// refused call changes nothing.
 #[test]
 fn word_rows_refuse_bad_lists_before_any_launch() {
     if !device_present("word_rows_refuse_bad_lists_before_any_launch") {

@@ -8,8 +8,8 @@ pub(crate) struct RowSplit {
 }
 
 impl RowSplit {
-    /// Threads for `rows` rows on this host: at most `max_threads` and the host's parallelism,
-    /// each with at least `min_rows` rows; one when fewer than two would remain.
+    /// Threads for `rows` rows on this host: at most `max_threads` and the host's parallelism, each
+    /// with at least `min_rows` rows. A thread count below two gives one thread.
     pub(crate) fn threads(self, rows: usize) -> usize {
         static HOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let host =

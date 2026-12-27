@@ -176,9 +176,10 @@ pub(in crate::kernels::cuda) fn launch(
     checked(status, stage)
 }
 
-/// Up to 16 controller roles over the caller's rows (the pointers travel as kernel arguments), `[input, message, gamma, gain, forget,
-/// out]` per role, `width` floats each: every output row shares no byte with any row of any
-/// role, and `health` (`roles` floats) with none of them.
+/// The call takes up to 16 controller roles over the caller's rows (the pointers travel as kernel
+/// arguments). The rows of each role are `[input, message, gamma, gain, forget, out]`, `width`
+/// floats each. Every output row shares no byte with any row of any role. `health` (`roles` floats)
+/// shares no byte with any of these rows.
 pub(in crate::kernels::cuda) fn launch_rows(
     stream: &RawStream,
     rows: &[RawRange<'_>],

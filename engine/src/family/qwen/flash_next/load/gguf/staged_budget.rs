@@ -36,14 +36,14 @@ fn add_layer(total: &mut RoutedBudget, stack: usize, record: usize) -> Result<()
     Ok(())
 }
 
-/// Reconciles a planned staged [`LoadPlan`](crate::family::mem::moe_context::LoadPlan)
-/// with the actual allocations of `gguf_start::make`:
+/// Reconciles a planned staged [`LoadPlan`](crate::family::mem::moe_context::LoadPlan) with the
+/// actual allocations of `gguf_start::make`:
 /// - `kv_bytes` is set once to `step_context_bytes` (the combined `QsaK + QsaV + QsaIndexKeys`
 ///   arena allocation, preventing double-counting of `IndexKeys`),
-/// - device experts record the actually built `top_k + 1` bank stacks (`device_expert_bytes`)
-///   with zero device prefill-ring staging, and
-/// - host allocations record zero pinned cold-expert store beside the per-layer
-///   [`PinnedDiskRefill`](super::expert_layout::PinnedDiskRefill) staging bytes (`host_staging_bytes`).
+/// - device experts record the actually built `top_k + 1` bank stacks (`device_expert_bytes`) with
+///   zero device prefill-ring staging,
+/// - and beside the per-layer [`PinnedDiskRefill`](super::expert_layout::PinnedDiskRefill) staging
+///   bytes (`host_staging_bytes`), host allocations record zero pinned cold-expert store.
 pub(crate) fn staged_load_args(
     load: &LoadPlan,
     step_context_bytes: u64,
@@ -89,8 +89,8 @@ pub(in super::super::super) fn routed_budget(
     Ok(total)
 }
 
-/// Checked mapped-form estimate for one group. This must be verified against actual uploads;
-/// it is not itself a bound on driver overhead or future uploader changes.
+/// Checked mapped-form estimate for one group. This must be compared against actual uploads. It is
+/// not itself a bound on driver overhead or future uploader changes.
 #[cfg(test)]
 pub(in super::super::super) fn upload_group_mapped(
     model: &GgufModel,
@@ -119,10 +119,10 @@ pub(in super::super::super) fn upload_group_mapped(
     Ok(total)
 }
 
-/// Conservative one-group device payload for the current staged uploader: charge every
-/// device-mapped entry in the group at the larger of its stored bytes and an F32 expansion.
-/// PLE entries are deliberately included even though the staged trunk does not upload them.
-/// This is not a bound on allocator overhead or temporary workspaces.
+/// Conservative one-group device payload for the current staged uploader. The function charges
+/// every device-mapped entry in the group at the larger of its stored bytes and an F32 expansion.
+/// PLE entries are deliberately included even though the staged trunk does not upload them. This is
+/// not a bound on allocator overhead or temporary workspaces.
 #[cfg(test)]
 pub(in super::super::super) fn upload_group_upper(
     model: &GgufModel,

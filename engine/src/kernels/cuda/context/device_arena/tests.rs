@@ -1,10 +1,10 @@
-//! Tests of the generic device arena: its checked views (pure planning plus the
-//! allocation, 3090), eight concurrent per-branch buffers, and a prefill-sized
-//! call served by an arena of its own.
+//! This file tests the generic device arena. Its checked views cover pure planning plus the
+//! allocation (3090). Further tests cover eight concurrent per-branch buffers and a prefill-sized
+//! call that an arena of its own serves.
 //!
-//! "Bytes equal" means `to_bits()` equality of every f32; the reference is the
-//! blocking path `CudaContext::linear_rows`. The byte counts are process-wide, so
-//! these tests assume `--test-threads=1`, as the device suite is always run.
+//! "Bytes equal" means `to_bits()` equality of every f32. The reference is the blocking path
+//! `CudaContext::linear_rows`. The byte counts are process-wide, so these tests assume
+//! `--test-threads=1`, as the device suite is always run.
 
 use crate::EngError;
 use crate::kernels::cuda::arena::{ARENA_ALIGN, ArenaTensor, plan_arena};
@@ -121,7 +121,7 @@ fn branch_need() -> native::Activations {
     native::activation_bytes(8, BRANCH_K, 1).expect("sizes of one branch")
 }
 
-/// The eight-branch tensors; with `serial_xf` each xf is live in its own step only.
+/// The eight-branch tensors. With `serial_xf` each xf is live in its own step only.
 fn branch_tensors(serial_xf: bool) -> Vec<ArenaTensor> {
     let (need, last) = (branch_need(), BRANCHES - 1);
     let mut tensors = Vec::new();

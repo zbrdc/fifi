@@ -1,7 +1,7 @@
-//! Pure builders of the shape arguments of the mixer wrappers: plain structs without device ranges,
-//! so a CPU test pins every scalar argument of a launch, and the epsilon rule of the DeltaNet
-//! kernels. The executor calls these and nothing else for the non-slot arguments of the wrapper
-//! calls.
+//! Pure builders of the shape arguments of the mixer wrappers: plain structs, and the epsilon rule
+//! of the DeltaNet kernels. The structs have no device ranges, so a CPU test pins every scalar
+//! argument of a launch. The executor calls these and nothing else for the non-slot arguments of
+//! the wrapper calls.
 
 use super::mixer_ops::BLOCK_ROWS;
 use crate::family::decode_step::mixer_geometry::MixerGeometry;

@@ -5,14 +5,14 @@
 //! The kernel behind the entry is vendored xavier-qwen code.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns
-//!   the context and under the dispatch guard.
-//! - Every range is a `RawRange`, proved inside its live allocation. Sizes, alignment and
-//!   disjointness (`super::Span`) are proved again here before the call; the C entry repeats them
-//!   on the addresses.
+//! - The launch entry is called only through `CudaContext::launch_on`, on the thread
+//!   that owns the context and under the dispatch guard.
+//! - Every range is a `RawRange`, proved inside its live allocation. Sizes, alignment
+//!   and disjointness (`super::Span`) are proved again here before the call. The C entry
+//!   repeats them on the addresses.
 //! - The C struct is built in one `unsafe` block that cites those checks.
-//! - Allocations stay valid until a synchronize: `inference_cuda_free` synchronizes the device
-//!   first.
+//! - Allocations stay valid until a synchronize: `inference_cuda_free` synchronizes the
+//!   device first.
 //! - The `extern` declaration, the `repr(C)` mirror and every raw pointer are private to this
 //!   file. Nothing is re-exported.
 
@@ -84,7 +84,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// Only tests and explicit qualification builds have this selector; normal serving builds do not.
+/// Only tests and explicit qualification builds have this selector. Normal serving builds do not.
 #[cfg(any(test, fifi_gdn_partition_qualification))]
 fn partitioned_for_tests() -> bool {
     static SETTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

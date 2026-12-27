@@ -1,4 +1,4 @@
-//! Counters of the speculation of one engine, printed once when the engine ends.
+//! Counters of the speculation of one engine, printed once at engine teardown.
 
 /// Why a step ran one row although speculation was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +107,7 @@ impl SpecStats {
         self.emitted += 1;
     }
 
-    /// True once a window or a stand-down was counted.
+    /// True after a window or a stand-down was counted.
     pub(crate) fn used(&self) -> bool {
         self.windows > 0 || self.stand_down.iter().any(|&count| count > 0)
     }

@@ -1,7 +1,7 @@
-//! Per-category transport counters for one process. Zero cost when
-//! NEM35_TRANSPORT_ACCOUNTING is unset: every bump checks one atomic bool.
-//! shortcut: counters are process-global and unsynchronized across threads;
-//! the generation runner is single-threaded per process today.
+//! Per-category transport counters for one process. Zero cost for an unset
+//! NEM35_TRANSPORT_ACCOUNTING: every bump checks one atomic bool. Shortcut: counters are
+//! process-global and unsynchronized across threads. The generation runner is single-threaded per
+//! process today.
 #![allow(
     dead_code,
     reason = "diagnostics kit: production wires only the record_* half (cuda_projection); the enable/snapshot reporting half serves the module test and the streaming tier's upcoming report"
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// One counter cell per category; ordering by declaration.
+/// One counter cell per category, in declaration order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Category {
     Dense,

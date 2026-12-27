@@ -1,5 +1,5 @@
-//! Test-only FFI: live, aligned, sized native Q6_K and F32 ranges; output disjoint from inputs.
-//! The caller owns the stream and allocations until queued work completes.
+//! Test-only FFI: live, aligned, sized native Q6_K and F32 ranges. The output is disjoint from the
+//! inputs. The caller owns the stream and allocations until queued work completes.
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 use std::{
     ffi::{c_int, c_void},
