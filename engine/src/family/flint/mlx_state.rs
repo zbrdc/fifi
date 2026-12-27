@@ -467,6 +467,7 @@ mod native {
                 fed,
                 Some(total_bytes),
             )?;
+            Self::evaluate_canonical_planes(k, &prepared)?;
 
             let dirty_head_bytes = dirty_rows * BF16_ROW_BYTES;
             let mut segments: Vec<(usize, Vec<u8>)> = Vec::with_capacity(prepared.len() * HEADS);
@@ -558,6 +559,7 @@ mod native {
                     "{total} B of canonical Flint snapshot do not fit in host memory"
                 ))
             })?;
+            Self::evaluate_canonical_planes(k, &prepared)?;
             for item in prepared {
                 let host = k.readback(&item.tensor)?;
                 let bytes = host.host_bytes().ok_or_else(|| {
@@ -671,15 +673,22 @@ mod native {
                     "{op} cursor ({cursor}) differs from canonical bytes ({total_bytes})"
                 )));
             }
-            let eval_refs: Vec<&ExecutionTensor> = prepared.iter().map(|p| &p.tensor).collect();
-            if !eval_refs.is_empty() {
-                k.evaluate(&eval_refs)?;
-            }
             Ok(PreparedCanonicalSnapshot {
                 planes: prepared,
                 swa_len,
                 swa_runs,
             })
+        }
+
+        fn evaluate_canonical_planes(
+            k: &mut MlxKernels,
+            planes: &[PreparedCanonicalPlane],
+        ) -> Result<(), EngError> {
+            let eval_refs: Vec<&ExecutionTensor> = planes.iter().map(|p| &p.tensor).collect();
+            if !eval_refs.is_empty() {
+                k.evaluate(&eval_refs)?;
+            }
+            Ok(())
         }
 
         /// Imports a canonical [`StateSnapshot`] into a device-authoritative MLX [`PrefixSnapshot`]
