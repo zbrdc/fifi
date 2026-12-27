@@ -3712,15 +3712,72 @@ __device__ __forceinline__ double fast_rcp_f64(double x) {
     return y;
 }
 
+/* Double-float (float2) primitives reusing df_two_sum for 1:64 FP64 GPUs (sm_86, sm_89).
+ * Caller compiles without -use_fast_math so IEEE-754 RN intrinsics stay exact. */
+__device__ __forceinline__ float2 df_from_f64(double d) {
+    const float hi = (float)d;
+    return make_float2(hi, (float)(d - (double)hi));
+}
+
+__device__ __forceinline__ double df_to_f64(float2 a) {
+    return (double)a.x + (double)a.y;
+}
+
+__device__ __forceinline__ float2 df_norm(float2 a) {
+    float hi, lo;
+    df_two_sum(a.x, a.y, hi, lo);
+    return make_float2(hi, lo);
+}
+
+__device__ __forceinline__ float2 df_add(float2 a, float2 b) {
+    float s, e;
+    df_two_sum(a.x, b.x, s, e);
+    e = __fadd_rn(e, __fadd_rn(a.y, b.y));
+    return df_norm(make_float2(s, e));
+}
+
+__device__ __forceinline__ float2 df_mul(float2 a, float2 b) {
+    const float p = __fmul_rn(a.x, b.x);
+    const float pe = fmaf(a.x, b.x, -p);
+    const float lo = fmaf(a.x, b.y, fmaf(a.y, b.x, pe));
+    return df_norm(make_float2(p, lo));
+}
+
+__device__ __forceinline__ void df_mac_f32(float2 a, float b, float &hi, float &lo) {
+    const float p = __fmul_rn(a.x, b);
+    const float pe = fmaf(a.x, b, -p);
+    const float e = fmaf(a.y, b, pe);
+    float s, te;
+    df_two_sum(hi, p, s, te);
+    lo = __fadd_rn(lo, __fadd_rn(te, e));
+    hi = s;
+}
+
+__device__ __forceinline__ float2 df_rcp(float2 a) {
+    const float2 q = make_float2(__fdiv_rn(1.f, a.x), 0.f);
+    const float2 aq = df_mul(a, q);
+    const float2 err = df_add(make_float2(1.f, 0.f), make_float2(-aq.x, -aq.y));
+    return df_add(q, df_mul(q, err));
+}
+
+__device__ __forceinline__ float2 df_sqrt(float2 a) {
+    const float x = sqrtf(a.x);
+    const float p = __fmul_rn(x, x);
+    const float pe = fmaf(x, x, -p);
+    const float2 err = df_add(a, make_float2(-p, -pe));
+    const float2 rx = make_float2(__fdiv_rn(0.5f, x), 0.f);
+    return df_add(make_float2(x, 0.f), df_mul(rx, err));
+}
+
 /* On-device replacement for kvq_codec::fit_cov (zero-ABI-change, zero-extra-VRAM pipeline):
- *   1. derived_kv_fit_prep_k + derived_kv_fit_linv_k: 1024t f64 Cholesky (fast_rcp_f64,
- *      sentinel barrier elim) + multi-CTA inv_diag-precomputed lower_inverse.
- *   2. derived_kv_fit_tmp_k: multi-CTA f64 tmp = (cov / n_tok) * L.
- *   3. derived_kv_fit_s_k: multi-CTA f64 S = L^T * tmp -> ws_f32.
+ *   1. derived_kv_fit_prep_k + derived_kv_fit_linv_k: 1024t pure-f32 double-float (float2)
+ *      Cholesky (sentinel barrier elim) + warp-per-column df32 lower_inverse inside ws_f64.
+ *   2. derived_kv_fit_tmp_k: 16x16 tiled df32 tmp = (cov / n_tok) * L.
+ *   3. derived_kv_fit_s_k: 16x16 tiled df32 S = L^T * tmp -> ws_f32.
  *   4. derived_kv_trid_{init,panel,update}_k + derived_kv_sorgtr_{t,apply}_k:
  *      blocked NB=16 ssytrd (1024t panel) + multi-CTA compact WY sorgtr (0 B stack).
  *   5. derived_kv_stedc_*: zero-extra-VRAM Cuppen D&C + Gu-Eisenstat eigensolver.
- *   6. derived_kv_fit_finish_k: multi-CTA f64 fwd = L * U, inv = U^T * Linv, V gain_den. */
+ *   6. derived_kv_fit_finish_k: 16x16 tiled df32 fwd = L * U, inv = U^T * Linv, V gain_den. */
 __global__ __launch_bounds__(1024) void derived_kv_fit_prep_k(KvFitCovArgs a) {
     const int kvh = (int)blockIdx.x;
     const int hd = a.head_dim;
@@ -3733,14 +3790,14 @@ __global__ __launch_bounds__(1024) void derived_kv_fit_prep_k(KvFitCovArgs a) {
     const double *mu_in = a.mu_f64 + (size_t)kvh * (size_t)hd;
     const double *cov_tri = a.cov_f64 + (size_t)kvh * (size_t)tri_len;
     const double *q_tri = a.has_q_gram ? (a.q_gram + (size_t)kvh * (size_t)tri_len) : NULL;
-    double *L = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn;
-    double *tmp = L + 2u * (size_t)nn;
+    float2 *L = (float2 *)(a.ws_f64 + (size_t)kvh * 3u * (size_t)nn);
+    float2 *inv_diag = L + 2u * (size_t)nn;
     float *mu_out = a.mu_out + (size_t)kvh * (size_t)hd;
 
     __shared__ double sm_red[32];
     __shared__ double sm_scale;
-    __shared__ double sm_inv_ljj;
-    __shared__ double sm_col[kMaxDim];
+    __shared__ float2 sm_inv_ljj;
+    __shared__ float2 sm_col[kMaxDim];
     __shared__ int sm_use_q;
 
     int bad = 0;
@@ -3787,6 +3844,7 @@ __global__ __launch_bounds__(1024) void derived_kv_fit_prep_k(KvFitCovArgs a) {
     for (int ri = 0; ri < 3 && !chol_ok; ++ri) {
         const double ridge = (ri == 0) ? 1e-6 : ((ri == 1) ? 1e-4 : 1e-2);
         const double ridge_add = ridge * (use_q ? (1.0 + q_eps) : 1.0);
+        int init_bad = 0;
         for (int idx = tid; idx < nn; idx += 1024) {
             const int i = idx / hd;
             const int j = idx - i * hd;
@@ -3799,41 +3857,55 @@ __global__ __launch_bounds__(1024) void derived_kv_fit_prep_k(KvFitCovArgs a) {
                     v = (i == j) ? (1.0 + ridge_add) : 0.0;
                 }
             }
-            L[idx] = v;
+            const float2 vd = df_from_f64(v);
+            if (!isfinite(vd.x) || !isfinite(vd.y)) init_bad = 1;
+            L[idx] = vd;
         }
-        __syncthreads();
+        if (__syncthreads_or(init_bad)) {
+            if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+            return;
+        }
         int ok = 1;
-        /* Right-looking parallel Cholesky (sm_inv_ljj == 0.0 sentinel eliminates sm_ok sync). */
+        /* Right-looking parallel df32 Cholesky (sm_inv_ljj == 0 sentinel eliminates sm_ok sync). */
         for (int j = 0; j < hd; ++j) {
             if (tid == 0) {
-                const double s = L[(size_t)j * (size_t)hd + (size_t)j];
+                const float2 sd = L[(size_t)j * (size_t)hd + (size_t)j];
+                const double s = df_to_f64(sd);
                 if (!(s > 1e-30) || !isfinite(s)) {
-                    sm_inv_ljj = 0.0;
+                    sm_inv_ljj = make_float2(0.f, 0.f);
                 } else {
-                    const double ljj = sqrt(s);
-                    L[(size_t)j * (size_t)hd + (size_t)j] = ljj;
-                    sm_inv_ljj = fast_rcp_f64(ljj);
+                    const float2 ljj = df_sqrt(sd);
+                    const float2 inv = df_rcp(ljj);
+                    if (!isfinite(ljj.x) || !isfinite(ljj.y) || !isfinite(inv.x) ||
+                        !isfinite(inv.y)) {
+                        sm_inv_ljj = make_float2(0.f, 0.f);
+                    } else {
+                        L[(size_t)j * (size_t)hd + (size_t)j] = ljj;
+                        sm_inv_ljj = inv;
+                    }
                 }
             }
             __syncthreads();
-            const double inv_ljj = sm_inv_ljj;
-            if (inv_ljj == 0.0) {
+            const float2 inv_ljj = sm_inv_ljj;
+            if (inv_ljj.x == 0.f && inv_ljj.y == 0.f) {
                 ok = 0;
                 break;
             }
             const int m = hd - 1 - j;
             if (tid < m) {
                 const int i = j + 1 + tid;
-                const double lij = L[(size_t)i * (size_t)hd + (size_t)j] * inv_ljj;
+                const float2 lij = df_mul(L[(size_t)i * (size_t)hd + (size_t)j], inv_ljj);
                 L[(size_t)i * (size_t)hd + (size_t)j] = lij;
                 sm_col[tid] = lij;
             }
             __syncthreads();
             for (int r = ty_rl; r < m; r += 32) {
-                const double lr = sm_col[r];
-                double *row = L + (size_t)(j + 1 + r) * (size_t)hd + (size_t)(j + 1);
+                const float2 lr = make_float2(-sm_col[r].x, -sm_col[r].y);
+                float2 *row = L + (size_t)(j + 1 + r) * (size_t)hd + (size_t)(j + 1);
                 for (int c = tx_rl; c <= r; c += 32) {
-                    row[c] = fma(-lr, sm_col[c], row[c]);
+                    float2 acc = row[c];
+                    df_mac(lr, sm_col[c], acc.x, acc.y);
+                    row[c] = df_norm(acc);
                 }
             }
             __syncthreads();
@@ -3844,16 +3916,39 @@ __global__ __launch_bounds__(1024) void derived_kv_fit_prep_k(KvFitCovArgs a) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
-    /* Precompute 1/L[i,i] once into tmp[0..hd-1] for multi-CTA derived_kv_fit_linv_k. */
+    /* Precompute 1/L[i,i] once as float2 into tmp[0..hd-1] for warp-per-column linv_k. */
+    int diag_bad = 0;
     if (tid < hd) {
-        tmp[tid] = fast_rcp_f64(L[(size_t)tid * (size_t)hd + (size_t)tid]);
+        const float2 inv = df_rcp(L[(size_t)tid * (size_t)hd + (size_t)tid]);
+        if (!isfinite(inv.x) || !isfinite(inv.y)) diag_bad = 1;
+        inv_diag[tid] = inv;
+    }
+    if (__syncthreads_or(diag_bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
     }
 }
 
-/* Multi-CTA coalesced lower-triangular inverse using precomputed inv_diag (eliminates 32,640
- * strictly-lower f64 divides/head at hd=256 and replaces 256 diagonal divides with fast_rcp_f64). */
+__device__ __forceinline__ void set_linv_lane_reg(
+    int lane, int idx, float2 v, float2 &c0, float2 &c1, float2 &c2, float2 &c3,
+    float2 &c4, float2 &c5, float2 &c6, float2 &c7) {
+    if ((idx & 31) != lane) return;
+    switch (idx >> 5) {
+        case 0: c0 = v; break;
+        case 1: c1 = v; break;
+        case 2: c2 = v; break;
+        case 3: c3 = v; break;
+        case 4: c4 = v; break;
+        case 5: c5 = v; break;
+        case 6: c6 = v; break;
+        default: c7 = v; break;
+    }
+}
+
+/* Warp-per-column df32 lower-triangular inverse (grid = (hd, n_kv_head), 32t -> 512 warps at
+ * hd=256, hkv=2 vs 16 previously; 0 B shared memory using lane-distributed registers c0..c7
+ * with uniform __shfl_sync broadcast, eliminating warp-shared-memory racecheck hazards). */
 __global__ __launch_bounds__(32) void derived_kv_fit_linv_k(KvFitCovArgs a) {
-    const int col_tile = (int)blockIdx.x;
+    const int j = (int)blockIdx.x;
     const int kvh = (int)blockIdx.y;
     const int lane = (int)threadIdx.x;
     int skip = 0;
@@ -3863,84 +3958,129 @@ __global__ __launch_bounds__(32) void derived_kv_fit_linv_k(KvFitCovArgs a) {
 
     const int hd = a.head_dim;
     const int nn = hd * hd;
-    const int j0 = col_tile * 32;
-    const int j = j0 + lane;
-    const double *L = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn;
-    double *Linv = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn + (size_t)nn;
-    const double *inv_diag = L + 2u * (size_t)nn;
+    const float2 *L = (const float2 *)(a.ws_f64 + (size_t)kvh * 3u * (size_t)nn);
+    float2 *Linv = (float2 *)(a.ws_f64 + (size_t)kvh * 3u * (size_t)nn + (size_t)nn);
+    const float2 *inv_diag = L + 2u * (size_t)nn;
 
-    __shared__ double sm_invd[kMaxDim];
-    for (int i = lane; i < hd; i += 32) sm_invd[i] = inv_diag[i];
-    __syncwarp(0xffffffffu);
+    for (int i = lane; i < j; i += 32) {
+        Linv[(size_t)i * (size_t)hd + (size_t)j] = make_float2(0.f, 0.f);
+    }
+    float2 c0 = make_float2(0.f, 0.f), c1 = c0, c2 = c0, c3 = c0;
+    float2 c4 = c0, c5 = c0, c6 = c0, c7 = c0;
+    const float2 d = inv_diag[j];
+    if (lane == 0) {
+        Linv[(size_t)j * (size_t)hd + (size_t)j] = d;
+    }
+    set_linv_lane_reg(lane, j, d, c0, c1, c2, c3, c4, c5, c6, c7);
 
-    for (int i = 0; i < j; ++i) Linv[(size_t)i * (size_t)hd + (size_t)j] = 0.0;
-    Linv[(size_t)j * (size_t)hd + (size_t)j] = sm_invd[j];
-    for (int i = j0 + 1; i < hd; ++i) {
-        double s = 0.0;
-        const double *lrow = L + (size_t)i * (size_t)hd;
-        for (int k = j0; k < i; ++k) {
-            s = fma(lrow[k], Linv[(size_t)k * (size_t)hd + (size_t)j], s);
+    for (int i = j + 1; i < hd; ++i) {
+        const float2 *lrow = L + (size_t)i * (size_t)hd;
+        float2 s = make_float2(0.f, 0.f);
+        if (lane >= j && lane < i) df_mac(lrow[lane], c0, s.x, s.y);
+        if (32 + lane >= j && 32 + lane < i) df_mac(lrow[32 + lane], c1, s.x, s.y);
+        if (64 + lane >= j && 64 + lane < i) df_mac(lrow[64 + lane], c2, s.x, s.y);
+        if (96 + lane >= j && 96 + lane < i) df_mac(lrow[96 + lane], c3, s.x, s.y);
+        if (128 + lane >= j && 128 + lane < i) df_mac(lrow[128 + lane], c4, s.x, s.y);
+        if (160 + lane >= j && 160 + lane < i) df_mac(lrow[160 + lane], c5, s.x, s.y);
+        if (192 + lane >= j && 192 + lane < i) df_mac(lrow[192 + lane], c6, s.x, s.y);
+        if (224 + lane >= j && 224 + lane < i) df_mac(lrow[224 + lane], c7, s.x, s.y);
+        s = df_norm(s);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float2 o = make_float2(__shfl_down_sync(0xffffffffu, s.x, off),
+                                         __shfl_down_sync(0xffffffffu, s.y, off));
+            s = df_add(s, o);
         }
-        if (i > j) Linv[(size_t)i * (size_t)hd + (size_t)j] = -s * sm_invd[i];
+        float2 v = make_float2(0.f, 0.f);
+        if (lane == 0) {
+            v = df_mul(make_float2(-s.x, -s.y), inv_diag[i]);
+            Linv[(size_t)i * (size_t)hd + (size_t)j] = v;
+        }
+        v = make_float2(__shfl_sync(0xffffffffu, v.x, 0), __shfl_sync(0xffffffffu, v.y, 0));
+        set_linv_lane_reg(lane, i, v, c0, c1, c2, c3, c4, c5, c6, c7);
     }
 }
 
+/* 16x16 tiled df32 tmp = (cov / n_tok) * L (float2 inside ws_f64). */
 __global__ __launch_bounds__(256) void derived_kv_fit_tmp_k(KvFitCovArgs a) {
-    const int kvh = (int)blockIdx.y;
+    const int kvh = (int)blockIdx.z;
     const int tid = (int)threadIdx.x;
     __shared__ int sm_skip;
     if (tid == 0) sm_skip = status_has_error(a.status);
     __syncthreads();
     if (sm_skip) return;
+
     const int hd = a.head_dim;
     const int nn = hd * hd;
     const int tri_len = hd * (hd + 1) / 2;
     const double *cov_tri = a.cov_f64 + (size_t)kvh * (size_t)tri_len;
-    const double *L = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn;
-    double *tmp = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn + 2u * (size_t)nn;
+    const float2 *L = (const float2 *)(a.ws_f64 + (size_t)kvh * 3u * (size_t)nn);
+    float2 *tmp = (float2 *)(a.ws_f64 + (size_t)kvh * 3u * (size_t)nn + 2u * (size_t)nn);
     const double inv_ntok = 1.0 / (double)a.n_tok;
-    const int row0 = (int)blockIdx.x * 8;
-    for (int dr = 0; dr < 8; ++dr) {
-        const int i = row0 + dr;
-        if (i >= hd) break;
-        for (int j = tid; j < hd; j += 256) {
-            double acc = 0.0;
-            for (int k = j; k < hd; ++k) {
-                acc += cov_tri[tri_upper_idx(i, k, hd)] * inv_ntok *
-                       L[(size_t)k * (size_t)hd + (size_t)j];
-            }
-            tmp[(size_t)i * (size_t)hd + (size_t)j] = acc;
-        }
+    const int tx = tid & 15;
+    const int ty = tid >> 4;
+    const int i = (int)blockIdx.y * 16 + ty;
+    const int j = (int)blockIdx.x * 16 + tx;
+
+    __shared__ float2 sm_c[16][16];
+    __shared__ float2 sm_l[16][16];
+    float2 acc = make_float2(0.f, 0.f);
+    for (int k0 = (int)blockIdx.x * 16; k0 < hd; k0 += 16) {
+        const int kc = k0 + tx;
+        const int kl = k0 + ty;
+        sm_c[ty][tx] = (i < hd && kc < hd)
+                           ? df_from_f64(cov_tri[tri_upper_idx(i, kc, hd)] * inv_ntok)
+                           : make_float2(0.f, 0.f);
+        sm_l[ty][tx] = (kl < hd && j < hd && kl >= j) ? L[(size_t)kl * (size_t)hd + (size_t)j]
+                                                      : make_float2(0.f, 0.f);
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < 16; ++t) df_mac(sm_c[ty][t], sm_l[t][tx], acc.x, acc.y);
+        __syncthreads();
     }
+    if (i < hd && j < hd) tmp[(size_t)i * (size_t)hd + (size_t)j] = df_norm(acc);
 }
 
+/* 16x16 tiled df32 S = L^T * tmp -> float. */
 __global__ __launch_bounds__(256) void derived_kv_fit_s_k(KvFitCovArgs a) {
-    const int kvh = (int)blockIdx.y;
+    const int kvh = (int)blockIdx.z;
     const int tid = (int)threadIdx.x;
     __shared__ int sm_skip;
     if (tid == 0) sm_skip = status_has_error(a.status);
     __syncthreads();
     if (sm_skip) return;
+
     const int hd = a.head_dim;
     const int nn = hd * hd;
-    const double *L = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn;
-    const double *tmp = L + 2u * (size_t)nn;
+    const float2 *L = (const float2 *)(a.ws_f64 + (size_t)kvh * 3u * (size_t)nn);
+    const float2 *tmp = L + 2u * (size_t)nn;
     float *S = a.ws_f32 + (size_t)kvh * 2u * (size_t)nn;
-    const int row0 = (int)blockIdx.x * 8;
+    const int tx = tid & 15;
+    const int ty = tid >> 4;
+    const int i_tile = (int)blockIdx.y * 16;
+    const int i = i_tile + ty;
+    const int j = (int)blockIdx.x * 16 + tx;
+
+    __shared__ float2 sm_l[16][16];
+    __shared__ float2 sm_t[16][16];
+    float2 acc = make_float2(0.f, 0.f);
+    for (int k0 = i_tile; k0 < hd; k0 += 16) {
+        const int kl = k0 + ty;
+        const int il = i_tile + tx;
+        sm_l[ty][tx] = (kl < hd && il < hd && kl >= il) ? L[(size_t)kl * (size_t)hd + (size_t)il]
+                                                        : make_float2(0.f, 0.f);
+        sm_t[ty][tx] =
+            (kl < hd && j < hd) ? tmp[(size_t)kl * (size_t)hd + (size_t)j] : make_float2(0.f, 0.f);
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < 16; ++t) df_mac(sm_l[t][ty], sm_t[t][tx], acc.x, acc.y);
+        __syncthreads();
+    }
     int bad = 0;
-    for (int dr = 0; dr < 8; ++dr) {
-        const int i = row0 + dr;
-        if (i >= hd) break;
-        for (int j = tid; j < hd; j += 256) {
-            double acc = 0.0;
-            for (int k = i; k < hd; ++k) {
-                acc += L[(size_t)k * (size_t)hd + (size_t)i] *
-                       tmp[(size_t)k * (size_t)hd + (size_t)j];
-            }
-            const float sv = (float)acc;
-            if (!isfinite(sv)) bad = 1;
-            S[(size_t)i * (size_t)hd + (size_t)j] = sv;
-        }
+    if (i < hd && j < hd) {
+        const float sv = (float)df_to_f64(acc);
+        if (!isfinite(sv)) bad = 1;
+        S[(size_t)i * (size_t)hd + (size_t)j] = sv;
     }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
@@ -5204,57 +5344,79 @@ __global__ __launch_bounds__(256) void derived_kv_stedc_finish_ut_k(KvFitCovArgs
     }
 }
 
+/* 16x16 tiled df32 fwd = L * U, inv = U^T * Linv, and V gain_den (sm_u padded to 17). */
 __global__ __launch_bounds__(256) void derived_kv_fit_finish_k(KvFitCovArgs a) {
-    const int kvh = (int)blockIdx.y;
+    const int kvh = (int)blockIdx.z;
     const int tid = (int)threadIdx.x;
     __shared__ int sm_skip;
     if (tid == 0) sm_skip = status_has_error(a.status);
     __syncthreads();
     if (sm_skip) return;
+
     const int hd = a.head_dim;
     const int nn = hd * hd;
-    const double *L = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn;
-    const double *Linv = L + (size_t)nn;
-    const double *ord_d = Linv + (size_t)nn + 3 * kMaxDim;
+    const float2 *L = (const float2 *)(a.ws_f64 + (size_t)kvh * 3u * (size_t)nn);
+    const float2 *Linv = L + (size_t)nn;
+    const double *ord_d = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn + 2u * (size_t)nn + 3 * kMaxDim;
     const float *UT = a.ws_f32 + (size_t)kvh * 2u * (size_t)nn + (size_t)nn;
     float *fwd_out = a.fwd_out + (size_t)kvh * (size_t)nn;
     float *inv_out = a.inv_out + (size_t)kvh * (size_t)nn;
-    const int row0 = (int)blockIdx.x * 8;
-    int bad = 0;
-    for (int dr = 0; dr < 8; ++dr) {
-        const int i = row0 + dr;
-        if (i >= hd) break;
-        const int u_row_i = (int)ord_d[i];
-        for (int c = tid; c < hd; c += 256) {
-            const int u_row_c = (int)ord_d[c];
-            double f_acc = 0.0;
-            for (int k = 0; k <= i; ++k) {
-                f_acc += L[(size_t)i * (size_t)hd + (size_t)k] *
-                         (double)UT[(size_t)u_row_c * (size_t)hd + (size_t)k];
-            }
-            const float fv = (float)f_acc;
-            if (!isfinite(fv)) bad = 1;
-            fwd_out[(size_t)i * (size_t)hd + (size_t)c] = fv;
 
-            double i_acc = 0.0;
-            for (int k = c; k < hd; ++k) {
-                i_acc += (double)UT[(size_t)u_row_i * (size_t)hd + (size_t)k] *
-                         Linv[(size_t)k * (size_t)hd + (size_t)c];
-            }
-            const float iv = (float)i_acc;
-            if (!isfinite(iv)) bad = 1;
-            inv_out[(size_t)i * (size_t)hd + (size_t)c] = iv;
-        }
+    const int tx = tid & 15;
+    const int ty = tid >> 4;
+    const int i_tile = (int)blockIdx.y * 16;
+    const int c_tile = (int)blockIdx.x * 16;
+    const int i = i_tile + ty;
+    const int c = c_tile + tx;
+    const int u_row_c_ty = (c_tile + ty < hd) ? (int)ord_d[c_tile + ty] : 0;
+    const int u_row_i = (i < hd) ? (int)ord_d[i] : 0;
+
+    __shared__ float2 sm_m[16][16];
+    __shared__ float sm_u[16][17];
+
+    float2 f_acc = make_float2(0.f, 0.f);
+    for (int k0 = 0; k0 < i_tile + 16 && k0 < hd; k0 += 16) {
+        const int kl = k0 + tx;
+        sm_m[ty][tx] = (i < hd && kl <= i) ? L[(size_t)i * (size_t)hd + (size_t)kl]
+                                           : make_float2(0.f, 0.f);
+        sm_u[ty][tx] =
+            (c_tile + ty < hd && kl < hd) ? UT[(size_t)u_row_c_ty * (size_t)hd + (size_t)kl] : 0.f;
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < 16; ++t) df_mac_f32(sm_m[ty][t], sm_u[tx][t], f_acc.x, f_acc.y);
+        __syncthreads();
+    }
+
+    float2 i_acc = make_float2(0.f, 0.f);
+    for (int k0 = c_tile; k0 < hd; k0 += 16) {
+        const int ku = k0 + tx;
+        const int kl = k0 + ty;
+        sm_u[ty][tx] = (i < hd && ku < hd) ? UT[(size_t)u_row_i * (size_t)hd + (size_t)ku] : 0.f;
+        sm_m[ty][tx] = (kl < hd && c < hd && kl >= c) ? Linv[(size_t)kl * (size_t)hd + (size_t)c]
+                                                      : make_float2(0.f, 0.f);
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < 16; ++t) df_mac_f32(sm_m[t][tx], sm_u[ty][t], i_acc.x, i_acc.y);
+        __syncthreads();
+    }
+
+    int bad = 0;
+    if (i < hd && c < hd) {
+        const float fv = (float)df_to_f64(f_acc);
+        const float iv = (float)df_to_f64(i_acc);
+        if (!isfinite(fv) || !isfinite(iv)) bad = 1;
+        fwd_out[(size_t)i * (size_t)hd + (size_t)c] = fv;
+        inv_out[(size_t)i * (size_t)hd + (size_t)c] = iv;
     }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
-    if (a.is_v && blockIdx.x == 0 && tid == 0) {
+    if (a.is_v && blockIdx.x == 0 && blockIdx.y == 0 && tid == 0) {
         const float *sig = a.sigma_out + (size_t)kvh * (size_t)hd;
         double den = 0.0;
-        for (int c = 0; c < hd; ++c) {
-            const double s = (double)sig[c];
+        for (int d = 0; d < hd; ++d) {
+            const double s = (double)sig[d];
             den += s * s;
         }
         const float den_f = (float)den;
@@ -5551,10 +5713,9 @@ extern "C" int inference_cuda_derived_kv_fit_cov_launch(
         a.qcov_reg_eps = in->qcov_reg_eps;
         Failure failure;
         const cudaStream_t cs = (cudaStream_t)stream;
-        const dim3 grid_rows((in->head_dim + 7) / 8, in->n_kv_head);
-        const dim3 grid_linv(in->head_dim / 32, in->n_kv_head);
+        const dim3 grid_linv(in->head_dim, in->n_kv_head);
         const dim3 grid_leaf((in->head_dim + kStedcLeaf - 1) / kStedcLeaf, in->n_kv_head);
-        const dim3 grid_ut(in->head_dim / 16, in->head_dim / 16, in->n_kv_head);
+        const dim3 grid_tile(in->head_dim / 16, in->head_dim / 16, in->n_kv_head);
         derived_kv_fit_prep_k<<<in->n_kv_head, 1024, 0, cs>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         if (failure.err == INFERENCE_CUDA_OK) {
@@ -5562,11 +5723,11 @@ extern "C" int inference_cuda_derived_kv_fit_cov_launch(
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
         if (failure.err == INFERENCE_CUDA_OK) {
-            derived_kv_fit_tmp_k<<<grid_rows, 256, 0, cs>>>(a);
+            derived_kv_fit_tmp_k<<<grid_tile, 256, 0, cs>>>(a);
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
         if (failure.err == INFERENCE_CUDA_OK) {
-            derived_kv_fit_s_k<<<grid_rows, 256, 0, cs>>>(a);
+            derived_kv_fit_s_k<<<grid_tile, 256, 0, cs>>>(a);
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
         if (failure.err == INFERENCE_CUDA_OK) {
@@ -5635,7 +5796,7 @@ extern "C" int inference_cuda_derived_kv_fit_cov_launch(
             q_in_fwd ^= 1;
         }
         if (failure.err == INFERENCE_CUDA_OK) {
-            derived_kv_stedc_ut_gemm_k<<<grid_ut, 256, 0, cs>>>(a, q_in_fwd);
+            derived_kv_stedc_ut_gemm_k<<<grid_tile, 256, 0, cs>>>(a, q_in_fwd);
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
         if (failure.err == INFERENCE_CUDA_OK) {
@@ -5643,7 +5804,7 @@ extern "C" int inference_cuda_derived_kv_fit_cov_launch(
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
         if (failure.err == INFERENCE_CUDA_OK) {
-            derived_kv_fit_finish_k<<<grid_rows, 256, 0, cs>>>(a);
+            derived_kv_fit_finish_k<<<grid_tile, 256, 0, cs>>>(a);
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
         report_stage(out_stage, failure.stage);
