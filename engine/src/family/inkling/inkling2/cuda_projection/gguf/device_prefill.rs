@@ -41,6 +41,36 @@ use crate::{
     },
 };
 
+fn check_destination(
+    rows: usize,
+    hidden: usize,
+    destination: Option<DeviceRange<'_>>,
+) -> Result<(), EngError> {
+    if let Some(out) = destination
+        && (!admits_router_input(rows, hidden, out.bytes()) || !out.offset().is_multiple_of(4))
+    {
+        return Err(bad(
+            "incorrect CUDA expert output destination extent or alignment",
+        ));
+    }
+    Ok(())
+}
+
+fn accumulate_prefill_stats(
+    counts: &mut [DenseGemvGroupCounts; 2],
+    grouped_slots: &mut [usize; 2],
+    launches: [DenseGemvGroupCounts; 2],
+    grouped: &[Option<GroupedDqRows>; 2],
+) {
+    for (total, count) in counts.iter_mut().zip(launches) {
+        total.wmma += count.wmma;
+        total.exact_tiles += count.exact_tiles;
+    }
+    for (total, selection) in grouped_slots.iter_mut().zip(grouped) {
+        *total += selection.as_ref().map_or(0, GroupedDqRows::selected);
+    }
+}
+
 // The direct packed projection measurements favor GEMV for narrow expert groups.
 const WMMA_MIN_ROWS: [usize; 2] = [16, 32];
 
@@ -635,14 +665,7 @@ impl GgufCuda {
         let Some((routes, hidden, retained)) = batch.prepare() else {
             return Ok(None);
         };
-        if let Some(out) = destination
-            && (!admits_router_input(routes.len(), hidden, out.bytes())
-                || !out.offset().is_multiple_of(4))
-        {
-            return Err(bad(
-                "incorrect CUDA expert output destination extent or alignment",
-            ));
-        }
+        check_destination(routes.len(), hidden, destination)?;
         let rank = routes.ids().next().map_or(0, <[usize]>::len);
         if !self.valid_device_prefill(routes.len(), rank, dtypes, caps)
             || routes.ids().any(|ids| ids.len() != rank)
@@ -692,13 +715,7 @@ impl GgufCuda {
                 .transpose()?;
             let (rows, launches) = scratch.execute(cuda, &projections, &plan, (input, target))?;
             output.extend(rows);
-            for (total, count) in counts.iter_mut().zip(launches) {
-                total.wmma += count.wmma;
-                total.exact_tiles += count.exact_tiles;
-            }
-            for (total, selection) in grouped_slots.iter_mut().zip(&plan.grouped) {
-                *total += selection.as_ref().map_or(0, GroupedDqRows::selected);
-            }
+            accumulate_prefill_stats(&mut counts, &mut grouped_slots, launches, &plan.grouped);
         }
         self.report_expert_prefill(
             layer,
@@ -759,13 +776,7 @@ impl GgufCuda {
         {
             return Ok(None);
         }
-        if let Some(out) = destination
-            && (!admits_router_input(rows, hidden, out.bytes()) || !out.offset().is_multiple_of(4))
-        {
-            return Err(bad(
-                "incorrect CUDA expert output destination extent or alignment",
-            ));
-        }
+        check_destination(rows, hidden, destination)?;
         let resident = self.resident.borrow();
         let Some(mut projections) = self.prepare_device_experts(
             &resident,
@@ -849,10 +860,10 @@ impl GgufCuda {
                 )?;
                 continue;
             }
+            if let Some(heat) = self.moe_heat.as_ref() {
+                heat.fence_stream(&scratch.stream)?;
+            }
             if device_only {
-                if let Some(heat) = self.moe_heat.as_ref() {
-                    heat.fence_stream(&scratch.stream)?;
-                }
                 let rows = scratch.route_and_execute_device_only(
                     cuda,
                     &projections,
@@ -863,9 +874,6 @@ impl GgufCuda {
                 )?;
                 routed.outputs.extend(rows);
                 continue;
-            }
-            if let Some(heat) = self.moe_heat.as_ref() {
-                heat.fence_stream(&scratch.stream)?;
             }
             let (plan, picks) = scratch.route(
                 cuda,
@@ -886,13 +894,7 @@ impl GgufCuda {
                 scratch.execute(cuda, &projections, &plan, (Some(input), target))?;
             routed.outputs.extend(rows);
             routed.picks.extend(picks);
-            for (total, count) in counts.iter_mut().zip(launches) {
-                total.wmma += count.wmma;
-                total.exact_tiles += count.exact_tiles;
-            }
-            for (total, selection) in grouped_slots.iter_mut().zip(&plan.grouped) {
-                *total += selection.as_ref().map_or(0, GroupedDqRows::selected);
-            }
+            accumulate_prefill_stats(&mut counts, &mut grouped_slots, launches, &plan.grouped);
         }
         self.report_expert_prefill(
             layer,
