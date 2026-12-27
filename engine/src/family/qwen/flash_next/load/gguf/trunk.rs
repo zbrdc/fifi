@@ -149,68 +149,64 @@ fn hyper_plan(site: Site, part: SiteTensor, layer: Option<usize>) -> (String, Up
     }
 }
 
-/// The name the step reads a tensor under and how it is uploaded; `None` for a tensor the device
-/// does not hold.
+const NATIVE_ROLES: [(Wanted, &str); 10] = [
+    (Wanted::DeltaQkv, "linear_attn.in_proj_qkv"),
+    (Wanted::DeltaGate, "linear_attn.in_proj_z"),
+    (Wanted::DeltaOut, "linear_attn.out_proj"),
+    (Wanted::QProj, "self_attn.q_proj"),
+    (Wanted::KProj, "self_attn.k_proj"),
+    (Wanted::VProj, "self_attn.v_proj"),
+    (Wanted::OProj, "self_attn.o_proj"),
+    (Wanted::SharedGate, "mlp.shared_expert.gate_proj"),
+    (Wanted::SharedUp, "mlp.shared_expert.up_proj"),
+    (Wanted::SharedDown, "mlp.shared_expert.down_proj"),
+];
+const FLOAT_ROLES: [(Wanted, &str); 10] = [
+    (Wanted::DeltaBeta, "linear_attn.in_proj_b.weight"),
+    (Wanted::DeltaAlpha, "linear_attn.in_proj_a.weight"),
+    (Wanted::DeltaConv, "linear_attn.conv1d.weight"),
+    (Wanted::DeltaDecay, "linear_attn.A_log"),
+    (Wanted::DeltaDtBias, "linear_attn.dt_bias"),
+    (Wanted::DeltaNorm, "linear_attn.norm.weight"),
+    (Wanted::QNorm, "self_attn.q_norm.weight"),
+    (Wanted::KNorm, "self_attn.k_norm.weight"),
+    (Wanted::Router, "mlp.gate.weight"),
+    (Wanted::SharedRouterGate, "mlp.shared_expert_gate.weight"),
+];
+const FLOAT_M1_ROLES: [(Wanted, &str); 2] = [
+    (Wanted::IndexQNorm, "self_attn.indexer.q_layernorm.weight"),
+    (Wanted::IndexKNorm, "self_attn.indexer.k_layernorm.weight"),
+];
+const RAW_ROLES: [(Wanted, &str); 2] = [
+    (Wanted::IndexProj, "self_attn.indexer.index_qk_proj.q"),
+    (Wanted::IndexKey, "self_attn.indexer.index_qk_proj.k"),
+];
+/// Layer roles on the device, grouped by upload form with each pack suffix.
+const ROLE_GROUPS: [(Upload, &[(Wanted, &str)]); 4] = [
+    (Upload::Native, &NATIVE_ROLES),
+    (Upload::Float { minus_one: false }, &FLOAT_ROLES),
+    (Upload::Float { minus_one: true }, &FLOAT_M1_ROLES),
+    (Upload::Raw, &RAW_ROLES),
+];
+
+/// Returns the pack name and upload form for a mapped tensor, or `None` for host-only roles.
 fn plan_of(entry: &Mapped) -> Option<(String, Upload)> {
     let layer = entry.layer;
-    let at = |suffix: &str| layer_name(layer.unwrap_or(0), suffix);
-    let native = |name: String| Some((name, Upload::Native));
-    let float = |name: String| Some((name, Upload::Float { minus_one: false }));
     let role = match entry.role {
-        Slot::Global(Global::Head) => return native("lm_head".to_string()),
-        Slot::Global(Global::HeadSite(part)) => {
-            return Some(hyper_plan(Site::Head, part, None));
-        }
+        Slot::Global(Global::Head) => return Some(("lm_head".to_string(), Upload::Native)),
+        Slot::Global(Global::HeadSite(part)) => return Some(hyper_plan(Site::Head, part, None)),
         Slot::Global(_) => return None,
+        Slot::Layer(Wanted::Hyper(site, part)) => return Some(hyper_plan(site, part, layer)),
         Slot::Layer(role) => role,
     };
-    match role {
-        Wanted::Hyper(site, part) => Some(hyper_plan(site, part, layer)),
-        Wanted::DeltaQkv => native(at("linear_attn.in_proj_qkv")),
-        Wanted::DeltaGate => native(at("linear_attn.in_proj_z")),
-        Wanted::DeltaOut => native(at("linear_attn.out_proj")),
-        Wanted::DeltaBeta => float(at("linear_attn.in_proj_b.weight")),
-        Wanted::DeltaAlpha => float(at("linear_attn.in_proj_a.weight")),
-        Wanted::DeltaConv => float(at("linear_attn.conv1d.weight")),
-        Wanted::DeltaDecay => float(at("linear_attn.A_log")),
-        Wanted::DeltaDtBias => float(at("linear_attn.dt_bias")),
-        Wanted::DeltaNorm => float(at("linear_attn.norm.weight")),
-        Wanted::QProj => native(at("self_attn.q_proj")),
-        Wanted::KProj => native(at("self_attn.k_proj")),
-        Wanted::VProj => native(at("self_attn.v_proj")),
-        Wanted::OProj => native(at("self_attn.o_proj")),
-        Wanted::QNorm => float(at("self_attn.q_norm.weight")),
-        Wanted::KNorm => float(at("self_attn.k_norm.weight")),
-        Wanted::IndexQNorm => Some((
-            at("self_attn.indexer.q_layernorm.weight"),
-            Upload::Float { minus_one: true },
-        )),
-        Wanted::IndexKNorm => Some((
-            at("self_attn.indexer.k_layernorm.weight"),
-            Upload::Float { minus_one: true },
-        )),
-        Wanted::IndexProj => Some((at("self_attn.indexer.index_qk_proj.q"), Upload::Raw)),
-        Wanted::IndexKey => Some((at("self_attn.indexer.index_qk_proj.k"), Upload::Raw)),
-        Wanted::Router => float(at("mlp.gate.weight")),
-        Wanted::SharedRouterGate => float(at("mlp.shared_expert_gate.weight")),
-        Wanted::SharedGate => native(at("mlp.shared_expert.gate_proj")),
-        Wanted::SharedUp => native(at("mlp.shared_expert.up_proj")),
-        Wanted::SharedDown => native(at("mlp.shared_expert.down_proj")),
-        Wanted::AttnNorm
-        | Wanted::FfnNorm
-        | Wanted::DenseGate
-        | Wanted::DenseUp
-        | Wanted::DenseDown
-        | Wanted::PleKey
-        | Wanted::PleValue
-        | Wanted::PleNormKey
-        | Wanted::PleNormQuery
-        | Wanted::PleNormConv
-        | Wanted::PleConv
-        | Wanted::ExpertGate
-        | Wanted::ExpertUp
-        | Wanted::ExpertDown => None,
+    for &(upload, roles) in &ROLE_GROUPS {
+        for &(wanted, suffix) in roles {
+            if wanted == role {
+                return Some((layer_name(layer.unwrap_or(0), suffix), upload));
+            }
+        }
     }
+    None
 }
 
 fn refuse(detail: impl AsRef<str>) -> EngError {
@@ -568,6 +564,105 @@ mod tests {
             check_plan(&model, &planned, &resident).expect_err("a convention not applied")
         );
         assert!(error.contains("self_attn.q_norm.weight"), "{error}");
+    }
+
+    /// Exhaustive guard over `Wanted` so each new role gets an explicit classification.
+    fn is_non_trunk_role(role: Wanted) -> bool {
+        match role {
+            Wanted::AttnNorm
+            | Wanted::FfnNorm
+            | Wanted::DenseGate
+            | Wanted::DenseUp
+            | Wanted::DenseDown
+            | Wanted::PleKey
+            | Wanted::PleValue
+            | Wanted::PleNormKey
+            | Wanted::PleNormQuery
+            | Wanted::PleNormConv
+            | Wanted::PleConv
+            | Wanted::ExpertGate
+            | Wanted::ExpertUp
+            | Wanted::ExpertDown => true,
+            Wanted::Hyper(..)
+            | Wanted::DeltaQkv
+            | Wanted::DeltaGate
+            | Wanted::DeltaOut
+            | Wanted::DeltaBeta
+            | Wanted::DeltaAlpha
+            | Wanted::DeltaConv
+            | Wanted::DeltaDecay
+            | Wanted::DeltaDtBias
+            | Wanted::DeltaNorm
+            | Wanted::QProj
+            | Wanted::KProj
+            | Wanted::VProj
+            | Wanted::OProj
+            | Wanted::QNorm
+            | Wanted::KNorm
+            | Wanted::IndexQNorm
+            | Wanted::IndexKNorm
+            | Wanted::IndexProj
+            | Wanted::IndexKey
+            | Wanted::Router
+            | Wanted::SharedRouterGate
+            | Wanted::SharedGate
+            | Wanted::SharedUp
+            | Wanted::SharedDown => false,
+        }
+    }
+
+    fn mapped_layer(role: Wanted) -> Mapped {
+        Mapped {
+            role: Slot::Layer(role),
+            layer: Some(2),
+            name: String::new(),
+            ty: GgufType::F32,
+            dims: Vec::new(),
+            bytes: 0,
+            first_row: 0,
+            shard: 0,
+            place: super::super::tensors::Place::Device,
+            form: Form::None,
+            convention: Convention::AsStored,
+        }
+    }
+
+    #[test]
+    fn role_groups_are_unique_and_match_plan_of() {
+        let mut seen = HashSet::new();
+        for &(how, roles) in &ROLE_GROUPS {
+            for &(role, suffix) in roles {
+                assert!(seen.insert(role), "duplicate layer role {role:?}");
+                assert!(
+                    !is_non_trunk_role(role),
+                    "non-trunk role in table: {role:?}"
+                );
+                assert_eq!(
+                    plan_of(&mapped_layer(role)),
+                    Some((layer_name(2, suffix), how))
+                );
+            }
+        }
+        assert_eq!(seen.len(), 24);
+        for role in [
+            Wanted::AttnNorm,
+            Wanted::FfnNorm,
+            Wanted::DenseGate,
+            Wanted::DenseUp,
+            Wanted::DenseDown,
+            Wanted::PleKey,
+            Wanted::PleValue,
+            Wanted::PleNormKey,
+            Wanted::PleNormQuery,
+            Wanted::PleNormConv,
+            Wanted::PleConv,
+            Wanted::ExpertGate,
+            Wanted::ExpertUp,
+            Wanted::ExpertDown,
+        ] {
+            assert!(is_non_trunk_role(role));
+            assert!(plan_of(&mapped_layer(role)).is_none());
+        }
     }
 
     #[test]
