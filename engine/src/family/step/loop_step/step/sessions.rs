@@ -1176,7 +1176,8 @@ impl LoopStep<'_> {
         )
     }
 
-    /// Overrides multi-sequence batched decode window enablement for this step.
+    /// Overrides multi-sequence batched decode window enablement for tests.
+    #[cfg(test)]
     pub(crate) fn set_batched_window(&mut self, enabled: bool) {
         self.batched_window = enabled;
     }
