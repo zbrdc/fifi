@@ -4237,7 +4237,7 @@ fn the_qwen4_kit_writes_the_published_metadata_and_the_file_names_qwen4() {
     for (key, want) in published {
         assert_eq!(kit.get(key), Some(want), "{key}");
     }
-    let (_, model) = open_full(&Spec::for_geometry(&geometry), &geometry);
+    let (_written, model) = open_full(&Spec::for_geometry(&geometry), &geometry);
     let dims = &model.config().dims;
     assert!(
         dims.differences_from(&QWEN4_35B_A3B).is_empty(),
@@ -4251,6 +4251,15 @@ fn the_qwen4_kit_writes_the_published_metadata_and_the_file_names_qwen4() {
     assert_eq!(
         protocol_of_dims(dims).unwrap().name,
         crate::family::QWEN4_PROTOCOL.name
+    );
+    assert_eq!(
+        crate::family::qwen::identity::identify(model.first_path()).map(|spec| spec.name),
+        Ok(QWEN4_35B_A3B.name)
+    );
+    let parent = model.first_path().parent().expect("shard parent dir");
+    assert_eq!(
+        crate::family::qwen::identity::identify(parent).map(|spec| spec.name),
+        Ok(QWEN4_35B_A3B.name)
     );
 }
 

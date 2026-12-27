@@ -206,6 +206,7 @@ impl GgufNgramRows {
     }
 }
 
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 impl crate::family::qwen::flash_next::cuda::ple_feed::NgramRowSource for GgufNgramRows {
     fn row_count(&self) -> u64 {
         self.rows

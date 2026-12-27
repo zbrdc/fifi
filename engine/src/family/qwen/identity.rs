@@ -166,7 +166,7 @@ pub(crate) fn protocol_of_dir(dir: &Path) -> Result<ChatProtocol, EngError> {
 pub(crate) fn identify(model_dir: &Path) -> Result<&'static FamilySpec, EngError> {
     let inspection = inspect::inspect(model_dir, model_dir)?;
     if let Some(spec) = by_model_type(&inspection.config_model_types) {
-        return from_config(model_dir, spec, &inspection.config_model_types);
+        return from_config(&inspection.model_dir, spec, &inspection.config_model_types);
     }
     let known = |file: &&inspect::GgufFact| {
         file.architecture
@@ -181,7 +181,7 @@ pub(crate) fn identify(model_dir: &Path) -> Result<&'static FamilySpec, EngError
     let Some(file) = file else {
         return Err(names_no_model(model_dir, &inspection));
     };
-    let path = model_dir.join(&file.file);
+    let path = inspection.model_dir.join(&file.file);
     let Some(architecture) = file.architecture.as_deref() else {
         return Err(names_no_model(model_dir, &inspection));
     };

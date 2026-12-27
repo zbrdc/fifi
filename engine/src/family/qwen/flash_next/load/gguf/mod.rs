@@ -33,6 +33,7 @@ mod delta_state;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod device_tests;
 pub(in crate::family::qwen::flash_next) mod expert_layout;
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(in crate::family::qwen::flash_next) mod feeds;
 #[cfg(test)]
 mod host;
@@ -42,6 +43,7 @@ mod hyper_weights;
 pub(in super::super::super) mod native_f16;
 pub(super) mod ngram;
 pub(in crate::family::qwen::flash_next) mod placement;
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) mod plan;
 mod ple_weights;
 pub(super) mod projector;
@@ -307,12 +309,14 @@ impl GgufModel {
             ))),
         }
     }
+}
 
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+impl GgufModel {
     /// Stage one complete DeltaNet mixer in the executor's native/F32 layouts.
     /// The existing role-specific loaders validate shapes and layout and own partial
     /// uploads on error. The caller owns the returned buffers and stream ordering.
     /// This helper does not enable GGUF execution or account for admission scratch.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in super::super) fn upload_delta_trunk(
         &self,
         layer: usize,
@@ -330,7 +334,6 @@ impl GgufModel {
 
     /// Stage DeltaNet QKV and gate weights in logical value-head row order.
     /// This does not upload the other DeltaNet weights or enable GGUF execution.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in super::super) fn upload_delta_qkv_gate(
         &self,
         layer: usize,
@@ -390,7 +393,6 @@ impl GgufModel {
 
     /// Stage DeltaNet beta and alpha matrices as F32 rows in logical value-head order.
     /// QKV, gate, output, state and other weights remain separate responsibilities.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in super::super) fn upload_delta_beta_alpha(
         &self,
         layer: usize,
@@ -459,7 +461,6 @@ impl GgufModel {
     /// Stage DeltaNet output in grouped columns when heads align to encoded blocks.
     /// When a block crosses heads, retain the stored tiled order: the GGUF decode mixer
     /// tiles its activation before projection rather than changing quantization scales.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in super::super) fn upload_delta_out(
         &self,
         layer: usize,
@@ -527,7 +528,6 @@ impl GgufModel {
 
     /// Upload the mapped output head in native GGUF layout under the executor's key.
     /// This is one staged trunk component; it does not enable GGUF execution.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in super::super) fn upload_native_head(
         &self,
         ctx: &crate::kernels::cuda::CudaContext,
@@ -541,7 +541,6 @@ impl GgufModel {
 
     /// Stage the final hyper mixer and native output head together. State, scratch and
     /// admission are separate; this does not enable GGUF execution.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in super::super) fn upload_final_trunk(
         &self,
         ctx: &crate::kernels::cuda::CudaContext,
@@ -555,7 +554,6 @@ impl GgufModel {
     }
 
     /// Stage the four native QSA projections without enabling GGUF execution.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in super::super) fn upload_qsa_projections(
         &self,
         layer: usize,
@@ -582,7 +580,6 @@ impl GgufModel {
     }
 
     /// Upload the four QSA norm vectors in the conventions of their CUDA consumers.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in super::super) fn upload_qsa_norms(
         &self,
         layer: usize,
@@ -648,7 +645,6 @@ impl GgufModel {
     }
 
     /// Upload one GGUF QSA indexer's query and key projections as query-then-key rows.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in super::super) fn upload_indexer(
         &self,
         layer: usize,
@@ -675,7 +671,6 @@ impl GgufModel {
     /// Upload one layer's resident hyper, mixer, router and shared-expert weights.
     /// Routed expert banks, PLE, token feeds, persistent state, and admission scratch have
     /// separate owners. This staged bundle does not enable the GGUF executor.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in super::super) fn upload_layer_trunk(
         &self,
         layer: usize,
@@ -703,7 +698,6 @@ impl GgufModel {
 
     /// Stage the QSA projections, indexer and norms for one GGUF attention layer.
     /// Hyper connections, attention state, and MoE weights have separate owners.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in super::super) fn upload_qsa_trunk(
         &self,
         layer: usize,
@@ -715,7 +709,9 @@ impl GgufModel {
         weights.extend(self.upload_qsa_norms(layer, ctx, stream)?);
         Ok(weights)
     }
+}
 
+impl GgufModel {
     /// The n-gram memory of the file, rows decoded on demand.
     pub(in super::super) fn ngram(&self) -> Result<GgufNgramRows, EngError> {
         let table = self
