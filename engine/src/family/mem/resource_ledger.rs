@@ -7436,7 +7436,6 @@ impl ExpertLedgerBinding {
                 Some(ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert_ledger_binding"));
             self.host_pageable_staging_bytes
                 .store(input.host_pageable_staging_bytes, Ordering::Release);
-            self.device_staging_reclaimable = false;
         } else {
             if self.owner.is_none() {
                 self.owner = Some(
@@ -7452,6 +7451,7 @@ impl ExpertLedgerBinding {
             .max(input.occupancy.resident_bytes);
         self.host_pinned_expert_bytes = input.host_pinned_expert_bytes;
         self.host_pinned_staging_bytes = input.host_pinned_staging_bytes;
+        self.device_staging_reclaimable = false;
         self.sync_input(ExpertResidencyLedgerInput {
             adopt_preallocated: input.adopt_preallocated && !same_ledger,
             ..input
@@ -13575,5 +13575,82 @@ mod tests {
                 .reclaimable_bytes,
             0
         );
+
+        // 5. Same-ledger rebind to bind_tables or bind_input clears device_staging_reclaimable.
+        let rebind = Arc::new(ResourceLedger::discrete(4 * GIB, 8 * GIB));
+        let mut rbinding = ExpertLedgerBinding::default();
+        rbinding.bind_tables_reclaimable(
+            &rebind,
+            std::iter::empty::<&crate::expert_tier::LayerBlockTable>(),
+            64 * MIB,
+            0,
+            false,
+        );
+        rbinding.bind_tables(
+            &rebind,
+            std::iter::empty::<&crate::expert_tier::LayerBlockTable>(),
+            64 * MIB,
+            0,
+            false,
+        );
+        rbinding.sync_device_staging(occ, 64 * MIB, false);
+        assert_eq!(
+            rebind
+                .snapshot()
+                .category(dev, ResourceCategory::StagingBuffers)
+                .reclaimable_bytes,
+            0
+        );
+        rbinding.bind_tables_reclaimable(
+            &rebind,
+            std::iter::empty::<&crate::expert_tier::LayerBlockTable>(),
+            64 * MIB,
+            0,
+            false,
+        );
+        rbinding.bind_input(
+            &rebind,
+            ExpertResidencyLedgerInput {
+                logical_expert_bytes: GIB,
+                occupancy: occ,
+                device_staging_bytes: 64 * MIB,
+                device_staging_reclaimable_bytes: 0,
+                host_pinned_expert_bytes: 0,
+                host_pinned_staging_bytes: 0,
+                host_pageable_staging_bytes: 0,
+                transient_migration_bytes: 0,
+                adopt_preallocated: false,
+            },
+        );
+        rbinding.sync_device_staging(occ, 64 * MIB, false);
+        assert_eq!(
+            rebind
+                .snapshot()
+                .category(dev, ResourceCategory::StagingBuffers)
+                .reclaimable_bytes,
+            0
+        );
+
+        // 6. occ.staging_bytes stays non-reclaimable alongside reclaimable device_staging_bytes.
+        let mixed_occ = crate::expert_tier::LayerOccupancySnapshot {
+            resident_bytes: 512 * MIB,
+            staging_bytes: 16 * MIB,
+            ..Default::default()
+        };
+        let mixed = Arc::new(ResourceLedger::discrete(4 * GIB, 8 * GIB));
+        let mut mbinding = ExpertLedgerBinding::default();
+        mbinding.bind_tables_reclaimable(
+            &mixed,
+            std::iter::empty::<&crate::expert_tier::LayerBlockTable>(),
+            64 * MIB,
+            0,
+            false,
+        );
+        mbinding.sync_device_staging(mixed_occ, 64 * MIB, false);
+        let mstage = mixed
+            .snapshot()
+            .category(dev, ResourceCategory::StagingBuffers);
+        assert_eq!(mstage.occupied_bytes, 80 * MIB);
+        assert_eq!(mstage.reclaimable_bytes, 64 * MIB);
     }
 }
