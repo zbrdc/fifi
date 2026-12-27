@@ -381,6 +381,18 @@ mod native {
             .sum()
     }
 
+    struct PreparedCanonicalPlane {
+        plane_base: usize,
+        full: bool,
+        tensor: ExecutionTensor,
+    }
+
+    struct PreparedCanonicalSnapshot {
+        planes: Vec<PreparedCanonicalPlane>,
+        swa_len: usize,
+        swa_runs: Vec<(usize, usize)>,
+    }
+
     impl PrefixSnapshot {
         pub(in crate::family::flint) fn pos(&self) -> u32 {
             self.pos
@@ -440,155 +452,64 @@ mod native {
                     "Flint incremental readback skip_prefix_rows ({skip_prefix_rows}) exceeds fed ({fed})"
                 )));
             }
-            if self.planes.len() != LAYERS {
-                return Err(EngError::BadRequest(format!(
-                    "Flint incremental readback: expected {LAYERS} layer slots, got {}",
-                    self.planes.len()
-                )));
-            }
-            if fed > self.full_capacity as usize {
-                return Err(EngError::BadRequest(format!(
-                    "Flint incremental readback: pos {fed} exceeds full_capacity {}",
-                    self.full_capacity
-                )));
-            }
-
             let began = Instant::now();
             let shape = super::mlx_canonical_snapshot_shape()?;
             let total_bytes = shape.bytes(fed)?;
             let dirty_rows = fed - skip_prefix_rows;
-            let start_row = u32::try_from(skip_prefix_rows)
-                .map_err(|_| EngError::BadRequest("Flint skip_prefix_rows overflows u32".into()))?;
-            let stop_row = u32::try_from(fed)
-                .map_err(|_| EngError::BadRequest("Flint fed overflows u32".into()))?;
-            let swa_first = fed.saturating_sub(WINDOW as usize);
-            let swa_len = fed - swa_first;
-            let swa_runs = ring_cell_runs(swa_first, swa_len, WINDOW as usize);
-
-            enum PendingPlane {
-                FullDirty {
-                    plane_base: usize,
-                    sliced: ExecutionTensor,
-                },
-                SwaRing {
-                    plane_base: usize,
-                    tensor: ExecutionTensor,
-                },
-            }
-
-            let mut pending: Vec<PendingPlane> = Vec::with_capacity(LAYERS * 2);
-            let mut cursor = 0usize;
-            for (layer, slot) in self.planes.iter().enumerate() {
-                let Some(plane) = slot.as_ref() else {
-                    return Err(EngError::BadRequest(format!(
-                        "Flint incremental readback: missing plane for layer {layer} at pos {fed}"
-                    )));
-                };
-                let full = FULL_LAYERS.contains(&(layer as u64));
-                let expected_cap = if full { self.full_capacity } else { WINDOW };
-                for tensor in [&plane.key, &plane.value] {
-                    if tensor.dtype() != Dtype::Bf16
-                        || tensor.shape() != [HEADS_KV as u32, expected_cap, HEAD_DIM as u32]
-                    {
-                        return Err(EngError::BadRequest(format!(
-                            "Flint incremental readback: layer {layer} plane has dtype {:?} shape {:?}",
-                            tensor.dtype(),
-                            tensor.shape()
-                        )));
-                    }
-                    if full {
-                        let plane_bytes = HEADS * fed * BF16_ROW_BYTES;
-                        if dirty_rows > 0 {
-                            let sliced = k.slice(
-                                tensor,
-                                &[0, start_row, 0],
-                                &[HEADS_KV as u32, stop_row, HEAD_DIM as u32],
-                            )?;
-                            pending.push(PendingPlane::FullDirty {
-                                plane_base: cursor,
-                                sliced,
-                            });
-                        }
-                        cursor += plane_bytes;
-                    } else {
-                        let plane_bytes = HEADS * swa_len * BF16_ROW_BYTES;
-                        pending.push(PendingPlane::SwaRing {
-                            plane_base: cursor,
-                            tensor: tensor.share(),
-                        });
-                        cursor += plane_bytes;
-                    }
-                }
-            }
-            if cursor != total_bytes {
-                return Err(EngError::BadRequest(format!(
-                    "Flint incremental readback cursor ({cursor}) differs from canonical bytes ({total_bytes})"
-                )));
-            }
-
-            let eval_refs: Vec<&ExecutionTensor> = pending
-                .iter()
-                .map(|item| match item {
-                    PendingPlane::FullDirty { sliced, .. } => sliced,
-                    PendingPlane::SwaRing { tensor, .. } => tensor,
-                })
-                .collect();
-            if !eval_refs.is_empty() {
-                k.evaluate(&eval_refs)?;
-            }
+            let PreparedCanonicalSnapshot {
+                planes: prepared,
+                swa_len,
+                swa_runs,
+            } = self.prepare_canonical_planes(
+                k,
+                "Flint incremental readback",
+                skip_prefix_rows,
+                fed,
+                Some(total_bytes),
+            )?;
 
             let dirty_head_bytes = dirty_rows * BF16_ROW_BYTES;
-            let mut segments: Vec<(usize, Vec<u8>)> = Vec::with_capacity(pending.len() * HEADS);
-            for item in pending {
-                match item {
-                    PendingPlane::FullDirty { plane_base, sliced } => {
-                        let host = k.readback(&sliced)?;
-                        let bytes = host.host_bytes().ok_or_else(|| {
-                            EngError::BadRequest(
-                                "Flint incremental readback: full slice has no host bytes".into(),
-                            )
-                        })?;
-                        if bytes.len() != HEADS * dirty_head_bytes {
-                            return Err(EngError::BadRequest(
-                                "Flint incremental readback: full slice byte length mismatch"
-                                    .into(),
-                            ));
-                        }
-                        for h in 0..HEADS {
-                            let slab_off =
-                                plane_base + (h * fed + skip_prefix_rows) * BF16_ROW_BYTES;
-                            let src = h * dirty_head_bytes;
-                            let mut seg = Vec::new();
-                            seg.try_reserve_exact(dirty_head_bytes).map_err(|_| {
-                                EngError::MemoryPlan(
-                                    "Flint incremental full attention slice does not fit".into(),
-                                )
-                            })?;
-                            seg.extend_from_slice(&bytes[src..src + dirty_head_bytes]);
-                            segments.push((slab_off, seg));
-                        }
+            let mut segments: Vec<(usize, Vec<u8>)> = Vec::with_capacity(prepared.len() * HEADS);
+            for item in prepared {
+                if item.full {
+                    let host = k.readback(&item.tensor)?;
+                    let bytes = host.host_bytes().ok_or_else(|| {
+                        EngError::BadRequest(
+                            "Flint incremental readback: full slice has no host bytes".into(),
+                        )
+                    })?;
+                    if bytes.len() != HEADS * dirty_head_bytes {
+                        return Err(EngError::BadRequest(
+                            "Flint incremental readback: full slice byte length mismatch".into(),
+                        ));
                     }
-                    PendingPlane::SwaRing { plane_base, tensor } => {
-                        let host = k.readback(&tensor)?;
-                        let bytes = host.host_bytes().ok_or_else(|| {
-                            EngError::BadRequest(
-                                "Flint incremental readback: SWA ring has no host bytes".into(),
-                            )
-                        })?;
-                        let swa_plane_bytes = HEADS * swa_len * BF16_ROW_BYTES;
+                    for h in 0..HEADS {
+                        let slab_off =
+                            item.plane_base + (h * fed + skip_prefix_rows) * BF16_ROW_BYTES;
+                        let src = h * dirty_head_bytes;
                         let mut seg = Vec::new();
-                        seg.try_reserve_exact(swa_plane_bytes).map_err(|_| {
-                            EngError::MemoryPlan("Flint incremental SWA plane does not fit".into())
+                        seg.try_reserve_exact(dirty_head_bytes).map_err(|_| {
+                            EngError::MemoryPlan(
+                                "Flint incremental full attention slice does not fit".into(),
+                            )
                         })?;
-                        for head in 0..HEADS {
-                            for &(start_cell, row_count) in &swa_runs {
-                                let off = (head * WINDOW as usize + start_cell) * BF16_ROW_BYTES;
-                                let len = row_count * BF16_ROW_BYTES;
-                                seg.extend_from_slice(&bytes[off..off + len]);
-                            }
-                        }
-                        segments.push((plane_base, seg));
+                        seg.extend_from_slice(&bytes[src..src + dirty_head_bytes]);
+                        segments.push((slab_off, seg));
                     }
+                } else {
+                    let host = k.readback(&item.tensor)?;
+                    let bytes = host.host_bytes().ok_or_else(|| {
+                        EngError::BadRequest(
+                            "Flint incremental readback: SWA ring has no host bytes".into(),
+                        )
+                    })?;
+                    let swa_plane_bytes = HEADS * swa_len * BF16_ROW_BYTES;
+                    let mut seg = Vec::new();
+                    seg.try_reserve_exact(swa_plane_bytes).map_err(|_| {
+                        EngError::MemoryPlan("Flint incremental SWA plane does not fit".into())
+                    })?;
+                    Self::unwrap_swa_ring_into(bytes, &swa_runs, &mut seg);
+                    segments.push((item.plane_base, seg));
                 }
             }
 
@@ -620,27 +541,16 @@ mod native {
             &self,
             k: &mut MlxKernels,
         ) -> Result<StateSnapshot, EngError> {
-            const HEADS: usize = HEADS_KV as usize;
-            const BF16_ROW_BYTES: usize = HEAD_DIM as usize * 2;
-
             let shape = super::mlx_canonical_snapshot_shape()?;
             let fed = self.pos as usize;
             if fed == 0 {
                 return StateSnapshot::from_parts(shape, 0, Vec::new());
             }
-            if self.planes.len() != LAYERS {
-                return Err(EngError::BadRequest(format!(
-                    "Flint canonical snapshot: expected {LAYERS} layer slots, got {}",
-                    self.planes.len()
-                )));
-            }
-            if fed > self.full_capacity as usize {
-                return Err(EngError::BadRequest(format!(
-                    "Flint canonical snapshot: pos {fed} exceeds full_capacity {}",
-                    self.full_capacity
-                )));
-            }
-
+            let PreparedCanonicalSnapshot {
+                planes: prepared,
+                swa_runs,
+                ..
+            } = self.prepare_canonical_planes(k, "Flint canonical snapshot", 0, fed, None)?;
             let total = shape.bytes(fed)?;
             let mut data = Vec::new();
             data.try_reserve_exact(total).map_err(|_| {
@@ -648,18 +558,70 @@ mod native {
                     "{total} B of canonical Flint snapshot do not fit in host memory"
                 ))
             })?;
+            for item in prepared {
+                let host = k.readback(&item.tensor)?;
+                let bytes = host.host_bytes().ok_or_else(|| {
+                    EngError::BadRequest(
+                        "Flint canonical snapshot: readback has no host bytes".into(),
+                    )
+                })?;
+                if item.full {
+                    data.extend_from_slice(bytes);
+                } else {
+                    Self::unwrap_swa_ring_into(bytes, &swa_runs, &mut data);
+                }
+            }
+            StateSnapshot::from_parts(shape, fed, data)
+        }
 
-            let stop_row = u32::try_from(fed)
-                .map_err(|_| EngError::BadRequest("Flint pos overflows u32".into()))?;
+        fn unwrap_swa_ring_into(bytes: &[u8], swa_runs: &[(usize, usize)], out: &mut Vec<u8>) {
+            const HEADS: usize = HEADS_KV as usize;
+            const BF16_ROW_BYTES: usize = HEAD_DIM as usize * 2;
+            for head in 0..HEADS {
+                for &(start_cell, row_count) in swa_runs {
+                    let off = (head * WINDOW as usize + start_cell) * BF16_ROW_BYTES;
+                    let len = row_count * BF16_ROW_BYTES;
+                    out.extend_from_slice(&bytes[off..off + len]);
+                }
+            }
+        }
+
+        fn prepare_canonical_planes(
+            &self,
+            k: &mut MlxKernels,
+            op: &str,
+            start_row: usize,
+            fed: usize,
+            check_cursor: Option<usize>,
+        ) -> Result<PreparedCanonicalSnapshot, EngError> {
+            const HEADS: usize = HEADS_KV as usize;
+            const BF16_ROW_BYTES: usize = HEAD_DIM as usize * 2;
+            if self.planes.len() != LAYERS {
+                return Err(EngError::BadRequest(format!(
+                    "{op}: expected {LAYERS} layer slots, got {}",
+                    self.planes.len()
+                )));
+            }
+            if fed > self.full_capacity as usize {
+                return Err(EngError::BadRequest(format!(
+                    "{op}: pos {fed} exceeds full_capacity {}",
+                    self.full_capacity
+                )));
+            }
+            let start_u32 = u32::try_from(start_row)
+                .map_err(|_| EngError::BadRequest("Flint skip_prefix_rows overflows u32".into()))?;
+            let stop_u32 = u32::try_from(fed)
+                .map_err(|_| EngError::BadRequest(format!("{op}: pos overflows u32")))?;
+            let dirty_rows = fed - start_row;
             let swa_first = fed.saturating_sub(WINDOW as usize);
             let swa_len = fed - swa_first;
             let swa_runs = ring_cell_runs(swa_first, swa_len, WINDOW as usize);
-
-            let mut prepared: Vec<(bool, ExecutionTensor)> = Vec::with_capacity(LAYERS * 2);
+            let mut prepared = Vec::with_capacity(LAYERS * 2);
+            let mut cursor = 0usize;
             for (layer, slot) in self.planes.iter().enumerate() {
                 let Some(plane) = slot.as_ref() else {
                     return Err(EngError::BadRequest(format!(
-                        "Flint canonical snapshot: missing plane for layer {layer} at pos {fed}"
+                        "{op}: missing plane for layer {layer} at pos {fed}"
                     )));
                 };
                 let full = FULL_LAYERS.contains(&(layer as u64));
@@ -669,47 +631,55 @@ mod native {
                         || tensor.shape() != [HEADS_KV as u32, expected_cap, HEAD_DIM as u32]
                     {
                         return Err(EngError::BadRequest(format!(
-                            "Flint canonical snapshot: layer {layer} plane has dtype {:?} shape {:?}",
+                            "{op}: layer {layer} plane has dtype {:?} shape {:?}",
                             tensor.dtype(),
                             tensor.shape()
                         )));
                     }
-                    let view = if full && self.full_capacity as usize != fed {
-                        k.slice(
-                            tensor,
-                            &[0, 0, 0],
-                            &[HEADS_KV as u32, stop_row, HEAD_DIM as u32],
-                        )?
+                    let plane_bytes = HEADS * if full { fed } else { swa_len } * BF16_ROW_BYTES;
+                    if full {
+                        if dirty_rows > 0 {
+                            let view = if start_row == 0 && self.full_capacity as usize == fed {
+                                tensor.share()
+                            } else {
+                                k.slice(
+                                    tensor,
+                                    &[0, start_u32, 0],
+                                    &[HEADS_KV as u32, stop_u32, HEAD_DIM as u32],
+                                )?
+                            };
+                            prepared.push(PreparedCanonicalPlane {
+                                plane_base: cursor,
+                                full: true,
+                                tensor: view,
+                            });
+                        }
                     } else {
-                        tensor.share()
-                    };
-                    prepared.push((full, view));
+                        prepared.push(PreparedCanonicalPlane {
+                            plane_base: cursor,
+                            full: false,
+                            tensor: tensor.share(),
+                        });
+                    }
+                    cursor += plane_bytes;
                 }
             }
-            let eval_refs: Vec<&ExecutionTensor> = prepared.iter().map(|(_, t)| t).collect();
+            if let Some(total_bytes) = check_cursor
+                && cursor != total_bytes
+            {
+                return Err(EngError::BadRequest(format!(
+                    "{op} cursor ({cursor}) differs from canonical bytes ({total_bytes})"
+                )));
+            }
+            let eval_refs: Vec<&ExecutionTensor> = prepared.iter().map(|p| &p.tensor).collect();
             if !eval_refs.is_empty() {
                 k.evaluate(&eval_refs)?;
             }
-            for (full, tensor) in prepared {
-                let host = k.readback(&tensor)?;
-                let bytes = host.host_bytes().ok_or_else(|| {
-                    EngError::BadRequest(
-                        "Flint canonical snapshot: readback has no host bytes".into(),
-                    )
-                })?;
-                if full {
-                    data.extend_from_slice(bytes);
-                } else {
-                    for head in 0..HEADS {
-                        for &(start_cell, row_count) in &swa_runs {
-                            let off = (head * WINDOW as usize + start_cell) * BF16_ROW_BYTES;
-                            let len = row_count * BF16_ROW_BYTES;
-                            data.extend_from_slice(&bytes[off..off + len]);
-                        }
-                    }
-                }
-            }
-            StateSnapshot::from_parts(shape, fed, data)
+            Ok(PreparedCanonicalSnapshot {
+                planes: prepared,
+                swa_len,
+                swa_runs,
+            })
         }
 
         /// Imports a canonical [`StateSnapshot`] into a device-authoritative MLX [`PrefixSnapshot`]
