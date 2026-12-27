@@ -34,7 +34,7 @@ use super::super::ops::{Ctx, dim, linear, values};
 use super::super::qsa::MAX_POSITIONS;
 use super::super::state::{LayerState, ResidentState, qsa_append_growth};
 use super::super::step::{read_token, split_rows};
-use super::super::weights::{RAttn, RDelta};
+use super::super::weights::{RAttn, RDelta, ResidentWeights};
 use super::super::{ResidentDecoder, StepMode, StepResult, hyper as decode_hyper};
 use super::pool::PrefillPool;
 use super::qsa::{QsaBatch, dense_rows, sparse_rows};
@@ -446,14 +446,9 @@ fn run(
             .ok_or_else(|| bad("attention hyper-connection needs inject"))?;
         let (block, next) = match (&layer.attn, old_layer) {
             (RAttn::Delta(w), LayerState::Delta { rec, ring }) => {
-                let s = delta_layer(&mut ctx, &shape.delta, w, &rec, &ring, &read.mixed, sub)?;
-                (
-                    s.out,
-                    LayerState::Delta {
-                        rec: s.rec,
-                        ring: s.ring,
-                    },
-                )
+                let DeltaLayer { out, rec, ring } =
+                    delta_layer(&mut ctx, &shape.delta, w, &rec, &ring, &read.mixed, sub)?;
+                (out, LayerState::Delta { rec, ring })
             }
             (RAttn::Qsa(w), cache @ LayerState::Qsa { .. }) => {
                 let s = qsa::chunk(&mut ctx, &shape.qsa, w, cache, pos, &read.mixed, batch)?;
@@ -486,81 +481,82 @@ fn run(
         }
     }
     let ple_ring = ple_ring.ok_or_else(|| bad("the PLE layer did not run"))?;
-    // The head runs on the last row only. `Prompt` skips it.
-    let head = match mode {
-        StepMode::Prompt => None,
-        StepMode::Generate | StepMode::Record | StepMode::Logits => {
-            let row = last_row(&mut ctx, &h, rows, branches, hidden)?;
-            let mixed = decode_hyper::mixer_read(&mut ctx, &shape.hyper, &weights.mixer, &row)?;
-            let logits = linear(&mut ctx, &weights.lm_head, &mixed)?;
-            // `Logits` builds no `argmax`: the host sampler chooses the token.
-            let next = if mode == StepMode::Logits {
-                None
-            } else {
-                Some(ctx.kernels.argmax(&logits, 1, false)?)
-            };
-            Some((logits, next))
-        }
-    };
-    let record_rows = if mode == StepMode::Record {
-        let parts: Vec<&ExecutionTensor> = records.iter().collect();
-        Some(ctx.kernels.concatenate(&parts, 0)?)
-    } else {
-        None
-    };
-    let mut outputs: Vec<&ExecutionTensor> = Vec::new();
-    for layer in &layers {
-        match layer {
-            LayerState::Delta { rec, ring } => outputs.extend([rec, ring]),
-            LayerState::Qsa { k, v, ik, .. } => outputs.extend([k, v, ik].into_iter().flatten()),
-        }
-    }
-    outputs.push(&ple_ring);
-    if let Some((logits, next)) = &head {
-        if let Some(next) = next {
-            outputs.push(next);
-        }
-        if matches!(mode, StepMode::Record | StepMode::Logits) {
-            outputs.push(logits);
-        }
-    }
-    if let Some(rows) = &record_rows {
-        outputs.push(rows);
-    }
-    ctx.kernels.evaluate(&outputs)?;
-    let token_out = match &head {
-        Some((_, Some(next))) => Some(read_token(ctx.kernels, next, shape.vocab)?),
-        _ => None,
-    };
-    let logits_out = match (&head, mode) {
-        (Some((logits, _)), StepMode::Record | StepMode::Logits) => {
-            Some(values(ctx.kernels, logits)?)
-        }
-        _ => None,
-    };
-    if mode == StepMode::Logits && logits_out.as_ref().map(Vec::len) != Some(shape.vocab) {
-        return Err(EngError::Backend {
-            operation: "flash_next",
-            message: "logits length differs from the vocabulary".into(),
-        });
-    }
-    let layer_out = match &record_rows {
-        Some(rows) => Some(split_rows(values(ctx.kernels, rows)?, records.len())?),
-        None => None,
-    };
+    let parts = (layers.as_slice(), &ple_ring, records.as_slice());
+    let out = finish_chunk(&mut ctx, weights, &h, parts, (rows, mode))?;
     state.commit_rows(rows, layers, ple_ring, begun.history, permit)?;
     #[cfg(feature = "native-fault-qualification")]
     if let Some(unions) = dense_unions {
         super::super::stream_timing::record_dense_unions(pos, rows, pool.set_experts(), &unions);
     }
-    Ok((
-        StepResult {
-            token: token_out,
-            logits: logits_out,
-            layer_out,
-        },
-        stats,
-    ))
+    Ok((out, stats))
+}
+
+fn finish_chunk(
+    ctx: &mut Ctx<'_>,
+    weights: &ResidentWeights,
+    h: &ExecutionTensor,
+    parts: (&[LayerState], &ExecutionTensor, &[ExecutionTensor]),
+    (rows, mode): (u32, StepMode),
+) -> Result<StepResult, EngError> {
+    let (layers, ple_ring, records) = parts;
+    let vocab = weights.shape.vocab;
+    let head = if mode == StepMode::Prompt {
+        None
+    } else {
+        let hshape = &weights.shape.hyper;
+        let row = last_row(ctx, h, rows, dim(hshape.branches())?, dim(hshape.hidden())?)?;
+        let mixed = decode_hyper::mixer_read(ctx, hshape, &weights.mixer, &row)?;
+        let logits = linear(ctx, &weights.lm_head, &mixed)?;
+        let next = (mode != StepMode::Logits)
+            .then(|| ctx.kernels.argmax(&logits, 1, false))
+            .transpose()?;
+        Some((logits, next))
+    };
+    let recs: Vec<_> = records.iter().collect();
+    let record_rows = (mode == StepMode::Record)
+        .then(|| ctx.kernels.concatenate(&recs, 0))
+        .transpose()?;
+    let mut outputs = Vec::new();
+    for layer in layers {
+        match layer {
+            LayerState::Delta { rec, ring } => outputs.extend([rec, ring]),
+            LayerState::Qsa { k, v, ik, .. } => outputs.extend([k, v, ik].into_iter().flatten()),
+        }
+    }
+    outputs.push(ple_ring);
+    if let Some((logits, next)) = &head {
+        outputs.extend(next.as_ref());
+        if mode != StepMode::Generate {
+            outputs.push(logits);
+        }
+    }
+    outputs.extend(record_rows.as_ref());
+    ctx.kernels.evaluate(&outputs)?;
+    let token = head
+        .as_ref()
+        .and_then(|(_, n)| n.as_ref())
+        .map(|n| read_token(ctx.kernels, n, vocab))
+        .transpose()?;
+    let logits = head
+        .as_ref()
+        .filter(|_| mode != StepMode::Generate)
+        .map(|(l, _)| values(ctx.kernels, l))
+        .transpose()?;
+    if mode == StepMode::Logits && logits.as_ref().map(Vec::len) != Some(vocab) {
+        return Err(EngError::Backend {
+            operation: "flash_next",
+            message: "logits length differs from the vocabulary".into(),
+        });
+    }
+    let layer_out = record_rows
+        .as_ref()
+        .map(|r| split_rows(values(ctx.kernels, r)?, records.len()))
+        .transpose()?;
+    Ok(StepResult {
+        token,
+        logits,
+        layer_out,
+    })
 }
 
 #[cfg(test)]
