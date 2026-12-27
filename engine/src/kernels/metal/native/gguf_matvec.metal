@@ -1237,9 +1237,9 @@ struct DotQ6K {
 };
 
 // MXFP4 (32 vals, 17 bytes/block): odd block stride requires byte-safe `uchar` loads throughout.
-// Subnormal UE8M0 exponents (e < 2 -> 2^-128, 2^-127) are accumulated with a 2^24 normal boost
-// into `acc_sub` and scaled down by 2^-24 on reduction so Apple Silicon GPU FP32 FTZ does not
-// zero out normal dot products.
+// Subnormal or near-subnormal UE8M0 exponents (e < 32 -> <= 2^-97) are accumulated with a 2^24
+// normal boost into `acc_sub` and scaled down by 2^-24 on reduction so Apple Silicon GPU FP32 FTZ
+// does not zero out normal dot products or fractional-activation intermediates.
 struct DotMxfp4 {
   static inline float dot(device const uchar *wrow, device const float *xrow, uint cols, uint lane,
                           thread bool &bad) {
@@ -1255,7 +1255,7 @@ struct DotMxfp4 {
       const uint nib = (uint(blk[1u + byte_idx]) >> shift) & 0x0Fu;
       const float kv = kMxfp4Values[nib];
       const float xv = xrow[b * 32u + lane];
-      if (e >= 2u) {
+      if (e >= 32u) {
         const float d = as_type<float>((e - 1u) << 23u);
         bad |= !isfinite(d);
         acc = fma(kv * d, xv, acc);
@@ -1302,7 +1302,7 @@ struct DotMxfp4 {
         s = fma(kMxfp4Values[b1 & 0x0Fu], x_lo.y, s);
         s = fma(kMxfp4Values[b0 >> 4u], x_hi.x, s);
         s = fma(kMxfp4Values[b1 >> 4u], x_hi.y, s);
-        if (e >= 2u) {
+        if (e >= 32u) {
           const float d = as_type<float>((e - 1u) << 23u);
           bad[r] |= !isfinite(d);
           acc[r] = fma(d, s, acc[r]);
@@ -1349,7 +1349,7 @@ struct DotMxfp4 {
       const float w2 = kMxfp4Values[b0 >> 4u];
       const float w3 = kMxfp4Values[b1 >> 4u];
       const uint x_base = sb * 32u + 2u * k;
-      if (e >= 2u) {
+      if (e >= 32u) {
         const float d = as_type<float>((e - 1u) << 23u);
         bad |= !isfinite(d);
         for (uint t = 0u; t < BM; ++t) {
