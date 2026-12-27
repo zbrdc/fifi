@@ -1049,6 +1049,7 @@ bool valid(const inference_cuda_attn_prefill_args *a, bool segmented = false,
     return f16_view(views.v, a) && q8_view(views.k, *a);
 }
 
+#ifdef INFERENCE_CUDA_FAULT_QUALIFICATION
 bool valid_sans_bounds(const inference_cuda_attn_prefill_args *a) {
     inference_cuda_attn_prefill_args b = *a;
     b.p0 = 0;
@@ -1056,6 +1057,7 @@ bool valid_sans_bounds(const inference_cuda_attn_prefill_args *a) {
     b.cache_rows = 2;
     return valid(&b) && a->m >= 1 && a->m <= kMaxGridY;
 }
+#endif
 
 Args to_args(const inference_cuda_attn_prefill_args *a) {
     Args k = {};

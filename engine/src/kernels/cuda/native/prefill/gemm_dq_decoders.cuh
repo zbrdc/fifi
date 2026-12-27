@@ -345,11 +345,12 @@ struct WindowDecoder {
                 *reinterpret_cast<__half2 *>(dst + 4 * i + 2) = __floats2half2_rn(f2, f3);
             }
             return;
-        }
-        #pragma unroll
-        for (int j = 0; j < 32; j += 2) {
-            *reinterpret_cast<__half2 *>(dst + j) = __floats2half2_rn(
-                gguf::window_value<T>(wn, j), gguf::window_value<T>(wn, j + 1));
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 32; j += 2) {
+                *reinterpret_cast<__half2 *>(dst + j) = __floats2half2_rn(
+                    gguf::window_value<T>(wn, j), gguf::window_value<T>(wn, j + 1));
+            }
         }
     }
 

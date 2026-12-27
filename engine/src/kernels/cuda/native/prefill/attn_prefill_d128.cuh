@@ -980,12 +980,12 @@ template <int kWarps, int kGroup, bool IsQ8, bool FastSignedF16 = false, bool Pa
 __global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
     attn_prefill_part_fa2_d128_gn_k(Args a, inference_cuda_attn_kv_pair views) {
     __shared__ int paged_invalid;
-    __shared__ float l_smem[2][kWarps * 8];
     if constexpr (Paged) {
         if (threadIdx.x == 0) paged_invalid = 0;
         __syncthreads();
     }
 #if __CUDA_ARCH__ >= 800
+    __shared__ float l_smem[2][kWarps * 8];
     static_assert(kWarps == 8 || kWarps == 16, "d128 fa2 supports 8 or 16 warps");
     static_assert((kWarps * 16) % (kQTile * kGroup) == 0, "query rows fill whole partial cells");
     constexpr int kTokensPerBlk = (kWarps * 16) / kGroup;
