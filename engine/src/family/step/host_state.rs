@@ -11,7 +11,8 @@ use std::sync::{Arc, OnceLock};
 use super::chunk_identity::optional_tenant_scope_digest;
 use super::derived_state::{CodecConfig, DerivedStore, PageKey, Plane, PlaneView};
 use super::layout::{
-    AttentionSpec, PositionEncoding, RecurrentKind, StepStateLayout, ring_cell_runs,
+    AttentionSpec, AttentionVisitLayout, PositionEncoding, QsaIndexFormat, RecurrentKind,
+    StepStateLayout, ring_cell_runs,
 };
 use super::snapshot::{SnapshotShape, StateSnapshot};
 use crate::EngError;
@@ -96,11 +97,19 @@ pub(crate) fn deltanet_single_plane_f32_layout(
 }
 
 #[derive(Clone, Debug, PartialEq)]
+enum HostIndexKeys {
+    F32(Vec<f32>),
+    Int8G32(Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct HostVisitPlanes {
     row_floats: usize,
     physical_rows: usize,
     keys: Vec<f32>,
     values: Option<Vec<f32>>,
+    raw_ring: Vec<f32>,
+    index_keys: Option<HostIndexKeys>,
 }
 
 #[derive(Debug)]
@@ -163,6 +172,138 @@ fn alloc_zeroed_f32(len: usize, what: &str) -> Result<Vec<f32>, EngError> {
     })?;
     out.resize(len, 0.0);
     Ok(out)
+}
+
+fn alloc_zeroed_u8(len: usize, what: &str) -> Result<Vec<u8>, EngError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|err| {
+        EngError::MemoryPlan(format!(
+            "host step state: cannot allocate {len} bytes for {what}: {err}"
+        ))
+    })?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
+fn alloc_visit_indexer(
+    visit: &AttentionVisitLayout,
+) -> Result<(Vec<f32>, Option<HostIndexKeys>), EngError> {
+    let Some(indexer) = visit.indexer else {
+        return Ok((Vec::new(), None));
+    };
+    let raw_bytes = indexer.raw_ring_bytes()?;
+    if !raw_bytes.is_multiple_of(size_of::<f32>()) {
+        return Err(EngError::BadRequest(format!(
+            "host step state: QSA raw ring bytes {raw_bytes} is not a multiple of 4"
+        )));
+    }
+    let raw_ring = if raw_bytes == 0 {
+        Vec::new()
+    } else {
+        alloc_zeroed_f32(raw_bytes / size_of::<f32>(), "qsa raw ring")?
+    };
+    let idx_bytes = indexer.index_key_bytes(visit.physical_rows)?;
+    let index_keys = match indexer.format {
+        QsaIndexFormat::F32 => {
+            if !idx_bytes.is_multiple_of(size_of::<f32>()) {
+                return Err(EngError::BadRequest(format!(
+                    "host step state: QSA F32 index key bytes {idx_bytes} is not a multiple of 4"
+                )));
+            }
+            HostIndexKeys::F32(alloc_zeroed_f32(
+                idx_bytes / size_of::<f32>(),
+                "qsa index keys",
+            )?)
+        }
+        QsaIndexFormat::Int8G32 => {
+            HostIndexKeys::Int8G32(alloc_zeroed_u8(idx_bytes, "qsa index keys")?)
+        }
+    };
+    Ok((raw_ring, Some(index_keys)))
+}
+
+fn host_state_ledger_split(layout: &StepStateLayout) -> Result<(u64, u64), EngError> {
+    let total = layout.standalone_bytes()?;
+    let recurrent_bytes = (layout.recurrent().total_bytes as u64)
+        .saturating_add(layout.qsa_raw_rings_bytes() as u64)
+        .min(total);
+    let kv_bytes = total.saturating_sub(recurrent_bytes);
+    Ok((recurrent_bytes, kv_bytes))
+}
+
+fn export_visit_index_keys(
+    dst: &mut Vec<u8>,
+    visit: &AttentionVisitLayout,
+    plane: &HostVisitPlanes,
+    fed: usize,
+) -> Result<(), EngError> {
+    let Some(indexer) = visit.indexer else {
+        return Ok(());
+    };
+    let idx_bytes = indexer.index_key_bytes(fed)?;
+    match &plane.index_keys {
+        Some(HostIndexKeys::F32(vals)) => {
+            debug_assert!(idx_bytes.is_multiple_of(size_of::<f32>()));
+            let count = idx_bytes / size_of::<f32>();
+            let slice = vals.get(..count).ok_or_else(|| {
+                EngError::Checkpoint("host step state: QSA F32 index keys truncated".into())
+            })?;
+            append_f32_le(dst, slice, "qsa index keys")
+        }
+        Some(HostIndexKeys::Int8G32(bytes)) => {
+            let slice = bytes.get(..idx_bytes).ok_or_else(|| {
+                EngError::Checkpoint("host step state: QSA Int8G32 index keys truncated".into())
+            })?;
+            dst.extend_from_slice(slice);
+            Ok(())
+        }
+        None => Err(EngError::Checkpoint(
+            "host step state: missing QSA index keys buffer".into(),
+        )),
+    }
+}
+
+fn import_visit_index_keys(
+    src: &[u8],
+    cursor: &mut usize,
+    visit: &AttentionVisitLayout,
+    plane: &mut HostVisitPlanes,
+    fed: usize,
+) -> Result<(), EngError> {
+    let Some(indexer) = visit.indexer else {
+        return Ok(());
+    };
+    let idx_bytes = indexer.index_key_bytes(fed)?;
+    match &mut plane.index_keys {
+        Some(HostIndexKeys::F32(vals)) => {
+            debug_assert!(idx_bytes.is_multiple_of(size_of::<f32>()));
+            let count = idx_bytes / size_of::<f32>();
+            let dst = vals.get_mut(..count).ok_or_else(|| {
+                EngError::Checkpoint("host step state: QSA F32 index keys truncated".into())
+            })?;
+            read_f32_le_into(src, cursor, dst, "qsa index keys")
+        }
+        Some(HostIndexKeys::Int8G32(bytes)) => {
+            let end = cursor
+                .checked_add(idx_bytes)
+                .filter(|&e| e <= src.len())
+                .ok_or_else(|| {
+                    EngError::Checkpoint(format!(
+                        "host step state: snapshot truncated reading qsa index keys ({idx_bytes} B at {})",
+                        *cursor
+                    ))
+                })?;
+            let dst = bytes.get_mut(..idx_bytes).ok_or_else(|| {
+                EngError::Checkpoint("host step state: QSA Int8G32 index keys truncated".into())
+            })?;
+            dst.copy_from_slice(&src[*cursor..end]);
+            *cursor = end;
+            Ok(())
+        }
+        None => Err(EngError::Checkpoint(
+            "host step state: missing QSA index keys buffer".into(),
+        )),
+    }
 }
 
 fn append_f32_le(dst: &mut Vec<u8>, values: &[f32], what: &str) -> Result<(), EngError> {
@@ -241,9 +382,7 @@ impl HostStepState {
         ledger: &Arc<ResourceLedger>,
         domain: PhysicalMemoryDomain,
     ) -> Result<Self, EngError> {
-        let total = layout.standalone_bytes()?;
-        let recurrent_bytes = (layout.recurrent().total_bytes as u64).min(total);
-        let kv_bytes = total.saturating_sub(recurrent_bytes);
+        let (recurrent_bytes, kv_bytes) = host_state_ledger_split(&layout)?;
         let owner = ledger.register_owner(ResourceOwnerKind::HostStepState, "host_step_state");
         let rec_res = if recurrent_bytes > 0 {
             Some(
@@ -290,7 +429,7 @@ impl HostStepState {
     /// Allocates zero-initialized F32 recurrent slots and per-visit KV planes for `layout`.
     pub(crate) fn new(layout: StepStateLayout) -> Result<Self, EngError> {
         let shape = SnapshotShape::from_layout(&layout, 0)?;
-        if layout.extra_fixed().bytes > 0 || layout.qsa_raw_rings_bytes() > 0 {
+        if layout.extra_fixed().bytes > 0 {
             return Err(EngError::BadRequest(
                 "host step state: auxiliary device fixed rings are unsupported".into(),
             ));
@@ -324,10 +463,14 @@ impl HostStepState {
             }
             if visit.k_format != KvFormat::F32
                 || visit.v_format.is_some_and(|vf| vf != KvFormat::F32)
-                || visit.indexer.is_some()
             {
                 return Err(EngError::BadRequest(format!(
-                    "host step state: visit {idx} requires F32 planes without sparse indexer"
+                    "host step state: visit {idx} requires F32 KV planes"
+                )));
+            }
+            if visit.sliding.is_some() && visit.indexer.is_some() {
+                return Err(EngError::BadRequest(format!(
+                    "host step state: visit {idx} cannot combine sliding window and sparse indexer"
                 )));
             }
             let row_floats = usize::try_from(visit.row_shape.heads_kv)
@@ -348,11 +491,14 @@ impl HostStepState {
                 Some(_) => Some(alloc_zeroed_f32(plane_floats, "attention values")?),
                 None => None,
             };
+            let (raw_ring, index_keys) = alloc_visit_indexer(visit)?;
             visits.push(HostVisitPlanes {
                 row_floats,
                 physical_rows: visit.physical_rows,
                 keys,
                 values,
+                raw_ring,
+                index_keys,
             });
         }
 
@@ -427,9 +573,8 @@ impl HostStepState {
             derived.bind_resource_ledger(Arc::clone(&ledger), domain);
         }
         let _ = self.ledger_hold.get_or_init(|| {
-            let total = self.layout.standalone_bytes().unwrap_or(0);
-            let recurrent_bytes = (self.layout.recurrent().total_bytes as u64).min(total);
-            let kv_bytes = total.saturating_sub(recurrent_bytes);
+            let (recurrent_bytes, kv_bytes) =
+                host_state_ledger_split(&self.layout).unwrap_or((0, 0));
             let owner = ledger.register_owner(ResourceOwnerKind::HostStepState, "host_step_state");
             let record = |category, bytes| {
                 if adopt_preallocated {
@@ -574,6 +719,12 @@ impl HostStepState {
             if let Some(values) = visit.values.as_mut() {
                 values.fill(0.0);
             }
+            visit.raw_ring.fill(0.0);
+            match &mut visit.index_keys {
+                Some(HostIndexKeys::F32(vals)) => vals.fill(0.0),
+                Some(HostIndexKeys::Int8G32(bytes)) => bytes.fill(0),
+                None => {}
+            }
         }
     }
 
@@ -604,6 +755,91 @@ impl HostStepState {
     ) -> Option<(&mut [f32], Option<&mut [f32]>)> {
         let plane = self.visits.get_mut(visit)?;
         Some((plane.keys.as_mut_slice(), plane.values.as_deref_mut()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visit_qsa_raw_ring(&self, visit: usize) -> Option<&[f32]> {
+        Some(self.visits.get(visit)?.raw_ring.as_slice())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visit_qsa_raw_ring_mut(&mut self, visit: usize) -> Option<&mut [f32]> {
+        Some(self.visits.get_mut(visit)?.raw_ring.as_mut_slice())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visit_index_keys_f32(&self, visit: usize) -> Option<&[f32]> {
+        match self.visits.get(visit)?.index_keys.as_ref()? {
+            HostIndexKeys::F32(vals) => Some(vals.as_slice()),
+            HostIndexKeys::Int8G32(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visit_index_keys_f32_mut(&mut self, visit: usize) -> Option<&mut [f32]> {
+        match self.visits.get_mut(visit)?.index_keys.as_mut()? {
+            HostIndexKeys::F32(vals) => Some(vals.as_mut_slice()),
+            HostIndexKeys::Int8G32(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visit_index_keys_int8(&self, visit: usize) -> Option<&[u8]> {
+        match self.visits.get(visit)?.index_keys.as_ref()? {
+            HostIndexKeys::Int8G32(bytes) => Some(bytes.as_slice()),
+            HostIndexKeys::F32(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visit_index_keys_int8_mut(&mut self, visit: usize) -> Option<&mut [u8]> {
+        match self.visits.get_mut(visit)?.index_keys.as_mut()? {
+            HostIndexKeys::Int8G32(bytes) => Some(bytes.as_mut_slice()),
+            HostIndexKeys::F32(_) => None,
+        }
+    }
+
+    fn export_qsa_raw_rings(&self, dst: &mut Vec<u8>) -> Result<(), EngError> {
+        let Some(extra_bytes) = self.shape.extra_fixed else {
+            return Ok(());
+        };
+        let start = dst.len();
+        for plane in &self.visits {
+            if !plane.raw_ring.is_empty() {
+                append_f32_le(dst, &plane.raw_ring, "qsa raw ring")?;
+            }
+        }
+        let written = dst.len() - start;
+        if written != extra_bytes {
+            return Err(EngError::Checkpoint(format!(
+                "host step state: QSA raw ring export wrote {written} B, expected {extra_bytes} B"
+            )));
+        }
+        Ok(())
+    }
+
+    fn import_qsa_raw_rings(
+        &self,
+        buf: &[u8],
+        cursor: &mut usize,
+        visits: &mut [HostVisitPlanes],
+    ) -> Result<(), EngError> {
+        let Some(extra_bytes) = self.shape.extra_fixed else {
+            return Ok(());
+        };
+        let start = *cursor;
+        for plane in visits {
+            if !plane.raw_ring.is_empty() {
+                read_f32_le_into(buf, cursor, &mut plane.raw_ring, "qsa raw ring")?;
+            }
+        }
+        let read = *cursor - start;
+        if read != extra_bytes {
+            return Err(EngError::Checkpoint(format!(
+                "host step state: QSA raw ring import read {read} B, expected {extra_bytes} B"
+            )));
+        }
+        Ok(())
     }
 
     /// Exports a canonical `step-state-v2` [`StateSnapshot`] at [`Self::fed`].
@@ -675,6 +911,8 @@ impl HostStepState {
             }
         }
 
+        self.export_qsa_raw_rings(&mut data)?;
+
         for (visit_idx, (visit_layout, plane)) in
             self.layout.attention().iter().zip(&self.visits).enumerate()
         {
@@ -705,6 +943,7 @@ impl HostStepState {
                     "visit {visit_idx} missing values buffer"
                 );
             }
+            export_visit_index_keys(&mut data, visit_layout, plane, fed)?;
         }
 
         StateSnapshot::from_parts(self.shape.clone(), fed, data)
@@ -751,6 +990,8 @@ impl HostStepState {
             }
         }
 
+        self.import_qsa_raw_rings(buf, &mut cursor, &mut next.visits)?;
+
         for (visit_layout, plane) in self.layout.attention().iter().zip(&mut next.visits) {
             let runs = match visit_layout.sliding {
                 Some(sw) => {
@@ -777,6 +1018,7 @@ impl HostStepState {
                     read_f32_le_into(buf, &mut cursor, &mut values[first..end], "visit values")?;
                 }
             }
+            import_visit_index_keys(buf, &mut cursor, visit_layout, plane, fed)?;
         }
 
         if cursor != buf.len() {
@@ -1142,5 +1384,407 @@ mod tests {
                 .backed_bytes,
             0
         );
+    }
+
+    fn qsa_layout(
+        rows: usize,
+        ratio: u32,
+        idx_dim: u32,
+        format: QsaIndexFormat,
+    ) -> StepStateLayout {
+        use crate::family::step::layout::QsaIndexerSpec;
+        let indexer = QsaIndexerSpec::with_format(ratio, idx_dim, format).expect("indexer spec");
+        let mut spec = AttentionSpec::uniform(
+            KvFormat::F32,
+            KvRowShape {
+                heads_kv: 1,
+                head_dim: 4,
+            },
+            None,
+        );
+        spec.indexer = Some(indexer);
+        StepStateLayout::builder(rows)
+            .position_encoding(PositionEncoding::None)
+            .push_attention(spec)
+            .finalize()
+            .expect("valid QSA layout")
+    }
+
+    #[test]
+    fn qsa_f32_host_state_roundtrips_resets_and_rejects_nan_and_extra_fixed() {
+        let layout = qsa_layout(8, 4, 32, QsaIndexFormat::F32);
+        let total = layout.standalone_bytes().unwrap();
+        let ledger = Arc::new(ResourceLedger::discrete(0, total));
+        let mut st = HostStepState::try_new_with_ledger(
+            layout.clone(),
+            &ledger,
+            PhysicalMemoryDomain::HostRam,
+        )
+        .expect("QSA F32 host state admitted");
+        assert_eq!(
+            ledger
+                .snapshot()
+                .domain(PhysicalMemoryDomain::HostRam)
+                .backed_bytes,
+            total
+        );
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::RecurrentState
+                )
+                .backed_bytes,
+            512
+        );
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::SessionState
+                )
+                .backed_bytes,
+            total - 512
+        );
+        assert_eq!(st.visit_qsa_raw_ring(0).unwrap().len(), 128);
+        assert_eq!(st.visit_index_keys_f32(0).unwrap().len(), 64);
+        assert!(st.visit_index_keys_int8(0).is_none());
+        assert_eq!(st.snapshot_shape().extra_fixed, Some(512));
+
+        // fed = 0 round-trip preserves raw_ring (ExtraFixed) with zero IndexKeys bytes.
+        st.visit_qsa_raw_ring_mut(0).unwrap()[3] = 2.75;
+        let snap0 = st.export_snapshot().expect("export fed=0");
+        assert_eq!(snap0.buffer().len(), 512);
+        let mut dst0 = HostStepState::new(layout.clone()).expect("dst0");
+        dst0.import_snapshot(&snap0).expect("import fed=0");
+        assert_eq!(dst0.visit_qsa_raw_ring(0).unwrap()[3], 2.75);
+
+        // Fill KV, raw_ring, and two pooled blocks for fed = 5 (partial open block: cap_blocks(5) == 2).
+        for (i, v) in st.visit_qsa_raw_ring_mut(0).unwrap().iter_mut().enumerate() {
+            *v = (i as f32 + 1.0) * 0.125;
+        }
+        for (i, v) in st
+            .visit_index_keys_f32_mut(0)
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            *v = -((i as f32 + 1.0) * 0.25);
+        }
+        {
+            let (keys, Some(vals)) = st.visit_kv_mut(0).unwrap() else {
+                panic!("expected two-plane visit");
+            };
+            for i in 0..(8 * 4) {
+                keys[i] = i as f32 * 0.5;
+                vals[i] = -(i as f32) * 0.5;
+            }
+        }
+        for fed in [5, 8] {
+            st.set_fed(fed).unwrap();
+            let snap = st.export_snapshot().expect("export QSA F32");
+            let mut restored = HostStepState::new(layout.clone()).expect("restored");
+            restored.import_snapshot(&snap).expect("import QSA F32");
+            assert_eq!(restored.fed(), fed);
+            assert_eq!(restored.visit_qsa_raw_ring(0), st.visit_qsa_raw_ring(0));
+            assert_eq!(restored.visit_index_keys_f32(0), st.visit_index_keys_f32(0));
+            assert_eq!(
+                &restored.visit_keys(0).unwrap()[..fed * 4],
+                &st.visit_keys(0).unwrap()[..fed * 4]
+            );
+            assert!(
+                restored.visit_keys(0).unwrap()[fed * 4..]
+                    .iter()
+                    .all(|&v| v == 0.0)
+            );
+        }
+
+        // Corrupt raw_ring (offset 0) and F32 index_keys (trailing 256 B) with NaN: both fail closed.
+        st.set_fed(5).unwrap();
+        let snap5 = st.export_snapshot().expect("export fed=5");
+        let mut restored = HostStepState::new(layout.clone()).expect("restored");
+        restored.import_snapshot(&snap5).expect("seed restored");
+        let before_raw = restored.visit_qsa_raw_ring(0).unwrap().to_vec();
+        let before_idx = restored.visit_index_keys_f32(0).unwrap().to_vec();
+
+        let mut bad_ring = snap5.buffer().to_vec();
+        bad_ring[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let bad_ring_snap = StateSnapshot::from_parts(snap5.shape().clone(), 5, bad_ring).unwrap();
+        assert!(restored.import_snapshot(&bad_ring_snap).is_err());
+        assert_eq!(
+            restored.visit_qsa_raw_ring(0).unwrap(),
+            before_raw.as_slice()
+        );
+
+        let mut bad_idx = snap5.buffer().to_vec();
+        let idx_off = bad_idx.len() - 256;
+        bad_idx[idx_off..idx_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let bad_idx_snap = StateSnapshot::from_parts(snap5.shape().clone(), 5, bad_idx).unwrap();
+        assert!(restored.import_snapshot(&bad_idx_snap).is_err());
+        assert_eq!(
+            restored.visit_index_keys_f32(0).unwrap(),
+            before_idx.as_slice()
+        );
+
+        st.reset();
+        assert!(st.visit_qsa_raw_ring(0).unwrap().iter().all(|&v| v == 0.0));
+        assert!(
+            st.visit_index_keys_f32(0)
+                .unwrap()
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+
+        // Arbitrary device extra_fixed bytes remain rejected.
+        let extra = StepStateLayout::builder(8)
+            .position_encoding(PositionEncoding::None)
+            .extra_fixed_bytes(16)
+            .finalize()
+            .expect("extra fixed layout");
+        assert!(matches!(
+            HostStepState::new(extra),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn qsa_int8g32_host_state_roundtrips_partial_and_full_blocks() {
+        let layout = qsa_layout(8, 4, 32, QsaIndexFormat::Int8G32);
+        let mut st = HostStepState::new(layout.clone()).expect("QSA Int8G32 host state");
+        assert_eq!(st.visit_index_keys_int8(0).unwrap().len(), 68);
+        assert!(st.visit_index_keys_f32(0).is_none());
+        assert_eq!(st.visit_qsa_raw_ring(0).unwrap().len(), 128);
+
+        for (i, b) in st
+            .visit_index_keys_int8_mut(0)
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        st.visit_qsa_raw_ring_mut(0).unwrap()[127] = -4.5;
+        st.set_fed(5).unwrap();
+
+        let snap = st.export_snapshot().expect("export Int8G32");
+        let idx_part = snap.shape().parts(5).unwrap().pop().unwrap();
+        assert_eq!(idx_part.bytes, 68);
+        let mut restored = HostStepState::new(layout).expect("restored");
+        restored.import_snapshot(&snap).expect("import Int8G32");
+        assert_eq!(
+            restored.visit_index_keys_int8(0),
+            st.visit_index_keys_int8(0)
+        );
+        assert_eq!(restored.visit_qsa_raw_ring(0), st.visit_qsa_raw_ring(0));
+
+        // Direct truncation check: 67 B < required 68 B for fed = 5 fails without mutating.
+        let before_int8 = restored.visit_index_keys_int8(0).unwrap().to_vec();
+        let mut cursor = 0usize;
+        let err = import_visit_index_keys(
+            &[0u8; 67],
+            &mut cursor,
+            &restored.layout.attention()[0],
+            &mut restored.visits[0],
+            5,
+        )
+        .expect_err("truncated Int8G32 index keys must fail closed");
+        assert!(matches!(err, EngError::Checkpoint(_)));
+        assert_eq!(cursor, 0);
+        assert_eq!(
+            restored.visit_index_keys_int8(0).unwrap(),
+            before_int8.as_slice()
+        );
+
+        st.reset();
+        assert!(st.visit_index_keys_int8(0).unwrap().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn qsa_ratio_one_host_state_uses_zero_raw_ring() {
+        let layout = qsa_layout(8, 1, 32, QsaIndexFormat::F32);
+        let mut st = HostStepState::new(layout.clone()).expect("QSA ratio=1 host state");
+        assert!(st.visit_qsa_raw_ring(0).unwrap().is_empty());
+        assert_eq!(st.snapshot_shape().extra_fixed, None);
+        assert_eq!(st.visit_index_keys_f32(0).unwrap().len(), 8 * 32);
+
+        for (i, v) in st
+            .visit_index_keys_f32_mut(0)
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            *v = (i as f32 + 1.0) * 0.5;
+        }
+        st.set_fed(5).unwrap();
+        let snap = st.export_snapshot().expect("export ratio=1");
+        let mut restored = HostStepState::new(layout).expect("restored");
+        restored.import_snapshot(&snap).expect("import ratio=1");
+        assert_eq!(
+            &restored.visit_index_keys_f32(0).unwrap()[..5 * 32],
+            &st.visit_index_keys_f32(0).unwrap()[..5 * 32]
+        );
+        assert!(
+            restored.visit_index_keys_f32(0).unwrap()[5 * 32..]
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+    }
+
+    #[test]
+    fn qsa_mixed_multi_visit_host_state_roundtrips_and_splits_ledger_categories() {
+        use crate::family::step::layout::QsaIndexerSpec;
+
+        let make_visit = |indexer: Option<QsaIndexerSpec>| {
+            let mut spec = AttentionSpec::uniform(
+                KvFormat::F32,
+                KvRowShape {
+                    heads_kv: 1,
+                    head_dim: 4,
+                },
+                None,
+            );
+            spec.indexer = indexer;
+            spec
+        };
+        let layout = StepStateLayout::builder(8)
+            .position_encoding(PositionEncoding::None)
+            .push_attention(make_visit(None))
+            .push_attention(make_visit(Some(
+                QsaIndexerSpec::with_format(4, 32, QsaIndexFormat::F32).unwrap(),
+            )))
+            .push_attention(make_visit(Some(
+                QsaIndexerSpec::with_format(1, 32, QsaIndexFormat::F32).unwrap(),
+            )))
+            .push_attention(make_visit(Some(
+                QsaIndexerSpec::with_format(8, 32, QsaIndexFormat::Int8G32).unwrap(),
+            )))
+            .finalize()
+            .expect("valid mixed multi-visit layout");
+
+        let total = layout.standalone_bytes().unwrap();
+        let ledger = Arc::new(ResourceLedger::discrete(0, total));
+        let mut st = HostStepState::try_new_with_ledger(
+            layout.clone(),
+            &ledger,
+            PhysicalMemoryDomain::HostRam,
+        )
+        .expect("mixed host state admitted");
+        // Visit 1 raw ring (512 B) + visit 3 raw ring (1024 B) = 1536 B; visit 2 has ratio=1 (0 B).
+        assert_eq!(st.snapshot_shape().extra_fixed, Some(1536));
+        let snap_ledger = ledger.snapshot();
+        assert_eq!(
+            snap_ledger
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::RecurrentState
+                )
+                .backed_bytes,
+            1536
+        );
+        assert_eq!(
+            snap_ledger
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::SessionState
+                )
+                .backed_bytes,
+            total - 1536
+        );
+
+        for visit in 0..4 {
+            let (keys, Some(vals)) = st.visit_kv_mut(visit).unwrap() else {
+                panic!("expected two-plane visit {visit}");
+            };
+            for i in 0..(8 * 4) {
+                keys[i] = (visit * 100 + i + 1) as f32 * 0.25;
+                vals[i] = -((visit * 100 + i + 1) as f32) * 0.125;
+            }
+        }
+        assert!(st.visit_qsa_raw_ring(0).unwrap().is_empty());
+        assert!(st.visit_qsa_raw_ring(2).unwrap().is_empty());
+        for (i, v) in st.visit_qsa_raw_ring_mut(1).unwrap().iter_mut().enumerate() {
+            *v = (i as f32 + 1.0) * 0.5;
+        }
+        for (i, v) in st.visit_qsa_raw_ring_mut(3).unwrap().iter_mut().enumerate() {
+            *v = -((i as f32 + 1.0) * 0.25);
+        }
+        for (i, v) in st
+            .visit_index_keys_f32_mut(1)
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            *v = (i as f32 + 10.0) * 0.125;
+        }
+        for (i, v) in st
+            .visit_index_keys_f32_mut(2)
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            *v = -((i as f32 + 20.0) * 0.125);
+        }
+        for (i, b) in st
+            .visit_index_keys_int8_mut(3)
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(5);
+        }
+
+        st.set_fed(5).unwrap();
+        let snap = st.export_snapshot().expect("export mixed");
+        let mut restored = HostStepState::new(layout).expect("restored");
+        restored.import_snapshot(&snap).expect("import mixed");
+        assert_eq!(restored.fed(), 5);
+        for visit in 0..4 {
+            assert_eq!(
+                &restored.visit_keys(visit).unwrap()[..20],
+                &st.visit_keys(visit).unwrap()[..20]
+            );
+            assert!(
+                restored.visit_keys(visit).unwrap()[20..]
+                    .iter()
+                    .all(|&v| v == 0.0)
+            );
+            assert_eq!(
+                restored.visit_qsa_raw_ring(visit),
+                st.visit_qsa_raw_ring(visit)
+            );
+        }
+        assert_eq!(restored.visit_index_keys_f32(1), st.visit_index_keys_f32(1));
+        assert_eq!(
+            &restored.visit_index_keys_f32(2).unwrap()[..5 * 32],
+            &st.visit_index_keys_f32(2).unwrap()[..5 * 32]
+        );
+        assert!(
+            restored.visit_index_keys_f32(2).unwrap()[5 * 32..]
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+        assert_eq!(
+            restored.visit_index_keys_int8(3),
+            st.visit_index_keys_int8(3)
+        );
+
+        st.reset();
+        for visit in 0..4 {
+            assert!(st.visit_keys(visit).unwrap().iter().all(|&v| v == 0.0));
+            assert!(
+                st.visit_qsa_raw_ring(visit)
+                    .unwrap()
+                    .iter()
+                    .all(|&v| v == 0.0)
+            );
+            if let Some(vals) = st.visit_index_keys_f32(visit) {
+                assert!(vals.iter().all(|&v| v == 0.0));
+            }
+            if let Some(bytes) = st.visit_index_keys_int8(visit) {
+                assert!(bytes.iter().all(|&b| b == 0));
+            }
+        }
     }
 }
