@@ -2568,7 +2568,9 @@ fn persisted_read_calibration_overrides_optimistic_write_probe_across_reopens() 
         write_samples: 0,
         write_ts: 0,
         degraded_streak: 0,
-        degraded_ts: 0,
+        // Inside the cooldown after a slow spell a slow sector check keeps this seed. Without it,
+        // a scratch directory on a hard disk is measured again and the seed is lost.
+        degraded_ts: now_unix_secs(),
         sector_baseline_ms: None,
         sector_samples: 0,
     };
