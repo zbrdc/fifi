@@ -8683,7 +8683,7 @@ impl SessionParkStore {
                     self.anchors[idx].kind,
                     AnchorKind::TurnPreThink | AnchorKind::Block
                 ) {
-                    // Both kinds witness divergence, so promotion cannot affect later matches.
+                    // These kinds witness divergence, so promotion cannot affect later matches.
                     self.anchors[idx].kind = AnchorKind::Fork;
                     promoted = true;
                     remaining -= 1;
