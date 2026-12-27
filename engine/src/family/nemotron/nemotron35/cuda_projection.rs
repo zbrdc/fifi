@@ -643,10 +643,10 @@ impl CudaProjector {
         ledger: &std::sync::Arc<ResourceLedger>,
         owner: ResourceOwnerId,
     ) {
-        if let Some((existing, _)) = &self.ledger {
+        if let Some((existing, existing_owner)) = &self.ledger {
             assert!(
-                std::sync::Arc::ptr_eq(existing, ledger),
-                "CudaProjector already bound to a different ResourceLedger"
+                std::sync::Arc::ptr_eq(existing, ledger) && *existing_owner == owner,
+                "CudaProjector already bound to a different ResourceLedger or owner"
             );
             return;
         }
@@ -1273,8 +1273,13 @@ impl Projector for CudaProjector {
             [rows, columns],
             input,
         );
-        let pair_bytes = u64::try_from(packed.len().saturating_add(scale.len()))
-            .map_err(|_| invalid("packed pair exceeds u64"))?;
+        let pair_bytes = u64::try_from(
+            packed
+                .len()
+                .checked_add(scale.len())
+                .ok_or_else(|| invalid("packed pair size overflow"))?,
+        )
+        .map_err(|_| invalid("packed pair exceeds u64"))?;
         // NEM35_NO_PACKED_CACHE=1 skips device residency (upload per call).
         let cache_enabled = self.cache_budget > 0
             && !std::env::var_os("NEM35_NO_PACKED_CACHE").is_some_and(|v| v == "1");
@@ -2156,7 +2161,7 @@ mod tests {
         ) {
             return;
         }
-        let mut projector = packed_cached_projector([16, 32], 4096, 512);
+        let mut projector = packed_cached_projector([16, 32], 512, 512);
         let f8_codes = [0x38u8; 16 * 32];
         projector
             .ensure_f8_resident("pre_f8", &f8_codes, 1.0, [16, 32], false)
@@ -2172,18 +2177,14 @@ mod tests {
 
         let ledger = Arc::new(ResourceLedger::from_current_host(1 << 28, 1 << 28, 0));
         let owner = ledger.register_owner(ResourceOwnerKind::Engine, "nem35_proj_test");
-        let backed = |cat| {
-            ledger
-                .snapshot()
-                .category(PhysicalMemoryDomain::DiscreteDevice, cat)
-                .backed_bytes
-        };
+        let slot_dom = ledger.slot_domain(PhysicalMemoryDomain::DiscreteDevice);
+        let backed = |cat| ledger.snapshot().category(slot_dom, cat).backed_bytes;
         projector.bind_resource_ledger(&ledger, owner);
         let pre_dense = f8_codes.len() as u64;
         let pre_expert = (packed.len() + scale.len()) as u64;
         assert_eq!(backed(ResourceCategory::DenseWeights), pre_dense);
         assert_eq!(backed(ResourceCategory::ExpertWeights), pre_expert);
-        // Re-binding the same Arc is idempotent (zero double-count).
+        // Re-binding the same Arc and owner is idempotent (zero double-count).
         projector.bind_resource_ledger(&ledger, owner);
         assert_eq!(backed(ResourceCategory::DenseWeights), pre_dense);
         assert_eq!(backed(ResourceCategory::ExpertWeights), pre_expert);
@@ -2211,6 +2212,11 @@ mod tests {
             .ensure_packed_resident(2, &packed, &scale, ws2, [16, 32])
             .unwrap();
         assert_eq!(backed(ResourceCategory::ExpertWeights), pre_expert * 2);
+        // Adding key 3 exceeds the 512 B cache budget and evicts key 2's ledger hold.
+        projector
+            .ensure_packed_resident(3, &packed, &scale, ws2, [16, 32])
+            .unwrap();
+        assert_eq!(backed(ResourceCategory::ExpertWeights), pre_expert * 2);
 
         // close_packed_uploads frees cached packed bytes cleanly while retaining resident entries.
         projector.close_packed_uploads();
@@ -2222,9 +2228,10 @@ mod tests {
         assert_eq!(backed(ResourceCategory::ExpertWeights), 0);
 
         // Tight ledger refuses new post-bind resident upload before allocating.
-        let mut tight_proj = packed_cached_projector([16, 32], 4096, 512);
+        let mut tight_proj = packed_cached_projector([16, 32], 512, 512);
         let tight = Arc::new(ResourceLedger::from_current_host(128, 128, 0));
         let tight_owner = tight.register_owner(ResourceOwnerKind::Engine, "nem35_proj_tight");
+        let tight_dom = tight.slot_domain(PhysicalMemoryDomain::DiscreteDevice);
         tight_proj.bind_resource_ledger(&tight, tight_owner);
         let err = tight_proj
             .ensure_f8_resident("too_big", &f8_codes, 1.0, [16, 32], false)
@@ -2234,10 +2241,7 @@ mod tests {
         assert_eq!(
             tight
                 .snapshot()
-                .category(
-                    PhysicalMemoryDomain::DiscreteDevice,
-                    ResourceCategory::DenseWeights
-                )
+                .category(tight_dom, ResourceCategory::DenseWeights)
                 .backed_bytes,
             0
         );

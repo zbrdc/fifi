@@ -1537,12 +1537,8 @@ fn nemotron_executors_share_per_device_resource_ledger_and_adopt_weights() {
     let ledger_a: std::sync::Arc<ResourceLedger> = exec_a
         .resource_ledger_arc()
         .expect("exec A exposes resource ledger");
-    let backed = |cat| {
-        ledger_a
-            .snapshot()
-            .category(PhysicalMemoryDomain::DiscreteDevice, cat)
-            .backed_bytes
-    };
+    let slot_dom = ledger_a.slot_domain(PhysicalMemoryDomain::DiscreteDevice);
+    let backed = |cat| ledger_a.snapshot().category(slot_dom, cat).backed_bytes;
     assert_eq!(backed(ResourceCategory::DenseWeights), pre_dense);
     assert_eq!(backed(ResourceCategory::ExpertWeights), pre_expert);
 
