@@ -17,6 +17,7 @@
 namespace {
 
 constexpr int kTile = 64;    // the tile of attn_decode_q8.cu; counts need not be multiples
+static_assert(kTile == 64, "double-buffer parity shift assumes kTile == 64");
 constexpr int kQuant = 32;   // values per fp16 scale: the frozen group of the Q8 layout
 constexpr int kThreads = 256;
 constexpr int kMaxSplits = 128;
@@ -80,83 +81,97 @@ __device__ inline float warp_sum_a(float v) {
     return v;
 }
 
-template <int GMax, bool Split>
+// Bit-exact `-INFINITY` test immune to `-use_fast_math`.
+__device__ inline bool is_neg_inf_bits(float v) {
+    return __float_as_uint(v) == 0xff800000u;
+}
+
+template <int GMax, bool Split, bool ScoreOrdered>
 __device__ void sparse_decode_run(Args a, int lo, int hi, int split) {
     const int kvh = blockIdx.x;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int D = a.head_dim, G = a.n_head / a.n_kv_head;
     const int groups = D / kQuant;
-    const size_t code_stride = (size_t)a.cells * D;
-    const size_t scale_stride = (size_t)a.cells * groups;
-    const unsigned *sel = a.indices + (size_t)kvh * a.row;
     const bool own = tid < D;
 
     constexpr int kHeadWaves = GMax / 8;
-    // GMax=16 runs only with head_dim=128 (nch=1), keeping qv within register budget.
+    // GMax=16 runs only with head_dim=128 (nch=1). Keep Q in shared memory so
+    // `qv`, `acc`, `m_run`, and `l_run` never force a local stack frame.
     constexpr int kMaxChunks = (GMax == 16) ? 1 : 2;
+    constexpr int kQMaxCols = (GMax == 16) ? 128 : 256;
+    __shared__ __align__(16) float s_q[GMax][kQMaxCols];
     __shared__ float s_sc[GMax][kTile + 1];          // scores, head-major, padded like production
     __shared__ __align__(16) float s_p[kTile][GMax]; // probabilities, key-major (float4 reads)
     __shared__ float s_corr[GMax];
     __shared__ float s_inv_l[GMax];                  // 1 / l per head for non-split normalize
+    __shared__ int s_any_rescale[2];                 // double-buffered per-tile rescale flag
 
-    float4 qv[GMax][kMaxChunks];
     const int nch = D / 128;
     for (int g = 0; g < G; ++g) {
-        const float *qh = a.q + ((size_t)(kvh * G + g)) * D;
-        for (int c = 0; c < nch; ++c) {
-            qv[g][c] = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
-            qv[g][c].x *= a.scale; qv[g][c].y *= a.scale;
-            qv[g][c].z *= a.scale; qv[g][c].w *= a.scale;
+        if (own) {
+            s_q[g][tid] = a.q[((size_t)(kvh * G + g)) * D + tid] * a.scale;
         }
     }
-    float acc[GMax] = {};
+    __syncthreads();
+
+    float acc[GMax];
+#pragma unroll
+    for (int g = 0; g < GMax; ++g) acc[g] = 0.f;
     float m_run[kHeadWaves], l_run[kHeadWaves];
+#pragma unroll
     for (int hw = 0; hw < kHeadWaves; ++hw) { m_run[hw] = -INFINITY; l_run[hw] = 0.f; }
 
     for (int base = lo; base < hi; base += kTile) {
-        const int nvalid = min(kTile, hi - base);
-        signed char vc[kTile];
-        unsigned short vs[kTile];
-        if (own) {
-            const signed char *vcol = a.v_codes + (size_t)kvh * code_stride + tid;
-            const unsigned short *vrow =
-                a.v_scales + (size_t)kvh * scale_stride + (tid / kQuant);
-#pragma unroll 8
-            for (int j = 0; j < kTile; ++j) {
-                vc[j] = j < nvalid ? vcol[(size_t)sel[base + j] * D] : (signed char)0;
-                vs[j] = j < nvalid ? vrow[(size_t)sel[base + j] * groups] : (unsigned short)0;
-            }
+        if constexpr (ScoreOrdered) {
+            if (tid == 0) s_any_rescale[((base - lo) >> 6) & 1] = 0;
         }
+        const int nvalid = min(kTile, hi - base);
         // Phase 1: scores. Warp w scores selected keys w, w + 8, ...; dequantize K once per wave.
         for (int i = 0; i < kTile / 8; ++i) {
             const int j = warp + 8 * i;
             if (j < nvalid) {
-                const int cell = (int)sel[base + j];
-                const signed char *kc = a.k_codes + (size_t)kvh * code_stride + (size_t)cell * D;
-                const unsigned short *ks =
-                    a.k_scales + (size_t)kvh * scale_stride + (size_t)cell * groups;
+                const int cell = (int)a.indices[(size_t)kvh * a.row + base + j];
+                const size_t cell_off = (size_t)kvh * (size_t)a.cells + (size_t)cell;
+                const signed char *kc = a.k_codes + cell_off * D;
+                const unsigned short *ks = a.k_scales + cell_off * groups;
                 float kf[4 * kMaxChunks];
-                for (int c = 0; c < nch; ++c) {
-                    const float sv = h2f(ks[4 * c + (lane >> 3)]);
-                    const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
-                    kf[4 * c] = sv * (float)(signed char)(word & 0xff);
-                    kf[4 * c + 1] = sv * (float)(signed char)((word >> 8) & 0xff);
-                    kf[4 * c + 2] = sv * (float)(signed char)((word >> 16) & 0xff);
-                    kf[4 * c + 3] = sv * (float)(signed char)((word >> 24) & 0xff);
+#pragma unroll
+                for (int c = 0; c < kMaxChunks; ++c) {
+                    if (c < nch) {
+                        const float sv = h2f(ks[4 * c + (lane >> 3)]);
+                        const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
+                        kf[4 * c] = sv * (float)(signed char)(word & 0xff);
+                        kf[4 * c + 1] = sv * (float)(signed char)((word >> 8) & 0xff);
+                        kf[4 * c + 2] = sv * (float)(signed char)((word >> 16) & 0xff);
+                        kf[4 * c + 3] = sv * (float)(signed char)((word >> 24) & 0xff);
+                    }
                 }
+#pragma unroll
                 for (int hw = 0; hw < kHeadWaves; ++hw) {
                     const int g_base = hw * 8;
-                    float dots[8] = {};
-                    for (int k = 0; k < 8 && g_base + k < G; ++k) {
-                        const int g = g_base + k;
-                        float p = qv[g][0].x * kf[0];
-                        p = fmaf(qv[g][0].y, kf[1], p); p = fmaf(qv[g][0].z, kf[2], p);
-                        p = fmaf(qv[g][0].w, kf[3], p);
-                        for (int c = 1; c < nch; ++c) {
-                            p = fmaf(qv[g][c].x, kf[4 * c], p);
-                            p = fmaf(qv[g][c].y, kf[4 * c + 1], p);
-                            p = fmaf(qv[g][c].z, kf[4 * c + 2], p);
-                            p = fmaf(qv[g][c].w, kf[4 * c + 3], p);
+                    float dots[8];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        float p = 0.f;
+                        if (g_base + k < G) {
+                            const int g = g_base + k;
+                            const float4 q0 =
+                                *reinterpret_cast<const float4 *>(&s_q[g][4 * lane]);
+                            p = q0.x * kf[0];
+                            p = fmaf(q0.y, kf[1], p);
+                            p = fmaf(q0.z, kf[2], p);
+                            p = fmaf(q0.w, kf[3], p);
+#pragma unroll
+                            for (int c = 1; c < kMaxChunks; ++c) {
+                                if (c < nch) {
+                                    const float4 qc = *reinterpret_cast<const float4 *>(
+                                        &s_q[g][128 * c + 4 * lane]);
+                                    p = fmaf(qc.x, kf[4 * c], p);
+                                    p = fmaf(qc.y, kf[4 * c + 1], p);
+                                    p = fmaf(qc.z, kf[4 * c + 2], p);
+                                    p = fmaf(qc.w, kf[4 * c + 3], p);
+                                }
+                            }
                         }
                         dots[k] = p;
                     }
@@ -168,6 +183,7 @@ __device__ void sparse_decode_run(Args a, int lo, int hi, int split) {
         }
         __syncthreads();
         // Phase 2: online softmax per query head wave in the fixed order of attn_q8_part_k.
+#pragma unroll
         for (int hw = 0; hw < kHeadWaves; ++hw) {
             const int head = hw * 8 + warp;
             if (head < G) {
@@ -177,27 +193,67 @@ __device__ void sparse_decode_run(Args a, int lo, int hi, int split) {
                     const float sc = j < nvalid ? s_sc[head][j] : -INFINITY;
                     m_new = fmaxf(m_new, warp_max_a(sc));
                 }
-                const float corr = expf(m_run[hw] - m_new);
-                float psum = 0.f;
-                for (int half = 0; half < kTile / 32; ++half) {
-                    const int j = half * 32 + lane;
-                    const float sc = j < nvalid ? s_sc[head][j] : -INFINITY;
-                    const float p = j < nvalid ? expf(sc - m_new) : 0.f;
-                    psum += p;
-                    s_p[j][head] = p;
+                if constexpr (!ScoreOrdered) {
+                    const float corr = expf(m_run[hw] - m_new);
+                    float psum = 0.f;
+                    for (int half = 0; half < kTile / 32; ++half) {
+                        const int j = half * 32 + lane;
+                        const float sc = j < nvalid ? s_sc[head][j] : -INFINITY;
+                        const float p = j < nvalid ? expf(sc - m_new) : 0.f;
+                        psum += p;
+                        s_p[j][head] = p;
+                    }
+                    l_run[hw] = l_run[hw] * corr + warp_sum_a(psum);
+                    m_run[hw] = m_new;
+                    if (lane == 0) s_corr[head] = corr;
+                } else {
+                    const float m_prev = m_run[hw];
+                    const bool prev_is_neg_inf = is_neg_inf_bits(m_prev);
+                    const bool unchanged = (m_new == m_prev) && !prev_is_neg_inf;
+                    const float corr =
+                        unchanged ? 1.f : (prev_is_neg_inf ? 0.f : expf(m_prev - m_new));
+                    float psum = 0.f;
+                    for (int half = 0; half < kTile / 32; ++half) {
+                        const int j = half * 32 + lane;
+                        const float sc = j < nvalid ? s_sc[head][j] : -INFINITY;
+                        const float p =
+                            (j < nvalid && !is_neg_inf_bits(sc)) ? expf(sc - m_new) : 0.f;
+                        psum += p;
+                        s_p[j][head] = p;
+                    }
+                    if (unchanged) {
+                        l_run[hw] += warp_sum_a(psum);
+                    } else {
+                        l_run[hw] = l_run[hw] * corr + warp_sum_a(psum);
+                        m_run[hw] = m_new;
+                        if (lane == 0) atomicOr(&s_any_rescale[((base - lo) >> 6) & 1], 1);
+                    }
+                    if (lane == 0) s_corr[head] = corr;
                 }
-                l_run[hw] = l_run[hw] * corr + warp_sum_a(psum);
-                m_run[hw] = m_new;
-                if (lane == 0) s_corr[head] = corr;
             }
         }
         __syncthreads();
         // Phase 3: acc[g] += p[g][j] * V[j][tid] across all G query heads.
-        for (int g = 0; g < G; ++g) acc[g] *= s_corr[g];
+        if constexpr (!ScoreOrdered) {
+#pragma unroll
+            for (int g = 0; g < GMax; ++g) {
+                if (g < G) acc[g] *= s_corr[g];
+            }
+        } else if (s_any_rescale[((base - lo) >> 6) & 1] != 0) {
+#pragma unroll
+            for (int g = 0; g < GMax; ++g) {
+                if (g < G && s_corr[g] != 1.f) acc[g] *= s_corr[g];
+            }
+        }
         if (own) {
-#pragma unroll 4
-            for (int j = 0; j < kTile; ++j) {
-                const float v = h2f(vs[j]) * (float)vc[j];
+            const size_t head_cells = (size_t)kvh * (size_t)a.cells;
+            const signed char *vcol = a.v_codes + head_cells * D + tid;
+            const unsigned short *vrow = a.v_scales + head_cells * groups + (tid / kQuant);
+#pragma unroll 2
+            for (int j = 0; j < nvalid; ++j) {
+                const size_t cell = (size_t)a.indices[(size_t)kvh * a.row + base + j];
+                const float v = h2f(vrow[cell * groups]) * (float)vcol[cell * D];
+#pragma unroll
                 for (int hw = 0; hw < kHeadWaves; ++hw) {
                     const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][hw * 8]);
                     const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][hw * 8 + 4]);
@@ -215,28 +271,37 @@ __device__ void sparse_decode_run(Args a, int lo, int hi, int split) {
     }
 
     if constexpr (!Split) {
+#pragma unroll
         for (int hw = 0; hw < kHeadWaves; ++hw) {
             const int head = hw * 8 + warp;
             if (head < G && lane == 0) s_inv_l[head] = l_run[hw] > 0.f ? 1.f / l_run[hw] : 0.f;
         }
         __syncthreads();
         if (own) {
-            for (int g = 0; g < G; ++g) {
-                const float sig =
-                    a.proj == NULL
-                        ? 1.f
-                        : 1.f / (1.f + expf(-a.proj[(size_t)(kvh * G + g) * 2 * D + D + tid]));
-                a.out[(size_t)(kvh * G + g) * D + tid] = acc[g] * s_inv_l[g] * sig;
+#pragma unroll
+            for (int g = 0; g < GMax; ++g) {
+                if (g < G) {
+                    const float sig =
+                        a.proj == NULL
+                            ? 1.f
+                            : 1.f / (1.f + expf(-a.proj[(size_t)(kvh * G + g) * 2 * D + D + tid]));
+                    a.out[(size_t)(kvh * G + g) * D + tid] = acc[g] * s_inv_l[g] * sig;
+                }
             }
         }
     } else {
         const size_t part_stride = (size_t)D + 2;
         if (own) {
-            for (int g = 0; g < G; ++g) {
-                const size_t h = (size_t)(kvh * G + g);
-                a.part[(h * (size_t)a.splits + (size_t)split) * part_stride + (size_t)tid] = acc[g];
+#pragma unroll
+            for (int g = 0; g < GMax; ++g) {
+                if (g < G) {
+                    const size_t h = (size_t)(kvh * G + g);
+                    a.part[(h * (size_t)a.splits + (size_t)split) * part_stride + (size_t)tid] =
+                        acc[g];
+                }
             }
         }
+#pragma unroll
         for (int hw = 0; hw < kHeadWaves; ++hw) {
             const int head = hw * 8 + warp;
             if (head < G && lane == 0) {
@@ -273,16 +338,16 @@ __device__ bool validate_sparse_selection(const Args &a, int kvh, int lo, int hi
     return true;
 }
 
-template <int GMax>
+template <int GMax, bool ScoreOrdered>
 __global__ void __launch_bounds__(kThreads) sparse_decode_k(Args a) {
     const int kvh = blockIdx.x;
     const unsigned count = a.counts[kvh];
     const int n_keys = count <= (unsigned)a.row ? (int)count : 0;
     if (!validate_sparse_selection(a, kvh, 0, n_keys, count)) return;
-    sparse_decode_run<GMax, false>(a, 0, n_keys, 0);
+    sparse_decode_run<GMax, false, ScoreOrdered>(a, 0, n_keys, 0);
 }
 
-template <int GMax>
+template <int GMax, bool ScoreOrdered>
 __global__ void __launch_bounds__(kThreads) sparse_decode_part_k(Args a) {
     const int kvh = blockIdx.x;
     const int split = blockIdx.y;
@@ -315,7 +380,7 @@ __global__ void __launch_bounds__(kThreads) sparse_decode_part_k(Args a) {
         }
         return;
     }
-    sparse_decode_run<GMax, true>(a, lo, hi, split);
+    sparse_decode_run<GMax, true, ScoreOrdered>(a, lo, hi, split);
 }
 
 // Deterministic fixed-order split-K combine: grid n_head, head_dim threads.
@@ -418,10 +483,8 @@ bool valid_split_args(const inference_cuda_sparse_decode_split_args *in) {
            aligned_to(in->status, 4);
 }
 
-}  // namespace
-
-extern "C" int inference_cuda_sparse_decode_launch(const inference_cuda_sparse_decode_args *in,
-                                                   void *stream, int *out_stage) {
+int launch_sparse_decode_impl(const inference_cuda_sparse_decode_args *in, void *stream,
+                              int *out_stage, bool score_ordered) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (!in || !valid_args(in)) return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -444,10 +507,17 @@ extern "C" int inference_cuda_sparse_decode_launch(const inference_cuda_sparse_d
         a.row = in->row;
         a.splits = 1;
         a.scale = in->scale;
-        if (in->n_head / in->n_kv_head <= 8) {
-            sparse_decode_k<8><<<in->n_kv_head, kThreads, 0, (cudaStream_t)stream>>>(a);
+        const bool g8 = (in->n_head / in->n_kv_head) <= 8;
+        if (score_ordered) {
+            if (g8) {
+                sparse_decode_k<8, true><<<in->n_kv_head, kThreads, 0, (cudaStream_t)stream>>>(a);
+            } else {
+                sparse_decode_k<16, true><<<in->n_kv_head, kThreads, 0, (cudaStream_t)stream>>>(a);
+            }
+        } else if (g8) {
+            sparse_decode_k<8, false><<<in->n_kv_head, kThreads, 0, (cudaStream_t)stream>>>(a);
         } else {
-            sparse_decode_k<16><<<in->n_kv_head, kThreads, 0, (cudaStream_t)stream>>>(a);
+            sparse_decode_k<16, false><<<in->n_kv_head, kThreads, 0, (cudaStream_t)stream>>>(a);
         }
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
@@ -458,8 +528,8 @@ extern "C" int inference_cuda_sparse_decode_launch(const inference_cuda_sparse_d
     }
 }
 
-extern "C" int inference_cuda_sparse_decode_split_launch(
-    const inference_cuda_sparse_decode_split_args *in, void *stream, int *out_stage) {
+int launch_sparse_decode_split_impl(const inference_cuda_sparse_decode_split_args *in, void *stream,
+                                    int *out_stage, bool score_ordered) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (!in || !valid_split_args(in)) return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -483,10 +553,17 @@ extern "C" int inference_cuda_sparse_decode_split_launch(
         a.splits = in->splits;
         a.scale = in->scale;
         dim3 grid((unsigned)in->n_kv_head, (unsigned)in->splits, 1u);
-        if (in->n_head / in->n_kv_head <= 8) {
-            sparse_decode_part_k<8><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+        const bool g8 = (in->n_head / in->n_kv_head) <= 8;
+        if (score_ordered) {
+            if (g8) {
+                sparse_decode_part_k<8, true><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+            } else {
+                sparse_decode_part_k<16, true><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+            }
+        } else if (g8) {
+            sparse_decode_part_k<8, false><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         } else {
-            sparse_decode_part_k<16><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+            sparse_decode_part_k<16, false><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         }
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
@@ -501,4 +578,26 @@ extern "C" int inference_cuda_sparse_decode_split_launch(
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
+}
+
+}  // namespace
+
+extern "C" int inference_cuda_sparse_decode_launch(const inference_cuda_sparse_decode_args *in,
+                                                   void *stream, int *out_stage) {
+    return launch_sparse_decode_impl(in, stream, out_stage, false);
+}
+
+extern "C" int inference_cuda_sparse_decode_score_ordered_launch(
+    const inference_cuda_sparse_decode_args *in, void *stream, int *out_stage) {
+    return launch_sparse_decode_impl(in, stream, out_stage, true);
+}
+
+extern "C" int inference_cuda_sparse_decode_split_launch(
+    const inference_cuda_sparse_decode_split_args *in, void *stream, int *out_stage) {
+    return launch_sparse_decode_split_impl(in, stream, out_stage, false);
+}
+
+extern "C" int inference_cuda_sparse_decode_split_score_ordered_launch(
+    const inference_cuda_sparse_decode_split_args *in, void *stream, int *out_stage) {
+    return launch_sparse_decode_split_impl(in, stream, out_stage, true);
 }

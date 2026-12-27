@@ -69,6 +69,34 @@ const _: () = assert!(
         && offset_of!(SparseBlockMassArgsRaw, n_kv_head) == 32
 );
 
+/// Mirror of `inference_cuda_sparse_topk_packed_args` in `sparse_topk.h`, field for field.
+#[repr(C)]
+struct SparseTopkPackedArgsRaw {
+    scores: *const c_void,
+    indices: *mut c_void,
+    packed_keys: *mut c_void,
+    counts: *mut c_void,
+    active_blocks: *const c_void,
+    status: *mut c_void,
+    n_kv_head: c_int,
+    blocks: c_int,
+    top_k: c_int,
+    sink: c_int,
+    recent: c_int,
+}
+
+const _: () = assert!(
+    size_of::<SparseTopkPackedArgsRaw>() == 72
+        && align_of::<SparseTopkPackedArgsRaw>() == 8
+        && offset_of!(SparseTopkPackedArgsRaw, scores) == 0
+        && offset_of!(SparseTopkPackedArgsRaw, indices) == 8
+        && offset_of!(SparseTopkPackedArgsRaw, packed_keys) == 16
+        && offset_of!(SparseTopkPackedArgsRaw, counts) == 24
+        && offset_of!(SparseTopkPackedArgsRaw, active_blocks) == 32
+        && offset_of!(SparseTopkPackedArgsRaw, status) == 40
+        && offset_of!(SparseTopkPackedArgsRaw, n_kv_head) == 48
+);
+
 unsafe extern "C" {
     #[link_name = "inference_cuda_sparse_topk_launch"]
     fn sparse_topk_launch_raw(
@@ -80,6 +108,13 @@ unsafe extern "C" {
     #[link_name = "inference_cuda_sparse_block_mass_launch"]
     fn sparse_block_mass_launch_raw(
         args: *const SparseBlockMassArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+
+    #[link_name = "inference_cuda_sparse_topk_packed_launch"]
+    fn sparse_topk_packed_launch_raw(
+        args: *const SparseTopkPackedArgsRaw,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -118,6 +153,24 @@ pub(in crate::kernels::cuda) struct SparseBlockMassDataRaw<'a> {
     pub(in crate::kernels::cuda) scores: RawRange<'a>,
     pub(in crate::kernels::cuda) block_sums: RawRange<'a>,
     pub(in crate::kernels::cuda) ints: SparseBlockMassInts,
+}
+
+/// Integer arguments of `sparse_topk_packed_launch`, bounded before `launch_on`.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::kernels::cuda) struct SparseTopkPackedInts {
+    pub(in crate::kernels::cuda) n_kv_head: c_int,
+    pub(in crate::kernels::cuda) blocks: c_int,
+    pub(in crate::kernels::cuda) top_k: c_int,
+    pub(in crate::kernels::cuda) sink: c_int,
+    pub(in crate::kernels::cuda) recent: c_int,
+}
+
+pub(in crate::kernels::cuda) struct SparseTopkPackedDataRaw<'a> {
+    pub(in crate::kernels::cuda) scores: RawRange<'a>,
+    pub(in crate::kernels::cuda) indices: RawRange<'a>,
+    pub(in crate::kernels::cuda) packed_keys: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) counts: RawRange<'a>,
+    pub(in crate::kernels::cuda) ints: SparseTopkPackedInts,
 }
 
 /// The entry's device words: the position of the appended token (read; kv_len = *pos + 1) and
@@ -272,9 +325,82 @@ pub(in crate::kernels::cuda) fn sparse_block_mass_launch(
     checked(status, stage)
 }
 
+fn needs_packed(ints: &SparseTopkPackedInts) -> Result<(usize, usize, usize), DeviceFailure> {
+    let (kv_heads, blocks, top_k, sink, recent) = (
+        size(ints.n_kv_head)?,
+        size(ints.blocks)?,
+        size(ints.top_k)?,
+        size(ints.sink)?,
+        size(ints.recent)?,
+    );
+    if !(1..=64).contains(&kv_heads)
+        || !(1..=65_536).contains(&blocks)
+        || !(1..=4_096).contains(&top_k)
+        || sink.saturating_add(recent) >= blocks
+    {
+        return Err(invalid_argument());
+    }
+    let row = top_k + sink + recent;
+    Ok((
+        product(&[kv_heads, blocks, 4])?,
+        product(&[kv_heads, row, 4])?,
+        product(&[kv_heads, 4])?,
+    ))
+}
+
+pub(in crate::kernels::cuda) fn sparse_topk_packed_launch(
+    stream: &RawStream,
+    io: SparseTopkPackedDataRaw<'_>,
+    words: SparseTopkWordsRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let (scores, indices, counts) = needs_packed(&io.ints)?;
+    if !(fits(&io.scores, scores)
+        && fits(&io.indices, indices)
+        && io.packed_keys.as_ref().is_none_or(|k| fits(k, indices))
+        && fits(&io.counts, counts)
+        && fits(&words.pos, 4)
+        && fits(&words.status, 4))
+    {
+        return Err(invalid_argument());
+    }
+    let mut written = vec![
+        Span::of(&io.indices, indices),
+        Span::of(&io.counts, counts),
+        Span::of(&words.status, 4),
+    ];
+    if let Some(keys) = io.packed_keys.as_ref() {
+        written.push(Span::of(keys, indices));
+    }
+    let read = [Span::of(&io.scores, scores), Span::of(&words.pos, 4)];
+    check_disjoint(&written, &read)?;
+    let ints = io.ints;
+    let args = SparseTopkPackedArgsRaw {
+        scores: io.scores.address().cast_const(),
+        indices: io.indices.address(),
+        packed_keys: io
+            .packed_keys
+            .as_ref()
+            .map_or(std::ptr::null_mut(), RawRange::address),
+        counts: io.counts.address(),
+        active_blocks: words.pos.address().cast_const(),
+        status: words.status.address(),
+        n_kv_head: ints.n_kv_head,
+        blocks: ints.blocks,
+        top_k: ints.top_k,
+        sink: ints.sink,
+        recent: ints.recent,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: Same fit, alignment, disjointness, allocation lifetime, borrowed stream, local
+    // argument struct, and `launch_on` dispatch-guard invariants as `sparse_topk_launch`.
+    let status =
+        unsafe { sparse_topk_packed_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SparseBlockMassArgsRaw, SparseTopkArgsRaw};
+    use super::{SparseBlockMassArgsRaw, SparseTopkArgsRaw, SparseTopkPackedArgsRaw};
     use std::mem::{align_of, offset_of, size_of};
 
     #[test]
@@ -295,5 +421,18 @@ mod tests {
         assert_eq!(offset_of!(SparseBlockMassArgsRaw, status), 24);
         assert_eq!(offset_of!(SparseBlockMassArgsRaw, n_kv_head), 32);
         assert_eq!(align_of::<SparseBlockMassArgsRaw>(), 8);
+    }
+
+    #[test]
+    fn sparse_topk_packed_argument_layout_pins_the_c_struct() {
+        assert_eq!(size_of::<SparseTopkPackedArgsRaw>(), 72);
+        assert_eq!(offset_of!(SparseTopkPackedArgsRaw, scores), 0);
+        assert_eq!(offset_of!(SparseTopkPackedArgsRaw, indices), 8);
+        assert_eq!(offset_of!(SparseTopkPackedArgsRaw, packed_keys), 16);
+        assert_eq!(offset_of!(SparseTopkPackedArgsRaw, counts), 24);
+        assert_eq!(offset_of!(SparseTopkPackedArgsRaw, active_blocks), 32);
+        assert_eq!(offset_of!(SparseTopkPackedArgsRaw, status), 40);
+        assert_eq!(offset_of!(SparseTopkPackedArgsRaw, n_kv_head), 48);
+        assert_eq!(align_of::<SparseTopkPackedArgsRaw>(), 8);
     }
 }

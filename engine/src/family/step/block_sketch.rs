@@ -178,7 +178,7 @@ pub(crate) fn f16_to_f32(bits: u16) -> f32 {
 }
 
 /// Round-to-nearest-even `f32 -> f16` bits (canonical `0x7e00` for NaN).
-fn f32_to_f16_rne(x: f32) -> u16 {
+pub(crate) fn f32_to_f16_rne(x: f32) -> u16 {
     let bits = x.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32;

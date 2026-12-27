@@ -34,7 +34,8 @@ use crate::kernels::cuda::context::{
 };
 use crate::kernels::cuda::native::resident::sparse_decode::{
     SparseDecodeDataRaw, SparseDecodeInts, SparseDecodeSplitDataRaw, sparse_decode_launch,
-    sparse_decode_split_launch,
+    sparse_decode_score_ordered_launch, sparse_decode_split_launch,
+    sparse_decode_split_score_ordered_launch,
 };
 
 pub(crate) const SPARSE_DECODE_MAX_SPLITS: usize = 128;
@@ -207,6 +208,36 @@ impl CudaContext {
         shape: SparseDecodeShape,
         data: SparseDecodeData<'_>,
     ) -> Result<(), EngError> {
+        self.sparse_decode_with_mode(stream, shape, data, false)
+    }
+
+    /// Queues the opt-in score-ordered online-softmax variant of [`Self::sparse_decode`].
+    ///
+    /// Skips online-softmax rescaling on tiles whose maximum does not exceed the running maximum
+    /// and falls back to exact rescaling on tiles that raise it.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged score-ordered sparse decode launcher until runtime dispatch wires it"
+        )
+    )]
+    pub(crate) fn sparse_decode_score_ordered(
+        &self,
+        stream: &DeviceStream,
+        shape: SparseDecodeShape,
+        data: SparseDecodeData<'_>,
+    ) -> Result<(), EngError> {
+        self.sparse_decode_with_mode(stream, shape, data, true)
+    }
+
+    fn sparse_decode_with_mode(
+        &self,
+        stream: &DeviceStream,
+        shape: SparseDecodeShape,
+        data: SparseDecodeData<'_>,
+        score_ordered: bool,
+    ) -> Result<(), EngError> {
         self.ensure_usable()?;
         let ints = check_shape(&shape)?;
         let (codes, scales, indices, q_out, counts) = (
@@ -266,7 +297,11 @@ impl CudaContext {
             ints,
         };
         self.launch_on(stream, move |raw_stream| {
-            sparse_decode_launch(raw_stream, raw)
+            if score_ordered {
+                sparse_decode_score_ordered_launch(raw_stream, raw)
+            } else {
+                sparse_decode_launch(raw_stream, raw)
+            }
         })
     }
 
@@ -280,6 +315,37 @@ impl CudaContext {
         splits: usize,
         part: DeviceRange<'_>,
         data: SparseDecodeData<'_>,
+    ) -> Result<(), EngError> {
+        self.sparse_decode_split_with_mode(stream, shape, splits, part, data, false)
+    }
+
+    /// Queues the opt-in score-ordered online-softmax variant of [`Self::sparse_decode_split`].
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged score-ordered split sparse decode launcher until runtime dispatch wires it"
+        )
+    )]
+    pub(crate) fn sparse_decode_split_score_ordered(
+        &self,
+        stream: &DeviceStream,
+        shape: SparseDecodeShape,
+        splits: usize,
+        part: DeviceRange<'_>,
+        data: SparseDecodeData<'_>,
+    ) -> Result<(), EngError> {
+        self.sparse_decode_split_with_mode(stream, shape, splits, part, data, true)
+    }
+
+    fn sparse_decode_split_with_mode(
+        &self,
+        stream: &DeviceStream,
+        shape: SparseDecodeShape,
+        splits: usize,
+        part: DeviceRange<'_>,
+        data: SparseDecodeData<'_>,
+        score_ordered: bool,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
         if !(1..=SPARSE_DECODE_MAX_SPLITS).contains(&splits) {
@@ -349,7 +415,11 @@ impl CudaContext {
             ints,
         };
         self.launch_on(stream, move |raw_stream| {
-            sparse_decode_split_launch(raw_stream, raw)
+            if score_ordered {
+                sparse_decode_split_score_ordered_launch(raw_stream, raw)
+            } else {
+                sparse_decode_split_launch(raw_stream, raw)
+            }
         })
     }
 }

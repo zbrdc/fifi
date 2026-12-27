@@ -99,8 +99,22 @@ unsafe extern "C" {
         out_stage: *mut c_int,
     ) -> c_int;
 
+    #[link_name = "inference_cuda_sparse_decode_score_ordered_launch"]
+    fn sparse_decode_score_ordered_launch_raw(
+        args: *const SparseDecodeArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+
     #[link_name = "inference_cuda_sparse_decode_split_launch"]
     fn sparse_decode_split_launch_raw(
+        args: *const SparseDecodeSplitArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+
+    #[link_name = "inference_cuda_sparse_decode_split_score_ordered_launch"]
+    fn sparse_decode_split_score_ordered_launch_raw(
         args: *const SparseDecodeSplitArgsRaw,
         stream: *mut c_void,
         out_stage: *mut c_int,
@@ -180,6 +194,21 @@ pub(in crate::kernels::cuda) fn sparse_decode_launch(
     stream: &RawStream,
     io: SparseDecodeDataRaw<'_>,
 ) -> Result<(), DeviceFailure> {
+    sparse_decode_launch_with_mode(stream, io, false)
+}
+
+pub(in crate::kernels::cuda) fn sparse_decode_score_ordered_launch(
+    stream: &RawStream,
+    io: SparseDecodeDataRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    sparse_decode_launch_with_mode(stream, io, true)
+}
+
+fn sparse_decode_launch_with_mode(
+    stream: &RawStream,
+    io: SparseDecodeDataRaw<'_>,
+    score_ordered: bool,
+) -> Result<(), DeviceFailure> {
     let e = sparse_decode_extents(&io.ints)?;
     let fits = |range: &RawRange<'_>, need: usize, align: usize| {
         range.bytes >= need && range.offset.is_multiple_of(align)
@@ -251,8 +280,13 @@ pub(in crate::kernels::cuda) fn sparse_decode_launch(
     // work because `inference_cuda_free` synchronizes the device before `cudaFree`. (c) `stream`
     // is borrowed from a live `RawStream`. (d) `args` is a live local that the entry reads only
     // during the call. (e) The dispatch guard is held by `launch_on`, the only caller.
-    let status =
-        unsafe { sparse_decode_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    let status = if score_ordered {
+        unsafe {
+            sparse_decode_score_ordered_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+        }
+    } else {
+        unsafe { sparse_decode_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) }
+    };
     checked(status, stage)
 }
 
@@ -275,6 +309,21 @@ pub(in crate::kernels::cuda) struct SparseDecodeSplitDataRaw<'a> {
 pub(in crate::kernels::cuda) fn sparse_decode_split_launch(
     stream: &RawStream,
     io: SparseDecodeSplitDataRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    sparse_decode_split_launch_with_mode(stream, io, false)
+}
+
+pub(in crate::kernels::cuda) fn sparse_decode_split_score_ordered_launch(
+    stream: &RawStream,
+    io: SparseDecodeSplitDataRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    sparse_decode_split_launch_with_mode(stream, io, true)
+}
+
+fn sparse_decode_split_launch_with_mode(
+    stream: &RawStream,
+    io: SparseDecodeSplitDataRaw<'_>,
+    score_ordered: bool,
 ) -> Result<(), DeviceFailure> {
     let e = sparse_decode_extents(&io.ints)?;
     let splits = size(io.splits)?;
@@ -359,8 +408,17 @@ pub(in crate::kernels::cuda) fn sparse_decode_split_launch(
     let mut stage = STAGE_NONE;
     // SAFETY: same invariants as `sparse_decode_launch`, extended with `part` proved fit,
     // 4-byte aligned, and disjoint from all other written and read extents.
-    let status =
-        unsafe { sparse_decode_split_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    let status = if score_ordered {
+        unsafe {
+            sparse_decode_split_score_ordered_launch_raw(
+                &raw const args,
+                stream.0.as_ptr(),
+                &mut stage,
+            )
+        }
+    } else {
+        unsafe { sparse_decode_split_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) }
+    };
     checked(status, stage)
 }
 

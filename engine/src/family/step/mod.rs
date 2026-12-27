@@ -260,6 +260,7 @@ mod metal_tests;
 pub(crate) mod moe;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod moe_heat_gpu;
+pub(crate) mod packed_topk;
 #[allow(
     dead_code,
     reason = "host builds compile and test peer tier config, slot LRU, and layout accounting; CUDA builds exercise PeerKvTier incrementally"

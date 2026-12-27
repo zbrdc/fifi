@@ -88,6 +88,32 @@ _Static_assert(_Alignof(inference_cuda_sparse_block_mass_args) == 8 && sizeof(in
 int inference_cuda_sparse_block_mass_launch(
     const inference_cuda_sparse_block_mass_args *args, void *stream, int *out_stage);
 
+typedef struct inference_cuda_sparse_topk_packed_args {
+    const void *scores;        /* f32 [n_kv_head][blocks], finite/inf/NaN block scores */
+    void *indices;             /* u32 [n_kv_head][top_k + sink + recent] */
+    void *packed_keys;         /* optional u32 [n_kv_head][top_k + sink + recent] (NULL allowed) */
+    void *counts;              /* u32 [n_kv_head] */
+    const void *active_blocks; /* one device i32: active logical block count */
+    void *status;              /* one device i32: receives mask 4 on a refused launch */
+    int n_kv_head;             /* 1..64 */
+    int blocks;                /* total blocks per head, 1..65536 */
+    int top_k;                 /* 1..4096 */
+    int sink;                  /* leading forced blocks, 0..blocks-1 */
+    int recent;                /* trailing forced blocks, 0..blocks-1 */
+} inference_cuda_sparse_topk_packed_args;
+
+#ifdef __cplusplus
+static_assert(alignof(inference_cuda_sparse_topk_packed_args) == 8 && sizeof(inference_cuda_sparse_topk_packed_args) == 72 && offsetof(inference_cuda_sparse_topk_packed_args, scores) == 0 && offsetof(inference_cuda_sparse_topk_packed_args, indices) == 8 && offsetof(inference_cuda_sparse_topk_packed_args, packed_keys) == 16 && offsetof(inference_cuda_sparse_topk_packed_args, counts) == 24 && offsetof(inference_cuda_sparse_topk_packed_args, active_blocks) == 32 && offsetof(inference_cuda_sparse_topk_packed_args, status) == 40 && offsetof(inference_cuda_sparse_topk_packed_args, n_kv_head) == 48,
+              "inference_cuda_sparse_topk_packed_args layout");
+#else
+_Static_assert(_Alignof(inference_cuda_sparse_topk_packed_args) == 8 && sizeof(inference_cuda_sparse_topk_packed_args) == 72 && offsetof(inference_cuda_sparse_topk_packed_args, scores) == 0 && offsetof(inference_cuda_sparse_topk_packed_args, indices) == 8 && offsetof(inference_cuda_sparse_topk_packed_args, packed_keys) == 16 && offsetof(inference_cuda_sparse_topk_packed_args, counts) == 24 && offsetof(inference_cuda_sparse_topk_packed_args, active_blocks) == 32 && offsetof(inference_cuda_sparse_topk_packed_args, status) == 40 && offsetof(inference_cuda_sparse_topk_packed_args, n_kv_head) == 48,
+               "inference_cuda_sparse_topk_packed_args layout");
+#endif
+
+/* One launch (grid n_kv_head, 512 threads). */
+int inference_cuda_sparse_topk_packed_launch(
+    const inference_cuda_sparse_topk_packed_args *args, void *stream, int *out_stage);
+
 #ifdef __cplusplus
 }
 #endif

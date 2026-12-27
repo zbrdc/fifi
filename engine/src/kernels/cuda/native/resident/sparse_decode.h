@@ -79,6 +79,11 @@ _Static_assert(_Alignof(inference_cuda_sparse_decode_args) == 8 && sizeof(infere
 int inference_cuda_sparse_decode_launch(const inference_cuda_sparse_decode_args *args,
                                         void *stream, int *out_stage);
 
+/* Score-ordered fast path: skips online-softmax rescaling on tiles whose maximum does not
+ * exceed the running maximum, with exact fallback when a later tile raises the maximum. */
+int inference_cuda_sparse_decode_score_ordered_launch(
+    const inference_cuda_sparse_decode_args *args, void *stream, int *out_stage);
+
 /* Split-K sparse-attention decode: partitions the selected index range across `splits`
  * (1..128) blocks per KV head (`dim3(n_kv_head, splits)`, 256 threads) writing per-head
  * partials `[acc[0..head_dim], m, l]` into `part` (`n_head * splits * (head_dim + 2)` f32),
@@ -134,6 +139,9 @@ _Static_assert(_Alignof(inference_cuda_sparse_decode_split_args) == 8 &&
 #endif
 
 int inference_cuda_sparse_decode_split_launch(
+    const inference_cuda_sparse_decode_split_args *args, void *stream, int *out_stage);
+
+int inference_cuda_sparse_decode_split_score_ordered_launch(
     const inference_cuda_sparse_decode_split_args *args, void *stream, int *out_stage);
 
 #ifdef __cplusplus

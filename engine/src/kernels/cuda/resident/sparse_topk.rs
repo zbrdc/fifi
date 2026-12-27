@@ -28,12 +28,29 @@ use crate::kernels::cuda::context::{
 };
 use crate::kernels::cuda::native::resident::sparse_topk::{
     SparseBlockMassDataRaw, SparseBlockMassInts, SparseTopkDataRaw, SparseTopkInts,
-    SparseTopkWordsRaw, sparse_block_mass_launch, sparse_topk_launch,
+    SparseTopkPackedDataRaw, SparseTopkPackedInts, SparseTopkWordsRaw, sparse_block_mass_launch,
+    sparse_topk_launch, sparse_topk_packed_launch,
 };
 
 pub(crate) const MAX_N_KV_HEAD: usize = 64;
 pub(crate) const MAX_CELLS: usize = (1 << 30) - 1;
 pub(crate) const MAX_TOP_K: usize = 1 << 24;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged packed 32-bit top-k limit until runtime dispatch wires it"
+    )
+)]
+pub(crate) const MAX_PACKED_BLOCKS: usize = 65_536;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged packed 32-bit top-k limit until runtime dispatch wires it"
+    )
+)]
+pub(crate) const MAX_PACKED_TOP_K: usize = 4_096;
 
 /// Geometry of one top-K launch: `n_kv_head` heads, `cells` plane cells per head, `top_k`
 /// selected candidates, `sink` leading and `recent` trailing forced cells.
@@ -106,6 +123,65 @@ impl SparseBlockMassShape {
 pub(crate) struct SparseBlockMassData<'b> {
     pub(crate) scores: DeviceRange<'b>,
     pub(crate) block_sums: DeviceRange<'b>,
+}
+
+/// Geometry of one packed 32-bit `(ordered_f16_score, !u16_block_id)` top-k launch.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged packed 32-bit top-k shape until runtime dispatch wires it"
+    )
+)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SparseTopkPackedShape {
+    pub(crate) n_kv_head: usize,
+    pub(crate) blocks: usize,
+    pub(crate) top_k: usize,
+    pub(crate) sink: usize,
+    pub(crate) recent: usize,
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged packed 32-bit top-k shape helpers until runtime dispatch wires them"
+    )
+)]
+impl SparseTopkPackedShape {
+    pub(crate) fn score_bytes(&self) -> usize {
+        self.n_kv_head.saturating_mul(self.blocks).saturating_mul(4)
+    }
+
+    pub(crate) fn index_bytes(&self) -> usize {
+        self.n_kv_head
+            .saturating_mul(
+                self.top_k
+                    .saturating_add(self.sink)
+                    .saturating_add(self.recent),
+            )
+            .saturating_mul(4)
+    }
+
+    pub(crate) fn count_bytes(&self) -> usize {
+        self.n_kv_head.saturating_mul(4)
+    }
+}
+
+/// Data ranges of one packed 32-bit top-k launch.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged packed 32-bit top-k data descriptor until runtime dispatch wires it"
+    )
+)]
+pub(crate) struct SparseTopkPackedData<'b> {
+    pub(crate) scores: DeviceRange<'b>,
+    pub(crate) indices: DeviceRange<'b>,
+    pub(crate) packed_keys: Option<DeviceRange<'b>>,
+    pub(crate) counts: DeviceRange<'b>,
 }
 
 fn rule(tag: &str, detail: &str) -> EngError {
@@ -189,6 +265,51 @@ fn check_block_mass_shape(shape: &SparseBlockMassShape) -> Result<SparseBlockMas
         blocks: to_int(TAG, blocks)?,
         sink,
         recent,
+    })
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged packed 32-bit top-k validator until runtime dispatch wires it"
+    )
+)]
+fn check_packed_shape(shape: &SparseTopkPackedShape) -> Result<SparseTopkPackedInts, EngError> {
+    const TAG: &str = "sparse_topk_packed";
+    if !(1..=MAX_N_KV_HEAD).contains(&shape.n_kv_head) {
+        return Err(rule(
+            TAG,
+            &format!("n_kv_head is {}, not 1 to {MAX_N_KV_HEAD}", shape.n_kv_head),
+        ));
+    }
+    if !(1..=MAX_PACKED_BLOCKS).contains(&shape.blocks) {
+        return Err(rule(
+            TAG,
+            &format!("blocks is {}, not 1 to {MAX_PACKED_BLOCKS}", shape.blocks),
+        ));
+    }
+    if !(1..=MAX_PACKED_TOP_K).contains(&shape.top_k) {
+        return Err(rule(
+            TAG,
+            &format!("top_k is {}, not 1 to {MAX_PACKED_TOP_K}", shape.top_k),
+        ));
+    }
+    if shape.sink.saturating_add(shape.recent) >= shape.blocks {
+        return Err(rule(
+            TAG,
+            &format!(
+                "sink {} + recent {} leaves no candidate of blocks {}",
+                shape.sink, shape.recent, shape.blocks
+            ),
+        ));
+    }
+    Ok(SparseTopkPackedInts {
+        n_kv_head: to_int(TAG, shape.n_kv_head)?,
+        blocks: to_int(TAG, shape.blocks)?,
+        top_k: to_int(TAG, shape.top_k)?,
+        sink: to_int(TAG, shape.sink)?,
+        recent: to_int(TAG, shape.recent)?,
     })
 }
 
@@ -298,6 +419,73 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             sparse_block_mass_launch(raw_stream, raw, words)
+        })
+    }
+
+    /// Queues packed 32-bit `(ordered_f16_score, !u16_block_id)` deterministic top-k on `stream`.
+    ///
+    /// Returns `BadRequest` before any native call for invalid shapes, `blocks > 65_536`,
+    /// `top_k > 4_096`, misaligned or undersized ranges, or overlapping written buffers.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged packed 32-bit top-k launcher until runtime dispatch wires it"
+        )
+    )]
+    pub(crate) fn sparse_topk_packed(
+        &self,
+        stream: &DeviceStream,
+        shape: SparseTopkPackedShape,
+        data: SparseTopkPackedData<'_>,
+        active_blocks: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let ints = check_packed_shape(&shape)?;
+        let (scores, indices, counts) = (
+            shape.score_bytes(),
+            shape.index_bytes(),
+            shape.count_bytes(),
+        );
+        require_fit("scores", &data.scores, scores, 4)?;
+        require_fit("indices", &data.indices, indices, 4)?;
+        if let Some(keys) = data.packed_keys.as_ref() {
+            require_fit("packed_keys", keys, indices, 4)?;
+        }
+        require_fit("counts", &data.counts, counts, 4)?;
+        require_fit("active_blocks", &active_blocks, 4, 4)?;
+        require_fit("status", &status, 4, 4)?;
+        let mut written = vec![
+            Claim::of("indices", &data.indices, indices),
+            Claim::of("counts", &data.counts, counts),
+            Claim::of("status", &status, 4),
+        ];
+        if let Some(keys) = data.packed_keys.as_ref() {
+            written.push(Claim::of("packed_keys", keys, indices));
+        }
+        let read = [
+            Claim::of("scores", &data.scores, scores),
+            Claim::of("active_blocks", &active_blocks, 4),
+        ];
+        check_claims_apart(&written, &read)?;
+        let raw = SparseTopkPackedDataRaw {
+            scores: self.raw_range(&data.scores)?,
+            indices: self.raw_range(&data.indices)?,
+            packed_keys: data
+                .packed_keys
+                .as_ref()
+                .map(|k| self.raw_range(k))
+                .transpose()?,
+            counts: self.raw_range(&data.counts)?,
+            ints,
+        };
+        let words = SparseTopkWordsRaw {
+            pos: self.raw_range(&active_blocks)?,
+            status: self.raw_range(&status)?,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            sparse_topk_packed_launch(raw_stream, raw, words)
         })
     }
 }

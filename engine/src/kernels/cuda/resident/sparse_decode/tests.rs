@@ -228,7 +228,7 @@ fn run_with_splits(
         ctx,
         &f.k_scales
             .iter()
-            .flat_map(|b| b.to_ne_bytes().into_iter())
+            .flat_map(|b| b.to_ne_bytes())
             .collect::<Vec<_>>(),
     );
     let v_codes = testkit::upload_bytes(
@@ -239,21 +239,21 @@ fn run_with_splits(
         ctx,
         &f.v_scales
             .iter()
-            .flat_map(|b| b.to_ne_bytes().into_iter())
+            .flat_map(|b| b.to_ne_bytes())
             .collect::<Vec<_>>(),
     );
     let indices = testkit::upload_bytes(
         ctx,
         &f.indices
             .iter()
-            .flat_map(|b| b.to_ne_bytes().into_iter())
+            .flat_map(|b| b.to_ne_bytes())
             .collect::<Vec<_>>(),
     );
     let counts = testkit::upload_bytes(
         ctx,
         &f.counts
             .iter()
-            .flat_map(|b| b.to_ne_bytes().into_iter())
+            .flat_map(|b| b.to_ne_bytes())
             .collect::<Vec<_>>(),
     );
     let out = testkit::upload_filled(ctx, 0xff, out_bytes);
@@ -948,4 +948,320 @@ fn sparse_decode_cross_family_gqa16_d128_matches_oracle_and_rejects_d256() {
             assert_eq!(got_zero[h * 128 + d], 0.0, "head {h} dim {d}");
         }
     }
+}
+
+fn run_with_mode(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    f: &Fixture,
+    splits: Option<usize>,
+    score_ordered: bool,
+) -> Vec<f32> {
+    let (kv_heads, n_head, d) = (f.kv_heads, f.n_head(), f.d);
+    let out_bytes = n_head * d * 4;
+    let q = testkit::upload_f32(ctx, &f.q);
+    let k_codes = testkit::upload_bytes(
+        ctx,
+        &f.k_codes.iter().map(|c| *c as u8).collect::<Vec<u8>>(),
+    );
+    let k_scales = testkit::upload_bytes(
+        ctx,
+        &f.k_scales
+            .iter()
+            .flat_map(|b| b.to_ne_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let v_codes = testkit::upload_bytes(
+        ctx,
+        &f.v_codes.iter().map(|c| *c as u8).collect::<Vec<u8>>(),
+    );
+    let v_scales = testkit::upload_bytes(
+        ctx,
+        &f.v_scales
+            .iter()
+            .flat_map(|b| b.to_ne_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let indices = testkit::upload_bytes(
+        ctx,
+        &f.indices
+            .iter()
+            .flat_map(|b| b.to_ne_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let counts = testkit::upload_bytes(
+        ctx,
+        &f.counts
+            .iter()
+            .flat_map(|b| b.to_ne_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let out = testkit::upload_filled(ctx, 0xff, out_bytes);
+    let status = testkit::upload_filled(ctx, 0x00, 4);
+    let proj = f.proj.as_ref().map(|rows| testkit::upload_f32(ctx, rows));
+    let gate = proj
+        .as_ref()
+        .map(|buf| buf.range(0, n_head * 2 * d * 4).unwrap());
+    let data = SparseDecodeData {
+        q: q.range(0, n_head * d * 4).unwrap(),
+        k_codes: k_codes.range(0, kv_heads * CELLS * d).unwrap(),
+        k_scales: k_scales.range(0, kv_heads * CELLS * d / 32 * 2).unwrap(),
+        v_codes: v_codes.range(0, kv_heads * CELLS * d).unwrap(),
+        v_scales: v_scales.range(0, kv_heads * CELLS * d / 32 * 2).unwrap(),
+        indices: indices.range(0, kv_heads * ROW * 4).unwrap(),
+        counts: counts.range(0, kv_heads * 4).unwrap(),
+        out: out.range(0, out_bytes).unwrap(),
+        proj: gate,
+        status: status.range(0, 4).unwrap(),
+    };
+    if let Some(s) = splits {
+        let part_bytes = super::sparse_decode_part_bytes(n_head, d, s).unwrap();
+        let part = testkit::upload_filled(ctx, 0xaa, part_bytes);
+        if score_ordered {
+            ctx.sparse_decode_split_score_ordered(
+                stream,
+                f.shape(),
+                s,
+                part.range(0, part_bytes).unwrap(),
+                data,
+            )
+            .expect("score-ordered split decode queued");
+        } else {
+            ctx.sparse_decode_split(
+                stream,
+                f.shape(),
+                s,
+                part.range(0, part_bytes).unwrap(),
+                data,
+            )
+            .expect("split decode queued");
+        }
+    } else if score_ordered {
+        ctx.sparse_decode_score_ordered(stream, f.shape(), data)
+            .expect("score-ordered decode queued");
+    } else {
+        ctx.sparse_decode(stream, f.shape(), data)
+            .expect("decode queued");
+    }
+    stream.synchronize().expect("drain");
+    let status_word = u32::from_ne_bytes(
+        testkit::read_bytes(ctx, &status, 4)[..4]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(status_word, 0);
+    let bytes = testkit::read_bytes(ctx, &out, out_bytes);
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_ne_bytes(c))
+        .collect()
+}
+
+#[test]
+fn sparse_decode_score_ordered_matches_standard_and_oracle() {
+    if !testkit::device_present("sparse_decode score-ordered parity") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    for &(kv_heads, g, d) in &[(2usize, 4usize, 128usize), (2, 16, 128), (2, 8, 256)] {
+        let mut rng = Rng::new(0x3020_dec0_0000_0000 ^ (g as u64) ^ ((d as u64) << 8));
+        let f = fixture_with(&mut rng, kv_heads, g, d, TOP_K);
+        let oracle = f.oracle();
+        for splits in [None, Some(4)] {
+            let std_out = run_with_mode(&ctx, &stream, &f, splits, false);
+            let ord_out = run_with_mode(&ctx, &stream, &f, splits, true);
+            for (i, ((&a, &b), &w)) in std_out.iter().zip(&ord_out).zip(&oracle).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-6,
+                    "kv={kv_heads} g={g} d={d} splits={splits:?} elem {i}: std={a} ord={b}"
+                );
+                assert!(
+                    (b - w).abs() < TOLERANCE,
+                    "kv={kv_heads} g={g} d={d} splits={splits:?} elem {i}: ord={b} oracle={w}"
+                );
+            }
+        }
+    }
+
+    // Large logits (near-overflow pressure) and zero-count head must stay finite and match.
+    let mut rng = Rng::new(0x3020_dec0_ffff_0003);
+    let mut f_hi = fixture_with(&mut rng, 2, 8, 128, TOP_K);
+    for qv in &mut f_hi.q {
+        *qv *= 6.0;
+    }
+    f_hi.counts[1] = 0;
+    let std_hi = run_with_mode(&ctx, &stream, &f_hi, None, false);
+    let ord_hi = run_with_mode(&ctx, &stream, &f_hi, None, true);
+    for (i, (&a, &b)) in std_hi.iter().zip(&ord_hi).enumerate() {
+        assert!(b.is_finite(), "elem {i} non-finite: {b}");
+        assert!(
+            (a - b).abs() <= 1e-5,
+            "high-logit elem {i}: std={a} ord={b}"
+        );
+    }
+    for d in 0..(8 * 128) {
+        assert_eq!(ord_hi[8 * 128 + d], 0.0);
+    }
+
+    // Exercise 3+ tiles (row = 192 -> 3 tiles of 64) to verify s_any_rescale[0] double-buffer reuse.
+    let (kv3, g3, d3, cells3, row3) = (2usize, 8usize, 128usize, 256usize, 192usize);
+    let n_head3 = kv3 * g3;
+    let mut rng3 = Rng::new(0x3020_3711_0000_0005);
+    let q3_h: Vec<f32> = (0..n_head3 * d3)
+        .map(|_| (rng3.unit() * 2.0 - 1.0) as f32)
+        .collect();
+    let k3_c: Vec<u8> = (0..kv3 * cells3 * d3)
+        .map(|_| (rng3.next_u64() & 0x7f) as u8)
+        .collect();
+    let k3_s: Vec<u8> = (0..kv3 * cells3 * (d3 / 32))
+        .flat_map(|_| f16_bits(0.05).to_ne_bytes())
+        .collect();
+    let idx3_h: Vec<u8> = (0..kv3)
+        .flat_map(|_| (0..row3 as u32).flat_map(|j| j.to_ne_bytes()))
+        .collect();
+    let cnt3_h: Vec<u8> = (0..kv3).flat_map(|_| (row3 as u32).to_ne_bytes()).collect();
+    let shape3 = SparseDecodeShape {
+        n_kv_head: kv3,
+        n_head: n_head3,
+        head_dim: d3,
+        cells: cells3,
+        row: row3,
+        scale: SCALE,
+    };
+    let q3 = testkit::upload_f32(&ctx, &q3_h);
+    let kc3 = testkit::upload_bytes(&ctx, &k3_c);
+    let ks3 = testkit::upload_bytes(&ctx, &k3_s);
+    let vc3 = testkit::upload_bytes(&ctx, &k3_c);
+    let vs3 = testkit::upload_bytes(&ctx, &k3_s);
+    let ix3 = testkit::upload_bytes(&ctx, &idx3_h);
+    let ct3 = testkit::upload_bytes(&ctx, &cnt3_h);
+    let out_std3 = testkit::upload_filled(&ctx, 0xff, shape3.q_out_bytes());
+    let out_ord3 = testkit::upload_filled(&ctx, 0xff, shape3.q_out_bytes());
+    let st3 = ctx.upload(&0u32.to_ne_bytes()).expect("st3");
+    for (score_ordered, out_buf) in [(false, &out_std3), (true, &out_ord3)] {
+        let data = SparseDecodeData {
+            q: q3.range(0, shape3.q_out_bytes()).unwrap(),
+            k_codes: kc3.range(0, shape3.code_bytes()).unwrap(),
+            k_scales: ks3.range(0, shape3.scale_bytes()).unwrap(),
+            v_codes: vc3.range(0, shape3.code_bytes()).unwrap(),
+            v_scales: vs3.range(0, shape3.scale_bytes()).unwrap(),
+            indices: ix3.range(0, shape3.index_bytes()).unwrap(),
+            counts: ct3.range(0, shape3.count_bytes()).unwrap(),
+            out: out_buf.range(0, shape3.q_out_bytes()).unwrap(),
+            proj: None,
+            status: st3.range(0, 4).unwrap(),
+        };
+        if score_ordered {
+            ctx.sparse_decode_score_ordered(&stream, shape3, data)
+                .unwrap();
+        } else {
+            ctx.sparse_decode(&stream, shape3, data).unwrap();
+        }
+    }
+    stream.synchronize().unwrap();
+    let bs = testkit::read_bytes(&ctx, &out_std3, shape3.q_out_bytes());
+    let bo = testkit::read_bytes(&ctx, &out_ord3, shape3.q_out_bytes());
+    for (i, (&cs, &co)) in bs
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(bo.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        let a = f32::from_ne_bytes(cs);
+        let b = f32::from_ne_bytes(co);
+        assert!((a - b).abs() <= 1e-6, "3-tile elem {i}: std={a} ord={b}");
+    }
+}
+
+#[test]
+#[ignore]
+fn sparse_decode_standard_vs_score_ordered_bench() {
+    if !testkit::device_present("sparse_decode score-ordered bench") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let (kv_heads, g, d, cells, row) = (2usize, 8usize, 128usize, 4_096usize, 2_048usize);
+    let n_head = kv_heads * g;
+    let mut rng = Rng::new(0x3020_b34c_0000_0004);
+    let q_host: Vec<f32> = (0..n_head * d)
+        .map(|_| (rng.unit() * 2.0 - 1.0) as f32)
+        .collect();
+    let k_codes_host: Vec<u8> = (0..kv_heads * cells * d)
+        .map(|_| (rng.next_u64() & 0x7f) as u8)
+        .collect();
+    let k_scales_host: Vec<u8> = (0..kv_heads * cells * (d / 32))
+        .flat_map(|_| f16_bits(0.05).to_ne_bytes())
+        .collect();
+    let v_codes_host = k_codes_host.clone();
+    let v_scales_host = k_scales_host.clone();
+    let idx_host: Vec<u8> = (0..kv_heads)
+        .flat_map(|_| (0..row as u32).flat_map(|j| j.to_ne_bytes()))
+        .collect();
+    let cnt_host: Vec<u8> = (0..kv_heads)
+        .flat_map(|_| (row as u32).to_ne_bytes())
+        .collect();
+
+    let shape = SparseDecodeShape {
+        n_kv_head: kv_heads,
+        n_head,
+        head_dim: d,
+        cells,
+        row,
+        scale: SCALE,
+    };
+    let q = testkit::upload_f32(&ctx, &q_host);
+    let k_codes = testkit::upload_bytes(&ctx, &k_codes_host);
+    let k_scales = testkit::upload_bytes(&ctx, &k_scales_host);
+    let v_codes = testkit::upload_bytes(&ctx, &v_codes_host);
+    let v_scales = testkit::upload_bytes(&ctx, &v_scales_host);
+    let indices = testkit::upload_bytes(&ctx, &idx_host);
+    let counts = testkit::upload_bytes(&ctx, &cnt_host);
+    let out = testkit::upload_filled(&ctx, 0, shape.q_out_bytes());
+    let status = ctx.upload(&0u32.to_ne_bytes()).expect("status");
+    let make_data = || SparseDecodeData {
+        q: q.range(0, shape.q_out_bytes()).unwrap(),
+        k_codes: k_codes.range(0, shape.code_bytes()).unwrap(),
+        k_scales: k_scales.range(0, shape.scale_bytes()).unwrap(),
+        v_codes: v_codes.range(0, shape.code_bytes()).unwrap(),
+        v_scales: v_scales.range(0, shape.scale_bytes()).unwrap(),
+        indices: indices.range(0, shape.index_bytes()).unwrap(),
+        counts: counts.range(0, shape.count_bytes()).unwrap(),
+        out: out.range(0, shape.q_out_bytes()).unwrap(),
+        proj: None,
+        status: status.range(0, 4).unwrap(),
+    };
+    let warmup = 20usize;
+    let iters = 200usize;
+    for _ in 0..warmup {
+        ctx.sparse_decode(&stream, shape, make_data()).unwrap();
+    }
+    stream.synchronize().unwrap();
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        ctx.sparse_decode(&stream, shape, make_data()).unwrap();
+    }
+    stream.synchronize().unwrap();
+    let std_ms = t0.elapsed().as_secs_f64() * 1_000.0 / iters as f64;
+
+    for _ in 0..warmup {
+        ctx.sparse_decode_score_ordered(&stream, shape, make_data())
+            .unwrap();
+    }
+    stream.synchronize().unwrap();
+    let t1 = std::time::Instant::now();
+    for _ in 0..iters {
+        ctx.sparse_decode_score_ordered(&stream, shape, make_data())
+            .unwrap();
+    }
+    stream.synchronize().unwrap();
+    let ord_ms = t1.elapsed().as_secs_f64() * 1_000.0 / iters as f64;
+    eprintln!(
+        "sparse_decode_bench kv={kv_heads} g={g} d={d} row={row}: standard={std_ms:.4} ms score_ordered={ord_ms:.4} ms ratio={:.3}x",
+        std_ms / ord_ms.max(1e-9)
+    );
 }
