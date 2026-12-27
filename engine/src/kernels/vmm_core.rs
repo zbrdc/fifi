@@ -1737,13 +1737,11 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         self.unmap_chunk_list(&indices, cancelled)
     }
 
-    /// Two-phase transactional unmap and release for a distinct list of `chunk_indices` (used by
-    /// both contiguous `BlockMajorSlab` and strided `HeadMajorFixedVaStride` contraction).
-    pub(crate) fn unmap_chunk_list(
-        &mut self,
+    fn validate_unmap_chunk_list(
+        &self,
         chunk_indices: &[usize],
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<u64, EngError> {
+    ) -> Result<(), EngError> {
         if self.driver.is_terminal() {
             return Err(EngError::Backend {
                 operation: "cuda vmm unmap",
@@ -1792,11 +1790,15 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
                 )));
             }
         }
+        Ok(())
+    }
 
-        let exclusion = self.gate.begin_exclusion()?;
-        exclusion.verify_drained_and_wait_fences(&self.driver)?;
-
-        // Phase A: reversible unmap (handles and physical commitments RETAINED).
+    // Phase A: reversible unmap (handles and physical commitments RETAINED).
+    fn unmap_phase_a(
+        &mut self,
+        chunk_indices: &[usize],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<usize>, EngError> {
         let mut unmapped: Vec<usize> = Vec::with_capacity(chunk_indices.len());
         for &idx in chunk_indices {
             if cancelled() {
@@ -1817,14 +1819,7 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
                     .set_access_rw(chunk_va, self.chunk_bytes)
                     .is_err()
                 {
-                    let chunk = &mut self.chunks[idx];
-                    if let Some(tok) = chunk.physical_token.as_ref() {
-                        self.hooks
-                            .mark_quarantined(tok, "unmap_fail_restore_access_failed");
-                    }
-                    chunk.state = VmmChunkState::Quarantined;
-                    chunk.quarantine_reason = Some("unmap_fail_restore_access_failed");
-                    self.quarantine_events += 1;
+                    self.quarantine_chunk(idx, "unmap_fail_restore_access_failed");
                     self.gate.mark_poisoned();
                 }
                 let rb = self.rollback_phase_a_unmap(&unmapped);
@@ -1836,57 +1831,64 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
             chunk.state = VmmChunkState::UnmappingReversible;
             unmapped.push(idx);
         }
-
         // Final cancellation gate before entering irreversible Phase B physical release.
         if cancelled() {
             let rb = self.rollback_phase_a_unmap(&unmapped);
             return Err(rb.unwrap_or_else(vmm_cancelled_error));
         }
+        Ok(unmapped)
+    }
 
-        // Phase B: logical contraction commit & irreversible physical release.
+    // Phase B: logical contraction commit & irreversible physical release.
+    fn release_phase_b(&mut self, unmapped: Vec<usize>) -> Result<(), EngError> {
         let mut release_err: Option<EngError> = None;
         for idx in unmapped {
-            let chunk = &mut self.chunks[idx];
-            if chunk.mapping_count > 0 || chunk.external_ref_count > 0 {
+            let (mapping_count, external_ref_count, has_handle) = {
+                let chunk = &self.chunks[idx];
+                (
+                    chunk.mapping_count,
+                    chunk.external_ref_count,
+                    chunk.handle.is_some(),
+                )
+            };
+            if mapping_count > 0 || external_ref_count > 0 {
+                let chunk = &mut self.chunks[idx];
                 // Retain handle and physical commitment until ALL mappings and references clear.
                 chunk.state = VmmChunkState::AllocatedUnmapped;
                 chunk.occupied_bytes = 0;
                 continue;
             }
-            let Some(handle) = chunk.handle else {
-                chunk.state = VmmChunkState::Unallocated;
+            if !has_handle {
+                self.chunks[idx].state = VmmChunkState::Unallocated;
                 continue;
-            };
-            match self.driver.release_physical(handle) {
-                Ok(()) => {
-                    if let Some(tok) = chunk.physical_token.take() {
-                        self.hooks.release_physical(tok);
-                    }
-                    chunk.handle = None;
-                    chunk.state = VmmChunkState::Unallocated;
-                    chunk.occupied_bytes = 0;
-                    chunk.tenant_epoch = 0;
-                    self.confirmed_releases += 1;
-                }
-                Err(err) => {
-                    if let Some(tok) = chunk.physical_token.as_ref() {
-                        self.hooks
-                            .mark_quarantined(tok, "phase_b_cuMemRelease_failed");
-                    }
-                    chunk.state = VmmChunkState::Quarantined;
-                    chunk.quarantine_reason = Some("phase_b_cuMemRelease_failed");
-                    self.quarantine_events += 1;
-                    self.gate.mark_poisoned();
-                    if release_err.is_none() {
-                        release_err = Some(err.into_eng_error("cuda vmm release"));
-                    }
+            }
+            if let Err(err) =
+                self.release_chunk_physical(idx, "phase_b_cuMemRelease_failed", "cuda vmm release")
+            {
+                self.gate.mark_poisoned();
+                if release_err.is_none() {
+                    release_err = Some(err);
                 }
             }
         }
-
         if let Some(err) = release_err {
             return Err(err);
         }
+        Ok(())
+    }
+
+    /// Two-phase transactional unmap and release for a distinct list of `chunk_indices` (used by
+    /// both contiguous `BlockMajorSlab` and strided `HeadMajorFixedVaStride` contraction).
+    pub(crate) fn unmap_chunk_list(
+        &mut self,
+        chunk_indices: &[usize],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, EngError> {
+        self.validate_unmap_chunk_list(chunk_indices, cancelled)?;
+        let exclusion = self.gate.begin_exclusion()?;
+        exclusion.verify_drained_and_wait_fences(&self.driver)?;
+        let unmapped = self.unmap_phase_a(chunk_indices, cancelled)?;
+        self.release_phase_b(unmapped)?;
         Ok(exclusion.new_generation())
     }
 
