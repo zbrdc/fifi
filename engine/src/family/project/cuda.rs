@@ -1918,6 +1918,144 @@ fn prepare_load<'w>(
     Ok(plan)
 }
 
+/// Validates and indexes per-tensor slice requests against `names` and `layout`.
+fn collect_slice_specs<'a, 's>(
+    names: &[&str],
+    slices: &'s [(&'a str, SliceSpec)],
+    layout: WeightLayout,
+) -> Result<HashMap<&'a str, &'s SliceSpec>, EngError> {
+    let mut slice_specs: HashMap<&'a str, &'s SliceSpec> = HashMap::with_capacity(slices.len());
+    for (name, spec) in slices {
+        if slice_specs.insert(*name, spec).is_some() {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} is sliced twice in one load"
+            )));
+        }
+        if !names.contains(name) {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} is sliced but not part of this load"
+            )));
+        }
+    }
+    if !slice_specs.is_empty() && layout != WeightLayout::Native {
+        return Err(EngError::Checkpoint(
+            "a sliced load needs the Native layout".into(),
+        ));
+    }
+    Ok(slice_specs)
+}
+
+/// Plans every tensor entry for a load, rejects unencoded BF16 matrices, and logs roles
+/// encoded to `Q8_0`.
+fn plan_load_tensors<'w>(
+    weights: &'w GgufWeights,
+    names: &[&str],
+    layout: WeightLayout,
+    tiled_overrides: &[String],
+    dense_set: &HashSet<&str>,
+    slice_specs: &HashMap<&str, &SliceSpec>,
+) -> Result<Vec<PlannedTensor<'w>>, EngError> {
+    let mut tensors = Vec::with_capacity(names.len());
+    for &name in names {
+        // A hybrid-overridden name plans (admission bytes, tile-row stacks) as tiles.
+        let tensor_layout = if tiled_overrides.iter().any(|o| o.as_str() == name) {
+            WeightLayout::Tiled
+        } else {
+            layout
+        };
+        let entry = plan_tensor_entry(
+            weights,
+            name,
+            tensor_layout,
+            dense_set,
+            slice_specs.get(name).copied(),
+        )?;
+        if entry.tensor.ggml_type() == GgufType::Bf16
+            && entry.tensor.dims().len() > 1
+            && !entry.encode
+        {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} is a BF16 matrix; a load takes it only as a dense projection \
+                 encoded to Q8_0"
+            )));
+        }
+        tensors.push(entry);
+    }
+    let encoded: Vec<&str> = tensors
+        .iter()
+        .filter(|t| t.encode)
+        .map(|t| t.tensor.name())
+        .collect();
+    if !encoded.is_empty() {
+        let mut roles: Vec<&str> = encoded.iter().map(|name| role_suffix(name)).collect();
+        roles.sort_unstable();
+        roles.dedup();
+        eprintln!(
+            "cuda load: {} dense tensors the file stores as F32/F16/BF16 are encoded to Q8_0 ({}); \
+             no half kernel serves these roles",
+            encoded.len(),
+            roles.join(", ")
+        );
+    }
+    Ok(tensors)
+}
+
+/// Refuses worker loads that require conversions, fusions, overrides, host backing, or
+/// non-native tensor layouts.
+fn validate_worker_load(
+    layout: WeightLayout,
+    host_expert_bytes: u64,
+    weights: &GgufWeights,
+    has_transforms: bool,
+    tensors: &[PlannedTensor<'_>],
+) -> Result<(), EngError> {
+    let invalid = || {
+        EngError::MemoryPlan(
+            "worker requires unfused device-native weights without conversion or shared host backing"
+                .into(),
+        )
+    };
+    if layout != WeightLayout::Native
+        || host_expert_bytes != 0
+        || weights.host_backing_logical_id().is_some()
+        || has_transforms
+        || tensors.is_empty()
+    {
+        return Err(invalid());
+    }
+    for t in tensors {
+        let ty = t.tensor.ggml_type();
+        if t.encode
+            || t.tensor.is_small_half_vector()
+            || !(ty.has_native_kernel() || matches!(ty, GgufType::F32 | GgufType::F16))
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+/// Admits host-mapped expert bytes on discrete devices and refuses unified-memory integrated
+/// devices where host DRAM is shared with the GPU.
+fn admit_cuda_mapped_experts(integrated: bool, host_bytes: u64) -> Result<(), EngError> {
+    if host_bytes == 0 {
+        return Ok(());
+    }
+    if integrated {
+        return Err(EngError::MemoryPlan(format!(
+            "cuda mapped experts: integrated unified-memory device shares host DRAM and cannot place {host_bytes} bytes in host memory"
+        )));
+    }
+    let available =
+        crate::family::mem::HostFacts::read("cuda mapped experts", "cuda mapped experts")?
+            .unreserved_budget();
+    admit_mapped_experts(host_bytes, available)?;
+    eprintln!(
+        "cuda mapped experts: placing {host_bytes} bytes in host memory (unreserved host/cgroup bytes {available})"
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_load<'w>(
     integrated: bool,
@@ -1944,24 +2082,7 @@ fn plan_load<'w>(
     // did not name, a name sliced twice, or any slice on a non-native layout refuses
     // before planning: a sliced tensor has a different shape than its file record,
     // and only the native readers take shapes from the weight itself.
-    let mut slice_specs: HashMap<&str, &SliceSpec> = HashMap::with_capacity(slices.len());
-    for (name, spec) in slices {
-        if slice_specs.insert(name, spec).is_some() {
-            return Err(EngError::Checkpoint(format!(
-                "tensor {name} is sliced twice in one load"
-            )));
-        }
-        if !names.contains(name) {
-            return Err(EngError::Checkpoint(format!(
-                "tensor {name} is sliced but not part of this load"
-            )));
-        }
-    }
-    if !slice_specs.is_empty() && layout != WeightLayout::Native {
-        return Err(EngError::Checkpoint(
-            "a sliced load needs the Native layout".into(),
-        ));
-    }
+    let slice_specs = collect_slice_specs(names, slices, layout)?;
     // The fused GDN input projections (default OFF): the four siblings keep their admission
     // bytes (the fused matrix is the same bytes) but upload as ONE tensor under the qkv
     // name, and the sibling index entries vanish. The skipped siblings also COMPACT the
@@ -2003,50 +2124,14 @@ fn plan_load<'w>(
             index.insert(name.to_owned(), index.len());
         }
     }
-    let mut tensors = names
-        .iter()
-        .map(|name| {
-            // A hybrid-overridden name plans (admission bytes, tile-row stacks) as tiles.
-            let tensor_layout = if tiled_overrides.iter().any(|o| o == name) {
-                WeightLayout::Tiled
-            } else {
-                layout
-            };
-            let entry = plan_tensor_entry(
-                weights,
-                name,
-                tensor_layout,
-                &dense_set,
-                slice_specs.get(name).copied(),
-            )?;
-            if entry.tensor.ggml_type() == GgufType::Bf16
-                && entry.tensor.dims().len() > 1
-                && !entry.encode
-            {
-                return Err(EngError::Checkpoint(format!(
-                    "tensor {name} is a BF16 matrix; a load takes it only as a dense projection \
-                     encoded to Q8_0"
-                )));
-            }
-            Ok(entry)
-        })
-        .collect::<Result<Vec<PlannedTensor<'_>>, EngError>>()?;
-    let encoded: Vec<&str> = tensors
-        .iter()
-        .filter(|t| t.encode)
-        .map(|t| t.tensor.name())
-        .collect();
-    if !encoded.is_empty() {
-        let mut roles: Vec<&str> = encoded.iter().map(|name| role_suffix(name)).collect();
-        roles.sort_unstable();
-        roles.dedup();
-        eprintln!(
-            "cuda load: {} dense tensors the file stores as F32/F16/BF16 are encoded to Q8_0 ({}); \
-             no half kernel serves these roles",
-            encoded.len(),
-            roles.join(", ")
-        );
-    }
+    let mut tensors = plan_load_tensors(
+        weights,
+        names,
+        layout,
+        &tiled_overrides,
+        &dense_set,
+        &slice_specs,
+    )?;
     let candidates: Vec<_> = tensors
         .iter()
         .map(|t| {
@@ -2058,41 +2143,20 @@ fn plan_load<'w>(
             (eligible, t.bytes)
         })
         .collect();
-    if worker
-        && (layout != WeightLayout::Native
-            || host_expert_bytes != 0
-            || weights.host_backing_logical_id().is_some()
-            || !fused.is_empty()
-            || !gated.is_empty()
-            || !tiled_overrides.is_empty()
-            || tensors.is_empty()
-            || tensors.iter().any(|t| {
-                let ty = t.tensor.ggml_type();
-                t.encode
-                    || t.tensor.is_small_half_vector()
-                    || !(ty.has_native_kernel() || matches!(ty, GgufType::F32 | GgufType::F16))
-            }))
-    {
-        return Err(EngError::MemoryPlan("worker requires unfused device-native weights without conversion or shared host backing".into()));
+    if worker {
+        validate_worker_load(
+            layout,
+            host_expert_bytes,
+            weights,
+            !fused.is_empty() || !gated.is_empty() || !tiled_overrides.is_empty(),
+            &tensors,
+        )?;
     }
     let (mapped, host_bytes) = select_host_experts(&candidates, host_expert_bytes)?;
     for (tensor, mapped) in tensors.iter_mut().zip(mapped) {
         tensor.mapped = mapped;
     }
-    if host_bytes != 0 {
-        if integrated {
-            return Err(EngError::MemoryPlan(format!(
-                "cuda mapped experts: integrated unified-memory device shares host DRAM and cannot place {host_bytes} bytes in host memory"
-            )));
-        }
-        let available =
-            crate::family::mem::HostFacts::read("cuda mapped experts", "cuda mapped experts")?
-                .unreserved_budget();
-        admit_mapped_experts(host_bytes, available)?;
-        eprintln!(
-            "cuda mapped experts: placing {host_bytes} bytes in host memory (unreserved host/cgroup bytes {available})"
-        );
-    }
+    admit_cuda_mapped_experts(integrated, host_bytes)?;
     let policy = LoadPolicy::for_device(integrated);
     let drop_file = policy.drop_file(weights.file(), options.drop_page_cache);
     Ok(LoadPlan {
