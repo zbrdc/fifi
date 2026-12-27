@@ -577,7 +577,7 @@ impl F32MambaMirror {
             crate::family::mem::resource_ledger::ResourceOwnerId,
         )>,
     ) -> Result<Self, EngError> {
-        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+        use crate::family::mem::resource_ledger::{LedgerReservation, ResourceCategory};
         let mut total_bytes = 0u64;
         for &d in dims {
             let layer_bytes = d.mirror_bytes()?;
@@ -585,31 +585,15 @@ impl F32MambaMirror {
                 EngError::BadRequest("step mamba: mirror total VRAM byte overflow".into())
             })?;
         }
-        let reservation = match (total_bytes > 0, ledger) {
-            (true, Some((ledger, owner))) => Some(
-                // Pass DiscreteDevice directly so unified ledgers enforce accelerator_budget_bytes.
-                ledger
-                    .try_reserve(
-                        owner,
-                        PhysicalMemoryDomain::DiscreteDevice,
-                        ResourceCategory::RecurrentState,
-                        total_bytes,
-                    )
-                    .map_err(|e| {
-                        EngError::BadRequest(format!(
-                            "step mamba: mirror VRAM ledger reserve failed ({total_bytes} B): {e}"
-                        ))
-                    })?,
-            ),
-            _ => None,
-        };
+        let reservation =
+            try_reserve_mamba_device(ledger, ResourceCategory::RecurrentState, total_bytes)?;
         let mut active = Vec::with_capacity(dims.len());
         let mut next = Vec::with_capacity(dims.len());
         for &d in dims {
             active.push(runner.alloc_device_layer(ctx, d)?);
             next.push(runner.alloc_device_layer(ctx, d)?);
         }
-        let ledger_hold = reservation.map(|res| res.commit());
+        let ledger_hold = reservation.map(LedgerReservation::commit);
         Ok(Self {
             active,
             next,
@@ -632,17 +616,14 @@ impl F32MambaMirror {
         ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
         owner: crate::family::mem::resource_ledger::ResourceOwnerId,
     ) {
-        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
-        if self.ledger_hold.is_some() || self.total_bytes == 0 {
-            return;
-        }
-        // Pass DiscreteDevice directly so unified ledgers track unified_accel_committed_bytes.
-        self.ledger_hold = Some(ledger.adopt_preallocated(
+        use crate::family::mem::resource_ledger::ResourceCategory;
+        adopt_mamba_hold(
+            ledger,
             owner,
-            PhysicalMemoryDomain::DiscreteDevice,
             ResourceCategory::RecurrentState,
             self.total_bytes,
-        ));
+            &mut self.ledger_hold,
+        );
     }
 
     pub(crate) fn matches_dims(&self, dims: &[MambaDims]) -> bool {
@@ -706,6 +687,13 @@ pub(crate) struct F32MambaWeights<'a> {
 }
 
 #[cfg(feature = "native-cuda")]
+struct TrackedDeviceBuf {
+    buf: DeviceBuffer,
+    bytes: u64,
+    ledger_hold: Option<crate::family::mem::resource_ledger::CommittedAllocation>,
+}
+
+#[cfg(feature = "native-cuda")]
 struct SmallMambaWeights {
     dims: MambaDims,
     conv_weight: DeviceBuffer,
@@ -714,18 +702,83 @@ struct SmallMambaWeights {
     a_log: DeviceBuffer,
     d: DeviceBuffer,
     norm: DeviceBuffer,
+    bytes: u64,
+    ledger_hold: Option<crate::family::mem::resource_ledger::CommittedAllocation>,
+}
+
+#[cfg(feature = "native-cuda")]
+fn try_reserve_mamba_device(
+    ledger: Option<(
+        &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        crate::family::mem::resource_ledger::ResourceOwnerId,
+    )>,
+    category: crate::family::mem::resource_ledger::ResourceCategory,
+    bytes: u64,
+) -> Result<Option<crate::family::mem::resource_ledger::LedgerReservation>, EngError> {
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
+    if bytes == 0 {
+        return Ok(None);
+    }
+    let Some((ledger, owner)) = ledger else {
+        return Ok(None);
+    };
+    // Pass DiscreteDevice directly so unified ledgers enforce accelerator_budget_bytes.
+    ledger
+        .try_reserve(owner, PhysicalMemoryDomain::DiscreteDevice, category, bytes)
+        .map(Some)
+        .map_err(|e| {
+            EngError::BadRequest(format!(
+                "step mamba: device VRAM ledger reserve failed ({bytes} B): {e}"
+            ))
+        })
+}
+
+#[cfg(feature = "native-cuda")]
+fn adopt_mamba_hold(
+    ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    owner: crate::family::mem::resource_ledger::ResourceOwnerId,
+    category: crate::family::mem::resource_ledger::ResourceCategory,
+    bytes: u64,
+    hold: &mut Option<crate::family::mem::resource_ledger::CommittedAllocation>,
+) {
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
+    if hold.is_none() && bytes > 0 {
+        *hold = Some(ledger.adopt_preallocated(
+            owner,
+            PhysicalMemoryDomain::DiscreteDevice,
+            category,
+            bytes,
+        ));
+    }
 }
 
 #[cfg(feature = "native-cuda")]
 fn ensure_dev_buf<'a>(
-    slot: &'a mut Option<DeviceBuffer>,
+    slot: &'a mut Option<TrackedDeviceBuf>,
     ctx: &crate::kernels::cuda::CudaContext,
     bytes: usize,
+    ledger: Option<(
+        &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        crate::family::mem::resource_ledger::ResourceOwnerId,
+    )>,
 ) -> Result<&'a DeviceBuffer, EngError> {
-    if slot.as_ref().is_none_or(|buf| buf.bytes() < bytes) {
-        *slot = Some(ctx.allocate(bytes)?);
+    use crate::family::mem::resource_ledger::{LedgerReservation, ResourceCategory};
+    if slot.as_ref().is_none_or(|t| t.buf.bytes() < bytes) {
+        // Drop any previous allocation and release its credits before reserving replacement bytes.
+        *slot = None;
+        let bytes_u64 = u64::try_from(bytes).map_err(|_| {
+            EngError::BadRequest("step mamba: scratch buffer byte size overflow".into())
+        })?;
+        let reservation =
+            try_reserve_mamba_device(ledger, ResourceCategory::ExecutionWorkspace, bytes_u64)?;
+        let buf = ctx.allocate(bytes)?;
+        *slot = Some(TrackedDeviceBuf {
+            buf,
+            bytes: bytes_u64,
+            ledger_hold: reservation.map(LedgerReservation::commit),
+        });
     }
-    Ok(slot.as_ref().expect("device buffer allocated"))
+    Ok(&slot.as_ref().expect("device buffer allocated").buf)
 }
 
 #[cfg(feature = "native-cuda")]
@@ -899,16 +952,20 @@ fn launch_step_with_flag(
 pub(crate) struct F32MambaDeviceStep {
     stream: crate::kernels::cuda::DeviceStream,
     small_weights: std::collections::HashMap<String, SmallMambaWeights>,
-    conv_state: Option<DeviceBuffer>,
-    ssm_state: Option<DeviceBuffer>,
-    proj: Option<DeviceBuffer>,
-    conv_out: Option<DeviceBuffer>,
-    scan: Option<DeviceBuffer>,
-    normed: Option<DeviceBuffer>,
-    norm_in: Option<DeviceBuffer>,
+    conv_state: Option<TrackedDeviceBuf>,
+    ssm_state: Option<TrackedDeviceBuf>,
+    proj: Option<TrackedDeviceBuf>,
+    conv_out: Option<TrackedDeviceBuf>,
+    scan: Option<TrackedDeviceBuf>,
+    normed: Option<TrackedDeviceBuf>,
+    norm_in: Option<TrackedDeviceBuf>,
     /// Contiguous `[out (hidden*4) | in_flag (4) | out_flag (4) | step_nf (4)]` for 1-sync D2H.
-    out_pack: Option<DeviceBuffer>,
-    nonfinite: DeviceBuffer,
+    out_pack: Option<TrackedDeviceBuf>,
+    nonfinite: TrackedDeviceBuf,
+    ledger: Option<(
+        std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        crate::family::mem::resource_ledger::ResourceOwnerId,
+    )>,
     proj_host_bytes: Vec<u8>,
     norm_host_bytes: Vec<u8>,
     out_pack_host_bytes: Vec<u8>,
@@ -917,7 +974,22 @@ pub(crate) struct F32MambaDeviceStep {
 #[cfg(feature = "native-cuda")]
 impl F32MambaDeviceStep {
     pub(crate) fn new(ctx: &crate::kernels::cuda::CudaContext) -> Result<Self, EngError> {
+        Self::new_with_ledger(ctx, None)
+    }
+
+    pub(crate) fn new_with_ledger(
+        ctx: &crate::kernels::cuda::CudaContext,
+        ledger: Option<(
+            &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+            crate::family::mem::resource_ledger::ResourceOwnerId,
+        )>,
+    ) -> Result<Self, EngError> {
+        use crate::family::mem::resource_ledger::{LedgerReservation, ResourceCategory};
         let stream = ctx.stream()?;
+        let nf_bytes = u64::try_from(F32)
+            .map_err(|_| EngError::BadRequest("step mamba: flag byte size overflow".into()))?;
+        let reservation =
+            try_reserve_mamba_device(ledger, ResourceCategory::ExecutionWorkspace, nf_bytes)?;
         let nonfinite = ctx.allocate(F32)?;
         Ok(Self {
             stream,
@@ -930,11 +1002,69 @@ impl F32MambaDeviceStep {
             normed: None,
             norm_in: None,
             out_pack: None,
-            nonfinite,
+            nonfinite: TrackedDeviceBuf {
+                buf: nonfinite,
+                bytes: nf_bytes,
+                ledger_hold: reservation.map(LedgerReservation::commit),
+            },
+            ledger: ledger.map(|(l, o)| (std::sync::Arc::clone(l), o)),
             proj_host_bytes: Vec::new(),
             norm_host_bytes: Vec::new(),
             out_pack_host_bytes: Vec::new(),
         })
+    }
+
+    /// Binds this runner to `ledger` under `owner` and adopts existing weights and scratch.
+    pub(crate) fn bind_resource_ledger(
+        &mut self,
+        ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        owner: crate::family::mem::resource_ledger::ResourceOwnerId,
+    ) {
+        use crate::family::mem::resource_ledger::ResourceCategory;
+        if let Some((existing, existing_owner)) = &self.ledger {
+            assert!(
+                std::sync::Arc::ptr_eq(existing, ledger) && *existing_owner == owner,
+                "F32MambaDeviceStep already bound to a different ResourceLedger or owner"
+            );
+            return;
+        }
+        self.ledger = Some((std::sync::Arc::clone(ledger), owner));
+        adopt_mamba_hold(
+            ledger,
+            owner,
+            ResourceCategory::ExecutionWorkspace,
+            self.nonfinite.bytes,
+            &mut self.nonfinite.ledger_hold,
+        );
+        for slot in [
+            &mut self.conv_state,
+            &mut self.ssm_state,
+            &mut self.proj,
+            &mut self.conv_out,
+            &mut self.scan,
+            &mut self.normed,
+            &mut self.norm_in,
+            &mut self.out_pack,
+        ] {
+            if let Some(tracked) = slot.as_mut() {
+                adopt_mamba_hold(
+                    ledger,
+                    owner,
+                    ResourceCategory::ExecutionWorkspace,
+                    tracked.bytes,
+                    &mut tracked.ledger_hold,
+                );
+            }
+        }
+        for weights in self.small_weights.values_mut() {
+            adopt_mamba_hold(
+                ledger,
+                owner,
+                ResourceCategory::DenseWeights,
+                weights.bytes,
+                &mut weights.ledger_hold,
+            );
+        }
     }
 
     /// Uploads small F32 weights once per `layer_key`.
@@ -982,6 +1112,21 @@ impl F32MambaDeviceStep {
             }
             return Ok(());
         }
+        let head_total = head_b
+            .checked_mul(3)
+            .ok_or_else(|| EngError::BadRequest("step mamba: weight byte size overflow".into()))?;
+        let total_usize = ring_b
+            .checked_add(conv_b)
+            .and_then(|n| n.checked_add(head_total))
+            .and_then(|n| n.checked_add(inner_b))
+            .ok_or_else(|| EngError::BadRequest("step mamba: weight byte size overflow".into()))?;
+        let total_bytes = u64::try_from(total_usize)
+            .map_err(|_| EngError::BadRequest("step mamba: weight byte size overflow".into()))?;
+        let reservation = try_reserve_mamba_device(
+            self.ledger.as_ref().map(|(l, o)| (l, *o)),
+            crate::family::mem::resource_ledger::ResourceCategory::DenseWeights,
+            total_bytes,
+        )?;
         self.small_weights.insert(
             layer_key.to_owned(),
             SmallMambaWeights {
@@ -992,13 +1137,16 @@ impl F32MambaDeviceStep {
                 a_log: ctx.upload(w.a_log)?,
                 d: ctx.upload(w.d)?,
                 norm: ctx.upload(w.norm)?,
+                bytes: total_bytes,
+                ledger_hold: reservation
+                    .map(crate::family::mem::resource_ledger::LedgerReservation::commit),
             },
         );
         Ok(())
     }
 
     pub(crate) fn clear_nonfinite(&self) -> Result<(), EngError> {
-        self.nonfinite.zero_at(&self.stream, 0, F32)
+        self.nonfinite.buf.zero_at(&self.stream, 0, F32)
     }
 
     /// Launch-only Mamba-2 decode step over device-resident buffers (zero host transfers).
@@ -1025,7 +1173,7 @@ impl F32MambaDeviceStep {
             ctx,
             &self.stream,
             weights,
-            &self.nonfinite,
+            &self.nonfinite.buf,
             layer_key,
             dims,
             conv_state,
@@ -1159,14 +1307,15 @@ impl F32MambaDeviceStep {
         for v in proj_row {
             self.proj_host_bytes.extend_from_slice(&v.to_le_bytes());
         }
-        let _ = ensure_dev_buf(&mut self.proj, ctx, proj_b)?;
-        let _ = ensure_dev_buf(&mut self.conv_out, ctx, conv_out_b)?;
-        let _ = ensure_dev_buf(&mut self.scan, ctx, inner_b)?;
-        let _ = ensure_dev_buf(&mut self.normed, ctx, inner_b)?;
-        let proj_buf = self.proj.as_ref().expect("proj allocated");
-        let conv_out_buf = self.conv_out.as_ref().expect("conv_out allocated");
-        let scan_buf = self.scan.as_ref().expect("scan allocated");
-        let normed_buf = self.normed.as_ref().expect("normed allocated");
+        let ledger_ref = self.ledger.as_ref().map(|(l, o)| (l, *o));
+        let _ = ensure_dev_buf(&mut self.proj, ctx, proj_b, ledger_ref)?;
+        let _ = ensure_dev_buf(&mut self.conv_out, ctx, conv_out_b, ledger_ref)?;
+        let _ = ensure_dev_buf(&mut self.scan, ctx, inner_b, ledger_ref)?;
+        let _ = ensure_dev_buf(&mut self.normed, ctx, inner_b, ledger_ref)?;
+        let proj_buf = &self.proj.as_ref().expect("proj allocated").buf;
+        let conv_out_buf = &self.conv_out.as_ref().expect("conv_out allocated").buf;
+        let scan_buf = &self.scan.as_ref().expect("scan allocated").buf;
+        let normed_buf = &self.normed.as_ref().expect("normed allocated").buf;
         let dev_weights = self.small_weights.get(layer_key).ok_or_else(|| {
             EngError::BadRequest(format!("step mamba: weights not uploaded for {layer_key}"))
         })?;
@@ -1176,7 +1325,7 @@ impl F32MambaDeviceStep {
             ctx,
             &self.stream,
             dev_weights,
-            &self.nonfinite,
+            &self.nonfinite.buf,
             layer_key,
             dims,
             conv_buf.range(0, conv_b)?,
@@ -1187,7 +1336,7 @@ impl F32MambaDeviceStep {
             normed_buf.range(0, inner_b)?,
         )?;
         let mut nf_bytes = [0u8; F32];
-        self.nonfinite.read_at(&self.stream, 0, &mut nf_bytes)?;
+        self.nonfinite.buf.read_at(&self.stream, 0, &mut nf_bytes)?;
         if u32::from_ne_bytes(nf_bytes) != 0 {
             return Err(EngError::BadRequest(
                 "step mamba: non-finite value produced on device".into(),
@@ -1281,18 +1430,19 @@ impl F32MambaDeviceStep {
         for v in norm_row {
             self.norm_host_bytes.extend_from_slice(&v.to_le_bytes());
         }
-        let _ = ensure_dev_buf(&mut self.norm_in, ctx, hidden_b)?;
-        let _ = ensure_dev_buf(&mut self.proj, ctx, proj_b)?;
-        let _ = ensure_dev_buf(&mut self.conv_out, ctx, conv_out_b)?;
-        let _ = ensure_dev_buf(&mut self.scan, ctx, inner_b)?;
-        let _ = ensure_dev_buf(&mut self.normed, ctx, inner_b)?;
-        let _ = ensure_dev_buf(&mut self.out_pack, ctx, pack_b)?;
-        let norm_in_buf = self.norm_in.as_ref().expect("norm_in allocated");
-        let proj_buf = self.proj.as_ref().expect("proj allocated");
-        let conv_out_buf = self.conv_out.as_ref().expect("conv_out allocated");
-        let scan_buf = self.scan.as_ref().expect("scan allocated");
-        let normed_buf = self.normed.as_ref().expect("normed allocated");
-        let pack_buf = self.out_pack.as_ref().expect("out_pack allocated");
+        let ledger_ref = self.ledger.as_ref().map(|(l, o)| (l, *o));
+        let _ = ensure_dev_buf(&mut self.norm_in, ctx, hidden_b, ledger_ref)?;
+        let _ = ensure_dev_buf(&mut self.proj, ctx, proj_b, ledger_ref)?;
+        let _ = ensure_dev_buf(&mut self.conv_out, ctx, conv_out_b, ledger_ref)?;
+        let _ = ensure_dev_buf(&mut self.scan, ctx, inner_b, ledger_ref)?;
+        let _ = ensure_dev_buf(&mut self.normed, ctx, inner_b, ledger_ref)?;
+        let _ = ensure_dev_buf(&mut self.out_pack, ctx, pack_b, ledger_ref)?;
+        let norm_in_buf = &self.norm_in.as_ref().expect("norm_in allocated").buf;
+        let proj_buf = &self.proj.as_ref().expect("proj allocated").buf;
+        let conv_out_buf = &self.conv_out.as_ref().expect("conv_out allocated").buf;
+        let scan_buf = &self.scan.as_ref().expect("scan allocated").buf;
+        let normed_buf = &self.normed.as_ref().expect("normed allocated").buf;
+        let pack_buf = &self.out_pack.as_ref().expect("out_pack allocated").buf;
         let dev_weights = self.small_weights.get(layer_key).ok_or_else(|| {
             EngError::BadRequest(format!("step mamba: weights not uploaded for {layer_key}"))
         })?;
@@ -1441,20 +1591,33 @@ impl F32MambaDeviceStep {
                 "step mamba: input length mismatch for {layer_key}"
             )));
         }
-        let _ = ensure_dev_buf(&mut self.conv_state, ctx, conv_b)?;
-        let _ = ensure_dev_buf(&mut self.ssm_state, ctx, ssm_b)?;
+        let ledger_ref = self.ledger.as_ref().map(|(l, o)| (l, *o));
+        let _ = ensure_dev_buf(&mut self.conv_state, ctx, conv_b, ledger_ref)?;
+        let _ = ensure_dev_buf(&mut self.ssm_state, ctx, ssm_b, ledger_ref)?;
         let conv_buf = self.conv_state.take().expect("conv allocated");
         let ssm_buf = self.ssm_state.take().expect("ssm allocated");
         let res = (|| -> Result<F32MambaStepOut, EngError> {
-            conv_buf.write_at_enqueue(&self.stream, 0, conv_state_bytes)?;
-            ssm_buf.write_at_enqueue(&self.stream, 0, ssm_state_bytes)?;
+            conv_buf
+                .buf
+                .write_at_enqueue(&self.stream, 0, conv_state_bytes)?;
+            ssm_buf
+                .buf
+                .write_at_enqueue(&self.stream, 0, ssm_state_bytes)?;
             let normed = self.run_step_on_buffers(
-                ctx, layer_key, dims, weights, proj_row, &conv_buf, &ssm_buf, conv_b, ssm_b,
+                ctx,
+                layer_key,
+                dims,
+                weights,
+                proj_row,
+                &conv_buf.buf,
+                &ssm_buf.buf,
+                conv_b,
+                ssm_b,
             )?;
             let mut next_conv = vec![0u8; conv_b];
             let mut next_ssm = vec![0u8; ssm_b];
-            conv_buf.read_at(&self.stream, 0, &mut next_conv)?;
-            ssm_buf.read_at(&self.stream, 0, &mut next_ssm)?;
+            conv_buf.buf.read_at(&self.stream, 0, &mut next_conv)?;
+            ssm_buf.buf.read_at(&self.stream, 0, &mut next_ssm)?;
             check_f32_bytes_finite(&next_conv, "next conv state")?;
             check_f32_bytes_finite(&next_ssm, "next ssm state")?;
             Ok((normed, next_conv, next_ssm))
@@ -1970,12 +2133,12 @@ mod tests {
         let proj_b_len = dims.proj_dim() * F32;
         let conv_out_len = dims.conv_dim() * F32;
         let inner_len = dims.inner_size() * F32;
-        let conv_dev = runner.conv_state.as_ref().unwrap();
-        let ssm_dev = runner.ssm_state.as_ref().unwrap();
-        let proj_dev = runner.proj.as_ref().unwrap();
-        let conv_out_dev = runner.conv_out.as_ref().unwrap();
-        let scan_dev = runner.scan.as_ref().unwrap();
-        let normed_dev = runner.normed.as_ref().unwrap();
+        let conv_dev = &runner.conv_state.as_ref().unwrap().buf;
+        let ssm_dev = &runner.ssm_state.as_ref().unwrap().buf;
+        let proj_dev = &runner.proj.as_ref().unwrap().buf;
+        let conv_out_dev = &runner.conv_out.as_ref().unwrap().buf;
+        let scan_dev = &runner.scan.as_ref().unwrap().buf;
+        let normed_dev = &runner.normed.as_ref().unwrap().buf;
         let t_dev = std::time::Instant::now();
         runner.clear_nonfinite().unwrap();
         for _ in 0..iters {
@@ -2495,6 +2658,174 @@ mod tests {
             Err(EngError::BadRequest(_))
         ));
         assert_eq!(uma_tight.snapshot().unified_accel_committed_bytes, 0);
+        ctx.ensure_usable().expect("CUDA context remains usable");
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[test]
+    fn f32_mamba_device_step_ledger_reserves_adopts_grows_and_releases() {
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+        };
+        if !crate::kernels::cuda::device_present(
+            "f32_mamba_device_step_ledger_reserves_adopts_grows_and_releases",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("CUDA context");
+        let dims_small = MambaDims {
+            num_heads: 2,
+            head_dim: 4,
+            state_size: 4,
+            n_groups: 1,
+            conv_kernel: 4,
+            eps: 1e-5,
+            time_step_min: 0.001,
+        };
+        let dims_big = MambaDims {
+            num_heads: 4,
+            head_dim: 4,
+            state_size: 4,
+            n_groups: 1,
+            conv_kernel: 4,
+            eps: 1e-5,
+            time_step_min: 0.001,
+        };
+        let make_weights = |d: MambaDims| {
+            let cw = vec![0u8; d.ring_floats() * F32];
+            let cb = vec![0u8; d.conv_dim() * F32];
+            let dt = vec![0u8; d.num_heads * F32];
+            let al = vec![0u8; d.num_heads * F32];
+            let dd = vec![0u8; d.num_heads * F32];
+            let nm = 1.0f32.to_le_bytes().repeat(d.inner_size());
+            let total = (cw.len() + cb.len() + dt.len() + al.len() + dd.len() + nm.len()) as u64;
+            (cw, cb, dt, al, dd, nm, total)
+        };
+        let backed = |ledger: &ResourceLedger, cat: ResourceCategory| {
+            let dom = ledger.slot_domain(PhysicalMemoryDomain::DiscreteDevice);
+            ledger.snapshot().category(dom, cat).backed_bytes
+        };
+        let (cw, cb, dt, al, dd, nm, w_small_bytes) = make_weights(dims_small);
+        let w_small = F32MambaWeights {
+            conv_weight: &cw,
+            conv_bias: &cb,
+            dt_bias: &dt,
+            a_log: &al,
+            d: &dd,
+            norm: &nm,
+        };
+        let scratch_bytes = |d: MambaDims| {
+            (F32 + d.ring_floats() * F32
+                + d.record_floats() * F32
+                + d.proj_dim() * F32
+                + d.conv_dim() * F32
+                + d.inner_size() * F32
+                + d.inner_size() * F32) as u64
+        };
+
+        // 1. Pre-bind reservations track nonfinite, weights, and scratch growth without double-count.
+        let ledger = std::sync::Arc::new(ResourceLedger::discrete(1 << 24, 0));
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "mamba_runner_test");
+        {
+            let mut runner = F32MambaDeviceStep::new_with_ledger(&ctx, Some((&ledger, owner)))
+                .expect("runner init");
+            assert_eq!(
+                backed(&ledger, ResourceCategory::ExecutionWorkspace),
+                F32 as u64
+            );
+            runner
+                .ensure_weights(&ctx, "l0", dims_small, w_small)
+                .expect("weights upload");
+            runner
+                .ensure_weights(&ctx, "l0", dims_small, w_small)
+                .expect("idempotent weights");
+            assert_eq!(
+                backed(&ledger, ResourceCategory::DenseWeights),
+                w_small_bytes
+            );
+
+            let proj_s = vec![0.0f32; dims_small.proj_dim()];
+            let conv_s = vec![0u8; dims_small.ring_floats() * F32];
+            let ssm_s = vec![0u8; dims_small.record_floats() * F32];
+            let _ = runner
+                .step_roundtrip(&ctx, "l0", dims_small, w_small, &proj_s, &conv_s, &ssm_s)
+                .expect("small roundtrip");
+            assert_eq!(
+                backed(&ledger, ResourceCategory::ExecutionWorkspace),
+                scratch_bytes(dims_small)
+            );
+
+            // Growing dims drops each smaller buffer hold before reserving its replacement.
+            let (cw2, cb2, dt2, al2, dd2, nm2, w_big_bytes) = make_weights(dims_big);
+            let w_big = F32MambaWeights {
+                conv_weight: &cw2,
+                conv_bias: &cb2,
+                dt_bias: &dt2,
+                a_log: &al2,
+                d: &dd2,
+                norm: &nm2,
+            };
+            let proj_b = vec![0.0f32; dims_big.proj_dim()];
+            let conv_b = vec![0u8; dims_big.ring_floats() * F32];
+            let ssm_b = vec![0u8; dims_big.record_floats() * F32];
+            let _ = runner
+                .step_roundtrip(&ctx, "l1", dims_big, w_big, &proj_b, &conv_b, &ssm_b)
+                .expect("big roundtrip");
+            assert_eq!(
+                backed(&ledger, ResourceCategory::DenseWeights),
+                w_small_bytes + w_big_bytes
+            );
+            assert_eq!(
+                backed(&ledger, ResourceCategory::ExecutionWorkspace),
+                scratch_bytes(dims_big)
+            );
+        }
+        assert_eq!(backed(&ledger, ResourceCategory::DenseWeights), 0);
+        assert_eq!(backed(&ledger, ResourceCategory::ExecutionWorkspace), 0);
+
+        // 2. Late bind adopts nonfinite, weights, and scratch idempotently and releases on Drop.
+        let late = std::sync::Arc::new(ResourceLedger::discrete(1 << 24, 0));
+        let late_owner = late.register_owner(ResourceOwnerKind::Engine, "mamba_runner_late");
+        {
+            let mut runner = F32MambaDeviceStep::new(&ctx).expect("unbound runner");
+            let proj_s = vec![0.0f32; dims_small.proj_dim()];
+            let conv_s = vec![0u8; dims_small.ring_floats() * F32];
+            let ssm_s = vec![0u8; dims_small.record_floats() * F32];
+            let _ = runner
+                .step_roundtrip(&ctx, "l0", dims_small, w_small, &proj_s, &conv_s, &ssm_s)
+                .expect("unbound roundtrip");
+            runner.bind_resource_ledger(&late, late_owner);
+            runner.bind_resource_ledger(&late, late_owner);
+            assert_eq!(backed(&late, ResourceCategory::DenseWeights), w_small_bytes);
+            assert_eq!(
+                backed(&late, ResourceCategory::ExecutionWorkspace),
+                scratch_bytes(dims_small)
+            );
+        }
+        assert_eq!(backed(&late, ResourceCategory::DenseWeights), 0);
+        assert_eq!(backed(&late, ResourceCategory::ExecutionWorkspace), 0);
+
+        // 3. Tight ledgers refuse new_with_ledger and ensure_weights before allocating.
+        let tiny = std::sync::Arc::new(ResourceLedger::discrete(F32 as u64 - 1, 0));
+        let tiny_owner = tiny.register_owner(ResourceOwnerKind::Engine, "mamba_runner_tiny");
+        assert!(matches!(
+            F32MambaDeviceStep::new_with_ledger(&ctx, Some((&tiny, tiny_owner))),
+            Err(EngError::BadRequest(_))
+        ));
+        assert_eq!(backed(&tiny, ResourceCategory::ExecutionWorkspace), 0);
+
+        let tight_w = std::sync::Arc::new(ResourceLedger::discrete(F32 as u64, 0));
+        let tight_w_owner =
+            tight_w.register_owner(ResourceOwnerKind::Engine, "mamba_runner_tight_w");
+        let mut runner = F32MambaDeviceStep::new_with_ledger(&ctx, Some((&tight_w, tight_w_owner)))
+            .expect("fits nonfinite only");
+        assert!(matches!(
+            runner.ensure_weights(&ctx, "l0", dims_small, w_small),
+            Err(EngError::BadRequest(_))
+        ));
+        assert_eq!(backed(&tight_w, ResourceCategory::DenseWeights), 0);
+        drop(runner);
+        assert_eq!(backed(&tight_w, ResourceCategory::ExecutionWorkspace), 0);
         ctx.ensure_usable().expect("CUDA context remains usable");
     }
 }

@@ -621,11 +621,7 @@ impl<S: WeightSource> NemotronStack<S> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if let StackProjector::Cuda(cuda) = &*self.shared.projector.borrow() {
             let ctx = cuda.context();
-            let dev_key = if ctx.is_integrated().unwrap_or(false) {
-                "unified".to_owned()
-            } else {
-                ctx.physical_device_key()
-            };
+            let dev_key = crate::family::mem::resource_ledger::ResourceLedger::cuda_device_key(ctx);
             let (ledger, _) =
                 crate::family::mem::resource_ledger::ResourceLedger::shared_or_insert_for_device(
                     &dev_key,
@@ -1255,19 +1251,38 @@ impl<S: WeightSource> NemotronStack<S> {
             .then(crate::family::kv_disk::read_proc_self_io_bytes)
             .flatten()
             .map(|(read, _)| read);
+        let mamba_before = if self.resident_guard_fired {
+            0
+        } else {
+            self.device_mamba_count_raw()
+        };
         if self.shared.hybrid.borrow().is_none() {
             let result = self.step_one(token, head_mode);
-            self.resident_guard();
+            self.resident_guard(mamba_before);
             self.report_io(io_before);
             return result;
         }
         let started = std::time::Instant::now();
         let device_before = self.shared.projector.borrow().device_snapshot();
         let result = self.step_one(token, head_mode);
-        self.resident_guard();
+        self.resident_guard(mamba_before);
         self.finish_token_split(started.elapsed(), device_before);
         self.report_io(io_before);
         result
+    }
+
+    fn device_mamba_count_raw(&self) -> u64 {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            match &*self.shared.projector.borrow() {
+                StackProjector::Cuda(cuda) => cuda.device_mamba_count(),
+                StackProjector::Host(_) => 0,
+            }
+        }
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        {
+            0
+        }
     }
 
     /// Emits the per-token block read delta only when `FIFI_TRACE` enables `TRACE` level.
@@ -1288,7 +1303,7 @@ impl<S: WeightSource> NemotronStack<S> {
     /// logs the resident dense count/bytes after the first forward and
     /// warns if any F32 dense cache remains (weights that failed to go
     /// resident and still upload as F32 every call).
-    fn resident_guard(&mut self) {
+    fn resident_guard(&mut self, mamba_before: u64) {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
             if self.resident_guard_fired {
@@ -1305,6 +1320,7 @@ impl<S: WeightSource> NemotronStack<S> {
                 let cache_bytes = cuda.f32_cache_bytes();
                 let grouped = cuda.grouped_launch_count();
                 let mamba_steps = cuda.device_mamba_count();
+                let mamba_delta = mamba_steps.saturating_sub(mamba_before);
                 let mamba_expected = self
                     .spec
                     .block_order()
@@ -1315,13 +1331,18 @@ impl<S: WeightSource> NemotronStack<S> {
                     "resident guard: {f8_count} FP8 weights ({f8_bytes} bytes), \
                      {shared_count} shared experts, \
                      F32 cache: {cache_count} entries ({cache_bytes} bytes), \
-                     grouped_launches: {grouped}, device_mamba_steps: {mamba_steps} \
-                     (expected {mamba_expected})",
+                     grouped_launches: {grouped}, device_mamba_steps: {mamba_delta} \
+                     (expected {mamba_expected}, cumulative {mamba_steps})",
                 );
-                if cuda.mamba_device_chain_enabled() && mamba_steps != mamba_expected {
+                if resident_guard_mamba_mismatch(
+                    cuda.mamba_device_chain_enabled(),
+                    mamba_delta,
+                    mamba_expected,
+                ) {
                     eprintln!(
-                        "resident guard WARNING: device_mamba_steps {mamba_steps} \
-                         != expected {mamba_expected} (some mamba blocks on host path!)"
+                        "resident guard WARNING: device_mamba_steps {mamba_delta} \
+                         != expected {mamba_expected} (cumulative {mamba_steps}; \
+                         some mamba blocks on host path!)"
                     );
                 }
                 if f8_count == 0 {
@@ -1366,7 +1387,7 @@ impl<S: WeightSource> NemotronStack<S> {
             }
         }
         #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-        let _ = &mut self.resident_guard_fired;
+        let _ = (&mut self.resident_guard_fired, mamba_before);
     }
 
     fn step_one(&mut self, token: u32, head_mode: HeadMode) -> Result<Option<u32>, EngError> {
@@ -1956,10 +1977,7 @@ impl<S: WeightSource> NemotronStack<S> {
     #[cfg(test)]
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn device_mamba_count(&self) -> u64 {
-        match &*self.shared.projector.borrow() {
-            StackProjector::Cuda(cuda) => cuda.device_mamba_count(),
-            StackProjector::Host(_) => 0,
-        }
+        self.device_mamba_count_raw()
     }
 
     fn expert_weight(
@@ -2504,6 +2522,34 @@ impl StackProjector {
                 projector.nvfp4_matvec_keyed(key, packed, scale, weight_scale_2, shape, input)
             }
         }
+    }
+}
+
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+fn resident_guard_mamba_mismatch(
+    chain_enabled: bool,
+    mamba_delta: u64,
+    mamba_expected: u64,
+) -> bool {
+    chain_enabled && mamba_delta != mamba_expected
+}
+
+#[cfg(test)]
+mod resident_guard_tests {
+    use super::resident_guard_mamba_mismatch;
+
+    #[test]
+    fn resident_guard_mamba_mismatch_uses_single_step_delta() {
+        assert!(!resident_guard_mamba_mismatch(false, 0, 23));
+        assert!(!resident_guard_mamba_mismatch(false, 5, 23));
+        let cumulative_before = 207u64;
+        let cumulative_after = 230u64;
+        let delta = cumulative_after.saturating_sub(cumulative_before);
+        assert_eq!(delta, 23);
+        assert!(!resident_guard_mamba_mismatch(true, delta, 23));
+        assert!(resident_guard_mamba_mismatch(true, 22, 23));
+        assert!(resident_guard_mamba_mismatch(true, 0, 23));
+        assert!(resident_guard_mamba_mismatch(true, 24, 23));
     }
 }
 

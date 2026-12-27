@@ -6410,6 +6410,16 @@ impl ResourceLedger {
         Ok((candidate, true))
     }
 
+    /// Returns the canonical ledger key for a single CUDA context (`"unified"` on integrated GPUs).
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn cuda_device_key(context: &crate::kernels::cuda::CudaContext) -> String {
+        if context.is_integrated().unwrap_or(false) {
+            "unified".to_owned()
+        } else {
+            context.physical_device_key()
+        }
+    }
+
     /// Convenience shared CUDA + host ledger reading live device memory info across one or more
     /// `contexts` without duplicating host memory reads. Uses unified physical accounting when all
     /// attached CUDA contexts report integrated/UMA topology (e.g., NVIDIA Jetson/Tegra).
@@ -6434,7 +6444,7 @@ impl ResourceLedger {
         let dev_key = if integrated {
             Some("unified".to_owned())
         } else if contexts.len() == 1 {
-            Some(contexts[0].physical_device_key())
+            Some(Self::cuda_device_key(&contexts[0]))
         } else if !contexts.is_empty() {
             Some(
                 contexts

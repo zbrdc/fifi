@@ -430,6 +430,14 @@ impl CudaProjector {
         self.device_chain_enabled = on;
     }
 
+    fn ensure_mamba_runner(&mut self) -> Result<(), EngError> {
+        if self.mamba_runner.is_none() {
+            let ledger = self.ledger.as_ref().map(|(l, o)| (l, *o));
+            self.mamba_runner = Some(F32MambaDeviceStep::new_with_ledger(&self.context, ledger)?);
+        }
+        Ok(())
+    }
+
     /// Ensures `mirror` holds valid device state matching `rings`/`records`.
     pub(crate) fn ensure_mamba_mirror(
         &mut self,
@@ -442,9 +450,7 @@ impl CudaProjector {
             crate::family::mem::resource_ledger::ResourceOwnerId,
         )>,
     ) -> Result<(), EngError> {
-        if self.mamba_runner.is_none() {
-            self.mamba_runner = Some(F32MambaDeviceStep::new(&self.context)?);
-        }
+        self.ensure_mamba_runner()?;
         let runner = self
             .mamba_runner
             .as_ref()
@@ -488,6 +494,7 @@ impl CudaProjector {
         norm_row: &[f32],
     ) -> Result<Vec<f32>, EngError> {
         let _timer = CallTimer::start(&self.clock);
+        self.ensure_mamba_runner()?;
         let in_e = self
             .resident_f8
             .get(in_name)
@@ -496,9 +503,6 @@ impl CudaProjector {
             .resident_f8
             .get(out_name)
             .ok_or_else(|| invalid("mamba out_proj not device-resident"))?;
-        if self.mamba_runner.is_none() {
-            self.mamba_runner = Some(F32MambaDeviceStep::new(&self.context)?);
-        }
         let runner = self
             .mamba_runner
             .as_mut()
@@ -547,9 +551,7 @@ impl CudaProjector {
         proj_row: &[f32],
     ) -> Result<Vec<f32>, EngError> {
         let _timer = CallTimer::start(&self.clock);
-        if self.mamba_runner.is_none() {
-            self.mamba_runner = Some(F32MambaDeviceStep::new(&self.context)?);
-        }
+        self.ensure_mamba_runner()?;
         let runner = self
             .mamba_runner
             .as_mut()
@@ -680,6 +682,9 @@ impl CudaProjector {
         }
         for e in self.packed_cache.values_mut() {
             adopt(&mut e.ledger_hold, ResourceCategory::ExpertWeights, e.bytes);
+        }
+        if let Some(runner) = self.mamba_runner.as_mut() {
+            runner.bind_resource_ledger(ledger, owner);
         }
     }
 

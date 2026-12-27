@@ -1553,6 +1553,7 @@ fn nemotron_executors_share_per_device_resource_ledger_and_adopt_weights() {
         "executors on the same CUDA device must share one ResourceLedger"
     );
 
+    let ws_before = backed(ResourceCategory::ExecutionWorkspace);
     session_a.stack_mut().set_mamba_device_chain(true);
     session_a.stack_mut().step(0).expect("session A step");
     session_b.stack_mut().set_mamba_device_chain(true);
@@ -1575,6 +1576,10 @@ fn nemotron_executors_share_per_device_resource_ledger_and_adopt_weights() {
         backed(ResourceCategory::RecurrentState),
         mirror_a + mirror_b
     );
+    assert!(
+        backed(ResourceCategory::ExecutionWorkspace) > ws_before,
+        "device mamba runner scratch buffers must be accounted as ExecutionWorkspace"
+    );
 
     drop(session_b);
     drop(exec_b);
@@ -1585,4 +1590,5 @@ fn nemotron_executors_share_per_device_resource_ledger_and_adopt_weights() {
     assert_eq!(backed(ResourceCategory::DenseWeights), 0);
     assert_eq!(backed(ResourceCategory::ExpertWeights), 0);
     assert_eq!(backed(ResourceCategory::RecurrentState), 0);
+    assert_eq!(backed(ResourceCategory::ExecutionWorkspace), ws_before);
 }
