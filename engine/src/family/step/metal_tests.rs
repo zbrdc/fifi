@@ -3799,3 +3799,211 @@ fn metal_sparse_attend_matches_host_reference() {
         }
     }
 }
+
+fn zero_centered_rms_f64(x: &[f32], weight: &[f32], eps: f32) -> Vec<f64> {
+    let sum_sq: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    let denom = (sum_sq / x.len() as f64 + f64::from(eps)).sqrt();
+    x.iter()
+        .zip(weight)
+        .map(|(&v, &w)| f64::from(v) * (1.0 + f64::from(w)) / denom)
+        .collect()
+}
+
+#[test]
+fn metal_ngram_block_project_and_fold_match_host_iq4_nl_160() {
+    use super::input_rows::MetalNgramBlock;
+    use crate::weights::GgufType;
+
+    let (branches, hidden, row_dim, row_bytes, rows_per_token) =
+        (4usize, 32usize, 160usize, 90usize, 2usize);
+    let (conv_kernel, ngram, n) = (4usize, 2usize, 3usize);
+    let (eps, scale) = (1e-6f32, 0.5f32);
+    let width = branches * hidden;
+    let embed = rows_per_token * row_dim;
+    let taps = conv_kernel - 1;
+    let ring_stride = taps * ngram;
+    let ring_len = width * ring_stride;
+    let rows_count = n * rows_per_token;
+
+    // Build deterministic IQ4_NL raw rows (head_dim = 160 -> 5 blocks * 18 bytes = 90 bytes/row).
+    let mut state = 0x5d20_1601u32;
+    let mut next_f32 = |amp: f32| -> f32 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((state >> 16) as f32 / 32767.5 - 1.0) * amp
+    };
+    let mut raw = Vec::with_capacity(rows_count * row_bytes);
+    for _ in 0..(rows_count * row_dim / 32) {
+        let d = 0.04 + next_f32(0.03).abs();
+        raw.extend_from_slice(&f16::from_f32(d).to_bits().to_le_bytes());
+        for _ in 0..16 {
+            let low = (next_f32(7.0).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+            let high = (next_f32(7.0).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+            raw.push(low | (high << 4));
+        }
+    }
+    let decoded_rows: Vec<f32> = dequantize(GgufType::Iq4Nl, &raw)
+        .expect("dequantize iq4_nl")
+        .into_iter()
+        .map(|v| v * scale)
+        .collect();
+
+    let (key_b, key_f) = f16_vec(&pseudo_vec(width * embed, 0x5d20_0002, 0.12));
+    let (val_b, val_f) = f16_vec(&pseudo_vec(hidden * embed, 0x5d20_0003, 0.12));
+    let norm_key = pseudo_vec(width, 0x5d20_0004, 0.25);
+    let norm_query = pseudo_vec(width, 0x5d20_0005, 0.25);
+    let norm_conv = pseudo_vec(width, 0x5d20_0006, 0.25);
+    let conv = pseudo_vec(width * conv_kernel, 0x5d20_0007, 0.5);
+    let cur_vals = pseudo_vec(n * width, 0x5d20_0008, 1.0);
+    let init_ring = pseudo_vec(ring_len, 0x5d20_0009, 0.6);
+
+    let ctx = MetalContext::new().expect("Metal device");
+    let frame = MetalFrame::new(ctx.frame());
+    let key_buf = ctx.upload(&key_b).expect("key");
+    let val_buf = ctx.upload(&val_b).expect("value");
+    let nk_buf = ctx.upload(&f32_bytes(&norm_key)).expect("norm_key");
+    let nq_buf = ctx.upload(&f32_bytes(&norm_query)).expect("norm_query");
+    let nc_buf = ctx.upload(&f32_bytes(&norm_conv)).expect("norm_conv");
+    let conv_buf = ctx.upload(&f32_bytes(&conv)).expect("conv");
+    let raw_buf = ctx.upload(&raw).expect("raw");
+    let rows_buf = ctx.allocate(n * embed * 4).expect("rows");
+    let keys_buf = ctx.allocate(n * width * 4).expect("keys");
+    let proj_buf = ctx.allocate(n * hidden * 4).expect("projected");
+    let gated_buf = ctx.allocate(width * 4).expect("gated");
+    let normed_buf = ctx.allocate(width * 4).expect("normed");
+    let update_buf = ctx.allocate(n * width * 4).expect("update");
+    let ring_buf = ctx.upload(&f32_bytes(&init_ring)).expect("ring");
+    let cur_buf = ctx.upload(&f32_bytes(&cur_vals)).expect("cur");
+    let next_buf = ctx.allocate(n * width * 4).expect("next");
+
+    let mut block = MetalNgramBlock {
+        branches,
+        hidden,
+        embed,
+        rows_per_token,
+        row_dim,
+        row_bytes,
+        conv_kernel,
+        ngram,
+        eps,
+        scale,
+        dtype: DenseDtype::F16,
+        key: key_buf.range(0, key_b.len()).expect("key range"),
+        value: val_buf.range(0, val_b.len()).expect("val range"),
+        norm_key: nk_buf.range(0, width * 4).expect("nk range"),
+        norm_query: nq_buf.range(0, width * 4).expect("nq range"),
+        norm_conv: nc_buf.range(0, width * 4).expect("nc range"),
+        conv: conv_buf.range(0, conv.len() * 4).expect("conv range"),
+        raw: raw_buf.range(0, raw.len()).expect("raw range"),
+        rows: rows_buf.range(0, n * embed * 4).expect("rows range"),
+        keys: keys_buf.range(0, n * width * 4).expect("keys range"),
+        projected: proj_buf.range(0, n * hidden * 4).expect("proj range"),
+        gated: gated_buf.range(0, width * 4).expect("gated range"),
+        normed: normed_buf.range(0, width * 4).expect("normed range"),
+        update: update_buf.range(0, n * width * 4).expect("update range"),
+        ring: ring_buf.range(0, ring_len * 4).expect("ring range"),
+    };
+    block.check().expect("block check");
+    assert_eq!(block.ring_len().expect("ring_len"), ring_len);
+    assert_eq!(block.workspace_bytes(n).expect("workspace_bytes"), 8860);
+    // Preflight failure on short `keys` must leave the convolution ring unchanged after drain.
+    let orig_keys = block.keys;
+    block.keys = keys_buf.range(0, width * 4).expect("short keys range");
+    let bad_err = block
+        .fold(
+            &frame,
+            cur_buf.range(0, n * width * 4).expect("cur range"),
+            next_buf.range(0, n * width * 4).expect("next range"),
+            n,
+        )
+        .expect_err("short keys must fail preflight");
+    block.keys = orig_keys;
+    assert!(
+        matches!(bad_err, EngError::BadRequest(_)),
+        "expected BadRequest, got {bad_err:?}"
+    );
+    frame.drain().expect("drain empty frame after refused fold");
+    assert_f32_close(
+        "ring untouched",
+        &read_f32(&ring_buf, ring_len),
+        &init_ring,
+        0.0,
+    );
+
+    block.project(&frame, n).expect("project");
+    block
+        .fold(
+            &frame,
+            cur_buf.range(0, n * width * 4).expect("cur range"),
+            next_buf.range(0, n * width * 4).expect("next range"),
+            n,
+        )
+        .expect("fold");
+    frame.drain().expect("drain ngram block");
+
+    let mut ring_ref = init_ring;
+    let mut want_next = vec![0.0f32; n * width];
+    for t in 0..n {
+        let x_row = &decoded_rows[t * embed..(t + 1) * embed];
+        let keys_t: Vec<f32> = (0..width)
+            .map(|r| {
+                key_f[r * embed..(r + 1) * embed]
+                    .iter()
+                    .zip(x_row)
+                    .map(|(&w, &x)| w * f64::from(x))
+                    .sum::<f64>() as f32
+            })
+            .collect();
+        let val_t: Vec<f32> = (0..hidden)
+            .map(|r| {
+                val_f[r * embed..(r + 1) * embed]
+                    .iter()
+                    .zip(x_row)
+                    .map(|(&w, &x)| w * f64::from(x))
+                    .sum::<f64>() as f32
+            })
+            .collect();
+        let cur_t = &cur_vals[t * width..(t + 1) * width];
+        let mut gated_t = vec![0.0f32; width];
+        let mut normed_t = vec![0.0f32; width];
+        for b in 0..branches {
+            let (lo, hi) = (b * hidden, (b + 1) * hidden);
+            let kn = zero_centered_rms_f64(&keys_t[lo..hi], &norm_key[lo..hi], eps);
+            let qn = zero_centered_rms_f64(&cur_t[lo..hi], &norm_query[lo..hi], eps);
+            let dot: f64 = kn.iter().zip(&qn).map(|(k, q)| k * q).sum();
+            let d = dot / (hidden as f64).sqrt();
+            let shaped = d.abs().max(1e-6).sqrt().copysign(d);
+            let g = sigmoid_f64(shaped);
+            let gated_slice: Vec<f32> = val_t.iter().map(|&v| (g * f64::from(v)) as f32).collect();
+            gated_t[lo..hi].copy_from_slice(&gated_slice);
+            let n_slice = zero_centered_rms_f64(&gated_slice, &norm_conv[lo..hi], eps);
+            for (dst, val) in normed_t[lo..hi].iter_mut().zip(n_slice) {
+                *dst = val as f32;
+            }
+        }
+        for c in 0..width {
+            let kernel = &conv[c * conv_kernel..(c + 1) * conv_kernel];
+            let slot = &mut ring_ref[c * ring_stride..(c + 1) * ring_stride];
+            let mut acc = f64::from(kernel[taps]) * f64::from(normed_t[c]);
+            for (k, &w) in kernel[..taps].iter().enumerate() {
+                acc += f64::from(w) * f64::from(slot[k * ngram]);
+            }
+            let upd = f64::from(gated_t[c]) + acc * sigmoid_f64(acc);
+            want_next[t * width + c] = (f64::from(cur_t[c]) + upd) as f32;
+            slot.copy_within(1..ring_stride, 0);
+            slot[ring_stride - 1] = normed_t[c];
+        }
+    }
+
+    assert_f32_close(
+        "ngram next",
+        &read_f32(&next_buf, n * width),
+        &want_next,
+        5e-4,
+    );
+    assert_f32_close(
+        "ngram ring",
+        &read_f32(&ring_buf, ring_len),
+        &ring_ref,
+        5e-4,
+    );
+}

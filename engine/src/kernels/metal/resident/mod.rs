@@ -94,7 +94,7 @@ pub(super) fn require_range(
 
 /// Whether two ranges share an address.
 pub(super) fn overlaps(a: &DeviceRange<'_>, b: &DeviceRange<'_>) -> bool {
-    a.address() < b.address() + b.bytes() && b.address() < a.address() + a.bytes()
+    a.overlaps(b)
 }
 
 /// Multiplies `factors` with checked arithmetic for a Metal resident op named `what`.

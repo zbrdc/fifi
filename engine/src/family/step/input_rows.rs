@@ -707,11 +707,18 @@ pub(crate) fn stage_decode_ngram(
     Ok(())
 }
 
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 const F32: usize = size_of::<f32>();
 
 /// Splits `total` elements into `(offset_elems, len_elems)` strips capped at `max_elems`.
-#[cfg(any(test, feature = "native-cuda"))]
+#[cfg(any(
+    test,
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 pub(crate) fn row_add_strips(total: usize, max_elems: usize) -> Vec<(usize, usize)> {
     let mut strips = Vec::new();
     let mut done = 0usize;
@@ -1016,6 +1023,384 @@ impl NgramBlock<'_> {
                     fused: false,
                 },
             )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+use crate::kernels::metal::resident::dense_gemv::{
+    DenseDtype as MetalDenseDtype, DenseGemvCall as MetalDenseGemvCall,
+    DenseGemvShape as MetalDenseGemvShape,
+};
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+use crate::kernels::metal::resident::ple_block::{
+    PleConvCall as MetalPleConvCall, PleGateCall as MetalPleGateCall,
+    PleRowsCall as MetalPleRowsCall,
+};
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+use crate::kernels::metal::resident::row_add::{ROW_ADD_MAX_N, RowAddCall as MetalRowAddCall};
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+use crate::kernels::metal::{DeviceRange as MetalRange, MetalFrame};
+
+/// The Metal n-gram block of a model on the unified device.
+///
+/// Mirrors [`NgramBlock`] over Metal `ple_block`, `dense_gemv`, and `row_add` kernels.
+/// [`Self::project`] decodes IQ4_NL rows starting at offset 0 (safe for 90-byte `head_dim = 160`
+/// rows under `RANGE_ALIGN = 4`) and projects keys and values. [`Self::fold`] gates and convolves
+/// each token in order before adding the update into the residual stream.
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "wired into the Metal Qwen4 step runner in a follow-up slice"
+    )
+)]
+pub(crate) struct MetalNgramBlock<'a> {
+    pub(crate) branches: usize,
+    pub(crate) hidden: usize,
+    pub(crate) embed: usize,
+    pub(crate) rows_per_token: usize,
+    pub(crate) row_dim: usize,
+    pub(crate) row_bytes: usize,
+    pub(crate) conv_kernel: usize,
+    pub(crate) ngram: usize,
+    pub(crate) eps: f32,
+    pub(crate) scale: f32,
+    pub(crate) dtype: MetalDenseDtype,
+    pub(crate) key: MetalRange<'a>,
+    pub(crate) value: MetalRange<'a>,
+    pub(crate) norm_key: MetalRange<'a>,
+    pub(crate) norm_query: MetalRange<'a>,
+    pub(crate) norm_conv: MetalRange<'a>,
+    pub(crate) conv: MetalRange<'a>,
+    pub(crate) raw: MetalRange<'a>,
+    pub(crate) rows: MetalRange<'a>,
+    pub(crate) keys: MetalRange<'a>,
+    pub(crate) projected: MetalRange<'a>,
+    pub(crate) gated: MetalRange<'a>,
+    pub(crate) normed: MetalRange<'a>,
+    pub(crate) update: MetalRange<'a>,
+    pub(crate) ring: MetalRange<'a>,
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "wired into the Metal Qwen4 step runner in a follow-up slice"
+    )
+)]
+impl MetalNgramBlock<'_> {
+    /// Returns the total stream width of one token, checked against overflow.
+    pub(crate) fn checked_width(&self) -> Result<usize, EngError> {
+        self.branches
+            .checked_mul(self.hidden)
+            .ok_or_else(|| EngError::BadRequest("the n-gram width overflows".to_owned()))
+    }
+
+    /// Returns the element count of the session convolution ring.
+    pub(crate) fn ring_len(&self) -> Result<usize, EngError> {
+        ring_len(self.checked_width()?, self.conv_kernel, self.ngram)
+    }
+
+    /// Checks block dimensions against the shared Metal kernel rules.
+    pub(crate) fn check(&self) -> Result<(), EngError> {
+        let width = self.checked_width()?;
+        if width == 0 || !width.is_multiple_of(32) {
+            return Err(EngError::BadRequest(format!(
+                "an n-gram block folds into streams of {width} values, which is not a positive multiple of 32"
+            )));
+        }
+        if self.rows_per_token == 0 || self.embed == 0 {
+            return Err(EngError::BadRequest(
+                "an n-gram block requires positive rows_per_token and embed".to_owned(),
+            ));
+        }
+        if self.conv_kernel < 2 {
+            return Err(EngError::BadRequest(
+                "an n-gram block requires conv_kernel >= 2".to_owned(),
+            ));
+        }
+        self.ring_len().map(drop)
+    }
+
+    /// Returns total scratch bytes needed for a chunk of `rows` tokens.
+    pub(crate) fn workspace_bytes(&self, rows: usize) -> Result<u64, EngError> {
+        let overflow = || EngError::MemoryPlan("the n-gram workspace overflows".to_owned());
+        let width = self.checked_width().map_err(|_| overflow())?;
+        let floats = |count: usize| -> Result<u64, EngError> {
+            count
+                .checked_mul(F32)
+                .map(|bytes| bytes as u64)
+                .ok_or_else(overflow)
+        };
+        let stored = rows
+            .checked_mul(self.rows_per_token)
+            .and_then(|count| count.checked_mul(self.row_bytes))
+            .ok_or_else(|| EngError::MemoryPlan("the n-gram rows overflow".to_owned()))?;
+        let mut total = stored as u64;
+        for count in [
+            rows.checked_mul(self.embed).ok_or_else(overflow)?,
+            rows.checked_mul(width).ok_or_else(overflow)?,
+            rows.checked_mul(self.hidden).ok_or_else(overflow)?,
+            rows.checked_mul(width).ok_or_else(overflow)?,
+            width,
+            width,
+        ] {
+            total = total.checked_add(floats(count)?).ok_or_else(overflow)?;
+        }
+        Ok(total)
+    }
+
+    /// Decodes the chunk's IQ4_NL rows at offset 0 and projects keys and values on Metal.
+    pub(crate) fn project(&self, frame: &MetalFrame, n: usize) -> Result<(), EngError> {
+        self.check()?;
+        if n == 0 {
+            return Ok(());
+        }
+        let width = self.checked_width()?;
+        let rows_count = n
+            .checked_mul(self.rows_per_token)
+            .ok_or_else(|| EngError::BadRequest("the n-gram row count overflows".to_owned()))?;
+        let raw_bytes = rows_count
+            .checked_mul(self.row_bytes)
+            .ok_or_else(|| EngError::BadRequest("the n-gram raw bytes overflow".to_owned()))?;
+        let embed_bytes = n
+            .checked_mul(self.embed)
+            .and_then(|elems| elems.checked_mul(F32))
+            .ok_or_else(|| EngError::BadRequest("the n-gram embed bytes overflow".to_owned()))?;
+        let key_bytes = n
+            .checked_mul(width)
+            .and_then(|elems| elems.checked_mul(F32))
+            .ok_or_else(|| {
+                EngError::BadRequest("the n-gram projection bytes overflow".to_owned())
+            })?;
+        let value_bytes = n
+            .checked_mul(self.hidden)
+            .and_then(|elems| elems.checked_mul(F32))
+            .ok_or_else(|| {
+                EngError::BadRequest("the n-gram projection bytes overflow".to_owned())
+            })?;
+        let raw_range = self.raw.slice(0, raw_bytes)?;
+        let rows_range = self.rows.slice(0, embed_bytes)?;
+        let keys_range = self.keys.slice(0, key_bytes)?;
+        let value_range = self.projected.slice(0, value_bytes)?;
+        let key_w_bytes = width
+            .checked_mul(self.embed)
+            .and_then(|elems| elems.checked_mul(size_of::<u16>()))
+            .ok_or_else(|| {
+                EngError::BadRequest("the n-gram key weight bytes overflow".to_owned())
+            })?;
+        let val_w_bytes = self
+            .hidden
+            .checked_mul(self.embed)
+            .and_then(|elems| elems.checked_mul(size_of::<u16>()))
+            .ok_or_else(|| {
+                EngError::BadRequest("the n-gram value weight bytes overflow".to_owned())
+            })?;
+        let key_w = self.key.slice(0, key_w_bytes)?;
+        let val_w = self.value.slice(0, val_w_bytes)?;
+        for (name, range) in [
+            ("raw", raw_range),
+            ("rows", rows_range),
+            ("keys", keys_range),
+            ("projected", value_range),
+            ("key", key_w),
+            ("value", val_w),
+        ] {
+            if !range.offset().is_multiple_of(F32) {
+                return Err(EngError::BadRequest(format!(
+                    "the n-gram {name} range offset {} is not 4-byte aligned",
+                    range.offset()
+                )));
+            }
+        }
+        if rows_range.overlaps(&raw_range)
+            || keys_range.overlaps(&key_w)
+            || keys_range.overlaps(&rows_range)
+            || value_range.overlaps(&val_w)
+            || value_range.overlaps(&rows_range)
+        {
+            return Err(EngError::BadRequest(
+                "the n-gram project output overlaps an input range".to_owned(),
+            ));
+        }
+        let mut enc = frame.borrow_mut();
+        enc.ple_rows(MetalPleRowsCall {
+            out: rows_range,
+            raw: raw_range,
+            scale: self.scale,
+            rows: rows_count,
+            head_dim: self.row_dim,
+        })?;
+        for (features, weight, out) in [
+            (width, key_w, keys_range),
+            (self.hidden, val_w, value_range),
+        ] {
+            enc.dense_gemv(MetalDenseGemvCall {
+                shape: MetalDenseGemvShape::packed(n, features, self.embed),
+                dtype: self.dtype,
+                w: weight,
+                x: rows_range,
+                y: out,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Gates and convolves each token sequentially on Metal, then writes `next = cur + update`.
+    pub(crate) fn fold(
+        &self,
+        frame: &MetalFrame,
+        cur: MetalRange<'_>,
+        next: MetalRange<'_>,
+        n: usize,
+    ) -> Result<(), EngError> {
+        self.check()?;
+        if n == 0 {
+            return Ok(());
+        }
+        let width = self.checked_width()?;
+        if width > (1 << 22) || self.conv_kernel > 16 || self.ngram > 16 {
+            return Err(EngError::BadRequest(
+                "the n-gram fold dimensions exceed Metal kernel limits".to_owned(),
+            ));
+        }
+        let width_bytes = width
+            .checked_mul(F32)
+            .ok_or_else(|| EngError::BadRequest("the n-gram width overflows".to_owned()))?;
+        let hidden_bytes = self
+            .hidden
+            .checked_mul(F32)
+            .ok_or_else(|| EngError::BadRequest("the n-gram hidden width overflows".to_owned()))?;
+        let conv_bytes = width
+            .checked_mul(self.conv_kernel)
+            .and_then(|elems| elems.checked_mul(F32))
+            .ok_or_else(|| EngError::BadRequest("the n-gram conv bytes overflow".to_owned()))?;
+        let ring_bytes = self
+            .ring_len()?
+            .checked_mul(F32)
+            .ok_or_else(|| EngError::BadRequest("the n-gram ring overflows".to_owned()))?;
+        let total = n
+            .checked_mul(width)
+            .ok_or_else(|| EngError::BadRequest("the n-gram residual add overflows".to_owned()))?;
+        let total_bytes = total.checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("the n-gram residual add bytes overflow".to_owned())
+        })?;
+        let value_bytes = n
+            .checked_mul(hidden_bytes)
+            .ok_or_else(|| EngError::BadRequest("the n-gram value bytes overflow".to_owned()))?;
+        let full_next = next.slice(0, total_bytes)?;
+        let full_cur = cur.slice(0, total_bytes)?;
+        let full_update = self.update.slice(0, total_bytes)?;
+        let full_keys = self.keys.slice(0, total_bytes)?;
+        let full_projected = self.projected.slice(0, value_bytes)?;
+        let norm_key = self.norm_key.slice(0, width_bytes)?;
+        let norm_query = self.norm_query.slice(0, width_bytes)?;
+        let norm_conv = self.norm_conv.slice(0, width_bytes)?;
+        let conv = self.conv.slice(0, conv_bytes)?;
+        let gated_range = self.gated.slice(0, width_bytes)?;
+        let normed_range = self.normed.slice(0, width_bytes)?;
+        let ring_range = self.ring.slice(0, ring_bytes)?;
+        for (name, range) in [
+            ("next", full_next),
+            ("cur", full_cur),
+            ("update", full_update),
+            ("keys", full_keys),
+            ("projected", full_projected),
+            ("norm_key", norm_key),
+            ("norm_query", norm_query),
+            ("norm_conv", norm_conv),
+            ("conv", conv),
+            ("gated", gated_range),
+            ("normed", normed_range),
+            ("ring", ring_range),
+        ] {
+            if !range.offset().is_multiple_of(F32) {
+                return Err(EngError::BadRequest(format!(
+                    "the n-gram {name} range offset {} is not 4-byte aligned",
+                    range.offset()
+                )));
+            }
+        }
+        let all_inputs = [
+            full_keys,
+            full_cur,
+            full_projected,
+            norm_key,
+            norm_query,
+            norm_conv,
+            conv,
+        ];
+        if full_next.overlaps(&full_cur)
+            || full_next.overlaps(&full_update)
+            || full_cur.overlaps(&full_update)
+            || gated_range.overlaps(&normed_range)
+            || ring_range.overlaps(&conv)
+            || ring_range.overlaps(&full_update)
+            || conv.overlaps(&full_update)
+            || all_inputs
+                .iter()
+                .any(|r| gated_range.overlaps(r) || normed_range.overlaps(r))
+            || gated_range.overlaps(&ring_range)
+            || gated_range.overlaps(&full_update)
+            || normed_range.overlaps(&ring_range)
+            || normed_range.overlaps(&full_update)
+        {
+            return Err(EngError::BadRequest(
+                "the n-gram fold ranges overlap".to_owned(),
+            ));
+        }
+        let mut enc = frame.borrow_mut();
+        for token in 0..n {
+            let at = token.checked_mul(width_bytes).ok_or_else(|| {
+                EngError::BadRequest("the n-gram token offset overflows".to_owned())
+            })?;
+            let value_at = token.checked_mul(hidden_bytes).ok_or_else(|| {
+                EngError::BadRequest("the n-gram value offset overflows".to_owned())
+            })?;
+            enc.ple_gate(MetalPleGateCall {
+                keys: full_keys.slice(at, width_bytes)?,
+                hyper: full_cur.slice(at, width_bytes)?,
+                value: full_projected.slice(value_at, hidden_bytes)?,
+                norm_key,
+                norm_query,
+                norm_conv,
+                gated: gated_range,
+                normed: normed_range,
+                eps: self.eps,
+                branches: self.branches,
+                hidden: self.hidden,
+            })?;
+            enc.ple_conv(MetalPleConvCall {
+                gated: gated_range,
+                normed: normed_range,
+                conv,
+                ring: ring_range,
+                out: full_update.slice(at, width_bytes)?,
+                width,
+                conv_kernel: self.conv_kernel,
+                ngram: self.ngram,
+            })?;
+        }
+        for (done, take) in row_add_strips(total, ROW_ADD_MAX_N) {
+            let off = done.checked_mul(F32).ok_or_else(|| {
+                EngError::BadRequest("the n-gram strip offset overflows".to_owned())
+            })?;
+            let bytes = take.checked_mul(F32).ok_or_else(|| {
+                EngError::BadRequest("the n-gram strip bytes overflow".to_owned())
+            })?;
+            enc.row_add(MetalRowAddCall {
+                out: full_next.slice(off, bytes)?,
+                x: full_cur.slice(off, bytes)?,
+                y: full_update.slice(off, bytes)?,
+                n: take,
+                flag: None,
+                fused: false,
+            })?;
         }
         Ok(())
     }

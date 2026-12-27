@@ -769,6 +769,16 @@ impl<'b> DeviceRange<'b> {
         self.buffer
     }
 
+    /// Whether two ranges share any byte in device memory (treats address overflow as overlapping).
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        let (a0, b0) = (self.address(), other.address());
+        let (Some(a1), Some(b1)) = (a0.checked_add(self.bytes()), b0.checked_add(other.bytes()))
+        else {
+            return true;
+        };
+        a0 < b1 && b0 < a1
+    }
+
     /// A sub-range of `bytes` bytes at `offset` bytes into this range.
     pub(crate) fn slice(&self, offset: usize, bytes: usize) -> Result<DeviceRange<'b>, EngError> {
         let inside = offset
