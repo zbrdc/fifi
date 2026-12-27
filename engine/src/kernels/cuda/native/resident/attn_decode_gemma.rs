@@ -243,6 +243,7 @@ fn check_gemma_split<'a>(
         || part.bytes < part_bytes
         || !part.offset.is_multiple_of(16)
         || !output.apart(&part_span)
+        || (call.status.as_ref()).is_some_and(|status| !part_span.apart(&Span::of(status, 4)))
     {
         return Err(invalid_argument());
     }

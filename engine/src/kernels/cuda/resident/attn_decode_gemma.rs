@@ -268,6 +268,9 @@ impl CudaContext {
                 require_fit("part", &plan.part, part_bytes, 16)?;
                 let partial = Claim::of("part", &plan.part, part_bytes);
                 require_apart(&partial, &output)?;
+                if let Some(status) = &call.status {
+                    require_apart(&partial, &Claim::of("status", status, 4))?;
+                }
                 for (name, range, bytes) in reads {
                     let input = Claim::of(name, range, bytes);
                     require_apart(&partial, &input)?;

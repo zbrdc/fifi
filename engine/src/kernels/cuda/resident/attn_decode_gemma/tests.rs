@@ -555,12 +555,12 @@ fn split_refuses_bad_plans() {
     let part_floats = heads * 32 * (2 + dim);
     let part = testkit::upload_filled(&ctx, 0, part_floats * 4);
     let short = testkit::upload_filled(&ctx, 0, part_floats * 4 - 4);
-    let launch = |part: Option<&crate::kernels::cuda::DeviceBuffer>, max: usize, min: usize| {
+    let launch = |part: &crate::kernels::cuda::DeviceBuffer, max, min, status| {
         ctx.attn_decode_gemma(
             &stream,
             AttnDecodeGemmaCall {
                 out: out.range(0, q_bytes).expect("out"),
-                status: None,
+                status,
                 q: q_dev.range(0, q_bytes).expect("q"),
                 k_codes: codes.range(0, code_bytes).expect("k"),
                 k_scales: scales.range(0, scale_len).expect("ks"),
@@ -574,8 +574,8 @@ fn split_refuses_bad_plans() {
                 cells,
                 window: 0,
                 scale: 1.0,
-                split: part.map(|p| AttnDecodeGemmaSplit {
-                    part: p.range(0, p.bytes()).expect("part"),
+                split: Some(AttnDecodeGemmaSplit {
+                    part: part.range(0, part.bytes()).expect("part"),
                     max_splits: max,
                     min_keys: min,
                 }),
@@ -584,10 +584,10 @@ fn split_refuses_bad_plans() {
         )
     };
     for (label, result) in [
-        ("zero capacity", launch(Some(&part), 0, 128)),
-        ("oversized capacity", launch(Some(&part), 129, 128)),
-        ("floor below the minimum", launch(Some(&part), 32, 7)),
-        ("short buffer", launch(Some(&short), 32, 128)),
+        ("zero capacity", launch(&part, 0, 128, None)),
+        ("oversized capacity", launch(&part, 129, 128, None)),
+        ("floor below the minimum", launch(&part, 32, 7, None)),
+        ("short buffer", launch(&short, 32, 128, None)),
     ] {
         let err = result.expect_err(label);
         assert!(
@@ -595,6 +595,11 @@ fn split_refuses_bad_plans() {
             "{label}: {err:?}"
         );
     }
+    let inside = part.range(part_floats * 4 - 4, 4).expect("status");
+    let text = launch(&part, 32, 128, Some(inside))
+        .expect_err("a status word inside the partials")
+        .describe();
+    assert!(text.contains("status") && text.contains("part"), "{text}");
 }
 
 /// Zero queries make every score equal, so attention is a plain mean of V. Each lane owns
