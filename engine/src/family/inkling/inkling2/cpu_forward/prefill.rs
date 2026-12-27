@@ -14,7 +14,7 @@ use crate::kernels::cuda::DeviceRange;
 use crate::{
     EngError,
     family::inkling::inkling2::{
-        cpu_attention::{AttentionUndo, VisitUndo},
+        cpu_attention::{AttentionProjection, AttentionUndo, VisitUndo},
         cuda_projection::gguf::{BatchController, ExpertPrefillRows, streaming::PrefillRoute},
         gguf_weights::GgufTextWeights,
     },
@@ -107,6 +107,14 @@ struct MlpRow {
     input: Vec<f32>,
 }
 
+type PromptAttnInputs = (Vec<[Vec<f32>; 3]>, bool);
+type PromptAttnPlan<'a> = (
+    Option<BatchController<'a>>,
+    bool,
+    Option<Vec<Vec<f32>>>,
+    Option<Vec<AttentionProjection>>,
+);
+
 impl CpuForward {
     /// Sizes the device prompt scratch for the server's prompt chunk, automatically scaling up
     /// when `auto` is provided and post-KV VRAM and host memory fit with full headroom.
@@ -196,7 +204,7 @@ impl CpuForward {
                 + query * (self.math.d_rel as u128 + 1)
                 + 2 * kv * self.math.sconv_kernel_size as u128;
             projection_metadata = (size_of::<[Vec<f32>; 3]>()
-                + size_of::<super::super::cpu_attention::AttentionProjection>()
+                + size_of::<AttentionProjection>()
                 + size_of::<[&[f32]; 3]>()) as u128;
             if controller_batch_enabled() {
                 // Three gates, messages, gain/forget outputs and temporary transfer copies.
@@ -569,7 +577,6 @@ impl CpuForward {
         let physical = visit.weight_layer;
         let layer = format!("model.llm.layers.{physical}");
         let prefix = format!("{layer}.mlp");
-        let mut projected = None;
         let router = format!("{prefix}.gate.weight");
         let batch_router = weights.batch_prefill_router(physical as u32, &router);
         let banked = rows.first().is_some_and(|row| row.bank.is_some());
@@ -582,101 +589,12 @@ impl CpuForward {
         } else {
             None
         };
-        let batched_attention = batched_attention_allowed(
-            batch_router,
-            Switch::PartialResidentAttention.on(),
-            !self.draft_window_enabled()
-                && rows.len() > 1
-                && !verify
-                && rows.iter().all(|row| row.journal.is_none())
-                && crate::family::inkling::inkling2::cuda_projection::gguf::attention::prefill::enabled()
-                && weights.resident_attention().is_some(),
-        );
-        let chained = if batched_attention {
-            self.grouped_chained_attention(
-                visit,
-                &layer,
-                rows.iter().map(|row| (&row.stream, row.bank.as_ref())),
-                state,
-            )?
-        } else {
-            None
-        };
-        if let Some(ChainedAttention::Host(values)) = chained.as_ref() {
-            self.diagnose_chained_projections(visit, &layer, rows, weights, values)?;
-        }
-        let mut attention_inputs = if chained.is_some() {
-            None
-        } else {
-            self.prompt_attention_inputs(visit, &layer, rows)?
-        };
-        // Without the resident batched router, preserve the interleave between
-        // per-row prefetch and route observation on cold expert layers.
-        let controller =
-            if batch_router && banked && resident.is_none() && multirow_controllers_enabled() {
-                let names = control_names(&layer, Role::Mlp);
-                weights.batch_controller(
-                    names.each_ref().map(String::as_str),
-                    [self.spec.core.gate_rank as usize, self.hidden()],
-                    rows.len(),
-                    !self.draft_window_enabled(),
-                )?
-            } else {
-                None
-            };
-        let control_batched = controller.is_some() || resident.is_some();
-        let batched = if let Some(chained) = chained {
-            let outputs = match chained {
-                ChainedAttention::Host(p) => {
-                    self.attention_prefill_batch(&layer, visit, state, p)?
-                }
-                ChainedAttention::Resident(outputs) => outputs,
-            };
-            Some(self.prompt_attention_residuals(visit, &layer, rows, outputs, control_batched)?)
-        } else if batched_attention {
-            if let Some((inputs, batched_controllers)) = attention_inputs.take() {
-                let outputs =
-                    match self.attention_prefill_bridge(&layer, visit, state, &inputs, None)? {
-                        Some(outputs) => Some(outputs),
-                        None => self
-                            .project_prompt_attention(
-                                weights,
-                                &layer,
-                                visit,
-                                &inputs,
-                                batched_controllers,
-                                true,
-                            )?
-                            .map(|p| self.attention_prefill_batch(&layer, visit, state, p))
-                            .transpose()?,
-                    };
-                outputs
-                    .map(|outputs| {
-                        self.prompt_attention_residuals(
-                            visit,
-                            &layer,
-                            rows,
-                            outputs,
-                            control_batched,
-                        )
-                    })
-                    .transpose()?
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some((inputs, batched_controllers)) = attention_inputs {
-            projected = self.project_prompt_attention(
-                weights,
-                &layer,
-                visit,
-                &inputs,
-                batched_controllers,
-                !verify,
-            )?;
-        }
+        let (controller, control_batched, batched, projected) = self.prompt_attention_phase(
+            weights,
+            (visit, &layer),
+            (state, rows),
+            (verify, batch_router, banked, resident.is_some()),
+        )?;
         // Verification journals keep the per-row MLP history.
         let mlp_conv =
             if rows.iter().all(|row| row.journal.is_none()) && !self.draft_window_enabled() {
@@ -709,28 +627,24 @@ impl CpuForward {
                 self.finish_mlp_input(input, row.bank.as_ref(), physical, &layer)
             }
         });
+        let mut mlp_inputs = match batched {
+            Some(inputs) => inputs,
+            None => inputs.collect::<Result<Vec<_>, _>>()?,
+        };
         let (outputs, written) = if batch_router {
-            let mut inputs = match batched {
-                Some(inputs) => inputs,
-                None => inputs.collect::<Result<Vec<_>, _>>()?,
-            };
             if let Some(resident) = resident {
                 (
-                    resident.execute(self, rows, &inputs, destination)?,
+                    resident.execute(self, rows, &mlp_inputs, destination)?,
                     destination.is_some(),
                 )
             } else {
                 if let Some(controller) = controller {
-                    self.prompt_mlp_control(visit, &layer, rows, &mut inputs, controller)?;
+                    self.prompt_mlp_control(visit, &layer, rows, &mut mlp_inputs, controller)?;
                 }
-                let (mlp, retained) = self.prompt_routes(weights, physical, &prefix, inputs)?;
+                let (mlp, retained) = self.prompt_routes(weights, physical, &prefix, mlp_inputs)?;
                 self.prompt_experts(weights, physical, &prefix, &mlp, (retained, destination))?
             }
         } else {
-            let mlp_inputs = match batched {
-                Some(inputs) => inputs,
-                None => inputs.collect::<Result<Vec<_>, _>>()?,
-            };
             let mlp = mlp_inputs
                 .into_iter()
                 .map(|input| {
@@ -762,6 +676,84 @@ impl CpuForward {
             self.finish_layer(&layer, state, &mut row.stream, output)?;
         }
         Ok(())
+    }
+
+    fn prompt_attention_phase<'a>(
+        &self,
+        weights: &'a GgufTextWeights,
+        (visit, layer): (LayerVisit, &str),
+        (state, rows): (&mut VisitState, &mut [PromptRow<'_>]),
+        (verify, batch_router, banked, has_resident): (bool, bool, bool, bool),
+    ) -> Result<PromptAttnPlan<'a>, EngError> {
+        let batched_attention = batched_attention_allowed(
+            batch_router,
+            Switch::PartialResidentAttention.on(),
+            !self.draft_window_enabled()
+                && rows.len() > 1
+                && !verify
+                && rows.iter().all(|row| row.journal.is_none())
+                && crate::family::inkling::inkling2::cuda_projection::gguf::attention::prefill::enabled()
+                && weights.resident_attention().is_some(),
+        );
+        let chained = if batched_attention {
+            let iter = rows.iter().map(|row| (&row.stream, row.bank.as_ref()));
+            self.grouped_chained_attention(visit, layer, iter, state)?
+        } else {
+            None
+        };
+        if let Some(ChainedAttention::Host(values)) = chained.as_ref() {
+            self.diagnose_chained_projections(visit, layer, rows, weights, values)?;
+        }
+        let mut attention_inputs = if chained.is_some() {
+            None
+        } else {
+            self.prompt_attention_inputs(visit, layer, rows)?
+        };
+        // Without the resident batched router, preserve the interleave between
+        // per-row prefetch and route observation on cold expert layers.
+        let controller =
+            if batch_router && banked && !has_resident && multirow_controllers_enabled() {
+                let names = control_names(layer, Role::Mlp);
+                weights.batch_controller(
+                    names.each_ref().map(String::as_str),
+                    [self.spec.core.gate_rank as usize, self.hidden()],
+                    rows.len(),
+                    !self.draft_window_enabled(),
+                )?
+            } else {
+                None
+            };
+        let control_batched = controller.is_some() || has_resident;
+        let outputs = if let Some(chained) = chained {
+            Some(match chained {
+                ChainedAttention::Host(p) => {
+                    self.attention_prefill_batch(layer, visit, state, p)?
+                }
+                ChainedAttention::Resident(outputs) => outputs,
+            })
+        } else if let Some((inputs, bc)) =
+            batched_attention.then(|| attention_inputs.take()).flatten()
+        {
+            match self.attention_prefill_bridge(layer, visit, state, &inputs, None)? {
+                Some(outputs) => Some(outputs),
+                None => self
+                    .project_prompt_attention(weights, layer, visit, &inputs, bc, true)?
+                    .map(|p| self.attention_prefill_batch(layer, visit, state, p))
+                    .transpose()?,
+            }
+        } else {
+            None
+        };
+        let batched = outputs
+            .map(|out| self.prompt_attention_residuals(visit, layer, rows, out, control_batched))
+            .transpose()?;
+        let projected = attention_inputs
+            .map(|(inputs, bc)| {
+                self.project_prompt_attention(weights, layer, visit, &inputs, bc, !verify)
+            })
+            .transpose()?
+            .flatten();
+        Ok((controller, control_batched, batched, projected))
     }
 
     fn prompt_attention_residuals(
@@ -925,7 +917,7 @@ impl CpuForward {
         layer: &str,
         rows: &[PromptRow<'_>],
         weights: &GgufTextWeights,
-        fused: &[super::super::cpu_attention::AttentionProjection],
+        fused: &[AttentionProjection],
     ) -> Result<(), EngError> {
         use std::sync::atomic::{AtomicBool, Ordering};
         static DONE: AtomicBool = AtomicBool::new(false);
@@ -973,13 +965,12 @@ impl CpuForward {
         Ok(())
     }
 
-    #[allow(clippy::type_complexity)]
     fn prompt_attention_inputs(
         &self,
         visit: LayerVisit,
         layer: &str,
         rows: &[PromptRow<'_>],
-    ) -> Result<Option<(Vec<[Vec<f32>; 3]>, bool)>, EngError> {
+    ) -> Result<Option<PromptAttnInputs>, EngError> {
         if !prefill_projection_batch_enabled() {
             return Ok(None);
         }
@@ -1072,7 +1063,7 @@ impl CpuForward {
         inputs: &[[Vec<f32>; 3]],
         batched_controllers: bool,
         allow_q8_row_reuse: bool,
-    ) -> Result<Option<Vec<super::super::cpu_attention::AttentionProjection>>, EngError> {
+    ) -> Result<Option<Vec<AttentionProjection>>, EngError> {
         // Grouped verification shares this path but keeps the existing projection dispatch.
         let projected = self.prefill_attention_projections(
             weights,
