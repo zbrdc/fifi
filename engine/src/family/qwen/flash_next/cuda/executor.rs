@@ -1,7 +1,7 @@
 //! Flash-Next CUDA stepper adapter over the shared [`SerialDecode`] executor.
 //!
 //! [`FlashStepper`] bridges a [`ResumesState`] driver onto [`TokenStepper`] (`Kept` boundary
-//! packing, arena generation tracking, expert-bank prefill reports, and per-turn rung diagnostics),
+//! packing, arena generation tracking, and expert-bank prefill reports),
 //! and [`FlashCudaExecutor`] is a type alias for [`SerialDecode<FlashStepper<S>>`].
 
 use std::sync::Arc;

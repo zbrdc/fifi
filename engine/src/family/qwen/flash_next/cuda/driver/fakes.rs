@@ -223,6 +223,7 @@ pub(in super::super) struct FakeChunkDevice {
     /// The last state the resume seam wrote back, as read.
     pub(in super::super) state: Vec<(StateSlot, Vec<u8>)>,
     pub(in super::super) track_windows: bool,
+    /// Tracks whether the fake device is inside a prefill window.
     pub(in super::super) in_prefill: bool,
     pub(in super::super) compact: bool,
     pub(in super::super) require_prefill_multi: bool,
@@ -405,15 +406,10 @@ pub(in super::super) struct FakeFeeds {
     /// The first key of every device pair set (the device route hands them over in order).
     pub(in super::super) pairs: Vec<f32>,
     pub(in super::super) resets: usize,
-    /// PLE updates seen, for `fail_update_after`.
-    pub(in super::super) ple_calls: usize,
     /// The token whose `begin` fails.
     pub(in super::super) fail_begin: Option<u32>,
     /// Fails the PLE update.
     pub(in super::super) fail_update: bool,
-    /// Fails the PLE update after this many successful calls (a mid-turn
-    /// death that leaves earlier steps complete).
-    pub(in super::super) fail_update_after: Option<usize>,
     /// The width of the update (the stream's, unless a test breaks it).
     pub(in super::super) update_width: Option<usize>,
     pub(in super::super) start_width: Option<usize>,
@@ -515,9 +511,7 @@ impl TokenFeeds for FakeFeeds {
     }
 
     fn ple_update(&mut self, token: u32, stream: &[f32]) -> Result<Vec<f32>, EngError> {
-        let calls = self.ple_calls;
-        self.ple_calls += 1;
-        if self.fail_update || self.fail_update_after.is_some_and(|n| calls >= n) {
+        if self.fail_update {
             return Err(EngError::Checkpoint("the PLE step failed".into()));
         }
         self.updates.push((token, stream.to_vec()));
