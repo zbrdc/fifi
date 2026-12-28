@@ -502,12 +502,13 @@ pub(crate) fn packed_kv_geometry_ok(heads: usize, kv_heads: usize, head_dim: usi
 }
 
 /// Returns `true` when `pair` selects a genuine packed low-bit or asymmetric K/V representation
-/// executed through `kv_packed_attn.cu` rather than uniform `F16` or `Int8G32`.
+/// executed through `kv_packed_attn.cu` rather than uniform `F16`, `F32`, or `Int8G32`.
 pub(crate) fn is_packed_kv_pair(pair: crate::family::kv_format::KvPlanePair) -> bool {
     use crate::family::kv_format::KvFormat;
     let is_f16 = pair.k == KvFormat::F16 && pair.v == KvFormat::F16;
+    let is_f32 = pair.k == KvFormat::F32 && pair.v == KvFormat::F32;
     let is_q8 = pair.k == layout::KV_INT8_G32 && pair.v == layout::KV_INT8_G32;
-    !is_f16 && !is_q8
+    !is_f16 && !is_f32 && !is_q8
 }
 
 /// Parses an explicit `FIFI_STEP_KV_FORMAT` override: `Some(true)` for `q8`/`int8`/`1`/`on`/`true`,

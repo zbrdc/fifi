@@ -818,4 +818,27 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn f32_kv_pair_is_unpacked_and_admits_dsa_without_transform() {
+        use crate::family::kv_format::{KvPlanePair, KvTransformMeta};
+
+        let f32_pair = KvPlanePair::uniform(KvFormat::F32, KvTransformMeta::NONE);
+        assert!(!crate::family::step::is_packed_kv_pair(f32_pair));
+        assert!(
+            crate::family::step::attend::admit_step_kv_transform_for_pair(
+                KvTransformMeta::NONE,
+                f32_pair,
+                4,
+                4,
+                16,
+                true,
+                false,
+            )
+            .is_ok()
+        );
+        assert!(
+            crate::family::step::resolve_step_kv_plane_pair(4, 4, 16, Some("f32"), false).is_err()
+        );
+    }
 }
