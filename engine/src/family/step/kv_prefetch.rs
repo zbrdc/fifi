@@ -207,15 +207,17 @@ impl PrefetchMetrics {
     }
 }
 
-/// Reusable scratch buffers for zero-churn layer-ahead prefetch calls.
+/// Reusable scratch buffers retaining vector backing capacity across layer-ahead calls.
+///
+/// The internal `BTreeSet` scratch fields release nodes on `clear()`.
 #[derive(Clone, Debug)]
 pub(crate) struct PrefetchScratch {
     seen_blocks: BTreeSet<usize>,
     seen_entries: BTreeSet<(usize, ChunkId)>,
     ready_entries: BTreeSet<(usize, ChunkId)>,
-    /// Reusable plan populated by [`LayerAheadPrefetcher::select_ahead_into`].
+    /// Plan output filled by [`LayerAheadPrefetcher::select_ahead_into`].
     pub(crate) plan: LayerPrefetchPlan,
-    /// Reusable bound output populated by [`LayerAheadPrefetcher::complete_and_bind_into`].
+    /// Bound output filled by [`LayerAheadPrefetcher::complete_and_bind_into`].
     pub(crate) bound: BoundLayerPrefetch,
 }
 
@@ -321,6 +323,7 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
     /// Phase 1 without per-layer plan allocation: writes deduplicated tier splits into `scratch`.
     ///
     /// Returns `Ok(false)` for target layers at or past `num_layers`.
+    /// Callers read `scratch.plan` only after `Ok(true)`.
     pub(crate) fn select_ahead_into<F>(
         &self,
         current_layer: usize,
@@ -441,7 +444,7 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
     pub(crate) fn submit_missing_from_scratch(
         &mut self,
         backend: &mut B,
-        scratch: &mut PrefetchScratch,
+        scratch: &PrefetchScratch,
     ) -> Result<usize, EngError> {
         self.submit_missing_slices(
             backend,
@@ -469,6 +472,8 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
     }
 
     /// Phase 3 writing bound hits and exact fallback misses into reusable `scratch.bound`.
+    ///
+    /// Callers read `scratch.bound` only after `Ok(())`.
     pub(crate) fn complete_and_bind_into(
         &mut self,
         backend: &mut B,
@@ -515,6 +520,7 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
                         slot,
                         &self.slot_entries[slot],
                         &completion.ready_blocks,
+                        &mut scratch.seen_blocks,
                         &mut scratch.ready_entries,
                     )?;
                     Ok(completion)
@@ -573,10 +579,11 @@ fn validate_completion_blocks_into(
     slot: usize,
     submitted: &[(usize, ChunkId)],
     ready_blocks: &[usize],
+    seen_blocks: &mut BTreeSet<usize>,
     ready_out: &mut BTreeSet<(usize, ChunkId)>,
 ) -> Result<(), EngError> {
     ready_out.clear();
-    let mut seen_blocks = BTreeSet::new();
+    seen_blocks.clear();
     for &b in ready_blocks {
         if !submitted.iter().any(|&(sb, _)| sb == b) {
             return Err(EngError::Checkpoint(format!(
@@ -986,7 +993,7 @@ mod tests {
     #[derive(Default)]
     struct DrainTrackingBackend {
         waited_slots: Vec<usize>,
-        fail_slot: Option<usize>,
+        fail_slots: BTreeSet<usize>,
         next_ticket: u64,
     }
 
@@ -1009,7 +1016,7 @@ mod tests {
             ticket: Self::Ticket,
         ) -> Result<PrefetchCompletion, EngError> {
             self.waited_slots.push(slot);
-            if self.fail_slot == Some(slot) {
+            if self.fail_slots.contains(&slot) {
                 return Err(EngError::BadRequest(format!("drain failure slot {slot}")));
             }
             Ok(PrefetchCompletion {
@@ -1036,6 +1043,19 @@ mod tests {
         assert_eq!(prefetcher.drain_all(&mut backend).unwrap(), 0);
         assert!(backend.waited_slots.is_empty());
 
+        // Zero-miss occupied slot (ticket: None) clears without waiting on backend.
+        let zero_plan = prefetcher
+            .select_ahead(0, 8, &tracker, &[0], |_, _| false)
+            .unwrap()
+            .unwrap();
+        prefetcher
+            .submit_missing_blocks(&mut backend, zero_plan)
+            .unwrap();
+        assert_eq!(prefetcher.in_flight_count(), 1);
+        assert_eq!(prefetcher.drain_all(&mut backend).unwrap(), 1);
+        assert_eq!(prefetcher.in_flight_count(), 0);
+        assert!(backend.waited_slots.is_empty());
+
         for src in 0..2usize {
             let plan = prefetcher
                 .select_ahead(src, 8, &tracker, &[2 + src], |_, _| false)
@@ -1048,11 +1068,12 @@ mod tests {
         assert_eq!(prefetcher.in_flight_count(), 2);
         assert_eq!(prefetcher.drain_all(&mut backend).unwrap(), 2);
         assert_eq!(prefetcher.in_flight_count(), 0);
-        assert_eq!(backend.waited_slots, vec![2, 0]);
+        assert_eq!(backend.waited_slots, vec![0, 2]);
 
-        // Error on first drained slot still drains remaining occupied slot and returns error.
+        // Multiple failing slots drain completely and preserve the first error (slot 0).
         backend.waited_slots.clear();
-        backend.fail_slot = Some(0);
+        backend.fail_slots.insert(0);
+        backend.fail_slots.insert(2);
         for src in 0..2usize {
             let plan = prefetcher
                 .select_ahead(src, 8, &tracker, &[2 + src], |_, _| false)
@@ -1092,26 +1113,26 @@ mod tests {
         let slot_caps: Vec<usize> = prefetcher.slot_entries.iter().map(Vec::capacity).collect();
 
         for src in 0..8usize {
-            let picked = [0, 2, 3, 2, 4, 3];
+            let (picked, req): (&[usize], Vec<(usize, ChunkId)>) = match src % 4 {
+                0 => (&[0, 2, 3, 2, 4, 3], vec![(3, cid(9)), (4, cid(4))]),
+                1 => (&[0, 2], vec![]),
+                2 => (&[0, 4, 3, 4], vec![(3, cid(3)), (4, cid(4))]),
+                _ => (&[0, 2, 3, 2, 4, 3], vec![(3, cid(3)), (4, cid(4))]),
+            };
             let has_plan = prefetcher
-                .select_ahead_into(src, 10, &tracker, &picked, |b, _| b == 2, &mut scratch)
+                .select_ahead_into(src, 10, &tracker, picked, |b, _| b == 2, &mut scratch)
                 .unwrap();
             assert!(has_plan);
             let slot = prefetcher
-                .submit_missing_from_scratch(&mut backend, &mut scratch)
+                .submit_missing_from_scratch(&mut backend, &scratch)
                 .unwrap();
             assert_eq!(slot, (src + 2) % 2);
-            let req = if src % 3 == 0 {
-                vec![(3, cid(9)), (4, cid(4))]
-            } else {
-                vec![(3, cid(3)), (4, cid(4))]
-            };
             prefetcher
                 .complete_and_bind_into(&mut backend, src + 2, &req, &mut scratch)
                 .unwrap();
 
             let alloc_plan = alloc_prefetcher
-                .select_ahead(src, 10, &tracker, &picked, |b, _| b == 2)
+                .select_ahead(src, 10, &tracker, picked, |b, _| b == 2)
                 .unwrap()
                 .unwrap();
             assert_eq!(scratch.plan, alloc_plan);
@@ -1123,6 +1144,7 @@ mod tests {
                 .unwrap();
             assert_eq!(scratch.bound, alloc_bound);
         }
+        assert_eq!(backend.submissions, alloc_backend.submissions);
         assert_eq!(prefetcher.metrics(), alloc_prefetcher.metrics());
         assert_eq!(scratch.plan.deduped_blocks.capacity(), cap_dedup);
         assert_eq!(scratch.plan.nvme_misses.capacity(), cap_miss);
