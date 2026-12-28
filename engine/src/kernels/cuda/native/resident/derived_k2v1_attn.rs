@@ -10,6 +10,7 @@
 use std::ffi::{c_float, c_int, c_void};
 use std::mem::{align_of, offset_of, size_of};
 
+use super::super::{product, size};
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
 #[repr(C)]
@@ -925,17 +926,6 @@ pub(in crate::kernels::cuda) struct DerivedK2v1DataRaw<'a> {
     pub(in crate::kernels::cuda) out_v: RawRange<'a>,
     pub(in crate::kernels::cuda) status: RawRange<'a>,
     pub(in crate::kernels::cuda) ints: DerivedK2v1Ints,
-}
-
-fn size(n: c_int) -> Result<usize, DeviceFailure> {
-    usize::try_from(n).map_err(|_| invalid_argument())
-}
-
-fn product(factors: &[usize]) -> Result<usize, DeviceFailure> {
-    factors
-        .iter()
-        .try_fold(1usize, |acc, &f| acc.checked_mul(f))
-        .ok_or_else(invalid_argument)
 }
 
 fn fits_aligned(r: &RawRange<'_>, need: usize, align: usize) -> bool {

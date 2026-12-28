@@ -722,6 +722,19 @@ fn invalid_argument() -> DeviceFailure {
     }
 }
 
+/// Converts a non-negative `c_int` to `usize`, returning `invalid_argument` for negative values.
+pub(in crate::kernels::cuda::native) fn size(n: c_int) -> Result<usize, DeviceFailure> {
+    usize::try_from(n).map_err(|_| invalid_argument())
+}
+
+/// Multiplies `factors` with overflow checking, returning `invalid_argument` on overflow.
+pub(in crate::kernels::cuda::native) fn product(factors: &[usize]) -> Result<usize, DeviceFailure> {
+    factors
+        .iter()
+        .try_fold(1usize, |acc, &f| acc.checked_mul(f))
+        .ok_or_else(invalid_argument)
+}
+
 fn checked(status: c_int, stage: c_int) -> Result<(), DeviceFailure> {
     if status == STATUS_OK {
         Ok(())

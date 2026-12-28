@@ -18,6 +18,7 @@
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 
+use super::super::size;
 use super::{
     DeviceFailure, MAX_DIM, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument,
     pack_bytes,
@@ -67,10 +68,6 @@ pub(in crate::kernels::cuda) struct SwigluRaw<'a> {
     pub(in crate::kernels::cuda) gu: RawRange<'a>,
     pub(in crate::kernels::cuda) xf: RawRange<'a>,
     pub(in crate::kernels::cuda) ints: SwigluInts,
-}
-
-fn size(n: c_int) -> Result<usize, DeviceFailure> {
-    usize::try_from(n).map_err(|_| invalid_argument())
 }
 
 fn check_swiglu(call: &SwigluRaw<'_>) -> Result<(), DeviceFailure> {

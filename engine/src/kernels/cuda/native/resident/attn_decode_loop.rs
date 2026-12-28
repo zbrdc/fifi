@@ -14,6 +14,7 @@
 
 use std::ffi::{c_int, c_void};
 
+use super::super::{product, size};
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
 /// Mirror of `inference_cuda_attn_decode_loop_args` in `attn_decode_loop.h`, field for field.
@@ -78,17 +79,6 @@ pub(in crate::kernels::cuda) fn attn_loop_part_floats(
 ) -> Result<usize, DeviceFailure> {
     // SAFETY: a pure function of its three integers; it reads no memory and needs no device.
     Ok(unsafe { attn_decode_loop_part_floats_raw(ints.m, ints.n_kv_head, ints.max_splits) })
-}
-
-fn size(n: c_int) -> Result<usize, DeviceFailure> {
-    usize::try_from(n).map_err(|_| invalid_argument())
-}
-
-fn product(factors: &[usize]) -> Result<usize, DeviceFailure> {
-    factors
-        .iter()
-        .try_fold(1usize, |acc, &factor| acc.checked_mul(factor))
-        .ok_or_else(invalid_argument)
 }
 
 const DIM: usize = 256;
