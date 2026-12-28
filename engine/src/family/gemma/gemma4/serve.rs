@@ -682,9 +682,42 @@ mod device {
         fn park_idle_session(
             &mut self,
             st: &mut Self::Session,
-            _reason: crate::family::session_park::ParkReason,
-            _cancel: &std::sync::atomic::AtomicBool,
+            reason: crate::family::session_park::ParkReason,
+            cancel: &std::sync::atomic::AtomicBool,
         ) -> Result<(), EngError> {
+            if matches!(reason, crate::family::session_park::ParkReason::IdleTurnEnd)
+                && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let history = st.core.history();
+                if self.model.gpu_cow_enabled() {
+                    let pub_len = st.pos.min(history.len());
+                    if pub_len >= bolt::COW_BLOCK_TOKENS {
+                        let _ = self.model.publish_seq_prefix(&st.seq, &history[..pub_len]);
+                    }
+                }
+                if self.prefix.limits().entries > 0
+                    && st.core.is_finished()
+                    && st.pos >= 1
+                    && st.core.pending().is_some()
+                    && st.pos.checked_add(1) == Some(history.len())
+                {
+                    let identity = self.identity.clone();
+                    let model = &self.model;
+                    let save_res = st.core.save_finished_prefix(
+                        &mut self.prefix,
+                        history,
+                        identity,
+                        st.pos,
+                        || model.snapshot_seq(&st.seq, st.pos),
+                    );
+                    match save_res {
+                        Ok(true) => self.spill_after_save(),
+                        Ok(false) | Err(EngError::MemoryPlan(_)) => {}
+                        Err(err @ EngError::Backend { .. }) => return Err(err),
+                        Err(_) => {}
+                    }
+                }
+            }
             self.model.invalidate_graph_for_seq(st.seq.id);
             self.reset(st)?;
             let min_cells = INITIAL_CELLS.min(self.model.cells());

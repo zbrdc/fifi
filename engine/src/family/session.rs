@@ -979,13 +979,45 @@ impl DecodeSession {
         Ok(self.clone())
     }
 
+    /// Saves the model state of a finished decoded session into the store as a tip entry.
+    /// The call requires a pending token, a finished session, a `key` equal to the held history,
+    /// and `fed + 1 == key.len()`. Prefill saves must continue to use [`Self::save_prefix`].
+    pub(crate) fn save_finished_prefix<S, P: PartialEq>(
+        &self,
+        store: &mut PrefixStore<S, P>,
+        key: &[u32],
+        path: P,
+        fed: usize,
+        mut snapshot: impl FnMut() -> Result<S>,
+    ) -> Result<bool> {
+        let pending = self.checked_save_pending(key, fed, true)?;
+        let observed = std::mem::replace(&mut store.restored, self.restored_prefix);
+        let result = store.save(key, pending, path, SaveKind::Tip, &mut snapshot);
+        store.restored = observed;
+        result
+    }
+
     fn prefix_save_pending(&self, key: &[u32], fed: usize) -> Result<u32> {
+        self.checked_save_pending(key, fed, false)
+    }
+
+    fn checked_save_pending(&self, key: &[u32], fed: usize, require_finished: bool) -> Result<u32> {
         let Some(pending) = self.pending else {
             return Err(EngError::BadRequest(
                 "a prefix save needs a pending token".to_string(),
             ));
         };
-        if self.finished || self.history != key || self.prompt_len != key.len() {
+        if require_finished && !self.finished {
+            return Err(EngError::BadRequest(
+                "a finished prefix save requires a finished session".to_string(),
+            ));
+        }
+        let state_ok = if require_finished {
+            self.history == key
+        } else {
+            !self.finished && self.history == key && self.prompt_len == key.len()
+        };
+        if !state_ok {
             return Err(EngError::BadRequest(
                 "the prefix key differs from the held prompt".to_string(),
             ));
@@ -9657,5 +9689,95 @@ mod tests {
         assert!(matches!(owned, std::borrow::Cow::Owned(_)));
         assert_eq!(owned.as_ref(), &[1, 2, 3, 4, 5]);
         assert!(multi.contiguous_bytes("t", 4).is_err());
+    }
+
+    #[test]
+    fn save_finished_prefix_parks_decoded_turn_and_preserves_prefill_contract() {
+        let mut store: PrefixStore<Vec<u32>, u32> = PrefixStore::with_limits(StoreLimits {
+            roots: 0,
+            entries: 2,
+        });
+        let mut session = DecodeSession::default();
+        let mut model = Fake::new();
+        let prompt = [1u32, 2, 3];
+        session.prefill(&mut model, &prompt, LIMIT).unwrap();
+        // Unfinished session is rejected by save_finished_prefix.
+        assert!(matches!(
+            session.save_finished_prefix(&mut store, &prompt, 0, model.fed(), || Ok(model
+                .fed
+                .clone())),
+            Err(EngError::BadRequest(_))
+        ));
+        let mut job = generation().with_max_tokens(2);
+        let batches =
+            decode_all(&mut session, &mut model, &mut job, &limits(&EOS_NONE)).finished_batches();
+        assert_eq!(batches.last().unwrap().finish, Some(DecodeFinish::Length));
+        assert!(session.is_finished());
+        let key = session.history().to_vec();
+        let fed = model.fed();
+        assert_eq!(fed + 1, key.len());
+        assert!(session.pending().is_some());
+
+        // Prefill-only save_prefix still refuses finished sessions.
+        assert!(matches!(
+            session.save_prefix(&mut store, &key, 0, fed, SaveKind::Tip, || Ok(model
+                .fed
+                .clone())),
+            Err(EngError::BadRequest(_))
+        ));
+        // Wrong fed count or wrong key is rejected.
+        assert!(matches!(
+            session.save_finished_prefix(&mut store, &key, 0, fed.saturating_sub(1), || Ok(
+                Vec::new()
+            )),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            session.save_finished_prefix(&mut store, &prompt, 0, fed, || Ok(Vec::new())),
+            Err(EngError::BadRequest(_))
+        ));
+        // Valid finished decoded turn saves cleanly as Tip and restores into a fresh session.
+        assert!(
+            session
+                .save_finished_prefix(&mut store, &key, 0, fed, || Ok(model.fed.clone()))
+                .unwrap()
+        );
+        assert_eq!(store.entries_len(), 1);
+        let mut extended = key.clone();
+        extended.push(6);
+        let mut next = DecodeSession::default();
+        let mut restored_state = Vec::new();
+        let covered = next
+            .restore_prefix(&mut store, &extended, 0, |saved| {
+                restored_state = saved.clone();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(covered, key.len());
+        assert_eq!(restored_state, model.fed);
+        assert_eq!(next.pending(), session.pending());
+        assert!(!next.is_finished());
+
+        // EOS-finished turn clears pending, so save_finished_prefix refuses it.
+        let mut eos_session = DecodeSession::default();
+        let mut eos_model = EosStep { eos: 7, fed: 0 };
+        eos_session.prefill(&mut eos_model, &[1, 2], LIMIT).unwrap();
+        let mut eos_job = generation().with_max_tokens(4);
+        let eos_batches = decode_all(
+            &mut eos_session,
+            &mut eos_model,
+            &mut eos_job,
+            &limits(&[7]),
+        )
+        .finished_batches();
+        assert_eq!(eos_batches[0].finish, Some(DecodeFinish::Stop));
+        assert!(eos_session.is_finished());
+        assert_eq!(eos_session.pending(), None);
+        let eos_key = eos_session.history().to_vec();
+        assert!(matches!(
+            eos_session
+                .save_finished_prefix(&mut store, &eos_key, 0, eos_model.fed(), || Ok(Vec::new())),
+            Err(EngError::BadRequest(_))
+        ));
     }
 }
