@@ -1,13 +1,13 @@
-//! Shared resident CUDA card device adapter (`CardDevice`, `CardStep`), single-engine guard,
-//! and recipe-driven GGUF `LoopStep` serving helpers (`PooledSessions` + `SerialDecode` +
-//! `SessionPark` + `HostStoreDisk`).
+//! Shared resident CUDA card device adapter (`CardDevice`, `CardStep`) and recipe-driven GGUF
+//! `LoopStep` serving helpers (`PooledSessions` + `SerialDecode` + `SessionPark` +
+//! `HostStoreDisk`).
 //!
 //! Previously lived inside `family::step::loop_step::serve` and `family::step::loop_step::step`; placing the
 //! shared `CardDevice` and `LoopStep` helpers under `family::step` provides one authoritative
 //! card-serving seam for any model whose layer recipe targets `LoopStep`, while model-specific
 //! startup and precision policy stay in each family module.
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 use crate::EngError;
 use crate::family::{
@@ -15,7 +15,6 @@ use crate::family::{
     project::Projector,
     sampler::Sampler,
     session::{Kept, StoreLimits},
-    session_park::SingleEngineGuard,
     step::dense_blocks::DenseWeightRegistry,
     step::expert_store::CompactedExpertStore,
     step::loop_shape::RopePlan,
@@ -726,39 +725,5 @@ impl DeviceStep for CardDevice {
     );
     fn dormant_executor(&self) -> Option<&crate::family::step::dormant_exec::StepDormantExecutor> {
         self.step.dormant_executor()
-    }
-}
-
-static CARD_ENGINE_BUILT: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn acquire_card_guard() -> Result<SingleEngineGuard, EngError> {
-    SingleEngineGuard::acquire(
-        &CARD_ENGINE_BUILT,
-        "engine config: the card step of this lineage builds one engine per process: its weights are leaked for the process lifetime; configure a single entry served by it and restart the process to reload",
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_committed_guard_keeps_the_flag_and_an_uncommitted_one_releases_it() {
-        use std::sync::atomic::Ordering;
-        assert!(!CARD_ENGINE_BUILT.load(Ordering::Acquire));
-        let uncommitted = acquire_card_guard().expect("the first build takes the flag");
-        let refused = acquire_card_guard().expect_err("a second build in one process");
-        assert!(
-            refused.describe().contains("one engine per process"),
-            "{refused:?}"
-        );
-        drop(uncommitted);
-        assert!(!CARD_ENGINE_BUILT.load(Ordering::Acquire));
-
-        let mut committed = acquire_card_guard().expect("the flag was released");
-        committed.commit();
-        drop(committed);
-        assert!(CARD_ENGINE_BUILT.load(Ordering::Acquire));
-        CARD_ENGINE_BUILT.store(false, Ordering::Release);
     }
 }

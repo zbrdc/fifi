@@ -1163,7 +1163,7 @@ pub(crate) type TappedDflash2Executor<S> =
 pub(crate) fn open_dflash2_executor<S: TappedStep>(
     step: S,
     ctx: Rc<CudaContext>,
-    head: &'static NativeWeight,
+    head: impl Into<crate::family::speculate::cuda_output::CudaHeadRef>,
     file: &Arc<GgufWeights>,
     vocab: usize,
     hidden: usize,

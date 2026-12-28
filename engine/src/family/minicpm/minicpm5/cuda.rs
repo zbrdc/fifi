@@ -23,10 +23,9 @@ use crate::family::{
         KvPrecisionPolicy, KvPrecisionPreset, KvPrecisionResolution, KvQualificationScope,
         KvTransformMeta,
     },
-    project::cuda::{CudaWeights, served_admission},
-    session_park::SingleEngineGuard,
+    project::cuda::served_admission,
     step::attend,
-    step::card_device::{CardDevice, acquire_card_guard, embed_table_keep_free},
+    step::card_device::{CardDevice, embed_table_keep_free},
     step::delta,
     step::dormant_exec::StepPlanSpec,
     step::expert_store::CompactedExpertStore,
@@ -334,7 +333,7 @@ pub(crate) fn minicpm5_kv_bytes_per_cell_for(
 #[allow(clippy::too_many_arguments)]
 fn open_minicpm5_planned_with_experts<'a>(
     ctx: Rc<CudaContext>,
-    weights: &'a CudaWeights,
+    weights: impl Into<crate::family::step::loop_step::step::WeightsBacking<'a>>,
     spec: MiniCPM5Spec,
     trained: usize,
     requested: Option<usize>,
@@ -363,6 +362,9 @@ fn open_minicpm5_planned_with_experts<'a>(
         |q8| minicpm5_step_spec(spec, q8, q8_default_on),
     )
 }
+
+#[cfg(test)]
+use crate::family::project::cuda::CudaWeights;
 
 #[cfg(test)]
 pub(crate) fn open_minicpm5_model<'a>(
@@ -421,7 +423,7 @@ pub(crate) fn open_minicpm5_device_step(
         kv_per_cell.saturating_mul(u64::try_from(cells).unwrap_or(1)),
         &["FIFI_HOST_EXPERT_BYTES"],
     )?;
-    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    let loaded = Arc::new(loaded);
     let piece = PrefillGeometry::default().piece_rows;
     let step = open_minicpm5_planned_with_experts(
         ctx,
@@ -459,7 +461,6 @@ fn load_minicpm5_step(
     piece: usize,
     sessions_target: usize,
     evict_cfg: crate::family::mem::moe_evict::MoeEvictConfig,
-    guard: &mut SingleEngineGuard,
 ) -> Result<(Rc<CudaContext>, Arc<GgufWeights>, LoopStep<'static>), EngError> {
     let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
     let limits = GgufLimits {
@@ -523,8 +524,7 @@ fn load_minicpm5_step(
         )?;
         (loaded, None)
     };
-    guard.commit();
-    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    let loaded = Arc::new(loaded);
     let mut step = open_minicpm5_planned_with_experts(
         Rc::clone(&ctx),
         loaded,
@@ -578,7 +578,6 @@ pub(crate) fn start_minicpm5(
     let trained = u32::try_from(spec.context).unwrap_or(u32::MAX);
     bounded_context("card", context_limit, trained)?;
     geometry.check_capacity(spec.hidden as usize)?;
-    let mut guard = acquire_card_guard()?;
     let evict_cfg = crate::family::mem::moe_evict::MoeEvictConfig::from_env()?;
     let requested = context_limit.map(|v| v as usize);
     let piece = geometry.piece_rows;
@@ -604,7 +603,6 @@ pub(crate) fn start_minicpm5(
                 piece,
                 crate::family::seq_plan::GLOBAL_SESSION_TARGET,
                 evict_cfg,
-                &mut guard,
             )?;
             let rows = step.cache_rows();
             let (kv_fmt, kv_tx) = (step.kv_format_label(), step.kv_transform_label());
@@ -652,8 +650,7 @@ pub(crate) fn start_minicpm5(
 
     spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
         let began = Instant::now();
-        let (_ctx, gguf, step) =
-            load_minicpm5_step(&path, spec, requested, piece, 1, evict_cfg, &mut guard)?;
+        let (_ctx, gguf, step) = load_minicpm5_step(&path, spec, requested, piece, 1, evict_cfg)?;
         let rows = step.cache_rows();
         let (kv_fmt, kv_tx) = (step.kv_format_label(), step.kv_transform_label());
         let numeric_path = step.numeric_path();

@@ -4515,15 +4515,11 @@ mod residency_tests {
         ] {
             assert!(holds_memory_until_restart(family), "{family}");
         }
-        assert_eq!(
-            holds_memory_until_restart(crate::family::muse_glimmer::FAMILY),
-            cfg!(all(feature = "native-cuda", target_os = "linux")),
-            "muse_glimmer holds memory until restart iff Linux native-cuda leaks CudaWeights"
-        );
         for family in [
             super::fake::FAMILY,
             crate::family::flint::FAMILY,
             crate::family::gemma::gemma4::FAMILY,
+            crate::family::muse_glimmer::FAMILY,
         ] {
             assert!(!holds_memory_until_restart(family), "{family}");
         }

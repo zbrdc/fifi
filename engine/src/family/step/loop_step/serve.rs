@@ -8,9 +8,8 @@
 //! host sampler. The embedding row is gathered on the host: the table is not part of the device
 //! load.
 //!
-//! Lifetime: the worker needs an executor without a lifetime and the step borrows the device
-//! load, so the load is `Box::leak`ed once per engine. ONE card engine is built per process: a
-//! guard takes the flag before the first leak, and a retry in the same process is refused.
+//! Lifetime: [`LoopStep`] owns `Arc<CudaWeights>` directly and frees device weights on drop
+//! after draining pending stream work, so multiple engines can load and unload without a restart.
 
 use std::{path::PathBuf, rc::Rc, sync::Arc, time::Instant};
 
@@ -24,8 +23,7 @@ use crate::family::{
     pooled_sessions::{pooled_sessions_refusal, resolve_pooled_sessions_with_notice},
     project::cuda::{CudaWeights, served_admission},
     session::{DecodeSession, StoreLimits},
-    session_park::SingleEngineGuard,
-    step::card_device::{CardDevice, acquire_card_guard, embed_table_keep_free, open_card_disk},
+    step::card_device::{CardDevice, embed_table_keep_free, open_card_disk},
     step::dense_blocks::{DenseWeightRegistry, log_card_load_profile, open_dense_card_weights},
     step::expert_store,
     step::pooled_host::{PooledDeviceStep, finish_pooled_step_host, pooled_reuse_gguf_disk},
@@ -71,7 +69,6 @@ pub(crate) fn load_card_step(
     dflash2: bool,
     sessions: usize,
     exact_sessions: bool,
-    guard: &mut SingleEngineGuard,
     geometry: PrefillGeometry,
     resolve_model: ModelResolver,
 ) -> Result<CardLoadBundle, EngError> {
@@ -176,15 +173,14 @@ pub(crate) fn load_card_step(
         let (loaded, dense_blocks) = open_dense_card_weights(&ctx, &gguf, &model)?;
         (loaded, None, dense_blocks)
     };
-    guard.commit();
     let weights_upload_ms = t_weights.elapsed().as_secs_f64() * 1e3;
     crate::family::mem::alloc_sampler::sample("q36_weights");
     let t_step = Instant::now();
-    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    let loaded = Arc::new(loaded);
     let trained = (effective_trained as usize).min(model.shape.context);
     let mut step = match LoopStep::open_planned_with_experts(
         Rc::clone(&ctx),
-        loaded,
+        Arc::clone(&loaded),
         &model,
         routing,
         trained,
@@ -327,7 +323,6 @@ pub(crate) fn start_with_sessions(
         crate::family::yarn_policy::scaled_context_ceiling(trained, yarn_override);
     bounded_context("card", context_limit, effective_trained)?;
     let dflash2 = crate::family::step::spec_host::Dflash2ServeOptions::from_env()?;
-    let mut guard = acquire_card_guard()?;
     let requested = context_limit.map(|limit| limit as usize);
     let env = super::step::step_pooled_sessions_from_env();
     let pooled_seqs = resolve_pooled_sessions_with_notice(max_seqs, env, dflash2.is_some());
@@ -344,7 +339,6 @@ pub(crate) fn start_with_sessions(
                 false,
                 seqs,
                 !allow_single,
-                &mut guard,
                 geometry,
                 resolve_model,
             )?;
@@ -433,7 +427,6 @@ pub(crate) fn start_with_sessions(
             dflash2.is_some(),
             1,
             true,
-            &mut guard,
             geometry,
             resolve_model,
         )?;
@@ -455,7 +448,7 @@ pub(crate) fn start_with_sessions(
             let mut effective_opts = opts.clone();
             effective_opts.max_drafts = Some(max_drafts);
             step.enable_verify_spec(max_drafts)?;
-            let (head, visits) = (step.head_weight(), step.visit_count());
+            let (head, visits) = (step.head_ref(), step.visit_count());
             let (mut spec, active_k) = crate::family::step::spec_host::open_dflash2_executor(
                 step,
                 Rc::clone(&ctx),
@@ -579,7 +572,6 @@ pub(crate) fn start_loop_card(
     if crate::family::step::dormant_exec::DormantExecConfig::from_env()?.is_some() {
         desc.init_plan_spec.check_dormant_topology_support()?;
     }
-    let mut guard = acquire_card_guard()?;
     let requested = context_limit.map(|v| v as usize);
     let piece = geometry.piece_rows;
     let slack = piece.max(16);
@@ -598,8 +590,7 @@ pub(crate) fn start_loop_card(
         let keep_free = keep_free.saturating_add(if desc.dflash2.is_some() { 2 << 30 } else { 0 });
         let (loaded, mut expert_store) =
             load_weights(&ctx, &gguf, &file, piece, slack, requested, keep_free)?;
-        guard.commit();
-        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let loaded = Arc::new(loaded);
         let mut step = LoopStep::open_spec_planned(
             Rc::clone(&ctx),
             loaded,
@@ -625,7 +616,7 @@ pub(crate) fn start_loop_card(
             let mut effective_opts = opts.clone();
             effective_opts.max_drafts = Some(max_drafts);
             step.enable_verify_spec(max_drafts)?;
-            let (head, visits) = (step.head_weight(), step.visit_count());
+            let (head, visits) = (step.head_ref(), step.visit_count());
             let (mut dflash_exec, active_k) =
                 crate::family::step::spec_host::open_dflash2_executor(
                     step,

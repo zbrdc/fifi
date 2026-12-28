@@ -36,6 +36,7 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     fs::File,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -300,6 +301,29 @@ impl CudaWeights {
         self.index.get(name).map(|&slot| &self.weights[slot])
     }
 
+    pub(crate) fn index_of(&self, name: &str) -> Option<usize> {
+        self.index.get(name).copied()
+    }
+
+    pub(crate) fn index_of_required(&self, family: &str, name: &str) -> Result<usize, EngError> {
+        self.index_of(name)
+            .ok_or_else(|| EngError::Checkpoint(format!("{family}: missing weight {name}")))
+    }
+
+    pub(crate) fn native_at(&self, index: usize) -> Option<&NativeWeight> {
+        match self.weights.get(index) {
+            Some(CudaWeight::Native { weight, .. }) => Some(weight),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn raw_at(&self, index: usize) -> Option<&DeviceBuffer> {
+        match self.weights.get(index) {
+            Some(CudaWeight::Raw { buffer, .. }) => Some(buffer),
+            _ => None,
+        }
+    }
+
     /// Applies an elementwise host transform to an uploaded raw F32 tensor and re-uploads it
     /// once at load time (zero extra runtime kernel launches).
     pub(crate) fn map_raw_f32(
@@ -501,6 +525,36 @@ impl CudaWeights {
 impl Drop for CudaWeights {
     fn drop(&mut self) {
         while self.weights.pop().is_some() {}
+    }
+}
+
+/// Borrowed or shared-owned CUDA weights backing an executor.
+#[derive(Clone)]
+pub(crate) enum WeightsBacking<'a> {
+    Borrowed(&'a CudaWeights),
+    Owned(Arc<CudaWeights>),
+}
+
+impl std::ops::Deref for WeightsBacking<'_> {
+    type Target = CudaWeights;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(weights) => weights,
+            Self::Owned(weights) => weights,
+        }
+    }
+}
+
+impl<'a> From<&'a CudaWeights> for WeightsBacking<'a> {
+    fn from(weights: &'a CudaWeights) -> Self {
+        Self::Borrowed(weights)
+    }
+}
+
+impl From<Arc<CudaWeights>> for WeightsBacking<'static> {
+    fn from(weights: Arc<CudaWeights>) -> Self {
+        Self::Owned(weights)
     }
 }
 

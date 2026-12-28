@@ -452,12 +452,12 @@ impl LoopStep<'_> {
     ) -> Result<Vec<crate::family::scoring::CompactRow>, EngError> {
         self.finish_moe_evict_mailbox_if_armed()?;
         self.reject_gated_or_ngram("prefill_compact_rows")?;
-        let output_norm = self.output_norm.ok_or_else(|| {
-            EngError::BadRequest(format!(
+        if self.output_norm_index.is_none() {
+            return Err(EngError::BadRequest(format!(
                 "{}: prefill_compact_rows requires output_norm.weight",
                 self.family
-            ))
-        })?;
+            )));
+        }
         let h = self.shape.hidden;
         if embed_rows.is_empty()
             || !embed_rows.len().is_multiple_of(h)
@@ -491,6 +491,9 @@ impl LoopStep<'_> {
             d.note_prefill_chunk(p0, m);
             d.seal_prefill(&self.ctx, &self.stream, &mut self.state, p0, m)?;
         }
+        let output_norm = self
+            .output_norm_buf()
+            .expect("validated output_norm_index above");
         let hidden = if let Some(ms) = &self.rows.mixed_site {
             self.ctx.hc_mean_rows(
                 &self.stream,
@@ -528,7 +531,7 @@ impl LoopStep<'_> {
                     d: h,
                     eps: self.shape.eps,
                     output_norm: output_norm.range(0, h * F32)?,
-                    head: self.head,
+                    head: self.head_weight(),
                     scratch: scratch_buf.range(0, scratch_buf.bytes())?,
                     fixup: Some(
                         self.rows
@@ -564,11 +567,11 @@ impl LoopStep<'_> {
             &self.io(exact),
             self.rows.mixed_site.as_ref(),
             self.gated_site.as_ref(),
-            self.output_norm,
+            self.output_norm_buf(),
             self.rows.gated.as_ref(),
             self.shape.hidden,
             self.shape.eps,
-            self.head,
+            self.head_weight(),
             self.softcap,
             &self.rows.core,
             row,
@@ -772,7 +775,7 @@ impl Model for LoopStep<'_> {
             family: self.family,
             ctx: &self.ctx,
             stream: &self.stream,
-            weights: self.weights,
+            weights: &self.weights,
             derived: self.derived_weights.as_ref(),
             product_q8: &self.rows.core.product_q8,
             fixup: &self.rows.core.fixup,
@@ -1309,11 +1312,11 @@ impl StepModelHost for LoopStep<'static> {
         &self.stream
     }
     fn host_output_norm(&self) -> &DeviceBuffer {
-        self.output_norm
+        self.output_norm_buf()
             .expect("gated steps reject StepModelHost verify")
     }
     fn host_head(&self) -> &NativeWeight {
-        self.head
+        self.head_weight()
     }
     fn host_vocab(&self) -> usize {
         self.shape.vocab
@@ -1372,6 +1375,14 @@ impl StepModelHost for LoopStep<'static> {
 }
 
 impl LoopStep<'static> {
+    /// Returns a lifetime-independent handle to the resident vocabulary head weight.
+    pub(crate) fn head_ref(&self) -> crate::family::speculate::cuda_output::CudaHeadRef {
+        crate::family::speculate::cuda_output::CudaHeadRef::from_weights(
+            &self.weights,
+            self.head_index,
+        )
+    }
+
     fn with_decode_heat<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, EngError>,

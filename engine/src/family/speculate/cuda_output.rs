@@ -11,6 +11,7 @@ use std::sync::Arc;
 use super::driver::{DraftOutput, TopKRow};
 pub(crate) use super::taps::{GgufEmbedding, TargetEmbedding};
 use crate::EngError;
+use crate::family::project::cuda::{CudaWeights, WeightsBacking};
 use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
 use crate::kernels::cuda::resident::shortlist::{
     self, ShortlistCall, ShortlistMassCall, ShortlistRowsCall,
@@ -31,11 +32,57 @@ struct ShortlistScratch {
     out: DeviceBuffer,
 }
 
+/// Target vocabulary head reference, either statically borrowed or backed by shared weights.
+pub(crate) enum CudaHeadRef {
+    Static(&'static NativeWeight),
+    Owned {
+        weights: Arc<CudaWeights>,
+        index: usize,
+    },
+}
+
+impl CudaHeadRef {
+    pub(crate) fn from_owned(weights: Arc<CudaWeights>, index: usize) -> Result<Self, EngError> {
+        if weights.native_at(index).is_none() {
+            return Err(EngError::BadRequest(format!(
+                "cuda draft head index {index} does not reference a native weight"
+            )));
+        }
+        Ok(Self::Owned { weights, index })
+    }
+
+    pub(crate) fn from_weights(weights: &WeightsBacking<'static>, index: usize) -> Self {
+        match weights {
+            WeightsBacking::Borrowed(w) => Self::Static(
+                w.native_at(index)
+                    .expect("validated output.weight native index"),
+            ),
+            WeightsBacking::Owned(w) => Self::from_owned(Arc::clone(w), index)
+                .expect("validated output.weight native index"),
+        }
+    }
+
+    pub(crate) fn as_weight(&self) -> &NativeWeight {
+        match self {
+            Self::Static(weight) => weight,
+            Self::Owned { weights, index } => weights
+                .native_at(*index)
+                .expect("validated native head index"),
+        }
+    }
+}
+
+impl From<&'static NativeWeight> for CudaHeadRef {
+    fn from(weight: &'static NativeWeight) -> Self {
+        Self::Static(weight)
+    }
+}
+
 /// Target LM-head and embedding adapter for CUDA model-conditioned drafters (DFlash2 / DSpark).
 pub(crate) struct CudaHeadOutput {
     ctx: Rc<CudaContext>,
     stream: DeviceStream,
-    head: &'static NativeWeight,
+    head: CudaHeadRef,
     embedding: GgufEmbedding,
     embed_norm_eps: Option<f32>,
     vocab: usize,
@@ -50,19 +97,21 @@ pub(crate) struct CudaHeadOutput {
 impl CudaHeadOutput {
     pub(crate) fn new(
         ctx: Rc<CudaContext>,
-        head: &'static NativeWeight,
+        head: impl Into<CudaHeadRef>,
         file: &Arc<GgufWeights>,
         vocab: usize,
         hidden: usize,
         max_m: usize,
         embed_norm_eps: Option<f32>,
     ) -> Result<Self, EngError> {
+        let head = head.into();
+        let head_w = head.as_weight();
         let max_m = max_m.clamp(1, MAX_BATCH_ROWS);
-        if head.n_rows() != vocab || head.k() != hidden {
+        if head_w.n_rows() != vocab || head_w.k() != hidden {
             return Err(EngError::BadRequest(format!(
                 "cuda draft head shape mismatch: weight is {}x{}, expected {}x{}",
-                head.n_rows(),
-                head.k(),
+                head_w.n_rows(),
+                head_w.k(),
                 vocab,
                 hidden
             )));
@@ -167,8 +216,13 @@ impl CudaHeadOutput {
                 ncols: m,
             },
         )?;
-        self.ctx
-            .matvec_native_invariant(&self.stream, self.head, q8_range, y_range, m)?;
+        self.ctx.matvec_native_invariant(
+            &self.stream,
+            self.head.as_weight(),
+            q8_range,
+            y_range,
+            m,
+        )?;
         Ok(y_bytes_len)
     }
 
@@ -473,8 +527,13 @@ impl DraftOutput for CudaHeadOutput {
                     ncols: rows,
                 },
             )?;
-            self.ctx
-                .matvec_native_invariant(&self.stream, self.head, q8_range, y_range, rows)?;
+            self.ctx.matvec_native_invariant(
+                &self.stream,
+                self.head.as_weight(),
+                q8_range,
+                y_range,
+                rows,
+            )?;
             let guard = self.shortlist_scratch.borrow();
             let buf = guard.as_ref().expect("shortlist scratch initialized");
             read_batch_top_k(
@@ -752,5 +811,26 @@ mod tests {
         q8_reupload.read_at(&consumer, 0, &mut want).unwrap();
         assert_eq!(got, want);
         crate::kernels::cuda::record_device_test_passed(NAME);
+    }
+
+    #[test]
+    fn cuda_head_ref_rejects_out_of_range_index() {
+        let empty = Arc::new(CudaWeights::from_weights(Vec::new()).expect("empty weights"));
+        let err = match CudaHeadRef::from_owned(empty, 0) {
+            Ok(_) => panic!("missing native head index must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.describe()
+                .contains("does not reference a native weight"),
+            "{err:?}"
+        );
+    }
+}
+
+impl Drop for CudaHeadOutput {
+    fn drop(&mut self) {
+        // Drain pending GPU work before owned weights and buffers release.
+        let _ = self.stream.synchronize();
     }
 }

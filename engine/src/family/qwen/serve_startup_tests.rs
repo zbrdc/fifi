@@ -13,7 +13,6 @@
 #[test]
 fn the_served_startup_gets_the_explicit_compact_form() {
     use crate::family::qwen::recipe::model_of;
-    use crate::family::step::card_device::acquire_card_guard;
     use crate::family::step::loop_step::serve::load_card_step;
     use crate::family::step::loop_step::step::LoopStep;
     use crate::family::step::prefill_geometry::PrefillGeometry;
@@ -60,7 +59,6 @@ fn the_served_startup_gets_the_explicit_compact_form() {
 
     // The served startup holds the device record: it plans the cell and opens the compact
     // form under the explicit override.
-    let mut guard = acquire_card_guard().expect("the card guard");
     let (_ctx, _gguf, model, step, _dense) = load_card_step(
         Path::new(&path),
         limits(),
@@ -69,7 +67,6 @@ fn the_served_startup_gets_the_explicit_compact_form() {
         false,
         1,
         true,
-        &mut guard,
         PrefillGeometry::default(),
         model_of,
     )

@@ -178,36 +178,6 @@ fn parse_env_opt(name: &str) -> Result<Option<String>, EngError> {
     crate::env_switch::read_env_opt(name, std::env::var(name)).map_err(bad_request)
 }
 
-/// Host-memory sizing and guard helpers shared across CUDA backends.
-#[derive(Debug)]
-pub(crate) struct SingleEngineGuard {
-    flag: &'static AtomicBool,
-    committed: bool,
-}
-
-impl SingleEngineGuard {
-    pub(crate) fn acquire(flag: &'static AtomicBool, message: &str) -> Result<Self, EngError> {
-        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| EngError::BadRequest(message.to_owned()))?;
-        Ok(Self {
-            flag,
-            committed: false,
-        })
-    }
-
-    pub(crate) fn commit(&mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for SingleEngineGuard {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.flag.store(false, Ordering::Release);
-        }
-    }
-}
-
 #[cfg(feature = "native-cuda")]
 pub(crate) const HOST_HEADROOM: usize = crate::family::mem::HOST_HEADROOM_BYTES as usize;
 

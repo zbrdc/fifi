@@ -945,7 +945,7 @@ mod cuda_tests {
         loaded
             .scale_raw_f32(&ctx, "output_norm.weight", scale)
             .expect("scale output_norm");
-        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let loaded = Arc::new(loaded);
         let slack = piece.max(16);
         let init = spec.step_spec(slack, false).expect("step_spec");
         let mut no_experts = None;
@@ -1095,7 +1095,7 @@ mod cuda_tests {
         loaded
             .scale_raw_f32(&ctx, "output_norm.weight", scale)
             .expect("scale output_norm");
-        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let loaded = Arc::new(loaded);
         let slack = piece.max(16);
         let init = spec.step_spec(slack, false).expect("step_spec");
         let mut no_experts = None;
@@ -1566,7 +1566,7 @@ mod cuda_tests {
         loaded
             .scale_raw_f32(&ctx, "output_norm.weight", scale)
             .expect("scale output_norm");
-        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let loaded = Arc::new(loaded);
         let init = spec.step_spec(slack, false).expect("step_spec");
         let mut no_experts = None;
         let mut step = LoopStep::open_spec_planned(

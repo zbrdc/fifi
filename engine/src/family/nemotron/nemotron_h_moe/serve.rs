@@ -430,7 +430,7 @@ mod tests {
     #[ignore = "real Cascade-3 IQ4_NL GPU benchmark: run explicitly via fifi-gpu-run -- --ignored --nocapture"]
     fn bench_cascade3_real_gguf_cuda() {
         use super::*;
-        use crate::family::project::cuda::{CudaWeights, served_admission};
+        use crate::family::project::cuda::served_admission;
         use crate::family::step::card_device::{CardDevice, embed_table_keep_free};
         use crate::family::step::loop_step::step::LoopStep;
         use crate::family::step::stepper::DeviceStep;
@@ -484,7 +484,7 @@ mod tests {
             }
         }
         let load_s = t_load.elapsed().as_secs_f64();
-        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let loaded = Arc::new(loaded);
         let mut expert_store = None;
         let piece = std::env::var("FIFI_CASCADE3_PIECE")
             .ok()

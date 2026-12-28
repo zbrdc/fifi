@@ -1202,7 +1202,7 @@ fn card_runs_the_routed_expert_model_of_the_lineage() {
 #[test]
 #[ignore = "real checkpoint: set FIFI_WINDOW_PARITY_GGUF"]
 fn card_records_where_windows_leave_the_served_decodes_bits() {
-    use crate::family::step::card_device::{CardDevice, acquire_card_guard};
+    use crate::family::step::card_device::CardDevice;
     use crate::family::step::prefill_geometry::PrefillGeometry;
     use crate::family::step::trunk_recipe::Model;
     use crate::family::step::window_parity;
@@ -1258,7 +1258,6 @@ fn card_records_where_windows_leave_the_served_decodes_bits() {
         let k: usize = solo.parse().unwrap();
         let sessions: usize =
             std::env::var("FIFI_WINDOW_PARITY_SESSIONS").map_or(16, |v| v.parse().unwrap());
-        let mut guard = acquire_card_guard().unwrap();
         let (_ctx, gguf, model, step, _dense) =
             crate::family::step::loop_step::serve::load_card_step(
                 std::path::Path::new(&path),
@@ -1268,7 +1267,6 @@ fn card_records_where_windows_leave_the_served_decodes_bits() {
                 false,
                 sessions,
                 false,
-                &mut guard,
                 PrefillGeometry::default(),
                 crate::family::qwen::recipe::model_of,
             )
@@ -1371,7 +1369,7 @@ fn card_records_where_windows_leave_the_served_decodes_bits() {
 #[test]
 #[ignore = "real checkpoint: set FIFI_WINDOW_PARITY_GGUF"]
 fn card_records_whether_pooled_windows_keep_each_parts_decode_bits() {
-    use crate::family::step::card_device::{CardDevice, acquire_card_guard};
+    use crate::family::step::card_device::CardDevice;
     use crate::family::step::loop_step::step::LoopPart;
     use crate::family::step::pooled_host::PooledDeviceStep;
     use crate::family::step::prefill_geometry::PrefillGeometry;
@@ -1415,7 +1413,6 @@ fn card_records_whether_pooled_windows_keep_each_parts_decode_bits() {
         max_header_bytes: 32 << 20,
         max_tensor_bytes: 8 << 30,
     };
-    let mut guard = acquire_card_guard().unwrap();
     let (_ctx, gguf, model, step, _dense) = crate::family::step::loop_step::serve::load_card_step(
         std::path::Path::new(&path),
         limits,
@@ -1424,7 +1421,6 @@ fn card_records_whether_pooled_windows_keep_each_parts_decode_bits() {
         false,
         number("FIFI_WINDOW_PARITY_SESSIONS", 16),
         false,
-        &mut guard,
         PrefillGeometry::default(),
         crate::family::qwen::recipe::model_of,
     )
@@ -4252,7 +4248,7 @@ fn sensenova_dflash2_depth_sweep() {
         let mut step = LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
             .expect("open spec step");
         step.enable_verify_spec(k).expect("enable_verify_spec");
-        let head = step.head_weight();
+        let head = step.head_ref();
         let visits = step.visit_count();
         let opts = Dflash2ServeOptions {
             drafter_path: std::path::PathBuf::from(&drafter_path),
@@ -4722,7 +4718,7 @@ fn sensenova_dflash2_long_context_sweep() {
                 LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
                     .expect("open spec step");
             step.enable_verify_spec(k).expect("enable_verify_spec");
-            let head = step.head_weight();
+            let head = step.head_ref();
             let visits = step.visit_count();
             let opts = Dflash2ServeOptions {
                 drafter_path: std::path::PathBuf::from(&drafter_path),
@@ -5803,7 +5799,7 @@ fn sensenova_dflash2_multiturn_coding_bench() {
                 LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
                     .expect("open coding spec step");
             step.enable_verify_spec(k).expect("enable_verify_spec");
-            let head = step.head_weight();
+            let head = step.head_ref();
             let visits = step.visit_count();
             let opts = Dflash2ServeOptions {
                 drafter_path: std::path::PathBuf::from(&drafter_path),

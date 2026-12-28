@@ -2,6 +2,7 @@
 //! in `LoopStep` pooled sessions and `WindowWalk` (`zbrdc/fifi-internal#261`).
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use half::f16;
 
@@ -476,4 +477,80 @@ fn loop_step_sparse_window_matches_sequential_across_grow_and_snapshot() {
         );
         pair_tok = drawn[0];
     }
+}
+
+#[test]
+fn owned_loop_step_reclaims_device_bytes_on_drop_and_reloads_sequentially() {
+    if !device_present("owned_loop_step_reclaims_device_bytes_on_drop_and_reloads_sequentially") {
+        return;
+    }
+    let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+    let live_before = crate::kernels::cuda::live_device_bytes();
+
+    // Cycle 1: owned LoopStep<'static> plus CudaHeadRef keep Arc<CudaWeights> alive until both drop.
+    let (spec, weights) = build_fixture(Rc::clone(&ctx));
+    let weights = Arc::new(weights);
+    let mut none_store = None;
+    let mut step: LoopStep<'static> = LoopStep::open_spec_with(
+        Rc::clone(&ctx),
+        Arc::clone(&weights),
+        spec,
+        CACHE_ROWS,
+        false,
+        None,
+        &mut none_store,
+        false,
+        TRAINED_CEILING,
+        PREFILL_ROWS,
+        Some(crate::family::kv_format::KvTransformMeta::NONE),
+        (1, 0),
+    )
+    .expect("open owned LoopStep cycle 1");
+    assert!(
+        crate::kernels::cuda::live_device_bytes() > live_before,
+        "owned LoopStep must allocate live device bytes"
+    );
+    let emb = make_embed_rows(&[7]);
+    step.decode(&emb, 0).expect("cycle 1 decode");
+    let head_ref = step.head_ref();
+    drop(weights);
+    drop(step);
+    assert_eq!(head_ref.as_weight().n_rows(), VOCAB);
+    assert!(
+        crate::kernels::cuda::live_device_bytes() > live_before,
+        "CudaHeadRef must keep Arc<CudaWeights> alive after LoopStep drops"
+    );
+    drop(head_ref);
+    assert_eq!(
+        crate::kernels::cuda::live_device_bytes(),
+        live_before,
+        "dropping owned LoopStep and CudaHeadRef must reclaim all device bytes"
+    );
+
+    // Cycle 2: a second owned LoopStep<'static> opens sequentially in the same process.
+    let (spec2, weights2) = build_fixture(Rc::clone(&ctx));
+    let weights2 = Arc::new(weights2);
+    let mut none_store2 = None;
+    let mut step2: LoopStep<'static> = LoopStep::open_spec_with(
+        Rc::clone(&ctx),
+        weights2,
+        spec2,
+        CACHE_ROWS,
+        false,
+        None,
+        &mut none_store2,
+        false,
+        TRAINED_CEILING,
+        PREFILL_ROWS,
+        Some(crate::family::kv_format::KvTransformMeta::NONE),
+        (1, 0),
+    )
+    .expect("open owned LoopStep cycle 2");
+    step2.decode(&emb, 0).expect("cycle 2 decode");
+    drop(step2);
+    assert_eq!(
+        crate::kernels::cuda::live_device_bytes(),
+        live_before,
+        "second sequential owned LoopStep must reclaim all device bytes on drop"
+    );
 }

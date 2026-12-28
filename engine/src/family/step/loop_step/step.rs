@@ -31,6 +31,7 @@ use crate::family::mem::moe_evict::MoeEvictReport;
 use crate::family::mem::moe_heat::MoeHeatReport;
 use crate::family::mem::resource_ledger::{PooledKvVmmTelemetryInput, ResourceLedger};
 use crate::family::project::cuda::CudaWeights;
+pub(crate) use crate::family::project::cuda::WeightsBacking;
 use crate::family::session::Kept;
 use crate::family::step::derived_attention::cuda_runtime as drv_rt;
 use crate::family::step::expert_store::{self, CompactedExpertStore};
@@ -138,7 +139,7 @@ pub(crate) struct LoopStep<'a> {
     trace_active: Cell<bool>,
     ctx: Rc<CudaContext>,
     stream: DeviceStream,
-    weights: &'a CudaWeights,
+    weights: WeightsBacking<'a>,
     /// One layer per trunk visit: a loop revisit names the tensors of its physical layer again
     /// and carries its own state.
     layers: Vec<Layer>,
@@ -149,8 +150,8 @@ pub(crate) struct LoopStep<'a> {
     dense_ff: usize,
     shared_ff: usize,
     has_gate: bool,
-    head: &'a NativeWeight,
-    output_norm: Option<&'a DeviceBuffer>,
+    head_index: usize,
+    output_norm_index: Option<usize>,
     gated_site: Option<crate::family::step::site::GatedSpec>,
     gdn_form: delta::GdnHeadsForm,
     ngram: Option<crate::family::step::input_rows::LoopStepNgramRuntime>,
@@ -1492,7 +1493,7 @@ impl<'a> LoopStep<'a> {
     #[cfg(test)]
     pub(crate) fn open_planned(
         ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
+        weights: impl Into<WeightsBacking<'a>>,
         model: &Model,
         routing: Routing,
         trained: usize,
@@ -1524,7 +1525,7 @@ impl<'a> LoopStep<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_planned_with_experts(
         ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
+        weights: impl Into<WeightsBacking<'a>>,
         model: &Model,
         routing: Routing,
         trained: usize,
@@ -1563,7 +1564,7 @@ impl<'a> LoopStep<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_spec_planned(
         ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
+        weights: impl Into<WeightsBacking<'a>>,
         plan_spec: StepPlanSpec,
         trained: usize,
         requested: Option<usize>,
@@ -1574,6 +1575,7 @@ impl<'a> LoopStep<'a> {
         prefill_rows: usize,
         build_spec: impl Fn(bool) -> Result<StepSpec, EngError>,
     ) -> Result<Self, EngError> {
+        let weights: WeightsBacking<'a> = weights.into();
         let has_external_routed = expert_store.is_some();
         let max_ceiling = requested.map_or(trained, |req| req.min(trained));
         let free_now = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
@@ -1611,7 +1613,7 @@ impl<'a> LoopStep<'a> {
                 let desc = build_spec(q8)?;
                 let probe = Self::open_spec_with(
                     Rc::clone(&ctx),
-                    weights,
+                    weights.clone(),
                     desc,
                     1,
                     q8,
@@ -1700,7 +1702,7 @@ impl<'a> LoopStep<'a> {
     #[cfg(test)]
     pub(crate) fn open_model(
         ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
+        weights: impl Into<WeightsBacking<'a>>,
         model: &Model,
         routing: Routing,
         cache_rows: usize,
@@ -1731,7 +1733,7 @@ impl<'a> LoopStep<'a> {
     #[cfg(test)]
     pub(crate) fn open_model_with_kv(
         ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
+        weights: impl Into<WeightsBacking<'a>>,
         model: &Model,
         routing: Routing,
         cache_rows: usize,
@@ -1763,7 +1765,7 @@ impl<'a> LoopStep<'a> {
     #[cfg(test)]
     pub(crate) fn open_model_with_kv_pair(
         ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
+        weights: impl Into<WeightsBacking<'a>>,
         model: &Model,
         routing: Routing,
         cache_rows: usize,
@@ -1795,7 +1797,7 @@ impl<'a> LoopStep<'a> {
     #[cfg(test)]
     pub(crate) fn open_model_with_kv_transform(
         ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
+        weights: impl Into<WeightsBacking<'a>>,
         model: &Model,
         routing: Routing,
         cache_rows: usize,
@@ -1823,7 +1825,7 @@ impl<'a> LoopStep<'a> {
     #[cfg(test)]
     pub(crate) fn open_model_with_dormant(
         ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
+        weights: impl Into<WeightsBacking<'a>>,
         model: &Model,
         routing: Routing,
         cache_rows: usize,
@@ -1852,7 +1854,7 @@ impl<'a> LoopStep<'a> {
     #[allow(clippy::too_many_arguments)]
     fn open_model_with_config(
         ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
+        weights: impl Into<WeightsBacking<'a>>,
         model: &Model,
         routing: Routing,
         cache_rows: usize,
@@ -1885,7 +1887,7 @@ impl<'a> LoopStep<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_spec_with(
         ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
+        weights: impl Into<WeightsBacking<'a>>,
         desc: StepSpec,
         cache_rows: usize,
         q8_kv: bool,
@@ -1917,7 +1919,7 @@ impl<'a> LoopStep<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_spec_with_dormant_plan(
         ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
+        weights: impl Into<WeightsBacking<'a>>,
         desc: StepSpec,
         cache_rows: usize,
         q8_kv: bool,
@@ -1933,6 +1935,8 @@ impl<'a> LoopStep<'a> {
         explicit_kv_transform: Option<crate::family::kv_format::KvTransformMeta>,
         (cow_sessions, cow_keep_free): (usize, u64),
     ) -> Result<Self, EngError> {
+        let weights: WeightsBacking<'a> = weights.into();
+        let weights_ref: &CudaWeights = &weights;
         let StepSpec {
             family,
             shape,
@@ -1967,7 +1971,7 @@ impl<'a> LoopStep<'a> {
         let h = shape.hidden;
         let map = Map {
             family,
-            weights,
+            weights: weights_ref,
             derived: extensions.derived_weights.as_ref(),
         };
         validate_forward_steer_weights(&map, family, h, extensions.forward_steer.as_ref())?;
@@ -1984,7 +1988,7 @@ impl<'a> LoopStep<'a> {
         }
         let tiered_experts = external_routed || expert_store.is_some();
         let whole_stack_expert_residency =
-            resolve_step_whole_stack_residency(family, weights, &layers, tiered_experts)?;
+            resolve_step_whole_stack_residency(family, weights_ref, &layers, tiered_experts)?;
         let (kv_pair, is_packed, kv_transform) = resolve_step_kv_pair_and_transform(
             &ctx,
             &spec,
@@ -2073,7 +2077,7 @@ impl<'a> LoopStep<'a> {
             (map_v, entries.len(), e_bytes)
         } else {
             routed_visit_map_and_expert_bytes(&layers, experts_per_layer, |name| {
-                Ok(native(weights, family, name)?.bytes() as u64)
+                Ok(native(weights_ref, family, name)?.bytes() as u64)
             })?
         };
         // Skip the `cache_rows == 1` VRAM probe inside `open_planned` so telemetry initializes
@@ -2097,16 +2101,23 @@ impl<'a> LoopStep<'a> {
         };
         // Take `expert_store` ONLY after every fallible allocation above succeeded so callers
         // (such as `serve.rs`'s `table > 0` fallback retry) retain it across `MemoryPlan` retries.
-        let head = native(weights, family, "output.weight")?;
-        let (output_norm, ngram_rt, gated_dims, ngram_dims) = input_rows::open_head_and_ngram(
-            &ctx,
-            &stream,
-            weights,
-            &map,
-            (h, layers.len()),
-            extensions.gated_site.as_ref(),
-            extensions.ngram.clone(),
-        )?;
+        let _head = native(weights_ref, family, "output.weight")?;
+        let head_index = weights_ref.index_of_required(family, "output.weight")?;
+        let (output_norm_present, ngram_rt, gated_dims, ngram_dims) = {
+            let (output_norm, ngram_rt, gated_dims, ngram_dims) = input_rows::open_head_and_ngram(
+                &ctx,
+                &stream,
+                weights_ref,
+                &map,
+                (h, layers.len()),
+                extensions.gated_site.as_ref(),
+                extensions.ngram.clone(),
+            )?;
+            (output_norm.is_some(), ngram_rt, gated_dims, ngram_dims)
+        };
+        let output_norm_index = output_norm_present
+            .then(|| weights_ref.index_of_required(family, "output_norm.weight"))
+            .transpose()?;
         let ones_router = ctx.upload(&le_f32(&vec![1.0; 2 * h]))?;
         let inv_freq = upload_inv_freq(&ctx, family, &layers, attn_dims.rot_dims, &inv_freq_host)?;
         let (rows, moe) = prefill::open_rows_and_moe(
@@ -2191,8 +2202,8 @@ impl<'a> LoopStep<'a> {
             dense_ff,
             shared_ff,
             has_gate,
-            head,
-            output_norm,
+            head_index,
+            output_norm_index,
             gated_site: extensions.gated_site,
             gdn_form: extensions.gdn_form,
             ngram: ngram_rt,
@@ -2709,9 +2720,19 @@ impl<'a> LoopStep<'a> {
         &self.ctx
     }
 
-    /// The resident vocabulary head weight, shared with CUDA model-conditioned drafters.
-    pub(crate) fn head_weight(&self) -> &'a NativeWeight {
-        self.head
+    /// The resident vocabulary head weight.
+    pub(super) fn head_weight(&self) -> &NativeWeight {
+        self.weights
+            .native_at(self.head_index)
+            .expect("validated output.weight native index")
+    }
+
+    pub(super) fn output_norm_buf(&self) -> Option<&DeviceBuffer> {
+        self.output_norm_index.map(|index| {
+            self.weights
+                .raw_at(index)
+                .expect("validated output_norm.weight raw index")
+        })
     }
 
     /// Number of logical trunk visits in this step.
@@ -3434,7 +3455,7 @@ impl<'a> LoopStep<'a> {
         groups: usize,
     ) -> Result<Vec<ShapeSweep>, EngError> {
         use crate::kernels::cuda::resident::matvec_q::QuantType;
-        let mut shapes: Vec<(usize, usize, QuantType, Vec<&'a NativeWeight>)> = Vec::new();
+        let mut shapes: Vec<(usize, usize, QuantType, Vec<&NativeWeight>)> = Vec::new();
         for w in self.sweep_weights() {
             let key = (w.k(), w.n_rows(), w.quant());
             match shapes.iter_mut().find(|s| (s.0, s.1, s.2) == key) {
@@ -3454,10 +3475,10 @@ impl<'a> LoopStep<'a> {
 
     /// Every weight the decode walk's projections read, in walk order.
     #[cfg(all(test, feature = "native-cuda"))]
-    fn sweep_weights(&self) -> Vec<&'a NativeWeight> {
+    fn sweep_weights(&self) -> Vec<&NativeWeight> {
         let map = Map {
             family: self.family,
-            weights: self.weights,
+            weights: &*self.weights,
             derived: None,
         };
         let mut weights = Vec::new();
@@ -3501,7 +3522,7 @@ impl<'a> LoopStep<'a> {
                 _ => {}
             }
         }
-        weights.push(self.head);
+        weights.push(self.head_weight());
         weights
     }
 
@@ -3748,6 +3769,8 @@ impl<'a> LoopStep<'a> {
 impl Drop for LoopStep<'_> {
     fn drop(&mut self) {
         StepCowPool::clear_l2_window_opt(self.cow_pool.as_ref(), &self.stream);
+        // Drain pending GPU work before owned weights and buffers release.
+        let _ = self.stream.synchronize();
         // A cancelled or terminated step must not leave an actionable report behind.
         self.accounting.invalidate();
     }

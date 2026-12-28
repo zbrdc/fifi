@@ -1358,12 +1358,13 @@ impl LoopStep<'_> {
             ));
         }
         let prev_window_cap = self.window.as_ref().map(|w| w.cap);
+        let head_rows = self.head_weight().n_rows();
         let window_cap = match WindowScratch::ensure(
             &mut self.window,
             &self.ctx,
             total.min(direct),
             sampler_vocab,
-            self.head.n_rows(),
+            head_rows,
             self.spec.delta_slots,
             self.spec.attend_slots,
         ) {
@@ -1561,7 +1562,7 @@ impl LoopStep<'_> {
         self.finish_moe_heat_step(false)?;
 
         let final_resid = &self.rows.core.resid[self.rows.core.cur.get()];
-        let output_norm = self.output_norm.ok_or_else(|| {
+        let output_norm = self.output_norm_buf().ok_or_else(|| {
             EngError::BadRequest(format!(
                 "{}: batched window decode requires output_norm.weight",
                 self.family
@@ -1571,7 +1572,7 @@ impl LoopStep<'_> {
             &self.ctx,
             &self.stream,
             window,
-            self.head,
+            self.head_weight(),
             output_norm,
             final_resid,
             &self.rows.core.normed,
