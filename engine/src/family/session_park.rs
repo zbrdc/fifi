@@ -8286,6 +8286,60 @@ impl SessionParkStore {
         }
     }
 
+    fn recycle_evicted_ram_payload(&mut self, ev_payload: Arc<ParkedPayload>) {
+        if !self.d2h_pool_cross_tenant
+            && self.d2h_pool_namespace == Some(self.namespace)
+            && let Ok(payload) = Arc::try_unwrap(ev_payload)
+        {
+            drop(push_d2h_block_buf(
+                &mut self.d2h_block_buf_pool,
+                &mut self.d2h_block_buf_bytes,
+                payload.kv_rows,
+            ));
+        }
+    }
+
+    fn spill_evicted_block_to_nvme(
+        nvme: &mut FreelistSpillStore,
+        chunk_refcount: &HashMap<ChunkId, usize>,
+        ev_cid: ChunkId,
+        ev_payload: Arc<ParkedPayload>,
+        nvme_dropped: &mut Vec<ChunkId>,
+    ) -> Result<(), EngError> {
+        match nvme.enqueue_spill_parked(ev_cid, Arc::clone(&ev_payload)) {
+            Err(EngError::MemoryPlan(_)) => {
+                while let Some(dropped_nvme) =
+                    nvme.pop_lru_unpinned(|id| chunk_refcount.get(id).copied().unwrap_or(0) > 0)
+                {
+                    nvme_dropped.push(dropped_nvme);
+                    if nvme
+                        .enqueue_spill_parked(ev_cid, Arc::clone(&ev_payload))
+                        .is_ok()
+                    {
+                        break;
+                    }
+                    // If the evicted victim's async spill write was still in-flight, its
+                    // slot was deferred until the writer clears `writer_active_slots`.
+                    nvme.flush();
+                    if nvme
+                        .enqueue_spill_parked(ev_cid, Arc::clone(&ev_payload))
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+                if nvme.contains(&ev_cid) {
+                    Ok(())
+                } else {
+                    Err(EngError::MemoryPlan(
+                        "session_park: NVMe spill full of pinned blocks".to_owned(),
+                    ))
+                }
+            }
+            other => other,
+        }
+    }
+
     fn insert_ram_block_in_tx(
         &mut self,
         tx: &mut SaveTransaction,
@@ -8341,57 +8395,21 @@ impl SessionParkStore {
             };
             let ev_pinned = self.is_chunk_pinned(&ev_cid);
             if let Some(nvme) = &mut self.nvme {
-                let res = match nvme.enqueue_spill_parked(ev_cid, Arc::clone(&ev_payload)) {
-                    Err(EngError::MemoryPlan(_)) => {
-                        let refcounts = &self.chunk_refcount;
-                        while let Some(dropped_nvme) =
-                            nvme.pop_lru_unpinned(|id| refcounts.get(id).copied().unwrap_or(0) > 0)
-                        {
-                            nvme_dropped.push(dropped_nvme);
-                            if nvme
-                                .enqueue_spill_parked(ev_cid, Arc::clone(&ev_payload))
-                                .is_ok()
-                            {
-                                break;
-                            }
-                            // If the evicted victim's async spill write was still in-flight, its
-                            // slot was deferred until the writer clears `writer_active_slots`.
-                            nvme.flush();
-                            if nvme
-                                .enqueue_spill_parked(ev_cid, Arc::clone(&ev_payload))
-                                .is_ok()
-                            {
-                                break;
-                            }
-                        }
-                        if nvme.contains(&ev_cid) {
-                            Ok(())
-                        } else {
-                            Err(EngError::MemoryPlan(
-                                "session_park: NVMe spill full of pinned blocks".to_owned(),
-                            ))
-                        }
-                    }
-                    other => other,
-                };
+                let res = Self::spill_evicted_block_to_nvme(
+                    nvme,
+                    &self.chunk_refcount,
+                    ev_cid,
+                    Arc::clone(&ev_payload),
+                    &mut nvme_dropped,
+                );
                 if let Err(err) = res {
                     if ev_pinned {
                         tx.spilled_to_nvme.extend(spilled_to_nvme);
                         tx.nvme_evicted.extend(nvme_dropped);
                         return Err(err);
-                    } else {
-                        if !self.d2h_pool_cross_tenant
-                            && self.d2h_pool_namespace == Some(self.namespace)
-                            && let Ok(payload) = Arc::try_unwrap(ev_payload)
-                        {
-                            drop(push_d2h_block_buf(
-                                &mut self.d2h_block_buf_pool,
-                                &mut self.d2h_block_buf_bytes,
-                                payload.kv_rows,
-                            ));
-                        }
-                        ram_dropped.push(ev_cid);
                     }
+                    self.recycle_evicted_ram_payload(ev_payload);
+                    ram_dropped.push(ev_cid);
                 } else {
                     spilled_to_nvme.push(ev_cid);
                 }
@@ -8401,16 +8419,7 @@ impl SessionParkStore {
                         "session_park: cannot evict pinned block without NVMe spill".to_owned(),
                     ));
                 }
-                if !self.d2h_pool_cross_tenant
-                    && self.d2h_pool_namespace == Some(self.namespace)
-                    && let Ok(payload) = Arc::try_unwrap(ev_payload)
-                {
-                    drop(push_d2h_block_buf(
-                        &mut self.d2h_block_buf_pool,
-                        &mut self.d2h_block_buf_bytes,
-                        payload.kv_rows,
-                    ));
-                }
+                self.recycle_evicted_ram_payload(ev_payload);
                 ram_dropped.push(ev_cid);
             }
         }
