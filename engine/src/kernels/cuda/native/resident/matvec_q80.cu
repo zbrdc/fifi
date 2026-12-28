@@ -37,13 +37,9 @@ namespace {
 
 constexpr int kQK = 32;           /* values per Q8_0 block */
 constexpr int kBlockBytes = 34;
-constexpr int kXBlock = 36;       /* bytes per q8_1 block of 32 values */
+constexpr int kXBlock = fifi_matvec::kQ81BlockBytes;
 constexpr int kWarps = 4;         /* warps per CTA */
 constexpr int kSharedRowLimit = 2048;
-
-__device__ __forceinline__ float half_at(const unsigned char *p) {
-    return __half2float(*(const __half *)p);
-}
 
 /* 128-thread CTA: 8 blocks/SM at NCols <= 3 (64 regs/thread budget), 4 blocks/SM at NCols >= 4
  * (128 regs/thread budget so 2-row x NCols accumulators stay spill-free in registers). */
@@ -77,7 +73,7 @@ matvec_q80(const unsigned char *__restrict__ w, const unsigned char *__restrict_
         const unsigned char *wb0 = w0 + (size_t)b * kBlockBytes;
         const int v0_0 = (int)fifi_matvec::u32_align2_opt(wb0 + 2 + 8 * sub, EvictFirst);
         const int v1_0 = (int)fifi_matvec::u32_align2_opt(wb0 + 6 + 8 * sub, EvictFirst);
-        const float dw0 = half_at(wb0);
+        const float dw0 = fifi_matvec::half_at(wb0);
         int v0_1 = 0, v1_1 = 0;
         float dw1 = 0.0f;
         if constexpr (RowsPerWarp == 2) {
@@ -85,7 +81,7 @@ matvec_q80(const unsigned char *__restrict__ w, const unsigned char *__restrict_
                 const unsigned char *wb1 = w1 + (size_t)b * kBlockBytes;
                 v0_1 = (int)fifi_matvec::u32_align2_opt(wb1 + 2 + 8 * sub, EvictFirst);
                 v1_1 = (int)fifi_matvec::u32_align2_opt(wb1 + 6 + 8 * sub, EvictFirst);
-                dw1 = half_at(wb1);
+                dw1 = fifi_matvec::half_at(wb1);
             }
         }
         #pragma unroll
@@ -94,7 +90,7 @@ matvec_q80(const unsigned char *__restrict__ w, const unsigned char *__restrict_
             const int *aq = (const int *)(act + 4);
             const int a0 = aq[2 * sub];
             const int a1 = aq[2 * sub + 1];
-            const float dx = half_at(act);
+            const float dx = fifi_matvec::half_at(act);
             const int dp0 = __dp4a(v1_0, a1, __dp4a(v0_0, a0, 0));
             acc[0][col] = __fmaf_rn(__fmul_rn(dw0, dx), (float)dp0, acc[0][col]);
             if constexpr (RowsPerWarp == 2) {
@@ -104,53 +100,8 @@ matvec_q80(const unsigned char *__restrict__ w, const unsigned char *__restrict_
         }
     }
     __shared__ float ws[kWarps][RowsPerWarp][NCols];
-    #pragma unroll
-    for (int r = 0; r < RowsPerWarp; ++r) {
-        #pragma unroll
-        for (int col = 0; col < NCols; ++col) {
-            float v = acc[r][col];
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                v += __shfl_xor_sync(0xffffffffu, v, o);
-            }
-            if (lane == 0) {
-                if constexpr (WarpsPerRow == 1) {
-                    if (r == 0 || live1) {
-                        y[(size_t)col * rows + row0 + r] = v;
-                    }
-                } else {
-                    ws[warp][r][col] = v;
-                }
-            }
-        }
-    }
-    if constexpr (WarpsPerRow > 1) {
-        /* Every warp in the CTA leaves the loop, so the barrier is safe even when a trailing
-         * row_group has live0 == false. */
-        __syncthreads();
-        if (lane == 0 && share == 0 && live0) {
-            #pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) {
-                if (r == 0 || live1) {
-                    #pragma unroll
-                    for (int col = 0; col < NCols; ++col) {
-                        float sum = 0.0f;
-                        #pragma unroll
-                        for (int s = 0; s < WarpsPerRow; ++s) {
-                            sum += ws[warp + s][r][col];
-                        }
-                        y[(size_t)col * rows + row0 + r] = sum;
-                    }
-                }
-            }
-        }
-    }
-}
-
-bool aligned(const void *p, size_t alignment) { return (uintptr_t)p % alignment == 0; }
-
-bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
-    return (uintptr_t)a + a_bytes <= (uintptr_t)b || (uintptr_t)b + b_bytes <= (uintptr_t)a;
+    fifi_matvec::finish_cta_rows<kWarps, WarpsPerRow, RowsPerWarp, NCols>(
+        acc, ws, warp, lane, share, row0, rows, live0, live1, y);
 }
 
 /* Up to four warps share a row while rows <= kSharedRowLimit, capped by the number of 256-value
@@ -226,11 +177,12 @@ extern "C" int inference_cuda_matvec_q80_launch(const inference_cuda_matvec_q80_
         const size_t y_bytes = (size_t)rows * (size_t)ncols * sizeof(float);
         /* The f16 scale of a 34-byte block starts at an even offset from w, so 2 bytes of
          * weight alignment are enough; the q8_1 rows and the f32 out want 4. */
-        if (!aligned(args->w, 2) || !aligned(args->x_q8, 4) || !aligned(args->y, 4)) {
+        if (!fifi_matvec::aligned(args->w, 2) || !fifi_matvec::aligned(args->x_q8, 4) ||
+            !fifi_matvec::aligned(args->y, 4)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        if (!apart(args->w, w_bytes, args->y, y_bytes) ||
-            !apart(args->x_q8, x_bytes, args->y, y_bytes)) {
+        if (!fifi_matvec::apart(args->w, w_bytes, args->y, y_bytes) ||
+            !fifi_matvec::apart(args->x_q8, x_bytes, args->y, y_bytes)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int warps_per_row = warps_per_row_for(rows, k);

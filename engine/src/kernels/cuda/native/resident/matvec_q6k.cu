@@ -39,13 +39,9 @@ namespace {
 
 constexpr int kQK = 256;          /* values per Q6_K super-block */
 constexpr int kBlockBytes = 210;
-constexpr int kXBlock = 36;       /* bytes per q8_1 block of 32 values */
+constexpr int kXBlock = fifi_matvec::kQ81BlockBytes;
 constexpr int kWarps = 4;         /* warps per CTA */
 constexpr int kSharedRowLimit = 2048;
-
-__device__ __forceinline__ float half_at(const unsigned char *p) {
-    return __half2float(*(const __half *)p);
-}
 
 __device__ __forceinline__ void load_q6k_row(const unsigned char *base, int b, int ql_off,
                                              int qh_off, int qh_shift, int sc_off, bool evict_first,
@@ -55,7 +51,7 @@ __device__ __forceinline__ void load_q6k_row(const unsigned char *base, int b, i
     const uint32_t vh = fifi_matvec::u32_align2_opt(blk + qh_off, evict_first) >> qh_shift;
     v0 = __vsubss4((int)((vl & 0x0F0F0F0Fu) | ((vh << 4) & 0x30303030u)), 0x20202020);
     v1 = __vsubss4((int)(((vl >> 4) & 0x0F0F0F0Fu) | (vh & 0x30303030u)), 0x20202020);
-    const float d = half_at(blk + 208);
+    const float d = fifi_matvec::half_at(blk + 208);
     ds0 = __fmul_rn(d, (float)(signed char)blk[sc_off]);
     ds1 = __fmul_rn(d, (float)(signed char)blk[sc_off + 4]);
 }
@@ -111,8 +107,8 @@ matvec_q6k(const unsigned char *__restrict__ w, const unsigned char *__restrict_
             const unsigned char *act1 = act0 + 2 * kXBlock;
             const int a0 = ((const int *)(act0 + 4))[word];
             const int a1 = ((const int *)(act1 + 4))[word];
-            const float dx0 = half_at(act0);
-            const float dx1 = half_at(act1);
+            const float dx0 = fifi_matvec::half_at(act0);
+            const float dx1 = fifi_matvec::half_at(act1);
             acc[0][col] = __fmaf_rn(
                 __fmul_rn(ds0_0, dx0), (float)__dp4a(v0_0, a0, 0),
                 __fmaf_rn(__fmul_rn(ds1_0, dx1), (float)__dp4a(v1_0, a1, 0), acc[0][col]));
@@ -124,53 +120,8 @@ matvec_q6k(const unsigned char *__restrict__ w, const unsigned char *__restrict_
         }
     }
     __shared__ float ws[kWarps][RowsPerWarp][NCols];
-    #pragma unroll
-    for (int r = 0; r < RowsPerWarp; ++r) {
-        #pragma unroll
-        for (int col = 0; col < NCols; ++col) {
-            float v = acc[r][col];
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                v += __shfl_xor_sync(0xffffffffu, v, o);
-            }
-            if (lane == 0) {
-                if constexpr (WarpsPerRow == 1) {
-                    if (r == 0 || live1) {
-                        y[(size_t)col * rows + row0 + r] = v;
-                    }
-                } else {
-                    ws[warp][r][col] = v;
-                }
-            }
-        }
-    }
-    if constexpr (WarpsPerRow > 1) {
-        /* Every warp in the CTA leaves the loop, so the barrier is safe even when a trailing
-         * row_group has live0 == false. */
-        __syncthreads();
-        if (lane == 0 && share == 0 && live0) {
-            #pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) {
-                if (r == 0 || live1) {
-                    #pragma unroll
-                    for (int col = 0; col < NCols; ++col) {
-                        float sum = 0.0f;
-                        #pragma unroll
-                        for (int s = 0; s < WarpsPerRow; ++s) {
-                            sum += ws[warp + s][r][col];
-                        }
-                        y[(size_t)col * rows + row0 + r] = sum;
-                    }
-                }
-            }
-        }
-    }
-}
-
-bool aligned(const void *p, size_t alignment) { return (uintptr_t)p % alignment == 0; }
-
-bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
-    return (uintptr_t)a + a_bytes <= (uintptr_t)b || (uintptr_t)b + b_bytes <= (uintptr_t)a;
+    fifi_matvec::finish_cta_rows<kWarps, WarpsPerRow, RowsPerWarp, NCols>(
+        acc, ws, warp, lane, share, row0, rows, live0, live1, y);
 }
 
 /* Up to four warps share a row while rows <= kSharedRowLimit, capped by the number of 256-value
@@ -246,11 +197,12 @@ extern "C" int inference_cuda_matvec_q6k_launch(const inference_cuda_matvec_q6k_
         const size_t y_bytes = (size_t)rows * (size_t)ncols * sizeof(float);
         /* A 210-byte block starts at an even offset from w and keeps its f16 d at 208, so 2
          * bytes of weight alignment are enough; the q8_1 rows and the f32 out want 4. */
-        if (!aligned(args->w, 2) || !aligned(args->x_q8, 4) || !aligned(args->y, 4)) {
+        if (!fifi_matvec::aligned(args->w, 2) || !fifi_matvec::aligned(args->x_q8, 4) ||
+            !fifi_matvec::aligned(args->y, 4)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        if (!apart(args->w, w_bytes, args->y, y_bytes) ||
-            !apart(args->x_q8, x_bytes, args->y, y_bytes)) {
+        if (!fifi_matvec::apart(args->w, w_bytes, args->y, y_bytes) ||
+            !fifi_matvec::apart(args->x_q8, x_bytes, args->y, y_bytes)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int warps_per_row = warps_per_row_for(rows, k);
