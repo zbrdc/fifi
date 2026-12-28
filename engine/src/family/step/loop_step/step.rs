@@ -3687,7 +3687,7 @@ mod step_extensions_tests {
             &non_latent,
             &[make_latent()],
             [8, 1, 576, 0, 0],
-            [false, true, false, false, true],
+            [false, true, false, false, true, false],
             crate::family::kv_format::KvTransformMeta::NONE,
             None,
             None,
