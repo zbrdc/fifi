@@ -1,4 +1,4 @@
-use super::{read_greedy_step, read_step, select};
+use super::{read_greedy_step, read_step, read_step_rows, select};
 use crate::{
     EngError,
     family::flint::math,
@@ -381,4 +381,50 @@ fn greedy_raw_bf16_matches_ties_rejects_bad_inputs_and_times_paths() {
         greedy_ms * 1000.0 / iters as f64,
         greedy_no_h_ms * 1000.0 / iters as f64,
     );
+}
+
+#[test]
+fn read_step_rows_batches_bf16_and_f32_and_checks_health() {
+    let _serial = crate::native_test_lock();
+    let mut k = MlxKernels::try_new().unwrap();
+    k.allow_bf16(true);
+    let vocab = super::VOCAB as usize;
+    let values: Vec<f32> = (0..2 * vocab)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.125)
+        .collect();
+    let f32_logits = input(&mut k, &[2, super::VOCAB], &values);
+    let bf16_logits = k.cast(&f32_logits, Dtype::Bf16).unwrap();
+    let health = input(&mut k, &[3], &[1.0, 2.5, 4.0]);
+
+    let rows_f32 = read_step_rows(&mut k, &f32_logits, &[health.share()], 2).unwrap();
+    assert_eq!(rows_f32.len(), 2);
+    assert_eq!(rows_f32[0], values[..vocab]);
+    assert_eq!(rows_f32[1], values[vocab..]);
+
+    let rows_bf16 = read_step_rows(&mut k, &bf16_logits, &[health.share()], 2).unwrap();
+    assert_eq!(rows_bf16.len(), 2);
+    assert_eq!(rows_bf16[0], values[..vocab]);
+    assert_eq!(rows_bf16[1], values[vocab..]);
+
+    for bad_health in [
+        [0.0, 2.5, 4.0],
+        [f32::NAN, 2.5, 4.0],
+        [1.0, 0.0, 4.0],
+        [1.0, 2.5, f32::INFINITY],
+    ] {
+        let bad = input(&mut k, &[3], &bad_health);
+        assert!(matches!(
+            read_step_rows(&mut k, &bf16_logits, &[bad], 2),
+            Err(EngError::Backend { .. })
+        ));
+    }
+    assert!(matches!(
+        read_step_rows(&mut k, &f32_logits, &[], 1),
+        Err(EngError::Backend { .. })
+    ));
+    let short_health = input(&mut k, &[2], &[1.0, 2.5]);
+    assert!(matches!(
+        read_step_rows(&mut k, &f32_logits, &[short_health], 2),
+        Err(EngError::BadRequest(_))
+    ));
 }

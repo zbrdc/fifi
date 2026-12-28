@@ -49,7 +49,14 @@ impl Piece {
         )?)?;
         let normalized = k.rms_norm(&input, &layer.input_norm, 1e-6)?;
         let plan = ChunkCachePlan::new(index, position, rows, capacity)?;
-        let attended = attention(k, layer, &normalized, plane, &plan)?;
+        let attended = attention_rows(
+            k,
+            layer,
+            &normalized,
+            &mut [plane],
+            std::slice::from_ref(&plan),
+            false,
+        )?;
         let residual = k.binary(BinaryOp::Add, &input, &attended)?;
         let input = k.rms_norm(&residual, &layer.post_norm, 1e-6)?;
         let Ffn::Moe { router, .. } = &layer.ffn else {

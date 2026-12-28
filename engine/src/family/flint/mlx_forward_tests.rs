@@ -365,3 +365,167 @@ fn the_compiled_tail_is_bitwise_identical_to_the_eager_tail() {
         "width mismatch must be rejected at admission: {err:?}"
     );
 }
+
+fn packed_rect(k: &mut MlxKernels, out: u32, cols: u32, phase: u32) -> ResidentPackedWeight {
+    let mut row = Vec::with_capacity((cols / 8) as usize * 4);
+    for word in 0..cols / 8 {
+        let mut code = 0u32;
+        for lane in 0..8 {
+            code |= ((phase + word * 3 + lane) % 16) << (lane * 4);
+        }
+        row.extend(code.to_le_bytes());
+    }
+    let mut payload = Vec::with_capacity(row.len() * out as usize);
+    for r in 0..out {
+        for (idx, chunk) in row.as_chunks::<4>().0.iter().enumerate() {
+            let w = u32::from_le_bytes(*chunk).rotate_left((r + idx as u32) % 4 * 4);
+            payload.extend(w.to_le_bytes());
+        }
+    }
+    let gcols = cols / 64;
+    let rep = |val: f32| -> Vec<u8> {
+        (0..out * gcols)
+            .flat_map(|i| (((val * (1 + i % 5) as f32).to_bits() >> 16) as u16).to_le_bytes())
+            .collect()
+    };
+    let host = PackedWeight::try_new(
+        Tensor::try_from_host(Dtype::U32, vec![out, cols / 8], payload).unwrap(),
+        Tensor::try_from_host(Dtype::Bf16, vec![out, gcols], rep(0.0625)).unwrap(),
+        Some(Tensor::try_from_host(Dtype::Bf16, vec![out, gcols], rep(0.0)).unwrap()),
+        vec![out, cols],
+        QuantizationSpec {
+            mode: QuantizationMode::Affine,
+            bits: 4,
+            group_size: 64,
+        },
+    )
+    .unwrap();
+    k.import_packed(&host).unwrap()
+}
+
+#[test]
+fn attention_rows_matches_solo_attention_with_sinks_across_positions() {
+    let _serial = crate::native_test_lock();
+    let mut k = MlxKernels::try_new().unwrap();
+    k.allow_bf16(true);
+    let vec_f32 = |k: &mut MlxKernels, shape: &[u32], len: usize, scale: f32| {
+        let data: Vec<f32> = (0..len)
+            .map(|i| (((i * 17 + 3) % 19) as f32 - 9.0) * scale)
+            .collect();
+        import_f32(k, shape, &data).unwrap()
+    };
+    let vec_bf16 = |k: &mut MlxKernels, shape: &[u32], len: usize, scale: f32| {
+        let t = vec_f32(k, shape, len, scale);
+        k.cast(&t, Dtype::Bf16).unwrap()
+    };
+    let layer = Layer {
+        input_norm: vec_bf16(&mut k, &[2048], 2048, 0.0625),
+        post_norm: vec_bf16(&mut k, &[2048], 2048, 0.0625),
+        q_norm: vec_bf16(&mut k, &[128], 128, 0.125),
+        k_norm: vec_bf16(&mut k, &[128], 128, 0.125),
+        // Use 1/16 multiples so sinks round-trip F32 -> BF16 -> F32 bit-exactly.
+        sink: vec_f32(&mut k, &[1, 32], 32, 0.0625),
+        q: packed_rect(&mut k, 4096, 2048, 1),
+        k: packed_rect(&mut k, 512, 2048, 2),
+        v: packed_rect(&mut k, 512, 2048, 3),
+        o: packed_rect(&mut k, 2048, 4096, 4),
+        ffn: Ffn::Dense(swiglu(&mut k, false)),
+    };
+    // Test both a full-attention layer (0) and a sliding-window RoPE layer (2).
+    for (layer_idx, label) in [(0usize, "full"), (2usize, "swa")] {
+        let cap = 256u32;
+        let x0_f = vec_f32(&mut k, &[1, 2048], 2048, 0.02);
+        let x0 = k.cast(&x0_f, Dtype::Bf16).unwrap();
+        let x1_pre_f = vec_f32(&mut k, &[1, 2048], 2048, 0.03);
+        let x1_pre = k.cast(&x1_pre_f, Dtype::Bf16).unwrap();
+        let x1_f = vec_f32(&mut k, &[1, 2048], 2048, -0.02);
+        let x1 = k.cast(&x1_f, Dtype::Bf16).unwrap();
+        let mut solo_p0: Option<Plane> = None;
+        let mut solo_p1: Option<Plane> = None;
+        let mut batch_p0: Option<Plane> = None;
+        let mut batch_p1: Option<Plane> = None;
+        // Advance slot 1 by one prior step so the two sessions run at distinct positions (0 vs 1).
+        let pre_plan = ChunkCachePlan::new(layer_idx, 0, 1, cap).unwrap();
+        let _ = attention_rows(
+            &mut k,
+            &layer,
+            &x1_pre,
+            &mut [&mut solo_p1],
+            std::slice::from_ref(&pre_plan),
+            false,
+        )
+        .unwrap();
+        let _ = attention_rows(
+            &mut k,
+            &layer,
+            &x1_pre,
+            &mut [&mut batch_p1],
+            std::slice::from_ref(&pre_plan),
+            false,
+        )
+        .unwrap();
+
+        let plan0 = ChunkCachePlan::new(layer_idx, 0, 1, cap).unwrap();
+        let plan1 = ChunkCachePlan::new(layer_idx, 1, 1, cap).unwrap();
+        let solo0 = attention_rows(
+            &mut k,
+            &layer,
+            &x0,
+            &mut [&mut solo_p0],
+            std::slice::from_ref(&plan0),
+            false,
+        )
+        .unwrap();
+        let solo1 = attention_rows(
+            &mut k,
+            &layer,
+            &x1,
+            &mut [&mut solo_p1],
+            std::slice::from_ref(&plan1),
+            false,
+        )
+        .unwrap();
+        let solo_pair = k.concatenate(&[&solo0, &solo1], 0).unwrap();
+
+        let x_pair = k.concatenate(&[&x0, &x1], 0).unwrap();
+        let got = attention_rows(
+            &mut k,
+            &layer,
+            &x_pair,
+            &mut [&mut batch_p0, &mut batch_p1],
+            &[plan0, plan1],
+            false,
+        )
+        .unwrap();
+        let want_v = read(&mut k, &solo_pair);
+        let got_v = read(&mut k, &got);
+        assert_eq!(got_v.len(), want_v.len());
+        let max_diff = want_v
+            .iter()
+            .zip(&got_v)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 1e-2,
+            "layer={label} attention_rows diverged from solo attention: max_diff={max_diff:.4e}"
+        );
+    }
+}
+
+#[test]
+fn check_step_inputs_rejects_invalid_state_and_token() {
+    let mut state = State::new();
+    let ok_tok = [1u32];
+    check_step_inputs(&state, &ok_tok, context_limit(), 1).unwrap();
+    let err_tok = check_step_inputs(&state, &[mlx_route::VOCAB], context_limit(), 1).unwrap_err();
+    assert!(matches!(err_tok, EngError::BadRequest(_)));
+    let err_rows = check_step_inputs(&state, &ok_tok, context_limit(), 0).unwrap_err();
+    assert!(matches!(err_rows, EngError::BadRequest(_)));
+    state.pos = context_limit();
+    assert!(check_step_inputs(&state, &ok_tok, context_limit(), 1).is_err());
+    state.pos = 0;
+    state.valid = false;
+    let err_state = check_step_inputs(&state, &ok_tok, context_limit(), 1).unwrap_err();
+    assert!(matches!(err_state, EngError::BadRequest(_)));
+    assert_eq!(state.pos, 0);
+}

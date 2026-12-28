@@ -18,13 +18,13 @@ fn invalid(operation: &'static str, message: &str) -> EngError {
     }
 }
 
-fn check_raw_logits<'a>(
+fn check_raw_logits_shape<'a>(
     host: &'a Tensor,
     dtype: Dtype,
-    vocab: u32,
+    shape: [u32; 2],
     operation: &'static str,
 ) -> Result<&'a [u8]> {
-    if host.dtype() != dtype || host.shape() != [1, vocab] {
+    if shape[0] == 0 || shape[1] == 0 || host.dtype() != dtype || host.shape() != shape {
         return Err(invalid(
             operation,
             "step returned an unexpected dtype or shape",
@@ -34,14 +34,16 @@ fn check_raw_logits<'a>(
         .ok_or_else(|| invalid(operation, "step readback has no host bytes"))
 }
 
-/// Decodes a raw `[1, vocab]` BF16 or F32 readback into an owned F32 vector.
-pub(crate) fn decode_logits_bytes(
-    host: &Tensor,
+fn check_raw_logits<'a>(
+    host: &'a Tensor,
     dtype: Dtype,
     vocab: u32,
     operation: &'static str,
-) -> Result<Vec<f32>> {
-    let bytes = check_raw_logits(host, dtype, vocab, operation)?;
+) -> Result<&'a [u8]> {
+    check_raw_logits_shape(host, dtype, [1, vocab], operation)
+}
+
+fn decode_raw_bytes(bytes: &[u8], dtype: Dtype, operation: &'static str) -> Result<Vec<f32>> {
     Ok(match dtype {
         Dtype::Bf16 => bytes
             .as_chunks::<2>()
@@ -62,6 +64,33 @@ pub(crate) fn decode_logits_bytes(
             ));
         }
     })
+}
+
+/// Decodes a raw `[1, vocab]` BF16 or F32 readback into an owned F32 vector.
+pub(crate) fn decode_logits_bytes(
+    host: &Tensor,
+    dtype: Dtype,
+    vocab: u32,
+    operation: &'static str,
+) -> Result<Vec<f32>> {
+    let bytes = check_raw_logits(host, dtype, vocab, operation)?;
+    decode_raw_bytes(bytes, dtype, operation)
+}
+
+/// Decodes a raw `[rows, vocab]` BF16 or F32 readback into `rows` owned F32 vectors.
+pub(crate) fn decode_logits_rows_bytes(
+    host: &Tensor,
+    dtype: Dtype,
+    rows: u32,
+    vocab: u32,
+    operation: &'static str,
+) -> Result<Vec<Vec<f32>>> {
+    let bytes = check_raw_logits_shape(host, dtype, [rows, vocab], operation)?;
+    let decoded = decode_raw_bytes(bytes, dtype, operation)?;
+    Ok(decoded
+        .chunks_exact(vocab as usize)
+        .map(|row| row.to_vec())
+        .collect())
 }
 
 /// Two-level branchless chunk-max greedy scan over raw little-endian slices.
@@ -288,6 +317,30 @@ mod tests {
             assert!(scan_greedy_bytes(&f32_tensor(&bad), Dtype::F32, 131, 128, "t").is_err());
             assert!(scan_greedy_bytes(&bf16_tensor(&bad), Dtype::Bf16, 131, 128, "t").is_err());
         }
+    }
+
+    #[test]
+    fn decode_logits_rows_bytes_splits_rows_and_rejects_bad_shapes() {
+        let vals = [1.0f32, -2.5, 3.0, 4.5, -0.0, 6.25];
+        let bf16_bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let bf16 = Tensor::try_from_host(Dtype::Bf16, vec![2, 3], bf16_bytes).unwrap();
+        let f32_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let f32t = Tensor::try_from_host(Dtype::F32, vec![2, 3], f32_bytes).unwrap();
+        assert_eq!(
+            decode_logits_rows_bytes(&bf16, Dtype::Bf16, 2, 3, "t").unwrap(),
+            vec![vec![1.0, -2.5, 3.0], vec![4.5, -0.0, 6.25]]
+        );
+        assert_eq!(
+            decode_logits_rows_bytes(&f32t, Dtype::F32, 2, 3, "t").unwrap(),
+            vec![vec![1.0, -2.5, 3.0], vec![4.5, -0.0, 6.25]]
+        );
+        assert!(decode_logits_rows_bytes(&f32t, Dtype::F32, 0, 3, "t").is_err());
+        assert!(decode_logits_rows_bytes(&f32t, Dtype::F32, 2, 0, "t").is_err());
+        assert!(decode_logits_rows_bytes(&f32t, Dtype::F32, 1, 6, "t").is_err());
+        assert!(decode_logits_rows_bytes(&f32t, Dtype::Bf16, 2, 3, "t").is_err());
     }
 }
 

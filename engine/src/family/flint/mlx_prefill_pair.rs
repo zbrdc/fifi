@@ -5,6 +5,7 @@ use crate::family::prefill::mlx::{local_expert_ids, sorted_expert_ids, submit_sh
 use crate::kernels::HostPages;
 use std::{
     ops::{ControlFlow, Range},
+    slice::from_ref,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -184,7 +185,7 @@ impl FfnInput {
         plan: &ChunkCachePlan,
     ) -> Result<Self> {
         let normalized = k.rms_norm(x, &layer.input_norm, 1e-6)?;
-        let attended = attention(k, layer, &normalized, plane, plan)?;
+        let attended = attention_rows(k, layer, &normalized, &mut [plane], from_ref(plan), false)?;
         let residual = k.binary(BinaryOp::Add, x, &attended)?;
         let normalized = k.rms_norm(&residual, &layer.post_norm, 1e-6)?;
         Ok(Self {

@@ -197,12 +197,14 @@ fn chain_routes(rows: u32) -> bool {
 enum HeadMode {
     None,
     Logits,
+    LogitsRows,
     Greedy(u32),
 }
 
 enum HeadResult {
     None,
     Logits(Vec<f32>),
+    LogitsRows(Vec<Vec<f32>>),
     Greedy(u32),
 }
 
@@ -226,10 +228,7 @@ impl Model {
     ) -> Result<u32> {
         match self.run_rows(state, &[token], HeadMode::Greedy(sampler_vocab))? {
             HeadResult::Greedy(id) => Ok(id),
-            _ => Err(EngError::Backend {
-                operation: "flint step",
-                message: "greedy step returned no token id".into(),
-            }),
+            _ => Err(step_err("greedy step returned no token id")),
         }
     }
 
@@ -247,10 +246,9 @@ impl Model {
         match self.run_rows(state, tokens, mode)? {
             HeadResult::None => Ok(None),
             HeadResult::Logits(row) => Ok(Some(row)),
-            HeadResult::Greedy(_) => Err(EngError::Backend {
-                operation: "flint step",
-                message: "logits step returned a greedy token id".into(),
-            }),
+            HeadResult::Greedy(_) | HeadResult::LogitsRows(_) => {
+                Err(step_err("logits step returned a non-single-row result"))
+            }
         }
     }
 
@@ -260,26 +258,16 @@ impl Model {
         tokens: &[u32],
         mode: HeadMode,
     ) -> Result<HeadResult> {
-        if !state.valid {
-            return Err(EngError::BadRequest(
-                "Flint state needs reset after a failed forward".into(),
-            ));
-        }
-        if tokens.iter().any(|&token| token >= 150_144) {
-            return Err(EngError::BadRequest(
-                "Flint token exceeds vocabulary".into(),
-            ));
-        }
         let rows = u32::try_from(tokens.len())
             .map_err(|_| EngError::BadRequest("Flint chunk row count exceeds u32".into()))?;
-        ChunkCachePlan::new(0, state.pos, rows, context_limit())?;
+        check_step_inputs(state, tokens, context_limit(), rows)?;
         // Partial layer writes never become a usable state. Reset discards all planes.
         state.valid = false;
         #[cfg(feature = "native-fault-qualification")]
         let timing = (self.streamed_expert_bytes != 0)
             .then(|| super::mlx_expert_timing::ForwardTiming::begin(&self.kernels, state.pos))
             .flatten();
-        let result = self.forward(state, tokens, mode);
+        let result = self.forward(&mut [&mut *state], tokens, mode);
         if result.is_ok() {
             state.valid = true;
             #[cfg(feature = "native-fault-qualification")]
@@ -290,21 +278,27 @@ impl Model {
         result
     }
 
-    fn forward(&mut self, state: &mut State, tokens: &[u32], mode: HeadMode) -> Result<HeadResult> {
-        let logits = mode != HeadMode::None;
+    fn forward(
+        &mut self,
+        states: &mut [&mut State],
+        tokens: &[u32],
+        mode: HeadMode,
+    ) -> Result<HeadResult> {
+        let multi = mode == HeadMode::LogitsRows;
         let rows = tokens.len() as u32;
-        // The async chain takes only one-row chunks (see `chain_routes`): multi-row
-        // chunks run the flag-off per-layer-fence path.
-        let chain = chain_routes(rows);
+        let per_row = if multi { 1 } else { rows };
+        let chain = !multi && chain_routes(rows);
         #[cfg(test)]
-        let span = Span::begin("embedding_read", state.pos, None, None);
+        let pos0 = states[0].pos;
+        #[cfg(test)]
+        let span = Span::begin("embedding_read", pos0, None, None);
         let packed = self.source.embedding_rows(tokens)?;
         #[cfg(test)]
         span.finish(Some((packed.payload().dtype(), packed.payload().shape())));
         #[cfg(test)]
         let span = Span::begin(
             "embedding_dequantize",
-            state.pos,
+            pos0,
             None,
             Some((packed.payload().dtype(), packed.payload().shape())),
         );
@@ -314,71 +308,58 @@ impl Model {
         #[cfg(test)]
         let span = Span::begin(
             "embedding_import",
-            state.pos,
+            pos0,
             None,
             Some((embedding.dtype(), embedding.shape())),
         );
         let mut x = self.kernels.import_tensor(&embedding)?;
         #[cfg(test)]
         span.finish(Some((x.dtype(), x.shape())));
-        // Expand only this chunk's requested rows, never the complete embedding table.
-        drop(embedding);
-        drop(packed);
+        drop((embedding, packed));
         let mut health = Vec::new();
-        // Residual coalesce (147->98 evaluates): with the switch on, the per-layer residual root
-        // is skipped for every layer that a later existing root completes anyway - the next
-        // layer's attention-consumer evaluate in `commit_chunk` pulls this x through the graph,
-        // and the head readback roots the last x on the head path. The no-head path keeps the
-        // final layer's root: the health export alone may not execute the final FFN. The switch
-        // itself is `coalesce_residual_flagged` above.
         let coalesce_residual = coalesce_residual_flagged();
-        // Async chain: with the switch on, the per-layer commit fences are replaced by
-        // graph-ordered appends (see `Plane::commit_chunk_chained`) and one evaluate at
-        // each 4-layer group boundary roots the accumulated graph. The group roots also
-        // carry the residual x, so the coalesced per-layer root above is skipped
-        // entirely when chained.
         let group = GROUP_LAYERS;
         for (index, layer) in self.layers.iter().enumerate() {
             #[cfg(test)]
-            if rows == 1 {
-                // A recorded one-row injection must never collapse a multirow chunk.
-                if let Some(input) = injected_input((index, state.pos), &mut self.kernels)? {
-                    x = input;
-                }
+            if !multi
+                && rows == 1
+                && let Some(input) = injected_input((index, pos0), &mut self.kernels)?
+            {
+                x = input;
             }
             #[cfg(test)]
             let span = Span::begin(
                 "layer_attention",
-                state.pos,
+                pos0,
                 Some(index),
                 Some((x.dtype(), x.shape())),
             );
-            // Full planes carry the grown capacity, so the plan's ring/origin math
-            // matches the planes that exist.
-            state.ensure_full_capacity(&mut self.kernels, state.pos + rows)?;
-            let plan = ChunkCachePlan::new(index, state.pos, rows, state.full_capacity)?;
             #[cfg(test)]
-            capture((index, state.pos), "input", &mut self.kernels, &x)?;
+            capture((index, pos0), "input", &mut self.kernels, &x)?;
             #[cfg(test)]
             stage_fence(&mut self.kernels, "attn_out", &x)?;
             let normalized = self.kernels.rms_norm(&x, &layer.input_norm, 1e-6)?;
             #[cfg(test)]
-            capture(
-                (index, state.pos),
-                "norm-input",
-                &mut self.kernels,
-                &normalized,
-            )?;
-            let attended = attention(
+            capture((index, pos0), "norm-input", &mut self.kernels, &normalized)?;
+            let n = states.len();
+            let (mut plans, mut planes) = (Vec::with_capacity(n), Vec::with_capacity(n));
+            for s in states.iter_mut() {
+                s.ensure_full_capacity(&mut self.kernels, s.pos + per_row)?;
+                plans.push(ChunkCachePlan::new(index, s.pos, per_row, s.full_capacity)?);
+                planes.push(&mut s.planes[index]);
+            }
+            let attended = attention_rows(
                 &mut self.kernels,
                 layer,
                 &normalized,
-                &mut state.planes[index],
-                &plan,
+                &mut planes,
+                &plans,
+                chain,
             )?;
+            drop(planes);
             #[cfg(test)]
             capture(
-                (index, state.pos),
+                (index, pos0),
                 "attention-projection",
                 &mut self.kernels,
                 &attended,
@@ -388,28 +369,11 @@ impl Model {
             #[cfg(test)]
             span.finish(Some((attended.dtype(), attended.shape())));
             #[cfg(test)]
-            let span = Span::begin(
-                "layer_ffn",
-                state.pos,
-                Some(index),
-                Some((x.dtype(), x.shape())),
-            );
+            let span = Span::begin("layer_ffn", pos0, Some(index), Some((x.dtype(), x.shape())));
             #[cfg(test)]
             let layer_evaluate_span: Span;
-            // The eager tail's temporaries must drop at iteration end, in the base's drop
-            // order (ff first, then normalized — locals drop in reverse declaration order
-            // and the tuple keeps that), exactly as in base main: their Resident drops
-            // retire native planes, and a retire can synchronize the stream, so dropping
-            // them earlier or in the other order would change flag-off synchronization
-            // and retirement ordering (the else branch is flag-off; base holds both).
             let eager_tail_keepalive: (Option<ExecutionTensor>, Option<ExecutionTensor>);
-            // Graph cache: the flagged decode tail replays the eager op sequence (residual
-            // add, post-attention RMS, dense SwiGLU, residual add) as one compiled closure.
-            // Only the production decode shape routes here: one row, a dense FFN, in the
-            // layer's activation dtype (F32 fixtures, BF16 on the served path). MoE layers
-            // and every multi-row prefill chunk keep the eager tail.
-            let compiled_tail = compiled_tail_routes(rows) && matches!(layer.ffn, Ffn::Dense(_));
-            if compiled_tail {
+            if !multi && compiled_tail_routes(rows) && matches!(layer.ffn, Ffn::Dense(_)) {
                 eager_tail_keepalive = (None, None);
                 let Ffn::Dense(dense) = &layer.ffn else {
                     return Err(EngError::BadRequest(
@@ -438,7 +402,7 @@ impl Model {
                 {
                     layer_evaluate_span = Span::begin(
                         "layer_evaluate",
-                        state.pos,
+                        pos0,
                         Some(index),
                         Some((x.dtype(), x.shape())),
                     );
@@ -447,7 +411,7 @@ impl Model {
                 x = self.kernels.binary(BinaryOp::Add, &x, &attended)?;
                 #[cfg(test)]
                 capture(
-                    (index, state.pos),
+                    (index, pos0),
                     "post-attention-residual",
                     &mut self.kernels,
                     &x,
@@ -455,7 +419,7 @@ impl Model {
                 let normalized = self.kernels.rms_norm(&x, &layer.post_norm, 1e-6)?;
                 #[cfg(test)]
                 capture(
-                    (index, state.pos),
+                    (index, pos0),
                     "norm-post-attention",
                     &mut self.kernels,
                     &normalized,
@@ -465,7 +429,7 @@ impl Model {
                     health.push(row);
                 }
                 #[cfg(test)]
-                capture((index, state.pos), "ffn-output", &mut self.kernels, &ff)?;
+                capture((index, pos0), "ffn-output", &mut self.kernels, &ff)?;
                 #[cfg(test)]
                 stage_fence(&mut self.kernels, "ffn_out", &ff)?;
                 #[cfg(test)]
@@ -474,122 +438,169 @@ impl Model {
                 {
                     layer_evaluate_span = Span::begin(
                         "layer_evaluate",
-                        state.pos,
+                        pos0,
                         Some(index),
                         Some((ff.dtype(), ff.shape())),
                     );
                 }
                 x = self.kernels.binary(BinaryOp::Add, &x, &ff)?;
-                // (ff, normalized): tuple fields drop in declaration order, which must
-                // match the base's reverse-local-order drop (ff was declared last).
+                // (ff, normalized): tuple fields drop in declaration order (reverse local creation).
                 eager_tail_keepalive = (Some(ff), Some(normalized));
             }
             #[cfg(test)]
-            capture((index, state.pos), "output", &mut self.kernels, &x)?;
+            capture((index, pos0), "output", &mut self.kernels, &x)?;
             let final_layer = index + 1 == self.layers.len();
             if chain && ((index + 1) % group == 0 || final_layer) {
-                // Root the whole group: the residual x plus every plane the
-                // group appended into, so no fence is needed inside it.
                 let mut roots: Vec<&ExecutionTensor> = vec![&x];
-                // Group start for any boundary index, partial final groups
-                // included (index - index % group roots every plane in the
-                // group, not just the boundary layer's).
                 let first = index - index % group;
-                for plane in &state.planes[first..=index] {
+                for plane in &states[0].planes[first..=index] {
                     if let Some(held) = plane.as_ref() {
                         roots.extend(held.append_roots());
                     }
                 }
                 self.kernels.evaluate(&roots)?;
             }
-            let final_no_head = final_layer && !logits;
-            if !chain && (!coalesce_residual || final_no_head) {
+            if !chain && (multi || !coalesce_residual || (final_layer && mode == HeadMode::None)) {
                 self.kernels.evaluate(&[&x])?;
             }
             #[cfg(test)]
             layer_evaluate_span.finish(Some((x.dtype(), x.shape())));
             drop(eager_tail_keepalive);
         }
-        state.pos += rows; // bounded by ChunkCachePlan before any layer write
-        if !logits {
-            return mlx_route::read_step(&mut self.kernels, None, &health)
-                .map(|_| HeadResult::None);
+        for s in states.iter_mut() {
+            s.pos += per_row; // bounded by ChunkCachePlan before any layer write
+        }
+        self.finish_head(x, &health, mode, rows, states[0].pos - 1)
+    }
+
+    fn finish_head(
+        &mut self,
+        x: ExecutionTensor,
+        health: &[ExecutionTensor],
+        mode: HeadMode,
+        rows: u32,
+        head_pos: u32,
+    ) -> Result<HeadResult> {
+        let _ = head_pos;
+        if mode == HeadMode::None {
+            return mlx_route::read_step(&mut self.kernels, None, health).map(|_| HeadResult::None);
         }
         #[cfg(test)]
-        let span = Span::begin(
-            "final_head",
-            state.pos - 1,
-            None,
-            Some((x.dtype(), x.shape())),
-        );
-        // Only the last row reaches the vocabulary projection.
-        let last = self.kernels.slice(&x, &[rows - 1, 0], &[rows, 2048])?;
-        let normalized = self.kernels.rms_norm(&last, &self.norm, 1e-6)?;
+        let span = Span::begin("final_head", head_pos, None, Some((x.dtype(), x.shape())));
+        let head_in = if mode == HeadMode::LogitsRows {
+            x
+        } else {
+            self.kernels.slice(&x, &[rows - 1, 0], &[rows, 2048])?
+        };
+        let normalized = self.kernels.rms_norm(&head_in, &self.norm, 1e-6)?;
         let logits = self.kernels.qmm(&normalized, &self.head)?;
         #[cfg(test)]
         span.finish(Some((logits.dtype(), logits.shape())));
         #[cfg(test)]
         let span = Span::begin(
             "head_readback",
-            state.pos - 1,
+            head_pos,
             None,
             Some((logits.dtype(), logits.shape())),
         );
         let result = match mode {
             HeadMode::Greedy(sampler_vocab) => {
-                mlx_route::read_greedy_step(&mut self.kernels, &logits, &health, sampler_vocab)
+                mlx_route::read_greedy_step(&mut self.kernels, &logits, health, sampler_vocab)
                     .map(HeadResult::Greedy)
             }
-            HeadMode::Logits => mlx_route::read_step(&mut self.kernels, Some(&logits), &health)
+            HeadMode::Logits => mlx_route::read_step(&mut self.kernels, Some(&logits), health)
                 .and_then(|opt| {
                     opt.map(HeadResult::Logits)
-                        .ok_or_else(|| EngError::Backend {
-                            operation: "flint step",
-                            message: "head returned no logits".into(),
-                        })
+                        .ok_or_else(|| step_err("head returned no logits"))
                 }),
+            HeadMode::LogitsRows => {
+                mlx_route::read_step_rows(&mut self.kernels, &logits, health, rows)
+                    .map(HeadResult::LogitsRows)
+            }
             HeadMode::None => Ok(HeadResult::None),
         };
         #[cfg(test)]
         if result.is_ok() {
-            let shape: &[u32] = if matches!(mode, HeadMode::Greedy(_)) {
-                &[1, 1]
-            } else {
-                &[1, mlx_route::VOCAB]
+            let shape: &[u32] = match mode {
+                HeadMode::Greedy(_) => &[1, 1],
+                HeadMode::LogitsRows => &[rows, mlx_route::VOCAB],
+                _ => &[1, mlx_route::VOCAB],
             };
             span.finish(Some((Dtype::F32, shape)));
         }
         result
     }
+
+    /// Runs M1 row-batched decode across concurrent sessions.
+    ///
+    /// Batches embedding, norms, QKV/O projections, MoE, and LM head while running
+    /// sinks-aware attention per slot on each session's KV plane. Refuses invalid
+    /// requests before mutating any state.
+    pub(super) fn decode_rows(
+        &mut self,
+        states: &mut [&mut State],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        if states.is_empty() || states.len() != tokens.len() || u32::try_from(tokens.len()).is_err()
+        {
+            return Err(EngError::BadRequest(
+                "Flint decode_rows input mismatch".into(),
+            ));
+        }
+        let limit = context_limit();
+        for (s, &t) in states.iter().zip(tokens) {
+            check_step_inputs(s, &[t], limit, 1)?;
+        }
+        for s in states.iter_mut() {
+            s.valid = false;
+        }
+        let HeadResult::LogitsRows(rows) = self.forward(states, tokens, HeadMode::LogitsRows)?
+        else {
+            return Err(step_err("unexpected batched decode result"));
+        };
+        for s in states.iter_mut() {
+            s.valid = true;
+        }
+        Ok(rows)
+    }
 }
 
-fn attention(
+fn step_err(message: &str) -> EngError {
+    EngError::Backend {
+        operation: "flint step",
+        message: message.into(),
+    }
+}
+
+/// Rejects invalid state, out-of-range tokens, and row counts past `limit`.
+pub(super) fn check_step_inputs(
+    state: &State,
+    tokens: &[u32],
+    limit: u32,
+    rows: u32,
+) -> Result<()> {
+    if !state.valid {
+        return Err(EngError::BadRequest("Flint state needs reset".into()));
+    }
+    if tokens.iter().any(|&t| t >= mlx_route::VOCAB) {
+        return Err(EngError::BadRequest("Flint token exceeds vocab".into()));
+    }
+    ChunkCachePlan::new(0, state.pos, rows, limit).map(|_| ())
+}
+
+fn attend_projected_row(
     k: &mut MlxKernels,
     w: &Layer,
-    x: &ExecutionTensor,
+    [q, keys, values]: [&ExecutionTensor; 3],
     held: &mut Option<Plane>,
     plan: &ChunkCachePlan,
-) -> Result<ExecutionTensor> {
-    #[cfg(test)]
-    let span = Span::begin(
-        "attn_qkv",
-        plan.p0,
-        Some(plan.step.debug_layer),
-        Some((x.dtype(), x.shape())),
+    chain: bool,
+) -> Result<(ExecutionTensor, Option<super::mlx_state::ChunkGuard>)> {
+    let (q, keys, values) = (
+        split_heads(k, q, 32)?,
+        split_heads(k, keys, 4)?,
+        split_heads(k, values, 4)?,
     );
-    let q = k.qmm(x, &w.q)?;
-    let keys = k.qmm(x, &w.k)?;
-    let values = k.qmm(x, &w.v)?;
-    #[cfg(test)]
-    {
-        let coordinate = (plan.step.debug_layer, plan.p0);
-        capture(coordinate, "q-projection", k, &q)?;
-        capture(coordinate, "k-projection", k, &keys)?;
-        capture(coordinate, "v-projection", k, &values)?;
-    }
-    let q = split_heads(k, &q, 32)?;
-    let keys = split_heads(k, &keys, 4)?;
-    let values = split_heads(k, &values, 4)?;
     #[cfg(test)]
     if wanted(plan.step.debug_layer, plan.p0) {
         let (pre_q, pre_k) =
@@ -597,7 +608,6 @@ fn attention(
         capture((plan.step.debug_layer, plan.p0), "q-pre", k, &pre_q)?;
         capture((plan.step.debug_layer, plan.p0), "k-pre", k, &pre_k)?;
     }
-    // The chunk plan stores its last row; RoPE starts at the FIRST row.
     let rope = plan.step.rope.map(|_| plan.p0);
     let (q, keys) = precision_native::normalize_qk(k, (&q, &keys), (&w.q_norm, &w.k_norm), rope)?;
     #[cfg(test)]
@@ -606,20 +616,6 @@ fn attention(
         capture((plan.step.debug_layer, plan.p0), "k-post", k, &keys)?;
         capture((plan.step.debug_layer, plan.p0), "sink", k, &w.sink)?;
     }
-    #[cfg(test)]
-    span.finish(Some((keys.dtype(), keys.shape())));
-    #[cfg(test)]
-    let span = Span::begin(
-        "attn_sdpa",
-        plan.p0,
-        Some(plan.step.debug_layer),
-        Some((q.dtype(), q.shape())),
-    );
-    // The chained commit needs the union views this layer's attention reads;
-    // keep them before the reshapes below shadow the bindings. Same routing
-    // predicate as the layer loop: only one-row chunks chain, and the SAME
-    // decision tells prepare_chunk which commit will consume the guard.
-    let chain = chain_routes(plan.rows);
     #[cfg(test)]
     let sub = Span::begin(
         "attn_prepare",
@@ -653,49 +649,109 @@ fn attention(
         sinks: Some(&w.sink),
         scale: 1.0 / 128.0_f32.sqrt(),
     })?;
-    let output = merge_heads(k, &output)?;
+    if chain {
+        Plane::commit_chunk_chained(k, held, guard, &union_keys, &union_values)?;
+        return Ok((merge_heads(k, &output)?, None));
+    }
+    Ok((merge_heads(k, &output)?, Some(guard)))
+}
+
+fn attention_rows(
+    k: &mut MlxKernels,
+    w: &Layer,
+    x: &ExecutionTensor,
+    planes: &mut [&mut Option<Plane>],
+    plans: &[ChunkCachePlan],
+    chain: bool,
+) -> Result<ExecutionTensor> {
     #[cfg(test)]
-    capture(
-        (plan.step.debug_layer, plan.p0),
-        "attention-out",
-        k,
-        &output,
-    )?;
+    let p0 = plans[0].p0;
     #[cfg(test)]
-    span.finish(Some((output.dtype(), output.shape())));
+    let dbg_layer = plans[0].step.debug_layer;
     #[cfg(test)]
-    let span = Span::begin(
+    let qkv_span = Span::begin(
+        "attn_qkv",
+        p0,
+        Some(dbg_layer),
+        Some((x.dtype(), x.shape())),
+    );
+    let (q, keys, values) = (k.qmm(x, &w.q)?, k.qmm(x, &w.k)?, k.qmm(x, &w.v)?);
+    #[cfg(test)]
+    if planes.len() == 1 {
+        capture((dbg_layer, p0), "q-projection", k, &q)?;
+        capture((dbg_layer, p0), "k-projection", k, &keys)?;
+        capture((dbg_layer, p0), "v-projection", k, &values)?;
+    }
+    #[cfg(test)]
+    qkv_span.finish(Some((keys.dtype(), keys.shape())));
+    #[cfg(test)]
+    let sdpa_span = Span::begin(
+        "attn_sdpa",
+        p0,
+        Some(dbg_layer),
+        Some((q.dtype(), q.shape())),
+    );
+    let (output, guards) = if planes.len() == 1 {
+        let (out, g) =
+            attend_projected_row(k, w, [&q, &keys, &values], planes[0], &plans[0], chain)?;
+        (out, vec![g])
+    } else {
+        let (qw, kw, vw) = (q.shape()[1], keys.shape()[1], values.shape()[1]);
+        let n = planes.len();
+        let (mut outs, mut gs) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for (slot, (held, plan)) in planes.iter_mut().zip(plans.iter()).enumerate() {
+            let s = slot as u32;
+            let (qs, ks, vs) = (
+                k.slice(&q, &[s, 0], &[s + 1, qw])?,
+                k.slice(&keys, &[s, 0], &[s + 1, kw])?,
+                k.slice(&values, &[s, 0], &[s + 1, vw])?,
+            );
+            let (out, g) = attend_projected_row(k, w, [&qs, &ks, &vs], held, plan, false)?;
+            outs.push(out);
+            gs.push(g);
+        }
+        let refs: Vec<_> = outs.iter().collect();
+        (k.concatenate(&refs, 0)?, gs)
+    };
+    #[cfg(test)]
+    if planes.len() == 1 {
+        capture((dbg_layer, p0), "attention-out", k, &output)?;
+    }
+    #[cfg(test)]
+    sdpa_span.finish(Some((output.dtype(), output.shape())));
+    #[cfg(test)]
+    let oproj_span = Span::begin(
         "attn_oproj",
-        plan.p0,
-        Some(plan.step.debug_layer),
+        p0,
+        Some(dbg_layer),
         Some((output.dtype(), output.shape())),
     );
     #[cfg(test)]
-    let sub = Span::begin(
+    let oqmm_span = Span::begin(
         "attn_oproj_qmm",
-        plan.p0,
-        Some(plan.step.debug_layer),
+        p0,
+        Some(dbg_layer),
         Some((output.dtype(), output.shape())),
     );
     let projected = k.qmm(&output, &w.o)?;
     #[cfg(test)]
-    sub.finish(Some((projected.dtype(), projected.shape())));
+    oqmm_span.finish(Some((projected.dtype(), projected.shape())));
     #[cfg(test)]
-    let sub = Span::begin(
+    let commit_span = Span::begin(
         "attn_commit",
-        plan.p0,
-        Some(plan.step.debug_layer),
+        p0,
+        Some(dbg_layer),
         Some((projected.dtype(), projected.shape())),
     );
-    if chain {
-        Plane::commit_chunk_chained(k, held, guard, &union_keys, &union_values)?;
-    } else {
-        Plane::commit_chunk(k, held, guard, &projected)?;
+    for (held, g) in planes.iter_mut().zip(guards) {
+        if let Some(g) = g {
+            Plane::commit_chunk(k, held, g, &projected)?;
+        }
     }
     #[cfg(test)]
-    sub.finish(Some((projected.dtype(), projected.shape())));
+    commit_span.finish(Some((projected.dtype(), projected.shape())));
     #[cfg(test)]
-    span.finish(Some((projected.dtype(), projected.shape())));
+    oproj_span.finish(Some((projected.dtype(), projected.shape())));
     Ok(projected)
 }
 

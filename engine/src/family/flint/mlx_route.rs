@@ -136,8 +136,8 @@ fn read_logits_with_health(
     Ok(host_logits)
 }
 
-fn validate_logits(logits: &ExecutionTensor) -> Result<Dtype> {
-    if logits.shape() != [1, VOCAB] {
+fn validate_logits_shape(logits: &ExecutionTensor, rows: u32) -> Result<Dtype> {
+    if rows == 0 || logits.shape() != [rows, VOCAB] {
         return Err(invalid("head returned an unexpected shape"));
     }
     if !matches!(logits.dtype(), Dtype::Bf16 | Dtype::F32) {
@@ -156,7 +156,7 @@ pub(super) fn read_step(
     health: &[ExecutionTensor],
 ) -> Result<Option<Vec<f32>>> {
     let health_width = validate_health_width(health)?;
-    let dtype = logits.map(validate_logits).transpose()?;
+    let dtype = logits.map(|l| validate_logits_shape(l, 1)).transpose()?;
     if let Some((logits, dtype)) = logits.zip(dtype) {
         let host = read_logits_with_health(k, logits, health, health_width)?;
         return crate::kernels::mlx::greedy::decode_logits_bytes(&host, dtype, VOCAB, "flint step")
@@ -171,6 +171,22 @@ pub(super) fn read_step(
     Ok(None)
 }
 
+/// Reads router health and `[rows, VOCAB]` logits in one readback without a device cast.
+pub(super) fn read_step_rows(
+    k: &mut MlxKernels,
+    logits: &ExecutionTensor,
+    health: &[ExecutionTensor],
+    rows: u32,
+) -> Result<Vec<Vec<f32>>> {
+    let health_width = validate_health_width(health)?;
+    if !health.is_empty() && Some(health_width) != rows.checked_add(1) {
+        return Err(EngError::BadRequest("Flint health width mismatch".into()));
+    }
+    let dtype = validate_logits_shape(logits, rows)?;
+    let host = read_logits_with_health(k, logits, health, health_width)?;
+    crate::kernels::mlx::greedy::decode_logits_rows_bytes(&host, dtype, rows, VOCAB, "flint step")
+}
+
 /// Reads the greedy token id directly from raw BF16 or F32 logits without a device cast.
 ///
 /// Evaluates logits and router health in one readback scope, skips the 600,576-byte `Vec<f32>`
@@ -183,7 +199,7 @@ pub(super) fn read_greedy_step(
     sampler_vocab: u32,
 ) -> Result<u32> {
     let health_width = validate_health_width(health)?;
-    let dtype = validate_logits(logits)?;
+    let dtype = validate_logits_shape(logits, 1)?;
     if sampler_vocab == 0 || sampler_vocab > VOCAB {
         return Err(invalid("sampler vocabulary out of range"));
     }

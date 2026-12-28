@@ -1324,7 +1324,7 @@ pub(in crate::family::flint) fn vendor_decode_slice_len(
 }
 
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
-pub(super) use native::{Plane, PrefixSnapshot, State};
+pub(super) use native::{ChunkGuard, Plane, PrefixSnapshot, State};
 
 #[cfg(all(
     test,

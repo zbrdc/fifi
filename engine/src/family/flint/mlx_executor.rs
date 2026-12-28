@@ -164,6 +164,14 @@ impl TokenStepper for Step<'_> {
 }
 
 impl FlintExecutor {
+    fn limits(eos: &[u32], sampler_vocab: usize, limit: u32) -> Limits<'_> {
+        Limits {
+            eos,
+            sampler_vocab,
+            context_limit: limit as usize,
+        }
+    }
+
     /// Tests only: a stepper over this executor's model and one session's
     /// state, for identity gates that must feed rows and read logits back.
     #[cfg(test)]
@@ -848,16 +856,20 @@ impl ExecutorOps for FlintExecutor {
         st: &mut FlintSession,
         generation: &mut GenerationState,
     ) -> Result<DecodeBatch> {
-        let limits = Limits {
-            eos: &self.eos,
-            sampler_vocab: self.vocab,
-            context_limit: self.context_limit as usize,
-        };
+        let limits = Self::limits(&self.eos, self.vocab, self.context_limit);
         st.core.decode(
             &mut Step::new(&mut self.model, &mut st.state),
             generation,
             &limits,
         )
+    }
+
+    fn decode_window(
+        &mut self,
+        sessions: &mut [&mut FlintSession],
+        generations: &mut [&mut GenerationState],
+    ) -> Result<Vec<Result<DecodeBatch>>> {
+        crate::family::window::decode_window(self, sessions, generations)
     }
 
     fn boundary(&mut self, _st: &mut FlintSession) {}
@@ -1067,6 +1079,40 @@ impl ExecutorOps for FlintExecutor {
             save_side,
             tier: self.prefix_tier,
         })
+    }
+}
+
+impl crate::family::window::WindowRows for FlintExecutor {
+    type Stepper<'a> = Step<'a>;
+    type Permit = ();
+    const OPERATION: &'static str = "flint";
+
+    fn split<'a>(
+        &'a mut self,
+        st: &'a mut FlintSession,
+    ) -> (&'a mut DecodeSession, Step<'a>, Limits<'a>) {
+        let l = Self::limits(&self.eos, self.vocab, self.context_limit);
+        (&mut st.core, Step::new(&mut self.model, &mut st.state), l)
+    }
+
+    fn check_row(&self, st: &FlintSession, token: u32) -> Result<()> {
+        super::mlx_forward::check_step_inputs(&st.state, &[token], self.context_limit, 1)
+    }
+
+    fn row_growth(&self, _st: &FlintSession) -> Result<u64> {
+        Ok(0)
+    }
+    fn reserve_growth(&mut self, _bytes: u64) -> Result<()> {
+        Ok(())
+    }
+
+    fn step_rows(
+        &mut self,
+        sessions: &mut [&mut FlintSession],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut states: Vec<_> = sessions.iter_mut().map(|s| &mut s.state).collect();
+        self.model.decode_rows(&mut states, tokens)
     }
 }
 
