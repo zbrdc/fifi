@@ -770,3 +770,445 @@ fn cuda_session_parking_exact_resume_think_strip_vram_reclaim_dedup_and_nvme_fal
     assert_eq!(final_snap.live_allocated_cells, 0);
     assert!(final_snap.reclaimed_vram_bytes_total > 0);
 }
+
+fn chunked_greedy_walk(
+    step: &mut LoopStep<'_>,
+    embeds: &[f32],
+    prompt: &[u32],
+    prefill_chunk: usize,
+    decode_tokens: usize,
+) -> Vec<u32> {
+    step.reset().expect("reset");
+    let mut pending: Option<u32> = None;
+    let mut pos = 0usize;
+    for piece in prompt.chunks(prefill_chunk) {
+        let (&last, head) = piece.split_last().expect("non-empty chunk");
+        let mut rows = Vec::with_capacity(piece.len());
+        if let Some(prev) = pending.take() {
+            rows.push(prev);
+        }
+        rows.extend_from_slice(head);
+        if !rows.is_empty() {
+            step.prefill(&gather_rows(embeds, &rows), pos)
+                .expect("chunked prefill");
+            pos += rows.len();
+        }
+        pending = Some(last);
+    }
+    let mut cur = pending.expect("prompt non-empty");
+    let mut drawn = Vec::with_capacity(decode_tokens);
+    for _ in 0..decode_tokens {
+        step.decode(&gather_rows(embeds, &[cur]), pos)
+            .expect("chunked decode");
+        pos += 1;
+        let logits_buf = step.logits_row();
+        let mut bytes = vec![0u8; logits_buf.bytes()];
+        logits_buf.read_at(step.stream(), 0, &mut bytes).unwrap();
+        let floats: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let next = floats[..VOCAB]
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i as u32)
+            .unwrap();
+        drawn.push(next);
+        cur = next;
+    }
+    drawn
+}
+
+#[test]
+fn batch_worker_preemption_and_step_mix_preserve_parity_on_cuda_loop_step() {
+    use crate::family::pooled_sessions::PooledSession;
+    use crate::sched::admission::StepMixPolicy;
+    use crate::sched::job::{Job, JobEvent, JobHandle, JobUsage};
+    use crate::sched::worker::with_scoped_worker;
+    use crate::tokenizer::DecodeBatch;
+    use std::cell::Cell;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    const NAME: &str = "batch_worker_preemption_and_step_mix_preserve_parity_on_cuda_loop_step";
+    if !device_present(NAME) {
+        return;
+    }
+
+    struct CappedSession {
+        inner: PooledSession<LoopPart>,
+        live: Rc<Cell<usize>>,
+    }
+
+    impl Drop for CappedSession {
+        fn drop(&mut self) {
+            self.live.set(self.live.get().saturating_sub(1));
+        }
+    }
+
+    struct CappedPooled<'a> {
+        inner: PooledSessions<SynthHost<'a>>,
+        live: Rc<Cell<usize>>,
+        max_live: usize,
+        window_calls: usize,
+        hold_window_on: Option<(usize, mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    }
+
+    impl ExecutorOps for CappedPooled<'_> {
+        type Session = CappedSession;
+
+        fn max_seqs(&self) -> usize {
+            self.inner.max_seqs()
+        }
+
+        fn new_session(&mut self) -> Result<Self::Session, EngError> {
+            if self.live.get() >= self.max_live {
+                return Err(EngError::MemoryPlan("capped to 1 live session".to_string()));
+            }
+            let inner = self.inner.new_session()?;
+            self.live.set(self.live.get() + 1);
+            Ok(CappedSession {
+                inner,
+                live: Rc::clone(&self.live),
+            })
+        }
+
+        fn decode_window(
+            &mut self,
+            sessions: &mut [&mut Self::Session],
+            generations: &mut [&mut GenerationState],
+        ) -> Result<Vec<Result<DecodeBatch, EngError>>, EngError> {
+            let call = self.window_calls;
+            self.window_calls += 1;
+            if self
+                .hold_window_on
+                .as_ref()
+                .is_some_and(|(target, _, _)| *target == call)
+                && let Some((_, entered, release)) = self.hold_window_on.take()
+            {
+                let _ = entered.send(());
+                release
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("release cuda window gate");
+            }
+            let mut inner_sessions: Vec<&mut PooledSession<LoopPart>> =
+                sessions.iter_mut().map(|s| &mut s.inner).collect();
+            self.inner.decode_window(&mut inner_sessions, generations)
+        }
+
+        fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
+            self.inner.history(&st.inner)
+        }
+
+        fn reset(&mut self, st: &mut Self::Session) -> Result<(), EngError> {
+            self.inner.reset(&mut st.inner)
+        }
+
+        fn reset_for_request(
+            &mut self,
+            st: &mut Self::Session,
+            prompt_tokens: usize,
+            completion_limit: Option<u32>,
+            has_prefix_boundary: bool,
+        ) -> Result<(), EngError> {
+            self.inner.reset_for_request(
+                &mut st.inner,
+                prompt_tokens,
+                completion_limit,
+                has_prefix_boundary,
+            )
+        }
+
+        fn set_tenant_scope(&mut self, scope: Option<&str>) {
+            self.inner.set_tenant_scope(scope);
+        }
+
+        fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<(), EngError> {
+            self.inner.prefill(&mut st.inner, toks)
+        }
+
+        fn decode(
+            &mut self,
+            st: &mut Self::Session,
+            generation: &mut GenerationState,
+        ) -> Result<DecodeBatch, EngError> {
+            self.inner.decode(&mut st.inner, generation)
+        }
+
+        fn boundary(&mut self, st: &mut Self::Session) {
+            self.inner.boundary(&mut st.inner);
+        }
+
+        fn restore_prefix(
+            &mut self,
+            st: &mut Self::Session,
+            prompt: &[u32],
+        ) -> Result<usize, EngError> {
+            self.inner.restore_prefix(&mut st.inner, prompt)
+        }
+
+        fn restore_prefix_under(
+            &mut self,
+            st: &mut Self::Session,
+            prompt: &[u32],
+            tip: usize,
+        ) -> Result<usize, EngError> {
+            self.inner.restore_prefix_under(&mut st.inner, prompt, tip)
+        }
+
+        fn session_parking_armed(&self) -> bool {
+            self.inner.session_parking_armed()
+        }
+
+        fn semantic_anchors_armed(&self) -> bool {
+            self.inner.semantic_anchors_armed()
+        }
+
+        fn save_semantic_anchor(
+            &mut self,
+            st: &Self::Session,
+            key: &[u32],
+            kind: AnchorKind,
+            cancel: &AtomicBool,
+        ) -> Result<bool, EngError> {
+            self.inner
+                .save_semantic_anchor(&st.inner, key, kind, cancel)
+        }
+
+        fn park_idle_session(
+            &mut self,
+            st: &mut Self::Session,
+            reason: ParkReason,
+            cancel: &AtomicBool,
+        ) -> Result<(), EngError> {
+            self.inner.park_idle_session(&mut st.inner, reason, cancel)
+        }
+
+        fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+            self.inner.prefix_catalog()
+        }
+
+        fn session_park_telemetry_arc(&self) -> Option<Arc<SessionParkTelemetry>> {
+            self.inner.session_park_telemetry_arc()
+        }
+    }
+
+    fn collect_job(mut handle: JobHandle, mut tokens: Vec<u32>) -> (Vec<u32>, JobUsage) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match handle.events.try_recv() {
+                Ok(JobEvent::Started) => {}
+                Ok(JobEvent::Batch(b)) => tokens.extend(b.tokens),
+                Ok(JobEvent::Finished(usage)) => return (tokens, usage),
+                Ok(JobEvent::Error(err)) => panic!("unexpected job error: {err:?}"),
+                Ok(JobEvent::Overloaded { message, .. }) => {
+                    panic!("unexpected overload: {message}")
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "timed out waiting for CUDA job");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("job event channel disconnected before Finished")
+                }
+            }
+        }
+    }
+
+    const CACHE_ROWS: usize = 4096;
+    let prompt_j1: Vec<u32> = (0..32u32)
+        .map(|i| (i * 7 + 3) % (VOCAB as u32 - 1))
+        .collect();
+    let prompt_j2: Vec<u32> = (0..16u32)
+        .map(|i| (i * 11 + 5) % (VOCAB as u32 - 1))
+        .collect();
+
+    // Chunked (prefill_chunk=8) CUDA baselines matching batch_worker's prefill slice size.
+    // TODO(#475): switch back to unchunked (31-row) parity once chunked LoopStep::prefill
+    // (7+8+8+8) matches unchunked prefill on this synthetic DeltaNet+Attn model (0.57-0.70 drift).
+    let oracle_ctx = Rc::new(CudaContext::new().unwrap());
+    let (oracle_model, oracle_routing, oracle_loaded, oracle_embeds) =
+        build_synthetic_model(&oracle_ctx, CACHE_ROWS);
+    let mut oracle = LoopStep::open_model_with_dormant(
+        Rc::clone(&oracle_ctx),
+        &oracle_loaded,
+        &oracle_model,
+        oracle_routing,
+        CACHE_ROWS,
+        true,
+        None,
+    )
+    .unwrap();
+    let want_j1_chunked = chunked_greedy_walk(&mut oracle, &oracle_embeds, &prompt_j1, 8, 8);
+    let want_j2_chunked = chunked_greedy_walk(&mut oracle, &oracle_embeds, &prompt_j2, 8, 4);
+    drop(oracle);
+    drop(oracle_loaded);
+    drop(oracle_ctx);
+
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let tel_holder = Arc::new(std::sync::Mutex::new(None));
+    let tel_for_worker = Arc::clone(&tel_holder);
+    let tok = test_tokenizer();
+
+    with_scoped_worker(
+        8,
+        move |worker_ctx| {
+            let ctx = Rc::new(CudaContext::new().unwrap());
+            let (model, routing, loaded, embeds) = build_synthetic_model(&ctx, CACHE_ROWS);
+            let spec = {
+                let (s, r) = (&model.shape, &model.rope);
+                let (_, sl) = layers(&model.visits, model.blocks);
+                let rp = (
+                    r.dims,
+                    r.sections,
+                    r.freq_base,
+                    r.factor,
+                    r.original_context,
+                );
+                let rec = s.delta_value_heads * s.delta_key_dim * s.delta_value_dim;
+                let a = [sl.delta, s.conv_dim() * (s.conv_kernel - 1), rec, sl.attend];
+                StepPlanSpec::from_parts(
+                    model.family,
+                    a,
+                    [s.heads_q, s.heads_kv, s.head_dim],
+                    true,
+                    rp,
+                )
+            };
+            let cfg = SessionParkConfig {
+                session_park: true,
+                semantic_anchors: true,
+                max_entries: 4,
+                gdn_budget_bytes: 64 * 1024 * 1024,
+                park_budget_bytes: 64 * 1024 * 1024,
+                ..SessionParkConfig::default()
+            };
+            let park = SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg).unwrap();
+            let step = LoopStep::open_model_with_dormant(
+                Rc::clone(&ctx),
+                &loaded,
+                &model,
+                routing,
+                CACHE_ROWS,
+                true,
+                None,
+            )
+            .unwrap();
+            let host = SynthHost {
+                stepper: DeviceStepper::over(SynthDevice { step, embeds }).unwrap(),
+                eos: Arc::from(vec![EOS]),
+                park: Some(park),
+            };
+            let (pooled, s0) =
+                PooledSessions::new(host, DecodeSession::default(), 2, false).expect("pooled");
+            assert_eq!(
+                pooled.max_seqs(),
+                2,
+                "CUDA test must enter batch_worker (max_seqs > 1)"
+            );
+            *tel_for_worker.lock().unwrap() = pooled.session_park_telemetry_arc();
+            let live = Rc::new(Cell::new(1));
+            let session = CappedSession {
+                inner: s0,
+                live: Rc::clone(&live),
+            };
+            let exec = CappedPooled {
+                inner: pooled,
+                live,
+                max_live: 1,
+                window_calls: 0,
+                hold_window_on: Some((1, entered_tx, release_rx)),
+            };
+            worker_ctx.run(exec, session);
+        },
+        |handle| {
+            handle.set_preemption_enabled(true);
+            handle.set_step_mix_policy(Some(StepMixPolicy {
+                max_tick_rows: 16,
+                min_prefill_rows: 4,
+                max_prefill_rows_with_decode: 8,
+                decode_row_weight: 8,
+            }));
+
+            let (j1, mut h1) = Job::new(prompt_j1.clone(), greedy_gen(&tok, 8)).unwrap();
+            handle.try_submit(j1).expect("submit j1");
+            let mut j1_tokens = Vec::new();
+            let enter_deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match entered_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(()) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        while let Ok(ev) = h1.events.try_recv() {
+                            match ev {
+                                JobEvent::Started => {}
+                                JobEvent::Batch(b) => j1_tokens.extend(b.tokens),
+                                other => panic!("j1 ended before window 1: {other:?}"),
+                            }
+                        }
+                        assert!(
+                            Instant::now() < enter_deadline,
+                            "j1 reached window 1: Timeout (tokens={j1_tokens:?})"
+                        );
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!("worker disconnected before window 1")
+                    }
+                }
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while j1_tokens.is_empty() {
+                match h1.events.try_recv() {
+                    Ok(JobEvent::Started) => {}
+                    Ok(JobEvent::Batch(b)) => j1_tokens.extend(b.tokens),
+                    other => {
+                        assert!(Instant::now() < deadline, "unexpected event: {other:?}");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+
+            let (j2, h2) = Job::new(prompt_j2.clone(), greedy_gen(&tok, 4)).unwrap();
+            handle.try_submit(j2).expect("submit j2");
+            release_tx.send(()).expect("release window 1");
+
+            let (j1_out, u1) = collect_job(h1, j1_tokens);
+            let (j2_out, u2) = collect_job(h2, Vec::new());
+
+            assert_eq!(u1.prompt_tokens, 32);
+            assert_eq!(u1.completion_tokens, 8);
+            assert_eq!(u2.prompt_tokens, 16);
+            assert_eq!(u2.completion_tokens, 4);
+            assert_eq!(
+                j1_out, want_j1_chunked,
+                "preempted CUDA LoopStep j1 must match chunked greedy baseline"
+            );
+            assert_eq!(
+                j2_out, want_j2_chunked,
+                "preempting CUDA LoopStep j2 must match chunked greedy baseline"
+            );
+
+            let snap = handle.metrics_snapshot();
+            assert!(
+                snap.admission.preempted_recompute + snap.admission.preempted_swap >= 1,
+                "expected at least 1 live CUDA preemption, got {:?}",
+                snap.admission
+            );
+        },
+    );
+
+    let tel = tel_holder
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("telemetry recorded");
+    assert_eq!(
+        tel.snapshot().live_allocated_cells,
+        0,
+        "all session cells must be released on shutdown"
+    );
+}

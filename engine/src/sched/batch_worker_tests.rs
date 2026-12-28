@@ -763,6 +763,20 @@ impl ExecutorOps for WindowFake {
         Ok(0)
     }
 
+    fn restore_prefix_under(
+        &mut self,
+        row: &mut Row,
+        prompt: &[u32],
+        tip: usize,
+    ) -> Result<usize, EngError> {
+        self.note(&format!("restore_under:{tip}"));
+        if prompt.is_empty() {
+            return Ok(0);
+        }
+        let limit = tip.min(prompt.len().saturating_sub(1));
+        self.restore_prefix(row, &prompt[..=limit])
+    }
+
     fn save_prefix(&mut self, _row: &Row, key: &[u32], kind: SaveKind) -> Result<bool, EngError> {
         self.note(&format!("save:{}", key.len()));
         if let Some(keys) = &mut self.saved_keys {
@@ -7220,5 +7234,147 @@ fn preempted_job_re_deferred_on_memory_plan_does_not_thrash_surviving_slot() {
         snap.admission.deferred >= 1,
         "re-deferred preempted job must defer without cascading preemption"
     );
+    engine.shutdown();
+}
+
+#[test]
+fn preempted_job_cancelled_while_waiting_preserves_original_prompt_and_prior_completion_usage() {
+    let log = Log::default();
+    let (win_gate, win_obs, win_rel) = gate();
+    let armed = Arc::new(Mutex::new(None));
+    let mut fake = WindowFake::new(&log);
+    fake.max = 2;
+    fake.session_cap = Some(1);
+    fake.hold_window_on = Some((1, win_gate));
+    fake.armed_window = Some(Arc::clone(&armed));
+    let (engine, release_load) = start(fake);
+    engine.handle().set_preemption_enabled(true);
+    release_load.send(()).expect("release load");
+
+    let (j1, mut h1) = job(&[1, 2, 3, 4], 5);
+    let cancel1 = Arc::clone(&j1.generation.cancel);
+    engine.handle().try_submit(j1).expect("job1");
+    win_obs.recv_timeout(WAIT).expect("job1 in window 2");
+    let mut e1 = Vec::new();
+    assert_eq!(recv_batches(&mut h1, 1, &mut e1), 1);
+
+    let (j2_entered, j2_obs, j2_rel) = gate();
+    *lock(&armed) = Some(j2_entered);
+    let (j2, h2) = job(&[9, 8], 3);
+    engine.handle().try_submit(j2).expect("job2");
+    win_rel.send(()).expect("release job1 window 2");
+
+    j2_obs.recv_timeout(WAIT).expect("job2 in window");
+    cancel1.store(true, Ordering::SeqCst);
+    j2_rel.send(()).expect("release job2 window");
+
+    let e1 = collect_remaining(h1, e1);
+    let e2 = collect(h2);
+    assert_eq!(usage(&e2).prompt_tokens, 2);
+    assert_eq!(usage(&e2).completion_tokens, 3);
+    let u1 = usage(&e1);
+    assert_eq!(u1.prompt_tokens, 4, "must keep original prompt length");
+    assert_eq!(u1.completion_tokens, 2, "must keep prior emitted count");
+    assert!(e1.iter().any(|ev| matches!(
+        ev,
+        JobEvent::Batch(b) if b.finish == Some(DecodeFinish::Cancelled)
+    )));
+    let snap = engine.handle().metrics_snapshot();
+    assert_eq!(snap.admission.preempted_recompute, 1);
+    engine.shutdown();
+}
+
+#[test]
+fn resumed_slot_prefill_memory_plan_does_not_preempt_surviving_slot() {
+    let log = Log::default();
+    let deny_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (win_gate, win_obs, win_rel) = gate();
+    let armed = Arc::new(Mutex::new(None));
+    let mut fake = WindowFake::new(&log);
+    fake.max = 2;
+    fake.hold_window_on = Some((1, win_gate));
+    fake.armed_window = Some(Arc::clone(&armed));
+    fake.deny_all_window_once = Some(Arc::clone(&deny_once));
+    // Original prompts contain no token 0; resumed j1 appends emitted token 0.
+    // Zero evictions and unbounded token-0 denial force exhausted_once -> try_preempt_and_setup_slot.
+    fake.evictions = 0;
+    fake.deny_prefill_token = Some(0);
+    fake.deny_prefill_token_budget = usize::MAX;
+    let (engine, release_load) = start(fake);
+    engine.handle().set_preemption_enabled(true);
+    release_load.send(()).expect("release load");
+
+    let (j1, mut h1) = job(&[1, 2, 3, 4], 5);
+    engine.handle().try_submit(j1).expect("job1");
+    win_obs.recv_timeout(WAIT).expect("job1 in window 2");
+    let mut e1 = Vec::new();
+    assert_eq!(recv_batches(&mut h1, 1, &mut e1), 1);
+
+    deny_once.store(true, Ordering::SeqCst);
+    let (j2_entered, j2_obs, j2_rel) = gate();
+    *lock(&armed) = Some(j2_entered);
+    let (j2, h2) = job(&[9, 8], 4);
+    engine.handle().try_submit(j2).expect("job2");
+    win_rel.send(()).expect("release window 2");
+
+    j2_obs.recv_timeout(WAIT).expect("job2 in window");
+    // Wait past WAIT_RETRY so resumed j1 re-enters alongside j2 and hits token-0 MemoryPlan.
+    std::thread::sleep(Duration::from_millis(1_300));
+    j2_rel.send(()).expect("release j2 window");
+
+    let e1 = collect_remaining(h1, e1);
+    let e2 = collect(h2);
+    assert_eq!(usage(&e2).prompt_tokens, 2);
+    assert_eq!(usage(&e2).completion_tokens, 4);
+    assert!(
+        e1.iter()
+            .any(|ev| matches!(ev, JobEvent::Error(EngError::MemoryPlan(_)))),
+        "resumed slot exhausting prefill MemoryPlan must fail cleanly instead of preempting j2: {e1:?}"
+    );
+    let snap = engine.handle().metrics_snapshot();
+    assert_eq!(
+        snap.admission.preempted_recompute, 1,
+        "resumed slot hitting prefill MemoryPlan must not preempt surviving j2"
+    );
+    assert_eq!(snap.admission.preempted_swap, 0);
+    engine.shutdown();
+}
+
+#[test]
+fn mid_decode_recompute_resume_caps_restore_strictly_below_prompt_len() {
+    let log = Log::default();
+    let (win_gate, win_obs, win_rel) = gate();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 2;
+    fake.session_cap = Some(1);
+    fake.semantic_anchors_armed = true;
+    fake.hold_window_on = Some((1, win_gate));
+    let (engine, release_load) = start(fake);
+    engine.handle().set_preemption_enabled(true);
+    release_load.send(()).expect("release load");
+
+    let (j1, mut h1) = job(&[1, 2, 3, 4], 4);
+    engine.handle().try_submit(j1).expect("job1");
+    win_obs.recv_timeout(WAIT).expect("job1 in window 2");
+    let mut e1 = Vec::new();
+    assert_eq!(recv_batches(&mut h1, 1, &mut e1), 1);
+
+    let (j2, h2) = job(&[9, 8], 2);
+    engine.handle().try_submit(j2).expect("job2");
+    win_rel.send(()).expect("release window 2");
+
+    let e1 = collect_remaining(h1, e1);
+    let e2 = collect(h2);
+    assert_eq!(usage(&e2).prompt_tokens, 2);
+    assert_eq!(usage(&e2).completion_tokens, 2);
+    assert_eq!(usage(&e1).prompt_tokens, 4);
+    assert_eq!(usage(&e1).completion_tokens, 4);
+    let trace = lock(&log);
+    assert!(
+        trace.calls.iter().any(|c| c == "restore_under:5"),
+        "mid-decode Recompute resume (prompt len 6 after 2 emitted tokens) must cap restore_prefix_under at 5: {:?}",
+        trace.calls
+    );
+    drop(trace);
     engine.shutdown();
 }

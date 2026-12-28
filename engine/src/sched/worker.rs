@@ -29,7 +29,7 @@ use super::decision_sched::{
 };
 use super::job::{
     Job, JobEvent, JobState, JobUsage, PrefillPieces, QUEUE_CAPACITY, ScoreJob, send_cancelled,
-    send_data, send_terminal,
+    send_cancelled_with_resume, send_data, send_terminal,
 };
 use crate::EngError;
 use crate::family::engine_identity::EngineInstance;
@@ -1145,6 +1145,70 @@ fn spawn_engine_thread(
         .spawn(move || body(token))
 }
 
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+pub(crate) struct TestWorkerCtx<'a> {
+    jobs: &'a Receiver<Message>,
+    shared: &'a Arc<Shared>,
+    prefill_chunk: usize,
+}
+
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+impl TestWorkerCtx<'_> {
+    pub(crate) fn run<E: ExecutorOps>(self, executor: E, session: E::Session) {
+        let stages = Stages {
+            shared: self.shared,
+            pending_effective: OnceLock::new(),
+        };
+        let mut current: Option<mpsc::Sender<JobEvent>> = None;
+        work_loaded(
+            None,
+            executor,
+            session,
+            stages,
+            self.jobs,
+            self.shared,
+            self.prefill_chunk,
+            &mut current,
+        );
+    }
+}
+
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn with_scoped_worker<R>(
+    prefill_chunk: usize,
+    worker_body: impl FnOnce(TestWorkerCtx<'_>) + Send,
+    client_body: impl FnOnce(&EngineHandle) -> R,
+) -> R {
+    let (queue, jobs) = sync_channel(QUEUE_CAPACITY);
+    let shared = Arc::new(Shared::new());
+    let worker_shared = Arc::clone(&shared);
+    let handle = EngineHandle {
+        queue,
+        shared: Arc::clone(&shared),
+    };
+    std::thread::scope(|scope| {
+        let joined = scope.spawn(move || {
+            worker_body(TestWorkerCtx {
+                jobs: &jobs,
+                shared: &worker_shared,
+                prefill_chunk,
+            });
+        });
+        let out = client_body(&handle);
+        shared.stop.store(true, Ordering::SeqCst);
+        if let Some(cancel) = lock(&shared.running).as_ref() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        for job in lock(&shared.active).iter() {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+        let _ = handle.queue.send(Message::Stop);
+        drop(handle);
+        joined.join().expect("scoped worker thread panicked");
+        out
+    })
+}
+
 /// Starts an engine thread with its job channel and shared state, rejecting an empty prefill chunk.
 fn spawn_engine_with<F>(prefill_chunk: usize, body: F) -> Result<Engine, EngError>
 where
@@ -1239,7 +1303,7 @@ fn cancel_unstarted(job: Job) {
     let _span = job.span.enter();
     tracing::info!(stage = "before_start", "job cancelled");
     job.generation.cancel.store(true, Ordering::SeqCst);
-    send_cancelled(&job.events, prompt_tokens(&job.prompt));
+    send_cancelled_with_resume(&job.events, prompt_tokens(&job.prompt), job.resume.as_ref());
 }
 
 fn drain(jobs: &Receiver<Message>, finish: fn(Job)) {

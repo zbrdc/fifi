@@ -64,7 +64,7 @@ A chat request follows eight steps:
 
 ## Admission
 
-`engine/src/sched/admission.rs:81` defines `AdmissionPolicy`. `AdmitVerdict` at `engine/src/sched/admission.rs:66` is the result of one decision. `engine/src/family/admission.rs:390` computes the memory demand of a load.
+`engine/src/sched/admission.rs` holds the live `AdmissionCounters`, `StepMixPolicy`, and preemption selection contracts. `engine/src/family/admission.rs:390` computes the memory demand of a load. (The staged `AdmissionPolicy`, `ChunkBudget`, and `family::step_sessions` types were retired in `#334` Slice 2.)
 
 | Plan result | Engine action |
 |---|---|

@@ -863,6 +863,22 @@ pub(super) fn send_terminal(events: &mpsc::Sender<JobEvent>, event: JobEvent) {
 }
 
 pub(super) fn send_cancelled(events: &mpsc::Sender<JobEvent>, prompt_tokens: u32) {
+    send_cancelled_with_resume(events, prompt_tokens, None);
+}
+
+pub(super) fn send_cancelled_with_resume(
+    events: &mpsc::Sender<JobEvent>,
+    prompt_tokens: u32,
+    resume: Option<&PreemptResumeState>,
+) {
+    let (prompt_tokens, completion_tokens, first_token_margin) = match resume {
+        Some(prev) => (
+            prev.original_prompt_tokens,
+            prev.prior_completion_tokens,
+            prev.prior_first_token_margin,
+        ),
+        None => (prompt_tokens, 0, None),
+    };
     send_data(
         events,
         JobEvent::Batch(DecodeBatch {
@@ -875,13 +891,13 @@ pub(super) fn send_cancelled(events: &mpsc::Sender<JobEvent>, prompt_tokens: u32
         events,
         JobEvent::Finished(JobUsage {
             prompt_tokens,
-            completion_tokens: 0,
+            completion_tokens,
             reused_tokens: 0,
             prefix: None,
             prefill_bank: None,
             dormant: None,
             prefill_pieces: PrefillPieces::default(),
-            first_token_margin: None,
+            first_token_margin,
             session_park: None,
             layer_visits: None,
         }),

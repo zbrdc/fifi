@@ -22,7 +22,7 @@ use crate::sched::admission::{
 };
 use crate::sched::job::{
     Job, JobEvent, JobState, JobUsage, PreemptResumeState, PrefillPieces, QUEUE_CAPACITY, ScoreJob,
-    send_cancelled, send_data, send_terminal,
+    send_cancelled_with_resume, send_data, send_terminal,
 };
 use crate::tokenizer::{DecodeBatch, DecodeFinish};
 use std::collections::VecDeque;
@@ -758,14 +758,25 @@ fn setup_slot_inner<E: ExecutorOps>(
         slot.usage.prefix = executor.prefix_report();
         return Ok(Some((restored, restore_started)));
     }
+    let resume_limit = slot
+        .job
+        .resume
+        .is_some()
+        .then(|| slot.job.prompt.len().saturating_sub(1));
     let restored = if slot.job.resume.as_ref().is_some_and(|r| r.swapped)
         && executor.semantic_anchors_armed()
     {
-        executor.restore_prefix(&mut slot.session, &slot.job.prompt)?
+        let limit = resume_limit.unwrap_or_else(|| slot.job.prompt.len().saturating_sub(1));
+        executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, limit)?
     } else if let Some(tip) = slot.job.prefix_boundary {
+        let tip = tip.min(resume_limit.unwrap_or(usize::MAX));
         executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, tip)?
     } else if executor.session_parking_armed() || executor.semantic_anchors_armed() {
-        executor.restore_prefix(&mut slot.session, &slot.job.prompt)?
+        if let Some(limit) = resume_limit {
+            executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, limit)?
+        } else {
+            executor.restore_prefix(&mut slot.session, &slot.job.prompt)?
+        }
     } else {
         0
     };
@@ -2205,7 +2216,7 @@ fn handle_admit_error(
         return AdmitOutcome::Break;
     }
     if matches!(error, EngError::MemoryPlan(_)) && cancel.load(Ordering::SeqCst) {
-        send_cancelled(&events, prompt_len);
+        send_cancelled_with_resume(&events, prompt_len, job_back.resume.as_ref());
         job_cancelled(&span, "admission");
     } else {
         if matches!(
@@ -2788,6 +2799,13 @@ fn try_preempt_and_setup_slot<E: ExecutorOps>(
     ctx: &mut PrefillPlanContext<'_>,
 ) -> Option<PrefillRetryOutcome> {
     if !ctx.shared.preemption_enabled() || slots.len() <= 1 {
+        return None;
+    }
+    if slots
+        .iter()
+        .find(|s| s.slot_id == current_slot_id)
+        .is_some_and(|s| s.job.resume.is_some())
+    {
         return None;
     }
     let wait_live_target = slots.len().saturating_sub(1) + usize::from(ctx.h2d_active);

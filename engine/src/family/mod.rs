@@ -158,12 +158,6 @@ pub(crate) mod slot_request;
 pub mod step;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod step_dims;
-#[cfg(test)]
-#[allow(
-    dead_code,
-    reason = "test-only staged step session pool; no family executor adopts it on main"
-)]
-pub(crate) mod step_sessions;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(in crate::family) mod tensor_bytes;
 #[cfg_attr(
