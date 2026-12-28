@@ -2175,6 +2175,22 @@ impl ResidencyManager {
         Ok(co_res)
     }
 
+    fn plan_memory_demand_preserving_topology(
+        engine: &EngineConfig,
+        budget: super::admission::PhysicalAdmissionBudget,
+    ) -> Option<(u64, u64)> {
+        let unconstrained = super::admission::PhysicalAdmissionBudget {
+            topology: budget.topology,
+            ..Default::default()
+        };
+        super::admission::plan_runtime_memory_demand_for_budget(engine, budget)
+            .or_else(|_| {
+                super::admission::plan_runtime_memory_demand_for_budget(engine, unconstrained)
+            })
+            .ok()
+            .map(|d| (d.total_device_bytes(), d.total_host_bytes()))
+    }
+
     async fn probe_planned_memory_bytes(&self, target_engine: &EngineConfig) -> Option<(u64, u64)> {
         let backend_domain = self.backend_domain;
         let probe = Arc::clone(&self.vram_probe);
@@ -2203,10 +2219,7 @@ impl ResidencyManager {
                     }
                 },
             };
-            super::admission::plan_runtime_memory_demand_for_budget(&engine_for_plan, budget)
-                .or_else(|_| super::admission::plan_runtime_memory_demand(&engine_for_plan))
-                .ok()
-                .map(|d| (d.total_device_bytes(), d.total_host_bytes()))
+            Self::plan_memory_demand_preserving_topology(&engine_for_plan, budget)
         })
         .await
         .ok()

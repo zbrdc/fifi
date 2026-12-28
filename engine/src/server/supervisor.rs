@@ -530,7 +530,7 @@ impl WorkerSupervisor {
                 }
             }
             let owner = ledger.register_owner(ResourceOwnerKind::Engine, id);
-            let dev_key = Some(probe_gpu_device_key(backend));
+            let dev_key = ledger.cross_process_device_key();
             let issued = ledger
                 .try_reserve_and_issue_worker_grant(owner, &requests, dev_key, true, 1)
                 .map_err(|err| {
@@ -2225,31 +2225,21 @@ mod tests {
         assert!(!supervisor.contains("paired"));
     }
 
-    #[tokio::test]
-    async fn supervisor_reserves_enforces_strict_grants_and_cleans_dead_workers() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let host_ledger_dir = dir.path().join("sup-host-ledger");
-        let grant_dir = dir.path().join("sup-grants");
-        std::fs::create_dir_all(&host_ledger_dir).expect("host_ledger_dir");
-        std::fs::create_dir_all(&grant_dir).expect("grant_dir");
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind dummy port");
-        let addr = listener.local_addr().expect("addr").to_string();
-        drop(listener);
-
-        let script = dir.path().join("mock-sup-worker.sh");
-        let pid_dir = dir.path().join("sup-pids");
-        std::fs::create_dir_all(&pid_dir).expect("pid_dir");
+    fn write_mock_grant_worker_script(
+        dir: &std::path::Path,
+        name: &str,
+        grant_dir: &std::path::Path,
+        addr: &str,
+    ) -> std::path::PathBuf {
+        let script = dir.join(name);
         std::fs::write(
             &script,
             format!(
                 "#!/bin/sh\n\
                  set -eu\n\
                  idx=0\n\
-                 while [ -f {grant_dir}/grant-$idx.json ]; do idx=$((idx+1)); done\n\
-                 printf '%s' \"${{{env_name}:-}}\" > {grant_dir}/grant-$idx.json\n\
+                 while [ -f \"{grant_dir}/grant-$idx.json\" ]; do idx=$((idx+1)); done\n\
+                 printf '%s' \"${{{env_name}:-}}\" > \"{grant_dir}/grant-$idx.json\"\n\
                  echo \"fifisrv listening on {addr}\"\n\
                  exec sleep 60\n",
                 grant_dir = grant_dir.display(),
@@ -2265,23 +2255,54 @@ mod tests {
                 .expect("chmod")
                 .success()
         );
+        script
+    }
 
-        let write_fake_cfg = |name: &str| -> Config {
-            let path = dir.path().join(name);
-            std::fs::write(
-                &path,
-                json!({
-                    "listen": "127.0.0.1:0",
-                    "api_key_env": "ENGINESRV_KEY",
-                    "engines": [
-                        {"id": "fake-e", "family": "fake", "model": "m", "model_dir": "/tmp/f", "tokenizer_dir": "/tmp/t"}
-                    ]
-                })
-                .to_string(),
-            )
-            .expect("write cfg");
-            Config::from_file(&path).expect("parse cfg")
-        };
+    fn write_fake_supervisor_cfg(dir: &std::path::Path, name: &str) -> Config {
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            json!({
+                "listen": "127.0.0.1:0",
+                "api_key_env": "ENGINESRV_KEY",
+                "engines": [
+                    {"id": "fake-e", "family": "fake", "model": "m", "model_dir": "/tmp/f", "tokenizer_dir": "/tmp/t"}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write cfg");
+        Config::from_file(&path).expect("parse cfg")
+    }
+
+    async fn wait_for_worker_grant_raw(grant_file: &std::path::Path) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !grant_file.is_file() || std::fs::metadata(grant_file).map_or(0, |m| m.len()) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "supervisor worker did not observe worker grant env"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::read_to_string(grant_file).expect("read grant file")
+    }
+
+    #[tokio::test]
+    async fn supervisor_reserves_enforces_strict_grants_and_cleans_dead_workers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host_ledger_dir = dir.path().join("sup-host-ledger");
+        let grant_dir = dir.path().join("sup-grants");
+        std::fs::create_dir_all(&host_ledger_dir).expect("host_ledger_dir");
+        std::fs::create_dir_all(&grant_dir).expect("grant_dir");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dummy port");
+        let addr = listener.local_addr().expect("addr").to_string();
+        drop(listener);
+
+        let script =
+            write_mock_grant_worker_script(dir.path(), "mock-sup-worker.sh", &grant_dir, &addr);
 
         // 900 MiB discrete capacity: admits ONE fake worker (512 MiB) and refuses a second (1024 > 900).
         let sup_ledger = Arc::new(ResourceLedger::discrete(900 * MIB_BYTES, 4_096 * MIB_BYTES));
@@ -2296,35 +2317,34 @@ mod tests {
             .with_ledger(Arc::clone(&sup_ledger))
             .with_host_ledger_dir(host_ledger_dir.clone());
 
-        // 1. Spawn w1 (512 MiB): succeeds, propagates strict worker grant, reduces peer headroom to 388 MiB.
+        // 1. Spawn disc-w1 (512 MiB): succeeds, propagates strict worker grant, reduces peer headroom to 388 MiB.
         supervisor
-            .spawn("w1", write_fake_cfg("w1.json"), Some("m1".into()))
-            .expect("spawn w1");
+            .spawn(
+                "disc-w1",
+                write_fake_supervisor_cfg(dir.path(), "disc-w1.json"),
+                Some("m1".into()),
+            )
+            .expect("spawn disc-w1");
         assert_eq!(peer_ledger.domain_headroom(dev), 388 * MIB_BYTES);
 
-        let grant_file = grant_dir.join("grant-0.json");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !grant_file.is_file() || std::fs::metadata(&grant_file).map_or(0, |m| m.len()) == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "supervisor worker did not observe worker grant env"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let grant_raw = std::fs::read_to_string(&grant_file).expect("read grant-0");
+        let grant_raw = wait_for_worker_grant_raw(&grant_dir.join("grant-0.json")).await;
         let grant_spec =
             crate::family::mem::decode_worker_grant_env(&grant_raw).expect("decode grant-0");
         assert!(grant_spec.strict_ceiling);
         assert_eq!(grant_spec.authorized_bytes[dev.index()], 512 * MIB_BYTES);
 
-        // 2. Second spawn w2 (512 MiB > 388 MiB remaining) fails closed BEFORE writing config or spawning.
+        // 2. Second spawn disc-w2 (512 MiB > 388 MiB remaining) fails closed BEFORE writing config or spawning.
         let refused = supervisor
-            .spawn("w2", write_fake_cfg("w2.json"), Some("m2".into()))
-            .expect_err("w2 exceeds remaining aggregate headroom");
+            .spawn(
+                "disc-w2",
+                write_fake_supervisor_cfg(dir.path(), "disc-w2.json"),
+                Some("m2".into()),
+            )
+            .expect_err("disc-w2 exceeds remaining aggregate headroom");
         assert!(refused.starts_with("memory_plan: "), "{refused}");
-        assert!(!supervisor.contains("w2"));
+        assert!(!supervisor.contains("disc-w2"));
         let unwritten_cfg =
-            std::env::temp_dir().join(format!("fifi-worker-{}-w2.json", std::process::id()));
+            std::env::temp_dir().join(format!("fifi-worker-{}-disc-w2.json", std::process::id()));
         assert!(!unwritten_cfg.exists(), "{}", unwritten_cfg.display());
 
         // 3. A child claiming w1's strict grant cannot exceed 512 MiB even on its own ledger.
@@ -2358,18 +2378,22 @@ mod tests {
         drop(child_alloc);
         drop(child_ledger);
 
-        // 4. Simulate unexpected death (`SIGKILL`) of w1 child: next spawn reaps dead grant and admits w2!
+        // 4. Simulate unexpected death (`SIGKILL`) of disc-w1 child: next spawn reaps dead grant and admits disc-w2!
         {
             let workers = supervisor.workers.lock().unwrap_or_else(poison);
-            let w1 = workers.get("w1").expect("w1");
+            let w1 = workers.get("disc-w1").expect("disc-w1");
             if let Some(process) = w1.process.lock().unwrap_or_else(poison).as_mut() {
                 let _ = process.child.kill();
                 let _ = process.child.wait();
             }
         }
         supervisor
-            .spawn("w2", write_fake_cfg("w2-retry.json"), Some("m2".into()))
-            .expect("reaping dead w1 grant frees 512 MiB and admits w2");
+            .spawn(
+                "disc-w2",
+                write_fake_supervisor_cfg(dir.path(), "disc-w2-retry.json"),
+                Some("m2".into()),
+            )
+            .expect("reaping dead disc-w1 grant frees 512 MiB and admits disc-w2");
         assert_eq!(peer_ledger.domain_headroom(dev), 388 * MIB_BYTES);
 
         // 5. stop_all terminates all workers and restores full 900 MiB headroom cleanly.
@@ -2382,7 +2406,9 @@ mod tests {
     async fn supervisor_reserves_strict_grants_with_unified_ledger() {
         let dir = tempfile::tempdir().expect("tempdir");
         let host_ledger_dir = dir.path().join("sup-unified-host-ledger");
+        let grant_dir = dir.path().join("sup-unified-grants");
         std::fs::create_dir_all(&host_ledger_dir).expect("host_ledger_dir");
+        std::fs::create_dir_all(&grant_dir).expect("grant_dir");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2390,42 +2416,12 @@ mod tests {
         let addr = listener.local_addr().expect("addr").to_string();
         drop(listener);
 
-        let script = dir.path().join("mock-sup-unified-worker.sh");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\n\
-                 set -eu\n\
-                 echo \"fifisrv listening on {addr}\"\n\
-                 exec sleep 60\n"
-            ),
-        )
-        .expect("write script");
-        assert!(
-            Command::new("chmod")
-                .arg("+x")
-                .arg(&script)
-                .status()
-                .expect("chmod")
-                .success()
+        let script = write_mock_grant_worker_script(
+            dir.path(),
+            "mock-sup-unified-worker.sh",
+            &grant_dir,
+            &addr,
         );
-
-        let write_fake_cfg = |name: &str| -> Config {
-            let path = dir.path().join(name);
-            std::fs::write(
-                &path,
-                json!({
-                    "listen": "127.0.0.1:0",
-                    "api_key_env": "ENGINESRV_KEY",
-                    "engines": [
-                        {"id": "fake-e", "family": "fake", "model": "m", "model_dir": "/tmp/f", "tokenizer_dir": "/tmp/t"}
-                    ]
-                })
-                .to_string(),
-            )
-            .expect("write cfg");
-            Config::from_file(&path).expect("parse cfg")
-        };
 
         let sup_ledger = Arc::new(ResourceLedger::unified(
             900 * MIB_BYTES,
@@ -2438,23 +2434,155 @@ mod tests {
         let dev = sup_ledger.canonical_device_domain();
         let dev_key = Some(probe_gpu_device_key(PhysicalBackendDomain::UnifiedMemory));
         peer_ledger
-            .attach_host_ledger(host_ledger_dir.clone(), dev_key, None)
+            .attach_host_ledger(host_ledger_dir.clone(), dev_key.clone(), None)
             .expect("attach unified peer");
 
         let supervisor = WorkerSupervisor::with_worker_binary(script)
             .with_ledger(Arc::clone(&sup_ledger))
-            .with_host_ledger_dir(host_ledger_dir);
+            .with_host_ledger_dir(host_ledger_dir.clone());
 
         supervisor
-            .spawn("w1", write_fake_cfg("w1.json"), Some("m1".into()))
-            .expect("spawn w1 on unified ledger");
+            .spawn(
+                "uni-w1",
+                write_fake_supervisor_cfg(dir.path(), "uni-w1.json"),
+                Some("m1".into()),
+            )
+            .expect("spawn uni-w1 on unified ledger");
         assert_eq!(peer_ledger.domain_headroom(dev), 388 * MIB_BYTES);
 
+        let grant_raw = wait_for_worker_grant_raw(&grant_dir.join("grant-0.json")).await;
+        let grant_spec =
+            crate::family::mem::decode_worker_grant_env(&grant_raw).expect("decode unified grant");
+        assert!(grant_spec.strict_ceiling);
+        assert_eq!(grant_spec.authorized_bytes[dev.index()], 512 * MIB_BYTES);
+        assert_eq!(grant_spec.device_key.as_deref(), Some("unified"));
+
         let refused = supervisor
-            .spawn("w2", write_fake_cfg("w2.json"), Some("m2".into()))
-            .expect_err("w2 exceeds remaining unified headroom");
+            .spawn(
+                "uni-w2",
+                write_fake_supervisor_cfg(dir.path(), "uni-w2.json"),
+                Some("m2".into()),
+            )
+            .expect_err("uni-w2 exceeds remaining unified headroom");
         assert!(refused.starts_with("memory_plan: "), "{refused}");
-        assert!(!supervisor.contains("w2"));
+        assert!(!supervisor.contains("uni-w2"));
+        let unwritten_cfg =
+            std::env::temp_dir().join(format!("fifi-worker-{}-uni-w2.json", std::process::id()));
+        assert!(!unwritten_cfg.exists(), "{}", unwritten_cfg.display());
+
+        let child_ledger = Arc::new(ResourceLedger::unified(
+            900 * MIB_BYTES,
+            Some(900 * MIB_BYTES),
+        ));
+        child_ledger
+            .attach_host_ledger(host_ledger_dir, dev_key, Some(grant_spec))
+            .expect("attach strict unified child");
+        let child_owner = child_ledger.register_owner(ResourceOwnerKind::Engine, "sup-u-child");
+        assert!(
+            child_ledger
+                .try_reserve(
+                    child_owner,
+                    dev,
+                    ResourceCategory::DenseWeights,
+                    513 * MIB_BYTES,
+                )
+                .is_err(),
+            "strict unified grant must refuse allocations over authorized ceiling"
+        );
+        let child_alloc = child_ledger
+            .try_reserve(
+                child_owner,
+                dev,
+                ResourceCategory::DenseWeights,
+                512 * MIB_BYTES,
+            )
+            .expect("within strict unified grant ceiling")
+            .commit();
+        assert_eq!(peer_ledger.domain_headroom(dev), 388 * MIB_BYTES);
+        drop(child_alloc);
+        drop(child_ledger);
+
+        supervisor.stop_all();
+        assert_eq!(peer_ledger.domain_headroom(dev), 900 * MIB_BYTES);
+        assert_eq!(sup_ledger.snapshot().domain(dev).outstanding_credits, 0);
+    }
+
+    #[tokio::test]
+    async fn supervisor_reuses_preattached_discrete_device_key_for_worker_grants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host_ledger_dir = dir.path().join("sup-pci-host-ledger");
+        let grant_dir = dir.path().join("sup-pci-grants");
+        std::fs::create_dir_all(&host_ledger_dir).expect("host_ledger_dir");
+        std::fs::create_dir_all(&grant_dir).expect("grant_dir");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dummy port");
+        let addr = listener.local_addr().expect("addr").to_string();
+        drop(listener);
+
+        let script =
+            write_mock_grant_worker_script(dir.path(), "mock-sup-pci-worker.sh", &grant_dir, &addr);
+
+        let custom_key = Some("pci:0000:02:00.0".to_string());
+        let sup_ledger = Arc::new(ResourceLedger::discrete(900 * MIB_BYTES, 4_096 * MIB_BYTES));
+        let peer_ledger = Arc::new(ResourceLedger::discrete(900 * MIB_BYTES, 4_096 * MIB_BYTES));
+        let dev = sup_ledger.canonical_device_domain();
+        sup_ledger
+            .attach_host_ledger(host_ledger_dir.clone(), custom_key.clone(), None)
+            .expect("attach supervisor with synthetic pci key");
+        peer_ledger
+            .attach_host_ledger(host_ledger_dir.clone(), custom_key.clone(), None)
+            .expect("attach peer with synthetic pci key");
+
+        let supervisor = WorkerSupervisor::with_worker_binary(script)
+            .with_ledger(Arc::clone(&sup_ledger))
+            .with_host_ledger_dir(host_ledger_dir.clone());
+
+        supervisor
+            .spawn(
+                "pci-w1",
+                write_fake_supervisor_cfg(dir.path(), "pci-w1.json"),
+                Some("m1".into()),
+            )
+            .expect("spawn pci-w1 reusing attached discrete device key");
+        assert_eq!(peer_ledger.domain_headroom(dev), 388 * MIB_BYTES);
+
+        let grant_raw = wait_for_worker_grant_raw(&grant_dir.join("grant-0.json")).await;
+        let grant_spec =
+            crate::family::mem::decode_worker_grant_env(&grant_raw).expect("decode pci grant");
+        assert!(grant_spec.strict_ceiling);
+        assert_eq!(grant_spec.authorized_bytes[dev.index()], 512 * MIB_BYTES);
+        assert_eq!(grant_spec.device_key.as_deref(), Some("pci:0000:02:00.0"));
+
+        let child_ledger = Arc::new(ResourceLedger::discrete(900 * MIB_BYTES, 4_096 * MIB_BYTES));
+        child_ledger
+            .attach_host_ledger(host_ledger_dir, custom_key, Some(grant_spec))
+            .expect("attach strict child matching synthetic pci key");
+        let child_owner = child_ledger.register_owner(ResourceOwnerKind::Engine, "sup-pci-child");
+        assert!(
+            child_ledger
+                .try_reserve(
+                    child_owner,
+                    dev,
+                    ResourceCategory::DenseWeights,
+                    513 * MIB_BYTES,
+                )
+                .is_err(),
+            "strict discrete grant must refuse allocations over authorized ceiling"
+        );
+        let child_alloc = child_ledger
+            .try_reserve(
+                child_owner,
+                dev,
+                ResourceCategory::DenseWeights,
+                512 * MIB_BYTES,
+            )
+            .expect("within strict discrete grant ceiling")
+            .commit();
+        assert_eq!(peer_ledger.domain_headroom(dev), 388 * MIB_BYTES);
+        drop(child_alloc);
+        drop(child_ledger);
 
         supervisor.stop_all();
         assert_eq!(peer_ledger.domain_headroom(dev), 900 * MIB_BYTES);

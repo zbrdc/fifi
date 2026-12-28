@@ -2020,17 +2020,24 @@ fn nemochonk_cuda_enabled() -> bool {
     nemochonk::serve::cuda_enabled_for_gguf()
 }
 
+fn nemochonk_cuda_host_for_budget(
+    cuda_enabled: bool,
+    budget: PhysicalAdmissionBudget,
+) -> NemoCudaHost {
+    if !cuda_enabled {
+        NemoCudaHost::Off
+    } else if matches!(budget.topology, PlacementTopology::Unified { .. }) {
+        NemoCudaHost::Unified
+    } else {
+        NemoCudaHost::Discrete
+    }
+}
+
 fn plan_nemochonk_demand(
     engine: &EngineConfig,
     budget: PhysicalAdmissionBudget,
 ) -> Result<RuntimeMemoryDemand, String> {
-    let cuda_host = if !nemochonk_cuda_enabled() {
-        NemoCudaHost::Off
-    } else if crate::family::mem::is_integrated_uma_host() {
-        NemoCudaHost::Unified
-    } else {
-        NemoCudaHost::Discrete
-    };
+    let cuda_host = nemochonk_cuda_host_for_budget(nemochonk_cuda_enabled(), budget);
     plan_nemochonk_demand_with_cuda(engine, budget, cuda_host)
 }
 
@@ -4099,6 +4106,36 @@ mod tests {
         )
         .expect_err("integrated UMA host must be refused");
         assert!(unified_host.starts_with("memory_plan: "), "{unified_host}");
+    }
+
+    #[test]
+    fn nemochonk_cuda_host_for_budget_follows_budget_topology() {
+        let discrete = PhysicalAdmissionBudget {
+            topology: PlacementTopology::Discrete,
+            ..Default::default()
+        };
+        let unified = PhysicalAdmissionBudget {
+            topology: PlacementTopology::Unified {
+                working_set_ceiling_bytes: Some(8 * 1024 * MIB),
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            nemochonk_cuda_host_for_budget(false, discrete),
+            NemoCudaHost::Off
+        );
+        assert_eq!(
+            nemochonk_cuda_host_for_budget(false, unified),
+            NemoCudaHost::Off
+        );
+        assert_eq!(
+            nemochonk_cuda_host_for_budget(true, discrete),
+            NemoCudaHost::Discrete
+        );
+        assert_eq!(
+            nemochonk_cuda_host_for_budget(true, unified),
+            NemoCudaHost::Unified
+        );
     }
 
     #[test]

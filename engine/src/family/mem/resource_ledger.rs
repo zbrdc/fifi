@@ -3143,6 +3143,18 @@ impl ResourceLedger {
             .map(|b| b.instance_id())
     }
 
+    /// Returns the attached cross-process device key.
+    pub(crate) fn cross_process_device_key(&self) -> Option<String> {
+        if !self.cross_process_active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.cross_process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|b| b.device_key().map(str::to_owned))
+    }
+
     /// Returns all active cross-process quarantine records persisted in the attached `HostLedger`
     /// directory (preserving handles whose owning processes have died).
     #[cfg_attr(
