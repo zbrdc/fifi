@@ -1641,6 +1641,7 @@ pub(crate) fn mix_sparse_parts<'a, D: Device>(
     let queries = floats::<D>(prep.scratch.queries, heads * idx_dim)?;
     let layer_dims = layer.dims();
     for (r, (cache, keys, at)) in parts.into_iter().enumerate() {
+        #[cfg(feature = "native-cuda")]
         sparse_geometry_ok(layer_dims, dims, Some(cache.rows))?;
         let cap_blocks = keys.spec.cap_blocks(cache.rows);
         let budget_blocks = (dims.budget as usize / keys.spec.ratio as usize).min(cap_blocks);
