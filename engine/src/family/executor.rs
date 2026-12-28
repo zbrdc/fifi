@@ -576,6 +576,13 @@ pub(crate) trait ExecutorOps {
     /// Binds the active request's canonical tenant/namespace scope onto this executor before
     /// prefix restore, prefill, and prefix/anchor saves run.
     fn set_tenant_scope(&mut self, _scope: Option<&str>) {}
+    /// Applies a step-boundary MoE cassette selection and invalidates dependent caches.
+    fn apply_cassette(
+        &mut self,
+        _op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        crate::family::step::cassette::unsupported_outcome()
+    }
     /// Consumes one non-empty prompt chunk.
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()>;
     /// Consumes the final piece for a request that will decode next. The worker has finished
@@ -2120,6 +2127,23 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         self.step.direct_park_set_tenant_scope(scope);
     }
 
+    fn apply_cassette(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        let outcome = self.step.apply_cassette_op(op);
+        if outcome.invalidated {
+            self.step.direct_park_clear_anchors();
+            if let Some(reuse) = self.reuse.as_mut() {
+                reuse.store.clear();
+                if let Some(disk_tier) = reuse.disk_tier.as_mut() {
+                    disk_tier.set_cassette_active(outcome.active_after);
+                }
+            }
+        }
+        outcome
+    }
+
     fn prefix_block_spacing(&self) -> Option<usize> {
         if let Some(spacing) = self.reuse.as_ref().and_then(|r| r.block_spacing) {
             Some(spacing)
@@ -3289,6 +3313,16 @@ where
         match self {
             Self::Plain(a) => a.set_tenant_scope(scope),
             Self::Spec(b) => b.set_tenant_scope(scope),
+        }
+    }
+
+    fn apply_cassette(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        match self {
+            Self::Plain(a) => a.apply_cassette(op),
+            Self::Spec(b) => b.apply_cassette(op),
         }
     }
 

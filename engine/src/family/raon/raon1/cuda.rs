@@ -880,6 +880,27 @@ impl Raon1Device {
         self.expert_store.as_ref()
     }
 
+    /// Applies a step-boundary MoE cassette selection through the shared CUDA cassette backend.
+    /// Drops captured decode graphs for every weight change, including mid-switch errors.
+    pub(crate) fn apply_cassette_op(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        let outcome = crate::family::step::cassette::execute_cuda_cassette_op(
+            &self.ctx,
+            &self.stream,
+            &self.weights,
+            self.expert_store.as_ref(),
+            op,
+        );
+        if outcome.invalidated {
+            self.graphs.invalidate();
+            self.expert_generation = self.expert_generation.wrapping_add(1);
+            self.active_graph_generation = self.expert_generation;
+        }
+        outcome
+    }
+
     pub(crate) fn whole_stack_host_mapped_experts(&self) -> Option<WholeStackExpertResidency> {
         if self.expert_store.is_some() {
             return None;

@@ -2010,6 +2010,14 @@ pub(crate) trait DeviceStep {
     /// Full clear after a failed step: zeroes both running state and position-addressed cache.
     fn reset(&mut self) -> Result<(), EngError>;
 
+    /// Applies a step-boundary MoE cassette selection to this device.
+    fn apply_cassette_op(
+        &mut self,
+        _op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        crate::family::step::cassette::unsupported_outcome()
+    }
+
     /// Clears only the running state so position-addressed cache rows stay for prefix reuse.
     fn reset_running(&mut self) -> Result<(), EngError>;
 
@@ -2648,6 +2656,18 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         }
         self.pos = 0;
         Ok(())
+    }
+
+    fn apply_cassette_op(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        let outcome = self.device.apply_cassette_op(op);
+        if outcome.invalidated {
+            self.generation = self.generation.wrapping_add(1);
+            self.pos = 0;
+        }
+        outcome
     }
 
     fn kept_bytes(&self) -> Option<u64> {

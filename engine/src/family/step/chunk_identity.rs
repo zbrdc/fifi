@@ -21,6 +21,7 @@ const GDN_STEP_BASIS_DOMAIN: &[u8] = b"fifi-gdn-step-basis-v1";
 const GGUF_MODEL_DOMAIN: &[u8] = b"fifi-gguf-model-v1";
 const GGUF_TOKENIZER_DOMAIN: &[u8] = b"fifi-gguf-tokenizer-v1";
 const TENANT_SCOPE_DOMAIN: &[u8] = b"fifi-tenant-scope-v1\0";
+const CASSETTE_GEN_DOMAIN: &[u8] = b"fifi-cassette-gen-v1\0";
 const PARK_TEMPLATE_DOMAIN: &[u8] = b"fifi-park-template-v1\0";
 const STEP_TEXT_TOK_DOMAIN: &[u8] = b"fifi-step-state-tok-v1";
 const STEP_TEXT_TMPL_DOMAIN: &[u8] = b"fifi-step-state-tmpl-v1";
@@ -163,29 +164,52 @@ pub(crate) fn bolt_cow_scoped_namespace(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScopedCausalNamespace {
     spec: CausalNamespaceSpec,
+    cassette_generation: u64,
     digest: [u8; 32],
 }
 
 impl ScopedCausalNamespace {
     pub(crate) fn new(spec: CausalNamespaceSpec) -> Self {
         let digest = *CausalChunkNamespace::from_spec(&spec).as_bytes();
-        Self { spec, digest }
+        Self {
+            spec,
+            cassette_generation: 0,
+            digest,
+        }
     }
 
     pub(crate) fn digest(&self) -> [u8; 32] {
         self.digest
     }
 
+    fn recompute_digest(&mut self) {
+        let base = *CausalChunkNamespace::from_spec(&self.spec).as_bytes();
+        if self.cassette_generation == 0 {
+            self.digest = base;
+            return;
+        }
+        let mut h = Sha256::new();
+        h.update(CASSETTE_GEN_DOMAIN);
+        h.update(base);
+        h.update(self.cassette_generation.to_le_bytes());
+        self.digest = h.finalize().into();
+    }
+
     pub(crate) fn bind_text(&mut self, text: &crate::tokenizer::TokenizerIdentity) {
         let (tok, adapter) = step_text_digests([0u8; 32], text);
         self.spec.tokenizer_digest = tok;
         self.spec.adapter_digest = adapter;
-        self.digest = *CausalChunkNamespace::from_spec(&self.spec).as_bytes();
+        self.recompute_digest();
     }
 
     pub(crate) fn set_tenant_scope(&mut self, scope: Option<&str>) {
         self.spec.tenant_scope = optional_tenant_scope_digest(scope);
-        self.digest = *CausalChunkNamespace::from_spec(&self.spec).as_bytes();
+        self.recompute_digest();
+    }
+
+    pub(crate) fn set_cassette_generation(&mut self, generation: u64) {
+        self.cassette_generation = generation;
+        self.recompute_digest();
     }
 }
 

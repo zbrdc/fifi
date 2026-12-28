@@ -105,11 +105,30 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .route_layer(middleware::from_fn(super::slo_api::ensure_no_store));
+    // Runtime MoE cassette routes sit behind `require_auth` and `ensure_no_store`,
+    // intentionally OUTSIDE `proxy_to_worker` for operator RBAC and body-cap enforcement.
+    let cassette_routes = Router::new()
+        .route("/v1/cassettes", get(super::cassettes::list_all))
+        .route(
+            "/v1/engines/{id}/cassettes",
+            get(super::cassettes::list_engine).post(super::cassettes::load_engine),
+        )
+        .route(
+            "/v1/engines/{id}/cassettes/select",
+            post(super::cassettes::select_engine),
+        )
+        .route(
+            "/v1/engines/{id}/cassettes/{cassette_id}",
+            delete(super::cassettes::remove_engine),
+        )
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .route_layer(middleware::from_fn(super::slo_api::ensure_no_store));
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .merge(bearer_routes)
         .merge(slo_routes)
+        .merge(cassette_routes)
         .merge(messages_routes);
     if state.web_dir().is_some() {
         // The frontend shell, like `/health`, is public: it is static

@@ -7947,12 +7947,17 @@ impl SessionParkStore {
         self.nvme.as_ref().map_or(0, |nv| nv.slots.len())
     }
 
-    #[cfg(test)]
-    pub(crate) fn clear_all_anchors_for_test(&mut self) {
+    /// Evicts every parked anchor and refreshes tier gauges.
+    pub(crate) fn clear_all_anchors(&mut self) {
         while !self.anchors.is_empty() {
             self.evict_anchor_at(0);
         }
         self.sync_tier_gauges();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_all_anchors_for_test(&mut self) {
+        self.clear_all_anchors();
     }
 
     /// Corrupts one NVMe-resident block owned by `key` at block index `>= min_block_idx`

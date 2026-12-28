@@ -366,6 +366,13 @@ mod device {
             Raon1Device::compacted_expert_store(self)
         }
 
+        fn apply_cassette_op(
+            &mut self,
+            op: &crate::family::step::cassette::CassetteSelectOp,
+        ) -> crate::family::step::cassette::CassetteApplyOutcome {
+            Raon1Device::apply_cassette_op(self, op)
+        }
+
         fn whole_stack_host_mapped_experts(
             &self,
         ) -> Option<crate::family::step::stepper::WholeStackExpertResidency> {

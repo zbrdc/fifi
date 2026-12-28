@@ -7,6 +7,7 @@ mod auth;
 mod budget;
 #[cfg(test)]
 mod cancel_tests;
+mod cassettes;
 mod chat;
 mod chat_cache;
 mod completions;

@@ -335,6 +335,17 @@ pub(crate) trait TokenStepper {
     /// Saves the stepper's current device state into its direct [`SessionParkStore`] at `key`.
     fn direct_park_set_tenant_scope(&mut self, _scope: Option<&str>) {}
 
+    /// Clears any parked anchors held by this stepper's direct [`SessionParkStore`].
+    fn direct_park_clear_anchors(&mut self) {}
+
+    /// Applies a step-boundary MoE cassette selection to the underlying device.
+    fn apply_cassette_op(
+        &mut self,
+        _op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        crate::family::step::cassette::unsupported_outcome()
+    }
+
     fn direct_park_save(&mut self, _key: &[u32], _kind: SaveKind) -> Result<bool> {
         Ok(false)
     }
@@ -2660,6 +2671,16 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     pub(crate) fn retain_path(&mut self, path: &P) {
         self.retain_roots(|stored| stored.saved.path == *path);
         self.retain_lru(|stored| stored.saved.path == *path);
+    }
+
+    /// Drops every cached prefix entry and clears transient lookup state while preserving lifetime
+    /// attribution counters.
+    pub(crate) fn clear(&mut self) {
+        self.retain_roots(|_| false);
+        self.retain_lru(|_| false);
+        self.restored = None;
+        self.restored_kind = None;
+        self.shadow = None;
     }
 
     /// The first candidate a `restore_prefix` for `prompt` under `path` would try: an

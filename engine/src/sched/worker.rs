@@ -478,6 +478,12 @@ enum Message {
     /// Non-blocking wake signal sent with a staged live SLO config change, so an
     /// idle/just-finishing worker never strands `pending_config` in `recv()`.
     ReconcileSlo,
+    /// Step-boundary MoE cassette selection drained between requests/windows.
+    Cassette {
+        op: crate::family::step::cassette::CassetteSelectOp,
+        on_invalidate: Option<Box<dyn FnOnce() + Send>>,
+        reply: oneshot::Sender<crate::family::step::cassette::CassetteApplyOutcome>,
+    },
     /// Ends the loop after the jobs ahead of it. `shutdown` sends it so that the thread stops
     /// while other handles are still alive.
     Stop,
@@ -725,6 +731,37 @@ impl EngineHandle {
         policy: Option<crate::sched::admission::StepMixPolicy>,
     ) {
         self.shared.set_step_mix_policy(policy);
+    }
+
+    /// Schedules a step-boundary MoE cassette selection on the engine thread.
+    ///
+    /// `on_invalidate` runs synchronously on the worker thread for every weight or cache change.
+    /// It still runs after a caller drops the returned receiver before completion.
+    pub(crate) fn select_cassette(
+        &self,
+        op: crate::family::step::cassette::CassetteSelectOp,
+        on_invalidate: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<oneshot::Receiver<crate::family::step::cassette::CassetteApplyOutcome>, SubmitError>
+    {
+        if self.shared.stop.load(Ordering::SeqCst) {
+            return Err(SubmitError::Unavailable);
+        }
+        match self.state() {
+            EngineState::NativeFailed => return Err(SubmitError::NativeFailed),
+            EngineState::Error => return Err(SubmitError::LoadFailed),
+            EngineState::Loading | EngineState::Stopped => return Err(SubmitError::Unavailable),
+            EngineState::Ready | EngineState::Busy => {}
+        }
+        let (tx, rx) = oneshot::channel();
+        publish_job(
+            &self.queue,
+            Message::Cassette {
+                op,
+                on_invalidate,
+                reply: tx,
+            },
+        )?;
+        Ok(rx)
     }
 
     /// Queues a job without waiting. A refused job is dropped, and its channel closes.
@@ -1151,10 +1188,23 @@ fn cancel_unstarted(job: Job) {
 
 fn drain(jobs: &Receiver<Message>, finish: fn(Job)) {
     while let Ok(message) = jobs.try_recv() {
-        if let Message::Job(job, ticket, reserve) = message {
-            drop(ticket);
-            drop(reserve);
-            finish(job);
+        match message {
+            Message::Job(job, ticket, reserve) => {
+                drop(ticket);
+                drop(reserve);
+                finish(job);
+            }
+            Message::Cassette { reply, .. } => {
+                let _ = reply.send(crate::family::step::cassette::CassetteApplyOutcome {
+                    result: Err(EngError::BadRequest(
+                        "engine stopped before cassette switch ran".into(),
+                    )),
+                    invalidated: false,
+                    active_after: false,
+                    generation_after: 0,
+                });
+            }
+            Message::ReconcileSlo | Message::Stop => {}
         }
     }
 }
@@ -1328,6 +1378,40 @@ fn work<E, F>(
     }
 }
 
+fn run_serial_cassette_op<E: ExecutorOps>(
+    executor: &mut E,
+    session: &mut E::Session,
+    shared: &Shared,
+    op: crate::family::step::cassette::CassetteSelectOp,
+    on_invalidate: Option<Box<dyn FnOnce() + Send>>,
+    reply: oneshot::Sender<crate::family::step::cassette::CassetteApplyOutcome>,
+) {
+    if shared.state() == EngineState::NativeFailed || shared.stop.load(Ordering::SeqCst) {
+        let _ = reply.send(crate::family::step::cassette::CassetteApplyOutcome {
+            result: Err(EngError::BadRequest(
+                "engine unavailable for cassette switch".into(),
+            )),
+            invalidated: false,
+            active_after: false,
+            generation_after: 0,
+        });
+        return;
+    }
+    let mut outcome = executor.apply_cassette(&op);
+    if outcome.invalidated {
+        if let Err(reset_err) = executor.reset(session)
+            && outcome.result.is_ok()
+        {
+            outcome.result = Err(reset_err);
+        }
+        sync_prefix_catalog(shared, executor);
+        if let Some(cb) = on_invalidate {
+            cb();
+        }
+    }
+    let _ = reply.send(outcome);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn work_loaded<E: ExecutorOps>(
     ready_note: ReadyNote,
@@ -1403,6 +1487,21 @@ fn work_loaded<E: ExecutorOps>(
         let (job, ticket, mut reserve) = match message {
             Message::Job(job, ticket, reserve) => (job, ticket, reserve),
             Message::ReconcileSlo => continue,
+            Message::Cassette {
+                op,
+                on_invalidate,
+                reply,
+            } => {
+                run_serial_cassette_op(
+                    &mut executor,
+                    &mut session,
+                    shared,
+                    op,
+                    on_invalidate,
+                    reply,
+                );
+                continue;
+            }
             Message::Stop => break,
         };
         if shared.state() == EngineState::NativeFailed {

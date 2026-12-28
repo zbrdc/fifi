@@ -7,17 +7,31 @@
 //!
 //! Switching runs only at a step boundary, off the hot decode path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::EngError;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use crate::family::project::cuda::{CudaWeight, CudaWeights};
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use crate::family::step::expert_store::CompactedExpertStore;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use crate::kernels::cuda::{BufferBacking, CudaContext, DeviceBuffer, DeviceStream};
 
 /// Supported cassette manifest schema version (matches `scripts/moe_cassette.py`).
 pub const CASSETTE_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum cassette manifest file size accepted from disk (16 MiB).
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum cassette payload file size accepted from disk (2 GiB).
+const MAX_PAYLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// One contiguous byte replacement inside a stacked expert, router, bias, or scale tensor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +87,219 @@ pub trait CassetteBackend {
     fn invalidate_after_swap(&mut self);
 }
 
+/// Reply returned after a step-boundary cassette selection completes on the engine worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CassetteSelectReply {
+    pub(crate) active_id: Option<String>,
+    pub(crate) generation: u64,
+    pub(crate) snapshot_bytes: usize,
+}
+
+/// Outcome of applying a cassette switch, separating invalidation from request error status.
+#[derive(Debug)]
+pub(crate) struct CassetteApplyOutcome {
+    pub(crate) result: Result<CassetteSelectReply, EngError>,
+    pub(crate) invalidated: bool,
+    pub(crate) active_after: bool,
+    pub(crate) generation_after: u64,
+}
+
+/// Builds a non-invalidating refusal for backends without runtime MoE cassette support.
+pub(crate) fn unsupported_outcome() -> CassetteApplyOutcome {
+    CassetteApplyOutcome {
+        result: Err(bad(
+            "this engine backend does not support runtime MoE cassettes",
+        )),
+        invalidated: false,
+        active_after: false,
+        generation_after: 0,
+    }
+}
+
+/// Cross-layer step-boundary cassette selection request sent from HTTP handlers to the worker.
+#[derive(Clone)]
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+pub(crate) struct CassetteSelectOp {
+    pub(crate) registry: Arc<Mutex<CassetteRegistry>>,
+    pub(crate) target_id: Option<String>,
+}
+
+impl CassetteSelectOp {
+    /// Locks the shared [`CassetteRegistry`] and applies `target_id` through `backend`.
+    /// Reports cache and graph invalidation for every weight change, including `Err` results.
+    #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+    pub(crate) fn execute_outcome<B: CassetteBackend>(
+        &self,
+        backend: &mut B,
+    ) -> CassetteApplyOutcome {
+        let Ok(mut reg) = self.registry.lock() else {
+            return CassetteApplyOutcome {
+                result: Err(bad("cassette registry lock poisoned")),
+                invalidated: false,
+                active_after: false,
+                generation_after: 0,
+            };
+        };
+        let gen_before = reg.generation();
+        let res = reg.select(self.target_id.as_deref(), backend);
+        let gen_after = reg.generation();
+        let active_after = reg.active_id().is_some() || reg.is_dirty();
+        let invalidated = gen_after != gen_before;
+        let result = res.map(|generation| CassetteSelectReply {
+            active_id: reg.active_id().map(str::to_owned),
+            generation,
+            snapshot_bytes: reg.snapshot_bytes(),
+        });
+        CassetteApplyOutcome {
+            result,
+            invalidated,
+            active_after,
+            generation_after: gen_after,
+        }
+    }
+}
+
+/// Runs a step-boundary cassette selection through [`CudaCassetteBackend`].
+/// Reports full invalidation state for every weight change, including mid-switch failures.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn execute_cuda_cassette_op(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    weights: &CudaWeights,
+    expert_store: Option<&CompactedExpertStore>,
+    op: &CassetteSelectOp,
+) -> CassetteApplyOutcome {
+    let mut dummy_invalidated = false;
+    let mut on_invalidate = || {
+        dummy_invalidated = true;
+    };
+    let mut backend =
+        CudaCassetteBackend::new(ctx, stream, weights, expert_store, &mut on_invalidate);
+    let mut outcome = op.execute_outcome(&mut backend);
+    outcome.invalidated |= dummy_invalidated;
+    outcome
+}
+
+/// Shared CUDA [`CassetteBackend`] operating on native or raw resident weight buffers.
+///
+/// Refuses tiled weights, compacted/evicted expert layers, and CUDA VMM buffers before issuing
+/// any device transfer so invalid cassette requests return host errors without latching
+/// `TERMINAL`.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) struct CudaCassetteBackend<'a> {
+    ctx: &'a CudaContext,
+    stream: &'a DeviceStream,
+    weights: &'a CudaWeights,
+    expert_store: Option<&'a CompactedExpertStore>,
+    synced: bool,
+    on_invalidate: &'a mut dyn FnMut(),
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+impl<'a> CudaCassetteBackend<'a> {
+    pub(crate) fn new(
+        ctx: &'a CudaContext,
+        stream: &'a DeviceStream,
+        weights: &'a CudaWeights,
+        expert_store: Option<&'a CompactedExpertStore>,
+        on_invalidate: &'a mut dyn FnMut(),
+    ) -> Self {
+        Self {
+            ctx,
+            stream,
+            weights,
+            expert_store,
+            synced: false,
+            on_invalidate,
+        }
+    }
+
+    fn ensure_synced(&mut self) -> Result<(), EngError> {
+        if !self.synced {
+            self.stream.synchronize()?;
+            self.synced = true;
+        }
+        Ok(())
+    }
+
+    fn resolve_buffer(&self, entry: &CassetteEntry) -> Result<(&'a DeviceBuffer, usize), EngError> {
+        let buf = if let Some(store) = self.expert_store
+            && let Some(buf) = store.cassette_buffer(&entry.tensor)?
+        {
+            buf
+        } else {
+            match self.weights.get(&entry.tensor) {
+                Some(CudaWeight::Native { weight, .. }) => weight.buffer(),
+                Some(CudaWeight::Raw { buffer, .. }) => buffer,
+                Some(CudaWeight::Tiled { .. }) => {
+                    return Err(bad(format!(
+                        "cassette tensor {} uses tiled layout; native block layout required",
+                        entry.tensor
+                    )));
+                }
+                None => {
+                    return Err(bad(format!(
+                        "cassette tensor {} not loaded on this engine",
+                        entry.tensor
+                    )));
+                }
+            }
+        };
+        if !matches!(
+            buf.backing(),
+            BufferBacking::Device | BufferBacking::HostMapped
+        ) {
+            return Err(bad(format!(
+                "cassette slice IO over {} buffers is not supported yet for {}",
+                buf.backing().label(),
+                entry.tensor
+            )));
+        }
+        if entry.byte_len == 0 {
+            return Err(bad(format!(
+                "cassette slice {} has zero length",
+                entry.tensor
+            )));
+        }
+        let offset = entry
+            .slot
+            .checked_mul(entry.byte_len)
+            .ok_or_else(|| bad("cassette slot offset overflow"))?;
+        let end = offset
+            .checked_add(entry.byte_len)
+            .ok_or_else(|| bad("cassette slice end overflow"))?;
+        if end > buf.bytes() {
+            return Err(bad(format!(
+                "cassette slice {}[{}] ({offset}..{end}) exceeds buffer length {}",
+                entry.tensor,
+                entry.slot,
+                buf.bytes()
+            )));
+        }
+        Ok((buf, offset))
+    }
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+impl CassetteBackend for CudaCassetteBackend<'_> {
+    fn read_slice(&mut self, entry: &CassetteEntry, out: &mut [u8]) -> Result<(), EngError> {
+        let (buf, offset) = self.resolve_buffer(entry)?;
+        self.ensure_synced()?;
+        self.ctx
+            .download_range(buf.range(offset, entry.byte_len)?, out)
+    }
+
+    fn write_slice(&mut self, entry: &CassetteEntry, data: &[u8]) -> Result<(), EngError> {
+        let (buf, offset) = self.resolve_buffer(entry)?;
+        self.ensure_synced()?;
+        self.ctx.upload_at(buf, offset, data)
+    }
+
+    fn invalidate_after_swap(&mut self) {
+        (self.on_invalidate)();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SliceKey {
     tensor: String,
@@ -85,8 +312,9 @@ struct SliceKey {
 pub struct CassetteRegistry {
     bundles: BTreeMap<String, CassetteBundle>,
     active_id: Option<String>,
+    dirty: bool,
     generation: u64,
-    base_snapshots: BTreeMap<SliceKey, Vec<u8>>,
+    base_snapshots: BTreeMap<SliceKey, (CassetteEntry, Vec<u8>)>,
 }
 
 fn bad(message: impl Into<String>) -> EngError {
@@ -103,7 +331,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn slice_payload<'a>(payload: &'a [u8], offset: u64, len: usize) -> Result<&'a [u8], EngError> {
+fn slice_payload(payload: &[u8], offset: u64, len: usize) -> Result<&[u8], EngError> {
     let start = usize::try_from(offset).map_err(|_| bad("cassette payload offset overflow"))?;
     let end = start
         .checked_add(len)
@@ -144,32 +372,55 @@ fn validate_no_overlaps(entries: &[CassetteEntry]) -> Result<(), EngError> {
     Ok(())
 }
 
+fn read_regular_file_capped(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>, EngError> {
+    let sym_meta = fs::symlink_metadata(path)
+        .map_err(|err| bad(format!("read cassette {label}: {:?}", err.kind())))?;
+    if !sym_meta.file_type().is_file() {
+        return Err(bad(format!("cassette {label} is not a regular file")));
+    }
+    let file = fs::File::open(path)
+        .map_err(|err| bad(format!("read cassette {label}: {:?}", err.kind())))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| bad(format!("read cassette {label}: {:?}", err.kind())))?;
+    if !meta.is_file() {
+        return Err(bad(format!("cassette {label} is not a regular file")));
+    }
+    if meta.len() > limit {
+        return Err(bad(format!(
+            "cassette {label} exceeds maximum allowed size"
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| bad(format!("read cassette {label}: {:?}", err.kind())))?;
+    let read_len = u64::try_from(buf.len()).map_err(|_| bad("cassette file length overflow"))?;
+    if read_len > limit {
+        return Err(bad(format!(
+            "cassette {label} exceeds maximum allowed size"
+        )));
+    }
+    Ok(buf)
+}
+
 impl CassetteBundle {
     /// Load and fully validate a cassette bundle from its `manifest.json` path.
     pub fn load(manifest_path: &Path) -> Result<Self, EngError> {
-        let raw = fs::read_to_string(manifest_path).map_err(|err| {
-            bad(format!(
-                "read cassette manifest {}: {err}",
-                manifest_path.display()
-            ))
-        })?;
-        let manifest: CassetteManifest = serde_json::from_str(&raw).map_err(|err| {
-            bad(format!(
-                "parse cassette manifest {}: {err}",
-                manifest_path.display()
-            ))
-        })?;
+        let raw_bytes = read_regular_file_capped(manifest_path, MAX_MANIFEST_BYTES, "manifest")?;
+        let raw = String::from_utf8(raw_bytes)
+            .map_err(|_| bad("cassette manifest is not valid UTF-8"))?;
+        let manifest: CassetteManifest = serde_json::from_str(&raw)
+            .map_err(|err| bad(format!("parse cassette manifest: {err}")))?;
         validate_single_filename(&manifest.payload_file)?;
+        if manifest.payload_bytes > MAX_PAYLOAD_BYTES {
+            return Err(bad("cassette payload exceeds maximum allowed size"));
+        }
         let parent = manifest_path
             .parent()
             .ok_or_else(|| bad("cassette manifest path has no parent directory"))?;
         let payload_path = parent.join(&manifest.payload_file);
-        let payload = fs::read(&payload_path).map_err(|err| {
-            bad(format!(
-                "read cassette payload {}: {err}",
-                payload_path.display()
-            ))
-        })?;
+        let payload = read_regular_file_capped(&payload_path, MAX_PAYLOAD_BYTES, "payload")?;
         Self::from_parts(manifest, payload)
     }
 
@@ -180,6 +431,9 @@ impl CassetteBundle {
                 "unsupported cassette schema {} (expected {CASSETTE_SCHEMA_VERSION})",
                 manifest.schema
             )));
+        }
+        if manifest.expert_count == 0 {
+            return Err(bad("cassette manifest expert_count must be positive"));
         }
         if manifest.entries.is_empty() {
             return Err(bad("cassette manifest contains no entries"));
@@ -193,7 +447,26 @@ impl CassetteBundle {
             )));
         }
         validate_no_overlaps(&manifest.entries)?;
+        let mut seen_slots: BTreeSet<(&str, usize)> = BTreeSet::new();
         for entry in &manifest.entries {
+            if entry.byte_len == 0 {
+                return Err(bad(format!(
+                    "cassette entry for {}[{}] has zero byte_len",
+                    entry.tensor, entry.slot
+                )));
+            }
+            if entry.slot >= manifest.expert_count {
+                return Err(bad(format!(
+                    "cassette slot {} out of bounds for expert_count {}",
+                    entry.slot, manifest.expert_count
+                )));
+            }
+            if !seen_slots.insert((entry.tensor.as_str(), entry.slot)) {
+                return Err(bad(format!(
+                    "duplicate cassette entry for {}[{}]",
+                    entry.tensor, entry.slot
+                )));
+            }
             let orig = slice_payload(&payload, entry.orig_payload_offset, entry.byte_len)?;
             if sha256_hex(orig) != entry.orig_sha256 {
                 return Err(bad(format!(
@@ -222,6 +495,109 @@ impl CassetteBundle {
     }
 }
 
+fn slice_key(entry: &CassetteEntry) -> SliceKey {
+    SliceKey {
+        tensor: entry.tensor.clone(),
+        abs_offset: entry.abs_offset,
+        byte_len: entry.byte_len,
+    }
+}
+
+/// Reads and verifies every target slice before any device write runs.
+fn verify_and_capture<B: CassetteBackend>(
+    id: &str,
+    bundle: &CassetteBundle,
+    backend: &mut B,
+) -> Result<Vec<(SliceKey, CassetteEntry, Vec<u8>)>, EngError> {
+    let mut captured = Vec::with_capacity(bundle.manifest.entries.len());
+    for entry in &bundle.manifest.entries {
+        let mut buf = vec![0u8; entry.byte_len];
+        backend.read_slice(entry, &mut buf)?;
+        if sha256_hex(&buf) != entry.orig_sha256 {
+            return Err(bad(format!(
+                "base checkpoint digest mismatch for {}[{}]; refusing to apply cassette {id:?}",
+                entry.tensor, entry.slot
+            )));
+        }
+        captured.push((slice_key(entry), entry.clone(), buf));
+    }
+    Ok(captured)
+}
+
+/// Writes `bundle` replacements and rolls back every already-written slice on failure.
+/// Returns `Err((err, rollback_failed))`. `rollback_failed` is true after a failed rollback write,
+/// which can leave weights torn.
+fn apply_with_rollback<B: CassetteBackend>(
+    bundle: &CassetteBundle,
+    captured: &[(SliceKey, CassetteEntry, Vec<u8>)],
+    backend: &mut B,
+) -> Result<(), (EngError, bool)> {
+    for (written, entry) in bundle.manifest.entries.iter().enumerate() {
+        let res = bundle
+            .replacement(entry)
+            .and_then(|bytes| backend.write_slice(entry, bytes));
+        if let Err(err) = res {
+            let mut rollback_failed = false;
+            for idx in (0..written).rev() {
+                if backend
+                    .write_slice(&bundle.manifest.entries[idx], &captured[idx].2)
+                    .is_err()
+                {
+                    rollback_failed = true;
+                }
+            }
+            return Err((err, rollback_failed));
+        }
+    }
+    Ok(())
+}
+
+fn revert_all_snapshots<B: CassetteBackend>(
+    snapshots: &BTreeMap<SliceKey, (CassetteEntry, Vec<u8>)>,
+    backend: &mut B,
+) -> Result<(), (EngError, bool)> {
+    for (entry, saved) in snapshots.values() {
+        if let Err(err) = backend.write_slice(entry, saved) {
+            // Conservatively mark dirty even on slice 0 because a transfer may fail mid-write.
+            return Err((err, true));
+        }
+    }
+    Ok(())
+}
+
+/// Attempts to re-apply `bundle` after a failed switch. Returns `Err(clean_base)` where
+/// `clean_base == true` means zero writes landed or every undo write succeeded, and `false` means
+/// weights may remain torn.
+fn reapply_bundle<B: CassetteBackend>(
+    bundle: &CassetteBundle,
+    backend: &mut B,
+) -> Result<(), bool> {
+    for (written, entry) in bundle.manifest.entries.iter().enumerate() {
+        let res = bundle
+            .replacement(entry)
+            .and_then(|bytes| backend.write_slice(entry, bytes));
+        if res.is_err() {
+            // Best-effort undo of partial re-apply so backend stays on base weights.
+            let mut clean_base = true;
+            for idx in (0..written).rev() {
+                let prev = &bundle.manifest.entries[idx];
+                match slice_payload(&bundle.payload, prev.orig_payload_offset, prev.byte_len) {
+                    Ok(orig) => {
+                        if backend.write_slice(prev, orig).is_err() {
+                            clean_base = false;
+                        }
+                    }
+                    Err(_) => {
+                        clean_base = false;
+                    }
+                }
+            }
+            return Err(clean_base);
+        }
+    }
+    Ok(())
+}
+
 impl CassetteRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -231,13 +607,21 @@ impl CassetteRegistry {
         self.active_id.as_deref()
     }
 
+    /// True after a partial write or failed rollback that can leave backend weights torn.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     /// Total host bytes currently retained in lazy base-weight snapshots.
     pub fn snapshot_bytes(&self) -> usize {
-        self.base_snapshots.values().map(Vec::len).sum()
+        self.base_snapshots
+            .values()
+            .map(|(_, bytes)| bytes.len())
+            .sum()
     }
 
     /// Register a validated cassette bundle under `id`. Refuses to replace an active cassette.
@@ -280,74 +664,100 @@ impl CassetteRegistry {
         target_id: Option<&str>,
         backend: &mut B,
     ) -> Result<u64, EngError> {
-        if self.active_id.as_deref() == target_id {
+        if !self.dirty && self.active_id.as_deref() == target_id {
             return Ok(self.generation);
         }
-        if let Some(id) = target_id {
-            if !self.bundles.contains_key(id) {
-                return Err(bad(format!("unknown cassette id {id:?}")));
+        if let Some(id) = target_id
+            && !self.bundles.contains_key(id)
+        {
+            return Err(bad(format!("unknown cassette id {id:?}")));
+        }
+        let was_dirty = self.dirty;
+        let prev_id = self.active_id.clone();
+
+        if !self.base_snapshots.is_empty() {
+            if let Err((err, wrote_any)) = revert_all_snapshots(&self.base_snapshots, backend) {
+                if wrote_any {
+                    self.dirty = true;
+                    self.generation = self.generation.wrapping_add(1);
+                    backend.invalidate_after_swap();
+                }
+                return Err(err);
             }
-            if self.active_id.is_none() {
-                let bundle = &self.bundles[id];
-                let mut scratch = Vec::new();
-                for entry in &bundle.manifest.entries {
-                    scratch.resize(entry.byte_len, 0);
-                    backend.read_slice(entry, &mut scratch)?;
-                    if sha256_hex(&scratch) != entry.orig_sha256 {
-                        return Err(bad(format!(
-                            "base checkpoint digest mismatch for {}[{}]; refusing to apply cassette {id:?}",
-                            entry.tensor, entry.slot
-                        )));
+            if target_id.is_none() {
+                self.base_snapshots.clear();
+                self.active_id = None;
+                self.dirty = false;
+                self.generation = self.generation.wrapping_add(1);
+                backend.invalidate_after_swap();
+                return Ok(self.generation);
+            }
+        }
+        let Some(id) = target_id else {
+            self.dirty = false;
+            return Ok(self.generation);
+        };
+
+        let restore_err = match verify_and_capture(id, &self.bundles[id], backend) {
+            Ok(captured) => match apply_with_rollback(&self.bundles[id], &captured, backend) {
+                Ok(()) => {
+                    self.base_snapshots.clear();
+                    for (key, entry, bytes) in captured {
+                        self.base_snapshots.insert(key, (entry, bytes));
+                    }
+                    self.active_id = Some(id.to_owned());
+                    self.dirty = false;
+                    self.generation = self.generation.wrapping_add(1);
+                    backend.invalidate_after_swap();
+                    return Ok(self.generation);
+                }
+                Err((err, true)) => {
+                    // Prior `prev_id` slices were already reverted cleanly above; retain the
+                    // target's base snapshots so a later `select(None)` repairs every torn slice.
+                    self.base_snapshots.clear();
+                    for (key, entry, bytes) in captured {
+                        self.base_snapshots.insert(key, (entry, bytes));
+                    }
+                    self.active_id = None;
+                    self.dirty = true;
+                    self.generation = self.generation.wrapping_add(1);
+                    backend.invalidate_after_swap();
+                    return Err(err);
+                }
+                Err((err, false)) => err,
+            },
+            Err(err) => err,
+        };
+
+        if let Some(prev_id) = prev_id {
+            match reapply_bundle(&self.bundles[&prev_id], backend) {
+                Ok(()) => {
+                    self.dirty = false;
+                    if was_dirty {
+                        self.generation = self.generation.wrapping_add(1);
+                        backend.invalidate_after_swap();
                     }
                 }
-            }
-        }
-
-        if let Some(prev_id) = self.active_id.take() {
-            let prev = self.bundles[&prev_id].manifest.entries.clone();
-            for entry in &prev {
-                let key = SliceKey {
-                    tensor: entry.tensor.clone(),
-                    abs_offset: entry.abs_offset,
-                    byte_len: entry.byte_len,
-                };
-                let saved = self.base_snapshots.remove(&key).ok_or_else(|| {
-                    bad(format!(
-                        "missing base snapshot for {}[{}]",
-                        entry.tensor, entry.slot
-                    ))
-                })?;
-                backend.write_slice(entry, &saved)?;
-            }
-        }
-
-        if let Some(id) = target_id {
-            let bundle = &self.bundles[id];
-            let mut read_buf = Vec::new();
-            for entry in &bundle.manifest.entries {
-                read_buf.resize(entry.byte_len, 0);
-                backend.read_slice(entry, &mut read_buf)?;
-                if sha256_hex(&read_buf) != entry.orig_sha256 {
-                    return Err(bad(format!(
-                        "base checkpoint digest mismatch for {}[{}]; refusing to apply cassette {id:?}",
-                        entry.tensor, entry.slot
-                    )));
+                Err(true) => {
+                    self.base_snapshots.clear();
+                    self.active_id = None;
+                    self.dirty = false;
+                    self.generation = self.generation.wrapping_add(1);
+                    backend.invalidate_after_swap();
                 }
-                let key = SliceKey {
-                    tensor: entry.tensor.clone(),
-                    abs_offset: entry.abs_offset,
-                    byte_len: entry.byte_len,
-                };
-                self.base_snapshots.insert(key, read_buf.clone());
-                let new_bytes = bundle.replacement(entry)?;
-                backend.write_slice(entry, new_bytes)?;
+                Err(false) => {
+                    self.dirty = true;
+                    self.generation = self.generation.wrapping_add(1);
+                    backend.invalidate_after_swap();
+                }
             }
-            self.active_id = Some(id.to_owned());
+        } else if !self.base_snapshots.is_empty() || was_dirty {
+            self.base_snapshots.clear();
+            self.dirty = false;
+            self.generation = self.generation.wrapping_add(1);
+            backend.invalidate_after_swap();
         }
-
-        self.generation = self.generation.wrapping_add(1);
-        backend.invalidate_after_swap();
-        Ok(self.generation)
+        Err(restore_err)
     }
 
     /// Unload a cassette. Revert an active cassette to base weights first.
@@ -476,5 +886,664 @@ mod tests {
         assert!(err.describe().contains("digest mismatch"));
         assert_eq!(backend.bytes, vec![42u8; 8]);
         assert_eq!(backend.invalidations, 0);
+    }
+
+    struct FailingWriteBackend {
+        bytes: Vec<u8>,
+        fail_on_write: usize,
+        writes: usize,
+        invalidations: usize,
+    }
+
+    impl CassetteBackend for FailingWriteBackend {
+        fn read_slice(&mut self, entry: &CassetteEntry, out: &mut [u8]) -> Result<(), EngError> {
+            let start = usize::try_from(entry.abs_offset).expect("offset");
+            out.copy_from_slice(&self.bytes[start..start + entry.byte_len]);
+            Ok(())
+        }
+
+        fn write_slice(&mut self, entry: &CassetteEntry, data: &[u8]) -> Result<(), EngError> {
+            self.writes += 1;
+            if self.writes == self.fail_on_write {
+                return Err(bad("injected write failure"));
+            }
+            let start = usize::try_from(entry.abs_offset).expect("offset");
+            self.bytes[start..start + entry.byte_len].copy_from_slice(data);
+            Ok(())
+        }
+
+        fn invalidate_after_swap(&mut self) {
+            self.invalidations += 1;
+        }
+    }
+
+    fn make_two_slice_bundle(
+        orig_a: &[u8],
+        new_a: &[u8],
+        orig_b: &[u8],
+        new_b: &[u8],
+    ) -> CassetteBundle {
+        let mut payload = Vec::new();
+        let oa = payload.len() as u64;
+        payload.extend_from_slice(orig_a);
+        let na = payload.len() as u64;
+        payload.extend_from_slice(new_a);
+        let ob = payload.len() as u64;
+        payload.extend_from_slice(orig_b);
+        let nb = payload.len() as u64;
+        payload.extend_from_slice(new_b);
+        let manifest = CassetteManifest {
+            schema: CASSETTE_SCHEMA_VERSION,
+            kind: "test_patch".to_owned(),
+            arch: "raon1".to_owned(),
+            source_file_size: 64,
+            expert_count: 4,
+            payload_file: "patch.bin".to_owned(),
+            payload_bytes: payload.len() as u64,
+            entries: vec![
+                CassetteEntry {
+                    layer: 1,
+                    slot: 0,
+                    tensor: "blk.1.exp_probs_b.bias".to_owned(),
+                    tensor_type: "F32".to_owned(),
+                    abs_offset: 0,
+                    byte_len: orig_a.len(),
+                    orig_sha256: sha256_hex(orig_a),
+                    new_sha256: sha256_hex(new_a),
+                    orig_payload_offset: oa,
+                    new_payload_offset: na,
+                },
+                CassetteEntry {
+                    layer: 2,
+                    slot: 0,
+                    tensor: "blk.2.exp_probs_b.bias".to_owned(),
+                    tensor_type: "F32".to_owned(),
+                    abs_offset: 4,
+                    byte_len: orig_b.len(),
+                    orig_sha256: sha256_hex(orig_b),
+                    new_sha256: sha256_hex(new_b),
+                    orig_payload_offset: ob,
+                    new_payload_offset: nb,
+                },
+            ],
+        };
+        CassetteBundle::from_parts(manifest, payload).expect("valid two-slice bundle")
+    }
+
+    #[test]
+    fn switch_preflight_mismatch_leaves_previous_cassette_intact() {
+        let mut backend = MemBackend {
+            bytes: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            invalidations: 0,
+        };
+        let mut reg = CassetteRegistry::new();
+        reg.register(
+            "good",
+            make_bundle("raon1", 2, &[2, 3, 4, 5], &[9, 9, 9, 9]),
+        )
+        .expect("register good");
+        reg.register(
+            "bad",
+            make_two_slice_bundle(&[0, 1, 2, 3], &[8, 8, 8, 8], &[9, 9, 9, 9], &[7, 7, 7, 7]),
+        )
+        .expect("register bad");
+        assert_eq!(reg.select(Some("good"), &mut backend).expect("apply"), 1);
+        assert_eq!(backend.bytes, vec![0, 1, 9, 9, 9, 9, 6, 7]);
+
+        let err = reg
+            .select(Some("bad"), &mut backend)
+            .expect_err("must reject mismatch");
+        assert!(err.describe().contains("digest mismatch"));
+        assert_eq!(backend.bytes, vec![0, 1, 9, 9, 9, 9, 6, 7]);
+        assert_eq!(reg.active_id(), Some("good"));
+        assert_eq!(reg.generation(), 1);
+        assert_eq!(backend.invalidations, 1);
+    }
+
+    #[test]
+    fn mid_write_error_rolls_back_already_written_slices() {
+        let base = vec![10, 11, 12, 13, 20, 21, 22, 23];
+        let mut backend = FailingWriteBackend {
+            bytes: base.clone(),
+            fail_on_write: 2,
+            writes: 0,
+            invalidations: 0,
+        };
+        let mut reg = CassetteRegistry::new();
+        reg.register(
+            "two",
+            make_two_slice_bundle(
+                &[10, 11, 12, 13],
+                &[90, 91, 92, 93],
+                &[20, 21, 22, 23],
+                &[80, 81, 82, 83],
+            ),
+        )
+        .expect("register two");
+
+        let err = reg
+            .select(Some("two"), &mut backend)
+            .expect_err("second write fails");
+        assert!(err.describe().contains("injected write failure"));
+        assert_eq!(backend.bytes, base);
+        assert_eq!(reg.active_id(), None);
+        assert_eq!(reg.generation(), 0);
+        assert_eq!(reg.snapshot_bytes(), 0);
+        assert_eq!(backend.invalidations, 0);
+    }
+
+    #[test]
+    fn duplicate_tensor_slot_and_oob_slot_are_rejected() {
+        let orig = [1u8, 2, 3, 4];
+        let new = [9u8, 9, 9, 9];
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&orig);
+        let new_off = payload.len() as u64;
+        payload.extend_from_slice(&new);
+        let make_entry = |offset: u64, slot: usize| CassetteEntry {
+            layer: 1,
+            slot,
+            tensor: "blk.1.exp_probs_b.bias".to_owned(),
+            tensor_type: "F32".to_owned(),
+            abs_offset: offset,
+            byte_len: orig.len(),
+            orig_sha256: sha256_hex(&orig),
+            new_sha256: sha256_hex(&new),
+            orig_payload_offset: 0,
+            new_payload_offset: new_off,
+        };
+        let dup_manifest = CassetteManifest {
+            schema: CASSETTE_SCHEMA_VERSION,
+            kind: "test_patch".to_owned(),
+            arch: "raon1".to_owned(),
+            source_file_size: 64,
+            expert_count: 4,
+            payload_file: "patch.bin".to_owned(),
+            payload_bytes: payload.len() as u64,
+            entries: vec![make_entry(0, 0), make_entry(8, 0)],
+        };
+        let err = CassetteBundle::from_parts(dup_manifest, payload.clone())
+            .expect_err("duplicate (tensor, slot) must be rejected");
+        assert!(err.describe().contains("duplicate cassette entry"));
+
+        let oob_manifest = CassetteManifest {
+            schema: CASSETTE_SCHEMA_VERSION,
+            kind: "test_patch".to_owned(),
+            arch: "raon1".to_owned(),
+            source_file_size: 64,
+            expert_count: 2,
+            payload_file: "patch.bin".to_owned(),
+            payload_bytes: payload.len() as u64,
+            entries: vec![make_entry(0, 2)],
+        };
+        let err = CassetteBundle::from_parts(oob_manifest, payload)
+            .expect_err("slot >= expert_count must be rejected");
+        assert!(err.describe().contains("out of bounds"));
+    }
+
+    #[test]
+    fn revert_mid_write_failure_invalidates_and_bumps_generation() {
+        let base = vec![10, 11, 12, 13, 20, 21, 22, 23];
+        let mut backend = FailingWriteBackend {
+            bytes: base,
+            fail_on_write: 4,
+            writes: 0,
+            invalidations: 0,
+        };
+        let reg = Arc::new(Mutex::new(CassetteRegistry::new()));
+        reg.lock()
+            .expect("lock")
+            .register(
+                "two",
+                make_two_slice_bundle(
+                    &[10, 11, 12, 13],
+                    &[90, 91, 92, 93],
+                    &[20, 21, 22, 23],
+                    &[80, 81, 82, 83],
+                ),
+            )
+            .expect("register");
+
+        let op_on = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("two".to_owned()),
+        };
+        let on = op_on.execute_outcome(&mut backend);
+        assert!(on.result.is_ok());
+        assert!(on.invalidated);
+        assert!(on.active_after);
+        assert_eq!(on.generation_after, 1);
+
+        // No-op re-select does not invalidate.
+        let noop = op_on.execute_outcome(&mut backend);
+        assert!(noop.result.is_ok());
+        assert!(!noop.invalidated);
+        assert!(noop.active_after);
+        assert_eq!(noop.generation_after, 1);
+
+        // Revert writes slice 1 (write #3) then fails on slice 2 (write #4).
+        let op_off = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: None,
+        };
+        let off = op_off.execute_outcome(&mut backend);
+        assert!(off.result.is_err());
+        assert!(off.invalidated);
+        assert_eq!(off.generation_after, 2);
+        assert_eq!(backend.invalidations, 2);
+    }
+
+    #[test]
+    fn failed_switch_with_failed_reapply_reports_invalidated_and_base_state() {
+        let base = vec![0, 1, 2, 3, 4, 5, 6, 7];
+        let backend = FailingWriteBackend {
+            bytes: base,
+            // Apply "good" (write 1), revert "good" (write 2), apply "two" slice 1 (write 3),
+            // fail "two" slice 2 (write 4), rollback "two" slice 1 (write 5),
+            // fail reapply "good" (write 6).
+            fail_on_write: 4,
+            writes: 0,
+            invalidations: 0,
+        };
+        struct MultiFailBackend {
+            inner: FailingWriteBackend,
+            also_fail_on: usize,
+        }
+        impl CassetteBackend for MultiFailBackend {
+            fn read_slice(
+                &mut self,
+                entry: &CassetteEntry,
+                out: &mut [u8],
+            ) -> Result<(), EngError> {
+                self.inner.read_slice(entry, out)
+            }
+            fn write_slice(&mut self, entry: &CassetteEntry, data: &[u8]) -> Result<(), EngError> {
+                if self.inner.writes + 1 == self.also_fail_on {
+                    self.inner.writes += 1;
+                    return Err(bad("reapply failed"));
+                }
+                self.inner.write_slice(entry, data)
+            }
+            fn invalidate_after_swap(&mut self) {
+                self.inner.invalidate_after_swap();
+            }
+        }
+        let mut multi = MultiFailBackend {
+            inner: backend,
+            also_fail_on: 6,
+        };
+        let reg = Arc::new(Mutex::new(CassetteRegistry::new()));
+        {
+            let mut r = reg.lock().expect("lock");
+            r.register(
+                "good",
+                make_bundle("raon1", 0, &[0, 1, 2, 3], &[9, 9, 9, 9]),
+            )
+            .expect("register good");
+            r.register(
+                "two",
+                make_two_slice_bundle(&[0, 1, 2, 3], &[8, 8, 8, 8], &[4, 5, 6, 7], &[7, 7, 7, 7]),
+            )
+            .expect("register two");
+        }
+        let first = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("good".to_owned()),
+        }
+        .execute_outcome(&mut multi);
+        assert!(first.result.is_ok());
+        assert_eq!(first.generation_after, 1);
+
+        let second = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("two".to_owned()),
+        }
+        .execute_outcome(&mut multi);
+        assert!(second.result.is_err());
+        assert!(second.invalidated);
+        assert!(!second.active_after);
+        assert_eq!(second.generation_after, 2);
+        assert_eq!(multi.inner.invalidations, 2);
+    }
+
+    #[test]
+    fn partial_revert_failure_marks_dirty_and_reselect_repairs() {
+        let base = vec![10, 11, 12, 13, 20, 21, 22, 23];
+        let mut backend = FailingWriteBackend {
+            bytes: base.clone(),
+            fail_on_write: 4,
+            writes: 0,
+            invalidations: 0,
+        };
+        let mut reg = CassetteRegistry::new();
+        reg.register(
+            "two",
+            make_two_slice_bundle(
+                &[10, 11, 12, 13],
+                &[90, 91, 92, 93],
+                &[20, 21, 22, 23],
+                &[80, 81, 82, 83],
+            ),
+        )
+        .expect("register");
+
+        assert_eq!(reg.select(Some("two"), &mut backend).expect("apply"), 1);
+        assert!(!reg.is_dirty());
+        assert_eq!(backend.bytes, vec![90, 91, 92, 93, 80, 81, 82, 83]);
+
+        // Revert writes slice 0 (write 3) and fails on slice 1 (write 4).
+        let err = reg
+            .select(None, &mut backend)
+            .expect_err("mid-revert failure");
+        assert!(err.describe().contains("injected write failure"));
+        assert!(reg.is_dirty());
+        assert_eq!(reg.active_id(), Some("two"));
+        assert_eq!(reg.generation(), 2);
+        assert_eq!(backend.invalidations, 2);
+        assert_eq!(backend.bytes, vec![10, 11, 12, 13, 80, 81, 82, 83]);
+
+        // Re-selecting "two" while dirty must NOT silently no-op: it reverts and re-applies.
+        assert_eq!(
+            reg.select(Some("two"), &mut backend)
+                .expect("repair re-select"),
+            3
+        );
+        assert!(!reg.is_dirty());
+        assert_eq!(reg.active_id(), Some("two"));
+        assert_eq!(backend.invalidations, 3);
+        assert_eq!(backend.bytes, vec![90, 91, 92, 93, 80, 81, 82, 83]);
+
+        assert_eq!(reg.select(None, &mut backend).expect("clean revert"), 4);
+        assert!(!reg.is_dirty());
+        assert_eq!(reg.active_id(), None);
+        assert_eq!(reg.snapshot_bytes(), 0);
+        assert_eq!(backend.bytes, base);
+    }
+
+    #[test]
+    fn failed_reapply_with_failed_undo_preserves_dirty_and_snapshots_until_revert() {
+        let base = vec![0, 1, 2, 3, 4, 5, 6, 7];
+        struct SetFailBackend {
+            bytes: Vec<u8>,
+            writes: usize,
+            fail_writes: BTreeSet<usize>,
+            invalidations: usize,
+        }
+        impl CassetteBackend for SetFailBackend {
+            fn read_slice(
+                &mut self,
+                entry: &CassetteEntry,
+                out: &mut [u8],
+            ) -> Result<(), EngError> {
+                let start = usize::try_from(entry.abs_offset).expect("offset fits");
+                out.copy_from_slice(&self.bytes[start..start + entry.byte_len]);
+                Ok(())
+            }
+            fn write_slice(&mut self, entry: &CassetteEntry, data: &[u8]) -> Result<(), EngError> {
+                self.writes += 1;
+                if self.fail_writes.contains(&self.writes) {
+                    return Err(bad(format!("injected write failure #{}", self.writes)));
+                }
+                let start = usize::try_from(entry.abs_offset).expect("offset fits");
+                self.bytes[start..start + entry.byte_len].copy_from_slice(data);
+                Ok(())
+            }
+            fn invalidate_after_swap(&mut self) {
+                self.invalidations += 1;
+            }
+        }
+
+        let mut backend = SetFailBackend {
+            bytes: base.clone(),
+            writes: 0,
+            // Apply good (1, 2), revert good (3, 4), apply two slice 0 (5), fail two slice 1 (6),
+            // rollback two slice 0 (7), reapply good slice 0 (8), fail reapply good slice 1 (9),
+            // fail undo of reapply slice 0 (10).
+            fail_writes: BTreeSet::from([6, 9, 10]),
+            invalidations: 0,
+        };
+        let reg = Arc::new(Mutex::new(CassetteRegistry::new()));
+        {
+            let mut r = reg.lock().expect("lock");
+            r.register(
+                "good",
+                make_two_slice_bundle(&[0, 1, 2, 3], &[9, 9, 9, 9], &[4, 5, 6, 7], &[6, 6, 6, 6]),
+            )
+            .expect("register good");
+            r.register(
+                "two",
+                make_two_slice_bundle(&[0, 1, 2, 3], &[8, 8, 8, 8], &[4, 5, 6, 7], &[7, 7, 7, 7]),
+            )
+            .expect("register two");
+        }
+
+        let first = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("good".to_owned()),
+        }
+        .execute_outcome(&mut backend);
+        assert!(first.result.is_ok());
+        assert_eq!(first.generation_after, 1);
+
+        let second = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("two".to_owned()),
+        }
+        .execute_outcome(&mut backend);
+        assert!(second.result.is_err());
+        assert!(second.invalidated);
+        assert!(second.active_after);
+        assert_eq!(second.generation_after, 2);
+        {
+            let r = reg.lock().expect("lock");
+            assert!(r.is_dirty());
+            assert_eq!(r.active_id(), Some("good"));
+            assert!(r.snapshot_bytes() > 0);
+        }
+
+        let revert = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: None,
+        }
+        .execute_outcome(&mut backend);
+        assert!(revert.result.is_ok());
+        assert!(revert.invalidated);
+        assert!(!revert.active_after);
+        assert_eq!(revert.generation_after, 3);
+        assert_eq!(backend.bytes, base);
+        let r = reg.lock().expect("lock");
+        assert!(!r.is_dirty());
+        assert_eq!(r.snapshot_bytes(), 0);
+    }
+
+    #[test]
+    fn from_parts_rejects_zero_byte_len() {
+        let empty_hash = sha256_hex(&[]);
+        let manifest = CassetteManifest {
+            schema: CASSETTE_SCHEMA_VERSION,
+            kind: "test_patch".to_owned(),
+            arch: "raon1".to_owned(),
+            source_file_size: 64,
+            expert_count: 2,
+            payload_file: "patch.bin".to_owned(),
+            payload_bytes: 0,
+            entries: vec![CassetteEntry {
+                layer: 0,
+                slot: 0,
+                tensor: "blk.0.exp_probs_b.bias".to_owned(),
+                tensor_type: "F32".to_owned(),
+                abs_offset: 0,
+                byte_len: 0,
+                orig_sha256: empty_hash.clone(),
+                new_sha256: empty_hash,
+                orig_payload_offset: 0,
+                new_payload_offset: 0,
+            }],
+        };
+        let err = CassetteBundle::from_parts(manifest, Vec::new())
+            .expect_err("zero byte_len must be rejected");
+        assert!(err.describe().contains("zero byte_len"));
+    }
+
+    #[test]
+    fn disjoint_switch_with_failed_target_rollback_preserves_dirty_and_repairs() {
+        let base = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        struct SetFailBackend {
+            bytes: Vec<u8>,
+            writes: usize,
+            fail_writes: BTreeSet<usize>,
+            invalidations: usize,
+        }
+        impl CassetteBackend for SetFailBackend {
+            fn read_slice(
+                &mut self,
+                entry: &CassetteEntry,
+                out: &mut [u8],
+            ) -> Result<(), EngError> {
+                let start = usize::try_from(entry.abs_offset).expect("offset fits");
+                out.copy_from_slice(&self.bytes[start..start + entry.byte_len]);
+                Ok(())
+            }
+            fn write_slice(&mut self, entry: &CassetteEntry, data: &[u8]) -> Result<(), EngError> {
+                self.writes += 1;
+                if self.fail_writes.contains(&self.writes) {
+                    return Err(bad(format!("injected write failure #{}", self.writes)));
+                }
+                let start = usize::try_from(entry.abs_offset).expect("offset fits");
+                self.bytes[start..start + entry.byte_len].copy_from_slice(data);
+                Ok(())
+            }
+            fn invalidate_after_swap(&mut self) {
+                self.invalidations += 1;
+            }
+        }
+
+        let make_disjoint = |orig1: &[u8], new1: &[u8], orig2: &[u8], new2: &[u8]| {
+            let mut payload = Vec::new();
+            let o1 = payload.len() as u64;
+            payload.extend_from_slice(orig1);
+            let n1 = payload.len() as u64;
+            payload.extend_from_slice(new1);
+            let o2 = payload.len() as u64;
+            payload.extend_from_slice(orig2);
+            let n2 = payload.len() as u64;
+            payload.extend_from_slice(new2);
+            let manifest = CassetteManifest {
+                schema: CASSETTE_SCHEMA_VERSION,
+                kind: "test_patch".to_owned(),
+                arch: "raon1".to_owned(),
+                source_file_size: 128,
+                expert_count: 4,
+                payload_file: "patch.bin".to_owned(),
+                payload_bytes: payload.len() as u64,
+                entries: vec![
+                    CassetteEntry {
+                        layer: 1,
+                        slot: 0,
+                        tensor: "blk.1.ffn_gate_exps.weight".to_owned(),
+                        tensor_type: "F32".to_owned(),
+                        abs_offset: 4,
+                        byte_len: orig1.len(),
+                        orig_sha256: sha256_hex(orig1),
+                        new_sha256: sha256_hex(new1),
+                        orig_payload_offset: o1,
+                        new_payload_offset: n1,
+                    },
+                    CassetteEntry {
+                        layer: 1,
+                        slot: 1,
+                        tensor: "blk.1.ffn_gate_exps.weight".to_owned(),
+                        tensor_type: "F32".to_owned(),
+                        abs_offset: 8,
+                        byte_len: orig2.len(),
+                        orig_sha256: sha256_hex(orig2),
+                        new_sha256: sha256_hex(new2),
+                        orig_payload_offset: o2,
+                        new_payload_offset: n2,
+                    },
+                ],
+            };
+            CassetteBundle::from_parts(manifest, payload).expect("valid disjoint bundle")
+        };
+
+        let mut backend = SetFailBackend {
+            bytes: base.clone(),
+            writes: 0,
+            // Apply good (1), revert good (2), write other slice 0 (3),
+            // fail other slice 1 (4), fail rollback of other slice 0 (5).
+            fail_writes: BTreeSet::from([4, 5]),
+            invalidations: 0,
+        };
+        let reg = Arc::new(Mutex::new(CassetteRegistry::new()));
+        {
+            let mut r = reg.lock().expect("lock");
+            r.register(
+                "good",
+                make_bundle("raon1", 0, &[0, 1, 2, 3], &[9, 9, 9, 9]),
+            )
+            .expect("register good");
+            r.register(
+                "other",
+                make_disjoint(&[4, 5, 6, 7], &[7, 7, 7, 7], &[8, 9, 10, 11], &[6, 6, 6, 6]),
+            )
+            .expect("register other");
+        }
+
+        let first = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("good".to_owned()),
+        }
+        .execute_outcome(&mut backend);
+        assert!(first.result.is_ok());
+        assert_eq!(first.generation_after, 1);
+
+        let second = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("other".to_owned()),
+        }
+        .execute_outcome(&mut backend);
+        assert!(second.result.is_err());
+        assert!(second.invalidated);
+        assert!(second.active_after);
+        assert_eq!(second.generation_after, 2);
+        assert_eq!(backend.bytes, vec![0, 1, 2, 3, 7, 7, 7, 7, 8, 9, 10, 11]);
+        {
+            let r = reg.lock().expect("lock");
+            assert!(r.is_dirty());
+            assert_eq!(r.active_id(), None);
+            assert_eq!(r.snapshot_bytes(), 8);
+        }
+
+        let repair = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: None,
+        }
+        .execute_outcome(&mut backend);
+        assert!(repair.result.is_ok());
+        assert!(repair.invalidated);
+        assert!(!repair.active_after);
+        assert_eq!(repair.generation_after, 3);
+        assert_eq!(backend.bytes, base);
+        let r = reg.lock().expect("lock");
+        assert!(!r.is_dirty());
+        assert_eq!(r.snapshot_bytes(), 0);
+    }
+
+    #[test]
+    fn load_rejects_directory_and_oversized_manifest() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+
+        let dir_err = CassetteBundle::load(dir.path()).expect_err("directory must be rejected");
+        assert!(dir_err.describe().contains("not a regular file"));
+
+        let big_path = dir.path().join("oversized.json");
+        let file = fs::File::create(&big_path).expect("create oversized file");
+        file.set_len(MAX_MANIFEST_BYTES + 1)
+            .expect("set oversized len");
+        drop(file);
+
+        let size_err =
+            CassetteBundle::load(&big_path).expect_err("oversized manifest must be rejected");
+        assert!(size_err.describe().contains("exceeds maximum allowed size"));
     }
 }

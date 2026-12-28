@@ -2326,6 +2326,29 @@ impl<'a> LoopStep<'a> {
         }
     }
 
+    /// Applies a step-boundary MoE cassette selection through the shared CUDA cassette backend.
+    /// Drops captured graphs and bumps the GPU CoW namespace for every weight change.
+    pub(crate) fn apply_cassette_op(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        let outcome = crate::family::step::cassette::execute_cuda_cassette_op(
+            &self.ctx,
+            &self.stream,
+            self.weights,
+            self.expert_store.as_ref(),
+            op,
+        );
+        if outcome.invalidated {
+            self.forget_records();
+            self.expert_generation = self.expert_generation.wrapping_add(1);
+            if let Some(pool) = self.cow_pool.as_ref() {
+                pool.set_cassette_generation(outcome.generation_after);
+            }
+        }
+        outcome
+    }
+
     /// Gives the step the embedding table of the file, on the device: a decode step can then
     /// take a token id and leave the id of the largest logit, and prefill chunks can gather
     /// rows on the device via [`Self::prefill_tokens`].

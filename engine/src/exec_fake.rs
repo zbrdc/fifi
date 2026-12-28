@@ -193,6 +193,8 @@ pub(crate) struct FakeExecutor {
     degradation: Option<String>,
     /// Optional accounting publication point, for tests of the worker-to-parent seam.
     accounting: Option<crate::family::mem::accounting_report::AccountingSlot>,
+    /// Optional shared byte buffer backing runtime MoE cassette tests.
+    cassette_mem: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 impl FakeExecutor {
@@ -227,7 +229,13 @@ impl FakeExecutor {
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
             degradation: None,
             accounting: None,
+            cassette_mem: None,
         }
+    }
+
+    /// Attaches a host byte buffer so cassette switch route tests run through the worker thread.
+    pub(crate) fn with_cassette_buffer(&mut self, buf: Arc<Mutex<Vec<u8>>>) {
+        self.cassette_mem = Some(buf);
     }
 
     /// Attaches an accounting publication point the engine worker owns.
@@ -365,6 +373,70 @@ impl ExecutorOps for FakeExecutor {
 
     fn set_tenant_scope(&mut self, scope: Option<&str>) {
         lock_store(&self.prefix).set_tenant_scope(scope);
+    }
+
+    fn apply_cassette(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        let Some(buf) = self.cassette_mem.as_ref() else {
+            return crate::family::step::cassette::unsupported_outcome();
+        };
+        struct MemBufBackend<'a> {
+            buf: &'a Mutex<Vec<u8>>,
+            invalidated: bool,
+        }
+        impl crate::family::step::cassette::CassetteBackend for MemBufBackend<'_> {
+            fn read_slice(
+                &mut self,
+                entry: &crate::family::step::cassette::CassetteEntry,
+                out: &mut [u8],
+            ) -> Result<()> {
+                let guard = self.buf.lock().unwrap_or_else(PoisonError::into_inner);
+                let start = usize::try_from(entry.abs_offset)
+                    .map_err(|_| EngError::BadRequest("cassette offset overflow".into()))?;
+                let end = start
+                    .checked_add(entry.byte_len)
+                    .ok_or_else(|| EngError::BadRequest("cassette slice overflow".into()))?;
+                let slice = guard
+                    .get(start..end)
+                    .ok_or_else(|| EngError::BadRequest("cassette slice out of bounds".into()))?;
+                out.copy_from_slice(slice);
+                Ok(())
+            }
+
+            fn write_slice(
+                &mut self,
+                entry: &crate::family::step::cassette::CassetteEntry,
+                data: &[u8],
+            ) -> Result<()> {
+                let mut guard = self.buf.lock().unwrap_or_else(PoisonError::into_inner);
+                let start = usize::try_from(entry.abs_offset)
+                    .map_err(|_| EngError::BadRequest("cassette offset overflow".into()))?;
+                let end = start
+                    .checked_add(entry.byte_len)
+                    .ok_or_else(|| EngError::BadRequest("cassette slice overflow".into()))?;
+                let slice = guard
+                    .get_mut(start..end)
+                    .ok_or_else(|| EngError::BadRequest("cassette slice out of bounds".into()))?;
+                slice.copy_from_slice(data);
+                Ok(())
+            }
+
+            fn invalidate_after_swap(&mut self) {
+                self.invalidated = true;
+            }
+        }
+        let mut backend = MemBufBackend {
+            buf,
+            invalidated: false,
+        };
+        let mut outcome = op.execute_outcome(&mut backend);
+        outcome.invalidated |= backend.invalidated;
+        if outcome.invalidated {
+            lock_store(&self.prefix).clear();
+        }
+        outcome
     }
 
     type Session = FakeSession;

@@ -249,6 +249,9 @@ fn entry_with(
         bundle: bundle(),
         warm: std::sync::Arc::new(std::sync::Mutex::new(None)),
         chat_cache: std::sync::Arc::new(super::chat_cache::ChatResponseCache::default()),
+        cassettes: std::sync::Arc::new(std::sync::Mutex::new(
+            crate::family::step::cassette::CassetteRegistry::new(),
+        )),
         context_limit,
         prefix_reuse: false,
         prefix_reuse_reason: "test entry: prefix reuse is off".to_string(),

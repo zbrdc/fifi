@@ -544,6 +544,13 @@ impl DeviceStep for CardDevice {
         self.step.publish_accounting_if_dirty()
     }
 
+    fn apply_cassette_op(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        self.step.apply_cassette_op(op)
+    }
+
     const OPERATION: &'static str = "lineage_logits";
 
     fn prefill_rows(&self) -> Option<usize> {

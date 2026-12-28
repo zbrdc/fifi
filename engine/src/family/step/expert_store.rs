@@ -2697,6 +2697,23 @@ impl CompactedExpertStore {
         self.vmm_backed
     }
 
+    /// Refuses any stacked expert tensor managed by [`CompactedExpertStore`] so later eviction,
+    /// compaction, or cold reload can never silently overwrite active cassette slices. Returns
+    /// `Ok(None)` for tensors outside this store.
+    pub(crate) fn cassette_buffer(
+        &self,
+        tensor_name: &str,
+    ) -> Result<Option<&DeviceBuffer>, EngError> {
+        for layer in &self.layers {
+            if layer.names.iter().any(|name| name == tensor_name) {
+                return Err(EngError::BadRequest(format!(
+                    "cassette tensor {tensor_name} is managed by CompactedExpertStore (FIFI_MOE_EVICT); disable FIFI_MOE_EVICT=0 for runtime cassettes"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     /// Point-in-time telemetry snapshot of VMM expert backing, physical granules, and in-place
     /// migration counters.
     #[cfg_attr(not(test), allow(dead_code))]

@@ -1058,7 +1058,7 @@ impl StepDiskTier {
         slot: Rc<dyn SlotBytes>,
         reused_objects: Vec<Option<crate::family::expert_bank::disk_store::Dependency>>,
     ) -> bool {
-        if key.len() < 2 || key.len() != positions + 1 {
+        if self.disk.is_cassette_active() || key.len() < 2 || key.len() != positions + 1 {
             return false;
         }
         if positions < MIN_POSITIONS || positions > self.longest {
@@ -1205,6 +1205,9 @@ impl StepDiskTier {
         piece: usize,
     ) -> Option<usize> {
         self.last_tier = PrefixTier::default();
+        if self.disk.is_cassette_active() {
+            return None;
+        }
         let candidates = self.disk.tier.cache.lookup_all(below);
         if candidates.is_empty() {
             return None;
@@ -1306,7 +1309,7 @@ impl StepDiskTier {
     /// Whether `key` is eligible to be spilled to disk (avoiding unnecessary GPU D2H exports
     /// for short prefixes or keys already queued/present on disk).
     pub(crate) fn would_spill(&self, key: &[u32]) -> bool {
-        if key.len() < 2 {
+        if self.disk.is_cassette_active() || key.len() < 2 {
             return false;
         }
         let positions = key.len() - 1;
@@ -1325,7 +1328,7 @@ impl StepDiskTier {
         kind: SaveKind,
         snapshot: StateSnapshot,
     ) -> bool {
-        if key.len() < 2 {
+        if self.disk.is_cassette_active() || key.len() < 2 {
             return false;
         }
         let positions = key.len() - 1;
@@ -1390,7 +1393,7 @@ impl StepDiskTier {
         kind: SaveKind,
         kept: &Kept,
     ) -> bool {
-        if key.len() < 2 {
+        if self.disk.is_cassette_active() || key.len() < 2 {
             return false;
         }
         let positions = key.len() - 1;
@@ -1441,6 +1444,9 @@ impl StepDiskTier {
         piece: usize,
     ) -> Option<(usize, StateSnapshot)> {
         self.last_tier = PrefixTier::default();
+        if self.disk.is_cassette_active() {
+            return None;
+        }
         let candidates = self.disk.tier.cache.lookup_all(below);
         if candidates.is_empty() {
             return None;
@@ -1515,6 +1521,9 @@ impl StepDiskTier {
     ) -> bool {
         self.last_tier = PrefixTier::default();
         self.disk.tier.hit = None;
+        if self.disk.is_cassette_active() {
+            return false;
+        }
         let ram_best = store.longest_candidate_len(below, &path).unwrap_or(0);
         let candidates = self.disk.tier.cache.lookup_all(below);
         if candidates.is_empty() {
@@ -1777,6 +1786,11 @@ impl StepDiskTier {
     pub(crate) fn set_tenant_scope(&mut self, scope: Option<&str>) {
         self.active_tenant = scope.filter(|s| !s.is_empty()).map(std::sync::Arc::from);
         self.disk.set_tenant_scope(scope);
+    }
+
+    /// Bypasses NVMe prefix lookup, catalog publication, and spills while a cassette is active.
+    pub(crate) fn set_cassette_active(&mut self, active: bool) {
+        self.disk.set_cassette_active(active);
     }
 }
 

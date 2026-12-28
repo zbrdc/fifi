@@ -910,6 +910,23 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
         self.stepper.device_mut().set_cow_tenant_scope(scope);
     }
 
+    fn apply_cassette(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        let outcome = TokenStepper::apply_cassette_op(&mut self.stepper, op);
+        if outcome.invalidated {
+            self.prefix.clear();
+            if let Some(disk) = self.disk.as_mut() {
+                disk.set_cassette_active(outcome.active_after);
+            }
+            if let Some(park) = self.park.as_mut() {
+                park.clear_all_anchors();
+            }
+        }
+        outcome
+    }
+
     fn prefix_report(&self) -> Option<PrefixReport> {
         self.has_prefix().then(|| PrefixReport {
             entries: u32::try_from(self.prefix.entries_len() + self.prefix.roots_len())

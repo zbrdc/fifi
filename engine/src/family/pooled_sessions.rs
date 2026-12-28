@@ -5682,6 +5682,24 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::set_tenant_scope(&mut self.step, scope);
     }
 
+    fn apply_cassette(
+        &mut self,
+        op: &crate::family::step::cassette::CassetteSelectOp,
+    ) -> crate::family::step::cassette::CassetteApplyOutcome {
+        let outcome = ExecutorOps::apply_cassette(&mut self.step, op);
+        if outcome.invalidated {
+            for entry in &mut self.warm_idle {
+                E::invalidate_part_graphs(&mut entry.part);
+                entry.exact_history = None;
+                entry.valid_prefix = Arc::from([]);
+            }
+            if let Some(idle) = self.idle.as_mut() {
+                E::invalidate_part_graphs(idle);
+            }
+        }
+        outcome
+    }
+
     /// The pool must hold a first lease, and the device must hold the planes with room to spare.
     fn can_admit_session(&self) -> bool {
         if self.single {

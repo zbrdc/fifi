@@ -120,13 +120,14 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
     let cache_eligible = super::chat_cache::enabled()
         && super::chat_cache::eligible_input(&input)
         && correct.is_none();
-    let mut cache_slot: Option<(Arc<EngineEntry>, [u8; 32], &'static str)> = None;
+    let mut cache_slot: Option<(Arc<EngineEntry>, [u8; 32], u64, &'static str)> = None;
     if cache_eligible
         && let Ok(entry) = state.resolve(None, input.engine.as_deref(), input.model.as_deref())
         && let Ok(sampling) = input.sampling.resolve(&entry.defaults)
         && sampling.is_greedy()
         && entry.handle.state() == crate::sched::worker::EngineState::Ready
     {
+        let cache_epoch = entry.chat_cache.epoch();
         let key = super::chat_cache::key(&tenant, &bytes);
         if let Some(cached) = entry.chat_cache.lookup(&key) {
             let id = state.next_completion_id();
@@ -176,7 +177,7 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
                 .insert("x-fifi-chat-cache", HeaderValue::from_static("hit"));
             return Ok(response);
         }
-        cache_slot = Some((entry, key, cap_source));
+        cache_slot = Some((entry, key, cache_epoch, cap_source));
     }
     let mut submitted =
         submit_many_for_tenant(state, input, "POST", "/v1/chat/completions", &tenant).await?;
@@ -238,12 +239,13 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
         })
         .collect();
     let completion = ChatCompletion::from_choices(&submitted.head, choices, usage);
-    if let Some((entry, key, _)) = cache_slot
+    if let Some((entry, key, cache_epoch, _)) = cache_slot
         && let Ok(body) = serde_json::to_value(&completion)
         && super::chat_cache::cacheable(&body)
     {
         let bytes = serde_json::to_vec(&body).unwrap_or_default();
-        entry.chat_cache.insert(
+        entry.chat_cache.insert_if_epoch(
+            cache_epoch,
             key,
             super::chat_cache::CachedResponse {
                 body: bytes.into(),

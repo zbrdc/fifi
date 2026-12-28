@@ -127,6 +127,7 @@ pub(crate) fn cacheable(body: &Value) -> bool {
 
 pub(crate) struct ChatResponseCache {
     state: Mutex<CacheState>,
+    epoch: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     inserts: AtomicU64,
@@ -148,6 +149,7 @@ impl Default for ChatResponseCache {
     fn default() -> Self {
         Self {
             state: Mutex::new(CacheState::default()),
+            epoch: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
@@ -172,7 +174,28 @@ impl ChatResponseCache {
         Some(response)
     }
 
+    /// Current invalidation epoch, bumped atomically on every [`Self::clear`].
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(crate) fn insert(&self, key: [u8; 32], response: CachedResponse) {
+        self.insert_inner(None, key, response);
+    }
+
+    /// Inserts `response` for a matching [`Self::epoch`] and `expected_epoch`.
+    /// Prevents an in-flight completion under pre-switch weights from refilling a cleared cache.
+    pub(crate) fn insert_if_epoch(
+        &self,
+        expected_epoch: u64,
+        key: [u8; 32],
+        response: CachedResponse,
+    ) {
+        self.insert_inner(Some(expected_epoch), key, response);
+    }
+
+    fn insert_inner(&self, expected_epoch: Option<u64>, key: [u8; 32], response: CachedResponse) {
         let bytes = response
             .body
             .len()
@@ -184,6 +207,11 @@ impl ChatResponseCache {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(expected) = expected_epoch
+            && self.epoch.load(Ordering::Acquire) != expected
+        {
+            return;
+        }
         if let Some(old) = state.entries.remove(&key) {
             state.bytes = state.bytes.saturating_sub(old.bytes);
             state.order.retain(|seen| *seen != key);
@@ -200,6 +228,18 @@ impl ChatResponseCache {
         state.entries.insert(key, Entry { response, bytes });
         state.order.push_back(key);
         self.inserts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Drops every cached completion, resets the retained byte counter, and bumps the epoch.
+    pub(crate) fn clear(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        state.entries.clear();
+        state.order.clear();
+        state.bytes = 0;
     }
 
     #[cfg(test)]
@@ -321,5 +361,26 @@ mod tests {
         let a = TenantId::new("a\0b");
         let b = TenantId::new("a");
         assert_ne!(key(&a, b"c"), key(&b, b"\0c"));
+    }
+
+    #[test]
+    fn insert_if_epoch_drops_stale_entry_after_clear() {
+        let cache = ChatResponseCache::default();
+        let before = cache.epoch();
+        cache.insert_if_epoch(before, [1u8; 32], cached("before"));
+        assert_eq!(cache.stats().3, 1);
+
+        cache.clear();
+        assert_eq!(cache.stats().3, 0);
+        let after = cache.epoch();
+        assert_ne!(after, before);
+
+        cache.insert_if_epoch(before, [2u8; 32], cached("stale"));
+        assert!(cache.lookup(&[2u8; 32]).is_none());
+        assert_eq!(cache.stats().3, 0);
+
+        cache.insert_if_epoch(after, [3u8; 32], cached("fresh"));
+        assert!(cache.lookup(&[3u8; 32]).is_some());
+        assert_eq!(cache.stats().3, 1);
     }
 }

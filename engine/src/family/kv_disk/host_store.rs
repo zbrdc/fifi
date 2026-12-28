@@ -448,6 +448,9 @@ pub(crate) struct HostStoreDisk {
     /// Per-device shared cost and live contention handle coordinating with expert residency and
     /// Honeycomb session parking.
     shared_cost: Option<Arc<SharedResourceCost>>,
+    /// Skips NVMe prefix lookup, promotion, catalog publication, and spills for an active runtime
+    /// MoE cassette. Keeps base-weight disk entries unread and unchanged.
+    cassette_bypass: bool,
 }
 
 impl HostStoreDisk {
@@ -527,6 +530,7 @@ impl HostStoreDisk {
                     last_async_read_rings: 0,
                     shared_budget: None,
                     shared_cost: None,
+                    cassette_bypass: false,
                 };
                 disk.sync_cost_estimator();
                 let healthy = disk.is_healthy_for_default_enable();
@@ -553,12 +557,28 @@ impl HostStoreDisk {
         self.tier.cache.set_tenant_scope(tenant_scope);
     }
 
+    /// Bypasses NVMe prefix lookup, catalog publication, and spills while a cassette is active.
+    pub(crate) fn set_cassette_active(&mut self, active: bool) {
+        self.cassette_bypass = active;
+        if active {
+            self.tier.hit = None;
+        }
+    }
+
+    /// Returns whether NVMe prefix access is currently bypassed for an active cassette.
+    pub(crate) fn is_cassette_active(&self) -> bool {
+        self.cassette_bypass
+    }
+
     /// Validated disk-resident catalog entries for this load's namespace whose manifest and
     /// object files exist on disk with exact expected sizes and fit `max_positions`.
     pub(crate) fn verified_catalog_entries(
         &self,
         max_positions: usize,
     ) -> Vec<(std::sync::Arc<[u32]>, u64)> {
+        if self.cassette_bypass {
+            return Vec::new();
+        }
         self.tier.cache.verified_catalog_entries(max_positions)
     }
 
@@ -1074,7 +1094,7 @@ impl HostStoreDisk {
         reason: Reason,
         tenant_scope: Option<&str>,
     ) -> Option<Held> {
-        if key.len() < MIN_POSITIONS + 1 {
+        if self.cassette_bypass || key.len() < MIN_POSITIONS + 1 {
             return None;
         }
         let capture = capture_of(kind);
@@ -1462,6 +1482,9 @@ impl HostStoreDisk {
         prompt: &[u32],
     ) {
         self.tier.hit = None;
+        if self.cassette_bypass {
+            return;
+        }
         retry_while_removed(PROMOTE_ATTEMPTS, || {
             self.promote_once(family, store, path, prompt)
         });
@@ -1480,6 +1503,9 @@ impl HostStoreDisk {
         tenant_scope: Option<&str>,
         check_inflight_dedup: bool,
     ) -> Result<Option<(super::Candidate, SlabLayout, usize)>, ()> {
+        if self.cassette_bypass {
+            return Ok(None);
+        }
         let label = self.label;
         let ram_best = store.longest_candidate_len(prompt, path).unwrap_or(0);
         let candidates = self.tier.cache.lookup_all_in_scope(prompt, tenant_scope);

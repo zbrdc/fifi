@@ -63,10 +63,6 @@ pub(crate) mod attend;
 pub(crate) mod block_sketch;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod card_device;
-#[allow(
-    dead_code,
-    reason = "host builds compile and test the shared MoE cassette registry; families and fifisrv adopt it incrementally"
-)]
 pub(crate) mod cassette;
 #[allow(
     dead_code,

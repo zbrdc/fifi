@@ -30,6 +30,83 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+
+struct PendingCassette {
+    op: crate::family::step::cassette::CassetteSelectOp,
+    on_invalidate: Option<Box<dyn FnOnce() + Send>>,
+    reply: oneshot::Sender<crate::family::step::cassette::CassetteApplyOutcome>,
+}
+
+struct CassetteQuiesceView<'a, S> {
+    slots: &'a [Slot<S>],
+    h2d_restoring: &'a Option<H2dRestoring<S>>,
+    disk_promoting: &'a [DiskPromoting],
+    disk_wait_queue: &'a VecDeque<DiskPromoting>,
+    coalesce_waiting: &'a [CoalesceWaiting],
+}
+
+fn has_in_flight_cassette_blockers<S>(view: &CassetteQuiesceView<'_, S>) -> bool {
+    !view.slots.is_empty()
+        || view.h2d_restoring.is_some()
+        || !view.disk_promoting.is_empty()
+        || !view.disk_wait_queue.is_empty()
+        || !view.coalesce_waiting.is_empty()
+}
+
+fn maybe_run_pending_cassette<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    shared: &Shared,
+    pending_cassette: &mut Option<PendingCassette>,
+    view: &CassetteQuiesceView<'_, E::Session>,
+) {
+    if pending_cassette.is_some()
+        && !has_in_flight_cassette_blockers(view)
+        && let Some(pending) = pending_cassette.take()
+    {
+        run_cassette_and_reply(executor, pool, shared, pending);
+    }
+}
+
+fn run_cassette_and_reply<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    shared: &Shared,
+    pending: PendingCassette,
+) {
+    let PendingCassette {
+        op,
+        on_invalidate,
+        reply,
+    } = pending;
+    if shared.state() == EngineState::NativeFailed || shared.stop.load(Ordering::SeqCst) {
+        let _ = reply.send(crate::family::step::cassette::CassetteApplyOutcome {
+            result: Err(EngError::BadRequest(
+                "engine unavailable for cassette switch".into(),
+            )),
+            invalidated: false,
+            active_after: false,
+            generation_after: 0,
+        });
+        return;
+    }
+    let mut outcome = executor.apply_cassette(&op);
+    if outcome.invalidated {
+        pool.free.truncate(1);
+        if let Some(entry) = pool.free.first_mut()
+            && let Err(reset_err) = executor.reset(&mut entry.session)
+            && outcome.result.is_ok()
+        {
+            outcome.result = Err(reset_err);
+        }
+        sync_prefix_catalog(shared, executor);
+        if let Some(cb) = on_invalidate {
+            cb();
+        }
+    }
+    let _ = reply.send(outcome);
+}
 
 struct Slot<S> {
     slot_id: u64,
@@ -1404,6 +1481,7 @@ fn work_loop<E: ExecutorOps>(
     let mut promoted_ready: VecDeque<DiskPromoting> = VecDeque::new();
     let mut score_waiting: VecDeque<ScoreWaiter> = VecDeque::new();
     let mut h2d_restoring: Option<H2dRestoring<E::Session>> = None;
+    let mut pending_cassette: Option<PendingCassette> = None;
     // The cold slot that is dealt the first piece of the tick; it moves on every tick that has a
     // cold slot, so slots take turns when the budget buys fewer pieces than there are slots.
     let mut turn = 0usize;
@@ -1426,11 +1504,28 @@ fn work_loop<E: ExecutorOps>(
         }
         // Sweep cancelled score waiters every tick even while decode slots are active.
         sweep_cancelled_scores(&mut score_waiting, shared);
+        maybe_run_pending_cassette(
+            executor,
+            &mut pool,
+            shared,
+            &mut pending_cassette,
+            &CassetteQuiesceView {
+                slots: &slots,
+                h2d_restoring: &h2d_restoring,
+                disk_promoting: &disk_promoting,
+                disk_wait_queue: &disk_wait_queue,
+                coalesce_waiting: &coalesce_waiting,
+            },
+        );
         // A score needs the whole engine: run it only when no decode slot or async restore is
         // live, then hand the session back to the pool. A score that arrived while decoders were
         // active waits here instead of being refused.
         let mut allow_decode_turn = false;
-        if slots.is_empty() && h2d_restoring.is_none() && !score_waiting.is_empty() {
+        if pending_cassette.is_none()
+            && slots.is_empty()
+            && h2d_restoring.is_none()
+            && !score_waiting.is_empty()
+        {
             let Some(more_scores) =
                 drain_ready_scores(executor, &mut pool, &mut score_waiting, jobs, shared)
             else {
@@ -1471,6 +1566,7 @@ fn work_loop<E: ExecutorOps>(
             promoted_ready: &mut promoted_ready,
             score_waiting: &mut score_waiting,
             h2d_restoring: &mut h2d_restoring,
+            pending_cassette: &mut pending_cassette,
             next_slot_id: &mut next_slot_id,
             tick_admit_wall: &mut tick_admit_wall,
             allow_decode_turn: &mut allow_decode_turn,
@@ -1607,6 +1703,18 @@ fn work_loop<E: ExecutorOps>(
         promoted_ready: &mut promoted_ready,
     };
     drain_shutdown_queues(executor, shared, &mut queues, &mut score_waiting);
+    if let Some(pending) = pending_cassette.take() {
+        let _ = pending
+            .reply
+            .send(crate::family::step::cassette::CassetteApplyOutcome {
+                result: Err(EngError::BadRequest(
+                    "engine stopped before cassette switch ran".into(),
+                )),
+                invalidated: false,
+                active_after: false,
+                generation_after: 0,
+            });
+    }
     if let Some(line) = shared.slo.prefix_calibration_line() {
         eprintln!("{line}");
     }
@@ -2877,6 +2985,7 @@ struct AdmissionQueues<'a, S> {
     coalesce_waiting: &'a [CoalesceWaiting],
     score_waiting: &'a VecDeque<ScoreWaiter>,
     h2d_restoring: &'a Option<H2dRestoring<S>>,
+    pending_cassette: &'a mut Option<PendingCassette>,
     active_total: usize,
     defer_decode_for_score: bool,
     capacity_dirty: &'a mut bool,
@@ -2889,6 +2998,12 @@ fn select_next_admission_item<E: ExecutorOps>(
     queues: &mut AdmissionQueues<'_, E::Session>,
     shared: &Shared,
 ) -> DequeueOutcome {
+    if queues.pending_cassette.is_some() {
+        if queues.slots.is_empty() {
+            std::thread::sleep(ASYNC_RESTORE_IDLE_POLL);
+        }
+        return DequeueOutcome::Break;
+    }
     if !queues.defer_decode_for_score
         && queues.h2d_restoring.is_none()
         && !queues.promoted_ready.is_empty()
@@ -3046,6 +3161,32 @@ fn poll_idle_or_next_message<E: ExecutorOps>(
     let (job, ticket, reserve) = match message {
         Message::Job(job, ticket, reserve) => (job, ticket, reserve),
         Message::ReconcileSlo => return DequeueOutcome::Break,
+        Message::Cassette {
+            op,
+            on_invalidate,
+            reply,
+        } => {
+            let view = CassetteQuiesceView {
+                slots: queues.slots,
+                h2d_restoring: queues.h2d_restoring,
+                disk_promoting: queues.disk_promoting,
+                disk_wait_queue: queues.disk_wait_queue,
+                coalesce_waiting: queues.coalesce_waiting,
+            };
+            let pending = PendingCassette {
+                op,
+                on_invalidate,
+                reply,
+            };
+            if !has_in_flight_cassette_blockers(&view) {
+                run_cassette_and_reply(executor, pool, shared, pending);
+                return DequeueOutcome::Continue;
+            }
+            // `select_next_admission_item` pauses dequeuing while `pending_cassette.is_some()`,
+            // so concurrent cassette switches wait in FIFO order in the channel.
+            *queues.pending_cassette = Some(pending);
+            return DequeueOutcome::Break;
+        }
         Message::Stop => {
             shared.stop.store(true, Ordering::SeqCst);
             return DequeueOutcome::Break;
@@ -3992,6 +4133,7 @@ struct AdmissionLoopState<'a, S> {
     promoted_ready: &'a mut VecDeque<DiskPromoting>,
     score_waiting: &'a mut VecDeque<ScoreWaiter>,
     h2d_restoring: &'a mut Option<H2dRestoring<S>>,
+    pending_cassette: &'a mut Option<PendingCassette>,
     next_slot_id: &'a mut u64,
     tick_admit_wall: &'a mut Duration,
     allow_decode_turn: &'a mut bool,
@@ -4027,6 +4169,7 @@ fn run_admission_loop<E: ExecutorOps>(
             coalesce_waiting: state.coalesce_waiting,
             score_waiting: state.score_waiting,
             h2d_restoring: state.h2d_restoring,
+            pending_cassette: state.pending_cassette,
             active_total,
             defer_decode_for_score,
             capacity_dirty: state.capacity_dirty,

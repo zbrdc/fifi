@@ -1452,6 +1452,10 @@ mod cuda {
             self.ns.borrow_mut().set_tenant_scope(scope);
         }
 
+        pub(crate) fn set_cassette_generation(&self, generation: u64) {
+            self.ns.borrow_mut().set_cassette_generation(generation);
+        }
+
         pub(crate) fn new_part(
             &self,
             ctx: &CudaContext,

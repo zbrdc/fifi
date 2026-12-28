@@ -62,6 +62,9 @@ pub(crate) struct EngineEntry {
     /// Bounded exact deterministic chat response cache for this engine entry. The replacement of
     /// the entry drops the cache, so engine restarts never reuse stale responses.
     pub(crate) chat_cache: std::sync::Arc<super::chat_cache::ChatResponseCache>,
+    /// Per-engine runtime MoE cassette registry (single owner for this engine's overlays).
+    pub(crate) cassettes:
+        std::sync::Arc<std::sync::Mutex<crate::family::step::cassette::CassetteRegistry>>,
     /// The sampling defaults of this engine: the `temperature`, `top_p`, `top_k` and
     /// `repetition_penalty` that its `model_dir/generation_config.json` sets, with the contract
     /// default for an absent file or key. The chat handler applies them to every field that a
@@ -171,6 +174,8 @@ pub(crate) struct AppState {
     nvml: std::sync::OnceLock<Arc<crate::capability::nvml::NvmlSampler>>,
     /// Opt-in single-GPU dynamic model residency manager (`residency` config block).
     residency: Option<Arc<super::residency::ResidencyManager>>,
+    /// Opt-in runtime MoE cassette control API (`FIFI_CASSETTES=1`, default off).
+    cassettes_enabled: bool,
     /// The spell-check requests served at once. See `SPELL_CHECK_SLOTS`.
     spell_check_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -271,6 +276,7 @@ impl AppState {
             serving_counters: Arc::new(crate::capability::nvml::ServingTokenCounters::new()),
             nvml: std::sync::OnceLock::new(),
             residency: None,
+            cassettes_enabled: super::cassettes::cassettes_enabled_from_env(),
             spell_check_slots: Arc::new(tokio::sync::Semaphore::new(SPELL_CHECK_SLOTS)),
         }
     }
@@ -285,6 +291,16 @@ impl AppState {
 
     pub(crate) fn residency(&self) -> Option<&Arc<super::residency::ResidencyManager>> {
         self.residency.as_ref()
+    }
+
+    pub(crate) fn cassettes_enabled(&self) -> bool {
+        self.cassettes_enabled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cassettes_enabled(mut self, on: bool) -> Self {
+        self.cassettes_enabled = on;
+        self
     }
 
     /// A permit for one spell-check request, or `None` with every slot taken. The permit is held
