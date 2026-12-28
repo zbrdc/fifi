@@ -1800,6 +1800,58 @@ struct SpillBlockEntry<'a> {
     fixed_digest: [u8; 32],
 }
 
+/// Reconciles a layout's [`KvPageAlignedBlockPlan`] against an opened byte-stride [`NvmeSpillFile`].
+///
+/// Keeps [`NvmeSpillFile`] free of KV-specific types while verifying that logical payload size and
+/// direct-I/O slot stride agree with the block representation plan.
+#[cfg(unix)]
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+pub(crate) fn reconcile_nvme_spill_page_plan(
+    layout: &BlockPlaneLayout,
+    spill: &NvmeSpillFile,
+) -> Result<KvPageAlignedBlockPlan, EngError> {
+    let report = spill.direct_io_report();
+    let page_bytes_u64 = if report.active {
+        report.alignment.stride_align_bytes().ok_or_else(|| {
+            EngError::MemoryPlan(
+                "dormant_stage: active direct-I/O stride alignment overflow".into(),
+            )
+        })?
+    } else {
+        report
+            .alignment
+            .fs_block_size_bytes
+            .max(crate::family::expert_bank::host_tier::SECTOR)
+    };
+    let page_bytes = usize::try_from(page_bytes_u64).map_err(|_| {
+        EngError::MemoryPlan(format!(
+            "dormant_stage: storage page alignment {page_bytes_u64} exceeds usize"
+        ))
+    })?;
+    let plan = layout.page_alignment_plan(page_bytes)?;
+    let expected_payload = layout.block_payload_bytes(layout.block_tokens())?;
+    if plan.payload_bytes != expected_payload {
+        return Err(EngError::MemoryPlan(format!(
+            "dormant_stage: page alignment plan payload ({}) != layout payload ({expected_payload})",
+            plan.payload_bytes
+        )));
+    }
+    if plan.payload_bytes != spill.slot_stride_bytes {
+        return Err(EngError::MemoryPlan(format!(
+            "dormant_stage: page alignment plan payload ({}) != NVMe spill slot_stride_bytes ({})",
+            plan.payload_bytes, spill.slot_stride_bytes
+        )));
+    }
+    if report.active && plan.disk_extent_bytes != spill.aligned_slot_stride_bytes() {
+        return Err(EngError::MemoryPlan(format!(
+            "dormant_stage: page alignment plan disk_extent_bytes ({}) != NVMe spill aligned_slot_stride_bytes ({})",
+            plan.disk_extent_bytes,
+            spill.aligned_slot_stride_bytes()
+        )));
+    }
+    Ok(plan)
+}
+
 #[cfg(unix)]
 impl NvmeSpillFile {
     /// Validates `dir` with `storage_guard::require_local`, creates an unbounded `.slab` file
@@ -3577,6 +3629,10 @@ impl DormantRecallStage {
         #[cfg(not(unix))]
         if storage.nvme_dir.is_some() {
             return Err(bad_request("NVMe spill backing requires Unix FileExt"));
+        }
+        #[cfg(unix)]
+        if let Some(spill) = nvme_spill.as_ref() {
+            let _ = reconcile_nvme_spill_page_plan(&layout, spill)?;
         }
         let initial_bytes = slot_stride_bytes.max(1);
         let pinned = ctx.pinned_buf(initial_bytes)?;
@@ -6555,6 +6611,123 @@ mod tests {
                 assert_eq!(got_payload.kv_rows, payload);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_page_alignment_reconciles_plan_and_shared_disk_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill_root = dir.path().join("spill-reconcile");
+        let dual_row = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        let single_row = KvRowShape {
+            heads_kv: 1,
+            head_dim: 128,
+        };
+
+        // Case 1: bt=64 combined Int8G32 (69,632 B = exact 17 x 4 KiB pages).
+        let layout_64 = BlockPlaneLayout::symmetric(KvFormat::INT8_G32, dual_row, 512, 64).unwrap();
+        let payload_64 = layout_64.block_payload_bytes(64).unwrap();
+        assert_eq!(payload_64, 69_632);
+        let budget_64 = SharedDiskBudget::partition(1024 * 1024, None, false);
+        let mut spill_64 = NvmeSpillFile::open_with_budget(
+            &spill_root,
+            21,
+            payload_64,
+            None,
+            Some(Arc::clone(&budget_64)),
+            DirectIoRequest::OptIn,
+        )
+        .unwrap();
+        let plan_64 = reconcile_nvme_spill_page_plan(&layout_64, &spill_64).unwrap();
+        assert_eq!(plan_64.payload_bytes, 69_632);
+        if spill_64.direct_io_report().alignment.fs_block_size_bytes == 4_096
+            && (!spill_64.direct_io_report().active
+                || spill_64.direct_io_report().alignment.stride_align_bytes() == Some(4_096))
+        {
+            assert_eq!(plan_64.disk_extent_bytes, 69_632);
+            assert_eq!(plan_64.padding_bytes, 0);
+            assert!(plan_64.is_page_exact());
+            assert_eq!(plan_64.storage_pages, 17);
+        }
+        let buf_64 = vec![0x64_u8; payload_64];
+        let dig_64: [u8; 32] = Sha256::digest(&buf_64).into();
+        spill_64
+            .write_block(0, [0x64; 32], 64, &buf_64, &dig_64)
+            .unwrap();
+        assert_eq!(
+            budget_64.snapshot().honeycomb_used_bytes,
+            spill_64.aligned_slot_stride_bytes() as u64
+        );
+
+        // Case 2: bt=16 single-plane F16 (4,096 B = exact 1 x 4 KiB page).
+        let layout_s16 =
+            BlockPlaneLayout::single_plane(KvFormat::F16, single_row, 256, 16).unwrap();
+        let payload_s16 = layout_s16.block_payload_bytes(16).unwrap();
+        assert_eq!(payload_s16, 4_096);
+        let budget_s16 = SharedDiskBudget::partition(1024 * 1024, None, false);
+        let mut spill_s16 = NvmeSpillFile::open_with_budget(
+            &spill_root,
+            22,
+            payload_s16,
+            None,
+            Some(Arc::clone(&budget_s16)),
+            DirectIoRequest::OptIn,
+        )
+        .unwrap();
+        let plan_s16 = reconcile_nvme_spill_page_plan(&layout_s16, &spill_s16).unwrap();
+        assert_eq!(plan_s16.payload_bytes, 4_096);
+        if spill_s16.direct_io_report().alignment.fs_block_size_bytes == 4_096
+            && (!spill_s16.direct_io_report().active
+                || spill_s16.direct_io_report().alignment.stride_align_bytes() == Some(4_096))
+        {
+            assert_eq!(plan_s16.disk_extent_bytes, 4_096);
+            assert_eq!(plan_s16.padding_bytes, 0);
+            assert!(plan_s16.is_page_exact());
+            assert_eq!(plan_s16.storage_pages, 1);
+        }
+        let buf_s16 = vec![0x16_u8; payload_s16];
+        let dig_s16: [u8; 32] = Sha256::digest(&buf_s16).into();
+        spill_s16
+            .write_block(0, [0x16; 32], 16, &buf_s16, &dig_s16)
+            .unwrap();
+        assert_eq!(
+            budget_s16.snapshot().honeycomb_used_bytes,
+            spill_s16.aligned_slot_stride_bytes() as u64
+        );
+
+        // Case 3: bt=16 combined Int8G32 (17,408 B -> 20,480 B / 5 pages, 3,072 B pad at 4 KiB)
+        // plus mismatched layout refusal.
+        let layout_16 = BlockPlaneLayout::symmetric(KvFormat::INT8_G32, dual_row, 512, 16).unwrap();
+        let payload_16 = layout_16.block_payload_bytes(16).unwrap();
+        assert_eq!(payload_16, 17_408);
+        let spill_16 = NvmeSpillFile::open_with_budget(
+            &spill_root,
+            23,
+            payload_16,
+            None,
+            None,
+            DirectIoRequest::OptIn,
+        )
+        .unwrap();
+        let plan_16 = reconcile_nvme_spill_page_plan(&layout_16, &spill_16).unwrap();
+        assert_eq!(plan_16.payload_bytes, 17_408);
+        if spill_16.direct_io_report().alignment.fs_block_size_bytes == 4_096
+            && (!spill_16.direct_io_report().active
+                || spill_16.direct_io_report().alignment.stride_align_bytes() == Some(4_096))
+        {
+            assert_eq!(plan_16.disk_extent_bytes, 20_480);
+            assert_eq!(plan_16.padding_bytes, 3_072);
+            assert!(!plan_16.is_page_exact());
+            assert_eq!(plan_16.storage_pages, 5);
+        }
+        let layout_32 = BlockPlaneLayout::symmetric(KvFormat::INT8_G32, dual_row, 512, 32).unwrap();
+        assert!(matches!(
+            reconcile_nvme_spill_page_plan(&layout_32, &spill_16),
+            Err(EngError::MemoryPlan(_))
+        ));
     }
 
     #[cfg(unix)]

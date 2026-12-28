@@ -8815,7 +8815,7 @@ fn bounded_hot_geometry_ok(spec: &StepPlanSpec, q8_kv: bool, block_tokens: usize
         && spec.global_attend_slots() > 0
         && (1..=64).contains(&spec.heads_kv)
         && block_tokens > 0
-        && block_tokens.is_multiple_of(64)
+        && (block_tokens.is_multiple_of(64) || 64usize.is_multiple_of(block_tokens))
         && spec.kv_transform.is_none()
         && !spec.has_sinks
         && !spec.has_sliding_windows()
@@ -8877,6 +8877,11 @@ fn bounded_page_cells_for(
     hot_pool_blocks: usize,
     bt: usize,
 ) -> Result<usize, EngError> {
+    if bt == 0 || !(bt.is_multiple_of(64) || 64usize.is_multiple_of(bt)) {
+        return Err(bad_request(format!(
+            "bounded_page_cells_for requires block_tokens dividing or multiplying 64 (got {bt})"
+        )));
+    }
     let max_page_blocks = scale_blocks_for_block_tokens(BOUNDED_MAX_PAGE_BLOCKS, bt);
     let default_page_blocks = scale_blocks_for_block_tokens(BOUNDED_DEFAULT_PAGE_BLOCKS, bt);
     let max_logical = PAGED_SPLITS
@@ -8888,9 +8893,14 @@ fn bounded_page_cells_for(
             "dormant_exec: logical context {logical_rows} exceeds bounded exact paged ceiling {max_logical}"
         )));
     }
-    let min_page_blocks = logical_rows.div_ceil(PAGED_SPLITS * bt).max(1);
+    let tile_blocks = 64usize.div_ceil(bt);
+    let min_page_blocks = logical_rows.div_ceil(PAGED_SPLITS * bt).max(tile_blocks);
     let default_blocks = default_page_blocks.min(hot_pool_blocks.max(1));
-    let page_blocks = min_page_blocks.max(default_blocks).min(max_page_blocks);
+    let page_blocks = min_page_blocks
+        .max(default_blocks)
+        .div_ceil(tile_blocks)
+        .saturating_mul(tile_blocks)
+        .min(max_page_blocks);
     Ok(page_blocks * bt)
 }
 
@@ -8931,6 +8941,10 @@ fn dormant_cold_tier_capacities(
     Ok((effective_ram_cold_bytes, nvme_usable_bytes))
 }
 
+fn cow_backed_block_tokens_ok(gpu_cow_on: bool, bt: usize) -> bool {
+    gpu_cow_on && bt == KV8_BT_BLOCK_TOKENS
+}
+
 /// Plans physical GPU, host RAM, pinned staging, and local NVMe requirements for active dormant
 /// recall at `logical_rows`, failing closed when any tier cannot cover its commitment.
 pub(crate) fn plan_dormant_physical_backing(
@@ -8967,7 +8981,8 @@ pub(crate) fn plan_dormant_physical_backing(
         crate::family::session_park::gpu_cow_wanted_with_default(false).unwrap_or(false);
     let use_bounded = cfg.compact_vram
         && cfg.peer.is_none()
-        && (sessions <= 1 || (cfg.mode == DormantMode::Exact && gpu_cow_on))
+        && (sessions <= 1
+            || (cfg.mode == DormantMode::Exact && cow_backed_block_tokens_ok(gpu_cow_on, bt)))
         && bounded_hot_geometry_ok(spec, q8_kv, bt)
         && sparse_bounded_geometry_ok(spec, cfg, logical_rows)
         && hot_pool_blocks < logical_blocks;
@@ -16058,8 +16073,601 @@ mod tests {
             assert!(d.sink_blocks + d.recent_blocks < low);
             assert!(low <= d.hot_blocks);
             let page_cells = bounded_page_cells_for(4_096, d.hot_blocks, bt).unwrap();
+            assert!(page_cells >= 64);
+            assert!(page_cells.is_multiple_of(64));
             assert!(page_cells.is_multiple_of(bt));
             assert!(page_cells >= 4_096 / PAGED_SPLITS);
+            assert_eq!(
+                scale_blocks_for_block_tokens(BOUNDED_DEFAULT_PAGE_BLOCKS, bt) * bt,
+                4_096,
+                "bt={bt} default page tokens"
+            );
+            for hot_pool_blocks in [1usize, 10, d.hot_blocks] {
+                let pc = bounded_page_cells_for(4_096, hot_pool_blocks, bt).unwrap();
+                assert!(pc >= 64, "bt={bt} hot={hot_pool_blocks} pc={pc}");
+                assert!(
+                    pc.is_multiple_of(64),
+                    "bt={bt} hot={hot_pool_blocks} pc={pc}"
+                );
+                assert!(
+                    pc.is_multiple_of(bt),
+                    "bt={bt} hot={hot_pool_blocks} pc={pc}"
+                );
+                assert!(pc >= 4_096 / PAGED_SPLITS);
+            }
+        }
+        assert!(bounded_page_cells_for(4_096, 8, 0).is_err());
+        assert!(bounded_page_cells_for(4_096, 8, 48).is_err());
+
+        // high_watermark_blocks = 6 clamping check (max_prot = 2, sink = 1, recent = 1, low = 4).
+        let high_min = 6usize;
+        let max_prot = (high_min * 3 / 4).saturating_sub(2).max(2);
+        let d128 = resolve_default_block_counts(128);
+        let sink_c = d128.sink_blocks.min(max_prot / 2).max(1);
+        let recent_c = d128.recent_blocks.min(max_prot - sink_c).max(1);
+        let low_c = (high_min * 3 / 4).max(sink_c + recent_c + 1).min(high_min);
+        assert_eq!((max_prot, sink_c, recent_c, low_c), (2, 1, 1, 4));
+
+        let spec = StepPlanSpec::from_parts(
+            "minicpm5_moe",
+            [0, 0, 0, 4],
+            [32, 2, 128],
+            true,
+            (128, [0; 4], 10_000.0, 1.0, 4_096),
+        )
+        .with_kv_pair(crate::family::kv_format::KvPlanePair::INT8_G32);
+        for bt in [16usize, 32, 64, 128, 256] {
+            assert!(bounded_hot_geometry_ok(&spec, true, bt), "bt={bt}");
+        }
+        for bt in [0usize, 24, 48] {
+            assert!(!bounded_hot_geometry_ok(&spec, true, bt), "bt={bt}");
+        }
+        assert!(cow_backed_block_tokens_ok(true, 128));
+        assert!(!cow_backed_block_tokens_ok(true, 64));
+        assert!(!cow_backed_block_tokens_ok(false, 128));
+    }
+
+    fn make_sub64_test_proj(hq: usize, hkv: usize, hd: usize, p0: usize, n: usize) -> Vec<f32> {
+        let ld = (hq + 2 * hkv) * hd;
+        let mut proj = vec![0.0f32; n * ld];
+        for row in 0..n {
+            let pos = p0 + row;
+            let base = row * ld;
+            for h in 0..hq {
+                for d in 0..hd {
+                    let s = if (d + pos + h).is_multiple_of(3) {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    proj[base + h * hd + d] = s * (0.16 + 0.01 * ((d % 7) as f32));
+                }
+            }
+            for kvh in 0..hkv {
+                let k_off = base + hq * hd + kvh * hd;
+                let v_off = k_off + hkv * hd;
+                for d in 0..hd {
+                    let angle = ((pos * 7 + kvh * 13 + d * 3) % 29) as f32 * 0.11;
+                    proj[k_off + d] = 0.75 * angle.cos();
+                    proj[v_off + d] = 0.55 * angle.sin() + if pos == 91 { 0.35 } else { 0.0 };
+                }
+            }
+        }
+        proj
+    }
+
+    fn read_sub64_f32(stream: &DeviceStream, buf: &DeviceBuffer, len: usize) -> Vec<f32> {
+        let mut raw = vec![0u8; len * 4];
+        buf.read_at(stream, 0, &mut raw).expect("read f32");
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
+
+    fn sub64_q8_cfg<'a>(
+        k_rows: &'a DeviceBuffer,
+        v_rows: &'a DeviceBuffer,
+        rows: usize,
+        hkv: usize,
+        hd: usize,
+        exec: &'a StepDormantExecutor,
+    ) -> Q8Attend<'a, Cuda> {
+        let sc = plane_scales_offset(rows, hkv, hd);
+        Q8Attend {
+            k_rows,
+            v_rows,
+            k_format: KvFormat::INT8_G32,
+            v_format: KvFormat::INT8_G32,
+            k_hi_offset: 0,
+            scales_offset: sc,
+            k_sink_offset: 0,
+            v_hi_offset: 0,
+            v_scales_offset: sc,
+            v_sink_offset: 0,
+            kv_transform: KvTransformMeta::NONE,
+            dormant: Some((exec, 0)),
+            cow: None,
+        }
+    }
+
+    fn plan_sub64_bounded(
+        hq: usize,
+        hkv: usize,
+        hd: usize,
+        cap: usize,
+        max_chunk: usize,
+        cfg: &DormantExecConfig,
+    ) -> (DormantPhysicalPlan, usize) {
+        use crate::family::kv_format::KvPlanePair;
+        let bt = cfg.block_tokens;
+        let spec = StepPlanSpec::from_parts(
+            "sensenova",
+            [0, 0, 0, 1],
+            [hq, hkv, hd],
+            false,
+            (hd, [0; 4], 10_000.0, 1.0, cap),
+        )
+        .with_kv_pair(KvPlanePair::INT8_G32);
+        let dp = plan_dormant_physical_backing(
+            &spec,
+            cfg,
+            true,
+            cap,
+            1,
+            DormantPhysicalInputs {
+                host_avail_bytes: Some(256 * 1024 * 1024),
+                nvme_fs_free_bytes: None,
+                prefill_chunk_rows: max_chunk,
+            },
+        )
+        .expect("physical plan");
+        let hot_rows = match dp.backing {
+            DormantGpuBackingMode::BoundedHotPool {
+                hot_pool_rows,
+                page_cells,
+                ..
+            } => {
+                assert!(page_cells >= 64, "bt={bt} page_cells={page_cells}");
+                assert!(
+                    page_cells.is_multiple_of(64),
+                    "bt={bt} page_cells={page_cells}"
+                );
+                assert!(
+                    page_cells.is_multiple_of(bt),
+                    "bt={bt} page_cells={page_cells}"
+                );
+                hot_pool_rows
+            }
+            other => panic!("bt={bt} expected BoundedHotPool, got {other:?}"),
+        };
+        (dp, hot_rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_sub64_exact_case(
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        status_buf: &DeviceBuffer,
+        bt: usize,
+        cap: usize,
+        total_tokens: usize,
+        high: usize,
+        low: usize,
+        tag: u8,
+    ) {
+        let (ctx, stream) = (io.ctx, io.stream);
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let ld = (hq + 2 * hkv) * hd;
+        let (max_chunk, decode_steps) = (64usize, 4usize);
+        let to_bytes =
+            |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let cfg_b = DormantExecConfig {
+            mode: DormantMode::Exact,
+            block_tokens: bt,
+            sink_blocks: 1,
+            recent_blocks: 2,
+            low_watermark_blocks: low,
+            high_watermark_blocks: high,
+            compact_vram: true,
+            park_budget_bytes: 64 * 1024 * 1024,
+            ..DormantExecConfig::for_test()
+        };
+        let (dp, hot_rows) = plan_sub64_bounded(hq, hkv, hd, cap, max_chunk, &cfg_b);
+        let cfg_d = DormantExecConfig {
+            compact_vram: false,
+            ..cfg_b.clone()
+        };
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [tag; 32],
+            tokenizer_digest: [0x22; 32],
+            adapter_digest: [0x33; 32],
+            rope_and_layout_digest: [0x44; 32],
+            tenant_scope: [0; 32],
+        });
+        let exec_b = StepDormantExecutor::new_with_peer_pool_and_plan(
+            ctx,
+            1,
+            hq,
+            hkv,
+            hd,
+            cap,
+            0,
+            cfg_b,
+            ns,
+            None,
+            Some(dp),
+        )
+        .expect("bounded exact exec");
+        let exec_d =
+            StepDormantExecutor::new_with_peer_pool(ctx, 1, hq, hkv, hd, cap, 0, cfg_d, ns, None)
+                .expect("dense exact exec");
+        let atoms: Vec<SequenceAtom> = (0..(total_tokens + decode_steps) as u32)
+            .map(|t| SequenceAtom::TokenId(7000 + t))
+            .collect();
+        exec_b.write_chain_atoms(0, &atoms).expect("atoms");
+
+        let (pb_b, pb_d) = (
+            plane_bytes(hot_rows, hkv, hd, true),
+            plane_bytes(cap, hkv, hd, true),
+        );
+        let k_b = ctx.allocate(pb_b).expect("kb");
+        let v_b = ctx.allocate(pb_b).expect("vb");
+        let k_d = ctx.allocate(pb_d).expect("kd");
+        let v_d = ctx.allocate(pb_d).expect("vd");
+        k_b.zero_at(stream, 0, pb_b).expect("zkb");
+        v_b.zero_at(stream, 0, pb_b).expect("zvb");
+        k_d.zero_at(stream, 0, pb_d).expect("zkd");
+        v_d.zero_at(stream, 0, pb_d).expect("zvd");
+
+        let k_rows = ctx.allocate(max_chunk * hkv * hd * 4).expect("k_rows");
+        let v_rows = ctx.allocate(max_chunk * hkv * hd * 4).expect("v_rows");
+        let query = ctx.allocate(max_chunk * hq * hd * 4).expect("query");
+        let out_b = ctx.allocate(max_chunk * hq * hd * 4).expect("out_b");
+        let out_d = ctx.allocate(max_chunk * hq * hd * 4).expect("out_d");
+        let part_bytes = attn_q8_part_bytes_for(max_chunk, hq, hd, PAGED_SPLITS)
+            .expect("q8 part")
+            .max(CPF_ATTN_PART_CAP);
+        let part = ctx.allocate(part_bytes).expect("part");
+        let cache_b = Cache {
+            slot: 0,
+            k: &k_b,
+            v: &v_b,
+            rows: hot_rows,
+            window: None,
+            ring: 0,
+        };
+        let cache_d = Cache {
+            slot: 0,
+            k: &k_d,
+            v: &v_d,
+            rows: cap,
+            window: None,
+            ring: 0,
+        };
+        let q8_b = sub64_q8_cfg(&k_rows, &v_rows, hot_rows, hkv, hd, &exec_b);
+        let q8_d = sub64_q8_cfg(&k_rows, &v_rows, cap, hkv, hd, &exec_d);
+
+        let mut p0 = 0usize;
+        while p0 < total_tokens {
+            let n = (total_tokens - p0).min(max_chunk);
+            let proj = ctx
+                .upload(&to_bytes(&make_sub64_test_proj(hq, hkv, hd, p0, n)))
+                .expect("proj");
+            exec_b
+                .rotary_chunk_bounded(
+                    io,
+                    dims,
+                    cache_b,
+                    q8_b,
+                    ld,
+                    n,
+                    p0,
+                    false,
+                    proj.range(0, n * ld * 4).expect("pr"),
+                    None,
+                    None,
+                    query.range(0, n * hq * hd * 4).expect("qr"),
+                    &part,
+                    out_b.range(0, n * hq * hd * 4).expect("ob"),
+                    82,
+                )
+                .expect("bounded prefill");
+            exec_b.note_prefill_chunk(p0, n);
+            {
+                use crate::family::step::rows::Device as _;
+                Cuda::rotary_attend(
+                    io,
+                    dims,
+                    cache_d,
+                    Some(q8_d),
+                    ld,
+                    n,
+                    attend::At::Chunk { p0, sm_count: 82 },
+                    false,
+                    proj.range(0, n * ld * 4).expect("prd"),
+                    None,
+                    None,
+                    None,
+                    query.range(0, n * hq * hd * 4).expect("qrd"),
+                    &part,
+                    out_d.range(0, n * hq * hd * 4).expect("od"),
+                )
+                .expect("dense prefill");
+            }
+            exec_d.note_prefill_chunk(p0, n);
+            if p0 + n == total_tokens {
+                stream.synchronize().expect("sync tail");
+                let gb = read_sub64_f32(stream, &out_b, n * hq * hd);
+                let gd = read_sub64_f32(stream, &out_d, n * hq * hd);
+                for (i, (&vb, &vd)) in gb.iter().zip(gd.iter()).enumerate() {
+                    assert!(vb.is_finite(), "bt={bt} non-finite tail at {i}");
+                    let diff = (vb - vd).abs();
+                    assert!(diff <= 3e-3, "bt={bt} tail diff={diff} at {i}");
+                }
+            }
+            p0 += n;
+        }
+        for step in 0..decode_steps {
+            let pos = total_tokens + step;
+            let pos_buf = ctx.upload(&(pos as i32).to_le_bytes()).expect("pos");
+            let kv_len_buf = ctx
+                .upload(&((pos + 1) as i32).to_le_bytes())
+                .expect("kv_len");
+            let proj = ctx
+                .upload(&to_bytes(&make_sub64_test_proj(hq, hkv, hd, pos, 1)))
+                .expect("dec proj");
+            for (exec, cache, q8, out) in [
+                (&exec_b, cache_b, q8_b, &out_b),
+                (&exec_d, cache_d, q8_d, &out_d),
+            ] {
+                exec.rotary_row(
+                    io,
+                    dims,
+                    cache,
+                    q8,
+                    ld,
+                    1,
+                    pos,
+                    false,
+                    proj.range(0, ld * 4).expect("pr"),
+                    None,
+                    None,
+                    query.range(0, hq * hd * 4).expect("qr"),
+                    &part,
+                    out.range(0, hq * hd * 4).expect("out"),
+                    pos_buf.range(0, 4).expect("pos_r"),
+                    kv_len_buf.range(0, 4).expect("kv_r"),
+                    status_buf.range(0, 4).expect("st_r"),
+                )
+                .expect("decode row");
+                exec.note_prefill_chunk(pos, 1);
+            }
+            stream.synchronize().expect("sync dec");
+            let gb = read_sub64_f32(stream, &out_b, hq * hd);
+            let gd = read_sub64_f32(stream, &out_d, hq * hd);
+            for (i, (&vb, &vd)) in gb.iter().zip(gd.iter()).enumerate() {
+                assert!(vb.is_finite(), "bt={bt} non-finite dec step={step} at {i}");
+                let diff = (vb - vd).abs();
+                assert!(diff <= 3e-3, "bt={bt} dec step={step} diff={diff} at {i}");
+            }
+        }
+        assert!(
+            exec_b.telemetry.borrow().blocks_demoted > 0,
+            "bt={bt} exact mode must demote cold blocks"
+        );
+    }
+
+    fn verify_sub64_sparse_case(
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        status_buf: &DeviceBuffer,
+        bt: usize,
+        high: usize,
+        low: usize,
+        tag: u8,
+    ) {
+        let (ctx, stream) = (io.ctx, io.stream);
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let ld = (hq + 2 * hkv) * hd;
+        let (cap, total_tokens, max_chunk, decode_steps) = (512usize, 320usize, 64usize, 4usize);
+        let to_bytes =
+            |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let cfg_s = DormantExecConfig {
+            mode: DormantMode::Sparse,
+            block_tokens: bt,
+            sink_blocks: 1,
+            recent_blocks: 2,
+            low_watermark_blocks: low,
+            high_watermark_blocks: high,
+            top_k: 64,
+            min_top_k: 32,
+            max_top_k: 128,
+            sink: 16,
+            recent: 32,
+            adaptive_every: 2,
+            compact_vram: true,
+            park_budget_bytes: 64 * 1024 * 1024,
+            ..DormantExecConfig::for_test()
+        };
+        let (dp, hot_rows) = plan_sub64_bounded(hq, hkv, hd, cap, max_chunk, &cfg_s);
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [tag; 32],
+            tokenizer_digest: [0x22; 32],
+            adapter_digest: [0x33; 32],
+            rope_and_layout_digest: [0x44; 32],
+            tenant_scope: [0; 32],
+        });
+        let exec_s = StepDormantExecutor::new_with_peer_pool_and_plan(
+            ctx,
+            1,
+            hq,
+            hkv,
+            hd,
+            cap,
+            0,
+            cfg_s,
+            ns,
+            None,
+            Some(dp),
+        )
+        .expect("bounded sparse exec");
+        let atoms: Vec<SequenceAtom> = (0..(total_tokens + decode_steps) as u32)
+            .map(|t| SequenceAtom::TokenId(9000 + t))
+            .collect();
+        exec_s.write_chain_atoms(0, &atoms).expect("sparse atoms");
+        let pb = plane_bytes(hot_rows, hkv, hd, true);
+        let k_s = ctx.allocate(pb).expect("ks");
+        let v_s = ctx.allocate(pb).expect("vs");
+        k_s.zero_at(stream, 0, pb).expect("zks");
+        v_s.zero_at(stream, 0, pb).expect("zvs");
+        let k_rows = ctx.allocate(max_chunk * hkv * hd * 4).expect("k_rows");
+        let v_rows = ctx.allocate(max_chunk * hkv * hd * 4).expect("v_rows");
+        let query = ctx.allocate(max_chunk * hq * hd * 4).expect("query");
+        let out_s = ctx.allocate(max_chunk * hq * hd * 4).expect("out_s");
+        let part_bytes = attn_q8_part_bytes_for(max_chunk, hq, hd, PAGED_SPLITS)
+            .expect("q8 part")
+            .max(CPF_ATTN_PART_CAP);
+        let part = ctx.allocate(part_bytes).expect("part");
+        let cache_s = Cache {
+            slot: 0,
+            k: &k_s,
+            v: &v_s,
+            rows: hot_rows,
+            window: None,
+            ring: 0,
+        };
+        let q8_s = sub64_q8_cfg(&k_rows, &v_rows, hot_rows, hkv, hd, &exec_s);
+        let mut p0 = 0usize;
+        while p0 < total_tokens {
+            let n = (total_tokens - p0).min(max_chunk);
+            let proj = ctx
+                .upload(&to_bytes(&make_sub64_test_proj(hq, hkv, hd, p0, n)))
+                .expect("proj");
+            exec_s
+                .rotary_chunk_bounded(
+                    io,
+                    dims,
+                    cache_s,
+                    q8_s,
+                    ld,
+                    n,
+                    p0,
+                    false,
+                    proj.range(0, n * ld * 4).expect("pr"),
+                    None,
+                    None,
+                    query.range(0, n * hq * hd * 4).expect("qr"),
+                    &part,
+                    out_s.range(0, n * hq * hd * 4).expect("os"),
+                    82,
+                )
+                .expect("sparse prefill");
+            exec_s.note_prefill_chunk(p0, n);
+            p0 += n;
+        }
+        for step in 0..decode_steps {
+            let pos = total_tokens + step;
+            let pos_buf = ctx.upload(&(pos as i32).to_le_bytes()).expect("pos");
+            let kv_len_buf = ctx
+                .upload(&((pos + 1) as i32).to_le_bytes())
+                .expect("kv_len");
+            let proj = ctx
+                .upload(&to_bytes(&make_sub64_test_proj(hq, hkv, hd, pos, 1)))
+                .expect("dec proj");
+            exec_s
+                .rotary_row(
+                    io,
+                    dims,
+                    cache_s,
+                    q8_s,
+                    ld,
+                    1,
+                    pos,
+                    false,
+                    proj.range(0, ld * 4).expect("pr"),
+                    None,
+                    None,
+                    query.range(0, hq * hd * 4).expect("qr"),
+                    &part,
+                    out_s.range(0, hq * hd * 4).expect("os"),
+                    pos_buf.range(0, 4).expect("pos_r"),
+                    kv_len_buf.range(0, 4).expect("kv_r"),
+                    status_buf.range(0, 4).expect("st_r"),
+                )
+                .expect("sparse decode");
+            exec_s.note_prefill_chunk(pos, 1);
+            stream.synchronize().expect("sync sparse dec");
+            let out = read_sub64_f32(stream, &out_s, hq * hd);
+            assert!(
+                out.iter().all(|v| v.is_finite()),
+                "sparse bt={bt} non-finite dec step={step}"
+            );
+        }
+        assert!(
+            exec_s.telemetry.borrow().blocks_demoted > 0,
+            "sparse bt={bt} must demote cold blocks"
+        );
+    }
+
+    #[test]
+    fn bounded_sub64_block_tokens_exact_and_sparse_parity() {
+        use crate::family::project::cuda::CudaWeights;
+
+        if !crate::kernels::cuda::device_present(
+            "dormant_exec::bounded_sub64_block_tokens_exact_and_sparse_parity",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+        let empty_weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+        let dummy = ctx.allocate(4096).expect("dummy scratch");
+        let io: StepIo<'_, Cuda> = StepIo {
+            family: "sub64_bounded_test",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &empty_weights,
+            derived: None,
+            product_q8: &dummy,
+            fixup: &dummy,
+            exact: false,
+        };
+        let dims = Dims {
+            heads: 8,
+            kv_heads: 2,
+            head_dim: 256,
+            scale: (256.0f32).sqrt().recip(),
+            eps: 1e-6,
+            rot_dims: 0,
+            freq_base: 10_000.0,
+            row_splits: 1,
+        };
+        let status_buf = ctx.upload(&0i32.to_le_bytes()).expect("status");
+
+        for (bt, cap, total_tokens, high, low, tag) in [
+            (16usize, 512usize, 320usize, 8usize, 6usize, 0x31u8),
+            (32usize, 512usize, 320usize, 6usize, 5usize, 0x32u8),
+            (64usize, 1024usize, 576usize, 6usize, 5usize, 0x33u8),
+        ] {
+            verify_sub64_exact_case(
+                &io,
+                dims,
+                &status_buf,
+                bt,
+                cap,
+                total_tokens,
+                high,
+                low,
+                tag,
+            );
+        }
+        for (bt, high, low, tag) in [
+            (16usize, 8usize, 6usize, 0x41u8),
+            (32usize, 6usize, 5usize, 0x42u8),
+        ] {
+            verify_sub64_sparse_case(&io, dims, &status_buf, bt, high, low, tag);
         }
     }
 }
