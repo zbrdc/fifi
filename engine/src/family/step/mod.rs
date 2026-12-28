@@ -416,6 +416,11 @@ pub(crate) mod state_disk;
 pub(crate) mod stepper;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod tail;
+#[allow(
+    dead_code,
+    reason = "shared DFlash2 tapped speculative contract used by CUDA spec_host and Metal serving"
+)]
+pub(crate) mod tapped_spec;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")

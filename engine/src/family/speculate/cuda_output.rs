@@ -9,9 +9,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::driver::{DraftOutput, TopKRow};
+pub(crate) use super::taps::{GgufEmbedding, TargetEmbedding};
 use crate::EngError;
-use crate::family::project::Projector;
-use crate::family::project::gguf::{GgufMatrix, GgufProjector};
 use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
 use crate::kernels::cuda::resident::shortlist::{
     self, ShortlistCall, ShortlistMassCall, ShortlistRowsCall,
@@ -25,63 +24,11 @@ const F32: usize = size_of::<f32>();
 
 /// Maximum rows projected in a single `matvec_native_invariant` launch.
 const MAX_BATCH_ROWS: usize = 16;
-/// Bounded host-RAM embedding row cache capacity (`4,096 * 4096 * 4 B = 64 MiB` max, `0 B` VRAM).
-const HOST_EMBED_CACHE_ROWS: usize = 4096;
 
 /// Lazily allocated scratch/output pair for compact draft-head shortlist readbacks (`0 B` when unused).
 struct ShortlistScratch {
     scratch: DeviceBuffer,
     out: DeviceBuffer,
-}
-
-/// What a verify window needs from the target model's embedding: host rows of its own
-/// `token_embd.weight` for the rows it feeds or verifies, and — when the provider is also a
-/// draft output — that output, for the conditioning a model-conditioned drafter reads from the
-/// captured taps. The step's own embedding table stays where it is; this is the host-side read.
-pub(crate) trait TargetEmbedding {
-    fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError>;
-    /// The draft output behind this embedding, when a model-conditioned drafter shares it.
-    fn draft_output(&self) -> Option<&dyn DraftOutput> {
-        None
-    }
-}
-
-/// Rows of the target's own `token_embd.weight`, read from the GGUF through the bounded host
-/// cache (`0 B` VRAM). The provider of an arm that drafts from tokens alone, such as n-gram.
-pub(crate) struct GgufEmbedding {
-    embd: GgufMatrix,
-    projector: RefCell<GgufProjector>,
-}
-
-impl GgufEmbedding {
-    pub(crate) fn new(
-        file: &Arc<GgufWeights>,
-        vocab: usize,
-        hidden: usize,
-    ) -> Result<Self, EngError> {
-        let embd = GgufMatrix::new(file.header(), "token_embd.weight", vocab, hidden)?;
-        Ok(Self {
-            embd,
-            projector: RefCell::new(
-                GgufProjector::new(Arc::clone(file)).with_row_cache(HOST_EMBED_CACHE_ROWS),
-            ),
-        })
-    }
-    fn rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
-        self.projector.borrow_mut().rows(&self.embd, tokens)
-    }
-    fn pin_row(&self, token: u32) -> Result<(), EngError> {
-        self.projector.borrow_mut().pin_row(&self.embd, token)
-    }
-    fn cache_stats(&self) -> (u64, u64) {
-        self.projector.borrow().row_cache_stats()
-    }
-}
-
-impl TargetEmbedding for GgufEmbedding {
-    fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
-        self.rows(tokens)
-    }
 }
 
 /// Target LM-head and embedding adapter for CUDA model-conditioned drafters (DFlash2 / DSpark).

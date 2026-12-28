@@ -15,10 +15,76 @@
     )
 )]
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use super::driver::{DraftOutput, TargetConditioning};
 use crate::EngError;
+use crate::family::project::Projector;
+use crate::family::project::gguf::{GgufMatrix, GgufProjector};
+use crate::weights::GgufWeights;
+
+/// Bounded host-RAM embedding row cache capacity (`4,096 * 4096 * 4 B = 64 MiB` max, `0 B` VRAM).
+const HOST_EMBED_CACHE_ROWS: usize = 4096;
+
+/// Target embedding provider used by tapped verify backends.
+/// Returns host rows of `token_embd.weight` and optionally exposes a [`DraftOutput`].
+pub(crate) trait TargetEmbedding {
+    fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError>;
+
+    /// Returns the draft output behind this embedding, or `None` for embedding-only providers.
+    fn draft_output(&self) -> Option<&dyn DraftOutput> {
+        None
+    }
+}
+
+/// Rows of a target `token_embd.weight` read from GGUF through a bounded host cache (`0 B` VRAM).
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(dead_code, reason = "used by CUDA CudaHeadOutput and token-only arms")
+)]
+pub(crate) struct GgufEmbedding {
+    embd: GgufMatrix,
+    projector: RefCell<GgufProjector>,
+}
+
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(dead_code, reason = "used by CUDA CudaHeadOutput and token-only arms")
+)]
+impl GgufEmbedding {
+    pub(crate) fn new(
+        file: &Arc<GgufWeights>,
+        vocab: usize,
+        hidden: usize,
+    ) -> Result<Self, EngError> {
+        let embd = GgufMatrix::new(file.header(), "token_embd.weight", vocab, hidden)?;
+        Ok(Self {
+            embd,
+            projector: RefCell::new(
+                GgufProjector::new(Arc::clone(file)).with_row_cache(HOST_EMBED_CACHE_ROWS),
+            ),
+        })
+    }
+
+    pub(crate) fn rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
+        self.projector.borrow_mut().rows(&self.embd, tokens)
+    }
+
+    pub(crate) fn pin_row(&self, token: u32) -> Result<(), EngError> {
+        self.projector.borrow_mut().pin_row(&self.embd, token)
+    }
+
+    pub(crate) fn cache_stats(&self) -> (u64, u64) {
+        self.projector.borrow().row_cache_stats()
+    }
+}
+
+impl TargetEmbedding for GgufEmbedding {
+    fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
+        self.rows(tokens)
+    }
+}
 
 /// Sentinel visit index used by SenseNova-Loop DFlash2 checkpoints to request the post-final-norm
 /// hidden state after the last trunk visit.
@@ -66,12 +132,12 @@ impl TargetTapSpec {
         self.visits.len() * self.per_tap_width
     }
 
-    /// True if `visit` is requested by this tap schedule.
+    /// Reports whether this tap schedule includes `visit`.
     pub(crate) fn wants_visit(&self, visit: usize) -> bool {
         self.visits.contains(&visit)
     }
 
-    /// True if the post-final-norm sentinel tap is requested.
+    /// Reports whether this tap schedule includes the post-final-norm sentinel tap.
     pub(crate) fn wants_final_norm(&self) -> bool {
         self.visits.contains(&FINAL_NORM_TAP_SENTINEL)
     }
