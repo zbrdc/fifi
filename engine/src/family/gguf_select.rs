@@ -179,12 +179,13 @@ pub(crate) fn candidates(model: &Path) -> Result<(PathBuf, Vec<GgufFile>), EngEr
 
 /// The `general.architecture` string of one GGUF file, read from its header alone.
 fn architecture_of(path: &Path) -> Result<Option<String>, EngError> {
-    use crate::weights::{MetaValue, shared_header};
+    use crate::weights::shared_header;
     let header = shared_header(path, 256 << 20)?;
-    Ok(match header.meta("general.architecture") {
-        Some(MetaValue::String(architecture)) => Some(architecture.clone()),
-        _ => None,
-    })
+    Ok(
+        crate::family::gguf_model::read_architecture(&header, EngError::Checkpoint)
+            .ok()
+            .map(str::to_owned),
+    )
 }
 
 /// The weights files of `model` (a `.gguf` file or a directory) whose `general.architecture` is
@@ -239,10 +240,8 @@ pub(crate) fn select_by_architecture(
             });
         match header {
             Ok(header)
-                if matches!(
-                    header.meta("general.architecture"),
-                    Some(crate::weights::MetaValue::String(s)) if s == architecture
-                ) =>
+                if crate::family::gguf_model::read_architecture(&header, EngError::Checkpoint)
+                    .is_ok_and(|s| s == architecture) =>
             {
                 return Ok(file.path);
             }

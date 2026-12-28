@@ -208,9 +208,7 @@ impl FlintGgufSpec {
         header: &GgufHeader,
         read_array: &mut impl FnMut(&ArrayMeta, &mut [u8]) -> Result<(), EngError>,
     ) -> Result<Self, EngError> {
-        if header.meta("general.architecture") != Some(&MetaValue::String(ARCH.to_owned())) {
-            return Err(reject("general.architecture is not flint"));
-        }
+        crate::family::gguf_model::expect_architecture(header, ARCH, reject)?;
         if matches!(
             header.meta(&format!("{ARCH}.rope.scaling.type")),
             Some(MetaValue::String(kind)) if !kind.eq_ignore_ascii_case("none")
