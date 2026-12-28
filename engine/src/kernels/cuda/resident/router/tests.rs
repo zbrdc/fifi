@@ -875,8 +875,9 @@ fn router_sigmoid_select_ranks_by_bias_under_both_profiles() -> Result<(), EngEr
 }
 
 /// Multi-warp fast biased sigmoid selectors (32 < n_expert <= 256, MaxPer 1..=4 covering
-/// 40/4, 128/16, 160/16 MiniCPM5, and 256/16) match host top-k ranking (including ties and
-/// extreme -200.0 underflow) and weight normalization under both KernelRounded and HostRounded.
+/// 33/8 Inkling-2, 40/4, 128/16, 160/16 MiniCPM5, 256/16, and 256/32) match host top-k ranking
+/// (including ties, logit=1.0f exp(-1) precision, and extreme -200.0 underflow) and weight
+/// normalization under both KernelRounded and HostRounded (bit-exact for HostRounded).
 #[test]
 fn router_sigmoid_biased_fast_multiwarp_matches_host() -> Result<(), EngError> {
     if !testkit::device_present("router_sigmoid_biased_fast_multiwarp_matches_host") {
@@ -884,7 +885,14 @@ fn router_sigmoid_biased_fast_multiwarp_matches_host() -> Result<(), EngError> {
     }
     let ctx = CudaContext::new()?;
     let stream = ctx.stream()?;
-    for (n_expert, top_k) in [(40usize, 4usize), (128, 16), (160, 16), (256, 16)] {
+    for (n_expert, top_k) in [
+        (33usize, 8usize),
+        (40, 4),
+        (128, 16),
+        (160, 16),
+        (256, 16),
+        (256, 32),
+    ] {
         let m = 2;
         let mut logits = vec![0.0f32; m * n_expert];
         let mut bias = vec![0.0f32; n_expert];
@@ -896,6 +904,7 @@ fn router_sigmoid_biased_fast_multiwarp_matches_host() -> Result<(), EngError> {
         }
         logits[10] = 0.0;
         logits[20] = 0.0;
+        logits[11] = 1.0; // Triggers exp(-1.0) rounding divergence under approximate expf (#376).
         bias[10] = 5.0;
         bias[20] = 5.0;
         bias[11] = 4.5;
@@ -959,11 +968,11 @@ fn router_sigmoid_biased_fast_multiwarp_matches_host() -> Result<(), EngError> {
             assert_eq!(w, 0.0, "n={n_expert}: host underflow weight");
         }
         for (got, item) in weights[..top_k].iter().zip(&host_scores[..top_k]) {
-            let want = scale * item.2 / want_sum.max(floor);
-            let err = (f64::from(*got) - f64::from(want)).abs() / f64::from(want);
-            assert!(
-                err <= R1_WEIGHT,
-                "n={n_expert}: host weight {got} vs {want}"
+            let want_exact = scale * (item.2 / want_sum.max(floor));
+            assert_eq!(
+                got.to_bits(),
+                want_exact.to_bits(),
+                "n={n_expert} top_k={top_k}: host exact weight bits {got} vs {want_exact}"
             );
         }
     }

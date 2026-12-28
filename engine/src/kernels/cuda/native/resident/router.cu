@@ -434,11 +434,12 @@ __device__ __forceinline__ bool router_ranks_before(bool host_rounded, float a, 
 }
 
 /* Parallel multi-warp selector for Sigmoid+Biased with 32 < n_expert <= 256 and nwarps * top_k
- * <= 128: evaluates sigmoid+bias in 1 expert/thread (using IEEE f32 expf inside l > -89 where
- * exp(-double(l)) would otherwise overflow FLT_MAX anyway), bitonic-sorts each 32-expert warp in
- * registers, writes top_k candidates per warp via a single __syncthreads_or barrier, and extracts
- * the global top_k in warp 0 using per-lane pre-sorted MaxPer stacks and 5-step butterfly
- * reductions (1 barrier total per token, 0 SMEM merge passes). */
+ * <= 128: evaluates sigmoid+bias in 1 expert/thread (HostRounded uses host_rounded_sigmoid(l) and
+ * rank-ordered __fadd_rn summation for host f32 bit parity; KernelRounded keeps expf(-l) and
+ * warp_sum_r), bitonic-sorts each 32-expert warp in registers, writes top_k candidates per warp
+ * via a single __syncthreads_or barrier, and extracts the global top_k in warp 0 using per-lane
+ * pre-sorted MaxPer stacks and 5-step butterfly reductions (1 barrier total per token, 0 SMEM
+ * merge passes). */
 template <bool HostRounded, int MaxPer>
 __global__ void __launch_bounds__(256)
 router_select_sigmoid_biased_fast_k(const float *logits, int *ids, float *weights, float *shared_gate,
@@ -461,7 +462,7 @@ router_select_sigmoid_biased_fast_k(const float *logits, int *ids, float *weight
         const float l = lg[tid];
         bad = !isfinite(l);
         if constexpr (HostRounded) {
-            my_p = (l > -89.f) ? __fdiv_rn(1.f, __fadd_rn(1.f, expf(-l))) : 0.f;
+            my_p = host_rounded_sigmoid(l);
             my_r = __fadd_rn(my_p, bias[tid]);
             bad |= !isfinite(my_r);
         } else {
@@ -557,6 +558,7 @@ router_select_sigmoid_biased_fast_k(const float *logits, int *ids, float *weight
 
     float out_p = 0.f;
     int out_i = 0;
+    float sum = 0.f;
     for (int k = 0; k < top_k; ++k) {
         float br = cr[0];
         int bi = ci[0];
@@ -573,6 +575,9 @@ router_select_sigmoid_biased_fast_k(const float *logits, int *ids, float *weight
             }
         }
         const float win_p = __shfl_sync(0xffffffffu, cp[0], blane);
+        if constexpr (HostRounded) {
+            sum = __fadd_rn(sum, win_p);
+        }
         if (lane == k) {
             out_p = win_p;
             out_i = bi;
@@ -595,8 +600,8 @@ router_select_sigmoid_biased_fast_k(const float *logits, int *ids, float *weight
     float z = 0.f;
     if constexpr (!HostRounded) {
         z = warp_sum_r(lane < nwarps ? s_wsum[lane] : 0.f);
+        sum = warp_sum_r(lane < top_k ? out_p : 0.f);
     }
-    const float sum = warp_sum_r(lane < top_k ? out_p : 0.f);
     const float g = shared_gate != NULL ? lg[n_expert] : 0.f;
     const bool fault = any_bad || !isfinite(sum) || !isfinite(g) ||
                        (!HostRounded && (!isfinite(z) || z <= 0.f || sum <= 0.f));
@@ -617,10 +622,10 @@ router_select_sigmoid_biased_fast_k(const float *logits, int *ids, float *weight
 }
 
 /* Parallel 256-thread selector for Sigmoid+Biased with n_expert <= 256 and top_k <= 32:
- * evaluates sigmoid+bias in 1 expert/thread (using fast f32 expf inside the non-overflowing
- * domain, falling back to host_rounded_sigmoid only when -l >= 88 where expf(-l) hits +inf),
- * then sorts all 256 padded entries via intra-warp register bitonic sort + 3 inter-warp SMEM
- * stages, matching the sequential selector bit-for-bit on tie breaking. */
+ * evaluates sigmoid+bias in 1 expert/thread (HostRounded uses host_rounded_sigmoid(l) and
+ * rank-ordered __fadd_rn summation for host f32 bit parity; KernelRounded keeps expf(-l) and
+ * warp_sum_r), then sorts all 256 padded entries via intra-warp register bitonic sort + 3
+ * inter-warp SMEM stages, matching the sequential selector bit-for-bit on tie breaking. */
 template <bool HostRounded>
 __global__ void __launch_bounds__(256)
 router_select_sigmoid_biased_256_k(const float *logits, int *ids, float *weights, float *shared_gate,
@@ -640,7 +645,7 @@ router_select_sigmoid_biased_256_k(const float *logits, int *ids, float *weights
         const float l = lg[tid];
         bad = !isfinite(l);
         if constexpr (HostRounded) {
-            my_p = (l > -88.f) ? (1.f / (1.f + expf(-l))) : host_rounded_sigmoid(l);
+            my_p = host_rounded_sigmoid(l);
             my_r = __fadd_rn(my_p, bias[tid]);
             bad |= !isfinite(my_r);
         } else {
@@ -742,10 +747,15 @@ router_select_sigmoid_biased_256_k(const float *logits, int *ids, float *weights
     }
     const int lane = tid;
     float z = 0.f;
-    if constexpr (!HostRounded) {
+    float sum = 0.f;
+    if constexpr (HostRounded) {
+        for (int k = 0; k < top_k; ++k) {
+            sum = __fadd_rn(sum, __shfl_sync(0xffffffffu, my_p, k));
+        }
+    } else {
         z = warp_sum_r(lane < 8 ? s_wsum[lane] : 0.f);
+        sum = warp_sum_r(lane < top_k ? my_p : 0.f);
     }
-    const float sum = warp_sum_r(lane < top_k ? my_p : 0.f);
     const float g = shared_gate != NULL ? lg[n_expert] : 0.f;
     const bool fault = any_bad || !isfinite(sum) || !isfinite(g) ||
                        (!HostRounded && (!isfinite(z) || z <= 0.f || sum <= 0.f));
