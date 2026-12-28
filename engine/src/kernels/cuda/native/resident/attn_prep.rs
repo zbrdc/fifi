@@ -18,6 +18,7 @@
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 
+use super::super::{product, size};
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
 /// `slot_mode` of `inference_cuda_attn_prep_args`: the row is position modulo ring.
@@ -109,17 +110,6 @@ struct Needs {
     q: usize,
     cache: usize,
     inv_freq: usize,
-}
-
-fn size(n: c_int) -> Result<usize, DeviceFailure> {
-    usize::try_from(n).map_err(|_| invalid_argument())
-}
-
-fn product(factors: &[usize]) -> Result<usize, DeviceFailure> {
-    factors
-        .iter()
-        .try_fold(1usize, |acc, &factor| acc.checked_mul(factor))
-        .ok_or_else(invalid_argument)
 }
 
 fn needs(ints: &AttnInts) -> Result<Needs, DeviceFailure> {

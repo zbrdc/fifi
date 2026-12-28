@@ -22,6 +22,7 @@
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 
+use super::super::{product, size};
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
 pub(in crate::kernels::cuda) const MODE_APPEND_FP16: c_int = 0;
@@ -148,17 +149,6 @@ struct Needs {
     q: usize,
     kv: usize,
     inv_freq: usize,
-}
-
-fn size(n: c_int) -> Result<usize, DeviceFailure> {
-    usize::try_from(n).map_err(|_| invalid_argument())
-}
-
-fn product(factors: &[usize]) -> Result<usize, DeviceFailure> {
-    factors
-        .iter()
-        .try_fold(1usize, |acc, &factor| acc.checked_mul(factor))
-        .ok_or_else(invalid_argument)
 }
 
 fn needs(io: &AttnPrepChunkRaw<'_>) -> Result<Needs, DeviceFailure> {
