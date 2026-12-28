@@ -319,15 +319,23 @@ impl WorkerSupervisor {
         }
     }
 
+    fn backend_domain_for_ledger(ledger: &ResourceLedger) -> PhysicalBackendDomain {
+        if ledger.topology().is_unified() {
+            PhysicalBackendDomain::UnifiedMemory
+        } else {
+            PhysicalBackendDomain::DiscreteGpu
+        }
+    }
+
     fn resolve_ledger(
         &self,
     ) -> Result<Option<(Arc<ResourceLedger>, PhysicalBackendDomain)>, String> {
         if HostLedger::env_override() == Some(false) {
             return Ok(None);
         }
-        let backend = Self::backend_domain();
         let mut slot = self.ledger.lock().unwrap_or_else(poison);
         if let Some(ref existing) = *slot {
+            let backend = Self::backend_domain_for_ledger(existing);
             if let Some(dir) = self.host_ledger_dir.clone()
                 && !existing.has_cross_process_ledger()
             {
@@ -340,6 +348,7 @@ impl WorkerSupervisor {
             }
             return Ok(Some((Arc::clone(existing), backend)));
         }
+        let backend = Self::backend_domain();
         if self.host_ledger_dir.is_none() && !HostLedger::enabled() {
             return Ok(None);
         }
@@ -2364,6 +2373,89 @@ mod tests {
         assert_eq!(peer_ledger.domain_headroom(dev), 388 * MIB_BYTES);
 
         // 5. stop_all terminates all workers and restores full 900 MiB headroom cleanly.
+        supervisor.stop_all();
+        assert_eq!(peer_ledger.domain_headroom(dev), 900 * MIB_BYTES);
+        assert_eq!(sup_ledger.snapshot().domain(dev).outstanding_credits, 0);
+    }
+
+    #[tokio::test]
+    async fn supervisor_reserves_strict_grants_with_unified_ledger() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host_ledger_dir = dir.path().join("sup-unified-host-ledger");
+        std::fs::create_dir_all(&host_ledger_dir).expect("host_ledger_dir");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dummy port");
+        let addr = listener.local_addr().expect("addr").to_string();
+        drop(listener);
+
+        let script = dir.path().join("mock-sup-unified-worker.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 echo \"fifisrv listening on {addr}\"\n\
+                 exec sleep 60\n"
+            ),
+        )
+        .expect("write script");
+        assert!(
+            Command::new("chmod")
+                .arg("+x")
+                .arg(&script)
+                .status()
+                .expect("chmod")
+                .success()
+        );
+
+        let write_fake_cfg = |name: &str| -> Config {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                json!({
+                    "listen": "127.0.0.1:0",
+                    "api_key_env": "ENGINESRV_KEY",
+                    "engines": [
+                        {"id": "fake-e", "family": "fake", "model": "m", "model_dir": "/tmp/f", "tokenizer_dir": "/tmp/t"}
+                    ]
+                })
+                .to_string(),
+            )
+            .expect("write cfg");
+            Config::from_file(&path).expect("parse cfg")
+        };
+
+        let sup_ledger = Arc::new(ResourceLedger::unified(
+            900 * MIB_BYTES,
+            Some(900 * MIB_BYTES),
+        ));
+        let peer_ledger = Arc::new(ResourceLedger::unified(
+            900 * MIB_BYTES,
+            Some(900 * MIB_BYTES),
+        ));
+        let dev = sup_ledger.canonical_device_domain();
+        let dev_key = Some(probe_gpu_device_key(PhysicalBackendDomain::UnifiedMemory));
+        peer_ledger
+            .attach_host_ledger(host_ledger_dir.clone(), dev_key, None)
+            .expect("attach unified peer");
+
+        let supervisor = WorkerSupervisor::with_worker_binary(script)
+            .with_ledger(Arc::clone(&sup_ledger))
+            .with_host_ledger_dir(host_ledger_dir);
+
+        supervisor
+            .spawn("w1", write_fake_cfg("w1.json"), Some("m1".into()))
+            .expect("spawn w1 on unified ledger");
+        assert_eq!(peer_ledger.domain_headroom(dev), 388 * MIB_BYTES);
+
+        let refused = supervisor
+            .spawn("w2", write_fake_cfg("w2.json"), Some("m2".into()))
+            .expect_err("w2 exceeds remaining unified headroom");
+        assert!(refused.starts_with("memory_plan: "), "{refused}");
+        assert!(!supervisor.contains("w2"));
+
         supervisor.stop_all();
         assert_eq!(peer_ledger.domain_headroom(dev), 900 * MIB_BYTES);
         assert_eq!(sup_ledger.snapshot().domain(dev).outstanding_credits, 0);
