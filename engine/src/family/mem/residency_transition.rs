@@ -914,6 +914,7 @@ mod tests {
         fail_refill_once: bool,
         fail_preseed: bool,
         preseed_calls: usize,
+        evict_for_headroom_calls: usize,
     }
 
     impl FakeTarget {
@@ -948,6 +949,7 @@ mod tests {
                 fail_refill_once: false,
                 fail_preseed: false,
                 preseed_calls: 0,
+                evict_for_headroom_calls: 0,
             }
         }
     }
@@ -1043,6 +1045,7 @@ mod tests {
             &mut self,
             required_free: u64,
         ) -> Result<Vec<u32>, EngError> {
+            self.evict_for_headroom_calls += 1;
             let mut evicted = Vec::new();
             while self.whole_layers.len() > 1 && self.free_bytes < required_free {
                 if let Some(l) = self.whole_layers.pop() {
@@ -1228,6 +1231,39 @@ mod tests {
                 .sync_calls
                 .contains(&"residency_prefill_promote_sync")
         );
+
+        // Exact boundary (free == required_free = 272 + 512 = 784 MiB): must not evict layers.
+        let required_free = 272 * MIB + 512 * MIB;
+        let mut eq_target = FakeTarget::new();
+        eq_target.workspace_bytes = 0;
+        eq_target.cache_bytes = 0;
+        eq_target.cache_slots = 0;
+        eq_target.free_bytes = required_free;
+        let mut eq_rt = make_runtime(None);
+        eq_rt.promoted_layers = vec![8];
+        let eq_kv = execute_kv_growth(Some(&mut eq_rt), &mut eq_target, 0, 20_000, false)
+            .unwrap()
+            .expect("KV grew at exact headroom boundary");
+        assert!(eq_kv.evicted_whole_layers.is_empty());
+        assert_eq!(eq_target.evict_for_headroom_calls, 0);
+        assert_eq!(eq_rt.promoted_layers, vec![8]);
+        assert!(eq_target.whole_layers.contains(&8));
+
+        // 1 byte below boundary (free == required_free - 1): must evict layer 8.
+        let mut lt_target = FakeTarget::new();
+        lt_target.workspace_bytes = 0;
+        lt_target.cache_bytes = 0;
+        lt_target.cache_slots = 0;
+        lt_target.free_bytes = required_free - 1;
+        let mut lt_rt = make_runtime(None);
+        lt_rt.promoted_layers = vec![8];
+        let lt_kv = execute_kv_growth(Some(&mut lt_rt), &mut lt_target, 0, 20_000, false)
+            .unwrap()
+            .expect("KV grew after evicting headroom layer");
+        assert_eq!(lt_kv.evicted_whole_layers, vec![8]);
+        assert_eq!(lt_target.evict_for_headroom_calls, 1);
+        assert!(lt_rt.promoted_layers.is_empty());
+        assert!(!lt_target.whole_layers.contains(&8));
     }
 
     #[test]
@@ -1349,5 +1385,19 @@ mod tests {
             baseline_total_reclaimable,
             "zero bytes drifted across grow + promote + reset + contract"
         );
+
+        // Already DecodeAdaptiveCache with no promoted layers: no-op returns false.
+        assert!(!execute_reset_phase(&mut rt, &mut target).unwrap());
+
+        // Promoted layer still recorded while in DecodeAdaptiveCache: must reset and evict it.
+        rt.promoted_layers.push(6);
+        assert!(execute_reset_phase(&mut rt, &mut target).unwrap());
+        assert!(rt.promoted_layers.is_empty());
+        assert!(!target.whole_layers.contains(&6));
+
+        // PrefillWholeLayer mode with empty promoted_layers: must reset mode back to decode.
+        rt.controller.force_mode(ResidencyMode::PrefillWholeLayer);
+        assert!(execute_reset_phase(&mut rt, &mut target).unwrap());
+        assert_eq!(rt.current_mode(), ResidencyMode::DecodeAdaptiveCache);
     }
 }
