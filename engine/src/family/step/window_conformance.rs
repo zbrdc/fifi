@@ -13,7 +13,7 @@ pub(crate) enum WindowPath {
     Q36ResidentWindow,
     /// `FlashDeviceStep::step_parts_drawn`.
     FlashNextPooled,
-    /// `NemotronStack::step_parts`.
+    /// `NemotronStack::step_parts_deferred`.
     Nemotron35ExactBatch,
     /// `BoltServe` -> `step_rows_drawn` -> `decode_rows_draw` -> `step_window` (Gemma4 CUDA).
     Gemma4BoltWindow,
