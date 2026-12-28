@@ -344,6 +344,14 @@ pub(crate) mod rows;
     )
 )]
 pub(crate) mod scratch;
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(
+        dead_code,
+        reason = "shared section timing algebra, capability status, and ping-pong bank machine tested on all targets"
+    )
+)]
+pub(crate) mod section_timing;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")

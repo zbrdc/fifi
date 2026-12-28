@@ -2352,9 +2352,8 @@ fn make(
     )?);
     step.set_capture_config(CaptureConfig {
         capture: settings.capture,
-        // The section-timing marks stay off on the serve path: the timer is a measurement harness,
-        // not a serving feature.
-        section_marks: false,
+        // Default off on serve; opt in via FIFI_STEP_SECTION_TIMING=1 (=0 rolls back).
+        section_marks: crate::family::step::section_timing::step_section_timing_enabled()?,
     })?;
     // Q8 chunking defaults on at 1024 rows; overrides use the supported row ladder.
     // Other sessions keep DEFAULT_CUDA_PREFILL_CHUNK; MLX `prefill_chunk` is ignored.

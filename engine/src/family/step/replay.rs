@@ -318,6 +318,28 @@ impl<T: Copy> Replay<T> {
         self.run_with_holds(ctx, stream, Vec::new(), body)
     }
 
+    /// Runs one step on `stream`, invoking `before_launch` right before replaying an already
+    /// captured graph (not during initial capture or eager execution).
+    pub(crate) fn run_before_launch(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        before_launch: impl FnMut(&GraphExec<'static>) -> Result<(), EngError>,
+        mut body: impl FnMut() -> Result<T, EngError>,
+    ) -> Result<T, EngError> {
+        let mut unit = ();
+        self.run_with_hooks_impl(
+            ctx,
+            stream,
+            Vec::new(),
+            &mut unit,
+            |_| {},
+            before_launch,
+            |_| body(),
+        )
+        .map(|(left, _)| left)
+    }
+
     /// Runs one step on `stream`, pinning caller-owned `holds` alongside the context workspace so
     /// all device addresses stay valid and un-reallocated while recorded.
     pub(crate) fn run_with_holds(
@@ -349,9 +371,23 @@ impl<T: Copy> Replay<T> {
         &mut self,
         ctx: &CudaContext,
         stream: &DeviceStream,
+        holds: Vec<ArenaHold>,
+        state: &mut C,
+        on_retry: impl FnMut(&mut C),
+        body: impl FnMut(&mut C) -> Result<T, EngError>,
+    ) -> Result<(T, bool), EngError> {
+        self.run_with_hooks_impl(ctx, stream, holds, state, on_retry, |_| Ok(()), body)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_hooks_impl<C: ?Sized>(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
         mut holds: Vec<ArenaHold>,
         state: &mut C,
         mut on_retry: impl FnMut(&mut C),
+        mut before_launch: impl FnMut(&GraphExec<'static>) -> Result<(), EngError>,
         mut body: impl FnMut(&mut C) -> Result<T, EngError>,
     ) -> Result<(T, bool), EngError> {
         match std::mem::take(&mut self.state) {
@@ -379,7 +415,8 @@ impl<T: Copy> Replay<T> {
                 }
             }
             State::Recorded(graph) => {
-                let launched = graph.launch(stream);
+                let prepared = before_launch(&graph);
+                let launched = prepared.and_then(|()| graph.launch(stream));
                 self.state = State::Recorded(graph);
                 launched?;
                 let left = self.left.ok_or_else(|| {

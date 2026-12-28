@@ -780,10 +780,18 @@ impl TimingEvent {
         resident::event_elapsed_ms(start, end).map_err(device_error)
     }
 
-    fn raw(&self) -> Result<&RawEvent, EngError> {
+    pub(super) fn raw(&self) -> Result<&RawEvent, EngError> {
         self.raw.as_ref().ok_or_else(|| {
             EngError::BadRequest("the CUDA timing event was already destroyed".to_owned())
         })
+    }
+
+    pub(super) fn lease(&self) -> &Rc<Lease> {
+        &self.lease
+    }
+
+    pub(super) fn raw_addr(&self) -> Result<usize, EngError> {
+        Ok(self.raw()?.as_addr())
     }
 }
 

@@ -144,6 +144,8 @@ struct SectionMarks {
     router_end: Vec<TimingEvent>,
     experts_end: Vec<TimingEvent>,
     moe_subs: bool,
+    core_marks_on: bool,
+    logged_tokens: u64,
     head_start: TimingEvent,
     head_end: TimingEvent,
     tail_start: TimingEvent,
@@ -184,6 +186,8 @@ impl SectionMarks {
             router_end,
             experts_end,
             moe_subs,
+            core_marks_on: super::super::section_core_marks(),
+            logged_tokens: 0,
             head_start: context.event_timing()?,
             head_end: context.event_timing()?,
             tail_start: context.event_timing()?,
@@ -1852,6 +1856,21 @@ impl<'a> QwenResidentStep<'a> {
         self.record_route_stage()?;
         if let Some(marks) = self.marks.as_mut() {
             marks.readable = true;
+            marks.logged_tokens = marks.logged_tokens.saturating_add(1);
+        }
+        let should_log = self
+            .marks
+            .as_ref()
+            .is_some_and(|m| m.logged_tokens <= 4 || m.logged_tokens.is_multiple_of(32));
+        if should_log && let Some(times) = self.section_times()? {
+            eprintln!(
+                "q36 section_timing whole_ms={:.4} sum_ms={:.4} ratio={:.4} embed_ms={:.4} tail_ms={:.4}",
+                times.whole_ms(),
+                times.extrapolated_ms(),
+                times.whole_ratio(),
+                times.embed_ms(),
+                times.tail_ms()
+            );
         }
         // The post-read-back decision is `decide`'s: a flagged row keeps a filler token and
         // hands its exact status to `commit_step`, a clean row commits and yields its token,
@@ -1994,7 +2013,7 @@ impl<'a> QwenResidentStep<'a> {
             .zip(&marks.mixer_end)
             .map(|((start, _), mixer_end)| start.elapsed_ms_since(mixer_end))
             .collect::<Result<Vec<_>, _>>()?;
-        let core_ms = if super::super::section_core_marks() {
+        let core_ms = if marks.core_marks_on {
             marks
                 .core
                 .iter()
@@ -2251,15 +2270,14 @@ impl<'a> QwenResidentStep<'a> {
                 // kernels costs real replay time on small GPUs (measured +30ms on the Xavier
                 // over 20 groups), unlike the boundary events, so the default rig stays clean
                 // and the core/proj split is an explicit attribution run.
-                let core_marks = if super::super::section_core_marks() {
-                    self.marks.as_ref().and_then(|marks| {
-                        marks
-                            .group_index(layer)
-                            .map(|at| (&marks.core[at].0, &marks.core[at].1))
-                    })
-                } else {
-                    None
-                };
+                let core_marks = self.marks.as_ref().and_then(|marks| {
+                    if !marks.core_marks_on {
+                        return None;
+                    }
+                    marks
+                        .group_index(layer)
+                        .map(|at| (&marks.core[at].0, &marks.core[at].1))
+                });
                 self.mixers.run_block(s, &self.state, layer, io, core_marks)
             }
             StepOp::Moe(layer) if self.tiered_mode => {

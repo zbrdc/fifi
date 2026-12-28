@@ -1024,3 +1024,131 @@ fn an_illegal_native_call_in_the_window_is_a_non_terminal_capture_refusal() {
     rig.pack_matmul().expect("an eager launch afterwards");
     assert_eq!(rig.y_bits(), rig.blocking(&rig.x), "and it ran");
 }
+
+#[test]
+fn graph_without_event_nodes_reports_zero_and_refuses_swap() {
+    if !testkit::device_present("graph_without_event_nodes_reports_zero_and_refuses_swap") {
+        return;
+    }
+    let rig = Rig::standard(GgufType::Q4K, 64, 512, 1);
+    let graph = rig.capture();
+    assert_eq!(graph.event_record_nodes(), 0);
+    let e0 = rig.ctx.event_timing().expect("event 0");
+    let e1 = rig.ctx.event_timing().expect("event 1");
+    let err = refusal(graph.swap_timing_events(&[(&e0, &e1)]), "no event nodes");
+    assert_bad_request(&err, "no event nodes", "no swappable event-record nodes");
+    assert!(
+        !TERMINAL.load(Ordering::Acquire),
+        "refused swap must not latch backend"
+    );
+}
+
+#[test]
+fn graph_event_swap_ping_pongs_back_to_back_launches_without_sync() {
+    if !testkit::device_present("graph_event_swap_ping_pongs_back_to_back_launches_without_sync") {
+        return;
+    }
+    let rig = Rig::standard(GgufType::Q4K, 64, 512, 1);
+    let b0_start = rig.ctx.event_timing().expect("b0_start");
+    let b0_end = rig.ctx.event_timing().expect("b0_end");
+    let b1_start = rig.ctx.event_timing().expect("b1_start");
+    let b1_end = rig.ctx.event_timing().expect("b1_end");
+    let body = || -> Result<(), EngError> {
+        rig.stream.record_timing(&b0_start)?;
+        rig.pack_matmul()?;
+        rig.stream.record_timing(&b0_end)
+    };
+    body().expect("warm body");
+    rig.stream.synchronize().expect("drain warm");
+    rig.fill_y();
+
+    let (graph, ()) = rig
+        .ctx
+        .capture(&rig.stream, no_pins(), body)
+        .expect("capture with timing events");
+    assert_eq!(graph.event_record_nodes(), 2);
+
+    // Launch bank 0, then swap to bank 1 and launch immediately without an intervening sync.
+    graph.launch(&rig.stream).expect("launch bank 0");
+    graph
+        .swap_timing_events(&[(&b0_start, &b1_start), (&b0_end, &b1_end)])
+        .expect("swap to bank 1");
+    graph.launch(&rig.stream).expect("launch bank 1");
+    rig.stream.synchronize().expect("drain both launches");
+
+    let ms0 = b0_start.elapsed_ms_since(&b0_end).expect("bank 0 elapsed");
+    let ms1 = b1_start.elapsed_ms_since(&b1_end).expect("bank 1 elapsed");
+    assert!(ms0.is_finite() && ms0 > 0.0, "bank 0 elapsed={ms0}");
+    assert!(ms1.is_finite() && ms1 > 0.0, "bank 1 elapsed={ms1}");
+    assert_eq!(rig.y_bits(), rig.blocking(&rig.x), "bit-exact output");
+
+    // Rebinding back to bank 0 succeeds and records valid timing again.
+    rig.fill_y();
+    graph
+        .swap_timing_events(&[(&b0_start, &b0_start), (&b0_end, &b0_end)])
+        .expect("swap back to bank 0");
+    graph.launch(&rig.stream).expect("relaunch bank 0");
+    rig.stream.synchronize().expect("drain relaunch");
+    let ms0_again = b0_start
+        .elapsed_ms_since(&b0_end)
+        .expect("bank 0 elapsed again");
+    assert!(ms0_again.is_finite() && ms0_again > 0.0);
+    assert_eq!(rig.y_bits(), rig.blocking(&rig.x));
+}
+
+#[test]
+fn graph_event_swap_negative_controls_return_bad_request_without_latching() {
+    if !testkit::device_present(
+        "graph_event_swap_negative_controls_return_bad_request_without_latching",
+    ) {
+        return;
+    }
+    let rig = Rig::standard(GgufType::Q4K, 64, 512, 1);
+    let b0_start = rig.ctx.event_timing().expect("b0_start");
+    let b0_end = rig.ctx.event_timing().expect("b0_end");
+    let b1_start = rig.ctx.event_timing().expect("b1_start");
+    let b1_end = rig.ctx.event_timing().expect("b1_end");
+    let foreign = rig.ctx.event_timing().expect("foreign");
+    let body = || -> Result<(), EngError> {
+        rig.stream.record_timing(&b0_start)?;
+        rig.pack_matmul()?;
+        rig.stream.record_timing(&b0_end)
+    };
+    body().expect("warm body");
+    rig.stream.synchronize().expect("drain warm");
+    let (graph, ()) = rig
+        .ctx
+        .capture(&rig.stream, no_pins(), body)
+        .expect("capture");
+
+    let empty = refusal(graph.swap_timing_events(&[]), "empty");
+    assert_bad_request(&empty, "empty", "expected 2 event pairs");
+    let wrong_len = refusal(graph.swap_timing_events(&[(&b0_start, &b1_start)]), "len");
+    assert_bad_request(&wrong_len, "len", "expected 2 event pairs");
+    let dup_orig = refusal(
+        graph.swap_timing_events(&[(&b0_start, &b1_start), (&b0_start, &b1_end)]),
+        "dup orig",
+    );
+    assert_bad_request(&dup_orig, "dup orig", "duplicate initial event");
+    let dup_next = refusal(
+        graph.swap_timing_events(&[(&b0_start, &b1_start), (&b0_end, &b1_start)]),
+        "dup next",
+    );
+    assert_bad_request(&dup_next, "dup next", "duplicate replacement event");
+    let unknown = refusal(
+        graph.swap_timing_events(&[(&foreign, &b1_start), (&b0_end, &b1_end)]),
+        "unknown orig",
+    );
+    assert_bad_request(&unknown, "unknown orig", "not captured in this graph");
+    let inside = refusal(
+        rig.ctx.capture(&rig.stream, no_pins(), || {
+            graph.swap_timing_events(&[(&b0_start, &b1_start), (&b0_end, &b1_end)])
+        }),
+        "inside capture",
+    );
+    assert_bad_request(&inside, "inside capture", WINDOW_TEXT);
+    assert!(
+        !TERMINAL.load(Ordering::Acquire),
+        "negative controls must not latch backend"
+    );
+}

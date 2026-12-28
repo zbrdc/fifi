@@ -162,6 +162,12 @@ impl RawStream {
 #[must_use = "an event must be passed to event_destroy"]
 pub(in crate::kernels::cuda) struct RawEvent(NonNull<c_void>);
 
+impl RawEvent {
+    pub(in crate::kernels::cuda) fn as_addr(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+}
+
 #[derive(Debug)]
 #[must_use = "pinned memory must be passed to pinned_free"]
 pub(in crate::kernels::cuda) struct RawPinned {

@@ -35,7 +35,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
-use super::stream::{DeviceStream, release, same_adapter};
+use super::stream::{DeviceStream, TimingEvent, release, same_adapter};
 use super::{ArenaHold, CudaContext, DeviceBuffer, LIVE_GRAPHS, device_error, enter_on};
 use crate::EngError;
 use crate::kernels::cuda::guard::Lease;
@@ -328,9 +328,76 @@ impl GraphExec<'_> {
         Ok(())
     }
 
-    /// Nodes of the captured graph. Event records and waits are edges, not nodes.
+    /// Nodes of the captured graph. External event-record nodes count as nodes.
     pub(crate) fn nodes(&self) -> usize {
         self.nodes
+    }
+
+    /// Number of captured external event-record nodes whose target events can be swapped between
+    /// replays without re-capturing.
+    #[cfg(test)]
+    pub(crate) fn event_record_nodes(&self) -> usize {
+        self.raw
+            .as_ref()
+            .map_or(0, RawGraphExec::event_record_nodes)
+    }
+
+    /// Replaces the target events of every captured external event-record node for future
+    /// launches, matching nodes by their initial captured events (`pair.0`). Checks every
+    /// invariant in Rust before calling CUDA so invalid calls return `BadRequest` without
+    /// latching the backend.
+    pub(crate) fn swap_timing_events(
+        &self,
+        pairs: &[(&TimingEvent, &TimingEvent)],
+    ) -> Result<(), EngError> {
+        ensure_usable(&TERMINAL)?;
+        ensure_closed("a graph event swap")?;
+        let exec = self.raw()?;
+        let expected = exec.event_record_nodes();
+        if expected == 0 {
+            return Err(EngError::BadRequest(
+                "cuda graph event swap: graph has no swappable event-record nodes".to_owned(),
+            ));
+        }
+        if pairs.is_empty() || pairs.len() != expected {
+            return Err(EngError::BadRequest(format!(
+                "cuda graph event swap: expected {expected} event pairs, got {}",
+                pairs.len()
+            )));
+        }
+        let initial = exec.initial_events();
+        let mut orig_raw = Vec::with_capacity(pairs.len());
+        let mut next_raw = Vec::with_capacity(pairs.len());
+        let mut orig_addrs = Vec::with_capacity(pairs.len());
+        let mut next_addrs = Vec::with_capacity(pairs.len());
+        for (orig, next) in pairs {
+            same_adapter(&self.lease, orig.lease(), "event")?;
+            same_adapter(&self.lease, next.lease(), "event")?;
+            let orig_addr = orig.raw_addr()?;
+            let next_addr = next.raw_addr()?;
+            if orig_addrs.contains(&orig_addr) {
+                return Err(EngError::BadRequest(
+                    "cuda graph event swap: duplicate initial event in pairs".to_owned(),
+                ));
+            }
+            if next_addrs.contains(&next_addr) {
+                return Err(EngError::BadRequest(
+                    "cuda graph event swap: duplicate replacement event in pairs".to_owned(),
+                ));
+            }
+            if !initial.contains(&orig_addr) {
+                return Err(EngError::BadRequest(
+                    "cuda graph event swap: initial event was not captured in this graph"
+                        .to_owned(),
+                ));
+            }
+            orig_addrs.push(orig_addr);
+            next_addrs.push(next_addr);
+            orig_raw.push(orig.raw()?);
+            next_raw.push(next.raw()?);
+        }
+        let _dispatch = enter_on(self.lease.device())?;
+        raw::exec_set_events(exec, &orig_raw, &next_raw).map_err(device_error)
     }
 
     fn raw(&self) -> Result<&RawGraphExec, EngError> {

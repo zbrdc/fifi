@@ -674,6 +674,7 @@ impl LoopStep<'_> {
             part.cow_backing_generation = cur_cow_gen;
             part.state_backing_generation = part.state.backing_generation();
         }
+        self.reset_section_marks();
         self.graphs.swap(&mut part.graphs);
         std::mem::swap(&mut self.state, &mut part.state);
         std::mem::swap(&mut self.params, &mut part.params);

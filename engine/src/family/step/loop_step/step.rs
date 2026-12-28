@@ -118,6 +118,9 @@ pub(crate) struct LoopStep<'a> {
         crate::family::decode_step::window::WindowGraphKey,
         usize,
     >,
+    /// Opt-in two-bank in-graph whole-step timing marks (`FIFI_STEP_SECTION_TIMING=1`); declared
+    /// after `graphs` so captured graphs drop before their timing events.
+    section_marks: Option<RefCell<crate::family::step::section_timing::StepSectionMarks>>,
     /// The token tail, when the embedding table is on the device.
     tail: Option<Tail>,
     /// Active single-token decode position during capture/execution for bucketed split-KV sizing.
@@ -1872,6 +1875,17 @@ impl<'a> LoopStep<'a> {
                 .then_some(derived_ring_rows)
                 .flatten(),
         )?;
+        let section_marks =
+            crate::family::step::section_timing::StepSectionMarks::from_env_for_kinds(
+                &ctx,
+                layers.iter().filter_map(|layer| match layer.mixer {
+                    Mixer::Attend { .. } => Some(crate::family::AttentionKind::Full),
+                    Mixer::Delta { .. } => Some(crate::family::AttentionKind::DeltaNet),
+                    Mixer::Mamba { .. } | Mixer::None => None,
+                }),
+                family,
+            )?
+            .map(RefCell::new);
         let _ = ctx.is_integrated();
         let _ = ctx.device_attributes_cached();
         ctx.ensure_aux_lane()?;
@@ -1904,6 +1918,7 @@ impl<'a> LoopStep<'a> {
             window_replays: crate::family::step::replay::ReplaySlot::new(
                 crate::family::decode_step::window::WINDOW_GRAPH_BUDGET_BYTES,
             ),
+            section_marks,
             tail: None,
             decode_pos_override: Cell::new(None),
             decode_trunk_graph: Cell::new(false),
@@ -2140,6 +2155,12 @@ impl<'a> LoopStep<'a> {
         }
     }
 
+    pub(super) fn reset_section_marks(&self) {
+        if let Some(marks) = &self.section_marks {
+            marks.borrow_mut().reset();
+        }
+    }
+
     fn exec_decode_step(
         &mut self,
         pos: usize,
@@ -2170,6 +2191,7 @@ impl<'a> LoopStep<'a> {
         let use_graph = can_capture && !(heat_disables || store_disables);
         let use_trunk = can_capture && heat_disables && !store_disables;
         self.decode_trunk_graph.set(use_trunk);
+        let marks_ref = use_tail.then_some(self.section_marks.as_ref()).flatten();
         if use_graph {
             let slot = if use_tail {
                 &mut self.graphs.paired.tail
@@ -2180,10 +2202,23 @@ impl<'a> LoopStep<'a> {
             let was_recorded = replay.recorded();
             let left = {
                 let _guard = self.decode_heat_guard();
-                replay.run(&self.ctx, &self.stream, || {
-                    body(self)?;
-                    Ok(self.rows.core.cur.get())
-                })
+                replay.run_before_launch(
+                    &self.ctx,
+                    &self.stream,
+                    |graph| {
+                        crate::family::step::section_timing::StepSectionMarks::prepare_replay_opt(
+                            marks_ref, graph,
+                        )
+                    },
+                    || {
+                        crate::family::step::section_timing::StepSectionMarks::run_marked_opt(
+                            marks_ref,
+                            &self.stream,
+                            || body(self),
+                        )?;
+                        Ok(self.rows.core.cur.get())
+                    },
+                )
             };
             let now_recorded = replay.recorded();
             *if use_tail {
@@ -2192,7 +2227,12 @@ impl<'a> LoopStep<'a> {
                 self.graphs.paired.trunk.bucket_mut(bucket)
             } = replay;
             self.decode_pos_override.set(None);
-            self.rows.core.cur.set(left?);
+            let left = crate::family::step::section_timing::StepSectionMarks::finish_result_opt(
+                marks_ref,
+                was_recorded,
+                left,
+            )?;
+            self.rows.core.cur.set(left);
             if now_recorded {
                 // Both capture+first-launch (`Warm -> Recorded`, where capture skipped per-launch
                 // fences while `graph::window_open()` was true and `Replay::run` then launched
@@ -2213,10 +2253,16 @@ impl<'a> LoopStep<'a> {
                 self.graphs.trunk.borrow_mut().clear();
             }
             let _guard = self.decode_heat_guard();
-            let res = body(self);
+            let res = crate::family::step::section_timing::StepSectionMarks::run_marked_opt(
+                marks_ref,
+                &self.stream,
+                || body(self),
+            );
             self.decode_trunk_graph.set(false);
             self.decode_pos_override.set(None);
-            res?;
+            crate::family::step::section_timing::StepSectionMarks::finish_result_opt(
+                marks_ref, false, res,
+            )?;
         }
         self.derived.sync();
         drop(_drv_scope);
@@ -2272,6 +2318,7 @@ impl<'a> LoopStep<'a> {
 
     /// Drops the recorded steps: the next steps record again.
     pub(super) fn forget_records(&mut self) {
+        self.reset_section_marks();
         self.graphs.invalidate();
         self.window_replays.clear_mut();
         if let Some(spec) = self.verify_spec.as_mut() {
@@ -2413,8 +2460,14 @@ impl<'a> LoopStep<'a> {
             (Err(_), _) => self.finish_moe_evict_mailbox_if_armed(),
             _ => Ok(()),
         };
+        if picked_res.is_err() || post.is_err() {
+            self.reset_section_marks();
+        }
         let picked = picked_res?;
         post?;
+        if let Some(marks) = &self.section_marks {
+            let _ = marks.borrow_mut().complete_and_read()?;
+        }
         Ok(picked)
     }
 
@@ -2790,6 +2843,7 @@ impl<'a> LoopStep<'a> {
     /// overwrites every scratch row before its first read. The fills are enqueued on the step's
     /// stream, behind a step that is still in flight.
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
+        self.reset_section_marks();
         self.finish_moe_evict_mailbox_if_armed()?;
         if self.derived.reset() {
             self.forget_records();
@@ -2815,6 +2869,7 @@ impl<'a> LoopStep<'a> {
     /// returns to a kept state finds its rows below that position.
     pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
         self.reject_ngram("reset_running")?;
+        self.reset_section_marks();
         self.finish_moe_evict_mailbox_if_armed()?;
         if self.derived.reset() {
             self.forget_records();

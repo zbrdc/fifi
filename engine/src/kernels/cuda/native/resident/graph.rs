@@ -1,17 +1,18 @@
-//! Raw entries of `native/resident/graph.cu`: stream capture, instantiate and launch of executable
-//! graphs.
+//! Raw entries of `native/resident/graph.cu`: stream capture, instantiate, launch, and
+//! event-record node swaps of executable graphs.
 //!
 //! Safety invariants this file relies on:
 //! - A graph handle (`RawGraphExec`) is opaque. It is created once, by `capture_end`, and consumed
 //!   once, by `exec_destroy`. It has no `Drop`: the owner in `context::graph` calls the destroy so
 //!   that a failed destroy is reported and latches the backend.
+//! - For captured graphs with external event-record nodes, `capture_end` returns an opaque
+//!   `event_table` retaining the template `cudaGraph_t` and node handles alongside `initial_events`
+//!   so `exec_set_events` can update nodes without re-capturing. Zero-event graphs destroy their
+//!   template graph immediately in C and return `event_table = None`.
 //! - A capture is begun and ended on one thread, on a stream that this thread owns, under the
 //!   process dispatch guard; `capture_begin` uses thread-local capture mode, so the other threads
 //!   of the process are unaffected. The guard of the caller keeps a window from interleaving with a
 //!   native call of another thread.
-//! - `capture_end` leaves no graph behind except the returned executable one: the captured graph is
-//!   destroyed in C on every path, and the entry refuses (an adapter failure) when the stream is
-//!   still capturing afterwards.
 //! - `graph_launch` only queues the replay and returns; a fault in the replay surfaces at the next
 //!   synchronize. The executable graph and everything its nodes address stay alive until the
 //!   replays finish because `exec_destroy` and `inference_cuda_free` synchronize the device first.
@@ -23,7 +24,7 @@
 use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
 
-use super::{DeviceFailure, RawStream, STAGE_NONE, checked, invalid_argument};
+use super::{DeviceFailure, RawEvent, RawStream, STAGE_NONE, checked, invalid_argument};
 
 /// Matches `INFERENCE_CUDA_STAGE_CAPTURE` in `graph.h`: the stage of a failure in begin or end of a
 /// capture, or in instantiating it.
@@ -31,7 +32,21 @@ pub(in crate::kernels::cuda) const STAGE_CAPTURE: c_int = 5;
 
 #[derive(Debug)]
 #[must_use = "an executable graph must be passed to exec_destroy"]
-pub(in crate::kernels::cuda) struct RawGraphExec(NonNull<c_void>);
+pub(in crate::kernels::cuda) struct RawGraphExec {
+    exec: NonNull<c_void>,
+    event_table: Option<NonNull<c_void>>,
+    initial_events: Vec<usize>,
+}
+
+impl RawGraphExec {
+    pub(in crate::kernels::cuda) fn event_record_nodes(&self) -> usize {
+        self.initial_events.len()
+    }
+
+    pub(in crate::kernels::cuda) fn initial_events(&self) -> &[usize] {
+        &self.initial_events
+    }
+}
 
 unsafe extern "C" {
     #[link_name = "inference_cuda_capture_begin"]
@@ -42,6 +57,24 @@ unsafe extern "C" {
         instantiate: c_int,
         out_exec: *mut *mut c_void,
         out_nodes: *mut usize,
+        out_event_table: *mut *mut c_void,
+        out_event_nodes: *mut usize,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_graph_event_table_initial_events"]
+    fn graph_event_table_initial_events_raw(
+        event_table: *mut c_void,
+        out_events: *mut *mut c_void,
+        capacity: usize,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_graph_exec_set_events"]
+    fn graph_exec_set_events_raw(
+        exec: *mut c_void,
+        event_table: *mut c_void,
+        orig_events: *const *mut c_void,
+        new_events: *const *mut c_void,
+        count: usize,
         out_stage: *mut c_int,
     ) -> c_int;
     #[link_name = "inference_cuda_stream_is_capturing"]
@@ -53,7 +86,11 @@ unsafe extern "C" {
     #[link_name = "inference_cuda_graph_launch"]
     fn graph_launch_raw(exec: *mut c_void, stream: *mut c_void, out_stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_graph_exec_destroy"]
-    fn graph_exec_destroy_raw(exec: *mut c_void, out_stage: *mut c_int) -> c_int;
+    fn graph_exec_destroy_raw(
+        exec: *mut c_void,
+        event_table: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
 }
 
 #[cfg(all(test, feature = "cuda-fault-qualification"))]
@@ -82,16 +119,20 @@ pub(in crate::kernels::cuda) fn capture_end(
 ) -> Result<Option<(RawGraphExec, usize)>, DeviceFailure> {
     let mut exec: *mut c_void = std::ptr::null_mut();
     let mut nodes = 0usize;
+    let mut event_table: *mut c_void = std::ptr::null_mut();
+    let mut event_nodes = 0usize;
     let mut stage = STAGE_NONE;
-    // SAFETY: `stream` is a live handle for the whole call; `exec`, `nodes` and `stage` are live,
-    // writable values. The adapter writes `exec` only on success and destroys the captured graph
-    // itself, so no other handle is left behind.
+    // SAFETY: `stream` is a live handle for the whole call; all out pointers are live, writable
+    // values. When `event_nodes == 0`, the adapter destroys the captured graph itself and writes
+    // NULL to `event_table`.
     let status = unsafe {
         capture_end_raw(
             stream.0.as_ptr(),
             c_int::from(instantiate),
             &mut exec,
             &mut nodes,
+            &mut event_table,
+            &mut event_nodes,
             &mut stage,
         )
     };
@@ -100,7 +141,81 @@ pub(in crate::kernels::cuda) fn capture_end(
         return Ok(None);
     }
     let exec = NonNull::new(exec).ok_or_else(invalid_argument)?;
-    Ok(Some((RawGraphExec(exec), nodes)))
+    let (event_table, initial_events) = if event_nodes == 0 {
+        if !event_table.is_null() {
+            let mut dstage = STAGE_NONE;
+            // SAFETY: adapter returned an unexpected non-NULL table; consume it cleanly.
+            let _ = unsafe { graph_exec_destroy_raw(exec.as_ptr(), event_table, &mut dstage) };
+            return Err(invalid_argument());
+        }
+        (None, Vec::new())
+    } else {
+        let Some(table) = NonNull::new(event_table) else {
+            let mut dstage = STAGE_NONE;
+            // SAFETY: adapter returned inconsistent count/table; consume `exec` cleanly.
+            let _ =
+                unsafe { graph_exec_destroy_raw(exec.as_ptr(), std::ptr::null_mut(), &mut dstage) };
+            return Err(invalid_argument());
+        };
+        let mut raw_events = vec![std::ptr::null_mut(); event_nodes];
+        let mut estage = STAGE_NONE;
+        // SAFETY: `table` is live from `capture_end` and `raw_events` holds `event_nodes` slots.
+        let estatus = unsafe {
+            graph_event_table_initial_events_raw(
+                table.as_ptr(),
+                raw_events.as_mut_ptr(),
+                raw_events.len(),
+                &mut estage,
+            )
+        };
+        if let Err(err) = checked(estatus, estage) {
+            let mut dstage = STAGE_NONE;
+            // SAFETY: consume both handles on failure so nothing leaks.
+            let _ = unsafe { graph_exec_destroy_raw(exec.as_ptr(), table.as_ptr(), &mut dstage) };
+            return Err(err);
+        }
+        let initial_events = raw_events.into_iter().map(|ptr| ptr as usize).collect();
+        (Some(table), initial_events)
+    };
+    Ok(Some((
+        RawGraphExec {
+            exec,
+            event_table,
+            initial_events,
+        },
+        nodes,
+    )))
+}
+
+/// Replaces event-record nodes of `exec` matching `orig` (by initial captured event) with `next`
+/// for future launches. Mirrors C validation rules before calling CUDA.
+pub(in crate::kernels::cuda) fn exec_set_events(
+    exec: &RawGraphExec,
+    orig: &[&RawEvent],
+    next: &[&RawEvent],
+) -> Result<(), DeviceFailure> {
+    let Some(table) = exec.event_table else {
+        return Err(invalid_argument());
+    };
+    if orig.is_empty() || orig.len() != next.len() || orig.len() != exec.initial_events.len() {
+        return Err(invalid_argument());
+    }
+    let orig_ptrs: Vec<*mut c_void> = orig.iter().map(|ev| ev.0.as_ptr()).collect();
+    let next_ptrs: Vec<*mut c_void> = next.iter().map(|ev| ev.0.as_ptr()).collect();
+    let mut stage = STAGE_NONE;
+    // SAFETY: `exec`, `table`, and every event handle are live for the duration of this call;
+    // `orig_ptrs` and `next_ptrs` are valid slices of equal length `orig_ptrs.len()`.
+    let status = unsafe {
+        graph_exec_set_events_raw(
+            exec.exec.as_ptr(),
+            table.as_ptr(),
+            orig_ptrs.as_ptr(),
+            next_ptrs.as_ptr(),
+            orig_ptrs.len(),
+            &mut stage,
+        )
+    };
+    checked(status, stage)
 }
 
 pub(in crate::kernels::cuda) fn stream_is_capturing(
@@ -122,18 +237,21 @@ pub(in crate::kernels::cuda) fn graph_launch(
     let mut stage = STAGE_NONE;
     // SAFETY: both handles are live for the whole call and `stage` is a live, writable c_int. The
     // call only queues the replay.
-    let status = unsafe { graph_launch_raw(exec.0.as_ptr(), stream.0.as_ptr(), &mut stage) };
+    let status = unsafe { graph_launch_raw(exec.exec.as_ptr(), stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }
 
-/// Waits for the device, then destroys `exec`. When the wait fails nothing is destroyed and the
-/// failure is returned.
+/// Waits for the device, then destroys `exec` and any retained event table. When the wait fails
+/// nothing is destroyed and the failure is returned.
 pub(in crate::kernels::cuda) fn exec_destroy(exec: RawGraphExec) -> Result<(), DeviceFailure> {
     let mut stage = STAGE_NONE;
-    // SAFETY: `exec` came from `capture_end` and is consumed here, so it is destroyed at most once
-    // and no other handle refers to it afterwards. The adapter synchronizes the device first, so
-    // no replay is still running.
-    let status = unsafe { graph_exec_destroy_raw(exec.0.as_ptr(), &mut stage) };
+    let table_ptr = exec
+        .event_table
+        .map_or(std::ptr::null_mut(), NonNull::as_ptr);
+    // SAFETY: `exec` and `table_ptr` came from `capture_end` and are consumed here, so they are
+    // destroyed at most once and no other handle refers to them afterwards. The adapter
+    // synchronizes the device first, so no replay is still running.
+    let status = unsafe { graph_exec_destroy_raw(exec.exec.as_ptr(), table_ptr, &mut stage) };
     checked(status, stage)
 }
 
