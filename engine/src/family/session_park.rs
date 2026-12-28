@@ -6386,6 +6386,14 @@ pub(crate) struct PingPongStaging {
 }
 
 #[cfg(feature = "native-cuda")]
+type PendingSpanChunk = (usize, usize, usize, usize, usize);
+#[cfg(feature = "native-cuda")]
+type PendingSpanSlot = (
+    Vec<PendingSpanChunk>,
+    Vec<crate::kernels::vmm_core::VmmBackingLease>,
+);
+
+#[cfg(feature = "native-cuda")]
 impl PingPongStaging {
     pub(crate) fn new(ctx: &CudaContext, slot_bytes: usize) -> Result<Self, EngError> {
         let slot_bytes = slot_bytes.max(1);
@@ -6742,24 +6750,11 @@ impl PingPongStaging {
         Ok(true)
     }
 
-    /// Reads multiple contiguous multi-block device spans into
-    /// `blocks[b][span.slice_off..span.slice_off + span.block_bytes]` using one continuous
-    /// ping-pong DMA pipeline across all spans with sub-slot packing and no per-slice drains.
-    ///
-    /// Spans whose `block_bytes > slot_bytes` fall back cleanly to [`Self::read_into_chunked`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn read_contiguous_spans_pipelined(
-        &mut self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
+    fn validate_contiguous_spans(
         spans: &[ContiguousD2hSpan<'_>],
         block_count: usize,
-        blocks: &mut [Vec<u8>],
-        cancel: &AtomicBool,
-    ) -> Result<bool, EngError> {
-        if block_count == 0 || spans.is_empty() {
-            return Ok(true);
-        }
+        blocks: &[Vec<u8>],
+    ) -> Result<(), EngError> {
         if blocks.len() != block_count {
             return Err(bad_request("pipelined contiguous D2H block count mismatch"));
         }
@@ -6787,41 +6782,123 @@ impl PingPongStaging {
                 "pipelined contiguous D2H destination block too short",
             ));
         }
+        Ok(())
+    }
 
-        // (slice_off, block_bytes, start_blk, count, pin_off)
-        type PendingSpanChunk = (usize, usize, usize, usize, usize);
-        type PendingSpanSlot = (
-            Vec<PendingSpanChunk>,
-            Vec<crate::kernels::vmm_core::VmmBackingLease>,
-        );
-        let mut pending: [Option<PendingSpanSlot>; 2] = [None, None];
-        let drain_slot = |staging: &mut Self,
-                          slot_idx: usize,
-                          blocks: &mut [Vec<u8>],
-                          pending: &mut [Option<PendingSpanSlot>; 2]|
-         -> Result<(), EngError> {
-            if let Some((entries, leases)) = pending[slot_idx].take() {
-                if let Err(e) = staging.slots[slot_idx].wait(&staging.events[slot_idx]) {
-                    let _ = staging.drain_all(stream);
+    fn drain_pending_span_slot(
+        &mut self,
+        stream: &DeviceStream,
+        slot_idx: usize,
+        blocks: &mut [Vec<u8>],
+        pending: &mut [Option<PendingSpanSlot>; 2],
+    ) -> Result<(), EngError> {
+        let Some((entries, leases)) = pending[slot_idx].take() else {
+            return Ok(());
+        };
+        if let Err(e) = self.slots[slot_idx].wait(&self.events[slot_idx]) {
+            let _ = self.drain_all(stream);
+            drop(leases);
+            return Err(e);
+        }
+        for (slice_off, block_bytes, start_blk, count, pin_off) in entries {
+            for i in 0..count {
+                let dst = &mut blocks[start_blk + i][slice_off..slice_off + block_bytes];
+                if let Err(e) = self.slots[slot_idx].read(pin_off + i * block_bytes, dst) {
+                    let _ = self.drain_all(stream);
                     drop(leases);
                     return Err(e);
                 }
-                for (slice_off, block_bytes, start_blk, count, pin_off) in entries {
-                    for i in 0..count {
-                        let dst = &mut blocks[start_blk + i][slice_off..slice_off + block_bytes];
-                        if let Err(e) = staging.slots[slot_idx].read(pin_off + i * block_bytes, dst)
-                        {
-                            let _ = staging.drain_all(stream);
-                            drop(leases);
-                            return Err(e);
-                        }
-                    }
-                }
-                drop(leases);
             }
-            Ok(())
-        };
+        }
+        drop(leases);
+        Ok(())
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn fill_contiguous_span_slot(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        spans: &[ContiguousD2hSpan<'_>],
+        block_count: usize,
+        slot_idx: usize,
+        span_idx: &mut usize,
+        blk_idx: &mut usize,
+    ) -> Result<Option<PendingSpanSlot>, EngError> {
+        let mut pin_off = 0usize;
+        let mut entries = Vec::new();
+        let mut leases = Vec::new();
+        while *span_idx < spans.len() {
+            let span = &spans[*span_idx];
+            if span.block_bytes == 0 {
+                *span_idx += 1;
+                *blk_idx = 0;
+                continue;
+            }
+            if span.block_bytes > self.slot_bytes {
+                break;
+            }
+            let max_fit = (self.slot_bytes - pin_off) / span.block_bytes;
+            if max_fit == 0 {
+                break;
+            }
+            let batch_count = max_fit.min(block_count - *blk_idx);
+            let byte_len = batch_count * span.block_bytes;
+            let dev_off = span.start_offset + *blk_idx * span.block_bytes;
+            let lease = if let Some(vmm) = span.buf.vmm() {
+                Some(vmm.acquire_lease(dev_off..dev_off + byte_len, vmm.backing_generation())?)
+            } else {
+                None
+            };
+            let range = span
+                .buf
+                .range_or_leased(lease.as_ref(), dev_off, byte_len)?;
+            ctx.copy_to_pinned(stream, range, &mut self.slots[slot_idx], pin_off)?;
+            if let Some(l) = lease {
+                leases.push(l);
+            }
+            entries.push((
+                span.slice_off,
+                span.block_bytes,
+                *blk_idx,
+                batch_count,
+                pin_off,
+            ));
+            pin_off += byte_len;
+            *blk_idx += batch_count;
+            if *blk_idx == block_count {
+                *span_idx += 1;
+                *blk_idx = 0;
+            }
+        }
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        stream.record(&self.events[slot_idx])?;
+        Ok(Some((entries, leases)))
+    }
+
+    /// Reads multiple contiguous multi-block device spans into
+    /// `blocks[b][span.slice_off..span.slice_off + span.block_bytes]` using one continuous
+    /// ping-pong DMA pipeline across all spans with sub-slot packing and no per-slice drains.
+    ///
+    /// Spans whose `block_bytes > slot_bytes` fall back cleanly to [`Self::read_into_chunked`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_contiguous_spans_pipelined(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        spans: &[ContiguousD2hSpan<'_>],
+        block_count: usize,
+        blocks: &mut [Vec<u8>],
+        cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        if block_count == 0 || spans.is_empty() {
+            return Ok(true);
+        }
+        Self::validate_contiguous_spans(spans, block_count, blocks)?;
+
+        let mut pending: [Option<PendingSpanSlot>; 2] = [None, None];
         let mut span_idx = 0usize;
         let mut blk_idx = 0usize;
         while span_idx < spans.len() {
@@ -6836,8 +6913,8 @@ impl PingPongStaging {
                 return Ok(false);
             }
             if spans[span_idx].block_bytes > self.slot_bytes {
-                drain_slot(self, self.next, blocks, &mut pending)?;
-                drain_slot(self, 1 - self.next, blocks, &mut pending)?;
+                self.drain_pending_span_slot(stream, self.next, blocks, &mut pending)?;
+                self.drain_pending_span_slot(stream, 1 - self.next, blocks, &mut pending)?;
                 let span = &spans[span_idx];
                 for (i, blk) in blocks
                     .iter_mut()
@@ -6864,94 +6941,33 @@ impl PingPongStaging {
 
             let slot_idx = self.next;
             self.next = 1 - self.next;
-            drain_slot(self, slot_idx, blocks, &mut pending)?;
+            self.drain_pending_span_slot(stream, slot_idx, blocks, &mut pending)?;
             if cancel.load(Ordering::SeqCst) {
                 let _ = self.drain_all(stream);
                 drop(pending);
                 return Ok(false);
             }
 
-            let mut pin_off = 0usize;
-            let mut entries = Vec::new();
-            let mut leases = Vec::new();
-            let mut slot_err: Option<EngError> = None;
-            while span_idx < spans.len() {
-                let span = &spans[span_idx];
-                if span.block_bytes == 0 {
-                    span_idx += 1;
-                    blk_idx = 0;
-                    continue;
+            match self.fill_contiguous_span_slot(
+                ctx,
+                stream,
+                spans,
+                block_count,
+                slot_idx,
+                &mut span_idx,
+                &mut blk_idx,
+            ) {
+                Ok(Some(slot)) => pending[slot_idx] = Some(slot),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = self.drain_all(stream);
+                    drop(pending);
+                    return Err(e);
                 }
-                if span.block_bytes > self.slot_bytes {
-                    break;
-                }
-                let max_fit = (self.slot_bytes - pin_off) / span.block_bytes;
-                if max_fit == 0 {
-                    break;
-                }
-                let batch_count = max_fit.min(block_count - blk_idx);
-                let byte_len = batch_count * span.block_bytes;
-                let dev_off = span.start_offset + blk_idx * span.block_bytes;
-                let lease = if let Some(vmm) = span.buf.vmm() {
-                    match vmm.acquire_lease(dev_off..dev_off + byte_len, vmm.backing_generation()) {
-                        Ok(l) => Some(l),
-                        Err(e) => {
-                            slot_err = Some(e);
-                            break;
-                        }
-                    }
-                } else {
-                    None
-                };
-                let range = match span.buf.range_or_leased(lease.as_ref(), dev_off, byte_len) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        drop(lease);
-                        slot_err = Some(e);
-                        break;
-                    }
-                };
-                if let Err(e) =
-                    ctx.copy_to_pinned(stream, range, &mut self.slots[slot_idx], pin_off)
-                {
-                    drop(lease);
-                    slot_err = Some(e);
-                    break;
-                }
-                if let Some(l) = lease {
-                    leases.push(l);
-                }
-                entries.push((
-                    span.slice_off,
-                    span.block_bytes,
-                    blk_idx,
-                    batch_count,
-                    pin_off,
-                ));
-                pin_off += byte_len;
-                blk_idx += batch_count;
-                if blk_idx == block_count {
-                    span_idx += 1;
-                    blk_idx = 0;
-                }
-            }
-            if slot_err.is_none() && !entries.is_empty() {
-                if let Err(e) = stream.record(&self.events[slot_idx]) {
-                    slot_err = Some(e);
-                } else {
-                    pending[slot_idx] = Some((entries, leases));
-                    continue;
-                }
-            }
-            if let Some(e) = slot_err {
-                let _ = self.drain_all(stream);
-                drop(leases);
-                drop(pending);
-                return Err(e);
             }
         }
-        drain_slot(self, self.next, blocks, &mut pending)?;
-        drain_slot(self, 1 - self.next, blocks, &mut pending)?;
+        self.drain_pending_span_slot(stream, self.next, blocks, &mut pending)?;
+        self.drain_pending_span_slot(stream, 1 - self.next, blocks, &mut pending)?;
         Ok(true)
     }
 
