@@ -141,8 +141,8 @@ pub(crate) fn validate_routed_yarn_override(
         return Ok(());
     }
     let header = crate::weights::shared_header(file, max_header_bytes)?;
-    let is_routed =
-        header.meta("general.architecture") == Some(&MetaValue::String(arch.to_owned()));
+    let is_routed = crate::family::gguf_model::read_architecture(&header, EngError::Checkpoint)
+        .is_ok_and(|found| found == arch);
     let has_yarn = matches!(
         header.meta(&format!("{arch}.rope.scaling.type")),
         Some(MetaValue::String(kind)) if kind == "yarn"
