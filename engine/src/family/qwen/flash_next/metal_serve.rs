@@ -141,13 +141,7 @@ mod launch {
             let ty = tensor_type(header, name)?;
             let mapped = match ty {
                 GgufType::F16 => HyperDtype::F16,
-                GgufType::Bf16 => {
-                    // `stage_converted_weights` encodes all shifted hyper norms as F16;
-                    // BF16 norm staging must land before admitting BF16 hyper checkpoints.
-                    return Err(EngError::Checkpoint(format!(
-                        "{FAMILY_LABEL}: BF16 hyper tensor {name} is not yet supported by Metal F16 norm staging"
-                    )));
-                }
+                GgufType::Bf16 => HyperDtype::Bf16,
                 GgufType::Q80 => HyperDtype::Q80AndF16,
                 GgufType::F32 => {
                     push_unique(f16_cast, name);
@@ -277,16 +271,17 @@ mod launch {
         let plan = qwen4_step_plan(model)?;
         let cfg = model.config();
         let d = &cfg.dims;
-        let head_tensors = [
-            "output_hc_norm.weight".to_owned(),
-            "output_hc_down.weight".to_owned(),
-            "output_hc_up.weight".to_owned(),
-        ];
-        let (exclude_tensors, gamma_one_plus_w_f16, gamma_one_plus_w_f32, mut f16_cast_raw) =
+        let head_tensors = ["norm", "down", "up"].map(|s| format!("output_hc_{s}.weight"));
+        let (exclude_tensors, gamma_hyper, gamma_one_plus_w_f32, mut f16_cast_raw) =
             classify_tensors(model);
         let header = model.weights.header();
         let hyper_dtype =
             resolve_hyper_dtype(header, &plan.layers, &head_tensors, &mut f16_cast_raw)?;
+        let (gamma_one_plus_w_f16, gamma_one_plus_w_bf16) = if hyper_dtype == HyperDtype::Bf16 {
+            (Vec::new(), gamma_hyper)
+        } else {
+            (gamma_hyper, Vec::new())
+        };
         let ngram = match plan.input_rows {
             Some(ir) => {
                 let table = header.tensor(&ir.table).ok_or_else(|| {
@@ -418,6 +413,7 @@ mod launch {
             ngram,
             exclude_tensors,
             gamma_one_plus_w_f16,
+            gamma_one_plus_w_bf16,
             gamma_one_plus_w_f32,
             f16_cast_raw,
         })
@@ -591,6 +587,32 @@ mod tests {
         assert!(
             matches!(err, EngError::Checkpoint(ref msg) if msg.contains("stored layer 4")),
             "expected missing layer 4 refusal, got {err:?}"
+        );
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn flash_next_metal_adapter_refuses_non_iq4_nl_ple_table() {
+        let small = super::super::load::gguf::smallmodel::write_shaped(
+            7,
+            &super::super::load::gguf::testkit::Geometry {
+                layers: 40,
+                expert_ffn: 32,
+                shared_ffn: 32,
+                ..super::super::load::gguf::smallmodel::small_geometry()
+            },
+            crate::weights::GgufType::Q80,
+        );
+        let model = super::super::load::gguf::GgufModel::open(&small.first)
+            .expect("open")
+            .expect("qwen4exp model");
+        let err = match gated_sparse_spec_from_gguf(&model) {
+            Err(e) => e,
+            Ok(_) => panic!("non-IQ4_NL PLE table must be refused"),
+        };
+        assert!(
+            matches!(err, EngError::Checkpoint(ref msg) if msg.contains("Metal PLE requires IQ4_NL table rows aligned to 32")),
+            "expected non-IQ4_NL PLE refusal, got {err:?}"
         );
     }
 }

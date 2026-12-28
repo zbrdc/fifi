@@ -39,7 +39,7 @@ use crate::kernels::metal::{
     MetalFrame, MetalWeights, WeightMap,
 };
 use crate::weights::{GgufHeader, MetaValue, dequantize};
-use half::f16;
+use half::{bf16, f16};
 
 /// Model-agnostic geometry passed by a hybrid-attention family into [`MetalStepRunner::open_gguf_hybrid`].
 pub(crate) struct HybridMetalSpec {
@@ -296,6 +296,7 @@ pub(crate) struct GatedSparseModelSpec {
     pub(crate) ngram: Option<NgramSpec>,
     pub(crate) exclude_tensors: Vec<String>,
     pub(crate) gamma_one_plus_w_f16: Vec<String>,
+    pub(crate) gamma_one_plus_w_bf16: Vec<String>,
     pub(crate) gamma_one_plus_w_f32: Vec<String>,
     pub(crate) f16_cast_raw: Vec<String>,
 }
@@ -328,28 +329,39 @@ fn encode_f16_le(values: &[f32]) -> Vec<u8> {
     dead_code,
     reason = "wired into Qwen4 Metal serving in a follow-up slice"
 )]
+fn encode_bf16_le(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 2);
+    for &v in values {
+        out.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
+    }
+    out
+}
+
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
 fn stage_converted_weights(
     ctx: &MetalContext,
     map: &WeightMap,
     spec: &GatedSparseModelSpec,
 ) -> Result<Vec<(String, MetalBuffer)>, EngError> {
     let mut out = Vec::new();
-    for name in &spec.gamma_one_plus_w_f16 {
-        let t = map.header().tensor(name).ok_or_else(|| {
-            EngError::Checkpoint(format!("{}: missing tensor {name}", spec.family))
-        })?;
-        let vals = dequantize(t.ggml_type(), map.tensor_bytes(name)?)?;
-        let shifted: Vec<f32> = vals.into_iter().map(|v| v - 1.0).collect();
-        out.push((name.clone(), ctx.upload(&encode_f16_le(&shifted))?));
-    }
-    for name in &spec.gamma_one_plus_w_f32 {
-        let t = map.header().tensor(name).ok_or_else(|| {
-            EngError::Checkpoint(format!("{}: missing tensor {name}", spec.family))
-        })?;
-        let vals = dequantize(t.ggml_type(), map.tensor_bytes(name)?)?;
-        let shifted: Vec<f32> = vals.into_iter().map(|v| v - 1.0).collect();
-        out.push((name.clone(), ctx.upload(&f32_bytes(&shifted))?));
-    }
+    let mut stage_shifted =
+        |names: &[String], encode: fn(&[f32]) -> Vec<u8>| -> Result<(), EngError> {
+            for name in names {
+                let t = map.header().tensor(name).ok_or_else(|| {
+                    EngError::Checkpoint(format!("{}: missing tensor {name}", spec.family))
+                })?;
+                let vals = dequantize(t.ggml_type(), map.tensor_bytes(name)?)?;
+                let shifted: Vec<f32> = vals.into_iter().map(|v| v - 1.0).collect();
+                out.push((name.clone(), ctx.upload(&encode(&shifted))?));
+            }
+            Ok(())
+        };
+    stage_shifted(&spec.gamma_one_plus_w_f16, encode_f16_le)?;
+    stage_shifted(&spec.gamma_one_plus_w_bf16, encode_bf16_le)?;
+    stage_shifted(&spec.gamma_one_plus_w_f32, f32_bytes)?;
     for name in &spec.f16_cast_raw {
         let t = map.header().tensor(name).ok_or_else(|| {
             EngError::Checkpoint(format!("{}: missing tensor {name}", spec.family))
@@ -4142,7 +4154,6 @@ mod host_kv_format_tests {
 pub(super) mod tests {
     use super::*;
     use crate::kernels::metal::MetalQuantType;
-    use half::f16;
     use std::io::Write;
     use std::time::Instant;
 
@@ -7414,6 +7425,7 @@ pub(super) mod tests {
         ngram_conv_k: usize,
         ngram_order: usize,
         ngram_scale: f32,
+        hyper_bf16: bool,
         inv_freq: Vec<f32>,
         ple_table: Vec<u8>,
         tensors: std::collections::HashMap<String, Vec<f64>>,
@@ -7543,7 +7555,14 @@ pub(super) mod tests {
             let nw: Vec<f64> = self
                 .w(norm)
                 .iter()
-                .map(|&v| f64::from(f16::from_f32((v - 1.0) as f32).to_f32()))
+                .map(|&v| {
+                    let s = (v - 1.0) as f32;
+                    if self.hyper_bf16 {
+                        f64::from(bf16::from_f32(s).to_f32())
+                    } else {
+                        f64::from(f16::from_f32(s).to_f32())
+                    }
+                })
                 .collect();
             let mut normed = vec![0.0f64; w];
             for s in 0..b {
@@ -7981,6 +8000,10 @@ pub(super) mod tests {
     }
 
     fn write_synthetic_qwen4_gguf(path: &Path) -> SyntheticQwen4Ref {
+        write_synthetic_qwen4_gguf_with_hyper(path, false)
+    }
+
+    fn write_synthetic_qwen4_gguf_with_hyper(path: &Path, use_bf16: bool) -> SyntheticQwen4Ref {
         use crate::weights::GgufType;
 
         struct TensorSpec {
@@ -8043,6 +8066,24 @@ pub(super) mod tests {
                     data: bytes,
                 });
             }
+            fn add_hyper(&mut self, use_bf16: bool, name: &str, dims: Vec<u64>, vals: Vec<f32>) {
+                if use_bf16 {
+                    let bytes = encode_bf16_le(&vals);
+                    let dec: Vec<f64> = vals
+                        .iter()
+                        .map(|&v| f64::from(bf16::from_f32(v).to_f32()))
+                        .collect();
+                    self.refs.insert(name.to_owned(), dec);
+                    self.tensors.push(TensorSpec {
+                        name: name.to_owned(),
+                        dims,
+                        ggml_type: 30, // GgufType::Bf16
+                        data: bytes,
+                    });
+                } else {
+                    self.add_f16(name, dims, vals);
+                }
+            }
             fn add_q80(&mut self, name: &str, dims: Vec<u64>, seed: u64) {
                 let cols = dims[0] as usize;
                 let rows: usize = dims[1..].iter().map(|&d| d as usize).product();
@@ -8071,17 +8112,20 @@ pub(super) mod tests {
         let one_plus_f16 = |n: usize, nf: &mut dyn FnMut(f32) -> f32| -> Vec<f32> {
             (0..n).map(|_| 1.0 + nf(0.15)).collect()
         };
-        b.add_f16(
+        b.add_hyper(
+            use_bf16,
             "output_hc_norm.weight",
             vec![width as u64],
             one_plus_f16(width, &mut next_f32),
         );
-        b.add_f16(
+        b.add_hyper(
+            use_bf16,
             "output_hc_down.weight",
             vec![width as u64, rank as u64],
             (0..rank * width).map(|_| next_f32(0.08)).collect(),
         );
-        b.add_f16(
+        b.add_hyper(
+            use_bf16,
             "output_hc_up.weight",
             vec![rank as u64, width as u64],
             (0..rank * width).map(|_| next_f32(0.08)).collect(),
@@ -8089,22 +8133,26 @@ pub(super) mod tests {
 
         for stem in ["blk.0", "blk.1"] {
             for half in ["attn", "ffn"] {
-                b.add_f16(
+                b.add_hyper(
+                    use_bf16,
                     &format!("{stem}.{half}_hc_norm.weight"),
                     vec![width as u64],
                     one_plus_f16(width, &mut next_f32),
                 );
-                b.add_f16(
+                b.add_hyper(
+                    use_bf16,
                     &format!("{stem}.{half}_hc_down.weight"),
                     vec![width as u64, rank as u64],
                     (0..rank * width).map(|_| next_f32(0.08)).collect(),
                 );
-                b.add_f16(
+                b.add_hyper(
+                    use_bf16,
                     &format!("{stem}.{half}_hc_up.weight"),
                     vec![rank as u64, width as u64],
                     (0..rank * width).map(|_| next_f32(0.08)).collect(),
                 );
-                b.add_f16(
+                b.add_hyper(
+                    use_bf16,
                     &format!("{stem}.{half}_hc_inject.weight"),
                     vec![width as u64, branches as u64],
                     (0..branches * width).map(|_| next_f32(0.08)).collect(),
@@ -8364,9 +8412,260 @@ pub(super) mod tests {
             ngram_conv_k,
             ngram_order,
             ngram_scale,
+            hyper_bf16: use_bf16,
             inv_freq,
             ple_table,
             tensors: refs,
+        }
+    }
+
+    fn open_synthetic_qwen4_runner(
+        path: &Path,
+        r: &SyntheticQwen4Ref,
+        cache_rows: usize,
+        max_chunk: usize,
+        use_bf16: bool,
+    ) -> MetalStepRunner {
+        let ple_table = r.ple_table.clone();
+        let hyper_dtype = if use_bf16 {
+            HyperDtype::Bf16
+        } else {
+            HyperDtype::F16
+        };
+        MetalStepRunner::open_gguf_gated_sparse(path, cache_rows, max_chunk, |_| {
+            let hc_halves = |stem: &str| {
+                [
+                    [
+                        format!("{stem}.attn_hc_norm.weight"),
+                        format!("{stem}.attn_hc_down.weight"),
+                        format!("{stem}.attn_hc_up.weight"),
+                        format!("{stem}.attn_hc_inject.weight"),
+                    ],
+                    [
+                        format!("{stem}.ffn_hc_norm.weight"),
+                        format!("{stem}.ffn_hc_down.weight"),
+                        format!("{stem}.ffn_hc_up.weight"),
+                        format!("{stem}.ffn_hc_inject.weight"),
+                    ],
+                ]
+            };
+            let moe_names = |stem: &str| {
+                Forward::Routed(moe::Names {
+                    router: format!("{stem}.ffn_gate_inp.weight"),
+                    rule: moe::Router::Softmax {
+                        shared_gate: format!("{stem}.ffn_gate_inp_shexp.weight"),
+                    },
+                    stacks: [
+                        format!("{stem}.ffn_gate_exps.weight"),
+                        format!("{stem}.ffn_up_exps.weight"),
+                        format!("{stem}.ffn_down_exps.weight"),
+                    ],
+                    shared: [
+                        format!("{stem}.ffn_gate_shexp.weight"),
+                        format!("{stem}.ffn_up_shexp.weight"),
+                        format!("{stem}.ffn_down_shexp.weight"),
+                    ],
+                })
+            };
+            let idx_geom = crate::family::spec::IndexerGeometry {
+                heads: r.idx_heads as u32,
+                key_heads: 1,
+                head_dim: r.idx_dim as u32,
+                ratio: r.ratio as u32,
+                budget: r.budget as u32,
+            };
+            let layers = vec![
+                Layer {
+                    norms: [None, None],
+                    site: Site::Gated {
+                        halves: hc_halves("blk.0"),
+                    },
+                    mixer: Mixer::Delta {
+                        names: Box::new(delta::DeltaNames::fused("blk.0")),
+                        slot: 0,
+                    },
+                    forward: moe_names("blk.0"),
+                },
+                Layer {
+                    norms: [None, None],
+                    site: Site::Gated {
+                        halves: hc_halves("blk.1"),
+                    },
+                    mixer: Mixer::Attend {
+                        scoring: Scoring::Sparse {
+                            attend: Box::new(Scoring::Rotary {
+                                stem: "blk.1".to_owned(),
+                                gate: None,
+                                norms: true,
+                                sinks: None,
+                            }),
+                            indexer: Box::new(crate::family::step::indexer::Indexer {
+                                names: crate::family::step::indexer::IndexerNames {
+                                    query: "blk.1.indexer.q_proj.weight".to_owned(),
+                                    key: "blk.1.indexer.k_proj.weight".to_owned(),
+                                    q_norm: "blk.1.indexer.q_norm.weight".to_owned(),
+                                    k_norm: "blk.1.indexer.k_norm.weight".to_owned(),
+                                },
+                                geometry: idx_geom,
+                            }),
+                        },
+                        slot: 0,
+                    },
+                    forward: moe_names("blk.1"),
+                },
+            ];
+            let mut gamma_hyper = vec!["output_hc_norm.weight".to_owned()];
+            for stem in ["blk.0", "blk.1"] {
+                for half in ["attn", "ffn"] {
+                    gamma_hyper.push(format!("{stem}.{half}_hc_norm.weight"));
+                }
+            }
+            let (gamma_one_plus_w_f16, gamma_one_plus_w_bf16) = if use_bf16 {
+                (Vec::new(), gamma_hyper)
+            } else {
+                (gamma_hyper, Vec::new())
+            };
+            let gamma_f32 = vec![
+                "blk.1.indexer.q_norm.weight".to_owned(),
+                "blk.1.indexer.k_norm.weight".to_owned(),
+                "blk.1.ple_norm_key.weight".to_owned(),
+                "blk.1.ple_norm_query.weight".to_owned(),
+                "blk.1.ple_norm_conv.weight".to_owned(),
+            ];
+            Ok(GatedSparseModelSpec {
+                family: "qwen4exp-test",
+                layers,
+                hidden: r.hidden,
+                vocab: r.vocab,
+                eps: r.eps,
+                delta_dims: Some(delta::Dims {
+                    key_heads: r.key_heads,
+                    key_dim: r.key_dim,
+                    value_heads: r.value_heads,
+                    value_dim: r.value_dim,
+                    conv_kernel: r.conv_kernel,
+                    conv_dim: 2 * r.key_heads * r.key_dim + r.value_heads * r.value_dim,
+                }),
+                delta_heads_form: delta::GdnHeadsForm::AddEpsSigmoid,
+                attn_dims: attend::Dims {
+                    heads: r.hq,
+                    kv_heads: r.hkv,
+                    head_dim: r.hd,
+                    rot_dims: r.rot_dims,
+                    freq_base: 1_000_000.0,
+                    eps: r.eps,
+                    scale: 1.0 / (r.hd as f32).sqrt(),
+                    row_splits: 4,
+                },
+                moe_dims: Some((r.experts, r.used, r.ff, r.ff)),
+                inv_freqs: r.inv_freq.clone(),
+                position_encoding: PositionEncoding::Rotary {
+                    rot_dims: r.rot_dims,
+                    freq_base_bits: 1_000_000.0f32.to_bits(),
+                    scaling_factor_bits: 1.0f32.to_bits(),
+                    original_context: cache_rows,
+                    sections: [0, 0, 0],
+                    local_freq_base_bits: None,
+                },
+                gated: GatedSiteSpec {
+                    branches: r.branches,
+                    rank: r.rank,
+                    head_tensors: [
+                        "output_hc_norm.weight".to_owned(),
+                        "output_hc_down.weight".to_owned(),
+                        "output_hc_up.weight".to_owned(),
+                    ],
+                    head_dtype: hyper_dtype,
+                    half_dtypes: [hyper_dtype, hyper_dtype],
+                },
+                sparse: SparseIndexerSpec {
+                    dims: attend::IndexerDims::new(
+                        r.idx_heads as u32,
+                        r.idx_dim as u32,
+                        r.ratio as u32,
+                        r.budget as u32,
+                        r.rot_dims as u32,
+                        1_000_000.0,
+                        r.eps,
+                    )?,
+                    format: QsaIndexFormat::Int8G32,
+                },
+                ngram: Some(NgramSpec {
+                    layer: 1,
+                    branches: r.branches,
+                    hidden: r.hidden,
+                    embed: r.ngram_embed,
+                    rows_per_token: r.ngram_rows_per_token,
+                    row_dim: r.ngram_row_dim,
+                    row_bytes: r.ngram_row_bytes,
+                    conv_kernel: r.ngram_conv_k,
+                    ngram: r.ngram_order,
+                    eps: r.eps,
+                    scale: r.ngram_scale,
+                    dtype: DenseDtype::F16,
+                    key: "blk.1.ple_key.weight".to_owned(),
+                    value: "blk.1.ple_value.weight".to_owned(),
+                    norm_key: "blk.1.ple_norm_key.weight".to_owned(),
+                    norm_query: "blk.1.ple_norm_query.weight".to_owned(),
+                    norm_conv: "blk.1.ple_norm_conv.weight".to_owned(),
+                    conv: "blk.1.ple_conv1d.weight".to_owned(),
+                    source: Box::new(MemNgramSource {
+                        row_dim: r.ngram_row_dim,
+                        row_bytes: r.ngram_row_bytes,
+                        vocab: r.vocab,
+                        table: ple_table,
+                    }),
+                }),
+                exclude_tensors: vec!["per_layer_token_embd.weight".to_owned()],
+                gamma_one_plus_w_f16,
+                gamma_one_plus_w_bf16,
+                gamma_one_plus_w_f32: gamma_f32,
+                f16_cast_raw: Vec::new(),
+            })
+        })
+        .expect("open_gguf_gated_sparse")
+    }
+
+    #[test]
+    fn metal_step_runner_qwen4_bf16_hyper_matches_host_reference() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-qwen4-bf16.gguf");
+        let r = write_synthetic_qwen4_gguf_with_hyper(&path, true);
+        let (cache_rows, max_chunk) = (32usize, 8usize);
+        let mut runner = open_synthetic_qwen4_runner(&path, &r, cache_rows, max_chunk, true);
+        let tokens = [1u32, 2, 3, 4];
+        let conv_dim = 2 * r.key_heads * r.key_dim + r.value_heads * r.value_dim;
+        let ple_ring_len = crate::family::step::input_rows::ring_len(
+            r.branches * r.hidden,
+            r.ngram_conv_k,
+            r.ngram_order,
+        )
+        .expect("ple ring_len");
+        let mut ref_state = RefState {
+            conv_ring: vec![0.0f64; conv_dim * (r.conv_kernel - 1)],
+            rec: vec![0.0f64; r.value_heads * r.key_dim * r.value_dim],
+            history: Vec::new(),
+            ple_ring: vec![0.0f64; ple_ring_len],
+            k_cache: vec![vec![0.0f64; r.hkv * r.hd]; cache_rows],
+            v_cache: vec![vec![0.0f64; r.hkv * r.hd]; cache_rows],
+            idx_ring: vec![vec![0.0f64; r.idx_dim]; r.ratio],
+            idx_keys: Vec::new(),
+        };
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let got = runner.decode_logits(tok, pos).expect("decode_logits");
+            let want = r.step(tok, pos, &mut ref_state);
+            let mut max_abs = 0.0f32;
+            let mut max_mag = 0.0f32;
+            for (&g, &w) in got.iter().zip(&want) {
+                assert!(g.is_finite(), "non-finite logit at pos {pos}");
+                max_abs = max_abs.max((g - w).abs());
+                max_mag = max_mag.max(g.abs());
+            }
+            assert!(max_mag > 1e-4, "trivial logits at pos {pos}: {max_mag}");
+            assert!(
+                max_abs <= 1e-2,
+                "bf16 hyper pos {pos} decode max_abs={max_abs} > 1e-2"
+            );
         }
     }
 
@@ -8375,195 +8674,8 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("tiny-qwen4.gguf");
         let r = write_synthetic_qwen4_gguf(&path);
-        let ple_table = r.ple_table.clone();
         let (cache_rows, max_chunk) = (32usize, 8usize);
-        let mut runner =
-            MetalStepRunner::open_gguf_gated_sparse(&path, cache_rows, max_chunk, |_| {
-                let hc_halves = |stem: &str| {
-                    [
-                        [
-                            format!("{stem}.attn_hc_norm.weight"),
-                            format!("{stem}.attn_hc_down.weight"),
-                            format!("{stem}.attn_hc_up.weight"),
-                            format!("{stem}.attn_hc_inject.weight"),
-                        ],
-                        [
-                            format!("{stem}.ffn_hc_norm.weight"),
-                            format!("{stem}.ffn_hc_down.weight"),
-                            format!("{stem}.ffn_hc_up.weight"),
-                            format!("{stem}.ffn_hc_inject.weight"),
-                        ],
-                    ]
-                };
-                let moe_names = |stem: &str| {
-                    Forward::Routed(moe::Names {
-                        router: format!("{stem}.ffn_gate_inp.weight"),
-                        rule: moe::Router::Softmax {
-                            shared_gate: format!("{stem}.ffn_gate_inp_shexp.weight"),
-                        },
-                        stacks: [
-                            format!("{stem}.ffn_gate_exps.weight"),
-                            format!("{stem}.ffn_up_exps.weight"),
-                            format!("{stem}.ffn_down_exps.weight"),
-                        ],
-                        shared: [
-                            format!("{stem}.ffn_gate_shexp.weight"),
-                            format!("{stem}.ffn_up_shexp.weight"),
-                            format!("{stem}.ffn_down_shexp.weight"),
-                        ],
-                    })
-                };
-                let idx_geom = crate::family::spec::IndexerGeometry {
-                    heads: r.idx_heads as u32,
-                    key_heads: 1,
-                    head_dim: r.idx_dim as u32,
-                    ratio: r.ratio as u32,
-                    budget: r.budget as u32,
-                };
-                let layers = vec![
-                    Layer {
-                        norms: [None, None],
-                        site: Site::Gated {
-                            halves: hc_halves("blk.0"),
-                        },
-                        mixer: Mixer::Delta {
-                            names: Box::new(delta::DeltaNames::fused("blk.0")),
-                            slot: 0,
-                        },
-                        forward: moe_names("blk.0"),
-                    },
-                    Layer {
-                        norms: [None, None],
-                        site: Site::Gated {
-                            halves: hc_halves("blk.1"),
-                        },
-                        mixer: Mixer::Attend {
-                            scoring: Scoring::Sparse {
-                                attend: Box::new(Scoring::Rotary {
-                                    stem: "blk.1".to_owned(),
-                                    gate: None,
-                                    norms: true,
-                                    sinks: None,
-                                }),
-                                indexer: Box::new(crate::family::step::indexer::Indexer {
-                                    names: crate::family::step::indexer::IndexerNames {
-                                        query: "blk.1.indexer.q_proj.weight".to_owned(),
-                                        key: "blk.1.indexer.k_proj.weight".to_owned(),
-                                        q_norm: "blk.1.indexer.q_norm.weight".to_owned(),
-                                        k_norm: "blk.1.indexer.k_norm.weight".to_owned(),
-                                    },
-                                    geometry: idx_geom,
-                                }),
-                            },
-                            slot: 0,
-                        },
-                        forward: moe_names("blk.1"),
-                    },
-                ];
-                let mut gamma_f16 = vec!["output_hc_norm.weight".to_owned()];
-                for stem in ["blk.0", "blk.1"] {
-                    for half in ["attn", "ffn"] {
-                        gamma_f16.push(format!("{stem}.{half}_hc_norm.weight"));
-                    }
-                }
-                let gamma_f32 = vec![
-                    "blk.1.indexer.q_norm.weight".to_owned(),
-                    "blk.1.indexer.k_norm.weight".to_owned(),
-                    "blk.1.ple_norm_key.weight".to_owned(),
-                    "blk.1.ple_norm_query.weight".to_owned(),
-                    "blk.1.ple_norm_conv.weight".to_owned(),
-                ];
-                Ok(GatedSparseModelSpec {
-                    family: "qwen4exp-test",
-                    layers,
-                    hidden: r.hidden,
-                    vocab: r.vocab,
-                    eps: r.eps,
-                    delta_dims: Some(delta::Dims {
-                        key_heads: r.key_heads,
-                        key_dim: r.key_dim,
-                        value_heads: r.value_heads,
-                        value_dim: r.value_dim,
-                        conv_kernel: r.conv_kernel,
-                        conv_dim: 2 * r.key_heads * r.key_dim + r.value_heads * r.value_dim,
-                    }),
-                    delta_heads_form: delta::GdnHeadsForm::AddEpsSigmoid,
-                    attn_dims: attend::Dims {
-                        heads: r.hq,
-                        kv_heads: r.hkv,
-                        head_dim: r.hd,
-                        rot_dims: r.rot_dims,
-                        freq_base: 1_000_000.0,
-                        eps: r.eps,
-                        scale: 1.0 / (r.hd as f32).sqrt(),
-                        row_splits: 4,
-                    },
-                    moe_dims: Some((r.experts, r.used, r.ff, r.ff)),
-                    inv_freqs: r.inv_freq.clone(),
-                    position_encoding: PositionEncoding::Rotary {
-                        rot_dims: r.rot_dims,
-                        freq_base_bits: 1_000_000.0f32.to_bits(),
-                        scaling_factor_bits: 1.0f32.to_bits(),
-                        original_context: cache_rows,
-                        sections: [0, 0, 0],
-                        local_freq_base_bits: None,
-                    },
-                    gated: GatedSiteSpec {
-                        branches: r.branches,
-                        rank: r.rank,
-                        head_tensors: [
-                            "output_hc_norm.weight".to_owned(),
-                            "output_hc_down.weight".to_owned(),
-                            "output_hc_up.weight".to_owned(),
-                        ],
-                        head_dtype: HyperDtype::F16,
-                        half_dtypes: [HyperDtype::F16, HyperDtype::F16],
-                    },
-                    sparse: SparseIndexerSpec {
-                        dims: attend::IndexerDims::new(
-                            r.idx_heads as u32,
-                            r.idx_dim as u32,
-                            r.ratio as u32,
-                            r.budget as u32,
-                            r.rot_dims as u32,
-                            1_000_000.0,
-                            r.eps,
-                        )?,
-                        format: QsaIndexFormat::Int8G32,
-                    },
-                    ngram: Some(NgramSpec {
-                        layer: 1,
-                        branches: r.branches,
-                        hidden: r.hidden,
-                        embed: r.ngram_embed,
-                        rows_per_token: r.ngram_rows_per_token,
-                        row_dim: r.ngram_row_dim,
-                        row_bytes: r.ngram_row_bytes,
-                        conv_kernel: r.ngram_conv_k,
-                        ngram: r.ngram_order,
-                        eps: r.eps,
-                        scale: r.ngram_scale,
-                        dtype: DenseDtype::F16,
-                        key: "blk.1.ple_key.weight".to_owned(),
-                        value: "blk.1.ple_value.weight".to_owned(),
-                        norm_key: "blk.1.ple_norm_key.weight".to_owned(),
-                        norm_query: "blk.1.ple_norm_query.weight".to_owned(),
-                        norm_conv: "blk.1.ple_norm_conv.weight".to_owned(),
-                        conv: "blk.1.ple_conv1d.weight".to_owned(),
-                        source: Box::new(MemNgramSource {
-                            row_dim: r.ngram_row_dim,
-                            row_bytes: r.ngram_row_bytes,
-                            vocab: r.vocab,
-                            table: ple_table,
-                        }),
-                    }),
-                    exclude_tensors: vec!["per_layer_token_embd.weight".to_owned()],
-                    gamma_one_plus_w_f16: gamma_f16,
-                    gamma_one_plus_w_f32: gamma_f32,
-                    f16_cast_raw: Vec::new(),
-                })
-            })
-            .expect("open_gguf_gated_sparse");
+        let mut runner = open_synthetic_qwen4_runner(&path, &r, cache_rows, max_chunk, false);
 
         // Fail-closed lifecycle checks for PLE n-gram and QSA sparse state.
         match runner.keep(1) {
