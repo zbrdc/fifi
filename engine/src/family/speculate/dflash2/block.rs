@@ -178,8 +178,18 @@ impl Drafter for Dflash2Drafter {
         }
         let profile = dflash2_profile_enabled();
         let t_embed = profile.then(std::time::Instant::now);
-        let mut noise = vec![ctx.output.embedding(c.mask_token_id)?; c.block_size];
-        noise[0] = ctx.output.embedding(anchor)?;
+        let mask_emb = ctx.output.embedding(c.mask_token_id)?;
+        let anchor_emb = ctx.output.embedding(anchor)?;
+        if mask_emb.len() != c.hidden || anchor_emb.len() != c.hidden {
+            return Err(bad(format!(
+                "target embedding width mismatch (mask={}, anchor={}, expected {})",
+                mask_emb.len(),
+                anchor_emb.len(),
+                c.hidden
+            )));
+        }
+        let mut noise = vec![mask_emb; c.block_size];
+        noise[0] = anchor_emb;
         let embed_ms = t_embed.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         let count = room.min(c.block_size.saturating_sub(1));
         let t_all = profile.then(std::time::Instant::now);

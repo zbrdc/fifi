@@ -286,7 +286,7 @@ mod tests {
         write_synthetic_muse_gguf_with_ctx(&target_path, 64);
         std::fs::write(
             &draft_path,
-            synthetic_dflash2_gguf_for("dflash.target_visits", &[0, 1], 128, 32, Some(1.0)),
+            synthetic_dflash2_gguf_for("dflash.target_visits", &[0, 1], 128, 128, 32, Some(1.0)),
         )
         .expect("write synthetic dflash2");
 
@@ -356,7 +356,7 @@ mod tests {
         write_synthetic_qwen35moe_gguf(&target_path);
         std::fs::write(
             &draft_path,
-            synthetic_dflash2_gguf_for("dflash.target_visits", &[0, 1], 256, 64, None),
+            synthetic_dflash2_gguf_for("dflash.target_visits", &[0, 1], 256, 256, 64, None),
         )
         .expect("write synthetic dflash2 qwen");
 

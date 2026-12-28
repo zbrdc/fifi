@@ -127,12 +127,26 @@ pub(in crate::family::speculate) fn synthetic_dflash2_gguf(target_key: &str) -> 
 pub(crate) fn synthetic_dflash2_gguf_for(
     target_key: &str,
     target_visits: &[i32],
+    draft_hidden: usize,
     target_hidden: usize,
     vocab: usize,
     softcap: Option<f32>,
 ) -> Vec<u8> {
+    assert!(
+        draft_hidden >= 8 && draft_hidden.is_multiple_of(8),
+        "draft_hidden ({draft_hidden}) must be a positive multiple of 8"
+    );
     let mut b = GgufBuilder::new();
-    let (hid, ffn, hq, hkv, hd, rank, ck, cg) = (16usize, 32, 4, 2, 4, 8, 2, 4);
+    let (hid, ffn, hq, hkv, hd, rank, ck, cg) = (
+        draft_hidden,
+        draft_hidden * 2,
+        4usize,
+        2,
+        draft_hidden / 4,
+        8,
+        2,
+        4,
+    );
     let target_hid = target_hidden;
     let q = hq * hd;
     let kv = hkv * hd;
@@ -236,6 +250,7 @@ pub(crate) fn synthetic_dflash2_gguf_with(
     synthetic_dflash2_gguf_for(
         target_key,
         &[1, 3],
+        16,
         target_hidden_size.unwrap_or(16),
         32,
         softcap,
@@ -429,6 +444,48 @@ fn opens_unsoftcapped_and_wider_target_hidden_dflash2() {
         .unwrap();
     assert_eq!(prop.tokens.len(), 3);
     assert!(prop.tokens.iter().all(|&t| (t as usize) < 32));
+}
+
+#[test]
+fn propose_conditioned_rejects_mismatched_embedding_width() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mismatch_dflash2.gguf");
+    std::fs::write(
+        &path,
+        synthetic_dflash2_gguf_for("dflash.target_visits", &[0, 1], 16, 32, 32, Some(1.0)),
+    )
+    .unwrap();
+    let mut drafter = Dflash2Drafter::open(&path).unwrap();
+    let features: Vec<Arc<[f32]>> = (0..2)
+        .map(|t| {
+            Arc::<[f32]>::from(
+                (0..64)
+                    .map(|i| ((t * 64 + i) as f32 * 0.05).sin())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let output = MockOutput {
+        hidden: 32,
+        vocab: 32,
+    };
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    let lineage = Arc::new(());
+    let cond = TargetConditioning {
+        features: &features,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        lineage: &lineage,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        device_taps: None,
+        output: &output,
+    };
+    let err = drafter
+        .propose_conditioned(&[1, 2, 7], 3, Some(cond))
+        .unwrap_err();
+    assert!(
+        matches!(err, EngError::BadRequest(ref msg) if msg.contains("target embedding width mismatch")),
+        "unexpected error: {err:?}"
+    );
 }
 
 #[test]
