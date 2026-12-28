@@ -238,6 +238,14 @@ pub(crate) mod tiered_classify;
 /// Qualification only: the device harnesses and the offline verdict are tests.
 #[cfg(test)]
 pub(crate) mod token_forcing;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged: #174 Slice 3A GGUF ViT weight loader; Slice 3B wires into MmprojEncoder"
+    )
+)]
+pub(crate) mod vit_gguf;
 pub mod weight_plan;
 #[allow(
     dead_code,
