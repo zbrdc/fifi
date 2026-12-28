@@ -221,7 +221,8 @@ template <int K, int Rows>
 bool try_tile(const inference_cuda_matvec_q4k_args &args, size_t x_row_bytes, void *stream,
               bool evict_first) {
     // Alignment holds across all rows: weight blocks are 144 B, input block pairs 72 B.
-    static_assert(Rows % (2 * kWarps) == 0 && Rows > kSharedRowLimit);
+    static_assert(Rows % (2 * kWarps) == 0 && Rows > kSharedRowLimit &&
+                  ((K / 32) * kXBlock) % 8 == 0);
     if (args.ncols != 8 || args.k != K || args.rows != Rows ||
         x_row_bytes != K / 32 * kXBlock || !fifi_matvec::aligned(args.w, 16) ||
         !fifi_matvec::aligned(args.x_q8, 8)) {

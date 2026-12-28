@@ -3404,20 +3404,23 @@ fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
 
 /// The Q4_K kernel enables `FastAligned` (`uint4` headers, `uint2` codes, `int2` `act1` loads)
 /// when `w` is 16-byte aligned and `x_q8` is 8-byte aligned with an 8-byte-aligned row stride.
-/// Offsetting `w` by 4 bytes (2-byte path), `w` by 8 bytes (8-byte aligned, under 16 bytes), or
-/// `x_q8` by 4 bytes (4-byte aligned, under 8 bytes) passes `plan_matvec`'s 4-byte alignment gate
-/// and forces the `FastAligned = false` fallback. All fallback cases must match the aligned
-/// launch bit-for-bit across `WarpsPerRow` values (1, 2, 4) and both `RowsPerWarp` modes (1 and 2,
-/// including odd row counts).
+/// Offsetting `w` by 4 bytes (4-byte aligned, clearing 16-byte alignment), `w` by 8 bytes
+/// (8-byte aligned, clearing 16-byte alignment), or `x_q8` by 4 bytes (4-byte aligned, clearing
+/// 8-byte alignment), or padding `x_row_bytes` by 4 bytes (4-byte aligned, clearing 8-byte stride)
+/// forces the `FastAligned = false` 2-byte-read fallback. All fallback cases must match the aligned
+/// launch bit-for-bit across `WarpsPerRow` values (1, 2, 4), `RowsPerWarp` modes (1 and 2,
+/// including odd row counts), and widths up to `ncols = 16`.
 #[test]
 fn matvec_q4k_unaligned_weights_match_aligned_bit_for_bit() {
+    use crate::kernels::cuda::native::resident::matvec_q4k;
+
     if !testkit::device_present("matvec_q4k_unaligned_weights_match_aligned_bit_for_bit") {
         return;
     }
     let ctx = CudaContext::new().expect("context");
     let stream = ctx.stream().expect("stream");
     for (k, rows, cols) in [
-        (512usize, 13usize, &[1usize, 4][..]),
+        (512usize, 13usize, &[1usize, 4, 16][..]),
         (2048, 65, &[1, 4]),
         (4096, 17, &[1, 4]),
         (4096, 12288, &[8]),
@@ -3481,6 +3484,43 @@ fn matvec_q4k_unaligned_weights_match_aligned_bit_for_bit() {
                 assert_eq!(
                     got_unaligned, got_aligned,
                     "Q4K FastAligned=false ({label}) diverged from FastAligned=true at k {k} rows {rows} ncols {ncols}"
+                );
+            }
+            if ncols == 4 || ncols == 16 {
+                let odd_stride = row_bytes + 4;
+                let mut x_strided = vec![0x5Au8; odd_stride * ncols];
+                for c in 0..ncols {
+                    x_strided[c * odd_stride..c * odd_stride + row_bytes]
+                        .copy_from_slice(&x_host[c * row_bytes..(c + 1) * row_bytes]);
+                }
+                let x_stride_buf = testkit::upload_bytes(&ctx, &x_strided);
+                let y_stride = testkit::upload_filled(&ctx, 0xAA, y_bytes);
+                let w_range = w_aligned.range(0, w_bytes_len).expect("w stride");
+                let x_range = x_stride_buf.range(0, x_strided.len()).expect("x stride");
+                let y_range = y_stride.range(0, y_bytes).expect("y stride");
+                let w_raw = ctx.raw_range(&w_range).expect("w raw");
+                let x_raw = ctx.raw_range(&x_range).expect("x raw");
+                let y_raw = ctx.raw_range(&y_range).expect("y raw");
+                ctx.launch_on(&stream, |stream_raw| {
+                    matvec_q4k::matvec_q4k_launch(
+                        stream_raw,
+                        &matvec_q4k::MatvecQ4kRaw {
+                            w: w_raw,
+                            x_q8: x_raw,
+                            y: y_raw,
+                            k,
+                            rows,
+                            ncols,
+                        },
+                        odd_stride,
+                    )
+                })
+                .expect("stride+4 q4k");
+                stream.synchronize().expect("drain stride+4");
+                let got_stride = testkit::read_bytes(&ctx, &y_stride, y_bytes);
+                assert_eq!(
+                    got_stride, got_aligned,
+                    "Q4K FastAligned=false (stride+4) diverged from FastAligned=true at k {k} rows {rows} ncols {ncols}"
                 );
             }
         }
