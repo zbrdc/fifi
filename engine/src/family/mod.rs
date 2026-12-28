@@ -158,6 +158,14 @@ pub(crate) mod step_dims;
 pub(crate) mod step_sessions;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(in crate::family) mod tensor_bytes;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged: #174 Slice 2B pure-Rust ViT f64-accumulated reference oracle"
+    )
+)]
+pub(crate) mod vit_ref;
 #[allow(
     dead_code,
     reason = "shared YaRN RoPE validation and scaling policy compiled and tested on host builds; family loaders adopt it incrementally"
