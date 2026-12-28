@@ -4869,6 +4869,37 @@ fn dense_gemm_q_codebook_switch_policy() {
     use super::{dense_gemm_q_codebook_enabled_for, dense_gemm_q_type, dense_takes};
     use std::ffi::OsStr;
 
+    const DENSE_CODEBOOK_POLICY_CHILD: &str = "GEMM_Q_DENSE_CB_POLICY_CHILD";
+    if std::env::var_os(DENSE_CODEBOOK_POLICY_CHILD).is_none() {
+        let exe = std::env::current_exe().expect("current test exe");
+        let test_path = format!(
+            "{}::dense_gemm_q_codebook_switch_policy",
+            module_path!()
+                .split_once("::")
+                .expect("crate-qualified module path")
+                .1
+        );
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args([&test_path, "--exact", "--test-threads=1"]);
+        for (k, _) in std::env::vars_os() {
+            if let Some(s) = k.to_str()
+                && s.starts_with("FIFI_")
+            {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.env(DENSE_CODEBOOK_POLICY_CHILD, "1");
+        let output = cmd.output().expect("spawn policy child");
+        assert!(
+            output.status.success(),
+            "dense codebook policy child failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
     for off in [
         None,
         Some(OsStr::new("0")),
@@ -4883,7 +4914,14 @@ fn dense_gemm_q_codebook_switch_policy() {
             "expected off for {off:?}"
         );
     }
-    for on in ["1", "true", "ON"] {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(!dense_gemm_q_codebook_enabled_for(Some(OsStr::from_bytes(
+            b"\xff"
+        ))));
+    }
+    for on in ["1", "true", "ON", " true "] {
         assert!(
             dense_gemm_q_codebook_enabled_for(Some(OsStr::new(on))),
             "expected on for {on:?}"
@@ -4892,6 +4930,7 @@ fn dense_gemm_q_codebook_switch_policy() {
 
     for (q, expected) in [
         (QuantType::Q4K, GemmQType::Q4K),
+        (QuantType::Q5K, GemmQType::Q5K),
         (QuantType::Q6K, GemmQType::Q6K),
         (QuantType::Q80, GemmQType::Q80),
         (QuantType::Q50, GemmQType::Q50),
@@ -5033,6 +5072,10 @@ fn dense_product_codebook_opt_in_routes_to_gemm_q_and_matches_dq() {
                 let dot: f64 = got_q_f64.iter().zip(&got_dq_f64).map(|(a, b)| a * b).sum();
                 let nq: f64 = got_q_f64.iter().map(|a| a * a).sum::<f64>().sqrt();
                 let nd: f64 = got_dq_f64.iter().map(|b| b * b).sum::<f64>().sqrt();
+                assert!(
+                    nq > 0.0 && nq.is_finite() && nd > 0.0 && nd.is_finite(),
+                    "degenerate norm for {ty:?} m={m}: nq={nq} nd={nd}"
+                );
                 let cos = dot / (nq * nd);
                 let max_abs = got_q_f64
                     .iter()

@@ -295,7 +295,8 @@ pub(crate) fn dense_gemm_q_codebook_enabled_for(env: Option<&std::ffi::OsStr>) -
     crate::env_switch::eval_scoped_switch("FIFI_CUDA_DENSE_GEMM_Q_CODEBOOK", env, false)
 }
 
-/// Whether dense `gemm_q` dispatch admits codebook / 2-bit formats (`GemmQType::of_prefill`).
+/// Whether dense `gemm_q` dispatch admits formats in `GemmQType::of_codebook` (codebook,
+/// 2-bit, `Q3_K`, `Q4_0`, and `MXFP4`) through `GemmQType::of_prefill`.
 /// Default off during qualification. Set `FIFI_CUDA_DENSE_GEMM_Q_CODEBOOK=1` to opt in
 /// (still subject to `FIFI_CUDA_GEMM_Q_CODEBOOK=0` rollback).
 pub(crate) fn dense_gemm_q_codebook_enabled() -> bool {
