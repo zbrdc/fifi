@@ -8,8 +8,8 @@ use crate::family::qwen::sensenova::{
     decision::FAMILY as SENSENOVA_DECISION_FAMILY,
 };
 use crate::family::serve_config::{
-    EngineConfig, FakeOptions, SloOptions, collect_engine_family_errors,
-    collect_shared_kv_cache_dir_errors, default_tokenizer_dir,
+    EngineConfig, collect_engine_family_errors, collect_shared_kv_cache_dir_errors,
+    default_tokenizer_dir,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -31,11 +31,13 @@ impl std::error::Error for StartupError {}
 const FAKE_FAMILY: &str = super::fake::FAMILY;
 
 /// The `general.architecture` of the Raon-1 weights file.
+#[cfg(test)]
 pub(crate) use crate::family::raon::raon1::serve::FAMILY as RAON1_FAMILY;
 
 pub(crate) const RAON1_ARCHITECTURE: &str = "raon1";
 
 /// The serving family and GGUF architecture of the MiniCPM5 lineage.
+#[cfg(test)]
 pub(crate) use crate::family::minicpm::minicpm5::serve::FAMILY as MINICPM5_FAMILY;
 pub(crate) const MINICPM5_ARCHITECTURE: &str = crate::family::minicpm::minicpm5::ARCHITECTURE;
 
@@ -816,9 +818,8 @@ pub(crate) fn config_path(args: &[String]) -> Result<PathBuf, StartupError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Config, FakeOptions, StartupError, config_path, resolve_co_resident_admission_allowed,
-    };
+    use super::{Config, StartupError, config_path, resolve_co_resident_admission_allowed};
+    use crate::family::serve_config::{FakeOptions, SloOptions};
 
     /// A wrong invocation names what was wrong and points at `--help`.
     #[test]
@@ -2015,14 +2016,14 @@ mod tests {
         use crate::sched::slo::SloMode;
 
         // Default empty options stay Off.
-        let off = super::SloOptions::default()
+        let off = SloOptions::default()
             .try_to_slo_config()
             .expect("empty slo options");
         assert_eq!(off.mode, SloMode::Off);
         assert!(!off.adaptive_chunk);
 
         // Backward compatibility: deadlines without explicit mode default to Enforce.
-        let legacy = super::SloOptions {
+        let legacy = SloOptions {
             ttft_ms: Some(2_000.0),
             ..Default::default()
         }
@@ -2032,7 +2033,7 @@ mod tests {
         assert!(legacy.admission_enabled());
 
         // Adaptive chunking without deadlines defaults to Observe (never 503).
-        let adaptive = super::SloOptions {
+        let adaptive = SloOptions {
             adaptive_chunk: true,
             itl_target_ms: Some(120.0),
             ..Default::default()
@@ -2044,7 +2045,7 @@ mod tests {
         assert!(!adaptive.admission_enabled());
 
         // Explicit observe with deadlines stays observe.
-        let observe = super::SloOptions {
+        let observe = SloOptions {
             mode: Some("observe".to_string()),
             ttft_ms: Some(2_000.0),
             tpot_ms: Some(50.0),
@@ -2057,7 +2058,7 @@ mod tests {
         assert!(!observe.admission_enabled());
 
         // Explicit auto with contract succeeds and enables dynamic admission.
-        let auto_cfg = super::SloOptions {
+        let auto_cfg = SloOptions {
             mode: Some("auto".to_string()),
             ttft_ms: Some(2_000.0),
             tpot_ms: Some(50.0),
@@ -2072,7 +2073,7 @@ mod tests {
 
         // Invalid combinations are rejected.
         assert!(
-            super::SloOptions {
+            SloOptions {
                 mode: Some("enforce".to_string()),
                 ..Default::default()
             }
@@ -2080,7 +2081,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            super::SloOptions {
+            SloOptions {
                 mode: Some("auto".to_string()),
                 ..Default::default()
             }
@@ -2088,7 +2089,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            super::SloOptions {
+            SloOptions {
                 mode: Some("off".to_string()),
                 adaptive_chunk: true,
                 ..Default::default()
