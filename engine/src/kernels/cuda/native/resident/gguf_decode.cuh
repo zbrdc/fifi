@@ -182,7 +182,8 @@ __device__ __forceinline__ float rd_half(const unsigned char *p) {
  * (with a 2-byte fallback if the base pointer is 2-mod-4). When Align4 is false (2-byte-strided
  * blocks: Q6_K, Q3_K, Q8_0, Q4_0, Q5_0, IQ4_NL), uses branchless aligned 32-bit interior loads
  * plus two 16-bit boundary loads (N + 1 loads instead of 2 * N) with zero warp divergence and
- * zero out-of-bounds accesses. */
+ * zero out-of-bounds accesses. Serves 4-word and 8-word decoders as well as the 2-word
+ * IQ2_XXS, IQ2_XS, IQ3_XXS, and IQ3_S window decoders. */
 template <int N, bool Align4 = false>
 __device__ __forceinline__ void load_words(const unsigned char *p, unsigned *q) {
     if constexpr (Align4) {
@@ -462,8 +463,10 @@ struct Iq2Xxs {
     static __device__ __forceinline__ Raw load(const unsigned char *blk, int wi) {
         Raw r;
         r.d = rd_half(blk);
-        r.a0 = rd32(blk + 2 + 8 * wi);
-        r.a1 = rd32(blk + 6 + 8 * wi);
+        unsigned a[2];
+        load_words<2>(blk + 2 + 8 * wi, a);
+        r.a0 = a[0];
+        r.a1 = a[1];
         return r;
     }
     static __device__ __forceinline__ void decode(const Raw &r, const uint32_t *tab, Win &o) {
@@ -499,8 +502,10 @@ struct Iq2Xs {
     static __device__ __forceinline__ Raw load(const unsigned char *blk, int wi) {
         Raw r;
         r.d = rd_half(blk);
-        r.v0 = rd32(blk + 2 + 8 * wi);
-        r.v1 = rd32(blk + 6 + 8 * wi);
+        unsigned v[2];
+        load_words<2>(blk + 2 + 8 * wi, v);
+        r.v0 = v[0];
+        r.v1 = v[1];
         r.scale = blk[66 + wi];
         return r;
     }
@@ -575,8 +580,10 @@ struct Iq3Xxs {
     static __device__ __forceinline__ Raw load(const unsigned char *blk, int wi) {
         Raw r;
         r.d = rd_half(blk);
-        r.q0 = rd32(blk + 2 + 8 * wi);
-        r.q1 = rd32(blk + 6 + 8 * wi);
+        unsigned q[2];
+        load_words<2>(blk + 2 + 8 * wi, q);
+        r.q0 = q[0];
+        r.q1 = q[1];
         r.a = rd32(blk + 66 + 4 * wi);
         return r;
     }
@@ -613,8 +620,10 @@ struct Iq3S {
     static __device__ __forceinline__ Raw load(const unsigned char *blk, int wi) {
         Raw r;
         r.d = rd_half(blk);
-        r.q0 = rd32(blk + 2 + 8 * wi);
-        r.q1 = rd32(blk + 6 + 8 * wi);
+        unsigned q[2];
+        load_words<2>(blk + 2 + 8 * wi, q);
+        r.q0 = q[0];
+        r.q1 = q[1];
         r.qh = blk[66 + wi];
         r.signs = rd32(blk + 74 + 4 * wi);
         r.scale = (blk[106 + (wi >> 1)] >> (4 * (wi & 1))) & 0x0Fu;
