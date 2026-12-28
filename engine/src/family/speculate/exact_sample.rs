@@ -835,5 +835,105 @@ mod onehot_chain_tests {
         assert_eq!(verdict.accepted_drafts, 2);
         assert_eq!(verdict.tokens, vec![10, 11]);
         assert!(!verdict.stopped);
+
+        // limit == 0 emits no tokens and never stops.
+        let empty = assemble_onehot_chain(&rows, &[10, 11], &[10], 0);
+        assert_eq!(empty.accepted_drafts, 0);
+        assert!(empty.tokens.is_empty());
+        assert!(!empty.stopped);
+        assert_eq!(empty.row_overlaps, vec![0.0, 0.0]);
+
+        // limit < drafts.len() truncates mid-chain.
+        let mid = assemble_onehot_chain(&rows, &[10, 11], &[], 1);
+        assert_eq!(mid.accepted_drafts, 1);
+        assert_eq!(mid.tokens, vec![10]);
+        assert!(!mid.stopped);
+
+        // EOS on the bonus row stops the chain after committing the bonus token.
+        let eos_bonus = assemble_onehot_chain(&[(10, 1), (11, 1), (7, 0)], &[10, 11], &[7], 8);
+        assert_eq!(eos_bonus.accepted_drafts, 2);
+        assert_eq!(eos_bonus.tokens, vec![10, 11, 7]);
+        assert!(eos_bonus.stopped);
+
+        // Property sweep: assemble_onehot_chain matches verify_speculative_chain (OneHot, peaked
+        // target distributions) across random drafts, target tokens, EOS masks, and output limits.
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngSeed, TestRunner};
+        use std::cell::Cell;
+
+        const VOCAB: usize = 8;
+        let name = "speculate_onehot_chain_equiv";
+        let seed = crate::property::report::seed_for(name);
+        let cases = crate::property::report::bounded_cases();
+        let started = std::time::Instant::now();
+        let mut runner = TestRunner::new(Config {
+            cases,
+            failure_persistence: None,
+            rng_seed: RngSeed::Fixed(seed),
+            ..Config::default()
+        });
+        let strategy = (0usize..=6).prop_flat_map(|draft_len| {
+            (
+                proptest::collection::vec(0u32..(VOCAB as u32), draft_len),
+                proptest::collection::vec(0u32..(VOCAB as u32), draft_len + 1),
+                any::<u8>(),
+                0usize..=(draft_len + 2),
+                any::<u64>(),
+            )
+        });
+        let checked_tokens = Cell::new(0u64);
+        runner
+            .run(&strategy, |(drafts, chosen, eos_mask, limit, case_seed)| {
+                let rows: Vec<(u32, i32)> = chosen
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &tok)| {
+                        let accepted = drafts.get(i).is_some_and(|&d| d == tok);
+                        (tok, i32::from(accepted))
+                    })
+                    .collect();
+                let eos: Vec<u32> = (0u32..(VOCAB as u32))
+                    .filter(|&t| (eos_mask & (1u8 << t)) != 0)
+                    .collect();
+                let onehot_rows: Vec<[f64; VOCAB]> = chosen
+                    .iter()
+                    .map(|&tok| {
+                        let mut row = [0.0; VOCAB];
+                        row[tok as usize] = 1.0;
+                        row
+                    })
+                    .collect();
+                let target_refs: Vec<&[f64]> = onehot_rows.iter().map(|r| &r[..]).collect();
+                let draft_probs = vec![super::DraftProb::OneHot; drafts.len()];
+
+                let got = assemble_onehot_chain(&rows, &drafts, &eos, limit);
+                let expected = super::verify_speculative_chain(
+                    &drafts,
+                    &target_refs,
+                    &draft_probs,
+                    case_seed,
+                    0,
+                    limit,
+                    |t| eos.contains(&t),
+                )
+                .expect("peaked OneHot chain");
+
+                prop_assert_eq!(got.accepted_drafts, expected.accepted_drafts);
+                prop_assert_eq!(&got.tokens, &expected.tokens);
+                prop_assert_eq!(got.stopped, expected.stopped);
+                prop_assert_eq!(got.row_overlaps.len(), drafts.len());
+                prop_assert!(got.tokens.len() <= limit);
+                checked_tokens.set(checked_tokens.get() + got.tokens.len() as u64);
+                Ok(())
+            })
+            .expect("assemble_onehot_chain equivalence property failed");
+        crate::property::report::PropertyRun::new(
+            name,
+            seed,
+            cases,
+            started.elapsed(),
+            vec![("checked_tokens", checked_tokens.get())],
+        )
+        .finish();
     }
 }
