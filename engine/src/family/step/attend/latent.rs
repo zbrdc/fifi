@@ -105,12 +105,6 @@ impl Names {
         }
         Ok(())
     }
-
-    /// Resolves every tensor, so a missing one stops a load and not a step.
-    #[cfg(feature = "native-cuda")]
-    pub(crate) fn check(&self, map: &Map<'_>) -> Result<(), EngError> {
-        self.check_on::<DefaultDevice>(map)
-    }
 }
 
 /// The widths of the layers.

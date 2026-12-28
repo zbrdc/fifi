@@ -918,6 +918,13 @@ pub(crate) trait Device: Copy + 'static {
         )))
     }
 
+    #[cfg_attr(
+        not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+        allow(
+            dead_code,
+            reason = "called by macOS native-metal MetalStepRunner and metal_tests; CUDA head collapse uses hc_mean_rows directly"
+        )
+    )]
     fn hc_mean_row(
         io: &StepIo<'_, Self>,
         _row: usize,

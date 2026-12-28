@@ -41,9 +41,10 @@ use crate::family::step::layout::{
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
 use crate::family::step::progressive_kv::{self as prog_kv, StepProgressiveKvCoordinator};
 use crate::family::step::recipe::{
-    Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk, layer_visit_report,
-    looped_visits, number_slots,
+    Forward, Layer, Mixer, Model, Stage as WalkStage, Walk, layer_visit_report,
 };
+#[cfg(test)]
+use crate::family::step::recipe::{looped_visits, number_slots};
 use crate::family::step::replay::{Replay, StepGraphCache, TrunkGraphSet};
 use crate::family::step::rows::{Map, Rows, StepIo};
 use crate::family::step::scratch::{self, Core, Count, OnDevice, PhasedAlloc, Widths, Zeroed};
@@ -116,7 +117,9 @@ const MOE: moe::Dims = moe::Dims {
     gated_shared: false,
 };
 
-use super::recipe::{CONV, CONVS, TIME_RANK, build_loop_layers, layer_recipe};
+#[cfg(test)]
+use super::recipe::layer_recipe;
+use super::recipe::{CONV, CONVS, TIME_RANK, build_loop_layers};
 /// Bytes of KV cache per position: seven attention layers of 576 f16 values.
 /// Token-dependent attention state of one position: every attention visit holds one F16 MLA
 /// latent row, and a looped core holds one per pass.
@@ -401,7 +404,7 @@ impl Raon1Device {
         fixup_bytes: usize,
     ) -> Result<(usize, Vec<Layer>, Vec<usize>, [u64; 3]), EngError> {
         let passes = planned_loop_passes()?;
-        let (layers, mla_of_slot) = build_loop_layers(spec, &hy, passes)?;
+        let (layers, mla_of_slot) = build_loop_layers(spec, hy, passes)?;
         let kv = kv_bytes_per_position(&layers);
         let mla = (spec.mla_layers.len() * 2 * HEADS * RANK * HEAD_DIM * 4) as u64;
         let scratch_bytes = scratch::plan(|a| scratch(a, spec.vocab as usize, fixup_bytes))?;

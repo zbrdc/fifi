@@ -14,6 +14,8 @@ use super::rows::{DefaultDevice, Device, StepIo};
 use super::rows::{Norm, q8};
 use crate::EngError;
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::block_ops::BlockOp;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::hyper::{
     HyperApplyCall, HyperDtype, HyperMixApplyCall, HyperReadCall, HyperScratch, HyperShape,
     HyperWeights,
@@ -291,6 +293,13 @@ impl<D: Device> Mixed<'_, D> {
 }
 
 /// Collapses the four streams of residual row `row` into their mean row in `out`.
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "called by macOS native-metal MetalStepRunner and metal_tests; CUDA head collapse uses hc_mean_rows directly"
+    )
+)]
 pub(crate) fn hc_mean_row<D: Device>(
     io: &StepIo<'_, D>,
     row: usize,
