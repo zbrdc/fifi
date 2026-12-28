@@ -948,21 +948,22 @@ pub(crate) fn start_engine(
     ))
 }
 
-/// `fifisrv decision --model <model.gguf> [--workers N] [--device cpu|cuda] < request.json`:
+/// `fifisrv decision --model <model.gguf> [--workers N] [--device cpu|cuda|metal] < request.json`:
 /// answers one SenseNova-Decision request and prints the vendor's JSON.
-/// Linux `native-cuda` builds use device 0 automatically for at least 7.14 GB free.
-/// `--device cpu` and `FIFI_SENSENOVA_DECISION_CUDA=0` keep the trunk on the host.
-/// `--device cuda` and `FIFI_SENSENOVA_DECISION_CUDA=1` force the CUDA device.
+/// Linux `native-cuda` builds use device 0 automatically for at least 7.41 GB free.
+/// Apple silicon `native-metal` builds use Metal automatically for at least 7.41 GB free.
+/// `--device cpu`, `FIFI_SENSENOVA_DECISION_CUDA=0`, and `FIFI_SENSENOVA_DECISION_METAL=0` keep the host trunk.
+/// `--device cuda`, `--device metal`, and value `1` force the selected device.
 pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
     let mut model: Option<PathBuf> = None;
-    let mut device: Option<bool> = None;
+    let mut device: Option<DeviceChoice> = None;
     let mut workers = std::thread::available_parallelism().map_or(1, |count| count.get());
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Usage: fifisrv decision --model <model.gguf> [--workers N] [--device cpu|cuda] < request.json"
+                    "Usage: fifisrv decision --model <model.gguf> [--workers N] [--device cpu|cuda|metal] < request.json"
                 );
                 println!();
                 println!("Answers the SenseNova-Decision text questions of one JSON request.");
@@ -970,7 +971,16 @@ pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
                     "Each question is one whole-sequence pass; the answer shape is the vendor's."
                 );
                 println!(
-                    "Linux native CUDA builds use device 0 automatically for at least 7.14 GB free. Pass --device cpu or FIFI_SENSENOVA_DECISION_CUDA=0 to keep the host trunk. Pass --device cuda or FIFI_SENSENOVA_DECISION_CUDA=1 to force the device."
+                    "Linux native CUDA builds use device 0 automatically for at least 7.41 GB free."
+                );
+                println!(
+                    "Apple silicon native Metal builds use Metal automatically for at least 7.41 GB free."
+                );
+                println!(
+                    "Pass --device cpu, FIFI_SENSENOVA_DECISION_CUDA=0, or FIFI_SENSENOVA_DECISION_METAL=0 to keep the host trunk."
+                );
+                println!(
+                    "Pass --device cuda, --device metal, FIFI_SENSENOVA_DECISION_CUDA=1, or FIFI_SENSENOVA_DECISION_METAL=1 to force the device."
                 );
                 return Ok(());
             }
@@ -981,11 +991,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
                 );
             }
             "--device" => {
-                device = Some(match rest.next().map(String::as_str) {
-                    Some("cpu") => false,
-                    Some("cuda") => true,
-                    _ => return Err(bad("--device needs cpu or cuda")),
-                });
+                device = Some(parse_device_choice(rest.next().map(String::as_str))?);
             }
             "--workers" => {
                 workers = rest
@@ -1010,6 +1016,22 @@ pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
             .with_workers(workers);
     println!("{}", engine.infer(&mut projector, &request)?);
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceChoice {
+    Cpu,
+    Cuda,
+    Metal,
+}
+
+fn parse_device_choice(raw: Option<&str>) -> Result<DeviceChoice, EngError> {
+    match raw {
+        Some("cpu") => Ok(DeviceChoice::Cpu),
+        Some("cuda") => Ok(DeviceChoice::Cuda),
+        Some("metal") => Ok(DeviceChoice::Metal),
+        _ => Err(bad("--device needs cpu, cuda, or metal")),
+    }
 }
 
 /// The environment switch of the device trunk.
@@ -1075,40 +1097,69 @@ fn with_device_for_serve(mut engine: DecisionEngine) -> Result<DecisionEngine, E
     }
 }
 
-#[cfg(any(
-    test,
-    all(
-        not(all(feature = "native-cuda", target_os = "linux")),
-        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-    )
-))]
 const METAL_ENV_SWITCH: &str = "FIFI_SENSENOVA_DECISION_METAL";
 
-#[cfg(all(
-    not(all(feature = "native-cuda", target_os = "linux")),
-    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-))]
 fn metal_switch_raw() -> Option<String> {
     std::env::var(METAL_ENV_SWITCH).ok()
 }
 
-#[cfg(any(
-    test,
-    all(
-        not(all(feature = "native-cuda", target_os = "linux")),
-        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-    )
-))]
 fn metal_switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
     parse_tri_state_bool(METAL_ENV_SWITCH, raw, false).map_err(|message| bad(&message))
 }
 
+/// Resolves the Metal device choice from the CLI flag, the environment switch, and the default.
+/// The CLI flag takes priority over the switch, and both take priority over `default`.
+fn resolve_metal_choice(
+    device: Option<bool>,
+    raw: Option<&str>,
+    default: impl FnOnce() -> bool,
+) -> Result<bool, EngError> {
+    match device {
+        Some(on) => Ok(on),
+        None => Ok(metal_switch_setting(raw)?.unwrap_or_else(default)),
+    }
+}
+
+/// Puts the trunk of `engine` on Apple Silicon Metal for serving.
+/// Unset switches try Metal and fall back to host CPU on memory or backend refusal.
+/// Explicit `FIFI_SENSENOVA_DECISION_METAL=1` returns errors without fallback.
 #[cfg(all(
     not(all(feature = "native-cuda", target_os = "linux")),
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
-fn with_device_for_serve(engine: DecisionEngine) -> Result<DecisionEngine, EngError> {
-    with_device(engine, None)
+fn with_device_for_serve(mut engine: DecisionEngine) -> Result<DecisionEngine, EngError> {
+    use super::decision_metal::{DecisionMetal, qualified_default};
+    if switch_setting(switch_raw().as_deref())? == Some(true) {
+        return Err(bad(&format!(
+            "--device cuda and {ENV_SWITCH}=1 need a build with the native CUDA feature on Linux"
+        )));
+    }
+    match metal_switch_setting(metal_switch_raw().as_deref())? {
+        Some(false) => Ok(engine),
+        Some(true) => {
+            engine.metal_device = Some(DecisionMetal::open(&engine.weights)?);
+            Ok(engine)
+        }
+        None => {
+            if !qualified_default() {
+                eprintln!(
+                    "sensenova-decision: Metal device unavailable or below headroom; falling back to CPU"
+                );
+                return Ok(engine);
+            }
+            match DecisionMetal::open(&engine.weights) {
+                Ok(dev) => engine.metal_device = Some(dev),
+                Err(err @ (EngError::MemoryPlan(_) | EngError::Backend { .. })) => {
+                    eprintln!(
+                        "sensenova-decision: Metal unavailable ({}); falling back to CPU",
+                        err.describe()
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+            Ok(engine)
+        }
+    }
 }
 
 #[cfg(not(any(
@@ -1124,38 +1175,62 @@ fn with_device_for_serve(engine: DecisionEngine) -> Result<DecisionEngine, EngEr
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn with_device(
     mut engine: DecisionEngine,
-    device: Option<bool>,
+    device: Option<DeviceChoice>,
 ) -> Result<DecisionEngine, EngError> {
     use super::decision_device::{DecisionDevice, qualified_default};
-    let on = resolve_device_choice(device, switch_raw().as_deref(), qualified_default)?;
+    let metal_flag = match device {
+        Some(DeviceChoice::Metal) => Some(true),
+        Some(DeviceChoice::Cpu | DeviceChoice::Cuda) => Some(false),
+        None => None,
+    };
+    if resolve_metal_choice(metal_flag, metal_switch_raw().as_deref(), || false)? {
+        return Err(bad(&format!(
+            "--device metal and {METAL_ENV_SWITCH}=1 need a build with the native Metal feature on Apple silicon"
+        )));
+    }
+    let cuda_flag = match device {
+        Some(DeviceChoice::Cpu) => Some(false),
+        Some(DeviceChoice::Cuda) => Some(true),
+        Some(DeviceChoice::Metal) | None => None,
+    };
+    let on = resolve_device_choice(cuda_flag, switch_raw().as_deref(), qualified_default)?;
     engine.device = on
         .then(|| DecisionDevice::open(&engine.weights))
         .transpose()?;
     Ok(engine)
 }
 
-/// The trunk on Apple Silicon with native Metal.
+/// Puts the trunk of `engine` on Apple Silicon Metal for the resolved device choice.
 /// `--device cuda` and a truthy CUDA switch return a refusal.
-/// `--device cpu` keeps the host trunk.
-/// Otherwise `FIFI_SENSENOVA_DECISION_METAL=1` enables the opt-in Metal trunk.
+/// `--device cpu` keeps the host trunk without probing Metal.
+/// An unset flag and switch follow `qualified_default`.
 #[cfg(all(
     not(all(feature = "native-cuda", target_os = "linux")),
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 fn with_device(
     mut engine: DecisionEngine,
-    device: Option<bool>,
+    device: Option<DeviceChoice>,
 ) -> Result<DecisionEngine, EngError> {
-    let cuda_on = resolve_device_choice(device, switch_raw().as_deref(), || false)?;
-    if cuda_on {
+    if device == Some(DeviceChoice::Cpu) {
+        return Ok(engine);
+    }
+    let cuda_flag = match device {
+        Some(DeviceChoice::Cuda) => Some(true),
+        Some(DeviceChoice::Cpu | DeviceChoice::Metal) => Some(false),
+        None => None,
+    };
+    if resolve_device_choice(cuda_flag, switch_raw().as_deref(), || false)? {
         return Err(bad(&format!(
             "--device cuda and {ENV_SWITCH}=1 need a build with the native CUDA feature on Linux"
         )));
     }
-    if device == Some(false) {
-        return Ok(engine);
-    }
-    let metal_on = metal_switch_setting(metal_switch_raw().as_deref())?.unwrap_or(false);
+    let metal_flag = (device == Some(DeviceChoice::Metal)).then_some(true);
+    let metal_on = resolve_metal_choice(
+        metal_flag,
+        metal_switch_raw().as_deref(),
+        super::decision_metal::qualified_default,
+    )?;
     if metal_on {
         engine.metal_device = Some(super::decision_metal::DecisionMetal::open(&engine.weights)?);
     }
@@ -1163,16 +1238,33 @@ fn with_device(
 }
 
 /// The trunk of a build without native CUDA on Linux or native Metal on Apple Silicon.
-/// `--device cuda` and a truthy switch return a refusal.
+/// `--device cuda`, `--device metal`, and truthy switches return a refusal.
 #[cfg(not(any(
     all(feature = "native-cuda", target_os = "linux"),
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 )))]
-fn with_device(engine: DecisionEngine, device: Option<bool>) -> Result<DecisionEngine, EngError> {
-    let on = resolve_device_choice(device, switch_raw().as_deref(), || false)?;
-    if on {
+fn with_device(
+    engine: DecisionEngine,
+    device: Option<DeviceChoice>,
+) -> Result<DecisionEngine, EngError> {
+    let cuda_flag = match device {
+        Some(DeviceChoice::Cuda) => Some(true),
+        Some(DeviceChoice::Cpu | DeviceChoice::Metal) => Some(false),
+        None => None,
+    };
+    if resolve_device_choice(cuda_flag, switch_raw().as_deref(), || false)? {
         return Err(bad(&format!(
             "--device cuda and {ENV_SWITCH}=1 need a build with the native CUDA feature on Linux"
+        )));
+    }
+    let metal_flag = match device {
+        Some(DeviceChoice::Metal) => Some(true),
+        Some(DeviceChoice::Cpu | DeviceChoice::Cuda) => Some(false),
+        None => None,
+    };
+    if resolve_metal_choice(metal_flag, metal_switch_raw().as_deref(), || false)? {
+        return Err(bad(&format!(
+            "--device metal and {METAL_ENV_SWITCH}=1 need a build with the native Metal feature on Apple silicon"
         )));
     }
     Ok(engine)
@@ -1255,6 +1347,50 @@ mod tests {
         }
         assert!(matches!(
             resolve_device_choice(None, Some("maybe"), unused),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn parse_device_choice_accepts_cpu_cuda_metal_and_rejects_other() {
+        assert_eq!(parse_device_choice(Some("cpu")).unwrap(), DeviceChoice::Cpu);
+        assert_eq!(
+            parse_device_choice(Some("cuda")).unwrap(),
+            DeviceChoice::Cuda
+        );
+        assert_eq!(
+            parse_device_choice(Some("metal")).unwrap(),
+            DeviceChoice::Metal
+        );
+        assert!(matches!(
+            parse_device_choice(Some("vulkan")),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            parse_device_choice(None),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    /// CLI flags override the Metal switch, and both override `default` without calling it.
+    #[test]
+    fn resolve_metal_choice_honors_flag_env_and_default() {
+        let unused = || panic!("default must not run");
+        assert!(!resolve_metal_choice(Some(false), Some("1"), unused).unwrap());
+        assert!(!resolve_metal_choice(Some(false), Some("maybe"), unused).unwrap());
+        assert!(resolve_metal_choice(Some(true), Some("0"), unused).unwrap());
+        for word in ["0", "false", "off"] {
+            assert!(!resolve_metal_choice(None, Some(word), unused).unwrap());
+        }
+        for word in ["1", "true", "on"] {
+            assert!(resolve_metal_choice(None, Some(word), unused).unwrap());
+        }
+        for raw in [None, Some(""), Some("  ")] {
+            assert!(resolve_metal_choice(None, raw, || true).unwrap());
+            assert!(!resolve_metal_choice(None, raw, || false).unwrap());
+        }
+        assert!(matches!(
+            resolve_metal_choice(None, Some("maybe"), unused),
             Err(EngError::BadRequest(_))
         ));
     }

@@ -788,6 +788,12 @@ pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError
     } else if discovered.family == sensenova::decision::FAMILY {
         if cfg!(all(feature = "native-cuda", target_os = "linux")) {
             "cuda"
+        } else if cfg!(all(
+            feature = "native-metal",
+            target_os = "macos",
+            target_arch = "aarch64"
+        )) {
+            "metal"
         } else {
             "cpu"
         }
