@@ -480,6 +480,14 @@ pub(crate) mod verify;
     reason = "staged Vulkan dense step runner verified by GPU text-generation tests before server wiring"
 )]
 pub(crate) mod vulkan_runner;
+#[cfg_attr(
+    not(any(test, feature = "native-vulkan")),
+    allow(
+        dead_code,
+        reason = "Vulkan serving helpers are consumed by native-vulkan runners and host contract tests"
+    )
+)]
+pub(crate) mod vulkan_serve;
 #[cfg(any(
     feature = "native-cuda",
     feature = "native-vulkan",

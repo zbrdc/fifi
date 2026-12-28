@@ -8,6 +8,7 @@
 //! runner to [`TokenStepper`].
 
 use std::path::Path;
+use std::sync::Arc;
 
 use super::attend::{self, At, AttendRows};
 use super::ffn::{self, Join};
@@ -17,14 +18,18 @@ use super::recipe::{DeviceWalk, Forward, Layer, Mixer, Model, Scoring, Site};
 use super::rows::{Out, Rows, StepIo, Vulkan};
 use super::scratch::{Alloc, Core, OnVulkan, Widths, Zeroed};
 use super::state::State;
+use super::vulkan_serve::{
+    VulkanLedgerCommitments, VulkanMemorySummary, memory_kind_for_device_type,
+};
 use super::walk;
 use crate::EngError;
 use crate::family::gguf_model::read_architecture;
 use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::mem::resource_ledger::{ResourceLedger, StepLayoutLedgerInput};
 use crate::family::session::TokenStepper;
 use crate::family::yarn_policy::YarnPolicy;
 use crate::kernels::vulkan::{
-    VulkanBuffer, VulkanContext, VulkanFrame, VulkanRange, VulkanWeights,
+    VulkanBuffer, VulkanCapabilities, VulkanContext, VulkanFrame, VulkanRange, VulkanWeights,
 };
 use crate::weights::{GgufHeader, GgufLimits, GgufType, GgufWeights, MetaValue, gguf_dequant};
 
@@ -330,6 +335,8 @@ pub(crate) struct VulkanStepRunner {
     weights: VulkanWeights,
     core: Core<VulkanBuffer>,
     state: State<VulkanBuffer>,
+    state_layout: StepStateLayout,
+    workspace_bytes: u64,
     embed_staging: VulkanBuffer,
     logits_staging: VulkanBuffer,
     ffn_gate_up: VulkanBuffer,
@@ -520,6 +527,31 @@ impl VulkanStepRunner {
             )
             .finalize()?;
         let state = State::from_layout(&alloc, &state_layout)?;
+        let workspace_bytes = [
+            core.resid[0].size(),
+            core.resid[1].size(),
+            core.normed.size(),
+            core.normed_q8.size(),
+            core.mix_out.size(),
+            core.forward_out.size(),
+            core.proj.size(),
+            core.conv_out.size(),
+            core.read.size(),
+            core.read_q8.size(),
+            core.product_q8.size(),
+            core.fixup.size(),
+            core.logits.size(),
+            core.shortlist.size(),
+            core.logit_mask.size(),
+            ffn_gate_up.size(),
+            ffn_act.size(),
+            ffn_act_q8.size(),
+            attn_query.size(),
+            attn_part.size(),
+            inv_freq.size(),
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
 
         let attn_dims = attend::Dims {
             heads: spec.heads_q,
@@ -537,6 +569,8 @@ impl VulkanStepRunner {
             weights,
             core,
             state,
+            state_layout,
+            workspace_bytes,
             embed_staging,
             logits_staging,
             ffn_gate_up,
@@ -589,6 +623,53 @@ impl VulkanStepRunner {
     /// Returns the configured maximum prompt chunk size in tokens.
     pub(crate) fn max_chunk(&self) -> usize {
         self.max_chunk
+    }
+
+    /// Returns the family label assigned to this runner.
+    pub(crate) fn family_name(&self) -> &'static str {
+        self.family
+    }
+
+    /// Returns the active Vulkan device capability snapshot.
+    pub(crate) fn device_capabilities(&self) -> &VulkanCapabilities {
+        self.ctx.capabilities()
+    }
+
+    /// Returns the validated [`StepStateLayout`] backing this runner.
+    pub(crate) fn state_layout(&self) -> &StepStateLayout {
+        &self.state_layout
+    }
+
+    /// Returns total device-side workspace bytes owned by this runner.
+    pub(crate) fn workspace_bytes(&self) -> u64 {
+        self.workspace_bytes
+    }
+
+    /// Returns total host-visible staging and host bounce bytes owned by this runner.
+    pub(crate) fn host_staging_bytes(&self) -> u64 {
+        let host_vecs = self
+            .embed_raw
+            .len()
+            .saturating_add(self.embed_host.len().saturating_mul(4))
+            .saturating_add(self.embed_bytes.len())
+            .saturating_add(self.logits_raw.len()) as u64;
+        self.embed_staging
+            .size()
+            .saturating_add(self.logits_staging.size())
+            .saturating_add(host_vecs)
+    }
+
+    /// Returns the authoritative memory footprint summary for ledger admission and accounting.
+    pub(crate) fn memory_summary(&self) -> VulkanMemorySummary {
+        let caps = self.device_capabilities();
+        VulkanMemorySummary {
+            kind: memory_kind_for_device_type(caps.device_type),
+            device_local_bytes: caps.device_local_heap_bytes,
+            weights_bytes: self.weight_bytes(),
+            kv_bytes: self.state_layout.kv_exact_bytes() as u64,
+            workspace_bytes: self.workspace_bytes(),
+            host_staging_bytes: self.host_staging_bytes(),
+        }
     }
 
     /// Returns the queue submission count recorded on the runner frame.
@@ -873,12 +954,40 @@ impl Model<Vulkan> for VulkanStepRunner {
 pub(crate) struct VulkanTokenStepper {
     runner: VulkanStepRunner,
     fed: usize,
+    ledger: Option<Arc<ResourceLedger>>,
+    _commitments: Option<VulkanLedgerCommitments>,
 }
 
 impl VulkanTokenStepper {
     /// Wraps `runner` starting at position `0`.
     pub(crate) fn new(runner: VulkanStepRunner) -> Self {
-        Self { runner, fed: 0 }
+        Self {
+            runner,
+            fed: 0,
+            ledger: None,
+            _commitments: None,
+        }
+    }
+
+    /// Attaches authoritative [`ResourceLedger`] commitments released on drop.
+    pub(crate) fn with_commitments(mut self, commitments: VulkanLedgerCommitments) -> Self {
+        self._commitments = Some(commitments);
+        self
+    }
+
+    fn sync_ledger_kv(&self) -> Result<(), EngError> {
+        let Some(ledger) = self.ledger.as_ref() else {
+            return Ok(());
+        };
+        let domain = memory_kind_for_device_type(self.runner.device_capabilities().device_type)
+            .device_domain();
+        ledger.record_step_state_layout(StepLayoutLedgerInput {
+            domain,
+            layout: self.runner.state_layout(),
+            populated_rows: self.fed,
+            active_sessions: 1,
+            warm_idle_sessions: 0,
+        })
     }
 }
 
@@ -889,6 +998,11 @@ impl TokenStepper for VulkanTokenStepper {
         false
     }
 
+    fn bind_resource_ledger(&mut self, ledger: &Arc<ResourceLedger>) {
+        self.ledger = Some(Arc::clone(ledger));
+        let _ = self.sync_ledger_kv();
+    }
+
     fn feed(&mut self, token: u32) -> Result<(), EngError> {
         self.feed_rows(&[token])
     }
@@ -896,7 +1010,7 @@ impl TokenStepper for VulkanTokenStepper {
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
         self.runner.feed_tokens(tokens, self.fed)?;
         self.fed += tokens.len();
-        Ok(())
+        self.sync_ledger_kv()
     }
 
     fn stepper_prefill_piece(&self) -> Option<usize> {
@@ -906,6 +1020,7 @@ impl TokenStepper for VulkanTokenStepper {
     fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
         let out = self.runner.decode_logits(token, self.fed)?;
         self.fed += 1;
+        self.sync_ledger_kv()?;
         Ok(out)
     }
 
@@ -916,7 +1031,7 @@ impl TokenStepper for VulkanTokenStepper {
     fn reset(&mut self) -> Result<(), EngError> {
         self.runner.reset()?;
         self.fed = 0;
-        Ok(())
+        self.sync_ledger_kv()
     }
 }
 
