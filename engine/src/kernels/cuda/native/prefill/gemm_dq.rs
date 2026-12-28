@@ -698,6 +698,29 @@ pub(in crate::kernels::cuda) fn grouped_tiles_fit(
     tiles <= 65_535
 }
 
+/// Reports whether `total_cols * x_row_stride` and `total_cols * y_row_stride` fit in `i32`.
+/// Mirrors `gemm_dq.cu`: all three dimensions must be positive `c_int` values and both
+/// products must be at most `i32::MAX`.
+pub(in crate::kernels::cuda) fn grouped_strides_fit(
+    total_cols: usize,
+    x_row_stride: usize,
+    y_row_stride: usize,
+) -> bool {
+    let (Ok(total_cols), Ok(x_row_stride), Ok(y_row_stride)) = (
+        c_int::try_from(total_cols),
+        c_int::try_from(x_row_stride),
+        c_int::try_from(y_row_stride),
+    ) else {
+        return false;
+    };
+    if total_cols <= 0 || x_row_stride <= 0 || y_row_stride <= 0 {
+        return false;
+    }
+    let total_cols = i64::from(total_cols);
+    let max = i64::from(i32::MAX);
+    total_cols * i64::from(x_row_stride) <= max && total_cols * i64::from(y_row_stride) <= max
+}
+
 fn check_gemm_dq_mmid_dims(
     call: &GemmDqMmidRaw<'_>,
     qk: usize,
@@ -713,12 +736,9 @@ fn check_gemm_dq_mmid_dims(
         call.y_row_stride,
     ]
     .iter()
-    .all(|&v| c_int::try_from(v).is_ok())
-        && call
-            .total_cols
-            .checked_mul(call.x_row_stride.max(call.y_row_stride))
-            .is_some_and(|n| n <= i32::MAX as usize);
+    .all(|&v| c_int::try_from(v).is_ok());
     if !ints_fit
+        || !grouped_strides_fit(call.total_cols, call.x_row_stride, call.y_row_stride)
         || !call.expert_stride.is_multiple_of(ext.w_align)
         || !call.x_row_stride.is_multiple_of(4)
         || !matches!(call.col_tile, 0 | 64 | 128)
@@ -821,7 +841,7 @@ pub(in crate::kernels::cuda) fn gemm_dq_mmid_launch(
 
 #[cfg(test)]
 mod tests {
-    use super::grouped_tiles_fit;
+    use super::{grouped_strides_fit, grouped_tiles_fit};
 
     fn fits_k256_stride_bound(total_cols: usize) -> bool {
         total_cols
@@ -877,5 +897,39 @@ mod tests {
         assert!(grouped_tiles_fit(1, 65_534, 0));
         assert!(!grouped_tiles_fit(1, 65_535, 0));
         assert!(!grouped_tiles_fit(1, i32::MAX as usize, 0));
+    }
+
+    #[test]
+    fn grouped_strides_fit_mirrors_i32_product_bounds() {
+        let max = i32::MAX as usize;
+        let over = max + 1;
+
+        // Exact i32::MAX (2_147_483_647) accepts; i32::MAX + 1 (2_147_483_648) rejects for each stride.
+        assert!(grouped_strides_fit(1, max, 1));
+        assert!(!grouped_strides_fit(1, over, 1));
+        assert!(grouped_strides_fit(1, 1, max));
+        assert!(!grouped_strides_fit(1, 1, over));
+        assert!(grouped_strides_fit(max, 1, 1));
+        assert!(!grouped_strides_fit(over, 1, 1));
+
+        // Non-trivial factors: 65_537 * 32_767 = 2_147_450_879 <= i32::MAX < 2_147_516_416 = 65_537 * 32_768.
+        assert!(grouped_strides_fit(65_537, 32_767, 1));
+        assert!(!grouped_strides_fit(65_537, 32_768, 1));
+        assert!(grouped_strides_fit(65_537, 1, 32_767));
+        assert!(!grouped_strides_fit(65_537, 1, 32_768));
+
+        // Exact i32::MAX + 1 via non-trivial factors: 65_536 * 32_767 = 2_147_418_112; 65_536 * 32_768 = 2_147_483_648.
+        assert!(grouped_strides_fit(65_536, 32_767, 1));
+        assert!(!grouped_strides_fit(65_536, 32_768, 1));
+        assert!(grouped_strides_fit(65_536, 1, 32_767));
+        assert!(!grouped_strides_fit(65_536, 1, 32_768));
+
+        // Zero dimensions and usize::MAX overflow safety.
+        assert!(!grouped_strides_fit(0, 1, 1));
+        assert!(!grouped_strides_fit(1, 0, 1));
+        assert!(!grouped_strides_fit(1, 1, 0));
+        assert!(!grouped_strides_fit(usize::MAX, 1, 1));
+        assert!(!grouped_strides_fit(1, usize::MAX, 1));
+        assert!(!grouped_strides_fit(1, 1, usize::MAX));
     }
 }
