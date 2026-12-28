@@ -74,7 +74,7 @@ use crate::kernels::cuda::resident::sparse_decode::{
 use crate::kernels::cuda::resident::sparse_score::{SparseScoreData, SparseScoreShape};
 use crate::kernels::cuda::resident::sparse_sketch::{SparseSketchData, SparseSketchShape};
 use crate::kernels::cuda::resident::sparse_topk::{
-    SparseBlockMassData, SparseBlockMassShape, SparseTopkData, SparseTopkShape,
+    SparseBlockMassData, SparseBlockMassShape, SparseTopkShape,
 };
 use crate::kernels::cuda::{
     CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
@@ -1032,6 +1032,7 @@ fn dispatch_sparse_decode(
     part: &DeviceBuffer,
     shape: SparseDecodeShape,
     data: SparseDecodeData<'_>,
+    score_ordered: bool,
 ) -> Result<(), EngError> {
     let per_split = sparse_decode_part_bytes(shape.n_head, shape.head_dim, 1)?;
     let max_splits_buf = part
@@ -1043,9 +1044,16 @@ fn dispatch_sparse_decode(
     let splits = (n_tiles / 2).clamp(1, max_splits_buf.max(1));
     if splits > 1 {
         let part_bytes = sparse_decode_part_bytes(shape.n_head, shape.head_dim, splits)?;
-        ctx.sparse_decode_split(stream, shape, splits, part.range(0, part_bytes)?, data)
+        ctx.sparse_decode_split_dispatch(
+            stream,
+            shape,
+            splits,
+            part.range(0, part_bytes)?,
+            data,
+            score_ordered,
+        )
     } else {
-        ctx.sparse_decode(stream, shape, data)
+        ctx.sparse_decode_dispatch(stream, shape, data, score_ordered)
     }
 }
 
@@ -1424,6 +1432,7 @@ struct TokenSketchScoreReq<'a> {
     score_scale: f32,
     query: DeviceRange<'a>,
     pos_word: DeviceRange<'a>,
+    kv_len_word: DeviceRange<'a>,
     status_word: DeviceRange<'a>,
 }
 
@@ -3527,8 +3536,7 @@ impl StepDormantExecutor {
                     proj,
                     part,
                     attended,
-                    pos_word,
-                    status_word,
+                    [pos_word, kv_len_word, status_word],
                 )
             }
         }
@@ -3574,8 +3582,7 @@ impl StepDormantExecutor {
                 args.proj,
                 args.part,
                 args.attended,
-                args.pos_word,
-                args.status_word,
+                [args.pos_word, args.kv_len_word, args.status_word],
             );
         }
         self.run_bounded_paged_attention(
@@ -6457,6 +6464,7 @@ impl StepDormantExecutor {
                 proj: has_gate.then_some(proj),
                 status: status_word,
             },
+            self.sparse.as_ref().is_some_and(SparseExec::score_ordered),
         )?;
         Ok(true)
     }
@@ -6473,9 +6481,9 @@ impl StepDormantExecutor {
         proj: DeviceRange<'_>,
         part: &DeviceBuffer,
         attended: DeviceRange<'_>,
-        pos_word: DeviceRange<'_>,
-        status_word: DeviceRange<'_>,
+        step_words: [DeviceRange<'_>; 3],
     ) -> Result<(), EngError> {
+        let [pos_word, kv_len_word, status_word] = step_words;
         let hd = dims.head_dim;
         let visible_keys = p0 + 1;
         let sink = self.config.sink;
@@ -6539,6 +6547,7 @@ impl StepDormantExecutor {
                     score_scale,
                     query,
                     pos_word,
+                    kv_len_word,
                     status_word,
                 },
             )?
@@ -6728,17 +6737,12 @@ impl StepDormantExecutor {
             sink,
             recent,
         };
-        let idx_range = sparse.indices_range()?.slice(0, topk_shape.index_bytes())?;
-        let cnt_range = sparse.counts_range()?;
-        io.ctx.sparse_topk(
+        sparse.launch_topk(
+            io.ctx,
             io.stream,
-            topk_shape,
-            SparseTopkData {
-                scores: scores_range,
-                indices: idx_range,
-                counts: cnt_range,
-            },
+            req.chosen_top_k,
             req.pos_word,
+            req.kv_len_word,
             req.status_word,
         )?;
         if adaptive_step {
@@ -7244,6 +7248,7 @@ impl StepDormantExecutor {
                 proj: req.has_gate.then_some(req.proj),
                 status: req.status_word,
             },
+            sparse.score_ordered(),
         )
     }
 

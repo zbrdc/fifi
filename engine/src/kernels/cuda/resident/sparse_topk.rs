@@ -33,21 +33,7 @@ use crate::kernels::cuda::native::resident::sparse_topk::{
 pub(crate) const MAX_N_KV_HEAD: usize = 64;
 pub(crate) const MAX_CELLS: usize = (1 << 30) - 1;
 pub(crate) const MAX_TOP_K: usize = 1 << 24;
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged packed 32-bit top-k limit until runtime dispatch wires it"
-    )
-)]
 pub(crate) const MAX_PACKED_BLOCKS: usize = 65_536;
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged packed 32-bit top-k limit until runtime dispatch wires it"
-    )
-)]
 pub(crate) const MAX_PACKED_TOP_K: usize = 4_096;
 
 /// Geometry of one top-K launch: `n_kv_head` heads, `cells` plane cells per head, `top_k`
@@ -124,13 +110,6 @@ pub(crate) struct SparseBlockMassData<'b> {
 }
 
 /// Geometry of one packed 32-bit `(ordered_f16_score, !u16_block_id)` top-k launch.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged packed 32-bit top-k shape until runtime dispatch wires it"
-    )
-)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SparseTopkPackedShape {
     pub(crate) n_kv_head: usize,
@@ -140,13 +119,6 @@ pub(crate) struct SparseTopkPackedShape {
     pub(crate) recent: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged packed 32-bit top-k shape helpers until runtime dispatch wires them"
-    )
-)]
 impl SparseTopkPackedShape {
     pub(crate) fn score_bytes(&self) -> usize {
         self.n_kv_head.saturating_mul(self.blocks).saturating_mul(4)
@@ -168,13 +140,6 @@ impl SparseTopkPackedShape {
 }
 
 /// Data ranges of one packed 32-bit top-k launch.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged packed 32-bit top-k data descriptor until runtime dispatch wires it"
-    )
-)]
 pub(crate) struct SparseTopkPackedData<'b> {
     pub(crate) scores: DeviceRange<'b>,
     pub(crate) indices: DeviceRange<'b>,
@@ -266,13 +231,6 @@ fn check_block_mass_shape(shape: &SparseBlockMassShape) -> Result<SparseBlockMas
     })
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged packed 32-bit top-k validator until runtime dispatch wires it"
-    )
-)]
 fn check_packed_shape(shape: &SparseTopkPackedShape) -> Result<SparseTopkPackedInts, EngError> {
     const TAG: &str = "sparse_topk_packed";
     if !(1..=MAX_N_KV_HEAD).contains(&shape.n_kv_head) {
@@ -415,13 +373,6 @@ impl CudaContext {
     ///
     /// Returns `BadRequest` before any native call for invalid shapes, `blocks > 65_536`,
     /// `top_k > 4_096`, misaligned or undersized ranges, or overlapping written buffers.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "staged packed 32-bit top-k launcher until runtime dispatch wires it"
-        )
-    )]
     pub(crate) fn sparse_topk_packed(
         &self,
         stream: &DeviceStream,

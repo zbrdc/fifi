@@ -349,6 +349,7 @@ pub(crate) struct SparseExec {
     fallbacks: std::cell::Cell<u64>,
     launches: Vec<std::cell::Cell<u64>>,
     sketch_prefix: sketch_binding::SketchPrefix,
+    packed_topk: bool,
     score_ordered: bool,
     geom: SparseGeometry,
     cfg: SparseConfig,
@@ -508,6 +509,7 @@ impl SparseExec {
         block_only: bool,
     ) -> Result<Self, EngError> {
         geom.check(&cfg)?;
+        let packed_topk = super::packed_topk::parse_packed_topk_env()?;
         let score_ordered = super::packed_topk::parse_score_ordered_env()?;
         let bytes = plane_bytes_with_sketch_options(
             &geom,
@@ -648,6 +650,7 @@ impl SparseExec {
             fallbacks: std::cell::Cell::new(0),
             launches: vec![std::cell::Cell::new(0); geom.layers],
             sketch_prefix: sketch_binding::SketchPrefix::new(),
+            packed_topk,
             score_ordered,
             geom,
             cfg,
@@ -1007,12 +1010,83 @@ impl SparseExec {
         self.cfg.row()
     }
 
+    /// Reports the resolved `FIFI_SPARSE_TOPK_PACKED` switch value.
+    #[allow(
+        dead_code,
+        reason = "accessor mirroring score_ordered for callers inspecting resolved packed top-k policy"
+    )]
+    pub(crate) fn packed_topk(&self) -> bool {
+        self.packed_topk
+    }
+
     /// Reports the resolved `FIFI_SPARSE_DECODE_SCORE_ORDERED` switch value.
     ///
-    /// Note: `sparse_topk` emits ascending cell order, so score-ordered decode uses its rescaling
-    /// fallback until paired with `sparse_topk_packed`.
+    /// Pair this switch with `FIFI_SPARSE_TOPK_PACKED=1` through [`Self::launch_topk`] for
+    /// descending-score order at `capacity <= 65_536` and `top_k <= 4_096`. Larger shapes fall
+    /// back to exact 32-bit `sparse_topk`.
     pub(crate) fn score_ordered(&self) -> bool {
         self.score_ordered
+    }
+
+    /// Launches packed 32-bit top-k for eligible shapes under `FIFI_SPARSE_TOPK_PACKED=1`.
+    /// Falls back to exact 32-bit `sparse_topk` otherwise.
+    ///
+    /// `sparse_topk_packed` reads `kv_len_word` (`StepParams.kv_len == pos + 1`).
+    /// `sparse_topk` reads `pos_word` (`StepParams.pos`).
+    pub(crate) fn launch_topk(
+        &self,
+        ctx: &CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        top_k: usize,
+        pos_word: DeviceRange<'_>,
+        kv_len_word: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        use crate::kernels::cuda::resident::sparse_topk::{
+            SparseTopkData, SparseTopkPackedData, SparseTopkPackedShape, SparseTopkShape,
+        };
+        if super::packed_topk::packed_topk_eligible(self.packed_topk, self.geom.capacity, top_k) {
+            let shape = SparseTopkPackedShape {
+                n_kv_head: self.geom.n_kv_head,
+                blocks: self.geom.capacity,
+                top_k,
+                sink: self.cfg.sink,
+                recent: self.cfg.recent,
+            };
+            let indices = self.indices_range()?.slice(0, shape.index_bytes())?;
+            ctx.sparse_topk_packed(
+                stream,
+                shape,
+                SparseTopkPackedData {
+                    scores: self.scores_range()?,
+                    indices,
+                    packed_keys: None,
+                    counts: self.counts_range()?,
+                },
+                kv_len_word,
+                status,
+            )
+        } else {
+            let shape = SparseTopkShape {
+                n_kv_head: self.geom.n_kv_head,
+                cells: self.geom.capacity,
+                top_k,
+                sink: self.cfg.sink,
+                recent: self.cfg.recent,
+            };
+            let indices = self.indices_range()?.slice(0, shape.index_bytes())?;
+            ctx.sparse_topk(
+                stream,
+                shape,
+                SparseTopkData {
+                    scores: self.scores_range()?,
+                    indices,
+                    counts: self.counts_range()?,
+                },
+                pos_word,
+                status,
+            )
+        }
     }
 
     /// Builds the `SparseDecodeShape` matching this executor geometry and attention `scale`.

@@ -56,7 +56,6 @@ use crate::{
             sparse_decode::SparseDecodeData,
             sparse_score::{SparseScoreData, SparseScoreShape},
             sparse_sketch::{SparseSketchData, SparseSketchShape},
-            sparse_topk::{SparseTopkData, SparseTopkShape},
         },
     },
 };
@@ -642,21 +641,12 @@ impl<'a> Mixers<'a> {
                 run.state.step_field(StepField::Pos)?,
                 status,
             )?;
-            ctx.sparse_topk(
+            sp.launch_topk(
+                ctx,
                 stream,
-                SparseTopkShape {
-                    n_kv_head: sp.n_kv_head(),
-                    cells: sp.cells(),
-                    top_k: sp.top_k(),
-                    sink: sp.sink(),
-                    recent: sp.recent(),
-                },
-                SparseTopkData {
-                    scores: sp.scores_range()?,
-                    indices: sp.indices_range()?,
-                    counts: sp.counts_range()?,
-                },
+                sp.top_k(),
                 run.state.step_field(StepField::Pos)?,
+                run.state.step_field(kv_len)?,
                 status,
             )?;
             ctx.sparse_decode_dispatch(

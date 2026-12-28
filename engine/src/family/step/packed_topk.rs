@@ -9,10 +9,10 @@
 //! All new execution switches stay off by default and parse through [`crate::env_switch`].
 
 #![cfg_attr(
-    not(test),
+    not(any(test, feature = "native-cuda")),
     allow(
         dead_code,
-        reason = "staged packed top-k codec, oracle, and opt-in env readers until runtime dispatch wires them"
+        reason = "staged packed top-k codec, oracle, and opt-in env readers for non-CUDA builds"
     )
 )]
 
@@ -27,9 +27,23 @@ pub(crate) const MAX_PACKED_BLOCKS: usize = 65_536;
 pub(crate) const MAX_PACKED_TOP_K: usize = 4_096;
 
 /// Canonical ordered `f16` encoding assigned to `NaN` scores so every valid key stays non-zero.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "host packed top-k codec constant retained for unit tests and future backends"
+    )
+)]
 pub(crate) const ORDERED_F16_NAN: u16 = 0x0001;
 
 /// Padding sentinel strictly below every valid packed `(ordered_f16_score, !block_id)` key.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "host packed top-k codec constant retained for unit tests and future backends"
+    )
+)]
 pub(crate) const PACKED_KEY_PAD_SENTINEL: u32 = 0;
 
 /// Opt-in environment variable for packed 32-bit `(score, block_id)` top-k execution.
@@ -38,11 +52,22 @@ pub(crate) const SPARSE_TOPK_PACKED_VAR: &str = "FIFI_SPARSE_TOPK_PACKED";
 /// Opt-in environment variable for the score-ordered online-softmax decode fast path.
 pub(crate) const SPARSE_DECODE_SCORE_ORDERED_VAR: &str = "FIFI_SPARSE_DECODE_SCORE_ORDERED";
 
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "host packed top-k codec helper retained for unit tests and future backends"
+    )
+)]
 fn rule(detail: impl Into<String>) -> EngError {
     EngError::BadRequest(format!("packed_topk: {}", detail.into()))
 }
 
 /// Parses a tri-state opt-in value using the shared `env_switch` grammar (default off).
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "env-parser test helper retained for unit tests")
+)]
 pub(crate) fn parse_opt_in_value(name: &str, raw: Option<&str>) -> Result<bool, EngError> {
     parse_auto_or_bool(name, raw)
         .map(|opt| opt.unwrap_or(false))
@@ -50,9 +75,12 @@ pub(crate) fn parse_opt_in_value(name: &str, raw: Option<&str>) -> Result<bool, 
 }
 
 /// Reads `FIFI_SPARSE_TOPK_PACKED` (default off) and fails closed on malformed or non-UTF-8 text.
-#[allow(
-    dead_code,
-    reason = "production env reader staged for runtime dispatch wiring"
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "called by native-cuda SparseExec; retained for future backends"
+    )
 )]
 pub(crate) fn parse_packed_topk_env() -> Result<bool, EngError> {
     parse_auto_or_bool_env(SPARSE_TOPK_PACKED_VAR)
@@ -61,13 +89,32 @@ pub(crate) fn parse_packed_topk_env() -> Result<bool, EngError> {
 }
 
 /// Reads `FIFI_SPARSE_DECODE_SCORE_ORDERED` (default off) and fails closed on malformed or non-UTF-8 text.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "called by native-cuda SparseExec; retained for future backends"
+    )
+)]
 pub(crate) fn parse_score_ordered_env() -> Result<bool, EngError> {
     parse_auto_or_bool_env(SPARSE_DECODE_SCORE_ORDERED_VAR)
         .map(|opt| opt.unwrap_or(false))
         .map_err(EngError::BadRequest)
 }
 
+/// Reports whether `(items, top_k)` fits the packed 32-bit top-k kernel limits.
+pub(crate) const fn packed_topk_eligible(enabled: bool, items: usize, top_k: usize) -> bool {
+    enabled && items >= 1 && items <= MAX_PACKED_BLOCKS && top_k >= 1 && top_k <= MAX_PACKED_TOP_K
+}
+
 /// Validates that `num_blocks` fits in a `u16` block index (`1..=65_536`).
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "host packed top-k codec helper retained for unit tests and future backends"
+    )
+)]
 pub(crate) fn checked_packed_block_count(num_blocks: usize) -> Result<usize, EngError> {
     if !(1..=MAX_PACKED_BLOCKS).contains(&num_blocks) {
         return Err(rule(format!(
@@ -81,6 +128,13 @@ pub(crate) fn checked_packed_block_count(num_blocks: usize) -> Result<usize, Eng
 ///
 /// `NaN` maps to [`ORDERED_F16_NAN`] (`0x0001`), `-inf` maps to `0x03ff`, `-0.0` normalizes to
 /// `+0.0` (`0x8000`), and `+inf` maps to `0xfc00`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "host packed top-k codec helper retained for unit tests and future backends"
+    )
+)]
 pub(crate) fn ordered_f16_from_f32(x: f32) -> u16 {
     let mut h = f32_to_f16_rne(x);
     if (h & 0x7c00) == 0x7c00 && (h & 0x03ff) != 0 {
@@ -93,16 +147,37 @@ pub(crate) fn ordered_f16_from_f32(x: f32) -> u16 {
 }
 
 /// Packs `(score, block_id)` into a `u32` key ordered by score descending, then `block_id` ascending.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "host packed top-k codec helper retained for unit tests and future backends"
+    )
+)]
 pub(crate) fn pack_score_block_key(score: f32, block_id: u16) -> u32 {
     (u32::from(ordered_f16_from_f32(score)) << 16) | u32::from(!block_id)
 }
 
 /// Extracts the original `block_id` from a packed key produced by [`pack_score_block_key`].
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "host packed top-k codec helper retained for unit tests and future backends"
+    )
+)]
 pub(crate) fn unpack_block_id(key: u32) -> u16 {
     !(key as u16)
 }
 
 /// Extracts the monotonic `ordered_f16` score field from a packed key.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "host packed top-k codec helper retained for unit tests and future backends"
+    )
+)]
 pub(crate) fn unpack_ordered_f16(key: u32) -> u16 {
     (key >> 16) as u16
 }
@@ -112,6 +187,13 @@ pub(crate) fn unpack_ordered_f16(key: u32) -> u16 {
 /// Returns `(indices, packed_keys)` with length `min(top_k, candidates) + sink + recent`.
 /// Candidate entries occupy `0..take` in descending packed-key order. Forced sink and recent
 /// entries occupy `take..` in ascending block order with `0` in `packed_keys`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "host packed top-k oracle retained for unit tests and future backends"
+    )
+)]
 pub(crate) fn deterministic_packed_block_topk(
     scores: &[f32],
     top_k: usize,
@@ -154,6 +236,13 @@ pub(crate) fn deterministic_packed_block_topk(
 
 /// Computes tile-wise online softmax over `logits` and `values`, skipping rescaling on tiles whose
 /// maximum does not exceed the running maximum. Returns `(output, rescale_tiles)`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "host score-ordered softmax oracle retained for unit tests and future backends"
+    )
+)]
 pub(crate) fn score_ordered_online_softmax_reference(
     logits: &[f32],
     values: &[f32],
@@ -380,5 +469,20 @@ mod tests {
         assert!(parse_opt_in_value(SPARSE_TOPK_PACKED_VAR, Some("1")).unwrap());
         assert!(parse_opt_in_value(SPARSE_DECODE_SCORE_ORDERED_VAR, Some("true")).unwrap());
         assert!(parse_opt_in_value(SPARSE_DECODE_SCORE_ORDERED_VAR, Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn packed_topk_eligibility_enforces_u16_and_shared_mem_bounds() {
+        assert!(!packed_topk_eligible(false, 1024, 256));
+        assert!(packed_topk_eligible(true, 1, 1));
+        assert!(packed_topk_eligible(
+            true,
+            MAX_PACKED_BLOCKS,
+            MAX_PACKED_TOP_K
+        ));
+        assert!(!packed_topk_eligible(true, MAX_PACKED_BLOCKS + 1, 256));
+        assert!(!packed_topk_eligible(true, 1024, MAX_PACKED_TOP_K + 1));
+        assert!(!packed_topk_eligible(true, 0, 1));
+        assert!(!packed_topk_eligible(true, 1024, 0));
     }
 }

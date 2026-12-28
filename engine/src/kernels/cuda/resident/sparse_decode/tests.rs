@@ -14,6 +14,7 @@
 //! Runs on the device only: without one, each test returns early (`device_present` honors
 //! INFERENCE_CUDA_REQUIRE_DEVICE, so the device window runs them strictly).
 
+use crate::kernels::cuda::DeviceBuffer;
 use crate::kernels::cuda::context::{CudaContext, DeviceStream};
 use crate::kernels::cuda::resident::sparse_decode::{SparseDecodeData, SparseDecodeShape};
 use crate::kernels::cuda::testkit::{self, Rng, f16_bits, f16_to_f32};
@@ -1264,4 +1265,190 @@ fn sparse_decode_standard_vs_score_ordered_bench() {
         "sparse_decode_bench kv={kv_heads} g={g} d={d} row={row}: standard={std_ms:.4} ms score_ordered={ord_ms:.4} ms ratio={:.3}x",
         std_ms / ord_ms.max(1e-9)
     );
+}
+
+#[test]
+fn sparse_decode_score_ordered_gated_and_packed_topk_chain() {
+    if !testkit::device_present("sparse_decode gated score-ordered + packed topk chain") {
+        return;
+    }
+    use crate::kernels::cuda::resident::sparse_topk::{
+        SparseTopkPackedData, SparseTopkPackedShape,
+    };
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+
+    // Part 1: dispatch helpers with gated `proj: Some(...)` match standard decode and f64 oracle.
+    let (kv_heads, g, d) = (2usize, 8usize, 128usize);
+    let n_head = kv_heads * g;
+    let mut rng = Rng::new(0x3020_9a7e_0000_0006);
+    let mut f = fixture_with(&mut rng, kv_heads, g, d, TOP_K);
+    let mut proj_host = vec![0.0f32; n_head * 2 * d];
+    for v in &mut proj_host {
+        *v = rng.normal() as f32;
+    }
+    f.proj = Some(proj_host.clone());
+    let oracle = f.oracle();
+    let shape = f.shape();
+    let out_bytes = shape.q_out_bytes();
+    let q = testkit::upload_f32(&ctx, &f.q);
+    let k_codes = testkit::upload_bytes(
+        &ctx,
+        &f.k_codes.iter().map(|c| *c as u8).collect::<Vec<_>>(),
+    );
+    let k_scales = testkit::upload_bytes(
+        &ctx,
+        &f.k_scales
+            .iter()
+            .flat_map(|b| b.to_ne_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let v_codes = testkit::upload_bytes(
+        &ctx,
+        &f.v_codes.iter().map(|c| *c as u8).collect::<Vec<_>>(),
+    );
+    let v_scales = testkit::upload_bytes(
+        &ctx,
+        &f.v_scales
+            .iter()
+            .flat_map(|b| b.to_ne_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let proj = testkit::upload_f32(&ctx, &proj_host);
+    let status = ctx.upload(&0u32.to_ne_bytes()).expect("status");
+
+    let run_dispatch = |indices_buf: &DeviceBuffer,
+                        counts_buf: &DeviceBuffer,
+                        splits: Option<usize>,
+                        score_ordered: bool| {
+        let out = testkit::upload_filled(&ctx, 0xff, out_bytes);
+        status.write_at(&stream, 0, &0u32.to_ne_bytes()).unwrap();
+        let data = SparseDecodeData {
+            q: q.range(0, shape.q_out_bytes()).unwrap(),
+            k_codes: k_codes.range(0, shape.code_bytes()).unwrap(),
+            k_scales: k_scales.range(0, shape.scale_bytes()).unwrap(),
+            v_codes: v_codes.range(0, shape.code_bytes()).unwrap(),
+            v_scales: v_scales.range(0, shape.scale_bytes()).unwrap(),
+            indices: indices_buf.range(0, shape.index_bytes()).unwrap(),
+            counts: counts_buf.range(0, shape.count_bytes()).unwrap(),
+            out: out.range(0, out_bytes).unwrap(),
+            proj: Some(proj.range(0, n_head * 2 * d * 4).unwrap()),
+            status: status.range(0, 4).unwrap(),
+        };
+        if let Some(s) = splits {
+            let part_bytes = super::sparse_decode_part_bytes(n_head, d, s).unwrap();
+            let part = testkit::upload_filled(&ctx, 0xaa, part_bytes);
+            ctx.sparse_decode_split_dispatch(
+                &stream,
+                shape,
+                s,
+                part.range(0, part_bytes).unwrap(),
+                data,
+                score_ordered,
+            )
+            .expect("sparse_decode_split_dispatch");
+        } else {
+            ctx.sparse_decode_dispatch(&stream, shape, data, score_ordered)
+                .expect("sparse_decode_dispatch");
+        }
+        stream.synchronize().expect("drain");
+        let st = u32::from_ne_bytes(testkit::read_bytes(&ctx, &status, 4).try_into().unwrap());
+        assert_eq!(st, 0);
+        testkit::read_bytes(&ctx, &out, out_bytes)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_ne_bytes(c))
+            .collect::<Vec<_>>()
+    };
+
+    let idx_fix = testkit::upload_bytes(
+        &ctx,
+        &f.indices
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let cnt_fix = testkit::upload_bytes(
+        &ctx,
+        &f.counts
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect::<Vec<_>>(),
+    );
+    for splits in [None, Some(4)] {
+        let std_out = run_dispatch(&idx_fix, &cnt_fix, splits, false);
+        let ord_out = run_dispatch(&idx_fix, &cnt_fix, splits, true);
+        for (i, ((&a, &b), &w)) in std_out.iter().zip(&ord_out).zip(&oracle).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-6,
+                "gated splits={splits:?} elem {i}: std={a} ord={b}"
+            );
+            assert!(
+                (b - w).abs() < TOLERANCE,
+                "gated splits={splits:?} elem {i}: ord={b} oracle={w}"
+            );
+        }
+    }
+
+    // Part 2: full paired chain sparse_topk_packed (descending score order) -> gated decode.
+    let scores_host: Vec<f32> = (0..kv_heads * CELLS).map(|_| rng.unit() as f32).collect();
+    let scores = testkit::upload_f32(&ctx, &scores_host);
+    let active = ctx.upload(&(CELLS as i32).to_ne_bytes()).expect("active");
+    let pkg_shape = SparseTopkPackedShape {
+        n_kv_head: kv_heads,
+        blocks: CELLS,
+        top_k: TOP_K,
+        sink: SINK,
+        recent: RECENT,
+    };
+    let pkg_indices = testkit::upload_filled(&ctx, 0, pkg_shape.index_bytes());
+    let pkg_counts = testkit::upload_filled(&ctx, 0, pkg_shape.count_bytes());
+    status.write_at(&stream, 0, &0u32.to_ne_bytes()).unwrap();
+    ctx.sparse_topk_packed(
+        &stream,
+        pkg_shape,
+        SparseTopkPackedData {
+            scores: scores.range(0, pkg_shape.score_bytes()).unwrap(),
+            indices: pkg_indices.range(0, pkg_shape.index_bytes()).unwrap(),
+            packed_keys: None,
+            counts: pkg_counts.range(0, pkg_shape.count_bytes()).unwrap(),
+        },
+        active.range(0, 4).unwrap(),
+        status.range(0, 4).unwrap(),
+    )
+    .expect("sparse_topk_packed launch");
+    stream.synchronize().expect("topk sync");
+    assert_eq!(
+        u32::from_ne_bytes(testkit::read_bytes(&ctx, &status, 4).try_into().unwrap()),
+        0
+    );
+    let mut f_pkg = f.clone_fixture();
+    f_pkg.indices = testkit::read_bytes(&ctx, &pkg_indices, pkg_shape.index_bytes())
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_ne_bytes(c))
+        .collect();
+    f_pkg.counts = testkit::read_bytes(&ctx, &pkg_counts, pkg_shape.count_bytes())
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_ne_bytes(c))
+        .collect();
+    let pkg_oracle = f_pkg.oracle();
+    for splits in [None, Some(4)] {
+        let std_out = run_dispatch(&pkg_indices, &pkg_counts, splits, false);
+        let ord_out = run_dispatch(&pkg_indices, &pkg_counts, splits, true);
+        for (i, ((&a, &b), &w)) in std_out.iter().zip(&ord_out).zip(&pkg_oracle).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-6,
+                "packed chain splits={splits:?} elem {i}: std={a} ord={b}"
+            );
+            assert!(
+                (b - w).abs() < TOLERANCE,
+                "packed chain splits={splits:?} elem {i}: ord={b} oracle={w}"
+            );
+        }
+    }
 }

@@ -200,6 +200,13 @@ impl CudaContext {
     /// buffer or stream of another context, a freed buffer, a shape the kernel refuses, a
     /// range that is too short or misaligned, and a written range that overlaps another range
     /// of the call.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "direct standard entry retained for unit tests; runtime callers use sparse_decode_dispatch"
+        )
+    )]
     pub(crate) fn sparse_decode(
         &self,
         stream: &DeviceStream,
@@ -313,6 +320,13 @@ impl CudaContext {
     /// Split-K sparse-attention decode: launches `n_kv_head * splits` partial blocks (256 threads
     /// each) writing per-head `(acc, m, l)` into `part`, followed by a deterministic fixed-order
     /// combine kernel (`n_head` blocks of `head_dim` threads).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "direct standard split entry retained for unit tests; runtime callers use sparse_decode_split_dispatch"
+        )
+    )]
     pub(crate) fn sparse_decode_split(
         &self,
         stream: &DeviceStream,
@@ -329,7 +343,7 @@ impl CudaContext {
         not(test),
         allow(
             dead_code,
-            reason = "staged score-ordered split sparse decode launcher until runtime dispatch wires it"
+            reason = "direct score-ordered split entry retained for unit tests; runtime callers use sparse_decode_split_dispatch"
         )
     )]
     pub(crate) fn sparse_decode_split_score_ordered(
@@ -341,6 +355,19 @@ impl CudaContext {
         data: SparseDecodeData<'_>,
     ) -> Result<(), EngError> {
         self.sparse_decode_split_with_mode(stream, shape, splits, part, data, true)
+    }
+
+    /// Dispatches [`Self::sparse_decode_split`] or its score-ordered variant from a resolved flag.
+    pub(crate) fn sparse_decode_split_dispatch(
+        &self,
+        stream: &DeviceStream,
+        shape: SparseDecodeShape,
+        splits: usize,
+        part: DeviceRange<'_>,
+        data: SparseDecodeData<'_>,
+        score_ordered: bool,
+    ) -> Result<(), EngError> {
+        self.sparse_decode_split_with_mode(stream, shape, splits, part, data, score_ordered)
     }
 
     fn sparse_decode_split_with_mode(
