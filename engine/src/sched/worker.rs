@@ -1625,7 +1625,7 @@ fn run_serial_job<E: ExecutorOps>(
     current: &mut Option<mpsc::Sender<JobEvent>>,
     job: Job,
     ticket: QueueTicket,
-    mut reserve: crate::sched::slo::SloReserve,
+    mut reserve: crate::sched::slo::PrefillReserve,
 ) {
     if shared.state() == EngineState::NativeFailed {
         record_decision_skipped(shared, &job, DecisionOutcome::Failed);
