@@ -634,9 +634,11 @@ type DecisionReplySender = oneshot::Sender<DecisionResult>;
 /// A submitted decision job, its event handle, and the one-shot reply receiver.
 pub(crate) type DecisionJobParts = (Job, JobHandle, DecisionReply);
 
-/// One decision job's payload and one-shot reply sender.
+/// One decision job's payload, work-unit estimate, and one-shot reply sender.
 pub(crate) struct DecisionJob {
     pub(crate) request: DecisionRequest,
+    pub(crate) n_questions: u32,
+    pub(crate) estimated_work_units: u64,
     pub(crate) reply: DecisionReplySender,
 }
 
@@ -713,12 +715,19 @@ impl Job {
         let (state, state_report) = oneshot::channel();
         let (reply, received) = oneshot::channel();
         let cancel = Arc::clone(&generation.cancel);
+        let (n_questions, estimated_work_units) =
+            super::decision_sched::inspect_decision_payload(&request.payload);
         (
             Job {
                 prompt: Vec::new(),
                 generation,
                 score: None,
-                decision: Some(DecisionJob { request, reply }),
+                decision: Some(DecisionJob {
+                    request,
+                    n_questions,
+                    estimated_work_units,
+                    reply,
+                }),
                 events,
                 state,
                 arrived_at: Instant::now(),
@@ -736,6 +745,11 @@ impl Job {
             },
             received,
         )
+    }
+
+    /// Returns the question count for a decision job, or `0` for non-decision jobs.
+    pub(crate) fn decision_question_count(&self) -> u32 {
+        self.decision.as_ref().map_or(0, |d| d.n_questions)
     }
 
     /// Takes the one-shot state sender out of the job for the one report a worker sends. It leaves

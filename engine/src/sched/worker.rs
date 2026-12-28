@@ -23,6 +23,10 @@
 //! Stop: `Engine::shutdown` cancels the running job and every queued job and does not wait for
 //! other `EngineHandle` clones to drop (`scheduler.md`: a stopped engine cancels its jobs).
 
+use super::decision_sched::{
+    DecisionBurstPolicy, DecisionMetricsCounters, DecisionMetricsSnapshot, DecisionOutcome,
+    select_next_index,
+};
 use super::job::{
     Job, JobEvent, JobState, JobUsage, PrefillPieces, QUEUE_CAPACITY, ScoreJob, send_cancelled,
     send_data, send_terminal,
@@ -35,13 +39,16 @@ use crate::family::mlx_report::LoadedMlxExecution;
 use crate::family::session::{SaveKind, StoreLimits};
 use crate::family::session_park::{AnchorKind, ParkReason, SessionParkReport};
 use std::any::Any;
+use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
+};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 #[path = "batch_worker.rs"]
@@ -223,6 +230,10 @@ struct Shared {
     preemption_enabled: AtomicBool,
     /// Default-off opt-in bounding prefill rows under active decode (`FIFI_STEP_MIX`).
     step_mix: Mutex<Option<crate::sched::admission::StepMixPolicy>>,
+    /// Lock-free counters for `POST /v1/decision` execution, queue wait, and burst scheduling.
+    decision_metrics: DecisionMetricsCounters,
+    /// Default-off burst-scheduling policy (`FIFI_DECISION_BURST_SCHED`).
+    decision_burst: Mutex<DecisionBurstPolicy>,
 }
 
 struct ActiveJob {
@@ -274,6 +285,8 @@ impl Shared {
                 crate::sched::admission::preemption_enabled_from_env(),
             ),
             step_mix: Mutex::new(crate::sched::admission::step_mix_from_env()),
+            decision_metrics: DecisionMetricsCounters::default(),
+            decision_burst: Mutex::new(DecisionBurstPolicy::from_env()),
         }
     }
 
@@ -733,6 +746,11 @@ impl EngineHandle {
         self.shared.set_step_mix_policy(policy);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_decision_burst_policy(&self, policy: DecisionBurstPolicy) {
+        *lock(&self.shared.decision_burst) = policy;
+    }
+
     /// Schedules a step-boundary MoE cassette selection on the engine thread.
     ///
     /// `on_invalidate` runs synchronously on the worker thread for every weight or cache change.
@@ -845,9 +863,16 @@ impl EngineHandle {
                 tracing::info!(reason = "slo_overloaded", "job rejected");
                 SubmitError::SloOverloaded(reject)
             })?;
+        let is_decision = job.decision.is_some();
         let published = publish(&self.queue, Message::Job(job, ticket, reserve));
         match &published {
-            Ok(()) => tracing::info!(queued = self.queued(), "job queued"),
+            Ok(()) => {
+                let queued = self.queued();
+                if is_decision {
+                    self.shared.decision_metrics.record_queue_depth(queued);
+                }
+                tracing::info!(queued, "job queued");
+            }
             Err(_) => tracing::info!(reason = "queue_closed", "job rejected"),
         }
         published
@@ -863,6 +888,10 @@ impl EngineHandle {
     pub(crate) fn metrics_snapshot(&self) -> EngineMetricsSnapshot {
         let live =
             lock(&self.shared.active).len() + usize::from(lock(&self.shared.running).is_some());
+        let decision = self.supports_decision().then(|| {
+            let enabled = lock(&self.shared.decision_burst).enabled;
+            self.shared.decision_metrics.snapshot(enabled)
+        });
         EngineMetricsSnapshot {
             state: self.state(),
             live,
@@ -875,6 +904,7 @@ impl EngineHandle {
             moe_evict: *lock(&self.shared.moe_evict),
             session_park: self.shared.session_park.get().map(|tel| tel.snapshot()),
             resource_ledger: self.shared.resource_ledger.get().map(|l| l.snapshot()),
+            decision,
         }
     }
 
@@ -909,6 +939,7 @@ pub(crate) struct EngineMetricsSnapshot {
     pub(crate) moe_evict: Option<crate::family::mem::moe_evict::MoeEvictReport>,
     pub(crate) session_park: Option<crate::family::session_park::SessionParkSnapshot>,
     pub(crate) resource_ledger: Option<crate::family::mem::resource_ledger::ResourceLedgerSnapshot>,
+    pub(crate) decision: Option<DecisionMetricsSnapshot>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1187,9 +1218,20 @@ fn cancel_unstarted(job: Job) {
 }
 
 fn drain(jobs: &Receiver<Message>, finish: fn(Job)) {
+    drain_inner(jobs, None, finish);
+}
+
+fn drain_inner(
+    jobs: &Receiver<Message>,
+    decision_metrics: Option<(&Shared, DecisionOutcome)>,
+    finish: fn(Job),
+) {
     while let Ok(message) = jobs.try_recv() {
         match message {
             Message::Job(job, ticket, reserve) => {
+                if let Some((shared, outcome)) = decision_metrics {
+                    record_decision_skipped(shared, &job, outcome);
+                }
                 drop(ticket);
                 drop(reserve);
                 finish(job);
@@ -1474,16 +1516,19 @@ fn work_loaded<E: ExecutorOps>(
         );
         return;
     }
+    let mut pending_decisions: VecDeque<QueuedSingleSlotJob> = VecDeque::new();
     loop {
         if shared.slo.has_pending_config() {
             let _ = shared.slo.apply_pending_config(&[]);
             sync_prefix_catalog(shared, &executor);
         }
-        let message = match next_worker_message(jobs, &mut executor, shared) {
-            WorkerWait::Message(message) => *message,
-            WorkerWait::Timeout => continue,
-            WorkerWait::Disconnected => break,
-        };
+        let message =
+            match dequeue_next_single_slot_job(jobs, &mut executor, shared, &mut pending_decisions)
+            {
+                SingleSlotNext::Message(message) => *message,
+                SingleSlotNext::Timeout => continue,
+                SingleSlotNext::Stop | SingleSlotNext::Disconnected => break,
+            };
         let (job, ticket, mut reserve) = match message {
             Message::Job(job, ticket, reserve) => (job, ticket, reserve),
             Message::ReconcileSlo => continue,
@@ -1505,6 +1550,7 @@ fn work_loaded<E: ExecutorOps>(
             Message::Stop => break,
         };
         if shared.state() == EngineState::NativeFailed {
+            record_decision_skipped(shared, &job, DecisionOutcome::Failed);
             drop(ticket);
             reject(job);
             continue;
@@ -1514,6 +1560,7 @@ fn work_loaded<E: ExecutorOps>(
             sync_prefix_catalog(shared, &executor);
         }
         if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
+            record_decision_skipped(shared, &job, DecisionOutcome::Cancelled);
             drop(ticket);
             cancel_unstarted(job);
             continue;
@@ -1531,6 +1578,7 @@ fn work_loaded<E: ExecutorOps>(
             reserve.job_id(),
             true,
         ) {
+            record_decision_skipped(shared, &job, DecisionOutcome::Failed);
             drop(ticket);
             shared.admission.record_rejected();
             {
@@ -1553,7 +1601,7 @@ fn work_loaded<E: ExecutorOps>(
             decision,
             events,
             state,
-            arrived_at: _,
+            arrived_at,
             prefix_boundary,
             root_boundary,
             tenant_scope,
@@ -1577,7 +1625,15 @@ fn work_loaded<E: ExecutorOps>(
         let events = current.insert(events);
         executor.set_tenant_scope(tenant_scope.as_deref());
         let next = if let Some(decision) = decision {
-            run_decision_job(&mut executor, decision, &generation, events, state)
+            run_decision_job(
+                &mut executor,
+                decision,
+                &generation,
+                events,
+                state,
+                shared,
+                arrived_at,
+            )
         } else {
             let plan = PromptPlan {
                 tokens: &prompt,
@@ -1608,8 +1664,22 @@ fn work_loaded<E: ExecutorOps>(
     finish_background(&mut executor, shared);
     if shared.state() != EngineState::NativeFailed {
         shared.set_state(EngineState::Stopped);
+        drain_pending_decisions(
+            &mut pending_decisions,
+            shared,
+            DecisionOutcome::Cancelled,
+            cancel_unstarted,
+        );
+        drain_with_decision_metrics(jobs, shared, DecisionOutcome::Cancelled, cancel_unstarted);
+    } else {
+        drain_pending_decisions(
+            &mut pending_decisions,
+            shared,
+            DecisionOutcome::Failed,
+            reject,
+        );
+        drain_with_decision_metrics(jobs, shared, DecisionOutcome::Failed, cancel_unstarted);
     }
-    drain(jobs, cancel_unstarted);
 }
 
 fn publish_loaded_metadata<E: ExecutorOps>(
@@ -1681,6 +1751,198 @@ fn publish_loaded_metadata<E: ExecutorOps>(
         }
         let _ = ledger.maybe_emit_audit_receipt("worker", "engine_ready");
         let _ = shared.resource_ledger.set(ledger);
+    }
+}
+
+type QueuedSingleSlotJob = (Job, QueueTicket, crate::sched::slo::PrefillReserve);
+
+enum SingleSlotNext {
+    Message(Box<Message>),
+    Timeout,
+    Stop,
+    Disconnected,
+}
+
+fn record_decision_skipped(shared: &Shared, job: &Job, outcome: DecisionOutcome) {
+    if let Some(d) = &job.decision {
+        shared.decision_metrics.record_completion(
+            outcome,
+            d.n_questions,
+            0,
+            job.arrived_at.elapsed(),
+            Duration::ZERO,
+        );
+    }
+}
+
+fn drain_with_decision_metrics(
+    jobs: &Receiver<Message>,
+    shared: &Shared,
+    outcome: DecisionOutcome,
+    finish: fn(Job),
+) {
+    drain_inner(jobs, Some((shared, outcome)), finish);
+}
+
+fn drain_pending_decisions(
+    pending: &mut VecDeque<QueuedSingleSlotJob>,
+    shared: &Shared,
+    outcome: DecisionOutcome,
+    finish: fn(Job),
+) {
+    while let Some((job, ticket, reserve)) = pending.pop_front() {
+        record_decision_skipped(shared, &job, outcome);
+        drop(ticket);
+        drop(reserve);
+        finish(job);
+    }
+}
+
+/// Non-blockingly drains ready channel messages into `pending_decisions`.
+///
+/// Non-decision jobs, cassette messages, and `ReconcileSlo` return immediately to keep their
+/// FIFO order and control semantics. Under active burst scheduling, non-decision jobs bypass
+/// buffered decision jobs. `Stop` and channel disconnect return immediately so the caller cancels
+/// buffered decisions instead of running them.
+fn drain_ready_messages(
+    jobs: &Receiver<Message>,
+    pending_decisions: &mut VecDeque<QueuedSingleSlotJob>,
+) -> Option<SingleSlotNext> {
+    loop {
+        match jobs.try_recv() {
+            Ok(Message::Job(job, ticket, reserve)) => {
+                if job.decision.is_some() {
+                    pending_decisions.push_back((job, ticket, reserve));
+                } else {
+                    return Some(SingleSlotNext::Message(Box::new(Message::Job(
+                        job, ticket, reserve,
+                    ))));
+                }
+            }
+            Ok(Message::ReconcileSlo) => {
+                return Some(SingleSlotNext::Message(Box::new(Message::ReconcileSlo)));
+            }
+            Ok(msg @ Message::Cassette { .. }) => {
+                return Some(SingleSlotNext::Message(Box::new(msg)));
+            }
+            Ok(Message::Stop) => return Some(SingleSlotNext::Stop),
+            Err(TryRecvError::Disconnected) => return Some(SingleSlotNext::Disconnected),
+            Err(TryRecvError::Empty) => return None,
+        }
+    }
+}
+
+fn evict_cancelled_decisions(
+    pending_decisions: &mut VecDeque<QueuedSingleSlotJob>,
+    shared: &Shared,
+) {
+    let mut idx = 0;
+    while idx < pending_decisions.len() {
+        if pending_decisions[idx]
+            .0
+            .generation
+            .cancel
+            .load(Ordering::SeqCst)
+            && let Some((job, ticket, reserve)) = pending_decisions.remove(idx)
+        {
+            record_decision_skipped(shared, &job, DecisionOutcome::Cancelled);
+            drop(ticket);
+            drop(reserve);
+            cancel_unstarted(job);
+            continue;
+        }
+        idx += 1;
+    }
+}
+
+fn pick_pending_decision(
+    pending_decisions: &mut VecDeque<QueuedSingleSlotJob>,
+    shared: &Shared,
+    burst_active: bool,
+    max_wait: Duration,
+) -> QueuedSingleSlotJob {
+    let pick = if burst_active {
+        let entries: Vec<(Instant, u64)> = pending_decisions
+            .iter()
+            .map(|(j, _, _)| {
+                let work = j.decision.as_ref().map_or(1, |d| d.estimated_work_units);
+                (j.arrived_at, work)
+            })
+            .collect();
+        select_next_index(&entries, Instant::now(), max_wait).expect("non-empty")
+    } else {
+        super::decision_sched::BurstPick {
+            index: 0,
+            reordered: false,
+            starvation_promoted: false,
+        }
+    };
+    shared.decision_metrics.record_burst_pick(pick);
+    pending_decisions
+        .remove(pick.index)
+        .expect("pick in bounds")
+}
+
+fn dequeue_next_single_slot_job<E: ExecutorOps>(
+    jobs: &Receiver<Message>,
+    executor: &mut E,
+    shared: &Shared,
+    pending_decisions: &mut VecDeque<QueuedSingleSlotJob>,
+) -> SingleSlotNext {
+    let policy = *lock(&shared.decision_burst);
+    let burst_active = shared.supports_decision.load(Ordering::SeqCst) && policy.enabled;
+    if !burst_active && pending_decisions.is_empty() {
+        return match next_worker_message(jobs, executor, shared) {
+            WorkerWait::Message(msg) => SingleSlotNext::Message(msg),
+            WorkerWait::Timeout => SingleSlotNext::Timeout,
+            WorkerWait::Disconnected => SingleSlotNext::Disconnected,
+        };
+    }
+    loop {
+        if shared.state() == EngineState::NativeFailed {
+            drain_pending_decisions(pending_decisions, shared, DecisionOutcome::Failed, reject);
+            return SingleSlotNext::Stop;
+        }
+        if shared.stop.load(Ordering::SeqCst) {
+            drain_pending_decisions(
+                pending_decisions,
+                shared,
+                DecisionOutcome::Cancelled,
+                cancel_unstarted,
+            );
+            return SingleSlotNext::Stop;
+        }
+        if let Some(immediate) = drain_ready_messages(jobs, pending_decisions) {
+            if matches!(
+                immediate,
+                SingleSlotNext::Stop | SingleSlotNext::Disconnected
+            ) {
+                drain_pending_decisions(
+                    pending_decisions,
+                    shared,
+                    DecisionOutcome::Cancelled,
+                    cancel_unstarted,
+                );
+            }
+            return immediate;
+        }
+        evict_cancelled_decisions(pending_decisions, shared);
+        if !pending_decisions.is_empty() {
+            let (job, ticket, reserve) =
+                pick_pending_decision(pending_decisions, shared, burst_active, policy.max_wait);
+            return SingleSlotNext::Message(Box::new(Message::Job(job, ticket, reserve)));
+        }
+        match next_worker_message(jobs, executor, shared) {
+            WorkerWait::Message(msg) => match *msg {
+                Message::Job(job, ticket, reserve) if job.decision.is_some() => {
+                    pending_decisions.push_back((job, ticket, reserve));
+                }
+                Message::Stop => return SingleSlotNext::Stop,
+                other => return SingleSlotNext::Message(Box::new(other)),
+            },
+            WorkerWait::Timeout => return SingleSlotNext::Timeout,
+            WorkerWait::Disconnected => return SingleSlotNext::Disconnected,
+        }
     }
 }
 
@@ -2444,8 +2706,20 @@ fn run_decision_job<E: ExecutorOps>(
     generation: &GenerationState,
     events: &mpsc::Sender<JobEvent>,
     state: oneshot::Sender<JobState>,
+    shared: &Shared,
+    arrived_at: Instant,
 ) -> EngineState {
+    let start_at = Instant::now();
+    let queue_wait = start_at.saturating_duration_since(arrived_at);
+    let n_questions = decision.n_questions;
     if !executor.supports_decision() {
+        shared.decision_metrics.record_completion(
+            DecisionOutcome::Failed,
+            n_questions,
+            0,
+            queue_wait,
+            Duration::ZERO,
+        );
         let error = EngError::BadRequest(
             "decision: this executor does not support decision requests".to_string(),
         );
@@ -2455,16 +2729,31 @@ fn run_decision_job<E: ExecutorOps>(
         return EngineState::Ready;
     }
     if generation.cancel.load(Ordering::SeqCst) {
+        shared.decision_metrics.record_completion(
+            DecisionOutcome::Cancelled,
+            n_questions,
+            0,
+            queue_wait,
+            Duration::ZERO,
+        );
         let _ = state.send(JobState::at_job_end(&generation.sampler, None, None));
         let _ = decision.reply.send(Ok(None));
         send_cancelled(events, 0);
         return EngineState::Ready;
     }
     let result = executor.decision(&decision.request, &generation.cancel);
+    let exec_time = start_at.elapsed();
     let _ = state.send(JobState::at_job_end(&generation.sampler, None, None));
     match result {
         Ok(Some(output)) => {
             let prompt_tokens = output.input_tokens;
+            shared.decision_metrics.record_completion(
+                DecisionOutcome::Succeeded,
+                n_questions,
+                prompt_tokens,
+                queue_wait,
+                exec_time,
+            );
             let _ = decision.reply.send(Ok(Some(output)));
             send_terminal(
                 events,
@@ -2483,10 +2772,24 @@ fn run_decision_job<E: ExecutorOps>(
             );
         }
         Ok(None) => {
+            shared.decision_metrics.record_completion(
+                DecisionOutcome::Cancelled,
+                n_questions,
+                0,
+                queue_wait,
+                exec_time,
+            );
             let _ = decision.reply.send(Ok(None));
             send_cancelled(events, 0);
         }
         Err(error) => {
+            shared.decision_metrics.record_completion(
+                DecisionOutcome::Failed,
+                n_questions,
+                0,
+                queue_wait,
+                exec_time,
+            );
             let _ = decision.reply.send(Err(error.clone()));
             send_terminal(events, JobEvent::Error(error));
         }

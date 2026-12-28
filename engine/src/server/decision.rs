@@ -78,6 +78,9 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
         payload: Value::Object(object),
     };
     let (mut job, mut handle, received) = Job::new_decision(generation, request);
+    let n_questions = job.decision_question_count();
+    let queue_depth_at_admit = entry.handle.queued();
+    log.set_decision_meta(n_questions, queue_depth_at_admit);
     job.set_request_id(&request_id);
     let job = job.with_tenant_scope(state.resolve_tenant_scope(tenant));
     if let Err(error) = entry.handle.try_submit(job) {
@@ -329,6 +332,10 @@ mod tests {
         let row: Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(row["endpoint"], "/v1/decision");
         assert_eq!(row["prompt_tokens"], 42);
+        assert_eq!(row["n_questions"], 3);
+        assert_eq!(row["queue_depth_at_admit"], 0);
+        assert!(row["exec_ms"].is_number(), "{row}");
+        assert!(row["decision_tokens_per_second"].is_number(), "{row}");
 
         let (sys_status, _, sys_body) = testkit::send(
             &app,
@@ -482,5 +489,240 @@ mod tests {
             adapter.decision(&req, &AtomicBool::new(false)),
             Ok(Some(_))
         ));
+    }
+
+    struct GateDecisionExec {
+        started: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        order: Arc<Mutex<Vec<String>>>,
+        first_seen: AtomicBool,
+    }
+
+    impl ExecutorOps for GateDecisionExec {
+        type Session = ();
+        fn enforces_output_constraints(&self) -> bool {
+            false
+        }
+        fn supports_decision(&self) -> bool {
+            true
+        }
+        fn decision(
+            &mut self,
+            request: &DecisionRequest,
+            _cancel: &AtomicBool,
+        ) -> Result<Option<DecisionOutput>, EngError> {
+            let tag = request
+                .payload
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let short_tag = if tag == "blk" {
+                "blocker"
+            } else if tag.len() > 20 {
+                "heavy"
+            } else {
+                "light"
+            };
+            self.order.lock().unwrap().push(short_tag.to_string());
+            if !self
+                .first_seen
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = self.started.send(());
+                self.release
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("release gate within 5s");
+            }
+            Ok(Some(DecisionOutput {
+                body: json!({"model": "SenseNova-Decision", "answers": {}, "usage": {"input_tokens": 10, "output_tokens": 0}}),
+                input_tokens: 10,
+            }))
+        }
+        fn history<'s>(&self, _st: &'s Self::Session) -> &'s [u32] {
+            &[]
+        }
+        fn reset(&mut self, _st: &mut Self::Session) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn prefill(&mut self, _st: &mut Self::Session, _toks: &[u32]) -> Result<(), EngError> {
+            Err(EngError::BadRequest("decision only".into()))
+        }
+        fn decode(
+            &mut self,
+            _st: &mut Self::Session,
+            _generation: &mut GenerationState,
+        ) -> Result<DecodeBatch, EngError> {
+            Err(EngError::BadRequest("decision only".into()))
+        }
+        fn boundary(&mut self, _st: &mut Self::Session) {}
+    }
+
+    fn submit_decision_direct(
+        entry: &crate::server::state::EngineEntry,
+        payload: Value,
+    ) -> (
+        crate::sched::job::JobHandle,
+        tokio::sync::oneshot::Receiver<Result<Option<DecisionOutput>, EngError>>,
+    ) {
+        let decoder = crate::tokenizer::IncrementalDecoder::new(entry.bundle.tokenizer());
+        let generation = GenerationState::non_sampling(decoder);
+        let (job, handle, received) =
+            crate::sched::job::Job::new_decision(generation, DecisionRequest { payload });
+        entry.handle.try_submit(job).expect("submit decision job");
+        (handle, received)
+    }
+
+    #[tokio::test]
+    async fn decision_burst_scheduler_reorders_shorter_job_and_promotes_aged_job() {
+        use crate::sched::decision_sched::DecisionBurstPolicy;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Part 1: shorter job jumps ahead of queued heavier job while aging cap is not exceeded.
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let o2 = Arc::clone(&order);
+        let engine = spawn_engine(1, move |_| {
+            Ok((
+                GateDecisionExec {
+                    started: started_tx,
+                    release: release_rx,
+                    order: o2,
+                    first_seen: AtomicBool::new(false),
+                },
+                (),
+            ))
+        })
+        .expect("spawn gate engine");
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        engine
+            .handle()
+            .set_decision_burst_policy(DecisionBurstPolicy {
+                enabled: true,
+                max_wait: Duration::from_secs(60),
+            });
+        let entry = testkit::entry("dec", "sensenova-decision-4b", &engine, 32_768);
+
+        let (_blocker_h, blocker_rx) = submit_decision_direct(
+            &entry,
+            json!({"model": "sensenova-decision-4b", "state": "blk", "questions": {"q": {"type": "noul"}}}),
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocker enters executor");
+
+        let (_heavy_h, heavy_rx) = submit_decision_direct(
+            &entry,
+            json!({
+                "model": "sensenova-decision-4b",
+                "state": "h".repeat(400),
+                "questions": {"q1": {"type": "noul"}, "q2": {"type": "noul"}, "q3": {"type": "noul"}}
+            }),
+        );
+        let (_light_h, light_rx) = submit_decision_direct(
+            &entry,
+            json!({
+                "model": "sensenova-decision-4b",
+                "state": "ok",
+                "questions": {"q1": {"type": "noul"}}
+            }),
+        );
+        release_tx.send(()).expect("release blocker");
+        assert!(matches!(blocker_rx.await, Ok(Ok(Some(_)))));
+        assert!(matches!(heavy_rx.await, Ok(Ok(Some(_)))));
+        assert!(matches!(light_rx.await, Ok(Ok(Some(_)))));
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![
+                "blocker".to_string(),
+                "light".to_string(),
+                "heavy".to_string()
+            ]
+        );
+        let snap = engine
+            .handle()
+            .metrics_snapshot()
+            .decision
+            .expect("decision snapshot");
+        assert!(snap.burst_sched_enabled);
+        assert_eq!(snap.requests_total, 3);
+        assert_eq!(snap.succeeded_total, 3);
+        assert_eq!(snap.burst_reorders_total, 1);
+        assert_eq!(snap.burst_starvation_promotions_total, 0);
+        assert!(snap.queue_depth_max >= 2);
+
+        // Part 2: once the queued heavier job ages past max_wait, starvation cap overrides SJF.
+        let (started_tx2, started_rx2) = mpsc::sync_channel(1);
+        let (release_tx2, release_rx2) = mpsc::sync_channel(1);
+        let order2 = Arc::new(Mutex::new(Vec::new()));
+        let o2_b = Arc::clone(&order2);
+        let engine2 = spawn_engine(1, move |_| {
+            Ok((
+                GateDecisionExec {
+                    started: started_tx2,
+                    release: release_rx2,
+                    order: o2_b,
+                    first_seen: AtomicBool::new(false),
+                },
+                (),
+            ))
+        })
+        .expect("spawn gate engine 2");
+        testkit::wait_for_state(&engine2.handle(), EngineState::Ready);
+        engine2
+            .handle()
+            .set_decision_burst_policy(DecisionBurstPolicy {
+                enabled: true,
+                max_wait: Duration::from_millis(20),
+            });
+        let entry2 = testkit::entry("dec2", "sensenova-decision-4b", &engine2, 32_768);
+
+        let (_blocker_h2, blocker_rx2) = submit_decision_direct(
+            &entry2,
+            json!({"model": "sensenova-decision-4b", "state": "blk", "questions": {"q": {"type": "noul"}}}),
+        );
+        started_rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocker 2 enters executor");
+        let (_heavy_h2, heavy_rx2) = submit_decision_direct(
+            &entry2,
+            json!({
+                "model": "sensenova-decision-4b",
+                "state": "h".repeat(400),
+                "questions": {"q1": {"type": "noul"}, "q2": {"type": "noul"}, "q3": {"type": "noul"}}
+            }),
+        );
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let (_light_h2, light_rx2) = submit_decision_direct(
+            &entry2,
+            json!({
+                "model": "sensenova-decision-4b",
+                "state": "ok",
+                "questions": {"q1": {"type": "noul"}}
+            }),
+        );
+        release_tx2.send(()).expect("release blocker 2");
+        assert!(matches!(blocker_rx2.await, Ok(Ok(Some(_)))));
+        assert!(matches!(heavy_rx2.await, Ok(Ok(Some(_)))));
+        assert!(matches!(light_rx2.await, Ok(Ok(Some(_)))));
+        assert_eq!(
+            *order2.lock().unwrap(),
+            vec![
+                "blocker".to_string(),
+                "heavy".to_string(),
+                "light".to_string()
+            ]
+        );
+        let snap2 = engine2
+            .handle()
+            .metrics_snapshot()
+            .decision
+            .expect("decision snapshot 2");
+        assert_eq!(snap2.requests_total, 3);
+        assert_eq!(snap2.succeeded_total, 3);
+        assert_eq!(snap2.burst_reorders_total, 0);
+        assert_eq!(snap2.burst_starvation_promotions_total, 1);
     }
 }

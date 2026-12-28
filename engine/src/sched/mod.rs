@@ -7,6 +7,7 @@ use crate::EngError;
 
 pub mod admission;
 pub(crate) mod coalesce;
+pub(crate) mod decision_sched;
 #[cfg(test)]
 pub mod honeycomb_sim;
 pub mod paged_pool;

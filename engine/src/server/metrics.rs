@@ -392,12 +392,139 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
     }
     render_kv_transform_metrics(&mut out, &rows);
     render_resource_ledger_metrics(&mut out, &rows);
+    write_decision_metrics(&mut out, &rows);
 
     if let Some(nvml) = state.nvml_telemetry() {
         render_nvml_metrics(&mut out, &nvml.snapshot());
     }
 
     out
+}
+
+fn write_decision_metrics(out: &mut String, rows: &[EngineRow]) {
+    let armed: Vec<&EngineRow> = rows
+        .iter()
+        .filter(|r| r.snapshot.decision.is_some())
+        .collect();
+    if armed.is_empty() {
+        return;
+    }
+    let emit =
+        |out: &mut String,
+         name: &str,
+         help: &str,
+         kind: &str,
+         value: fn(&crate::sched::decision_sched::DecisionMetricsSnapshot) -> u64| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} {kind}");
+            for row in &armed {
+                let d = row.snapshot.decision.as_ref().expect("filtered");
+                let _ = writeln!(
+                    out,
+                    "{name}{{{}}} {}",
+                    labels(&row.id, &row.model),
+                    value(d)
+                );
+            }
+        };
+    emit(
+        out,
+        "fifi_decision_requests_total",
+        "Total decision jobs processed by the engine worker.",
+        "counter",
+        |d| d.requests_total,
+    );
+    emit(
+        out,
+        "fifi_decision_succeeded_total",
+        "Decision jobs that completed successfully.",
+        "counter",
+        |d| d.succeeded_total,
+    );
+    emit(
+        out,
+        "fifi_decision_failed_total",
+        "Decision jobs that failed with an error.",
+        "counter",
+        |d| d.failed_total,
+    );
+    emit(
+        out,
+        "fifi_decision_cancelled_total",
+        "Decision jobs cancelled before or during execution.",
+        "counter",
+        |d| d.cancelled_total,
+    );
+    emit(
+        out,
+        "fifi_decision_questions_total",
+        "Total questions across completed decision jobs.",
+        "counter",
+        |d| d.questions_total,
+    );
+    emit(
+        out,
+        "fifi_decision_prompt_tokens_total",
+        "Total prompt tokens processed across succeeded decision jobs.",
+        "counter",
+        |d| d.prompt_tokens_total,
+    );
+    emit(
+        out,
+        "fifi_decision_exec_ns_total",
+        "Cumulative decision executor runtime in nanoseconds.",
+        "counter",
+        |d| d.exec_ns_total,
+    );
+    emit(
+        out,
+        "fifi_decision_queue_wait_ns_total",
+        "Cumulative decision queue wait time in nanoseconds.",
+        "counter",
+        |d| d.queue_wait_ns_total,
+    );
+    emit(
+        out,
+        "fifi_decision_max_exec_ns",
+        "Maximum single-job decision executor runtime in nanoseconds.",
+        "gauge",
+        |d| d.max_exec_ns,
+    );
+    emit(
+        out,
+        "fifi_decision_max_queue_wait_ns",
+        "Maximum single-job decision queue wait time in nanoseconds.",
+        "gauge",
+        |d| d.max_queue_wait_ns,
+    );
+    emit(
+        out,
+        "fifi_decision_queue_depth_max",
+        "High-water mark of engine queue depth observed when submitting a decision job.",
+        "gauge",
+        |d| d.queue_depth_max,
+    );
+    emit(
+        out,
+        "fifi_decision_burst_reorders_total",
+        "Decision jobs selected ahead of the FIFO head by burst scheduling.",
+        "counter",
+        |d| d.burst_reorders_total,
+    );
+    emit(
+        out,
+        "fifi_decision_burst_starvation_promotions_total",
+        "Aged decision jobs promoted ahead of shorter jobs at the starvation cap.",
+        "counter",
+        |d| d.burst_starvation_promotions_total,
+    );
+    emit(
+        out,
+        "fifi_decision_burst_sched_enabled",
+        "Whether FIFI_DECISION_BURST_SCHED is enabled on this engine (1=on, 0=off).",
+        "gauge",
+        |d| u64::from(d.burst_sched_enabled),
+    );
 }
 
 fn write_dormant_family(
@@ -2448,6 +2575,7 @@ mod tests {
             moe_evict: None,
             session_park: None,
             resource_ledger: None,
+            decision: None,
         };
         let mut out = String::new();
         render_dormant_metrics(
@@ -2734,6 +2862,7 @@ mod tests {
                 moe_evict: None,
                 session_park: None,
                 resource_ledger: None,
+                decision: None,
             },
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
@@ -2807,6 +2936,7 @@ mod tests {
                 moe_evict: None,
                 session_park: None,
                 resource_ledger: None,
+                decision: None,
             },
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
@@ -2885,6 +3015,7 @@ mod tests {
                 moe_evict: None,
                 session_park: None,
                 resource_ledger: None,
+                decision: None,
             },
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
@@ -2927,6 +3058,7 @@ mod tests {
                 moe_evict: None,
                 session_park: None,
                 resource_ledger: None,
+                decision: None,
             },
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
@@ -2963,6 +3095,7 @@ mod tests {
                 moe_evict: None,
                 session_park: None,
                 resource_ledger: None,
+                decision: None,
             },
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
@@ -3047,6 +3180,7 @@ mod tests {
                 moe_evict: None,
                 session_park: None,
                 resource_ledger: None,
+                decision: None,
             },
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
         };
@@ -3062,6 +3196,71 @@ mod tests {
             ),
             "expected KV transform gauge in:\n{out}"
         );
+    }
+
+    #[test]
+    fn decision_metrics_render_only_for_decision_engines() {
+        let mut row = EngineRow {
+            id: "d1".into(),
+            model: "sensenova".into(),
+            snapshot: EngineMetricsSnapshot {
+                state: EngineState::Ready,
+                live: 0,
+                queued: 0,
+                ticks: Default::default(),
+                admission: Default::default(),
+                slo: Default::default(),
+                dormant: None,
+                moe_heat: None,
+                moe_evict: None,
+                session_park: None,
+                resource_ledger: None,
+                decision: None,
+            },
+            kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
+        };
+        let mut out = String::new();
+        write_decision_metrics(&mut out, std::slice::from_ref(&row));
+        assert!(
+            out.is_empty(),
+            "non-decision engines emit no decision series"
+        );
+
+        row.snapshot.decision = Some(crate::sched::decision_sched::DecisionMetricsSnapshot {
+            requests_total: 10,
+            succeeded_total: 7,
+            failed_total: 2,
+            cancelled_total: 1,
+            questions_total: 19,
+            prompt_tokens_total: 4096,
+            exec_ns_total: 5_000_000,
+            queue_wait_ns_total: 1_500_000,
+            max_exec_ns: 900_000,
+            max_queue_wait_ns: 600_000,
+            queue_depth_max: 4,
+            burst_reorders_total: 3,
+            burst_starvation_promotions_total: 1,
+            burst_sched_enabled: true,
+        });
+        write_decision_metrics(&mut out, &[row]);
+        for expected in [
+            "fifi_decision_requests_total{engine=\"d1\",model=\"sensenova\"} 10",
+            "fifi_decision_succeeded_total{engine=\"d1\",model=\"sensenova\"} 7",
+            "fifi_decision_failed_total{engine=\"d1\",model=\"sensenova\"} 2",
+            "fifi_decision_cancelled_total{engine=\"d1\",model=\"sensenova\"} 1",
+            "fifi_decision_questions_total{engine=\"d1\",model=\"sensenova\"} 19",
+            "fifi_decision_prompt_tokens_total{engine=\"d1\",model=\"sensenova\"} 4096",
+            "fifi_decision_exec_ns_total{engine=\"d1\",model=\"sensenova\"} 5000000",
+            "fifi_decision_queue_wait_ns_total{engine=\"d1\",model=\"sensenova\"} 1500000",
+            "fifi_decision_max_exec_ns{engine=\"d1\",model=\"sensenova\"} 900000",
+            "fifi_decision_max_queue_wait_ns{engine=\"d1\",model=\"sensenova\"} 600000",
+            "fifi_decision_queue_depth_max{engine=\"d1\",model=\"sensenova\"} 4",
+            "fifi_decision_burst_reorders_total{engine=\"d1\",model=\"sensenova\"} 3",
+            "fifi_decision_burst_starvation_promotions_total{engine=\"d1\",model=\"sensenova\"} 1",
+            "fifi_decision_burst_sched_enabled{engine=\"d1\",model=\"sensenova\"} 1",
+        ] {
+            assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+        }
     }
 
     #[tokio::test]

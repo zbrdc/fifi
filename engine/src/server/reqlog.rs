@@ -73,6 +73,13 @@ impl Outcome {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DecisionLogMeta {
+    pub(crate) n_questions: u32,
+    pub(crate) queue_depth_at_admit: usize,
+    pub(crate) exec_span: Option<Duration>,
+}
+
 struct Entry<'a> {
     method: Option<&'a str>,
     endpoint: Option<&'a str>,
@@ -129,6 +136,8 @@ struct Entry<'a> {
     execution: Option<ExecutionReceipt>,
     /// The request's budget receipt, on every admitted request's line.
     budget: Option<BudgetReceipt>,
+    /// Decision-route telemetry (`POST /v1/decision` only). `None` omits these keys.
+    decision_meta: Option<DecisionLogMeta>,
 }
 
 /// Milliseconds with one decimal.
@@ -491,6 +500,23 @@ fn render(entry: &Entry<'_>) -> String {
     {
         object.insert("fifi_budget".to_string(), json!(budget));
     }
+    if let Some(meta) = entry.decision_meta
+        && let Some(object) = line.as_object_mut()
+    {
+        object.insert("n_questions".to_string(), json!(meta.n_questions));
+        object.insert(
+            "queue_depth_at_admit".to_string(),
+            json!(meta.queue_depth_at_admit),
+        );
+        object.insert("exec_ms".to_string(), json!(meta.exec_span.map(millis)));
+        object.insert(
+            "decision_tokens_per_second".to_string(),
+            json!(
+                meta.exec_span
+                    .and_then(|span| rate(entry.prompt_tokens, span))
+            ),
+        );
+    }
     line.to_string()
 }
 
@@ -778,6 +804,8 @@ pub(crate) struct RequestLog {
         std::sync::Arc<crate::capability::nvml::ServingTokenCounters>,
         Option<crate::sched::slo::SloConfig>,
     )>,
+    /// Decision-only metadata populated by `POST /v1/decision`.
+    decision_meta: Option<DecisionLogMeta>,
 }
 
 impl RequestLog {
@@ -827,6 +855,7 @@ impl RequestLog {
             ring: None,
             active: None,
             serving_counters: None,
+            decision_meta: None,
         }
     }
 
@@ -963,6 +992,15 @@ impl RequestLog {
         self.prompt_tokens = prompt_tokens;
     }
 
+    /// Records decision-route metadata (`POST /v1/decision` only).
+    pub(crate) fn set_decision_meta(&mut self, n_questions: u32, queue_depth_at_admit: usize) {
+        self.decision_meta = Some(DecisionLogMeta {
+            n_questions,
+            queue_depth_at_admit,
+            exec_span: None,
+        });
+    }
+
     /// The report lands in the line's `prefix_*` keys only for a request with a boundary and a
     /// report that arrived. `None` omits the keys.
     pub(crate) fn done(
@@ -1053,6 +1091,12 @@ impl RequestLog {
             (Some(started), Some((first, _))) => Some(first.duration_since(started)),
             _ => None,
         };
+        let decision_meta = self.decision_meta.map(|mut meta| {
+            if let Some(started) = self.started {
+                meta.exec_span = Some((self.clock)().saturating_duration_since(started));
+            }
+            meta
+        });
         let prefix = self.prefix.filter(|_| self.prefix_boundary);
         let budget = self.budget.as_ref().map(|plan| {
             plan.receipt(
@@ -1121,6 +1165,7 @@ impl RequestLog {
                 receipt
             }),
             budget,
+            decision_meta,
         };
         let mut line = render(&entry);
         line.push('\n');
@@ -1915,6 +1960,7 @@ mod tests {
             session_park: None,
             execution: None,
             budget: None,
+            decision_meta: None,
         }
     }
 
