@@ -188,6 +188,213 @@ impl FamilySpec {
     }
 }
 
+/// Physical KV management domain of one logical attention slot.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged: #171 Slice 1 SWA/global KV partition contract"
+    )
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotDomain {
+    /// Global attention slot backed by a dense index in the managed CoW or dormant pool.
+    Global { dense_index: usize },
+    /// Sliding-window attention slot backed by a fixed per-session ring buffer.
+    Sliding { ring: KvRing },
+}
+
+/// Partition of logical attention slots into managed global slots and fixed SWA ring slots.
+///
+/// The bijection maps every global slot index in `[0, total_slots)` to a dense index in
+/// `[0, global_slot_count)` and maps sliding-window slots to `None`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged: #171 Slice 1 SWA/global KV partition contract"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HybridSlotPartition {
+    domains: Vec<SlotDomain>,
+    global_slots: Vec<usize>,
+    sliding_slots: Vec<usize>,
+    logical_to_global: Vec<Option<usize>>,
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged: #171 Slice 1 SWA/global KV partition contract"
+    )
+)]
+impl HybridSlotPartition {
+    /// Builds a partition from per-slot [`KvRing`] descriptors.
+    pub(crate) fn from_rings(rings: &[KvRing]) -> Self {
+        let mut domains = Vec::with_capacity(rings.len());
+        let mut global_slots = Vec::new();
+        let mut sliding_slots = Vec::new();
+        let mut logical_to_global = Vec::with_capacity(rings.len());
+        for (slot, &ring) in rings.iter().enumerate() {
+            if ring.window() == 0 {
+                let dense_index = global_slots.len();
+                global_slots.push(slot);
+                domains.push(SlotDomain::Global { dense_index });
+                logical_to_global.push(Some(dense_index));
+            } else {
+                sliding_slots.push(slot);
+                domains.push(SlotDomain::Sliding { ring });
+                logical_to_global.push(None);
+            }
+        }
+        Self {
+            domains,
+            global_slots,
+            sliding_slots,
+            logical_to_global,
+        }
+    }
+
+    /// Builds a partition from optional per-slot sliding windows and the widest append width.
+    pub(crate) fn from_windows(
+        windows: &[Option<usize>],
+        piece_rows: usize,
+    ) -> Result<Self, crate::EngError> {
+        if piece_rows == 0 {
+            return Err(crate::EngError::BadRequest(
+                "hybrid slot partition piece_rows must be positive".to_owned(),
+            ));
+        }
+        let mut rings = Vec::with_capacity(windows.len());
+        for (slot, window) in windows.iter().copied().enumerate() {
+            match window {
+                None => rings.push(KvRing::LINEAR),
+                Some(0) => {
+                    return Err(crate::EngError::BadRequest(format!(
+                        "hybrid slot partition slot {slot} sliding window must be positive"
+                    )));
+                }
+                Some(w) => {
+                    ring_cells(w, piece_rows).ok_or_else(|| {
+                        crate::EngError::BadRequest(format!(
+                            "hybrid slot partition slot {slot} ring size overflows"
+                        ))
+                    })?;
+                    rings.push(KvRing::sliding(w, piece_rows));
+                }
+            }
+        }
+        Ok(Self::from_rings(&rings))
+    }
+
+    /// Returns the total logical attention slot count.
+    pub(crate) fn total_slots(&self) -> usize {
+        self.domains.len()
+    }
+
+    /// Returns the count of global attention slots managed in CoW or dormant pools.
+    pub(crate) fn global_slot_count(&self) -> usize {
+        self.global_slots.len()
+    }
+
+    /// Returns the count of sliding-window slots kept in fixed per-session rings.
+    pub(crate) fn sliding_slot_count(&self) -> usize {
+        self.sliding_slots.len()
+    }
+
+    /// Returns logical slot indices assigned to the global domain in ascending order.
+    pub(crate) fn global_slots(&self) -> &[usize] {
+        &self.global_slots
+    }
+
+    /// Returns logical slot indices assigned to the sliding-window domain in ascending order.
+    pub(crate) fn sliding_slots(&self) -> &[usize] {
+        &self.sliding_slots
+    }
+
+    /// Returns the domain assigned to `logical_slot`.
+    pub(crate) fn domain(&self, logical_slot: usize) -> Option<SlotDomain> {
+        self.domains.get(logical_slot).copied()
+    }
+
+    /// Maps `logical_slot` to its dense global pool index, returning `None` for sliding slots.
+    pub(crate) fn logical_to_global(&self, logical_slot: usize) -> Option<usize> {
+        self.logical_to_global.get(logical_slot).copied().flatten()
+    }
+
+    /// Maps a dense global pool index back to its logical attention slot.
+    pub(crate) fn global_to_logical(&self, dense_global_idx: usize) -> Option<usize> {
+        self.global_slots.get(dense_global_idx).copied()
+    }
+
+    /// Reports whether at least one global slot exists.
+    pub(crate) fn has_global_slots(&self) -> bool {
+        !self.global_slots.is_empty()
+    }
+
+    /// Reports whether at least one sliding-window slot exists.
+    pub(crate) fn has_sliding_slots(&self) -> bool {
+        !self.sliding_slots.is_empty()
+    }
+
+    /// Reports whether global and sliding-window slots coexist in this partition.
+    pub(crate) fn is_hybrid(&self) -> bool {
+        self.has_global_slots() && self.has_sliding_slots()
+    }
+
+    /// Reports whether this topology supports global CoW or dormant KV recall management.
+    pub(crate) fn supports_global_cow_and_dormant(&self) -> bool {
+        self.has_global_slots()
+    }
+
+    /// Computes total managed global KV bytes per position using checked multiplication.
+    pub(crate) fn global_kv_bytes_per_cell(
+        &self,
+        cell_bytes_per_slot: u64,
+    ) -> Result<u64, crate::EngError> {
+        u64::try_from(self.global_slots.len())
+            .ok()
+            .and_then(|n| n.checked_mul(cell_bytes_per_slot))
+            .ok_or_else(|| {
+                crate::EngError::BadRequest(
+                    "hybrid slot partition global KV bytes per cell overflows".to_owned(),
+                )
+            })
+    }
+
+    /// Computes total fixed sliding-window KV bytes across all sliding slots for `context`.
+    pub(crate) fn sliding_fixed_kv_bytes(
+        &self,
+        context: usize,
+        cell_bytes_per_slot: u64,
+    ) -> Result<u64, crate::EngError> {
+        let mut total = 0u64;
+        for &slot in &self.sliding_slots {
+            let SlotDomain::Sliding { ring } = self.domains[slot] else {
+                continue;
+            };
+            let cells = u64::try_from(ring.cells(context)).map_err(|_| {
+                crate::EngError::BadRequest(
+                    "hybrid slot partition sliding cells overflows u64".to_owned(),
+                )
+            })?;
+            let bytes = cells.checked_mul(cell_bytes_per_slot).ok_or_else(|| {
+                crate::EngError::BadRequest(
+                    "hybrid slot partition sliding KV bytes overflows".to_owned(),
+                )
+            })?;
+            total = total.checked_add(bytes).ok_or_else(|| {
+                crate::EngError::BadRequest(
+                    "hybrid slot partition total sliding KV bytes overflows".to_owned(),
+                )
+            })?;
+        }
+        Ok(total)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,5 +503,101 @@ mod tests {
         assert_eq!(sliding.window(), 512);
         assert_eq!(sliding.cells(30_464), 512);
         assert_eq!(spec.kv_ring(AttentionKind::Full, 1), KvRing::LINEAR);
+    }
+
+    #[test]
+    fn pure_global_partition_is_identity_and_has_zero_fixed_sliding_bytes() {
+        let windows = vec![None; 16];
+        let part = HybridSlotPartition::from_windows(&windows, 16).expect("pure global");
+        assert_eq!(part.total_slots(), 16);
+        assert_eq!(part.global_slot_count(), 16);
+        assert_eq!(part.sliding_slot_count(), 0);
+        assert!(!part.is_hybrid());
+        assert!(part.has_global_slots());
+        assert!(!part.has_sliding_slots());
+        assert!(part.supports_global_cow_and_dormant());
+        for s in 0..16 {
+            assert_eq!(part.logical_to_global(s), Some(s));
+            assert_eq!(part.global_to_logical(s), Some(s));
+            assert_eq!(part.domain(s), Some(SlotDomain::Global { dense_index: s }));
+        }
+        assert_eq!(part.sliding_fixed_kv_bytes(4096, 1024).unwrap(), 0);
+        assert_eq!(part.global_kv_bytes_per_cell(1024).unwrap(), 16 * 1024);
+    }
+
+    #[test]
+    fn pure_sliding_partition_disables_global_cow_and_dormant() {
+        let windows = vec![Some(512); 8];
+        let part = HybridSlotPartition::from_windows(&windows, 16).expect("pure sliding");
+        assert_eq!(part.total_slots(), 8);
+        assert_eq!(part.global_slot_count(), 0);
+        assert_eq!(part.sliding_slot_count(), 8);
+        assert!(!part.is_hybrid());
+        assert!(!part.supports_global_cow_and_dormant());
+        assert_eq!(part.global_kv_bytes_per_cell(1024).unwrap(), 0);
+        assert_eq!(part.logical_to_global(0), None);
+        assert_eq!(part.global_to_logical(0), None);
+    }
+
+    #[test]
+    fn hybrid_muse_and_flint_partitions_preserve_global_bijection_and_budgets() {
+        let muse_windows: Vec<Option<usize>> = (0..52)
+            .map(|i| if (i + 1) % 4 == 0 { None } else { Some(512) })
+            .collect();
+        let muse = HybridSlotPartition::from_windows(&muse_windows, 16).expect("muse partition");
+        assert_eq!(muse.total_slots(), 52);
+        assert_eq!(muse.sliding_slot_count(), 39);
+        assert_eq!(muse.global_slot_count(), 13);
+        assert!(muse.is_hybrid());
+        assert!(muse.supports_global_cow_and_dormant());
+        assert_eq!(muse.global_slots().len(), 13);
+        assert_eq!(muse.sliding_slots().len(), 39);
+        assert!(muse.global_slots().windows(2).all(|w| w[0] < w[1]));
+        assert!(muse.sliding_slots().windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(
+            muse.global_slots().first().copied(),
+            Some(3),
+            "first global slot in muse layout"
+        );
+        for (slot, win) in muse_windows.iter().enumerate() {
+            match win {
+                None => {
+                    let dense = muse.logical_to_global(slot).expect("global dense idx");
+                    assert_eq!(muse.global_to_logical(dense), Some(slot));
+                }
+                Some(_) => assert_eq!(muse.logical_to_global(slot), None),
+            }
+        }
+        assert_eq!(muse.global_kv_bytes_per_cell(1024).unwrap(), 13_312);
+        assert_eq!(muse.sliding_fixed_kv_bytes(4096, 1024).unwrap(), 21_046_272);
+
+        let flint_windows: Vec<Option<usize>> = (0..49)
+            .map(|i| if i < 35 { Some(128) } else { None })
+            .collect();
+        let flint = HybridSlotPartition::from_windows(&flint_windows, 16).expect("flint partition");
+        assert_eq!(flint.total_slots(), 49);
+        assert_eq!(flint.sliding_slot_count(), 35);
+        assert_eq!(flint.global_slot_count(), 14);
+        assert!(flint.is_hybrid());
+        assert_eq!(flint.global_kv_bytes_per_cell(1024).unwrap(), 14_336);
+        assert_eq!(flint.sliding_fixed_kv_bytes(4096, 1024).unwrap(), 5_125_120);
+    }
+
+    #[test]
+    fn hybrid_partition_rejects_invalid_windows_piece_rows_and_overflow() {
+        assert!(HybridSlotPartition::from_windows(&[None], 0).is_err());
+        assert!(HybridSlotPartition::from_windows(&[Some(0)], 16).is_err());
+        assert!(HybridSlotPartition::from_windows(&[Some(usize::MAX)], 2).is_err());
+        let part = HybridSlotPartition::from_windows(&[Some(512), None], 16).unwrap();
+        assert!(part.sliding_fixed_kv_bytes(4096, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn sliding_fixed_budget_uses_context_when_smaller_than_ring() {
+        let muse_windows: Vec<Option<usize>> = (0..52)
+            .map(|i| if (i + 1) % 4 == 0 { None } else { Some(512) })
+            .collect();
+        let muse = HybridSlotPartition::from_windows(&muse_windows, 16).unwrap();
+        assert_eq!(muse.sliding_fixed_kv_bytes(100, 1024).unwrap(), 3_993_600);
     }
 }
