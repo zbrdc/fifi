@@ -19,6 +19,7 @@ use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 use std::ptr::{null, null_mut};
 
+use super::super::size;
 use super::{
     DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument, pack_bytes,
 };
@@ -79,10 +80,6 @@ struct Needs {
     row: usize,
     weight: usize,
     xf: usize,
-}
-
-fn size(n: c_int) -> Result<usize, DeviceFailure> {
-    usize::try_from(n).map_err(|_| invalid_argument())
 }
 
 fn needs(ints: &AddNormInts) -> Result<Needs, DeviceFailure> {

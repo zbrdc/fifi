@@ -11,6 +11,7 @@
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 
+use super::super::size;
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 use crate::kernels::cuda::native::resident::matvec_gguf;
 use crate::kernels::cuda::prefill::gemm_q::{
@@ -288,10 +289,6 @@ pub(in crate::kernels::cuda) struct GemmQDenseRaw<'a> {
     pub(in crate::kernels::cuda) fixup: RawRange<'a>,
     pub(in crate::kernels::cuda) y_scale: Option<RawRange<'a>>,
     pub(in crate::kernels::cuda) ints: GemmQDenseInts,
-}
-
-fn size(n: c_int) -> Result<usize, DeviceFailure> {
-    usize::try_from(n).map_err(|_| invalid_argument())
 }
 
 fn type_of(ggml: c_int) -> Result<GemmQType, DeviceFailure> {
