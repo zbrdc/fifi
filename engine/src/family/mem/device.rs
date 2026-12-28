@@ -61,6 +61,8 @@ pub(crate) struct DevicePolicy {
     /// The room family reserves leave for memory outside their tensor estimates on unified
     /// memory (the Mac prefill reserve and its derivation).
     pub(crate) unified_pressure_margin: u64,
+    /// Safety margin subtracted from free memory before sizing batched Metal decision workspaces.
+    pub(crate) decision_metal_work_margin: u64,
 }
 
 /// The table.
@@ -82,6 +84,7 @@ pub(crate) const DEVICE: DevicePolicy = DevicePolicy {
     disk_free_reserve: 512 * MIB,
     embedding_table_reserve: 256 * MIB,
     unified_pressure_margin: GIB,
+    decision_metal_work_margin: 64 * MIB,
 };
 
 /// Capacity-aware expert-tier VRAM headroom derived from effective CUDA-allocatable capacity
@@ -133,6 +136,7 @@ mod tests {
         assert_eq!(DEVICE.disk_free_reserve, 536_870_912);
         assert_eq!(DEVICE.embedding_table_reserve, 268_435_456);
         assert_eq!(DEVICE.unified_pressure_margin, 1_073_741_824);
+        assert_eq!(DEVICE.decision_metal_work_margin, 67_108_864);
     }
 
     #[test]

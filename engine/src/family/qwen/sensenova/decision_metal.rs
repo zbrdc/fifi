@@ -16,7 +16,7 @@ use crate::{
     EngError,
     family::{
         mem::{
-            CommittedAllocation, PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+            CommittedAllocation, DEVICE, PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
             ResourceOwnerId, ResourceOwnerKind, available_memory_bytes,
         },
         project::{Projector, gguf::GgufMatrix},
@@ -48,7 +48,7 @@ pub(crate) const MAX_BATCH_TOKENS: usize = if ATTN_FULL_ROWS_MAX_ROWS < GEMV_MAX
 };
 
 /// Safety margin subtracted from free memory before sizing batched Metal workspaces.
-const WORK_FREE_MARGIN_BYTES: usize = 64 << 20;
+const WORK_FREE_MARGIN_BYTES: usize = DEVICE.decision_metal_work_margin as usize;
 
 fn unsupported(message: &str) -> EngError {
     EngError::Checkpoint(format!("sensenova-decision metal: {message}"))
