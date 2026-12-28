@@ -1124,16 +1124,7 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_launch(
         Span::of(&io.v_inv8, inv_need),
         Span::of(&io.v_aux, aux_need),
     ];
-    for (wi, w) in writes.iter().enumerate() {
-        if !reads.iter().all(|r| w.apart(r)) {
-            return Err(invalid_argument());
-        }
-        for w2 in &writes[wi + 1..] {
-            if !w.apart(w2) {
-                return Err(invalid_argument());
-            }
-        }
-    }
+    check_disjoint(&reads, &writes)?;
     let args = DerivedK2v1ArgsRaw {
         q: io.q.address().cast_const(),
         k_packed: io.k_packed.address().cast_const(),
@@ -1289,16 +1280,7 @@ pub(in crate::kernels::cuda) fn derived_k2v1_merge_launch(
         Span::of(&io.in_l, m_need),
         Span::of(&io.in_v, v_need),
     ];
-    for (wi, w) in writes.iter().enumerate() {
-        if !reads.iter().all(|r| w.apart(r)) {
-            return Err(invalid_argument());
-        }
-        for w2 in &writes[wi + 1..] {
-            if !w.apart(w2) {
-                return Err(invalid_argument());
-            }
-        }
-    }
+    check_disjoint(&reads, &writes)?;
     let args = DerivedK2v1MergeArgsRaw {
         in_m: io.in_m.address().cast_const(),
         in_l: io.in_l.address().cast_const(),
@@ -1368,16 +1350,7 @@ pub(in crate::kernels::cuda) fn derived_exact_tail_launch(
         Span::of(&io.v_cache, kv_need),
         Span::of(&io.kv_len, 4),
     ];
-    for (wi, w) in writes.iter().enumerate() {
-        if !reads.iter().all(|r| w.apart(r)) {
-            return Err(invalid_argument());
-        }
-        for w2 in &writes[wi + 1..] {
-            if !w.apart(w2) {
-                return Err(invalid_argument());
-            }
-        }
-    }
+    check_disjoint(&reads, &writes)?;
     let args = DerivedExactTailArgsRaw {
         q: io.q.address().cast_const(),
         k_cache: io.k_cache.address().cast_const(),
@@ -1644,9 +1617,7 @@ pub(in crate::kernels::cuda) fn derived_q_gram_launch(
     let q_span = Span::of(&io.q, q_need);
     let g_span = Span::of(&io.q_gram, gram_need);
     let s_span = Span::of(&io.status, 4);
-    if !(g_span.apart(&q_span) && s_span.apart(&q_span) && g_span.apart(&s_span)) {
-        return Err(invalid_argument());
-    }
+    check_disjoint(&[q_span], &[g_span, s_span])?;
     let args = DerivedQGramArgsRaw {
         q: io.q.address().cast_const(),
         q_gram: io.q_gram.address(),
@@ -2055,15 +2026,8 @@ fn check_window(i: DerivedKvWindowInts) -> Result<(usize, usize, usize), DeviceF
 }
 
 fn check_disjoint(reads: &[Span], writes: &[Span]) -> Result<(), DeviceFailure> {
-    for (wi, w) in writes.iter().enumerate() {
-        if !reads.iter().all(|r| w.apart(r)) {
-            return Err(invalid_argument());
-        }
-        for w2 in &writes[wi + 1..] {
-            if !w.apart(w2) {
-                return Err(invalid_argument());
-            }
-        }
+    if !Span::written_apart(writes, reads) {
+        return Err(invalid_argument());
     }
     Ok(())
 }

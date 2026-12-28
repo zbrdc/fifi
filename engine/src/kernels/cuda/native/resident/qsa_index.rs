@@ -286,10 +286,7 @@ pub(super) fn optional(range: &Option<RawRange<'_>>) -> *mut c_void {
 /// Every written span is apart from the other written spans and from every read span; read
 /// spans may share bytes.
 pub(super) fn all_apart(written: &[Span<'_>], read: &[Span<'_>]) -> bool {
-    written.iter().enumerate().all(|(index, out)| {
-        read.iter().all(|input| out.apart(input))
-            && written[index + 1..].iter().all(|other| out.apart(other))
-    })
+    Span::written_apart(written, read)
 }
 
 fn check_index(

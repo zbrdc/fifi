@@ -136,16 +136,16 @@ fn check_add_norm_q8(call: &AddNormQ8Raw<'_>) -> Result<(), DeviceFailure> {
         Span::of(&call.norm_out, all_rows),
         Span::of(&call.q8, q8_all),
     ];
-    let read = [
-        call.delta.map(|delta| Span::of(&delta, all_rows)),
-        Some(Span::of(&call.weight, row)),
-    ];
-    for (i, span) in written.iter().enumerate() {
-        let apart = written[i + 1..].iter().all(|other| span.apart(other))
-            && read.iter().flatten().all(|other| span.apart(other));
-        if !apart {
-            return Err(invalid_argument());
-        }
+    let weight = Span::of(&call.weight, row);
+    let read_buf;
+    let read: &[Span<'_>] = if let Some(delta) = &call.delta {
+        read_buf = [Span::of(delta, all_rows), weight];
+        &read_buf
+    } else {
+        std::slice::from_ref(&weight)
+    };
+    if !Span::written_apart(&written, read) {
+        return Err(invalid_argument());
     }
     Ok(())
 }

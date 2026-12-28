@@ -432,16 +432,12 @@ fn check_append_fused_data(
     {
         return Err(invalid_argument());
     }
-    let sketch_span = Span::of(&io.sketch, sketch_need);
-    let bounds_span = Span::of(&io.bounds, bounds_need);
-    let k_span = Span::of(&io.k, k_need);
-    let b_span = Span::of(&io.basis, b_need);
-    if !sketch_span.apart(&bounds_span)
-        || !sketch_span.apart(&k_span)
-        || !sketch_span.apart(&b_span)
-        || !bounds_span.apart(&k_span)
-        || !bounds_span.apart(&b_span)
-    {
+    let written = [
+        Span::of(&io.sketch, sketch_need),
+        Span::of(&io.bounds, bounds_need),
+    ];
+    let reads = [Span::of(&io.k, k_need), Span::of(&io.basis, b_need)];
+    if !Span::written_apart(&written, &reads) {
         return Err(invalid_argument());
     }
     Ok((k_need, b_need, sketch_need, bounds_need))
@@ -569,18 +565,16 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_score_launch(
     {
         return Err(invalid_argument());
     }
-    let out_span = Span::of(&io.block_scores, out_need);
-    let status_span = Span::of(&io.status, 4);
+    let written = [
+        Span::of(&io.block_scores, out_need),
+        Span::of(&io.status, 4),
+    ];
     let reads = [
         Span::of(&io.q, q_need),
         Span::of(&io.basis, b_need),
         Span::of(&io.bounds, bounds_need),
     ];
-    if !reads
-        .iter()
-        .all(|r| out_span.apart(r) && status_span.apart(r))
-        || !out_span.apart(&status_span)
-    {
+    if !Span::written_apart(&written, &reads) {
         return Err(invalid_argument());
     }
     let args = ScoreArgsRaw {
@@ -671,21 +665,17 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_score_split_launch(
     {
         return Err(invalid_argument());
     }
-    let out_span = Span::of(&io.block_scores, out_need);
-    let status_span = Span::of(&io.status, 4);
-    let part_span = Span::of(&partials, part_need);
+    let written = [
+        Span::of(&io.block_scores, out_need),
+        Span::of(&io.status, 4),
+        Span::of(&partials, part_need),
+    ];
     let reads = [
         Span::of(&io.q, q_need),
         Span::of(&io.basis, b_need),
         Span::of(&io.bounds, bounds_need),
     ];
-    if !reads
-        .iter()
-        .all(|r| out_span.apart(r) && status_span.apart(r) && part_span.apart(r))
-        || !out_span.apart(&status_span)
-        || !out_span.apart(&part_span)
-        || !status_span.apart(&part_span)
-    {
+    if !Span::written_apart(&written, &reads) {
         return Err(invalid_argument());
     }
     let args = ScoreSplitArgsRaw {

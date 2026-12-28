@@ -22,9 +22,7 @@
 //! overlap each other). A refused call changes nothing.
 
 use crate::EngError;
-use crate::kernels::cuda::context::{
-    Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
-};
+use crate::kernels::cuda::context::{Claim, CudaContext, DeviceRange, DeviceStream, require_fit};
 use crate::kernels::cuda::native::resident::add_rmsnorm_q8::{
     AddNormQ8Raw, add_rmsnorm_f32_launch, add_rmsnorm_q8_launch,
 };
@@ -242,17 +240,15 @@ impl CudaContext {
             Claim::of("norm_out", &call.norm_out, need.row),
             Claim::of("q8", &call.q8, need.q8),
         ];
-        let read = [
-            call.delta
-                .as_ref()
-                .map(|delta| Claim::of("delta", delta, need.row)),
-            Some(Claim::of("weight", &call.weight, need.weight)),
-        ];
-        for (i, claim) in written.iter().enumerate() {
-            for other in written[i + 1..].iter().chain(read.iter().flatten()) {
-                require_apart(claim, other)?;
-            }
-        }
+        let weight_claim = Claim::of("weight", &call.weight, need.weight);
+        let read_buf;
+        let read: &[Claim<'_>] = if let Some(delta) = &call.delta {
+            read_buf = [Claim::of("delta", delta, need.row), weight_claim];
+            &read_buf
+        } else {
+            std::slice::from_ref(&weight_claim)
+        };
+        Claim::require_written_apart(&written, read)?;
         Ok(AddNormQ8Raw {
             h,
             delta,

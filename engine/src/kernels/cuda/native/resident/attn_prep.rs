@@ -166,17 +166,11 @@ fn check_attn_prep(io: &AttnPrepRaw<'_>) -> Result<(), DeviceFailure> {
         read.push(Span::of(k_norm, need.norm));
     }
     if let Some(range) = &io.inv_freq {
-        let span = Span::of(range, need.inv_freq);
         // A read may overlap another read; only the written extents must stay apart.
-        if !written.iter().all(|other| span.apart(other)) {
-            return Err(invalid_argument());
-        }
+        read.push(Span::of(range, need.inv_freq));
     }
-    for (i, a) in written.iter().enumerate() {
-        let apart_from_written = written[i + 1..].iter().all(|b| a.apart(b));
-        if !(apart_from_written && read.iter().all(|b| a.apart(b))) {
-            return Err(invalid_argument());
-        }
+    if !Span::written_apart(&written, &read) {
+        return Err(invalid_argument());
     }
     Ok(())
 }
