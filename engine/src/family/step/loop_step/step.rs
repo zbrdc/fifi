@@ -1675,6 +1675,14 @@ impl<'a> LoopStep<'a> {
         self.shape.hidden
     }
 
+    /// Reports whether this step accepts an on-device embedding table.
+    pub(crate) fn supports_device_embedding(&self) -> bool {
+        self.embed_norm_eps.is_none()
+            && self.gated_site.is_none()
+            && !self.ungated.has_static_hyper()
+            && self.ngram.is_none()
+    }
+
     /// The positions the step's cache holds.
     pub(crate) fn cache_rows(&self) -> usize {
         self.cache_rows
@@ -2123,6 +2131,16 @@ impl<'a> LoopStep<'a> {
                     expert_store.is_some(),
                 )?
             }
+            None if cache_rows > 1 => match ungated.store() {
+                Some(store) => {
+                    let kv_bytes_per_cell =
+                        step_moe_heat_kv_bytes(&spec, &layers, &attn_slot_window, kv_pair)?;
+                    store
+                        .borrow()
+                        .open_moe_heat(&ctx, family, kv_bytes_per_cell)?
+                }
+                None => None,
+            },
             _ => None,
         };
         // Take `expert_store` ONLY after every fallible allocation above succeeded so callers
@@ -2750,17 +2768,27 @@ impl<'a> LoopStep<'a> {
         &mut self,
         op: &crate::family::step::cassette::CassetteSelectOp,
     ) -> crate::family::step::cassette::CassetteApplyOutcome {
-        let outcome = crate::family::step::cassette::execute_cuda_cassette_op(
-            &self.ctx,
-            &self.stream,
-            &self.weights,
-            self.expert_store.as_ref(),
-            crate::family::step::cassette::CassetteTargetMetadata::new(
-                None,
-                self.moe.as_ref().map(|(d, _)| d.experts),
-            ),
-            op,
-        );
+        let outcome = if let Some(store) = self.ungated.store() {
+            crate::family::step::expert_store_ungated::execute_ungated_cuda_cassette_op(
+                &self.ctx,
+                &self.stream,
+                &self.weights,
+                &mut store.borrow_mut(),
+                op,
+            )
+        } else {
+            crate::family::step::cassette::execute_cuda_cassette_op(
+                &self.ctx,
+                &self.stream,
+                &self.weights,
+                self.expert_store.as_ref(),
+                crate::family::step::cassette::CassetteTargetMetadata::new(
+                    None,
+                    self.moe.as_ref().map(|(d, _)| d.experts),
+                ),
+                op,
+            )
+        };
         if outcome.invalidated {
             self.forget_records();
             self.expert_generation = self.expert_generation.wrapping_add(1);
@@ -3141,11 +3169,13 @@ impl<'a> LoopStep<'a> {
     pub(crate) fn moe_heat_counts(
         &self,
     ) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        let ungated_map = self.ungated.store().map(|s| s.borrow().layer_map());
+        let layer_map = ungated_map.as_deref().unwrap_or(&self.routed_layer_map);
         crate::family::step::moe_heat_gpu::moe_heat_counts_from_map(
             self.moe_heat.as_ref(),
             &self.ctx,
             &self.stream,
-            &self.routed_layer_map,
+            layer_map,
         )
     }
 

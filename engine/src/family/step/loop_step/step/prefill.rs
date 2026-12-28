@@ -960,20 +960,39 @@ impl Model for LoopStep<'_> {
     }
 
     fn observe_routed(&self, visit: usize, n: usize) -> Result<(), EngError> {
-        let (Some(heat), Some((dims, sc))) = (&self.moe_heat, &self.moe) else {
+        let Some(heat) = &self.moe_heat else {
             return Ok(());
         };
-        let Some(routed_idx) = self.visit_to_routed.get(visit).copied().flatten() else {
+        if let Some((dims, sc)) = &self.moe {
+            let Some(routed_idx) = self.visit_to_routed.get(visit).copied().flatten() else {
+                return Ok(());
+            };
+            return heat.observe_ids(
+                &self.ctx,
+                &self.stream,
+                routed_idx,
+                !self.moe_heat_is_decode.get(),
+                n,
+                dims.used,
+                &sc.ids,
+            );
+        }
+        let (Some(store), Some(u_rows)) = (self.ungated.store(), self.rows.sc.ungated_moe.as_ref())
+        else {
             return Ok(());
         };
+        let Some(slot) = self.ungated.store_slot_for_visit(visit, &self.layers) else {
+            return Ok(());
+        };
+        let top_k = store.borrow().config().top_k;
         heat.observe_ids(
             &self.ctx,
             &self.stream,
-            routed_idx,
+            slot,
             !self.moe_heat_is_decode.get(),
             n,
-            dims.used,
-            &sc.ids,
+            top_k,
+            &u_rows.router_ids,
         )
     }
 

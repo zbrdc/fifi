@@ -491,12 +491,16 @@ impl UngatedStepState {
         self.static_hyper.as_ref()
     }
 
-    #[cfg_attr(
-        not(all(test, feature = "native-cuda")),
-        allow(dead_code, reason = "consumed by Slice 2.3 NemoChonk LoopStep recipe")
-    )]
     pub(crate) fn store(&self) -> Option<&RefCell<UngatedExpertStore>> {
         self.store.as_ref()
+    }
+
+    pub(crate) fn store_slot_for_visit(&self, visit: usize, layers: &[Layer]) -> Option<usize> {
+        match &layers.get(visit)?.forward {
+            Forward::RoutedUngatedLatent(names) => Some(names.store_slot),
+            Forward::RoutedUngated { .. } => self.plain_slots.get(visit).copied().flatten(),
+            _ => None,
+        }
     }
 
     pub(crate) fn has_plain_slot(&self, visit: usize) -> bool {

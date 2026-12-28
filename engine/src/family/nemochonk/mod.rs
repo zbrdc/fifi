@@ -13,6 +13,8 @@ pub(crate) mod cuda_step;
 pub(crate) mod gguf;
 pub(crate) mod metal_serve;
 pub(crate) mod project;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) mod recipe;
 pub mod serve;
 pub(crate) mod step;
 pub(crate) mod weights;

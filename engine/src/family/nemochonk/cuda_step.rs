@@ -9,21 +9,23 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::recipe::{
+    MAX_PIECE, open_ungated_store_and_ledger, upload_derived_connections, validate_cuda_geometry,
+};
 use super::weights::{ACTIVATION_CLAMP, CONV_KERNEL, Geometry, HOUSEHOLDERS, Weights};
 use super::{FAMILY, FfnKind, MixerKind};
 use crate::EngError;
 use crate::family::decode_step::draw::{LazyMaskedDraw, try_draw_masked};
+use crate::family::mem::require_discrete_cuda_host;
 use crate::family::mem::resource_ledger::ResourceLedger;
-use crate::family::mem::{DEVICE, require_discrete_cuda_host};
-use crate::family::project::cuda::{BorrowedLoader, CudaWeight, CudaWeights, served_admission};
+use crate::family::project::cuda::{BorrowedLoader, CudaWeights, served_admission};
 use crate::family::sampler::Sampler;
 use crate::family::scoring::{CompactRow, check_compact_row_token};
 use crate::family::session::{Kept, TokenStepper, sample_logits};
 use crate::family::step::attend::dsa;
 use crate::family::step::delta::{self, DeltaNames, DeltaRows, DeltaState, RuleNames};
 use crate::family::step::expert_store_ungated::{
-    UngatedExpertStore, UngatedLayerNames, UngatedScratch, UngatedStoreConfig,
-    execute_ungated_cuda_cassette_op, plan_resident_layers_with_stage,
+    UngatedExpertStore, UngatedLayerNames, UngatedScratch, execute_ungated_cuda_cassette_op,
 };
 use crate::family::step::ffn;
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, moe_heat_counts_from_map};
@@ -44,8 +46,6 @@ use crate::weights::GgufType;
 
 const F32: usize = size_of::<f32>();
 const I32: usize = size_of::<i32>();
-const MAX_PIECE: usize = 16;
-const STAGE_SLOTS: usize = 32;
 
 struct SparseCache {
     keys: DeviceBuffer,
@@ -176,41 +176,6 @@ pub(crate) struct CudaStep {
     ctx: Rc<CudaContext>,
 }
 
-fn broadcast_f32(vals: &[f32], rows: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * rows * F32);
-    for _ in 0..rows {
-        for &v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    out
-}
-
-fn transpose_mix(mix: &[f32], hyper: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; hyper * hyper];
-    for dst in 0..hyper {
-        for src in 0..hyper {
-            out[src * hyper + dst] = mix[dst * hyper + src];
-        }
-    }
-    out
-}
-
-fn upload_raw(
-    ctx: &CudaContext,
-    stream: &DeviceStream,
-    name: String,
-    bytes: &[u8],
-) -> Result<CudaWeight, EngError> {
-    let buf = ctx.allocate(bytes.len())?;
-    buf.write_at(stream, 0, bytes)?;
-    Ok(CudaWeight::Raw {
-        name,
-        ty: GgufType::F32,
-        buffer: buf,
-    })
-}
-
 fn alloc_f32(ctx: &CudaContext, label: &str, a: usize, b: usize) -> Result<DeviceBuffer, EngError> {
     let bytes = a
         .checked_mul(b)
@@ -233,56 +198,6 @@ fn alloc_q8(ctx: &CudaContext, label: &str, k: usize, n: usize) -> Result<Device
     ctx.allocate(bytes)
 }
 
-fn estimate_scratch_bytes(
-    g: &Geometry,
-    limit: usize,
-    max_up_slice: u64,
-    max_down_slice: u64,
-) -> (u64, u64) {
-    let kv_w = g.kv_heads.saturating_mul(g.head_dim);
-    let sp_blocks = g
-        .blocks
-        .iter()
-        .filter(|b| b.mixer == MixerKind::SparseAttention)
-        .count();
-    let gdp_blocks = g
-        .blocks
-        .iter()
-        .filter(|b| b.mixer == MixerKind::Gdp)
-        .count();
-    let kv_bytes = (sp_blocks as u64)
-        .saturating_mul(limit as u64)
-        .saturating_mul((kv_w.saturating_mul(2).saturating_add(g.dsa_head_dim)) as u64)
-        .saturating_mul(F32 as u64);
-    let gdp_bytes = (gdp_blocks as u64)
-        .saturating_mul(
-            (g.conv_dim()
-                .saturating_mul(CONV_KERNEL - 1)
-                .saturating_add(g.inner().saturating_mul(g.qk_head_dim))) as u64,
-        )
-        .saturating_mul(F32 as u64);
-    let stage_slots = STAGE_SLOTS.min(g.experts).max(g.top_k) as u64;
-    let stage_bytes = max_up_slice
-        .saturating_add(max_down_slice)
-        .saturating_mul(2)
-        .saturating_mul(stage_slots);
-    let work = (MAX_PIECE as u64)
-        .saturating_mul(
-            (g.dense_ff
-                .max(g.expert_ff)
-                .saturating_mul(8)
-                .saturating_add(g.vocab)) as u64,
-        )
-        .saturating_mul(F32 as u64);
-    (
-        kv_bytes
-            .saturating_add(gdp_bytes)
-            .saturating_add(work)
-            .saturating_add(64 << 20),
-        stage_bytes,
-    )
-}
-
 impl CudaStep {
     pub(crate) fn open(weights_host: Weights, limit: usize) -> Result<Self, EngError> {
         require_discrete_cuda_host(crate::family::mem::is_integrated_uma_host())?;
@@ -290,32 +205,7 @@ impl CudaStep {
             EngError::Checkpoint("nemochonk cuda: checkpoint backend has no CUDA path".into())
         })?);
         let g = weights_host.geometry().clone();
-        if limit == 0 || limit > g.context || limit > 1_048_576 || limit < g.dsa_topk {
-            return Err(EngError::BadRequest(format!(
-                "nemochonk cuda: invalid context limit {limit} (dsa_topk={}, context={})",
-                g.dsa_topk, g.context
-            )));
-        }
-        let q_w_chk = g
-            .heads
-            .checked_mul(g.head_dim)
-            .ok_or_else(|| EngError::BadRequest("nemochonk cuda: q_width overflows".into()))?;
-        if !g.dim.is_multiple_of(32)
-            || !g.dense_ff.is_multiple_of(32)
-            || !g.inner().is_multiple_of(32)
-            || !q_w_chk.is_multiple_of(32)
-            || !(1..=512).contains(&g.experts)
-            || !(1..=32).contains(&g.top_k)
-        {
-            return Err(EngError::BadRequest(format!(
-                "nemochonk cuda: unsupported geometry (dim={}, dense_ff={}, inner={}, q_w={q_w_chk}, experts={}, top_k={})",
-                g.dim,
-                g.dense_ff,
-                g.inner(),
-                g.experts,
-                g.top_k
-            )));
-        }
+        validate_cuda_geometry(&g, limit)?;
         let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
         let stream = ctx.stream()?;
 
@@ -330,7 +220,6 @@ impl CudaStep {
         let mut moe_names = Vec::new();
         let mut gdp_count = 0usize;
         let mut sp_count = 0usize;
-        let mut derived_items = Vec::new();
 
         for (b, plan) in g.blocks.iter().enumerate() {
             let p = |s: &str| format!("blk.{b}.{s}");
@@ -338,25 +227,8 @@ impl CudaStep {
             let attn_read = p("hc_attn_read.weight");
             names.push(attn_norm.clone());
             names.push(attn_read.clone());
-
-            let layer_h = &weights_host.layers()[b];
             let attn_mix_t = p("hc_attn_mix_t.derived");
             let attn_write = p("hc_attn_write_bcast.derived");
-            derived_items.push(upload_raw(
-                &ctx,
-                &stream,
-                attn_mix_t.clone(),
-                &broadcast_f32(
-                    &transpose_mix(&layer_h.attn_connection.mix, g.hyper),
-                    MAX_PIECE,
-                ),
-            )?);
-            derived_items.push(upload_raw(
-                &ctx,
-                &stream,
-                attn_write.clone(),
-                &broadcast_f32(&layer_h.attn_connection.write, MAX_PIECE),
-            )?);
 
             let mixer = match plan.mixer {
                 MixerKind::Gdp => {
@@ -437,23 +309,8 @@ impl CudaStep {
             let (ffn_mix_t, ffn_write, ffn) = match plan.ffn {
                 FfnKind::None => (None, None, FfnPlan::None),
                 FfnKind::Dense => {
-                    let conn = layer_h.ffn_connection.as_ref().ok_or_else(|| {
-                        EngError::Checkpoint(format!("nemochonk cuda: block {b} missing ffn conn"))
-                    })?;
                     let mt = p("hc_ffn_mix_t.derived");
                     let wt = p("hc_ffn_write_bcast.derived");
-                    derived_items.push(upload_raw(
-                        &ctx,
-                        &stream,
-                        mt.clone(),
-                        &broadcast_f32(&transpose_mix(&conn.mix, g.hyper), MAX_PIECE),
-                    )?);
-                    derived_items.push(upload_raw(
-                        &ctx,
-                        &stream,
-                        wt.clone(),
-                        &broadcast_f32(&conn.write, MAX_PIECE),
-                    )?);
                     let norm = p("ffn_norm.weight");
                     let read = p("hc_ffn_read.weight");
                     let up = p("ffn_up.weight");
@@ -472,23 +329,8 @@ impl CudaStep {
                     )
                 }
                 FfnKind::Moe => {
-                    let conn = layer_h.ffn_connection.as_ref().ok_or_else(|| {
-                        EngError::Checkpoint(format!("nemochonk cuda: block {b} missing moe conn"))
-                    })?;
                     let mt = p("hc_ffn_mix_t.derived");
                     let wt = p("hc_ffn_write_bcast.derived");
-                    derived_items.push(upload_raw(
-                        &ctx,
-                        &stream,
-                        mt.clone(),
-                        &broadcast_f32(&transpose_mix(&conn.mix, g.hyper), MAX_PIECE),
-                    )?);
-                    derived_items.push(upload_raw(
-                        &ctx,
-                        &stream,
-                        wt.clone(),
-                        &broadcast_f32(&conn.write, MAX_PIECE),
-                    )?);
                     let norm = p("ffn_norm.weight");
                     let read = p("hc_ffn_read.weight");
                     let shortcut_read = p("hc_moe_read.weight");
@@ -569,53 +411,9 @@ impl CudaStep {
         dense.sort();
         dense.dedup();
         let weights = BorrowedLoader::load_native_dense(&ctx, &gguf, &names, &dense, &[])?;
-        let derived = CudaWeights::from_weights(derived_items)?;
-
-        let info = ctx.memory_info()?;
-        let ledger = Arc::new(ResourceLedger::try_from_current_host_with_device_key(
-            u64::try_from(info.total).unwrap_or(0),
-            u64::try_from(info.free).unwrap_or(0),
-            DEVICE.runtime_overhead_floor,
-            Some(ctx.physical_device_key()),
-        )?);
-        let (mut max_up, mut max_dn) = (0u64, 0u64);
-        let layer_bytes: Vec<u64> = moe_names
-            .iter()
-            .map(|n| {
-                let up = gguf.header().tensor(&n.up).map_or(0, |t| t.byte_len());
-                let down = gguf.header().tensor(&n.down).map_or(0, |t| t.byte_len());
-                let e = (g.experts.max(1)) as u64;
-                max_up = max_up.max(up.div_ceil(e));
-                max_dn = max_dn.max(down.div_ceil(e));
-                up.saturating_add(down)
-            })
-            .collect();
-        let free = u64::try_from(info.free).unwrap_or(0);
-        let (base_work, stage_res) = estimate_scratch_bytes(&g, limit, max_up, max_dn);
-        let base_res = base_work.saturating_add(DEVICE.expert_tier_headroom);
-        let resident_layers =
-            plan_resident_layers_with_stage(&layer_bytes, free, base_res, stage_res);
-        let host_budget_bytes = UngatedExpertStore::read_host_budget("nemochonk", "CudaStep");
-        let stage_slots = STAGE_SLOTS.min(g.experts).max(g.top_k);
-        let cfg = UngatedStoreConfig {
-            hidden: g.latent,
-            inter: g.expert_ff,
-            experts: g.experts,
-            top_k: g.top_k,
-            stage_slots,
-            resident_layers,
-            host_budget_bytes,
-            host_mapped: UngatedExpertStore::host_mapped_enabled(),
-            clamp: ACTIVATION_CLAMP,
-        };
-        let mut experts = UngatedExpertStore::from_gguf(&ctx, Arc::clone(&gguf), &moe_names, cfg)?;
-        experts.bind_resource_ledger(&ledger, true);
-        let summary = format!(
-            "nemochonk cuda: {} host_budget_bytes={host_budget_bytes}",
-            experts.residency_summary()
-        );
-        tracing::info!(operation = "nemochonk_cuda_open", "{summary}");
-        eprintln!("{summary}");
+        let derived = upload_derived_connections(&ctx, &stream, &weights_host, MAX_PIECE)?;
+        let (experts, ledger) =
+            open_ungated_store_and_ledger(&ctx, &gguf, &g, &moe_names, limit, "cuda")?;
 
         let q_w = g.heads * g.head_dim;
         let kv_w = g.kv_heads * g.head_dim;

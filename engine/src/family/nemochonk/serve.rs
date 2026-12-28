@@ -73,6 +73,27 @@ pub(crate) fn cuda_enabled_for_gguf() -> bool {
     )
 }
 
+/// Resolves opt-in `FIFI_NEMOCHONK_LOOP_STEP` selection (`FIFI_NEMOCHONK_CUDA=0` takes precedence).
+pub(crate) fn resolve_loop_step_enabled(env_override: Option<&str>, cuda: bool) -> bool {
+    if !cuda {
+        return false;
+    }
+    matches!(
+        env_override.map(str::trim),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+pub(crate) fn loop_step_enabled_for_gguf(cuda: bool) -> bool {
+    let raw = std::env::var("FIFI_NEMOCHONK_LOOP_STEP").ok();
+    resolve_loop_step_enabled(raw.as_deref(), cuda)
+}
+
+/// Returns whether the full-state disk tier may attach to the selected step path.
+pub(crate) fn disk_tier_eligible(prefix_reuse: bool, loop_step: bool) -> bool {
+    prefix_reuse && !loop_step
+}
+
 pub fn start_engine(
     model: &Path,
     tokenizer_dir: &Path,
@@ -108,6 +129,7 @@ pub fn start_engine(
     let text_identity = *bundle.identity();
     let limit = bounded_context(FAMILY, requested_context, trained)?;
     let cuda = cuda_enabled_for_gguf() && matches!(&backend, Backend::Gguf(_));
+    let loop_step = loop_step_enabled_for_gguf(cuda);
     let metal = if !cuda && matches!(&backend, Backend::Gguf(_)) {
         super::metal_serve::metal_enabled_for_gguf()?
     } else {
@@ -125,11 +147,17 @@ pub fn start_engine(
             crate::family::mem::is_integrated_uma_host(),
         )?;
     }
-    let kv_disk_armed = if prefix_reuse {
+    let kv_disk_armed = if disk_tier_eligible(prefix_reuse, loop_step) {
         kv_disk::plan_explicit_origin(kv_cache.as_ref(), FAMILY)?.is_some()
     } else {
         if kv_cache.is_some() {
-            eprintln!("nemochonk: prefix_reuse is off; on-disk kv_cache stays inactive");
+            if loop_step {
+                eprintln!(
+                    "nemochonk: FIFI_NEMOCHONK_LOOP_STEP=1 keeps running-only snapshots; on-disk kv_cache stays inactive"
+                );
+            } else {
+                eprintln!("nemochonk: prefix_reuse is off; on-disk kv_cache stays inactive");
+            }
         }
         false
     };
@@ -161,14 +189,14 @@ pub fn start_engine(
             }
             Backend::Gguf(file) => {
                 let gguf = Arc::new(GgufWeights::open_any_type(file, LIMITS, None)?);
-                ServeStep::open(Weights::open(gguf)?, cuda, limit)?
+                ServeStep::open(Weights::open(gguf)?, cuda, loop_step, limit)?
             }
             Backend::Checkpoint(directory) => {
                 let weights = Weights::open_checkpoint(CheckpointManifest::open(directory)?)?;
-                ServeStep::open(weights, cuda, limit)?
+                ServeStep::open(weights, cuda, loop_step, limit)?
             }
         };
-        let disk_tier = if prefix_reuse {
+        let disk_tier = if disk_tier_eligible(prefix_reuse, loop_step) {
             let shape = snapshot_shape(step.geometry())?;
             let (label, adapter, backend_tag, numeric_path) = if cuda {
                 (
@@ -231,7 +259,7 @@ pub fn start_engine(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_cuda_enabled;
+    use super::{disk_tier_eligible, resolve_cuda_enabled, resolve_loop_step_enabled};
 
     #[test]
     fn cuda_rollback_override_disables_gguf_cuda_only_on_explicit_false() {
@@ -245,5 +273,23 @@ mod tests {
         assert!(!resolve_cuda_enabled(Some("no"), true));
         assert!(!resolve_cuda_enabled(None, false));
         assert!(!resolve_cuda_enabled(Some("1"), false));
+    }
+
+    #[test]
+    fn loop_step_switch_stays_default_off_and_honors_cuda_rollback() {
+        assert!(!resolve_loop_step_enabled(None, true));
+        assert!(!resolve_loop_step_enabled(Some("0"), true));
+        assert!(!resolve_loop_step_enabled(Some("false"), true));
+        assert!(!resolve_loop_step_enabled(Some("off"), true));
+        assert!(!resolve_loop_step_enabled(Some("maybe"), true));
+        assert!(resolve_loop_step_enabled(Some("1"), true));
+        assert!(resolve_loop_step_enabled(Some(" true "), true));
+        assert!(resolve_loop_step_enabled(Some("on"), true));
+        assert!(resolve_loop_step_enabled(Some("yes"), true));
+        assert!(!resolve_loop_step_enabled(None, false));
+        assert!(!resolve_loop_step_enabled(Some("1"), false));
+        assert!(disk_tier_eligible(true, false));
+        assert!(!disk_tier_eligible(true, true));
+        assert!(!disk_tier_eligible(false, false));
     }
 }

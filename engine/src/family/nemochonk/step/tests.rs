@@ -1055,7 +1055,7 @@ mod cuda_compact_decode_tests {
         write_model_with_metadata(&path, &cuda_metadata(), &cuda_tensors());
         let gguf = Arc::new(GgufWeights::open_any_type(&path, LIMITS, None).expect("open gguf"));
         let weights = Weights::open(gguf).expect("weights");
-        let mut step = ServeStep::open(weights, true, 8).expect("open ServeStep::Cuda");
+        let mut step = ServeStep::open(weights, true, false, 8).expect("open ServeStep::Cuda");
         assert!(step.supports_compact_scoring());
 
         // Reference full logits row after one prefix token.
@@ -1142,5 +1142,78 @@ mod cuda_compact_decode_tests {
         let mut s_lp = Sampler::greedy().with_logprobs(Some(3)).unwrap();
         let lp = step.next_token(3, &mut s_lp, 32).unwrap();
         assert_eq!(lp, full_greedy);
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device; run with --ignored --test-threads=1"]
+    fn nemochonk_loop_step_matches_cuda_step_parity() {
+        if !crate::kernels::cuda::device_present("nemochonk_loop_step_matches_cuda_step_parity") {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-nemochonk-loop-step.gguf");
+        write_model_with_metadata(&path, &cuda_metadata(), &cuda_tensors());
+        let gguf_cuda =
+            Arc::new(GgufWeights::open_any_type(&path, LIMITS, None).expect("open gguf cuda"));
+        let gguf_loop =
+            Arc::new(GgufWeights::open_any_type(&path, LIMITS, None).expect("open gguf loop"));
+        let mut cuda_step =
+            ServeStep::open(Weights::open(gguf_cuda).expect("weights"), true, false, 8)
+                .expect("open CudaStep");
+        let mut loop_step =
+            ServeStep::open(Weights::open(gguf_loop).expect("weights"), true, true, 8)
+                .expect("open LoopServeStep");
+
+        cuda_step.feed_rows(&[1, 2, 3]).expect("cuda feed_rows");
+        loop_step.feed_rows(&[1, 2, 3]).expect("loop feed_rows");
+        let kept_cuda = cuda_step.keep().expect("cuda keep");
+        let kept_loop = loop_step.keep().expect("loop keep");
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        for tok in [4u32, 5u32] {
+            let want = cuda_step.logits(tok).expect("cuda logits");
+            let got = loop_step.logits(tok).expect("loop logits");
+            assert_eq!(want.len(), got.len());
+            let max_diff = want
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-4, "tok={tok} max_diff={max_diff}");
+            assert_eq!(argmax(&want), argmax(&got), "tok={tok} argmax");
+        }
+        cuda_step.put_back(&kept_cuda).expect("cuda put_back");
+        loop_step.put_back(&kept_loop).expect("loop put_back");
+        let want_restored = cuda_step.logits(6).expect("cuda restored logits");
+        let got_restored = loop_step.logits(6).expect("loop restored logits");
+        assert_eq!(want_restored.len(), got_restored.len());
+        let restored_diff = want_restored
+            .iter()
+            .zip(&got_restored)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(restored_diff < 1e-4, "restored max_diff={restored_diff}");
+        assert_eq!(
+            argmax(&want_restored),
+            argmax(&got_restored),
+            "restored argmax"
+        );
+        cuda_step.reset().expect("cuda reset");
+        loop_step.reset().expect("loop reset");
+        cuda_step.feed(1).expect("cuda feed");
+        loop_step.feed(1).expect("loop feed");
+        let ref_logits = cuda_step.logits(3).expect("cuda ref");
+        let got_row = loop_step
+            .compact_row(3, 5, 32)
+            .expect("loop compact_row")
+            .expect("present");
+        let got_score = got_row.into_token_score(0, 5, 5).expect("score");
+        let want_score = score_row(0, &ref_logits, 32, 5, 5).expect("want score");
+        assert_token_scores_close(&[got_score], &[want_score]);
     }
 }

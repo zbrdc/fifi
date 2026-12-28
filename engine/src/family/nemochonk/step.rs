@@ -580,18 +580,30 @@ pub(crate) enum ServeStep {
         step: Box<crate::family::step::metal_hybrid_step::MetalHybridStep>,
         geometry: Box<Geometry>,
     },
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    LoopStep(Box<super::recipe::LoopServeStep>),
 }
 
 impl ServeStep {
-    pub(crate) fn open(weights: Weights, cuda: bool, limit: u32) -> Result<Self, EngError> {
+    pub(crate) fn open(
+        weights: Weights,
+        cuda: bool,
+        loop_step: bool,
+        limit: u32,
+    ) -> Result<Self, EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if cuda {
+            if loop_step {
+                return Ok(Self::LoopStep(Box::new(
+                    super::recipe::LoopServeStep::open(weights, limit as usize)?,
+                )));
+            }
             return Ok(Self::Cuda(Box::new(super::cuda_step::CudaStep::open(
                 weights,
                 limit as usize,
             )?)));
         }
-        let _ = (cuda, limit);
+        let _ = (cuda, loop_step, limit);
         Ok(Self::Cpu(Box::new(Step::open(weights))))
     }
 
@@ -623,6 +635,8 @@ impl ServeStep {
             Self::Cuda(step) => step.geometry(),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { geometry, .. } => geometry,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.geometry(),
         }
     }
 }
@@ -637,6 +651,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.feed(token),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.feed(token),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.feed(token),
         }
     }
 
@@ -647,6 +663,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.feed_rows(tokens),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.feed_rows(tokens),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.feed_rows(tokens),
         }
     }
 
@@ -657,6 +675,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.logits(token),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.logits(token),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.logits(token),
         }
     }
 
@@ -667,6 +687,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.supports_compact_scoring(),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.supports_compact_scoring(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.supports_compact_scoring(),
         }
     }
 
@@ -682,6 +704,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.compact_row(token, selected, sampler_vocab),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.compact_row(token, selected, sampler_vocab),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.compact_row(token, selected, sampler_vocab),
         }
     }
 
@@ -697,6 +721,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.next_token(token, sampler, sampler_vocab),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.next_token(token, sampler, sampler_vocab),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.next_token(token, sampler, sampler_vocab),
         }
     }
 
@@ -707,6 +733,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.fed(),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.fed(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.fed(),
         }
     }
 
@@ -717,6 +745,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.reset(),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.reset(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.reset(),
         }
     }
 
@@ -727,6 +757,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.kept_bytes(),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.kept_bytes(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.kept_bytes(),
         }
     }
 
@@ -737,6 +769,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.keeps_full_state_in_ram(),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.keeps_full_state_in_ram(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.keeps_full_state_in_ram(),
         }
     }
 
@@ -747,6 +781,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.keep(),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.keep(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.keep(),
         }
     }
 
@@ -757,6 +793,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.put_back(kept),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.put_back(kept),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.put_back(kept),
         }
     }
 
@@ -767,6 +805,8 @@ impl TokenStepper for ServeStep {
             Self::Cuda(step) => step.kept_generation(),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.kept_generation(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.kept_generation(),
         }
     }
 
@@ -774,6 +814,8 @@ impl TokenStepper for ServeStep {
         match self {
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.moe_heat_counts(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.moe_heat_counts(),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.moe_heat_counts(),
             _ => None,
@@ -788,6 +830,8 @@ impl TokenStepper for ServeStep {
         match self {
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.apply_cassette_op(op),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::LoopStep(step) => step.apply_cassette_op(op),
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             Self::Metal { step, .. } => step.apply_cassette_op(op),
             _ => crate::family::step::cassette::unsupported_outcome(),

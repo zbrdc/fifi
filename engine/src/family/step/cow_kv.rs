@@ -4650,7 +4650,13 @@ mod cuda {
             );
             return Ok((state, dormant, Some(pool), Some(part), ceiling_cells));
         }
-        if !q8_kv
+        let uniform_f16_kv = !q8_kv
+            && spec.visit_kv_pairs.is_none()
+            && spec.resolved_kv_pair().is_ok_and(|pair| {
+                pair.k == crate::family::kv_format::KvFormat::F16
+                    && pair.v == crate::family::kv_format::KvFormat::F16
+            });
+        if uniform_f16_kv
             && dormant_cfg.is_none()
             && let Some(ring_rows) = derived_ring_rows
             && cache_rows > ring_rows
@@ -4667,7 +4673,7 @@ mod cuda {
             );
             return Ok((state, None, None, None, cache_rows));
         }
-        if !q8_kv
+        if uniform_f16_kv
             && dormant_cfg.is_none()
             && cache_rows > 1
             && let Some(ledger) = vmm_ledger

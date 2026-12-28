@@ -109,10 +109,7 @@ impl CardDevice {
         // eight bytes; without it the host gathers the row and reads the logits. A model whose
         // lookup carries a parameter-free RMSNorm (`NormedEmbedding`) keeps the host-gather
         // path so the norm runs on every lookup; the device table would bypass it.
-        let (_streams, has_gated, has_ngram) = step.stream_shape();
-        if step.embed_norm_eps().is_none()
-            && !has_gated
-            && !has_ngram
+        if step.supports_device_embedding()
             && let Some(table) = crate::family::step::tail::device_table_with_reserve(
                 step.context(),
                 file,
