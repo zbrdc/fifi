@@ -3,7 +3,7 @@
 //! Keeps weights, compute pipelines, scratch allocations, and the single [`MetalContext`] adapter
 //! lease shared across sessions. Gives each session its own [`MetalPart`] (`State`, cursor,
 //! and streaming restore slot). All execution stays inside `fifi` library code with zero server
-//! dependencies. `batched()` stays `false` until a multi-row Metal decode kernel exists.
+//! dependencies. Multi-row batched decode stays off by default behind `FIFI_METAL_BATCHED_WINDOW`.
 
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -59,6 +59,7 @@ pub(crate) struct MetalPartHost {
     eos: Arc<[u32]>,
     sampler_vocab: usize,
     ledger: Arc<ResourceLedger>,
+    batched_window: bool,
 }
 
 impl MetalPartHost {
@@ -76,7 +77,14 @@ impl MetalPartHost {
             eos: Arc::from(eos),
             sampler_vocab,
             ledger,
+            batched_window: false,
         }
+    }
+
+    /// Opts this pooled host into multi-row batched Metal decode windows.
+    pub(crate) fn with_batched_window(mut self, enabled: bool) -> Self {
+        self.batched_window = enabled;
+        self
     }
 
     pub(crate) fn runner(&self) -> &MetalStepRunner {
@@ -86,10 +94,13 @@ impl MetalPartHost {
 
 /// Opens a standalone pooled Metal executor and its initial session without any server wrapper.
 pub(crate) fn open_metal_pooled_sessions(
-    host: MetalPartHost,
+    mut host: MetalPartHost,
     max_seqs: usize,
     allow_single: bool,
 ) -> Result<(PooledSessions<MetalPartHost>, PooledSession<MetalPart>), EngError> {
+    if !host.batched_window && super::metal_window::metal_batched_window_from_env()? {
+        host.batched_window = true;
+    }
     PooledSessions::new(host, DecodeSession::default(), max_seqs, allow_single)
 }
 
@@ -486,7 +497,70 @@ impl PartHost for MetalPartHost {
     }
 
     fn batched(&self) -> bool {
+        self.batched_window && self.runner().supports_batched_window()
+    }
+
+    fn draws_on_device(&self) -> bool {
         false
+    }
+
+    fn direct_window_rows(&self) -> usize {
+        self.runner().direct_window_rows()
+    }
+
+    fn step_parts_logits(
+        &mut self,
+        parts: &mut [&mut Self::Part],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        if parts.len() != tokens.len() {
+            return Err(EngError::BadRequest(
+                "metal batched window needs one token per part".to_owned(),
+            ));
+        }
+        for (slot, part) in parts.iter().enumerate() {
+            if part.failed {
+                return Err(EngError::BadRequest(format!(
+                    "metal batched window slot {slot} requires reset"
+                )));
+            }
+            if part.streaming_restore.is_some() {
+                return Err(EngError::BadRequest(format!(
+                    "metal batched window slot {slot} has an active restore"
+                )));
+            }
+            if part.fed >= part.state.rows() {
+                return Err(EngError::ContextLimit(format!(
+                    "metal batched window slot {slot} position {} reaches {}",
+                    part.fed,
+                    part.state.rows()
+                )));
+            }
+        }
+        let states: Vec<&State<MetalBuffer>> = parts.iter().map(|p| &p.state).collect();
+        let positions: Vec<usize> = parts.iter().map(|p| p.fed).collect();
+        let result = self
+            .serial
+            .step_mut()
+            .runner_mut()
+            .step_window_logits(&states, &positions, tokens);
+        match result {
+            Ok(rows) => {
+                for part in parts.iter_mut() {
+                    if part.fed == 0 {
+                        part.generation = part.generation.saturating_add(1);
+                    }
+                    part.fed += 1;
+                }
+                Ok(rows)
+            }
+            Err(err) => {
+                for part in parts.iter_mut() {
+                    part.failed = true;
+                }
+                Err(err)
+            }
+        }
     }
 
     fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
@@ -644,5 +718,187 @@ mod tests {
             drop(part);
             drop(part_host);
         }
+    }
+
+    #[test]
+    fn metal_batched_window_opt_in_parser_defaults_off() {
+        use super::super::metal_window::{direct_window_rows, parse_metal_batched_window};
+        assert!(!parse_metal_batched_window(None).expect("none"));
+        assert!(!parse_metal_batched_window(Some("")).expect("empty"));
+        assert!(!parse_metal_batched_window(Some("0")).expect("zero"));
+        assert!(parse_metal_batched_window(Some("1")).expect("one"));
+        assert!(parse_metal_batched_window(Some("yes")).is_err());
+        assert!(parse_metal_batched_window(Some("2")).is_err());
+        assert_eq!(
+            direct_window_rows(16),
+            crate::family::step::EXACT_BATCH_ROWS
+        );
+        assert_eq!(direct_window_rows(4), 4);
+    }
+
+    #[test]
+    fn metal_batched_window_matches_single_session_f16_and_int8() {
+        let ctx = 3 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("muse-window.gguf");
+        write_synthetic_muse_gguf_with_ctx(&model, ctx as u32);
+        let tok = test_tokenizer(32);
+        let prompts: [Vec<u32>; 3] = [
+            (0..18).map(|i| ((i * 5 + 1) % 30) as u32).collect(),
+            (0..14).map(|i| ((i * 7 + 3) % 30) as u32).collect(),
+            (0..10).map(|i| ((i * 3 + 2) % 30) as u32).collect(),
+        ];
+
+        for fmt in [KvFormat::F16, KV_INT8_G32] {
+            // 1. Solo greedy reference sequence (3 steps per prompt).
+            let mut solo_toks = Vec::with_capacity(3);
+            let mut solo_first_logits = Vec::with_capacity(3);
+            for prompt in &prompts {
+                let mut r = make_host(&model, ctx, fmt);
+                assert!(!r.batched(), "default MetalPartHost stays unbatched");
+                r.feed_rows(&prompt[..prompt.len() - 1]).expect("solo feed");
+                let mut next = *prompt.last().unwrap();
+                let mut emitted = Vec::with_capacity(3);
+                for step_i in 0..3 {
+                    let logits = r.logits(next).expect("solo logits");
+                    if step_i == 0 {
+                        solo_first_logits.push(logits.clone());
+                    }
+                    next = argmax(&logits);
+                    emitted.push(next);
+                }
+                solo_toks.push(emitted);
+                drop(r);
+            }
+
+            // 2. Direct step_parts_logits check across 2 sessions at distinct positions.
+            let mut host = make_host(&model, ctx, fmt).with_batched_window(true);
+            assert!(host.batched(), "opted-in MetalPartHost must report batched");
+            assert!(!host.draws_on_device(), "M1 returns unified-RAM logits");
+            let mut p0 = host.new_part(INITIAL_CELLS).expect("p0");
+            let mut p1 = host.new_part(INITIAL_CELLS).expect("p1");
+            for (p, prompt) in [(&mut p0, &prompts[0]), (&mut p1, &prompts[1])] {
+                host.swap_part(p);
+                host.feed_rows(&prompt[..prompt.len() - 1])
+                    .expect("batched prefill");
+                host.swap_part(p);
+            }
+            let got = host
+                .step_parts_logits(
+                    &mut [&mut p0, &mut p1],
+                    &[*prompts[0].last().unwrap(), *prompts[1].last().unwrap()],
+                )
+                .expect("step_parts_logits");
+            assert_eq!(got.len(), 2);
+            for (row_idx, (g, w)) in got.iter().zip(&solo_first_logits[..2]).enumerate() {
+                let max_abs = g
+                    .iter()
+                    .zip(w)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!("metal_batched_window fmt={fmt:?} row={row_idx} max_abs={max_abs:.4e}");
+                assert!(
+                    max_abs <= 1e-2,
+                    "fmt={fmt:?} row={row_idx} diverged from solo logits: max_abs={max_abs:.4e}"
+                );
+                assert_eq!(
+                    argmax(g),
+                    solo_toks[row_idx][0],
+                    "fmt={fmt:?} row={row_idx}"
+                );
+            }
+            assert_eq!(p0.fed, prompts[0].len());
+            assert_eq!(p1.fed, prompts[1].len());
+            host.sync_for_reclaim().expect("sync reclaim");
+            drop((p0, p1, host));
+
+            // 3. End-to-end 3-session PooledSessions::decode_window over 3 consecutive steps.
+            let win_host = make_host(&model, ctx, fmt).with_batched_window(true);
+            let (mut pooled, mut s0) =
+                open_metal_pooled_sessions(win_host, 3, false).expect("open pooled 3");
+            let mut s1 = pooled.new_session().expect("s1");
+            let mut s2 = pooled.new_session().expect("s2");
+            let mut sessions = [&mut s0, &mut s1, &mut s2];
+            for (s, prompt) in sessions.iter_mut().zip(&prompts) {
+                pooled.reset(s).expect("reset");
+                pooled.prefill(s, prompt).expect("prefill");
+            }
+            let mut g0 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g1 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g2 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let expected_steps: Vec<[u32; 3]> = (0..3)
+                .map(|s| [solo_toks[0][s], solo_toks[1][s], solo_toks[2][s]])
+                .collect();
+            for (step_i, expected_row) in expected_steps.iter().enumerate() {
+                let mut gens = [&mut g0, &mut g1, &mut g2];
+                let out = pooled
+                    .decode_window(&mut sessions, &mut gens)
+                    .expect("decode_window");
+                assert_eq!(out.len(), 3);
+                for (row_idx, (row, &expected_tok)) in out.into_iter().zip(expected_row).enumerate()
+                {
+                    let batch = row.expect("window row ok");
+                    assert_eq!(
+                        batch.tokens,
+                        vec![expected_tok],
+                        "fmt={fmt:?} step={step_i} row={row_idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metal_batched_window_refuses_invalid_inputs_without_advancing_fed() {
+        let ctx = 2 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("muse-window-neg.gguf");
+        write_synthetic_muse_gguf_with_ctx(&model, ctx as u32);
+        let mut host = make_host(&model, ctx, KvFormat::F16).with_batched_window(true);
+        let mut p0 = host.new_part(INITIAL_CELLS).expect("p0");
+        let mut p1 = host.new_part(INITIAL_CELLS).expect("p1");
+
+        // Mismatched token count leaves fed untouched.
+        assert!(
+            host.step_parts_logits(&mut [&mut p0, &mut p1], &[1])
+                .is_err()
+        );
+        assert_eq!((p0.fed, p1.fed), (0, 0));
+
+        // Single-part window fails closed.
+        assert!(host.step_parts_logits(&mut [&mut p0], &[1]).is_err());
+        assert_eq!(p0.fed, 0);
+
+        // Out-of-range token fails closed before GPU dispatch.
+        let bad_tok = host.runner().vocab() as u32;
+        assert!(
+            host.step_parts_logits(&mut [&mut p0, &mut p1], &[1, bad_tok])
+                .is_err()
+        );
+        assert_eq!((p0.fed, p1.fed), (0, 0));
+
+        // Failed part fails closed without advancing either slot.
+        p1.failed = true;
+        assert!(
+            host.step_parts_logits(&mut [&mut p0, &mut p1], &[1, 2])
+                .is_err()
+        );
+        assert_eq!((p0.fed, p1.fed), (0, 0));
+        p1.failed = false;
+
+        // Position at state.rows() fails closed before GPU dispatch.
+        p1.fed = p1.state.rows();
+        assert!(
+            host.step_parts_logits(&mut [&mut p0, &mut p1], &[1, 2])
+                .is_err()
+        );
+        assert_eq!(p0.fed, 0);
+        assert_eq!(p1.fed, p1.state.rows());
+
+        host.sync_for_reclaim().expect("sync reclaim");
+        drop((p0, p1, host));
     }
 }

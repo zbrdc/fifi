@@ -1502,6 +1502,103 @@ pub(crate) fn mix<D: Device>(
     )
 }
 
+/// Runs batched QKV and output projections with per-slot rotary attention across distinct caches.
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "shared multi-session rotary attention mixer for unified-memory batched windows"
+    )
+)]
+pub(crate) fn mix_multi_cache<D: Device>(
+    io: &StepIo<'_, D>,
+    layer: &Attend<'_, D>,
+    rows: &AttendRows<'_, D>,
+    caches: &[Cache<'_, D>],
+    positions: &[usize],
+) -> Result<(), EngError> {
+    let n = caches.len();
+    if n == 0 || n != positions.len() {
+        return Err(EngError::BadRequest(format!(
+            "{}: multi-cache attention requires equal nonempty caches and positions",
+            io.family
+        )));
+    }
+    let (hq, hd) = (layer.heads, layer.head_dim);
+    let (q_rows, kv_rows) = (D::weight_rows(layer.q), D::weight_rows(layer.k));
+    let (ld, hidden, width) = (q_rows + 2 * kv_rows, D::weight_rows(layer.o), hq * hd);
+    let Some(attended_f32) = rows.attended.f32 else {
+        return Err(EngError::BadRequest(format!(
+            "{}: the attention needs f32 rows for its output",
+            io.family
+        )));
+    };
+    let proj = floats::<D>(rows.proj, n * ld)?;
+    for (role, weight, col_off) in [
+        ("attn_q", layer.q, 0),
+        ("attn_k", layer.k, q_rows),
+        ("attn_v", layer.v, q_rows + kv_rows),
+    ] {
+        let out = Out {
+            dst: proj,
+            ld,
+            col_off,
+        };
+        io.project_role_into(role, weight, rows.input, n, out)?;
+    }
+    let norms = match layer.norms {
+        Some((q_norm, k_norm)) => Some((
+            D::range_slice(q_norm, 0, hd * F32)?,
+            D::range_slice(k_norm, 0, hd * F32)?,
+        )),
+        None => None,
+    };
+    let inv_freq = (layer.rot_dims > 0)
+        .then(|| floats::<D>(rows.inv_freq, layer.rot_dims / 2))
+        .transpose()?;
+    let sinks = layer
+        .sinks
+        .map(|s| D::range_slice(s, 0, hq * F32))
+        .transpose()?;
+    let has_gate = q_rows == 2 * hq * hd;
+    let query = floats::<D>(rows.query, width)?;
+    let attended = floats::<D>(attended_f32, n * width)?;
+    for (r, (&cache, &pos)) in caches.iter().zip(positions).enumerate() {
+        let row_proj = D::range_slice(proj, r * ld * F32, ld * F32)?;
+        let row_attended = D::range_slice(attended, r * width * F32, width * F32)?;
+        D::rotary_attend(
+            io,
+            layer.dims(),
+            cache,
+            rows.q8,
+            ld,
+            1,
+            At::Chunk {
+                p0: pos,
+                sm_count: 1,
+            },
+            has_gate,
+            row_proj,
+            norms,
+            inv_freq,
+            sinks,
+            query,
+            rows.part,
+            row_attended,
+        )?;
+    }
+    if io.reads_q8(layer.o, rows.attended, n) {
+        D::quantize_q8_1_rows(io, attended, rows.attended.q8, width, n)?;
+    }
+    io.project_role_into(
+        "attn_output",
+        layer.o,
+        rows.attended,
+        n,
+        Out::packed(rows.out, n, hidden)?,
+    )
+}
+
 struct PreparedSparseVisit<'a, 'b, D: Device> {
     ld: usize,
     hidden: usize,

@@ -622,6 +622,21 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn batched(&self) -> bool {
         false
     }
+    /// Reports whether the batched host draws tokens on the device.
+    fn draws_on_device(&self) -> bool {
+        self.batched()
+    }
+    /// Steps parts together and returns one logits row per part.
+    fn step_parts_logits(
+        &mut self,
+        _parts: &mut [&mut Self::Part],
+        _tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        Err(EngError::Backend {
+            operation: "pooled sessions",
+            message: "this host has no batched logits step".to_owned(),
+        })
+    }
     /// The largest direct multi-row body this host has qualified. [`PooledSessions`] chunks a
     /// larger caller window into exact pieces at this runtime width before calling
     /// [`Self::step_parts_drawn`]. The conservative default is two rows; batched hosts declare
@@ -6680,6 +6695,42 @@ impl<E: PartHost> WindowRows for PooledSessions<E> {
         sessions: &mut [&mut PooledSession<E::Part>],
         tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>> {
+        if self.step.batched() && !self.step.draws_on_device() {
+            if tokens.len() != sessions.len() {
+                return Err(EngError::BadRequest(
+                    "a window needs one token per session".to_owned(),
+                ));
+            }
+            self.reclaim_idle_for_cow_blocks(sessions.len())?;
+            self.deactivate()?;
+            let mut held: Vec<_> = sessions
+                .iter()
+                .map(|session| session.slot.inner.borrow_mut())
+                .collect();
+            let mut parts = Vec::with_capacity(held.len());
+            for inner in &mut held {
+                parts.push(inner.part.as_mut().ok_or_else(|| EngError::Backend {
+                    operation: "pooled sessions",
+                    message: "the session's sequence part is missing".to_owned(),
+                })?);
+            }
+            let direct = self.step.direct_window_rows();
+            if direct < 2 {
+                return Err(EngError::Backend {
+                    operation: "pooled sessions",
+                    message: "a batched host direct window width must be at least two".to_owned(),
+                });
+            }
+            let mut rows = Vec::with_capacity(tokens.len());
+            for (start, len) in crate::family::window::window_chunk_ranges(tokens.len(), direct) {
+                let end = start + len;
+                rows.extend(
+                    self.step
+                        .step_parts_logits(&mut parts[start..end], &tokens[start..end])?,
+                );
+            }
+            return Ok(rows);
+        }
         self.reclaim_idle_for_cow_blocks(sessions.len())?;
         let mut rows = Vec::with_capacity(sessions.len());
         for (session, &token) in sessions.iter_mut().zip(tokens) {
@@ -6692,7 +6743,7 @@ impl<E: PartHost> WindowRows for PooledSessions<E> {
     /// Whether the host's batched body draws the window's tokens; a window with a recording
     /// request takes `step_rows` instead.
     fn draws_on_device(&self) -> bool {
-        self.step.batched()
+        self.step.draws_on_device()
     }
 
     fn step_rows_drawn(

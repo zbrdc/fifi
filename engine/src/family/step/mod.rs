@@ -260,6 +260,12 @@ pub(crate) mod metal_serve;
     target_arch = "aarch64"
 ))]
 mod metal_tests;
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[allow(
+    dead_code,
+    reason = "shared Metal multi-row batched decode window staged behind opt-in FIFI_METAL_BATCHED_WINDOW"
+)]
+pub(crate) mod metal_window;
 #[cfg_attr(
     not(any(
         feature = "native-cuda",

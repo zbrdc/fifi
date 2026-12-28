@@ -2396,6 +2396,105 @@ impl MetalStepRunner {
         Ok(())
     }
 
+    pub(super) fn supports_batched_window(&self) -> bool {
+        super::metal_window::supports_batched_window(
+            self.max_chunk,
+            self.is_derived_enabled(),
+            self.ngram.is_none()
+                && self.gated.is_none()
+                && self.mixed_site.is_none()
+                && self.latent.is_none()
+                && self.channel_delta.is_none()
+                && self.indexer_scratch.is_none(),
+            &self.layers,
+        )
+    }
+
+    pub(super) fn direct_window_rows(&self) -> usize {
+        super::metal_window::direct_window_rows(self.max_chunk)
+    }
+
+    pub(super) fn step_window_logits(
+        &mut self,
+        states: &[&State<MetalBuffer>],
+        positions: &[usize],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        let n = states.len();
+        super::metal_window::validate_window(
+            self.family,
+            self.supports_batched_window(),
+            self.direct_window_rows(),
+            self.vocab,
+            states,
+            positions,
+            tokens,
+        )?;
+        let mut tile_cap = self.tail.ensure_row_score_batch(&self.ctx, self.vocab, n)?;
+        if self.final_softcap.is_some() {
+            let cap_rows =
+                (crate::kernels::metal::resident::softcap::SOFTCAP_MAX_N / self.vocab).max(1);
+            tile_cap = tile_cap.min(cap_rows);
+        }
+        self.prepare_chunk_inputs(tokens)?;
+        if let Err(err) = super::metal_window::run_window_walk(self, states, positions, n) {
+            let _ = self.frame.drain();
+            return Err(err);
+        }
+        let cur = self.core.cur.get();
+        let mut out = Vec::with_capacity(n);
+        for offset in (0..n).step_by(tile_cap) {
+            let tile_n = (n - offset).min(tile_cap);
+            let step = (|| -> Result<(), EngError> {
+                let logits_buf = self
+                    .tail
+                    .batch_logits()
+                    .expect("allocated batch logits scratch");
+                let x = self.core.resid[cur]
+                    .range(offset * self.hidden * 4, tile_n * self.hidden * 4)?;
+                let normed_f32 = self.core.normed.range(0, tile_n * self.hidden * 4)?;
+                let normed_q8 = self.core.normed_q8.range(0, q8(self.hidden, tile_n))?;
+                let io = self.io(false);
+                let norm_weight = io.raw("output_norm.weight")?;
+                let head_weight = io.native("output.weight")?;
+                io.norm(
+                    tile_n,
+                    crate::family::step::rows::Norm {
+                        d: self.hidden,
+                        eps: self.eps,
+                        x,
+                        delta: None,
+                        weight: <Metal as crate::family::step::rows::Device>::range_slice(
+                            norm_weight,
+                            0,
+                            self.hidden * 4,
+                        )?,
+                    },
+                    normed_f32,
+                    normed_q8,
+                )?;
+                io.project(head_weight, self.core.normed_rows(), logits_buf, tile_n)?;
+                if let Some(cap) = self.final_softcap {
+                    let logits = logits_buf.range(0, tile_n * self.vocab * 4)?;
+                    Metal::softcap_in_place(&io, logits, tile_n * self.vocab, cap)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = step {
+                let _ = self.frame.drain();
+                return Err(err);
+            }
+            self.drain_and_check()?;
+            let logits_buf = self
+                .tail
+                .batch_logits()
+                .expect("allocated batch logits scratch");
+            let flat = read_f32(logits_buf, tile_n * self.vocab)?;
+            super::metal_window::push_checked_logit_rows(self.family, &flat, self.vocab, &mut out)?;
+        }
+        Ok(out)
+    }
+
     /// Reads `row_count` logical KV rows starting at `first_pos` from `buf` in logical order,
     /// handling both linear full-attention planes and modulo-`physical_rows` sliding-window rings.
     fn read_plane_rows(

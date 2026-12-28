@@ -626,6 +626,119 @@ pub(crate) fn mix_with_form<D: Device>(
     )
 }
 
+/// Runs batched DeltaNet projections and output projection with per-slot conv and state updates.
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "shared multi-session delta mixer for unified-memory batched windows"
+    )
+)]
+pub(crate) fn mix_multi_state<D: Device>(
+    io: &StepIo<'_, D>,
+    layer: &Delta<'_, D>,
+    rows: &DeltaRows<'_, D>,
+    states: &[DeltaState<'_, D>],
+    positions: &[usize],
+    form: GdnHeadsForm,
+) -> Result<(), EngError> {
+    let n = states.len();
+    if n == 0 || n != positions.len() {
+        return Err(EngError::BadRequest(format!(
+            "{}: multi-state delta requires equal nonempty states and positions",
+            io.family
+        )));
+    }
+    let Rule::Heads { inputs } = layer.rule else {
+        return Err(EngError::BadRequest(format!(
+            "{}: multi-state delta supports Rule::Heads only",
+            io.family
+        )));
+    };
+    let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
+    let (hidden, read_floats) = (D::weight_rows(layer.out), vh * vd);
+    let read_f32 = f32_rows(io, rows.read.f32, "what it reads")?;
+    let ld: usize = inputs.iter().flatten().map(|w| D::weight_rows(w)).sum();
+    let roles = ["attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha"];
+    let proj = floats::<D>(rows.proj, n * ld)?;
+    let mut col_off = 0;
+    for (role, weight) in roles
+        .into_iter()
+        .zip(inputs)
+        .filter_map(|(r, w)| w.map(|w| (r, w)))
+    {
+        let out = Out {
+            dst: proj,
+            ld,
+            col_off,
+        };
+        io.project_role_into(role, weight, rows.input, n, out)?;
+        col_off += D::weight_rows(weight);
+    }
+    let taps = D::range_slice(layer.conv, 0, conv_dim * layer.conv_kernel * F32)?;
+    let conv_all = floats::<D>(rows.conv_out, n * conv_dim)?;
+    let read_all = floats::<D>(read_f32, n * read_floats)?;
+    let (a, norm_w, dt_bias) = (
+        D::range_slice(layer.a, 0, vh * F32)?,
+        D::range_slice(layer.norm, 0, vd * F32)?,
+        D::range_slice(layer.dt_bias, 0, vh * F32)?,
+    );
+    let fused = conv_dim + read_floats;
+    for (r, (state, &pos)) in states.iter().zip(positions).enumerate() {
+        let row_proj = D::range_slice(proj, r * ld * F32, ld * F32)?;
+        let row_conv_in = D::range_slice(row_proj, 0, conv_dim * F32)?;
+        let row_conv = D::range_slice(conv_all, r * conv_dim * F32, conv_dim * F32)?;
+        let row_read = D::range_slice(read_all, r * read_floats * F32, read_floats * F32)?;
+        conv::strided_rows::<D>(
+            io.ctx,
+            io.stream,
+            ConvVariant::Silu,
+            ConvRing::<D>::oldest_first(state.ring, conv_dim, layer.conv_kernel),
+            StridedRows {
+                input: row_conv_in,
+                taps,
+                out: row_conv,
+                rows: 1,
+                ld,
+            },
+        )?;
+        D::gdn_delta_heads(
+            io,
+            HeadsShape {
+                m: 1,
+                p0: pos,
+                context: state.context,
+                key_heads: layer.key_heads,
+                value_heads: vh,
+                value_dim: vd,
+                conv_ld: conv_dim,
+                ld,
+                z_off: conv_dim,
+                beta_off: fused,
+                alpha_off: fused + vh,
+                form,
+            },
+            row_conv,
+            row_proj,
+            a,
+            dt_bias,
+            norm_w,
+            state.record,
+            row_read,
+        )?;
+    }
+    if io.reads_q8(layer.out, rows.read, n) {
+        D::quantize_q8_1_rows(io, read_all, rows.read.q8, read_floats, n)?;
+    }
+    io.project_role_into(
+        "ssm_out",
+        layer.out,
+        rows.read,
+        n,
+        Out::packed(rows.out, n, hidden)?,
+    )
+}
+
 /// Batches all Householder DeltaProduct input/output projections across `n` chunk rows, then
 /// steps `BlockOp::gdp_step` on-device per token with zero host round-trips or mid-layer syncs.
 #[cfg_attr(not(feature = "native-cuda"), allow(unused_variables))]
