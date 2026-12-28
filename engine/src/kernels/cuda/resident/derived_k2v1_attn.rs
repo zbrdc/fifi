@@ -2,6 +2,7 @@
 
 use std::ffi::c_int;
 
+use super::qsa_index::require_all_apart;
 use crate::EngError;
 use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
@@ -210,6 +211,46 @@ fn exact_tail_i32_bounds_ok(
     p_ok && s_ok
 }
 
+fn validate_exact_tail_dims(
+    shape: DerivedExactTailShape,
+    p0: Option<usize>,
+    m_rows: usize,
+    has_kv_len: bool,
+) -> Result<(), EngError> {
+    if !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
+        || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
+        || !(1..=MAX_GQA_GROUP).contains(&shape.gqa_group)
+        || !(1..=MAX_GQA_PAGES).contains(&shape.n_kv_head)
+        || shape.cache_rows == 0
+        || !(1..=MAX_EXACT_SPLITS).contains(&shape.n_splits)
+        || !(1..=MAX_GQA_PAGES).contains(&m_rows)
+        || !exact_tail_i32_bounds_ok(p0, m_rows, has_kv_len, shape.sink_exact, shape.sealed_rows)
+        || !shape.scale.is_finite()
+        || shape.scale <= 0.0
+    {
+        return Err(rule("invalid derived_exact_tail_ring shape"));
+    }
+    Ok(())
+}
+
+fn validate_exact_tail_sinks(
+    shape: DerivedExactTailShape,
+    ring_mode: bool,
+    has_sink_k: bool,
+    has_sink_v: bool,
+) -> Result<(), EngError> {
+    if (!ring_mode && (has_sink_k || has_sink_v))
+        || (ring_mode
+            && shape.sink_exact > 0
+            && shape.sealed_rows > 0
+            && (!has_sink_k || !has_sink_v))
+        || (has_sink_k != has_sink_v)
+    {
+        return Err(rule("invalid derived_exact_tail_ring shape"));
+    }
+    Ok(())
+}
+
 impl CudaContext {
     /// Launches `shape.n_splits` blocks evaluating one fitted `(K, V)` `DerivedPage` pair strictly
     /// in the packed code domain using the `V`-transform linearity identity.
@@ -280,14 +321,7 @@ impl CudaContext {
             Claim::of("v_inv8", &data.v_inv8, inv_bytes),
             Claim::of("v_aux", &data.v_aux, aux_bytes),
         ];
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedK2v1DataRaw {
             q: self.raw_range(&data.q)?,
             k_packed: self.raw_range(&data.k_packed)?,
@@ -484,14 +518,7 @@ impl CudaContext {
             Claim::of("v_inv8", &data.v_inv8, inv_bytes),
             Claim::of("v_aux", &data.v_aux, aux_bytes),
         ];
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedK2v1GqaDataRaw {
             q: self.raw_range(&data.q)?,
             k_packed: self.raw_range(&data.k_packed)?,
@@ -585,14 +612,7 @@ impl CudaContext {
             Claim::of("in_l", &data.in_l, m_bytes),
             Claim::of("in_v", &data.in_v, v_bytes),
         ];
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedK2v1MergeDataRaw {
             in_m: self.raw_range(&data.in_m)?,
             in_l: self.raw_range(&data.in_l)?,
@@ -681,14 +701,7 @@ impl CudaContext {
             Claim::of("v_cache", &data.v_cache, kv_bytes),
             Claim::of("kv_len", &data.kv_len, 4),
         ];
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedExactTailDataRaw {
             q: self.raw_range(&data.q)?,
             k_cache: self.raw_range(&data.k_cache)?,
@@ -844,14 +857,7 @@ impl CudaContext {
             Claim::of("out", &data.out, out_bytes),
             Claim::of("status", &data.status, 4),
         ];
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedK2v1MergeCombineDataRaw {
             drv_m,
             drv_l,
@@ -1085,14 +1091,7 @@ impl CudaContext {
             Claim::of("v_inv8", &data.v_inv8, inv_bytes),
             Claim::of("v_aux", &data.v_aux, aux_bytes),
         ];
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedK2v1GqaDataRaw {
             q: self.raw_range(&data.q)?,
             k_packed: self.raw_range(&data.k_packed)?,
@@ -1146,31 +1145,8 @@ impl CudaContext {
         status: DeviceRange<'_>,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
-        if !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
-            || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
-            || !(1..=MAX_GQA_GROUP).contains(&shape.gqa_group)
-            || !(1..=MAX_GQA_PAGES).contains(&shape.n_kv_head)
-            || shape.cache_rows == 0
-            || !(1..=MAX_EXACT_SPLITS).contains(&shape.n_splits)
-            || !(1..=MAX_GQA_PAGES).contains(&m_rows)
-            || !exact_tail_i32_bounds_ok(
-                p0,
-                m_rows,
-                kv_len.is_some(),
-                shape.sink_exact,
-                shape.sealed_rows,
-            )
-            || (!ring_mode && (sink_k.is_some() || sink_v.is_some()))
-            || (ring_mode
-                && shape.sink_exact > 0
-                && shape.sealed_rows > 0
-                && (sink_k.is_none() || sink_v.is_none()))
-            || (sink_k.is_some() != sink_v.is_some())
-            || !shape.scale.is_finite()
-            || shape.scale <= 0.0
-        {
-            return Err(rule("invalid derived_exact_tail_ring shape"));
-        }
+        validate_exact_tail_dims(shape, p0, m_rows, kv_len.is_some())?;
+        validate_exact_tail_sinks(shape, ring_mode, sink_k.is_some(), sink_v.is_some())?;
         let q_bytes = m_rows
             .checked_mul(shape.n_kv_head)
             .and_then(|v| v.checked_mul(shape.gqa_group))
@@ -1234,14 +1210,7 @@ impl CudaContext {
             Claim::of("out_v", &out_v, v_bytes),
             Claim::of("status", &status, 4),
         ];
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedExactTailRingDataRaw {
             q: self.raw_range(&q)?,
             k_cache: self.raw_range(&k_cache)?,
@@ -1397,14 +1366,7 @@ impl CudaContext {
             Claim::of("out", &data.out, out_bytes),
             Claim::of("status", &data.status, 4),
         ];
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedK2v1MergeCombineDataRaw {
             drv_m,
             drv_l,
@@ -1487,14 +1449,7 @@ impl CudaContext {
             Claim::of("cov_out", &cov_out, cov_bytes),
             Claim::of("status", &status, 4),
         ];
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedKvCovDataRaw {
             kv_cache: self.raw_range(&kv_cache)?,
             mu: self.raw_range(&mu)?,
@@ -1551,14 +1506,7 @@ impl CudaContext {
             Claim::of("shape_sq_out", &shape_sq_out, out_bytes),
             Claim::of("status", &status, 4),
         ];
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedVShapeDataRaw {
             v_cache: self.raw_range(&v_cache)?,
             mu: self.raw_range(&mu)?,
@@ -1640,14 +1588,7 @@ impl CudaContext {
             Claim::of("out_packed", &out_packed, out_bytes),
             Claim::of("status", &status, 4),
         ];
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedKvPackDataRaw {
             kv_cache: self.raw_range(&kv_cache)?,
             mu: self.raw_range(&mu)?,
@@ -1752,14 +1693,7 @@ impl CudaContext {
             }
             None => None,
         };
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedKvFitCovDataRaw {
             q_gram: q_gram_raw,
             mu_f64: self.raw_range(&mu_f64)?,
@@ -1862,14 +1796,7 @@ impl CudaContext {
             Claim::of("aux_out", &aux_out, aux_bytes),
             Claim::of("status", &status, 4),
         ];
-        for (wi, w) in writes.iter().enumerate() {
-            for r in &reads {
-                require_apart(w, r)?;
-            }
-            for w2 in &writes[wi + 1..] {
-                require_apart(w, w2)?;
-            }
-        }
+        require_all_apart(&writes, &reads)?;
         let raw = DerivedKvFinishTableDataRaw {
             mu: self.raw_range(&mu)?,
             inv: self.raw_range(&inv)?,
