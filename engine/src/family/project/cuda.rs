@@ -345,6 +345,38 @@ impl CudaWeights {
         self.map_raw_f32(ctx, name, |_i, v| Ok(v * scale))
     }
 
+    /// Appends explicitly staged [`CudaWeight::Raw`] override tensors, refusing non-raw entries
+    /// or duplicate tensor names without mutating existing weights on error.
+    #[allow(
+        dead_code,
+        reason = "adopted by Slice 4B-2B gated/sparse/PLE CUDA LoopStep serving"
+    )]
+    pub(crate) fn merge_raw(&mut self, raw: Vec<CudaWeight>) -> Result<(), EngError> {
+        let mut seen = std::collections::HashSet::with_capacity(raw.len());
+        for weight in &raw {
+            if !matches!(weight, CudaWeight::Raw { .. }) {
+                return Err(EngError::BadRequest(format!(
+                    "merge_raw expects CudaWeight::Raw for {}",
+                    weight.name()
+                )));
+            }
+            if self.index.contains_key(weight.name()) || !seen.insert(weight.name()) {
+                return Err(EngError::Checkpoint(format!(
+                    "duplicate weight {} in merge_raw",
+                    weight.name()
+                )));
+            }
+        }
+        self.weights.reserve(raw.len());
+        self.index.reserve(raw.len());
+        for weight in raw {
+            let slot = self.weights.len();
+            self.index.insert(weight.name().to_owned(), slot);
+            self.weights.push(weight);
+        }
+        Ok(())
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.weights.len()
     }

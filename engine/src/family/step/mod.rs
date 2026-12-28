@@ -167,6 +167,11 @@ pub(crate) mod experts;
     )
 )]
 pub(crate) mod ffn;
+#[allow(
+    dead_code,
+    reason = "shared gated/sparse/PLE CUDA raw staging and selection helpers; adopted by Slice 4B-2B serving"
+)]
+pub(crate) mod gated_cuda_load;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
