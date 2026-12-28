@@ -133,9 +133,7 @@ impl MuseGlimmerGgufSpec {
         header: &GgufHeader,
         read_array: &mut impl FnMut(&ArrayMeta, &mut [u8]) -> Result<(), EngError>,
     ) -> Result<Self, EngError> {
-        if header.meta("general.architecture") != Some(&MetaValue::String(ARCH.to_owned())) {
-            return Err(reject("general.architecture is not muse-glimmer"));
-        }
+        crate::family::gguf_model::expect_architecture(header, ARCH, reject)?;
         if matches!(
             header.meta(&format!("{ARCH}.rope.scaling.type")),
             Some(MetaValue::String(kind)) if !kind.eq_ignore_ascii_case("none")
@@ -727,6 +725,41 @@ mod tests {
                 "expected {missing} in error: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_wrong_and_missing_architecture() {
+        fn header_with_arch(arch: Option<&str>) -> Vec<u8> {
+            let mut data = Vec::new();
+            data.extend_from_slice(b"GGUF");
+            data.extend_from_slice(&3u32.to_le_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
+            let kv_count = u64::from(arch.is_some());
+            data.extend_from_slice(&kv_count.to_le_bytes());
+            if let Some(arch) = arch {
+                write_kv_str(&mut data, "general.architecture", arch);
+            }
+            while !data.len().is_multiple_of(32) {
+                data.push(0);
+            }
+            data
+        }
+
+        let wrong = header_with_arch(Some("other"));
+        let err = parse(&wrong).expect_err("wrong architecture must fail");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("general.architecture") && msg.contains("other"),
+            "unexpected wrong-architecture error: {msg}"
+        );
+
+        let missing = header_with_arch(None);
+        let err = parse(&missing).expect_err("missing architecture must fail");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("general.architecture") && msg.contains("missing"),
+            "unexpected missing-architecture error: {msg}"
+        );
     }
 
     #[test]
