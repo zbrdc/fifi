@@ -231,9 +231,8 @@ mod tests {
         runner.feed_tokens(&prompt[..last], 0).expect("feed");
         let mut sampler = Sampler::new(params, seed);
         let mut pending = prompt[last];
-        let mut pos = last;
         let mut out = Vec::with_capacity(steps);
-        for _ in 0..steps {
+        for pos in (last..).take(steps) {
             let next = if params.is_greedy() {
                 runner.decode_greedy(pending, pos).expect("decode").0
             } else {
@@ -242,7 +241,6 @@ mod tests {
             };
             out.push(next);
             pending = next;
-            pos += 1;
         }
         out
     }
