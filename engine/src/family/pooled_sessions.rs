@@ -13568,7 +13568,10 @@ mod tests {
 
     #[test]
     fn pooled_sessions_adopts_initial_device_backing_without_double_counting_or_cow_blowup() {
-        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+        use crate::family::mem::HostFacts;
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ProductionLedgerTopology, ResourceCategory, ResourceLedger,
+        };
 
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
@@ -13598,12 +13601,28 @@ mod tests {
         assert_eq!(kv.logical_bytes, 0);
         // 2 parts active on startup (`idle` + `slot0`), each 64 MiB fixed recurrent.
         assert_eq!(rec.backed_bytes, 2 * 64 * MIB);
-        assert!(
-            dev.committed_physical_bytes() <= cap,
-            "adopted startup backing must conserve domain capacity: {dev:?}"
-        );
-        // Reclassifying 64 MiB from snapshot_unattributed_external left external strictly below initial 10 GiB.
-        assert_eq!(dev.external_usage_bytes, 10 * GIB - 64 * MIB);
+        match dom {
+            PhysicalMemoryDomain::DiscreteDevice => {
+                assert!(
+                    dev.committed_physical_bytes() <= cap,
+                    "adopted startup backing must conserve domain capacity: {dev:?}"
+                );
+                // Reclassifying 64 MiB from snapshot_unattributed_external left external strictly below initial 10 GiB.
+                assert_eq!(dev.external_usage_bytes, 10 * GIB - 64 * MIB);
+            }
+            PhysicalMemoryDomain::UnifiedMemory => {
+                assert!(
+                    dev.committed_physical_bytes() <= snap.topology.total_physical_capacity_bytes(),
+                    "adopted startup backing must conserve unified physical capacity: {dev:?}"
+                );
+                assert!(
+                    snap.topology.accelerator_budget_bytes() <= cap,
+                    "unified working-set ceiling must honor reported accelerator budget: {:?}",
+                    snap.topology
+                );
+            }
+            _ => unreachable!("unexpected canonical device domain: {dom:?}"),
+        }
 
         // 2. When `DeviceStepper` shares an existing ledger into `PooledSessions`, initial adoption
         //    happens once without double-counting across the wrapper boundary.
@@ -13612,14 +13631,12 @@ mod tests {
         fake_dev.free_bytes = Some(12 * GIB);
         fake_dev.per_session_fixed_bytes = 16 * MIB;
         fake_dev.per_cell_bytes = 4 * 1024;
-        let existing_ledger = Arc::new(
-            crate::family::mem::resource_ledger::ResourceLedger::discrete_with_device_snapshot(
-                cap,
-                12 * GIB,
-                0,
-                64 * GIB,
-            ),
-        );
+        let existing_ledger = Arc::new(ResourceLedger::discrete_with_device_snapshot(
+            cap,
+            12 * GIB,
+            0,
+            64 * GIB,
+        ));
         fake_dev.adopt_initial_ledger(&existing_ledger);
         PartHost::bind_resource_ledger(&mut fake_dev, &existing_ledger);
         let adopt_before = fake_dev.adopt_calls.get();
@@ -13651,6 +13668,66 @@ mod tests {
                 .external_usage_bytes,
             ext_after_adopt
         );
+
+        // 3. Deterministic unified-memory shared ledger (runs on both discrete and unified hosts):
+        //    adopting 64 MiB reclassifies out of external_usage without double-counting.
+        let u_facts = HostFacts::from_unified(36 * GIB).with_process_resident(2 * GIB);
+        let u_ledger = Arc::new(ResourceLedger::from_production_topology(
+            ProductionLedgerTopology::Unified {
+                facts: &u_facts,
+                dynamic_available_bytes: Some(24 * GIB),
+                working_set_ceiling_bytes: Some(cap),
+                accelerator_static_reserve_bytes: 0,
+            },
+        ));
+        let u_before = u_ledger
+            .snapshot()
+            .domain(PhysicalMemoryDomain::UnifiedMemory);
+        assert_eq!(u_before.external_usage_bytes, 10 * GIB);
+        let base_committed = u_before.committed_physical_bytes();
+
+        let mut fake_u = Fake::new(false);
+        fake_u.total_bytes = Some(cap);
+        fake_u.free_bytes = Some(14 * GIB);
+        fake_u.per_session_fixed_bytes = 64 * MIB;
+        fake_u.per_cell_bytes = 0;
+        fake_u.adopt_initial_ledger(&u_ledger);
+        PartHost::bind_resource_ledger(&mut fake_u, &u_ledger);
+        let u_after = u_ledger
+            .snapshot()
+            .domain(PhysicalMemoryDomain::UnifiedMemory);
+        assert_eq!(u_after.external_usage_bytes, 10 * GIB - 64 * MIB);
+        assert_eq!(
+            u_after.committed_physical_bytes(),
+            base_committed,
+            "unified adopt_initial_ledger must not double-count shared physical RAM"
+        );
+
+        let (mut engine3, s_unified) =
+            PooledSessions::new(fake_u, DecodeSession::default(), 4, false)
+                .expect("unified shared ledger");
+        assert!(Arc::ptr_eq(&engine3.ledger, &u_ledger));
+        assert_eq!(engine3.step.adopt_calls.get(), 1);
+        let u_snap = engine3.ledger.snapshot();
+        let u_kv = u_snap.category(
+            PhysicalMemoryDomain::UnifiedMemory,
+            ResourceCategory::GlobalKv,
+        );
+        let u_rec = u_snap.category(
+            PhysicalMemoryDomain::UnifiedMemory,
+            ResourceCategory::RecurrentState,
+        );
+        let u_dev = u_snap.domain(PhysicalMemoryDomain::UnifiedMemory);
+        assert_eq!(u_kv.backed_bytes, 0);
+        assert_eq!(u_rec.backed_bytes, 2 * 64 * MIB);
+        assert_eq!(u_dev.external_usage_bytes, 10 * GIB - 64 * MIB);
+        assert!(
+            u_dev.committed_physical_bytes() <= 36 * GIB,
+            "unified pooled startup backing must stay within physical capacity: {u_dev:?}"
+        );
+
+        drop(s_unified);
+        engine3.reclaim();
         drop(s_shared);
         drop(s0);
         engine.reclaim();
