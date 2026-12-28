@@ -9332,7 +9332,7 @@ pub(crate) fn dormant_startup_gpu_reserve_plan_with_cfg(
 }
 
 /// Computes the startup GPU reserve plan when bounded hot-pool dormant recall is armed so weight
-/// loaders (`step/loop_step/serve.rs`) and server admission (`server/admission.rs`) reserve the actual
+/// loaders (`step/loop_step/serve.rs`) and runtime admission (`family/admission.rs`) reserve the actual
 /// physical hot-pool + staging footprint rather than dense full-context KV bytes.
 pub(crate) fn dormant_startup_gpu_reserve_plan(
     spec: &StepPlanSpec,

@@ -16,7 +16,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::residency::PhysicalBackendDomain;
 use crate::EngError;
 use crate::family::cell_pool::INITIAL_CELLS;
 use crate::family::engine_announce::bounded_context;
@@ -72,9 +71,10 @@ use crate::weights::{
     resolve_single_or_split_gguf, resolve_single_or_split_gguf_any_type,
 };
 
-use super::config::{MINICPM5_ARCHITECTURE, RAON1_ARCHITECTURE};
-use super::fake;
-use crate::family::serve_config::EngineConfig;
+use crate::family::serve_config::{EngineConfig, FAKE_FAMILY};
+
+const MINICPM5_ARCHITECTURE: &str = crate::family::minicpm::minicpm5::ARCHITECTURE;
+const RAON1_ARCHITECTURE: &str = crate::family::raon::raon1::serve::FAMILY;
 
 const DEFAULT_HEADER_LIMIT: u64 = 100_000_000;
 const DEFAULT_TENSOR_LIMIT: u64 = 1 << 30;
@@ -106,6 +106,13 @@ const RAON_STEP_PARAMS_BYTES: u64 = 4096;
 #[cfg(not(feature = "native-cuda"))]
 const RAON_KV_BYTES_PER_POSITION: u64 = 7 * 576 * 2;
 const Q36_MAX_CONTEXT_FLOOR: u32 = INITIAL_CELLS as u32;
+
+/// Discrete or unified memory domain of a worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhysicalBackendDomain {
+    DiscreteGpu,
+    UnifiedMemory,
+}
 
 /// Target physical budget passed to loader-converged pre-spawn demand planning.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -322,14 +329,14 @@ fn read_bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, EngError> {
 /// Resolves the exact deduplicated physical checkpoint files referenced by an engine's
 /// loader without initializing a GPU context.
 pub(crate) fn resolved_checkpoint_files(engine: &EngineConfig) -> Result<Vec<PathBuf>, String> {
-    if engine.family == fake::FAMILY {
+    if engine.family == FAKE_FAMILY {
         return Ok(Vec::new());
     }
     Ok(plan_runtime_memory_demand(engine)?.referenced_files)
 }
 
 /// Refuses explicit multi-device CUDA plans at callers that can fund only a scalar device pool.
-pub(super) fn check_scalar_worker_device_set(engine: &EngineConfig) -> Result<(), String> {
+pub(crate) fn check_scalar_worker_device_set(engine: &EngineConfig) -> Result<(), String> {
     if matches!(
         engine.family.as_str(),
         qwen36::factory::FAMILY | qwen36::factory::DENSE_FAMILY
@@ -355,7 +362,7 @@ pub(crate) fn plan_runtime_memory_demand(
 }
 
 /// The admission budget a supervisor builds from its ledger's physical headroom.
-pub(super) fn admission_budget_from_ledger(
+pub(crate) fn admission_budget_from_ledger(
     ledger: &ResourceLedger,
     backend: PhysicalBackendDomain,
 ) -> PhysicalAdmissionBudget {
@@ -385,7 +392,7 @@ pub(crate) fn plan_runtime_memory_demand_for_budget(
     budget: PhysicalAdmissionBudget,
 ) -> Result<RuntimeMemoryDemand, String> {
     match engine.family.as_str() {
-        f if f == fake::FAMILY => Ok(RuntimeMemoryDemand {
+        f if f == FAKE_FAMILY => Ok(RuntimeMemoryDemand {
             family: engine.family.clone(),
             referenced_files: Vec::new(),
             unique_file_bytes: 0,

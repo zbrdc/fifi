@@ -425,7 +425,7 @@ fn all_registered_families_have_admission_planners() {
             kv_cache: None,
             slo: None,
         };
-        if let Err(err) = super::admission::plan_runtime_memory_demand(&engine) {
+        if let Err(err) = crate::family::admission::plan_runtime_memory_demand(&engine) {
             assert!(
                 !err.contains("unrecognized family"),
                 "family {} fell through admission dispatch: {err}",

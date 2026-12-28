@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use super::admission::RuntimeMemoryDemand;
 use super::config::{Config, ResidencyOptions, StartupError};
 #[cfg(test)]
 use super::residency_staging::reclaim_model_file_page_cache;
@@ -31,6 +30,7 @@ use super::residency_staging::{
     probe_worker_io_and_rss, round2,
 };
 use super::supervisor::{WorkerProcess, WorkerView};
+use crate::family::admission::{self, PhysicalBackendDomain, RuntimeMemoryDemand};
 use crate::family::mem::resource_cost::MemoryHeadroomInput;
 use crate::family::mem::resource_ledger::{
     CommittedAllocation, IssueWorkerGrantInput, IssuedWorkerGrantGuard, LedgerReservation,
@@ -85,7 +85,7 @@ impl StageGuard {
 }
 
 fn stage_bytes_for_engine(engine: &EngineConfig) -> u64 {
-    if let Ok(paths) = super::admission::resolved_checkpoint_files(engine)
+    if let Ok(paths) = admission::resolved_checkpoint_files(engine)
         && !paths.is_empty()
         && let Ok(resolved) = crate::weights::resolve_referenced_files(&paths)
     {
@@ -605,12 +605,6 @@ impl Drop for OwnedTempCoordDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PhysicalBackendDomain {
-    DiscreteGpu,
-    UnifiedMemory,
 }
 
 pub(crate) struct ResidencyManager {
@@ -1848,7 +1842,7 @@ impl ResidencyManager {
             return Err(format!("unknown managed engine {target_id}"));
         };
         // Even an exclusive slot without a HostLedger is a scalar launcher.
-        super::admission::check_scalar_worker_device_set(&target_engine)?;
+        admission::check_scalar_worker_device_set(&target_engine)?;
         inner.switching_target = Some(target_id.to_string());
         let mut dead_victims = Vec::new();
         for slot in &mut inner.slots {
@@ -2178,16 +2172,14 @@ impl ResidencyManager {
 
     fn plan_memory_demand_preserving_topology(
         engine: &EngineConfig,
-        budget: super::admission::PhysicalAdmissionBudget,
+        budget: admission::PhysicalAdmissionBudget,
     ) -> Option<(u64, u64)> {
-        let unconstrained = super::admission::PhysicalAdmissionBudget {
+        let unconstrained = admission::PhysicalAdmissionBudget {
             topology: budget.topology,
             ..Default::default()
         };
-        super::admission::plan_runtime_memory_demand_for_budget(engine, budget)
-            .or_else(|_| {
-                super::admission::plan_runtime_memory_demand_for_budget(engine, unconstrained)
-            })
+        admission::plan_runtime_memory_demand_for_budget(engine, budget)
+            .or_else(|_| admission::plan_runtime_memory_demand_for_budget(engine, unconstrained))
             .ok()
             .map(|d| (d.total_device_bytes(), d.total_host_bytes()))
     }
@@ -2205,7 +2197,7 @@ impl ResidencyManager {
                     .saturating_sub(r.used_mib)
                     .saturating_mul(MIB_BYTES)
             });
-            let budget = super::admission::PhysicalAdmissionBudget {
+            let budget = admission::PhysicalAdmissionBudget {
                 free_device_bytes,
                 outstanding_device_reservations_bytes: 0,
                 host_available_bytes: host_avail_bytes,
@@ -3567,16 +3559,16 @@ fn check_co_resident_physical_admission_with_budget(
     };
     let effective_free_mib = effective_free_bytes / MIB_BYTES;
     let effective_budget_mib = effective_free_bytes / MIB_BYTES;
-    let budget = super::admission::PhysicalAdmissionBudget {
+    let budget = admission::PhysicalAdmissionBudget {
         free_device_bytes: Some(effective_free_bytes.saturating_add(outstanding_device_bytes)),
         outstanding_device_reservations_bytes: outstanding_device_bytes,
         host_available_bytes: host_avail_mib.map(|m| m.saturating_mul(MIB_BYTES)),
         topology: crate::family::step::expert_placement::PlacementTopology::Discrete,
     };
-    let demand = match super::admission::plan_runtime_memory_demand_for_budget(engine, budget) {
+    let demand = match admission::plan_runtime_memory_demand_for_budget(engine, budget) {
         Ok(demand) => demand,
         Err(budget_err) => {
-            if let Ok(baseline) = super::admission::plan_runtime_memory_demand(engine) {
+            if let Ok(baseline) = admission::plan_runtime_memory_demand(engine) {
                 let req = baseline.required_mib();
                 if effective_free_mib < req {
                     return Err(format!(

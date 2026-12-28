@@ -30,11 +30,10 @@ use serde_json::Value;
 
 use super::config::Config;
 use super::model_serve::config_json;
-use super::residency::{
-    PhysicalBackendDomain, ResidencyRefusal, probe_gpu_device_key, probe_gpu_vram_mib,
-};
+use super::residency::{ResidencyRefusal, probe_gpu_device_key, probe_gpu_vram_mib};
 use super::residency_staging::is_integrated_uma_host;
 use super::state::AppState;
+use crate::family::admission::{self, PhysicalBackendDomain};
 use crate::family::mem::resource_ledger::{
     IssuedWorkerGrantGuard, ResourceCategory, ResourceLedger, ResourceOwnerKind,
 };
@@ -582,17 +581,15 @@ impl WorkerSupervisor {
         config
             .engines
             .iter()
-            .try_for_each(super::admission::check_scalar_worker_device_set)?;
+            .try_for_each(admission::check_scalar_worker_device_set)?;
         self.reap_dead_worker_grants();
         let mut grants = Vec::new();
         if let Some((ledger, backend)) = self.resolve_ledger()?
             && ledger.has_cross_process_ledger()
         {
-            let budget = super::admission::admission_budget_from_ledger(&ledger, backend);
-            let demand = super::admission::plan_runtime_memory_demand_for_budget(
-                &config.engines[0],
-                budget,
-            )?;
+            let budget = admission::admission_budget_from_ledger(&ledger, backend);
+            let demand =
+                admission::plan_runtime_memory_demand_for_budget(&config.engines[0], budget)?;
             let dev_domain = ledger.canonical_device_domain();
             let host_domain = ledger.canonical_host_domain();
             let mut requests = Vec::new();

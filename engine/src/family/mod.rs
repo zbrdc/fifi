@@ -1,3 +1,4 @@
+pub(crate) mod admission;
 pub(crate) mod admission_sketch;
 pub(crate) mod card_fit;
 pub(crate) mod cell_pool;
