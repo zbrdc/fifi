@@ -7422,6 +7422,23 @@ static NEXT_STORE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 pub(crate) type LoadedBlock = (BlockTier, VerifiedBlockBytes, u64);
 pub(crate) type AnchorRestorePlan = (usize, SemanticGdnAnchor, Vec<LoadedBlock>);
 
+enum WaveExportOutcome {
+    Done {
+        tx: SaveTransaction,
+        reused: u64,
+        reused_cids: Vec<ChunkId>,
+        written: u64,
+        deferred_owner: Option<u64>,
+    },
+    Cancelled,
+    RetryAfterEvict,
+}
+
+enum RunInsertOutcome {
+    Inserted(u64),
+    Failed(EngError),
+}
+
 impl SessionParkStore {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_host(
@@ -8872,29 +8889,13 @@ impl SessionParkStore {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn save_mixed_anchor_with_runs_hint(
-        &mut self,
-        key: &[u32],
+    fn resolve_save_export_plan(
+        &self,
         kind: AnchorKind,
-        cancel: &AtomicBool,
         hint: SaveHint,
-        max_run_blocks: usize,
-        mut read_block_run: impl FnMut(usize, usize, usize) -> Result<Option<Vec<Vec<u8>>>, EngError>,
-        mut read_tail_local_and_recurrent: impl FnMut() -> Result<
-            Option<(Vec<Vec<u8>>, Vec<Vec<u8>>, GdnSnapshot)>,
-            EngError,
-        >,
-    ) -> Result<bool, EngError> {
-        if !self.config.accepts_anchor_kind(kind) || key.len() < 2 || cancel.load(Ordering::SeqCst)
-        {
-            return Ok(false);
-        }
-        let fed = key.len() - 1;
-        let full_blocks = fed / self.config.block_tokens;
-        let tail_rows = fed % self.config.block_tokens;
-        let global_slots = self.global_slot_indices.len();
-
+        key: &[u32],
+        full_blocks: usize,
+    ) -> Result<(SaveHint, usize, Vec<ChunkId>), EngError> {
         // Shared Root and Fork anchors, as well as R4 physical parking when mid-prompt semantic
         // anchors are unarmed, always export missing blocks immediately so complete recurrent and
         // attention state is preserved without deferred partial-block state.
@@ -8911,6 +8912,7 @@ impl SessionParkStore {
             SaveHint::MaterializeBlocksOnly { max_blocks, .. } => max_blocks.min(full_blocks),
             SaveHint::Full | SaveHint::DeferBlocks { .. } => full_blocks,
         };
+        let global_slots = self.global_slot_indices.len();
         let block_chunks = if global_slots > 0 && export_blocks > 0 {
             compute_block_chunks(
                 self.namespace,
@@ -8922,8 +8924,45 @@ impl SessionParkStore {
         } else {
             Vec::new()
         };
+        Ok((effective_hint, export_blocks, block_chunks))
+    }
 
-        let mut tx = self.begin_tx();
+    #[allow(clippy::too_many_arguments)]
+    fn insert_exported_block_run(
+        &mut self,
+        block_chunks: &[ChunkId],
+        global_slots: usize,
+        global_ord: usize,
+        run_start: usize,
+        payloads: Vec<Vec<u8>>,
+        tx: &mut SaveTransaction,
+    ) -> RunInsertOutcome {
+        let mut written = 0u64;
+        for (offset, bytes) in payloads.into_iter().enumerate() {
+            let blk_cid = block_chunks[(run_start + offset) * global_slots + global_ord];
+            if let Err(err) = self.insert_ram_block_in_tx(tx, blk_cid, bytes) {
+                return RunInsertOutcome::Failed(err);
+            }
+            self.temp_pin(tx, blk_cid);
+            written += 1;
+        }
+        RunInsertOutcome::Inserted(written)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export_anchor_block_waves(
+        &mut self,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+        effective_hint: SaveHint,
+        export_blocks: usize,
+        block_chunks: &[ChunkId],
+        max_run_blocks: usize,
+        mut tx: SaveTransaction,
+        read_block_run: &mut impl FnMut(usize, usize, usize) -> Result<Option<Vec<Vec<u8>>>, EngError>,
+    ) -> Result<WaveExportOutcome, EngError> {
+        let global_slots = self.global_slot_indices.len();
         let mut reused = 0u64;
         let mut reused_cids: Vec<ChunkId> = Vec::new();
         let mut written = 0u64;
@@ -8939,7 +8978,7 @@ impl SessionParkStore {
                 while b < wave_end {
                     if cancel.load(Ordering::SeqCst) {
                         self.rollback_save(tx);
-                        return Ok(false);
+                        return Ok(WaveExportOutcome::Cancelled);
                     }
                     let cid = block_chunks[b * global_slots + global_ord];
                     if self.has_block(&cid) {
@@ -8974,17 +9013,23 @@ impl SessionParkStore {
                         }
                         Ok(None) => {
                             self.rollback_save(tx);
-                            return Ok(false);
+                            return Ok(WaveExportOutcome::Cancelled);
                         }
                         Err(err) => {
                             self.rollback_save(tx);
                             return Err(err);
                         }
                     };
-                    for (offset, bytes) in payloads.into_iter().enumerate() {
-                        let blk_cid =
-                            block_chunks[(run_start + offset) * global_slots + global_ord];
-                        if let Err(err) = self.insert_ram_block_in_tx(&mut tx, blk_cid, bytes) {
+                    match self.insert_exported_block_run(
+                        block_chunks,
+                        global_slots,
+                        global_ord,
+                        run_start,
+                        payloads,
+                        &mut tx,
+                    ) {
+                        RunInsertOutcome::Inserted(run_written) => written += run_written,
+                        RunInsertOutcome::Failed(err) => {
                             self.rollback_save(tx);
                             let inc_non_root =
                                 (!matches!(kind, AnchorKind::Root | AnchorKind::Block))
@@ -8998,44 +9043,110 @@ impl SessionParkStore {
                                 && let Some(victim) = self.pick_anchor_victim(inc_non_root)
                             {
                                 self.evict_anchor_at(victim);
-                                return self.save_mixed_anchor_with_runs_hint(
-                                    key,
-                                    kind,
-                                    cancel,
-                                    effective_hint,
-                                    max_run_blocks,
-                                    read_block_run,
-                                    read_tail_local_and_recurrent,
-                                );
+                                return Ok(WaveExportOutcome::RetryAfterEvict);
                             }
                             return Err(err);
                         }
-                        self.temp_pin(&mut tx, blk_cid);
-                        written += 1;
                     }
                     b = run_end;
                 }
             }
             wave_start = wave_end;
         }
+        Ok(WaveExportOutcome::Done {
+            tx,
+            reused,
+            reused_cids,
+            written,
+            deferred_owner,
+        })
+    }
+
+    fn finish_materialize_blocks_only(
+        &mut self,
+        slot_id: u64,
+        tx: SaveTransaction,
+        reused: u64,
+        written: u64,
+    ) {
+        for anchor in &mut self.anchors {
+            if anchor.vram_owner_slot == Some(slot_id)
+                && anchor
+                    .block_chunks
+                    .iter()
+                    .all(|cid| self.block_tier.contains_key(cid))
+            {
+                anchor.vram_owner_slot = None;
+                self.anchor_meta_dirty.store(true, Ordering::Relaxed);
+            }
+        }
+        self.release_anchor_chunks(&tx.temp_pinned);
+        self.telemetry.record_dedup_reused(reused);
+        self.telemetry.record_block_writes(written);
+        self.sync_tier_gauges();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_mixed_anchor_with_runs_hint(
+        &mut self,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+        hint: SaveHint,
+        max_run_blocks: usize,
+        mut read_block_run: impl FnMut(usize, usize, usize) -> Result<Option<Vec<Vec<u8>>>, EngError>,
+        mut read_tail_local_and_recurrent: impl FnMut() -> Result<
+            Option<(Vec<Vec<u8>>, Vec<Vec<u8>>, GdnSnapshot)>,
+            EngError,
+        >,
+    ) -> Result<bool, EngError> {
+        if !self.config.accepts_anchor_kind(kind) || key.len() < 2 || cancel.load(Ordering::SeqCst)
+        {
+            return Ok(false);
+        }
+        let fed = key.len() - 1;
+        let full_blocks = fed / self.config.block_tokens;
+        let tail_rows = fed % self.config.block_tokens;
+        let (effective_hint, export_blocks, block_chunks) =
+            self.resolve_save_export_plan(kind, hint, key, full_blocks)?;
+
+        let tx = self.begin_tx();
+        let (mut tx, reused, reused_cids, written, deferred_owner) = match self
+            .export_anchor_block_waves(
+                key,
+                kind,
+                cancel,
+                effective_hint,
+                export_blocks,
+                &block_chunks,
+                max_run_blocks,
+                tx,
+                &mut read_block_run,
+            )? {
+            WaveExportOutcome::Done {
+                tx,
+                reused,
+                reused_cids,
+                written,
+                deferred_owner,
+            } => (tx, reused, reused_cids, written, deferred_owner),
+            WaveExportOutcome::Cancelled => return Ok(false),
+            WaveExportOutcome::RetryAfterEvict => {
+                return self.save_mixed_anchor_with_runs_hint(
+                    key,
+                    kind,
+                    cancel,
+                    effective_hint,
+                    max_run_blocks,
+                    read_block_run,
+                    read_tail_local_and_recurrent,
+                );
+            }
+        };
 
         self.touch_blocks_batch_logged(&reused_cids, Some(&mut tx));
         if let SaveHint::MaterializeBlocksOnly { slot_id, .. } = effective_hint {
-            for anchor in &mut self.anchors {
-                if anchor.vram_owner_slot == Some(slot_id)
-                    && anchor
-                        .block_chunks
-                        .iter()
-                        .all(|cid| self.block_tier.contains_key(cid))
-                {
-                    anchor.vram_owner_slot = None;
-                    self.anchor_meta_dirty.store(true, Ordering::Relaxed);
-                }
-            }
-            self.release_anchor_chunks(&tx.temp_pinned);
-            self.telemetry.record_dedup_reused(reused);
-            self.telemetry.record_block_writes(written);
-            self.sync_tier_gauges();
+            self.finish_materialize_blocks_only(slot_id, tx, reused, written);
             return Ok(true);
         }
 
