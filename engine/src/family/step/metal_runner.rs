@@ -3486,6 +3486,12 @@ impl MetalStepRunner {
         use crate::family::speculate::taps::FINAL_NORM_TAP_SENTINEL;
         use crate::family::step::walk::Visits as _;
 
+        if self.streams != 1 || self.ngram.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: embed/tapped Metal runs do not support streams={} or n-gram PLE",
+                self.family, self.streams
+            )));
+        }
         if n == 0 || n > self.max_chunk || embed_rows.len() != n * self.hidden {
             return Err(EngError::BadRequest(format!(
                 "{}: invalid embed chunk n={n} max_chunk={} elems={} hidden={}",
