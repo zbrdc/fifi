@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use crate::weights::{GgufHeader, MetaValue};
+use crate::{EngError, family::gguf_model::read_architecture, weights::GgufHeader};
 
 const MAINLINE: &str = "inkling2_loop";
 
@@ -17,9 +17,9 @@ pub(crate) enum Layout {
 
 impl Layout {
     pub(crate) fn from_header(header: &GgufHeader) -> Option<Self> {
-        match header.meta("general.architecture") {
-            Some(MetaValue::String(arch)) if arch == MAINLINE => Some(Self::Mainline),
-            Some(MetaValue::String(arch)) if arch == "inkling2" => Some(Self::Fork),
+        match read_architecture(header, EngError::Checkpoint).ok()? {
+            MAINLINE => Some(Self::Mainline),
+            "inkling2" => Some(Self::Fork),
             _ => None,
         }
     }

@@ -25,9 +25,7 @@ pub(crate) fn routed_experts_with_override(
 ) -> Result<Model, EngError> {
     let arch = ROUTED_EXPERTS;
     let reject = |what: String| EngError::Checkpoint(format!("{arch}: {what}"));
-    if header.meta("general.architecture") != Some(&MetaValue::String(arch.to_owned())) {
-        return Err(reject("general.architecture is another model's".to_owned()));
-    }
+    crate::family::gguf_model::expect_architecture(header, arch, reject)?;
     let count = |key: &str| header.meta_arch_nonzero_usize(arch, key);
     let real = |key: &str| header.meta_arch_positive_f32(arch, key);
     let (value_heads, inner) = (count("ssm.time_step_rank")?, count("ssm.inner_size")?);

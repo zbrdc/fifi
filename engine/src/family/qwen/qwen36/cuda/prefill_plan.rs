@@ -637,7 +637,7 @@ mod card_tests {
         use crate::family::qwen::qwen36::settings::{
             CudaFitAsk, KvDtype, choose_cuda_fit, cuda_kv_per_position,
         };
-        use crate::weights::{GgufHeader, MetaValue};
+        use crate::weights::GgufHeader;
         use std::{fs::File, io::BufReader, io::Read, path::PathBuf};
         let inv = Inventory::for_spec(&QWEN3_6_35B_A3B).expect("inventory");
         let shape = HostShape::from_spec(
@@ -694,8 +694,8 @@ mod card_tests {
                 ) else {
                     continue;
                 };
-                if !matches!(header.meta("general.architecture"),
-                    Some(MetaValue::String(arch)) if arch == "qwen35moe")
+                if !crate::family::gguf_model::read_architecture(&header, EngError::Checkpoint)
+                    .is_ok_and(|arch| arch == "qwen35moe")
                 {
                     continue;
                 }
