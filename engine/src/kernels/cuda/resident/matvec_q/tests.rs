@@ -3402,11 +3402,13 @@ fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
     }
 }
 
-/// The Q4_K kernel uses 8-byte `uint2` weight loads when `w` is 8-byte aligned (`Wide = true`)
-/// and falls back to 2-byte-aligned `u16`-assembled loads otherwise (`Wide = false`). Offsetting
-/// `w` by 4 bytes passes `plan_matvec`'s 4-byte alignment gate while clearing 8-byte alignment;
-/// both paths must agree bit-for-bit across all `WarpsPerRow` values (1, 2, 4) and both
-/// `RowsPerWarp` modes (1 and 2, including odd row counts).
+/// The Q4_K kernel enables `FastAligned` (`uint4` headers, `uint2` codes, `int2` `act1` loads)
+/// when `w` is 16-byte aligned and `x_q8` is 8-byte aligned with an 8-byte-aligned row stride.
+/// Offsetting `w` by 4 bytes (2-byte path), `w` by 8 bytes (8-byte aligned, under 16 bytes), or
+/// `x_q8` by 4 bytes (4-byte aligned, under 8 bytes) passes `plan_matvec`'s 4-byte alignment gate
+/// and forces the `FastAligned = false` fallback. All fallback cases must match the aligned
+/// launch bit-for-bit across `WarpsPerRow` values (1, 2, 4) and both `RowsPerWarp` modes (1 and 2,
+/// including odd row counts).
 #[test]
 fn matvec_q4k_unaligned_weights_match_aligned_bit_for_bit() {
     if !testkit::device_present("matvec_q4k_unaligned_weights_match_aligned_bit_for_bit") {
@@ -3427,19 +3429,25 @@ fn matvec_q4k_unaligned_weights_match_aligned_bit_for_bit() {
                 rig(&ctx, &stream, QuantType::Q4K, k, rows, ncols, seed);
             let w_bytes_len = QuantType::Q4K.weight_bytes(rows, k).expect("size");
             let w_host = testkit::read_bytes(&ctx, &w_aligned, w_bytes_len);
-            let mut padded = vec![0x5Au8; w_bytes_len + 4];
-            padded[4..].copy_from_slice(&w_host);
-            let w_unaligned = testkit::upload_bytes(&ctx, &padded);
             let x_bytes = row_bytes * ncols;
+            let x_host = testkit::read_bytes(&ctx, &x_q8, x_bytes);
+            let mut padded_w4 = vec![0x5Au8; w_bytes_len + 4];
+            padded_w4[4..].copy_from_slice(&w_host);
+            let w_off4 = testkit::upload_bytes(&ctx, &padded_w4);
+            let mut padded_w8 = vec![0x5Au8; w_bytes_len + 8];
+            padded_w8[8..].copy_from_slice(&w_host);
+            let w_off8 = testkit::upload_bytes(&ctx, &padded_w8);
+            let mut padded_x4 = vec![0x5Au8; x_bytes + 4];
+            padded_x4[4..].copy_from_slice(&x_host);
+            let x_off4 = testkit::upload_bytes(&ctx, &padded_x4);
             let y_bytes = rows * ncols * 4;
             let y_aligned = testkit::upload_filled(&ctx, 0xAA, y_bytes);
-            let y_unaligned = testkit::upload_filled(&ctx, 0xAA, y_bytes);
             ctx.matvec_q_invariant(
                 &stream,
                 MatvecCall {
                     ty: QuantType::Q4K,
                     w: w_aligned.range(0, w_bytes_len).expect("w aligned"),
-                    x_q8: x_q8.range(0, x_bytes).expect("x"),
+                    x_q8: x_q8.range(0, x_bytes).expect("x aligned"),
                     y: y_aligned.range(0, y_bytes).expect("y aligned"),
                     k,
                     rows,
@@ -3447,26 +3455,34 @@ fn matvec_q4k_unaligned_weights_match_aligned_bit_for_bit() {
                 },
             )
             .expect("aligned q4k");
-            ctx.matvec_q_invariant(
-                &stream,
-                MatvecCall {
-                    ty: QuantType::Q4K,
-                    w: w_unaligned.range(4, w_bytes_len).expect("w unaligned"),
-                    x_q8: x_q8.range(0, x_bytes).expect("x"),
-                    y: y_unaligned.range(0, y_bytes).expect("y unaligned"),
-                    k,
-                    rows,
-                    ncols,
-                },
-            )
-            .expect("unaligned q4k");
-            stream.synchronize().expect("drain");
+            stream.synchronize().expect("drain aligned");
             let got_aligned = testkit::read_bytes(&ctx, &y_aligned, y_bytes);
-            let got_unaligned = testkit::read_bytes(&ctx, &y_unaligned, y_bytes);
-            assert_eq!(
-                got_unaligned, got_aligned,
-                "Q4K Wide=false diverged from Wide=true at k {k} rows {rows} ncols {ncols}"
-            );
+            for (label, w_buf, w_off, x_buf, x_off) in [
+                ("w+4", &w_off4, 4usize, &x_q8, 0usize),
+                ("w+8", &w_off8, 8usize, &x_q8, 0usize),
+                ("x+4", &w_aligned, 0usize, &x_off4, 4usize),
+            ] {
+                let y_unaligned = testkit::upload_filled(&ctx, 0xAA, y_bytes);
+                ctx.matvec_q_invariant(
+                    &stream,
+                    MatvecCall {
+                        ty: QuantType::Q4K,
+                        w: w_buf.range(w_off, w_bytes_len).expect("w fallback"),
+                        x_q8: x_buf.range(x_off, x_bytes).expect("x fallback"),
+                        y: y_unaligned.range(0, y_bytes).expect("y fallback"),
+                        k,
+                        rows,
+                        ncols,
+                    },
+                )
+                .expect("fallback q4k");
+                stream.synchronize().expect("drain fallback");
+                let got_unaligned = testkit::read_bytes(&ctx, &y_unaligned, y_bytes);
+                assert_eq!(
+                    got_unaligned, got_aligned,
+                    "Q4K FastAligned=false ({label}) diverged from FastAligned=true at k {k} rows {rows} ncols {ncols}"
+                );
+            }
         }
     }
 }
