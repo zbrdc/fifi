@@ -213,15 +213,25 @@ fn inventory_mmproj_tensors(
             )
         {
             patch_embed_name = Some(name.to_owned());
-        } else if name.starts_with("v.position_embd.") {
+            continue;
+        }
+        if name.starts_with("v.position_embd.") {
             has_position_embed = true;
-        } else if name.starts_with("v.pre_ln.") {
+            continue;
+        }
+        if name.starts_with("v.pre_ln.") {
             has_pre_ln = true;
-        } else if name.starts_with("v.post_ln.") {
+            continue;
+        }
+        if name.starts_with("v.post_ln.") {
             has_post_ln = true;
-        } else if name.starts_with("mm.") {
+            continue;
+        }
+        if name.starts_with("mm.") {
             projector_tensors = projector_tensors.saturating_add(1);
-        } else if let Some(idx) = parse_block_index(name) {
+            continue;
+        }
+        if let Some(idx) = parse_block_index(name) {
             let Some(slot) = seen_blocks.get_mut(idx) else {
                 return Err(EngError::Checkpoint(format!(
                     "clip: block tensor {name} index {idx} exceeds block_count {block_count}"
