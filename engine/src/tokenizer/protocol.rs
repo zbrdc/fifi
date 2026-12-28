@@ -772,7 +772,7 @@ impl ChatProtocol {
             Some(gen_tail) => gen_tail,
             None => trailing_generation_segment(full),
         };
-        if tail.ends_with(open_suffix) {
+        if ends_with_open_suffix(tail, open_suffix) {
             Start::Reasoning
         } else {
             Start::Content
@@ -988,7 +988,8 @@ impl ChatProtocol {
         if let Some(open_suffix) = self.framing.open_suffix()
             && check.thinking_on_marker == Some(open_suffix)
         {
-            if !on.ends_with(open_suffix) || off.ends_with(open_suffix) {
+            if !ends_with_open_suffix(&on, open_suffix) || ends_with_open_suffix(&off, open_suffix)
+            {
                 return Err(EngError::Checkpoint(format!(
                     "{label} protocol chat template does not honor open suffix {open_suffix:?} under thinking toggle"
                 )));
@@ -1079,4 +1080,17 @@ fn trailing_generation_segment(full: &str) -> &str {
         Some(pos) => &full[pos..],
         None => full,
     }
+}
+
+/// Matches `open_suffix` literally. For a suffix that ends with `\n`, this also matches
+/// the suffix without its trailing `\n` characters (such as `"<think>"` for `"<think>\n"`).
+fn ends_with_open_suffix(text: &str, open_suffix: &str) -> bool {
+    if text.ends_with(open_suffix) {
+        return true;
+    }
+    if open_suffix.ends_with('\n') {
+        let trimmed = open_suffix.trim_end_matches('\n');
+        return !trimmed.is_empty() && text.ends_with(trimmed);
+    }
+    false
 }

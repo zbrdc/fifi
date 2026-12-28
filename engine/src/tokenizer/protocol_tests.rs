@@ -2427,3 +2427,146 @@ fn muse_glimmer_1_and_15_templates_map_effort_and_strength() {
         .expect("low 1.0");
     assert_ne!(r10_low, r10_default);
 }
+
+#[test]
+fn qwen_protocol_accepts_open_suffix_with_or_without_trailing_newline() {
+    let qwen_tokens = [
+        ("<think>", false),
+        ("</think>", false),
+        ("<tool_call>", false),
+        ("</tool_call>", false),
+    ];
+    let turns = [msg(Role::User, "hi")];
+
+    let no_nl_template = concat!(
+        "{% for m in messages %}",
+        "{% if m.role == 'assistant' and m.tool_calls %}<tool_call>",
+        "{% else %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endif %}",
+        "{% endfor %}",
+        "{% if add_generation_prompt %}",
+        "{% if enable_thinking is defined and enable_thinking is false %}",
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "{% else %}",
+        "{{- '<|im_start|>assistant\\n<think>' }}",
+        "{% endif %}",
+        "{% endif %}",
+    );
+    let parts = build_synthetic_parts(&qwen_tokens, no_nl_template, "<|im_end|>");
+    let bundle = TokenizerBundle::from_parts_for(parts, None, Vec::new(), QWEN_PROTOCOL)
+        .expect("template ending with <think> without trailing newline must load");
+    let rendered_on = bundle
+        .render_prompt(&turns, &[], Thinking::On)
+        .expect("render on");
+    assert!(rendered_on.ends_with("<|im_start|>assistant\n<think>"));
+    let (_, start_on) = bundle
+        .encode_prompt_with_start(&turns, &[], Thinking::On)
+        .expect("encode on");
+    assert_eq!(start_on, Start::Reasoning);
+    assert_eq!(
+        bundle.protocol().initial_start(&rendered_on, None),
+        Start::Reasoning
+    );
+    let (_, start_off) = bundle
+        .encode_prompt_with_start(&turns, &[], Thinking::Off)
+        .expect("encode off");
+    assert_eq!(start_off, Start::Content);
+
+    // Runtime parser produces identical events with or without a leading newline.
+    let parse_sample = |sample: &str| {
+        let mut parser = ToolCallParser::for_protocol(
+            Start::Reasoning,
+            ToolSchemas::default(),
+            "c_",
+            QWEN_PROTOCOL,
+        );
+        let mut events = parser.push(sample);
+        events.extend(parser.finish());
+        events
+    };
+    assert_eq!(
+        parse_sample("plan</think>answer"),
+        parse_sample("\nplan</think>answer")
+    );
+
+    // Standard <think>\n template continues to load and start in reasoning.
+    let std_parts = build_synthetic_parts(&qwen_tokens, QWEN_TEMPLATE, "<|im_end|>");
+    let std_bundle = TokenizerBundle::from_parts_for(std_parts, None, Vec::new(), QWEN_PROTOCOL)
+        .expect("standard <think>\\n template must load");
+    let (_, std_start_on) = std_bundle
+        .encode_prompt_with_start(&turns, &[], Thinking::On)
+        .expect("std encode on");
+    assert_eq!(std_start_on, Start::Reasoning);
+
+    // Protocols whose open_suffix has no trailing newline stay strict.
+    assert_eq!(
+        QWEN4_PROTOCOL.initial_start("<|im_start|>assistant\n<think>", None),
+        Start::Reasoning
+    );
+    assert_eq!(
+        QWEN4_PROTOCOL.initial_start("<|im_start|>assistant\n<think>\n", None),
+        Start::Content
+    );
+}
+
+#[test]
+fn qwen_protocol_rejects_bad_open_suffix_under_thinking_toggle() {
+    let qwen_tokens = [
+        ("<think>", false),
+        ("</think>", false),
+        ("<tool_call>", false),
+        ("</tool_call>", false),
+    ];
+    let cases = [
+        (
+            "ignores enable_thinking with <think>",
+            "{% for m in messages %}{{ m.content }}{% endfor %}<|im_start|>assistant\n<think>",
+            "identical output",
+        ),
+        (
+            "emits <think> when thinking is off",
+            concat!(
+                "{% for m in messages %}{{ m.content }}{% endfor %}",
+                "{%- if enable_thinking is defined and enable_thinking is false %}",
+                "<|im_start|>system\noff<|im_end|>\n<|im_start|>assistant\n<think>",
+                "{%- else %}",
+                "<|im_start|>assistant\n<think>",
+                "{%- endif %}",
+            ),
+            "open suffix",
+        ),
+        (
+            "emits <think>\\n when thinking is off",
+            concat!(
+                "{% for m in messages %}{{ m.content }}{% endfor %}",
+                "{%- if enable_thinking is defined and enable_thinking is false %}",
+                "<|im_start|>system\noff<|im_end|>\n<|im_start|>assistant\n<think>\n",
+                "{%- else %}",
+                "<|im_start|>assistant\n<think>\n",
+                "{%- endif %}",
+            ),
+            "open suffix",
+        ),
+        (
+            "omits <think> when thinking is on",
+            concat!(
+                "{% for m in messages %}{{ m.content }}{% endfor %}",
+                "{%- if enable_thinking is defined and enable_thinking is false %}",
+                "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                "{%- else %}",
+                "<|im_start|>assistant\n",
+                "{%- endif %}",
+            ),
+            "open suffix",
+        ),
+    ];
+    for (label, template, expected_err) in cases {
+        let parts = build_synthetic_parts(&qwen_tokens, template, "<|im_end|>");
+        let msg = expect_checkpoint_err(TokenizerBundle::from_parts_for(
+            parts,
+            None,
+            Vec::new(),
+            QWEN_PROTOCOL,
+        ));
+        assert!(msg.contains(expected_err), "{label}: {msg}");
+    }
+}
