@@ -16,6 +16,7 @@ pub mod memory;
 #[cfg(test)]
 mod property;
 pub mod sched;
+#[cfg(feature = "server")]
 pub mod server;
 pub mod storage_guard;
 pub mod tensor;

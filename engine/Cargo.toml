@@ -21,10 +21,10 @@ spellbook = "=0.4.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
 tokio = { version = "=1.53.1", default-features = false, features = ["rt-multi-thread", "net", "sync", "signal", "time", "macros"] }
-axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "json", "query"] }
-http-body-util = "=0.1.5"
-futures = { version = "=0.3.34", default-features = false, features = ["std"] }
-ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+axum = { version = "=0.8.9", optional = true, default-features = false, features = ["http1", "tokio", "json", "query"] }
+http-body-util = { version = "=0.1.5", optional = true }
+futures = { version = "=0.3.34", optional = true, default-features = false, features = ["std"] }
+ureq = { version = "=3.5.2", optional = true, default-features = false, features = ["rustls"] }
 # Opt-in structured diagnostics (`trace.rs`), off unless FIFI_TRACE says on.
 # The feature set is the smallest that formats events: no `json` layer and no
 # `env-filter`, so the line format and the level parse are the engine's own.
@@ -44,7 +44,9 @@ jsonschema = { version = "=0.52.1", default-features = false }
 cc = "=1.4.7"
 
 [features]
-default = []
+default = ["server", "eval-cli"]
+server = ["dep:axum", "dep:http-body-util", "dep:futures", "dep:ureq"]
+eval-cli = ["dep:ureq"]
 research-activation = []
 native-ane = []
 native-cuda = ["dep:libc"]
@@ -91,10 +93,12 @@ mlx-sys = { path = "vendor/mlx-sys" }
 [[bin]]
 name = "fifisrv"
 path = "src/main.rs"
+required-features = ["server"]
 
 [[bin]]
 name = "fifieval"
 path = "src/bin/fifieval.rs"
+required-features = ["eval-cli"]
 
 [lints.rust]
 unsafe_code = "deny"
