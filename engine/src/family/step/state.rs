@@ -1688,31 +1688,7 @@ impl State<DefaultBuffer> {
             &super::scratch::Zeroed(super::scratch::OnDevice(ctx)),
             layout,
         )?;
-        if self.ring.as_ref().map(|b| b.bytes()) != grown.ring.as_ref().map(|b| b.bytes())
-            || self.record.as_ref().map(|b| b.bytes()) != grown.record.as_ref().map(|b| b.bytes())
-            || self.raw_rings.as_ref().map(|b| b.bytes())
-                != grown.raw_rings.as_ref().map(|b| b.bytes())
-            || self.visit_meta.len() != grown.visit_meta.len()
-        {
-            return Err(EngError::BadRequest(
-                "step state grow: target layout does not match source state structure".into(),
-            ));
-        }
-        for (slot, (src_spec, dst_spec)) in
-            self.visit_meta.iter().zip(&grown.visit_meta).enumerate()
-        {
-            if src_spec.row_shape != dst_spec.row_shape
-                || src_spec.k_format != dst_spec.k_format
-                || src_spec.v_format != dst_spec.v_format
-                || src_spec.sliding != dst_spec.sliding
-                || src_spec.indexer != dst_spec.indexer
-                || src_spec.transform != dst_spec.transform
-            {
-                return Err(EngError::BadRequest(format!(
-                    "step state grow: attention visit {slot} geometry mismatch"
-                )));
-            }
-        }
+        self.validate_grow_layout(&grown)?;
         if let (Some(src), Some(dst)) = (&self.ring, &grown.ring) {
             ctx.copy_device(
                 stream,
@@ -1755,90 +1731,135 @@ impl State<DefaultBuffer> {
                 dst.range(0, dst.bytes())?,
             )?;
         }
+        for slot in 0..self.visit_meta.len() {
+            self.copy_grown_visit_planes(ctx, stream, &grown, slot, fed)?;
+        }
+        Ok(grown)
+    }
+
+    /// Checks that `grown` keeps the same fixed buffers and per-visit geometry as `self`.
+    #[cfg(feature = "native-cuda")]
+    fn validate_grow_layout(&self, grown: &Self) -> Result<(), EngError> {
+        if self.ring.as_ref().map(|b| b.bytes()) != grown.ring.as_ref().map(|b| b.bytes())
+            || self.record.as_ref().map(|b| b.bytes()) != grown.record.as_ref().map(|b| b.bytes())
+            || self.raw_rings.as_ref().map(|b| b.bytes())
+                != grown.raw_rings.as_ref().map(|b| b.bytes())
+            || self.visit_meta.len() != grown.visit_meta.len()
+        {
+            return Err(EngError::BadRequest(
+                "step state grow: target layout does not match source state structure".into(),
+            ));
+        }
         for (slot, (src_spec, dst_spec)) in
             self.visit_meta.iter().zip(&grown.visit_meta).enumerate()
         {
-            if src_spec.sliding.is_some() {
-                // Sliding-window ring capacity stays fixed when logical context grows.
-                ctx.copy_device(
-                    stream,
-                    self.keys[slot].range(0, self.keys[slot].bytes())?,
-                    grown.keys[slot].range(0, grown.keys[slot].bytes())?,
-                )?;
-                if let (Some(sv), Some(dv)) = (&self.values[slot], &grown.values[slot]) {
-                    ctx.copy_device(stream, sv.range(0, sv.bytes())?, dv.range(0, dv.bytes())?)?;
-                }
-                if let (Some(si), Some(di)) = (&self.index_keys[slot], &grown.index_keys[slot]) {
-                    ctx.copy_device(stream, si.range(0, si.bytes())?, di.range(0, di.bytes())?)?;
-                }
-                continue;
-            }
-            if fed > src_spec.physical_rows || fed > dst_spec.physical_rows {
+            if src_spec.row_shape != dst_spec.row_shape
+                || src_spec.k_format != dst_spec.k_format
+                || src_spec.v_format != dst_spec.v_format
+                || src_spec.sliding != dst_spec.sliding
+                || src_spec.indexer != dst_spec.indexer
+                || src_spec.transform != dst_spec.transform
+            {
                 return Err(EngError::BadRequest(format!(
-                    "step state grow: visit {slot} fed {fed} exceeds physical rows ({} -> {})",
-                    src_spec.physical_rows, dst_spec.physical_rows
+                    "step state grow: attention visit {slot} geometry mismatch"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Copies the carried planes of attention visit `slot` into `grown`.
+    #[cfg(feature = "native-cuda")]
+    fn copy_grown_visit_planes(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        grown: &Self,
+        slot: usize,
+        fed: usize,
+    ) -> Result<(), EngError> {
+        let src_spec = &self.visit_meta[slot];
+        let dst_spec = &grown.visit_meta[slot];
+        if src_spec.sliding.is_some() {
+            // Sliding-window ring capacity stays fixed when logical context grows.
+            ctx.copy_device(
+                stream,
+                self.keys[slot].range(0, self.keys[slot].bytes())?,
+                grown.keys[slot].range(0, grown.keys[slot].bytes())?,
+            )?;
+            if let (Some(sv), Some(dv)) = (&self.values[slot], &grown.values[slot]) {
+                ctx.copy_device(stream, sv.range(0, sv.bytes())?, dv.range(0, dv.bytes())?)?;
+            }
+            if let (Some(si), Some(di)) = (&self.index_keys[slot], &grown.index_keys[slot]) {
+                ctx.copy_device(stream, si.range(0, si.bytes())?, di.range(0, di.bytes())?)?;
+            }
+            return Ok(());
+        }
+        if fed > src_spec.physical_rows || fed > dst_spec.physical_rows {
+            return Err(EngError::BadRequest(format!(
+                "step state grow: visit {slot} fed {fed} exceeds physical rows ({} -> {})",
+                src_spec.physical_rows, dst_spec.physical_rows
+            )));
+        }
+        copy_plane_cuda(
+            ctx,
+            stream,
+            &self.keys[slot],
+            (
+                src_spec.physical_rows,
+                src_spec.k_hi_offset,
+                src_spec.k_scales_offset,
+                src_spec.k_sink_offset,
+            ),
+            &grown.keys[slot],
+            (
+                dst_spec.physical_rows,
+                dst_spec.k_hi_offset,
+                dst_spec.k_scales_offset,
+                dst_spec.k_sink_offset,
+            ),
+            src_spec.row_shape,
+            src_spec.k_format,
+            src_spec.transform,
+            fed,
+        )?;
+        if let (Some(sv), Some(dv), Some(vf)) =
+            (&self.values[slot], &grown.values[slot], src_spec.v_format)
+        {
             copy_plane_cuda(
                 ctx,
                 stream,
-                &self.keys[slot],
+                sv,
                 (
                     src_spec.physical_rows,
-                    src_spec.k_hi_offset,
-                    src_spec.k_scales_offset,
-                    src_spec.k_sink_offset,
+                    src_spec.v_hi_offset,
+                    src_spec.v_scales_offset,
+                    src_spec.v_sink_offset,
                 ),
-                &grown.keys[slot],
+                dv,
                 (
                     dst_spec.physical_rows,
-                    dst_spec.k_hi_offset,
-                    dst_spec.k_scales_offset,
-                    dst_spec.k_sink_offset,
+                    dst_spec.v_hi_offset,
+                    dst_spec.v_scales_offset,
+                    dst_spec.v_sink_offset,
                 ),
                 src_spec.row_shape,
-                src_spec.k_format,
+                vf,
                 src_spec.transform,
                 fed,
             )?;
-            if let (Some(sv), Some(dv), Some(vf)) =
-                (&self.values[slot], &grown.values[slot], src_spec.v_format)
-            {
-                copy_plane_cuda(
-                    ctx,
-                    stream,
-                    sv,
-                    (
-                        src_spec.physical_rows,
-                        src_spec.v_hi_offset,
-                        src_spec.v_scales_offset,
-                        src_spec.v_sink_offset,
-                    ),
-                    dv,
-                    (
-                        dst_spec.physical_rows,
-                        dst_spec.v_hi_offset,
-                        dst_spec.v_scales_offset,
-                        dst_spec.v_sink_offset,
-                    ),
-                    src_spec.row_shape,
-                    vf,
-                    src_spec.transform,
-                    fed,
-                )?;
-            }
-            // The open block's key is rewritten when the block completes, so the pooled keys of
-            // the blocks covering `0..fed` carry over whole.
-            if let (Some(si), Some(di), Some(indexer)) = (
-                &self.index_keys[slot],
-                &grown.index_keys[slot],
-                src_spec.indexer,
-            ) {
-                let bytes = indexer.index_key_bytes(fed)?;
-                ctx.copy_device(stream, si.range(0, bytes)?, di.range(0, bytes)?)?;
-            }
         }
-        Ok(grown)
+        // The open block's key is rewritten when the block completes, so the pooled keys of
+        // the blocks covering `0..fed` carry over whole.
+        if let (Some(si), Some(di), Some(indexer)) = (
+            &self.index_keys[slot],
+            &grown.index_keys[slot],
+            src_spec.indexer,
+        ) {
+            let bytes = indexer.index_key_bytes(fed)?;
+            ctx.copy_device(stream, si.range(0, bytes)?, di.range(0, bytes)?)?;
+        }
+        Ok(())
     }
 
     /// The parts of a snapshot of this state, in the order its buffer holds them (see
@@ -1921,53 +1942,23 @@ impl State<DefaultBuffer> {
             .zip(self.keys.iter().zip(&self.values))
             .enumerate()
         {
-            check_snapshot_plane_format(spec.k_format, spec.row_shape)?;
-            let k_sub = standalone_plane_subregions(
+            check_snapshot_plane_layout(
+                slot,
+                "key",
+                spec,
                 spec.k_format,
-                spec.transform,
-                spec.row_shape,
-                spec.physical_rows,
+                (spec.k_hi_offset, spec.k_scales_offset, spec.k_sink_offset),
+                k_buf,
             )?;
-            let k_size_ok = if k_buf.vmm().is_some() {
-                k_buf.bytes() >= k_sub.total_bytes
-                    && k_buf.physical_device_bytes() >= k_sub.total_bytes
-            } else {
-                k_buf.bytes() == k_sub.total_bytes
-            };
-            if spec.k_hi_offset != k_sub.hi_offset
-                || spec.k_scales_offset != k_sub.scales_offset
-                || spec.k_sink_offset != k_sub.sink_offset
-                || !k_size_ok
-            {
-                return Err(EngError::BadRequest(format!(
-                    "step state snapshot: visit {slot} key plane layout drift"
-                )));
-            }
             match (spec.v_format, v_buf) {
-                (Some(vf), Some(vb)) => {
-                    check_snapshot_plane_format(vf, spec.row_shape)?;
-                    let v_sub = standalone_plane_subregions(
-                        vf,
-                        spec.transform,
-                        spec.row_shape,
-                        spec.physical_rows,
-                    )?;
-                    let v_size_ok = if vb.vmm().is_some() {
-                        vb.bytes() >= v_sub.total_bytes
-                            && vb.physical_device_bytes() >= v_sub.total_bytes
-                    } else {
-                        vb.bytes() == v_sub.total_bytes
-                    };
-                    if spec.v_hi_offset != v_sub.hi_offset
-                        || spec.v_scales_offset != v_sub.scales_offset
-                        || spec.v_sink_offset != v_sub.sink_offset
-                        || !v_size_ok
-                    {
-                        return Err(EngError::BadRequest(format!(
-                            "step state snapshot: visit {slot} value plane layout drift"
-                        )));
-                    }
-                }
+                (Some(vf), Some(vb)) => check_snapshot_plane_layout(
+                    slot,
+                    "value",
+                    spec,
+                    vf,
+                    (spec.v_hi_offset, spec.v_scales_offset, spec.v_sink_offset),
+                    vb,
+                )?,
                 (None, None) => {}
                 _ => {
                     return Err(EngError::BadRequest(format!(
@@ -2076,92 +2067,8 @@ impl State<DefaultBuffer> {
         // Validate self buffers at `target_fed` (with rollback_slack=0 for basic buffer checks).
         self.check_snapshot(target_fed, 0)?;
 
-        for (slot, ((snap_v, &first_row), dst_spec)) in snap
-            .shape
-            .visits
-            .iter()
-            .zip(&snap.first_stored_rows)
-            .zip(&self.visit_meta)
-            .enumerate()
-        {
-            let expected_first = snap_v.stored_range(snap.fed).start;
-            if first_row != expected_first {
-                return Err(EngError::BadRequest(format!(
-                    "step state restore: visit {slot} first_stored_row {first_row} != expected {expected_first}"
-                )));
-            }
-            if snap_v.row_shape != dst_spec.row_shape {
-                return Err(EngError::BadRequest(format!(
-                    "step state restore: visit {slot} head geometry mismatch (snapshot {:?}, session {:?})",
-                    snap_v.row_shape, dst_spec.row_shape
-                )));
-            }
-            if snap_v.k_format != dst_spec.k_format || snap_v.v_format != dst_spec.v_format {
-                return Err(EngError::BadRequest(format!(
-                    "step state restore: visit {slot} KV format mismatch"
-                )));
-            }
-            if snap_v.indexer != dst_spec.indexer {
-                return Err(EngError::BadRequest(format!(
-                    "step state restore: visit {slot} indexer geometry mismatch"
-                )));
-            }
-            let snap_tx = snap.shape.effective_visit_transform(slot);
-            if snap_tx != dst_spec.transform {
-                return Err(EngError::BadRequest(format!(
-                    "step state restore: visit {slot} KV transform mismatch (snapshot={}, session={})",
-                    snap_tx.tag(),
-                    dst_spec.transform.tag(),
-                )));
-            }
-            match (snap_v.window, dst_spec.sliding) {
-                (None, None) => {
-                    if !CheckpointPlan::can_shorten_restore(
-                        first_row,
-                        snap.fed,
-                        target_fed,
-                        None,
-                        has_recurrent,
-                    ) {
-                        return Err(EngError::BadRequest(format!(
-                            "step state restore: visit {slot} cannot shorten from {} to {target_fed}",
-                            snap.fed
-                        )));
-                    }
-                }
-                (Some(win_snap), Some(sw_dst)) => {
-                    if win_snap.window != sw_dst.window {
-                        return Err(EngError::BadRequest(format!(
-                            "step state restore: visit {slot} sliding window length mismatch (snapshot {}, session {})",
-                            win_snap.window, sw_dst.window
-                        )));
-                    }
-                    let stored_len = snap.fed.saturating_sub(first_row);
-                    if target_fed == snap.fed && stored_len > sw_dst.ring_capacity {
-                        return Err(EngError::BadRequest(format!(
-                            "step state restore: visit {slot} stored window rows {stored_len} exceed destination ring capacity {}",
-                            sw_dst.ring_capacity
-                        )));
-                    }
-                    if !CheckpointPlan::can_shorten_restore(
-                        first_row,
-                        snap.fed,
-                        target_fed,
-                        Some(sw_dst.window),
-                        has_recurrent,
-                    ) {
-                        return Err(EngError::BadRequest(format!(
-                            "step state restore: visit {slot} shortened restore to {target_fed} is not covered by stored rows {first_row}..{}",
-                            snap.fed
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(EngError::BadRequest(format!(
-                        "step state restore: visit {slot} sliding vs full attention mismatch"
-                    )));
-                }
-            }
+        for (slot, dst_spec) in self.visit_meta.iter().enumerate() {
+            validate_import_visit(slot, snap, target_fed, has_recurrent, dst_spec)?;
         }
         let expected_bytes = snap.shape.bytes(snap.fed)?;
         if snap.data.len() != expected_bytes {
@@ -2337,6 +2244,129 @@ impl State<DefaultBuffer> {
             _ => Err(Self::missing("delta-rule state")),
         }
     }
+}
+
+/// Checks one KV plane buffer's format, sub-region offsets, and physical or logical byte size.
+#[cfg(feature = "native-cuda")]
+fn check_snapshot_plane_layout(
+    slot: usize,
+    label: &str,
+    spec: &VisitStateSpec,
+    format: KvFormat,
+    offsets: (usize, usize, usize),
+    buf: &DefaultBuffer,
+) -> Result<(), EngError> {
+    check_snapshot_plane_format(format, spec.row_shape)?;
+    let sub =
+        standalone_plane_subregions(format, spec.transform, spec.row_shape, spec.physical_rows)?;
+    let size_ok = if buf.vmm().is_some() {
+        buf.bytes() >= sub.total_bytes && buf.physical_device_bytes() >= sub.total_bytes
+    } else {
+        buf.bytes() == sub.total_bytes
+    };
+    let (hi_offset, scales_offset, sink_offset) = offsets;
+    if hi_offset != sub.hi_offset
+        || scales_offset != sub.scales_offset
+        || sink_offset != sub.sink_offset
+        || !size_ok
+    {
+        return Err(EngError::BadRequest(format!(
+            "step state snapshot: visit {slot} {label} plane layout drift"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks compatibility of one snapshot visit against `dst_spec` before restore.
+#[cfg(feature = "native-cuda")]
+fn validate_import_visit(
+    slot: usize,
+    snap: &StateSnapshot,
+    target_fed: usize,
+    has_recurrent: bool,
+    dst_spec: &VisitStateSpec,
+) -> Result<(), EngError> {
+    let snap_v = &snap.shape.visits[slot];
+    let first_row = snap.first_stored_rows[slot];
+    let expected_first = snap_v.stored_range(snap.fed).start;
+    if first_row != expected_first {
+        return Err(EngError::BadRequest(format!(
+            "step state restore: visit {slot} first_stored_row {first_row} != expected {expected_first}"
+        )));
+    }
+    if snap_v.row_shape != dst_spec.row_shape {
+        return Err(EngError::BadRequest(format!(
+            "step state restore: visit {slot} head geometry mismatch (snapshot {:?}, session {:?})",
+            snap_v.row_shape, dst_spec.row_shape
+        )));
+    }
+    if snap_v.k_format != dst_spec.k_format || snap_v.v_format != dst_spec.v_format {
+        return Err(EngError::BadRequest(format!(
+            "step state restore: visit {slot} KV format mismatch"
+        )));
+    }
+    if snap_v.indexer != dst_spec.indexer {
+        return Err(EngError::BadRequest(format!(
+            "step state restore: visit {slot} indexer geometry mismatch"
+        )));
+    }
+    let snap_tx = snap.shape.effective_visit_transform(slot);
+    if snap_tx != dst_spec.transform {
+        return Err(EngError::BadRequest(format!(
+            "step state restore: visit {slot} KV transform mismatch (snapshot={}, session={})",
+            snap_tx.tag(),
+            dst_spec.transform.tag(),
+        )));
+    }
+    match (snap_v.window, dst_spec.sliding) {
+        (None, None) => {
+            if !CheckpointPlan::can_shorten_restore(
+                first_row,
+                snap.fed,
+                target_fed,
+                None,
+                has_recurrent,
+            ) {
+                return Err(EngError::BadRequest(format!(
+                    "step state restore: visit {slot} cannot shorten from {} to {target_fed}",
+                    snap.fed
+                )));
+            }
+        }
+        (Some(win_snap), Some(sw_dst)) => {
+            if win_snap.window != sw_dst.window {
+                return Err(EngError::BadRequest(format!(
+                    "step state restore: visit {slot} sliding window length mismatch (snapshot {}, session {})",
+                    win_snap.window, sw_dst.window
+                )));
+            }
+            let stored_len = snap.fed.saturating_sub(first_row);
+            if target_fed == snap.fed && stored_len > sw_dst.ring_capacity {
+                return Err(EngError::BadRequest(format!(
+                    "step state restore: visit {slot} stored window rows {stored_len} exceed destination ring capacity {}",
+                    sw_dst.ring_capacity
+                )));
+            }
+            if !CheckpointPlan::can_shorten_restore(
+                first_row,
+                snap.fed,
+                target_fed,
+                Some(sw_dst.window),
+                has_recurrent,
+            ) {
+                return Err(EngError::BadRequest(format!(
+                    "step state restore: visit {slot} shortened restore to {target_fed} is not covered by stored rows {first_row}..{}",
+                    snap.fed
+                )));
+            }
+        }
+        _ => {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: visit {slot} sliding vs full attention mismatch"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Copies the first `fed` positions of one KV plane on CUDA according to its [`KvFormat`].
