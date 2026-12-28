@@ -4332,7 +4332,11 @@ pub(super) mod tests {
         out
     }
 
-    fn write_synthetic_qwen35moe_gguf(path: &Path) {
+    pub(crate) fn write_synthetic_qwen35moe_gguf(path: &Path) {
+        write_synthetic_qwen35moe_gguf_with_ctx(path, 1024);
+    }
+
+    pub(crate) fn write_synthetic_qwen35moe_gguf_with_ctx(path: &Path, ctx_len: u32) {
         let hidden = 256usize;
         let ff = 256usize;
         let vocab = 64usize;
@@ -4612,7 +4616,7 @@ pub(super) mod tests {
         write_kv_u32(&mut kv, "general.file_type", 7);
         write_kv_u32(&mut kv, "qwen35moe.block_count", 2);
         write_kv_u32(&mut kv, "qwen35moe.full_attention_interval", 2);
-        write_kv_u32(&mut kv, "qwen35moe.context_length", 1024);
+        write_kv_u32(&mut kv, "qwen35moe.context_length", ctx_len);
         write_kv_u32(&mut kv, "qwen35moe.embedding_length", hidden as u32);
         write_kv_u32(&mut kv, "qwen35moe.expert_feed_forward_length", ff as u32);
         write_kv_u32(
@@ -4873,10 +4877,18 @@ pub(super) mod tests {
     }
 
     fn write_synthetic_mellum_gguf(path: &Path) {
-        write_synthetic_mellum_gguf_with_arch(path, Some("mellum"));
+        write_synthetic_mellum_gguf_with_arch_and_ctx(path, Some("mellum"), 1024);
     }
 
     fn write_synthetic_mellum_gguf_with_arch(path: &Path, arch: Option<&str>) {
+        write_synthetic_mellum_gguf_with_arch_and_ctx(path, arch, 1024);
+    }
+
+    pub(crate) fn write_synthetic_mellum_gguf_with_arch_and_ctx(
+        path: &Path,
+        arch: Option<&str>,
+        ctx_len: u32,
+    ) {
         let hidden = 256usize;
         let ff = 256usize;
         let vocab = 64usize;
@@ -5022,7 +5034,7 @@ pub(super) mod tests {
         }
         write_kv_u32(&mut kv, "general.alignment", 32);
         write_kv_u32(&mut kv, "mellum.block_count", 2);
-        write_kv_u32(&mut kv, "mellum.context_length", 1024);
+        write_kv_u32(&mut kv, "mellum.context_length", ctx_len);
         write_kv_u32(&mut kv, "mellum.embedding_length", hidden as u32);
         write_kv_u32(&mut kv, "mellum.expert_feed_forward_length", ff as u32);
         write_kv_u32(&mut kv, "mellum.expert_count", experts as u32);

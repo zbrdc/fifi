@@ -513,6 +513,11 @@ impl PartHost for MetalPartHost {
         parts: &mut [&mut Self::Part],
         tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>> {
+        if !self.batched_window {
+            return Err(EngError::BadRequest(
+                "metal batched window is disabled".to_owned(),
+            ));
+        }
         if parts.len() != tokens.len() {
             return Err(EngError::BadRequest(
                 "metal batched window needs one token per part".to_owned(),
@@ -574,7 +579,10 @@ mod tests {
     use crate::family::cell_pool::INITIAL_CELLS;
     use crate::family::kv_format::KvFormat;
     use crate::family::step::layout::KV_INT8_G32;
-    use crate::family::step::metal_runner::tests::write_synthetic_muse_gguf_with_ctx;
+    use crate::family::step::metal_runner::tests::{
+        write_synthetic_mellum_gguf_with_arch_and_ctx, write_synthetic_muse_gguf_with_ctx,
+        write_synthetic_qwen35moe_gguf_with_ctx,
+    };
     use crate::tokenizer::{IncrementalDecoder, Tokenizer};
 
     fn test_tokenizer(vocab: usize) -> Tokenizer {
@@ -599,9 +607,7 @@ mod tests {
             .unwrap_or(0)
     }
 
-    fn make_host(path: &std::path::Path, ctx: usize, fmt: KvFormat) -> MetalPartHost {
-        let runner = MetalStepRunner::open_gguf_muse_with_kv_format(path, ctx, 16, fmt)
-            .expect("open synthetic muse");
+    fn wrap_runner(runner: MetalStepRunner, ctx: usize) -> MetalPartHost {
         let vocab = runner.vocab();
         let live = runner.live_bytes() as u64;
         let ws = runner.recommended_max_working_set_size().unwrap_or(0) as u64;
@@ -610,6 +616,34 @@ mod tests {
         let serial = SerialDecode::new(MetalTokenStepper::new(runner), vec![], vocab, ctx)
             .with_resource_ledger(Arc::clone(&ledger));
         MetalPartHost::new(serial, vec![], vocab, ctx, ledger)
+    }
+
+    fn make_host(path: &std::path::Path, ctx: usize, fmt: KvFormat) -> MetalPartHost {
+        let runner = MetalStepRunner::open_gguf_muse_with_kv_format(path, ctx, 16, fmt)
+            .expect("open synthetic muse");
+        wrap_runner(runner, ctx)
+    }
+
+    fn make_qwen_host(
+        path: &std::path::Path,
+        ctx: usize,
+        max_chunk: usize,
+        fmt: KvFormat,
+    ) -> MetalPartHost {
+        let runner = MetalStepRunner::open_gguf_qwen_with_kv_format(path, ctx, max_chunk, fmt)
+            .expect("open synthetic qwen35moe");
+        wrap_runner(runner, ctx)
+    }
+
+    fn make_mellum_host(
+        path: &std::path::Path,
+        ctx: usize,
+        max_chunk: usize,
+        fmt: KvFormat,
+    ) -> MetalPartHost {
+        let runner = MetalStepRunner::open_gguf_mellum_with_kv_format(path, ctx, max_chunk, fmt)
+            .expect("open synthetic mellum");
+        wrap_runner(runner, ctx)
     }
 
     #[test]
@@ -743,10 +777,11 @@ mod tests {
         let model = dir.path().join("muse-window.gguf");
         write_synthetic_muse_gguf_with_ctx(&model, ctx as u32);
         let tok = test_tokenizer(32);
+        // Prompts exceed Muse's physical ring (sliding_window=8 + slack=16 = 24) at distinct residues.
         let prompts: [Vec<u32>; 3] = [
-            (0..18).map(|i| ((i * 5 + 1) % 30) as u32).collect(),
-            (0..14).map(|i| ((i * 7 + 3) % 30) as u32).collect(),
-            (0..10).map(|i| ((i * 3 + 2) % 30) as u32).collect(),
+            (0..27).map(|i| ((i * 5 + 1) % 30) as u32).collect(),
+            (0..31).map(|i| ((i * 7 + 3) % 30) as u32).collect(),
+            (0..35).map(|i| ((i * 3 + 2) % 30) as u32).collect(),
         ];
 
         for fmt in [KvFormat::F16, KV_INT8_G32] {
@@ -777,6 +812,16 @@ mod tests {
             assert!(!host.draws_on_device(), "M1 returns unified-RAM logits");
             let mut p0 = host.new_part(INITIAL_CELLS).expect("p0");
             let mut p1 = host.new_part(INITIAL_CELLS).expect("p1");
+            let swa_cache = p0
+                .state
+                .cache_for::<super::super::rows::Metal>(0)
+                .expect("muse swa cache");
+            assert_eq!(swa_cache.window, Some(8));
+            assert!(
+                swa_cache.ring > 0 && prompts.iter().all(|p| p.len() > swa_cache.ring),
+                "muse prompts must wrap physical ring {}",
+                swa_cache.ring
+            );
             for (p, prompt) in [(&mut p0, &prompts[0]), (&mut p1, &prompts[1])] {
                 host.swap_part(p);
                 host.feed_rows(&prompt[..prompt.len() - 1])
@@ -900,5 +945,539 @@ mod tests {
 
         host.sync_for_reclaim().expect("sync reclaim");
         drop((p0, p1, host));
+    }
+
+    #[test]
+    fn metal_batched_window_qwen35moe_deltanet_and_moe_parity() {
+        let ctx = 3 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("qwen35moe-window.gguf");
+        write_synthetic_qwen35moe_gguf_with_ctx(&model, ctx as u32);
+        let tok = test_tokenizer(64);
+        let prompts: [Vec<u32>; 3] = [
+            (0..10).map(|i| ((i * 5 + 3) % 60) as u32).collect(),
+            (0..14).map(|i| ((i * 7 + 1) % 60) as u32).collect(),
+            (0..18).map(|i| ((i * 3 + 5) % 60) as u32).collect(),
+        ];
+
+        for fmt in [KvFormat::F16, KV_INT8_G32] {
+            let mut solo_toks = Vec::with_capacity(3);
+            let mut solo_first_logits = Vec::with_capacity(3);
+            for prompt in &prompts {
+                let mut r = make_qwen_host(&model, ctx, 16, fmt);
+                assert!(!r.batched(), "default qwen35moe host stays unbatched");
+                r.feed_rows(&prompt[..prompt.len() - 1]).expect("solo feed");
+                let mut next = *prompt.last().unwrap();
+                let mut emitted = Vec::with_capacity(3);
+                for step_i in 0..3 {
+                    let logits = r.logits(next).expect("solo logits");
+                    if step_i == 0 {
+                        solo_first_logits.push(logits.clone());
+                    }
+                    next = argmax(&logits);
+                    emitted.push(next);
+                }
+                solo_toks.push(emitted);
+                drop(r);
+            }
+
+            let mut host = make_qwen_host(&model, ctx, 16, fmt).with_batched_window(true);
+            assert!(host.batched(), "qwen35moe host must report batched");
+            assert!(!host.draws_on_device(), "M1 returns unified-RAM logits");
+            let mut p0 = host.new_part(INITIAL_CELLS).expect("p0");
+            let mut p1 = host.new_part(INITIAL_CELLS).expect("p1");
+            for (p, prompt) in [(&mut p0, &prompts[0]), (&mut p1, &prompts[1])] {
+                host.swap_part(p);
+                host.feed_rows(&prompt[..prompt.len() - 1])
+                    .expect("batched prefill");
+                host.swap_part(p);
+            }
+            let got = host
+                .step_parts_logits(
+                    &mut [&mut p0, &mut p1],
+                    &[*prompts[0].last().unwrap(), *prompts[1].last().unwrap()],
+                )
+                .expect("step_parts_logits");
+            assert_eq!(got.len(), 2);
+            for (row_idx, (g, w)) in got.iter().zip(&solo_first_logits[..2]).enumerate() {
+                let max_abs = g
+                    .iter()
+                    .zip(w)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!(
+                    "metal_batched_window_qwen35moe fmt={fmt:?} row={row_idx} max_abs={max_abs:.4e}"
+                );
+                assert!(
+                    max_abs <= 1e-2,
+                    "qwen35moe fmt={fmt:?} row={row_idx} diverged: max_abs={max_abs:.4e}"
+                );
+                assert_eq!(
+                    argmax(g),
+                    solo_toks[row_idx][0],
+                    "qwen35moe fmt={fmt:?} row={row_idx}"
+                );
+            }
+            assert_eq!(p0.fed, prompts[0].len());
+            assert_eq!(p1.fed, prompts[1].len());
+            host.sync_for_reclaim().expect("sync reclaim");
+            drop((p0, p1, host));
+
+            let win_host = make_qwen_host(&model, ctx, 16, fmt).with_batched_window(true);
+            let (mut pooled, mut s0) =
+                open_metal_pooled_sessions(win_host, 3, false).expect("open pooled 3");
+            let mut s1 = pooled.new_session().expect("s1");
+            let mut s2 = pooled.new_session().expect("s2");
+            let mut sessions = [&mut s0, &mut s1, &mut s2];
+            for (s, prompt) in sessions.iter_mut().zip(&prompts) {
+                pooled.reset(s).expect("reset");
+                pooled.prefill(s, prompt).expect("prefill");
+            }
+            let mut g0 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g1 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g2 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let expected_steps: Vec<[u32; 3]> = (0..3)
+                .map(|s| [solo_toks[0][s], solo_toks[1][s], solo_toks[2][s]])
+                .collect();
+            for (step_i, expected_row) in expected_steps.iter().enumerate() {
+                let mut gens = [&mut g0, &mut g1, &mut g2];
+                let out = pooled
+                    .decode_window(&mut sessions, &mut gens)
+                    .expect("decode_window");
+                assert_eq!(out.len(), 3);
+                for (row_idx, (row, &expected_tok)) in out.into_iter().zip(expected_row).enumerate()
+                {
+                    let batch = row.expect("window row ok");
+                    assert_eq!(
+                        batch.tokens,
+                        vec![expected_tok],
+                        "qwen35moe fmt={fmt:?} step={step_i} row={row_idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metal_batched_window_mellum_swa_and_moe_parity() {
+        let ctx = 3 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("mellum-window.gguf");
+        write_synthetic_mellum_gguf_with_arch_and_ctx(&model, Some("mellum"), ctx as u32);
+        let tok = test_tokenizer(64);
+        // `open_gguf_mellum_with_kv_format` uses linear masked SWA (`window=3`, `ring=0`).
+        // Distinct residues mod 3 cover every offset past the window.
+        let prompts: [Vec<u32>; 3] = [
+            (0..6).map(|i| ((i * 5 + 2) % 60) as u32).collect(),
+            (0..10).map(|i| ((i * 7 + 4) % 60) as u32).collect(),
+            (0..14).map(|i| ((i * 3 + 7) % 60) as u32).collect(),
+        ];
+
+        for fmt in [KvFormat::F16, KV_INT8_G32] {
+            let mut solo_toks = Vec::with_capacity(3);
+            let mut solo_first_logits = Vec::with_capacity(3);
+            for prompt in &prompts {
+                let mut r = make_mellum_host(&model, ctx, 16, fmt);
+                assert!(!r.batched(), "default mellum host stays unbatched");
+                r.feed_rows(&prompt[..prompt.len() - 1]).expect("solo feed");
+                let mut next = *prompt.last().unwrap();
+                let mut emitted = Vec::with_capacity(3);
+                for step_i in 0..3 {
+                    let logits = r.logits(next).expect("solo logits");
+                    if step_i == 0 {
+                        solo_first_logits.push(logits.clone());
+                    }
+                    next = argmax(&logits);
+                    emitted.push(next);
+                }
+                solo_toks.push(emitted);
+                drop(r);
+            }
+
+            let mut host = make_mellum_host(&model, ctx, 16, fmt).with_batched_window(true);
+            assert!(host.batched(), "mellum host must report batched");
+            assert!(!host.draws_on_device(), "M1 returns unified-RAM logits");
+            let mut p0 = host.new_part(INITIAL_CELLS).expect("p0");
+            let mut p1 = host.new_part(INITIAL_CELLS).expect("p1");
+            let swa_cache = p0
+                .state
+                .cache_for::<super::super::rows::Metal>(0)
+                .expect("mellum swa cache");
+            assert_eq!(swa_cache.ring, 0);
+            assert_eq!(
+                crate::family::step::recipe::Model::attend_window(host.runner(), 0),
+                Some(3)
+            );
+            for (p, prompt) in [(&mut p0, &prompts[0]), (&mut p1, &prompts[1])] {
+                host.swap_part(p);
+                host.feed_rows(&prompt[..prompt.len() - 1])
+                    .expect("batched prefill");
+                host.swap_part(p);
+            }
+            let got = host
+                .step_parts_logits(
+                    &mut [&mut p0, &mut p1],
+                    &[*prompts[0].last().unwrap(), *prompts[1].last().unwrap()],
+                )
+                .expect("step_parts_logits");
+            assert_eq!(got.len(), 2);
+            for (row_idx, (g, w)) in got.iter().zip(&solo_first_logits[..2]).enumerate() {
+                let max_abs = g
+                    .iter()
+                    .zip(w)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!(
+                    "metal_batched_window_mellum fmt={fmt:?} row={row_idx} max_abs={max_abs:.4e}"
+                );
+                assert!(
+                    max_abs <= 1e-2,
+                    "mellum fmt={fmt:?} row={row_idx} diverged: max_abs={max_abs:.4e}"
+                );
+                assert_eq!(
+                    argmax(g),
+                    solo_toks[row_idx][0],
+                    "mellum fmt={fmt:?} row={row_idx}"
+                );
+            }
+            assert_eq!(p0.fed, prompts[0].len());
+            assert_eq!(p1.fed, prompts[1].len());
+            host.sync_for_reclaim().expect("sync reclaim");
+            drop((p0, p1, host));
+
+            let win_host = make_mellum_host(&model, ctx, 16, fmt).with_batched_window(true);
+            let (mut pooled, mut s0) =
+                open_metal_pooled_sessions(win_host, 3, false).expect("open pooled 3");
+            let mut s1 = pooled.new_session().expect("s1");
+            let mut s2 = pooled.new_session().expect("s2");
+            let mut sessions = [&mut s0, &mut s1, &mut s2];
+            for (s, prompt) in sessions.iter_mut().zip(&prompts) {
+                pooled.reset(s).expect("reset");
+                pooled.prefill(s, prompt).expect("prefill");
+            }
+            let mut g0 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g1 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g2 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let expected_steps: Vec<[u32; 3]> = (0..3)
+                .map(|s| [solo_toks[0][s], solo_toks[1][s], solo_toks[2][s]])
+                .collect();
+            for (step_i, expected_row) in expected_steps.iter().enumerate() {
+                let mut gens = [&mut g0, &mut g1, &mut g2];
+                let out = pooled
+                    .decode_window(&mut sessions, &mut gens)
+                    .expect("decode_window");
+                assert_eq!(out.len(), 3);
+                for (row_idx, (row, &expected_tok)) in out.into_iter().zip(expected_row).enumerate()
+                {
+                    let batch = row.expect("window row ok");
+                    assert_eq!(
+                        batch.tokens,
+                        vec![expected_tok],
+                        "mellum fmt={fmt:?} step={step_i} row={row_idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metal_batched_window_supports_matrix_fails_closed() {
+        use super::super::metal_window::supports_batched_window;
+        use crate::family::spec::IndexerGeometry;
+        use crate::family::step::attend::{dsa, latent};
+        use crate::family::step::delta::{DeltaNames, RuleNames};
+        use crate::family::step::indexer::{Indexer, IndexerNames};
+        use crate::family::step::moe;
+        use crate::family::step::recipe::{
+            Forward, Layer, MambaNames, Mixer, Repeat, Scoring, Site,
+        };
+
+        let s = |v: &str| v.to_owned();
+        let rotary = || Mixer::Attend {
+            scoring: Scoring::rotary(s("blk.0"), None, true),
+            slot: 0,
+        };
+        let dense = || Forward::Dense([s("g"), s("u"), s("d")]);
+        let routed = || {
+            Forward::Routed(moe::Names {
+                router: s("r"),
+                rule: moe::Router::SoftmaxOnly,
+                stacks: [s("ge"), s("ue"), s("de")],
+                shared: [s("gs"), s("us"), s("ds")],
+            })
+        };
+        let delta_names = |rule: RuleNames| Mixer::Delta {
+            names: Box::new(DeltaNames {
+                rule,
+                out: s("o"),
+                conv: s("c"),
+                a: s("a"),
+                dt_bias: s("dt"),
+                norm: s("n"),
+            }),
+            slot: 0,
+        };
+        let layer = |site: Site, mixer: Mixer, forward: Forward| Layer {
+            norms: [None, None],
+            site,
+            mixer,
+            forward,
+        };
+
+        // Eligible combinations.
+        let eligible = [
+            layer(Site::Plain, rotary(), dense()),
+            layer(
+                Site::PostNorm {
+                    post: [s("p0"), s("p1")],
+                    scale: None,
+                    eps: None,
+                },
+                delta_names(RuleNames::Heads {
+                    inputs: vec![s("qkv"), s("gate"), s("beta"), s("alpha")],
+                }),
+                routed(),
+            ),
+            layer(
+                Site::Plain,
+                Mixer::None,
+                Forward::DenseUngated {
+                    up: s("u"),
+                    down: s("d"),
+                    clamp: 1.0,
+                },
+            ),
+            layer(Site::Plain, rotary(), Forward::None),
+        ];
+        assert!(supports_batched_window(4, false, true, &eligible));
+
+        // Top-level admission gates.
+        assert!(!supports_batched_window(0, false, true, &eligible));
+        assert!(!supports_batched_window(1, false, true, &eligible));
+        assert!(!supports_batched_window(4, true, true, &eligible));
+        assert!(!supports_batched_window(4, false, false, &eligible));
+        assert!(!supports_batched_window(4, false, true, &[]));
+
+        // Unsupported sites (covers every remaining `Site` variant).
+        let refused_sites = [
+            Site::PostNorm {
+                post: [s("p0"), s("p1")],
+                scale: Some(s("sc")),
+                eps: None,
+            },
+            Site::Mixed {
+                halves: [[s("a"), s("b"), s("c")], [s("d"), s("e"), s("f")]],
+            },
+            Site::Gated {
+                halves: [
+                    [s("a"), s("b"), s("c"), s("d")],
+                    [s("e"), s("f"), s("g"), s("h")],
+                ],
+            },
+            Site::DepthAttention {
+                queries: [Some(s("q0")), None],
+                seal: false,
+                repeat: Repeat::Step,
+            },
+            #[cfg(feature = "native-cuda")]
+            Site::Routed {
+                routers: [[s("r0w"), s("r0b")], [s("r1w"), s("r1b")]],
+                fork: false,
+            },
+            #[cfg(feature = "native-cuda")]
+            Site::StaticHyper {
+                halves: [
+                    [s("a"), s("b"), s("c"), s("d")],
+                    [s("e"), s("f"), s("g"), s("h")],
+                ],
+            },
+        ];
+        for site in refused_sites {
+            assert!(!supports_batched_window(
+                4,
+                false,
+                true,
+                &[layer(site, rotary(), dense())]
+            ));
+        }
+
+        // Unsupported mixers.
+        let refused_mixers = [
+            Mixer::Mamba {
+                names: Box::new(MambaNames {
+                    in_proj: s("in"),
+                    out_proj: s("out"),
+                    conv_weight: s("cw"),
+                    conv_bias: s("cb"),
+                    dt_bias: s("dt"),
+                    a: s("a"),
+                    d: s("d"),
+                    norm: s("n"),
+                }),
+                slot: 0,
+            },
+            delta_names(RuleNames::Channels {
+                inputs: [s("q"), s("k"), s("v"), s("g")],
+                decay_a: s("da"),
+                decay_b: s("db"),
+                rank: 4,
+                beta: s("b"),
+                delta: s("d"),
+                lower_bound: -4.0,
+                norm_eps: 1e-5,
+            }),
+            delta_names(RuleNames::Householder {
+                inputs: [s("q"), s("k"), s("v"), s("g"), s("a"), s("b")],
+                householders: 2,
+                eps: 1e-5,
+                decay_min: None,
+            }),
+            Mixer::Attend {
+                scoring: Scoring::Relative,
+                slot: 0,
+            },
+            Mixer::Attend {
+                scoring: Scoring::Latent(Box::new(latent::Names {
+                    query_low: s("ql"),
+                    query_norm: s("qn"),
+                    query: s("q"),
+                    latent: s("l"),
+                    latent_norm: s("ln"),
+                    gate: s("g"),
+                    out: s("o"),
+                })),
+                slot: 0,
+            },
+            Mixer::Attend {
+                scoring: Scoring::Dsa(Box::new(dsa::Names {
+                    q: s("q"),
+                    k: s("k"),
+                    v: s("v"),
+                    out: s("o"),
+                    idx_k: s("ik"),
+                    idx_q_b: s("iqb"),
+                    idx_proj: s("ip"),
+                    idx_q_norm_w: s("iqnw"),
+                    idx_q_norm_b: s("iqnb"),
+                    idx_k_norm_w: s("iknw"),
+                    idx_k_norm_b: s("iknb"),
+                })),
+                slot: 0,
+            },
+            Mixer::Attend {
+                scoring: Scoring::Sparse {
+                    attend: Box::new(Scoring::rotary(s("blk.0"), None, true)),
+                    indexer: Box::new(Indexer {
+                        names: IndexerNames {
+                            query: s("iq"),
+                            key: s("ik"),
+                            q_norm: s("iqn"),
+                            k_norm: s("ikn"),
+                        },
+                        geometry: IndexerGeometry {
+                            heads: 2,
+                            key_heads: 1,
+                            head_dim: 64,
+                            ratio: 4,
+                            budget: 8,
+                        },
+                    }),
+                },
+                slot: 0,
+            },
+            #[cfg(feature = "native-cuda")]
+            Mixer::Attend {
+                scoring: Scoring::QkNorm {
+                    stem: s("blk.0"),
+                    rope_table: None,
+                    shared_values: false,
+                    shared_kv: false,
+                },
+                slot: 0,
+            },
+        ];
+        for mixer in refused_mixers {
+            assert!(!supports_batched_window(
+                4,
+                false,
+                true,
+                &[layer(Site::Plain, mixer, dense())]
+            ));
+        }
+
+        // Unsupported forwards.
+        let refused_forwards = [
+            Forward::RoutedUngated {
+                router: s("r"),
+                bias: None,
+                stacks: [s("u"), s("d")],
+                shared: None,
+            },
+            Forward::StackedRouted,
+        ];
+        for forward in refused_forwards {
+            assert!(!supports_batched_window(
+                4,
+                false,
+                true,
+                &[layer(Site::Plain, rotary(), forward)]
+            ));
+        }
+    }
+
+    #[test]
+    fn metal_batched_window_refuses_unsupported_runner_configs_and_preserves_default_off() {
+        use super::super::metal_window::parse_metal_batched_window;
+        assert!(!parse_metal_batched_window(None).expect("unset"));
+        assert!(!parse_metal_batched_window(Some("0")).expect("zero"));
+
+        let ctx = 2 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let qwen_model = dir.path().join("qwen-c1.gguf");
+        write_synthetic_qwen35moe_gguf_with_ctx(&qwen_model, ctx as u32);
+        let mut qwen_host =
+            make_qwen_host(&qwen_model, ctx, 1, KvFormat::F16).with_batched_window(true);
+        assert!(
+            !qwen_host.batched(),
+            "max_chunk=1 runner must fail closed even with opt-in"
+        );
+        let mut p0 = qwen_host.new_part(INITIAL_CELLS).expect("q p0");
+        let mut p1 = qwen_host.new_part(INITIAL_CELLS).expect("q p1");
+        let err = qwen_host
+            .step_parts_logits(&mut [&mut p0, &mut p1], &[1, 2])
+            .expect_err("max_chunk=1 must refuse step_parts_logits");
+        assert!(
+            matches!(err, EngError::BadRequest(_)),
+            "unexpected err: {err:?}"
+        );
+        assert_eq!((p0.fed, p1.fed), (0, 0));
+        qwen_host.sync_for_reclaim().expect("q sync");
+        drop((p0, p1, qwen_host));
+
+        let mellum_model = dir.path().join("mellum-off.gguf");
+        write_synthetic_mellum_gguf_with_arch_and_ctx(&mellum_model, Some("mellum"), ctx as u32);
+        let mut mellum_host = make_mellum_host(&mellum_model, ctx, 16, KvFormat::F16);
+        assert!(
+            !mellum_host.batched(),
+            "default mellum host must stay unbatched"
+        );
+        let mut m0 = mellum_host.new_part(INITIAL_CELLS).expect("m p0");
+        let mut m1 = mellum_host.new_part(INITIAL_CELLS).expect("m p1");
+        let err = mellum_host
+            .step_parts_logits(&mut [&mut m0, &mut m1], &[1, 2])
+            .expect_err("default-off runner must refuse step_parts_logits");
+        assert!(
+            matches!(err, EngError::BadRequest(_)),
+            "unexpected err: {err:?}"
+        );
+        assert_eq!((m0.fed, m1.fed), (0, 0));
+        mellum_host.sync_for_reclaim().expect("m sync");
+        drop((m0, m1, mellum_host));
     }
 }
