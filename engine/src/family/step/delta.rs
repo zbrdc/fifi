@@ -1154,3 +1154,90 @@ pub(crate) fn mix_checkpointed_with_form(
         Out::packed(rows.out, n, hidden)?,
     )
 }
+
+/// Returns the maximum Householder count across `RuleNames::Householder` layers, or `0`.
+#[cfg_attr(
+    not(any(feature = "native-cuda", test)),
+    allow(
+        dead_code,
+        reason = "called by CUDA LoopStep scratch sizing and unit tests"
+    )
+)]
+pub(crate) fn max_householders(layers: &[super::recipe::Layer]) -> usize {
+    layers
+        .iter()
+        .filter_map(|layer| match &layer.mixer {
+            super::recipe::Mixer::Delta { names, .. } => match &names.rule {
+                RuleNames::Householder { householders, .. } => Some(*householders),
+                _ => None,
+            },
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Conv channel count for a Householder DeltaProduct layer (`q + h*q + h*v`), or `0`.
+#[cfg_attr(
+    not(any(feature = "native-cuda", test)),
+    allow(
+        dead_code,
+        reason = "called by CUDA LoopStep scratch sizing and unit tests"
+    )
+)]
+pub(crate) fn householder_conv_dim(
+    key_heads: usize,
+    key_dim: usize,
+    value_heads: usize,
+    value_dim: usize,
+    householders: usize,
+) -> usize {
+    if householders == 0 {
+        return 0;
+    }
+    let q_dim = key_heads.saturating_mul(key_dim);
+    let inner = value_heads.saturating_mul(value_dim);
+    q_dim
+        .saturating_add(q_dim.saturating_mul(householders))
+        .saturating_add(inner.saturating_mul(householders))
+}
+
+/// Projection row stride for a Householder DeltaProduct layer (`conv + inner + qkh + h*qkh`), or `0`.
+#[cfg_attr(
+    not(any(feature = "native-cuda", test)),
+    allow(
+        dead_code,
+        reason = "called by CUDA LoopStep scratch sizing and unit tests"
+    )
+)]
+pub(crate) fn householder_proj_width(
+    conv_dim: usize,
+    key_heads: usize,
+    value_heads: usize,
+    value_dim: usize,
+    householders: usize,
+) -> usize {
+    if householders == 0 {
+        return 0;
+    }
+    let inner = value_heads.saturating_mul(value_dim);
+    conv_dim
+        .saturating_add(inner)
+        .saturating_add(key_heads)
+        .saturating_add(key_heads.saturating_mul(householders))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn householder_dims_match_delta_product_contract() {
+        assert_eq!(householder_conv_dim(24, 128, 24, 64, 0), 0);
+        assert_eq!(householder_proj_width(0, 24, 24, 64, 0), 0);
+        let conv = householder_conv_dim(24, 128, 24, 64, 3);
+        let proj = householder_proj_width(conv, 24, 24, 64, 3);
+        assert_eq!(conv, 16_896);
+        assert_eq!(proj, 18_528);
+    }
+}

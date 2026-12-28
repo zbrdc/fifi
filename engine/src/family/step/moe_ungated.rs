@@ -362,7 +362,7 @@ fn validate_static_hyper_layer(
         .checked_mul(branches)
         .and_then(|v| v.checked_mul(F32))
         .ok_or_else(|| EngError::BadRequest("static-hyper write bytes overflow".to_owned()))?;
-    for [read_w, norm_w, mix_t, write_w] in halves {
+    for [read_w, norm_w, mix_t, write_w] in halves.iter().flatten() {
         check_raw_len(map, read_w, branches * F32)?;
         check_raw_len(map, norm_w, hidden * F32)?;
         if map.raw(mix_t)?.bytes() < mix_bytes {

@@ -797,6 +797,8 @@ impl StepSpec {
         let ceiling = max_rows.max(cache_rows);
         prefill::plan_rows_and_moe_bytes(
             &self.shape,
+            self.delta_dims,
+            delta::max_householders(&self.layers),
             self.dense_ff,
             self.shared_ff,
             self.has_gate,
@@ -2154,6 +2156,8 @@ impl<'a> LoopStep<'a> {
         let (rows, moe) = prefill::open_rows_and_moe(
             &ctx,
             &shape,
+            delta_dims,
+            delta::max_householders(&layers),
             dense_ff,
             shared_ff,
             has_gate,
@@ -3713,7 +3717,7 @@ impl<'a> LoopStep<'a> {
                 }
                 Mixer::Delta { slot, .. } => {
                     let rec = shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim;
-                    let ring = shape.conv_dim() * (shape.conv_kernel - 1);
+                    let ring = self.delta_dims.conv_dim * (shape.conv_kernel - 1);
                     let (rings, records) = self.state.delta_buffers()?;
                     out.push((Carried::Rec(il), records, *slot * rec * 4, rec * 4));
                     out.push((Carried::Ring(il), rings, *slot * ring * 4, ring * 4));

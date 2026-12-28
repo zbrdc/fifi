@@ -300,7 +300,7 @@ pub(crate) enum Site {
     /// so `layer.norms` must be `[None, None]`.
     #[cfg(feature = "native-cuda")]
     #[allow(dead_code, reason = "constructed by wide-residual recipes in Slice 2C")]
-    StaticHyper { halves: [[String; 4]; 2] },
+    StaticHyper { halves: [Option<[String; 4]>; 2] },
     /// One stream whose branch rows are RMS-normed before they join it. `post` names the norm
     /// weight of each half's branch rows, `scale` an optional layer output scale (a raw tensor of
     /// one value read by [`Model::scalar`]), and `eps` an optional RMSNorm epsilon overriding
@@ -839,7 +839,9 @@ impl Layer {
             Site::Mixed { halves } => names.extend(halves.iter().flatten().cloned()),
             Site::Gated { halves } => names.extend(halves.iter().flatten().cloned()),
             #[cfg(feature = "native-cuda")]
-            Site::StaticHyper { halves } => names.extend(halves.iter().flatten().cloned()),
+            Site::StaticHyper { halves } => {
+                names.extend(halves.iter().flatten().flatten().cloned())
+            }
             Site::PostNorm { post, scale, .. } => {
                 names.extend(post.iter().cloned());
                 names.extend(scale.iter().cloned());
@@ -970,7 +972,15 @@ impl Layer {
                         map.family
                     )));
                 }
-                halves.iter().flatten().collect()
+                if halves[0].is_some() == matches!(self.mixer, Mixer::None)
+                    || halves[1].is_some() == matches!(self.forward, Forward::None)
+                {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: static-hyper halves must match active mixer and forward halves",
+                        map.family
+                    )));
+                }
+                halves.iter().flatten().flatten().collect()
             }
             Site::Gated { halves } => {
                 if self.norms.iter().any(Option::is_some) {
@@ -1676,25 +1686,43 @@ fn read_gated_site<M: Model>(
 }
 
 #[cfg(feature = "native-cuda")]
+fn active_static_hyper_half<'a>(
+    family: &str,
+    layer: &Layer,
+    halves: &'a [Option<[String; 4]>; 2],
+    half: Half,
+) -> Result<Option<&'a [String; 4]>, EngError> {
+    let inactive = (half == Half::Mixer && matches!(layer.mixer, Mixer::None))
+        || (half == Half::Forward && matches!(layer.forward, Forward::None));
+    if inactive {
+        return Ok(None);
+    }
+    halves[half as usize].as_ref().map(Some).ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "{family}: static-hyper site missing active half {half:?}"
+        ))
+    })
+}
+
+#[cfg(feature = "native-cuda")]
 fn read_static_hyper_site<M: Model>(
     m: &M,
     io: &StepIo<'_>,
     layer: &Layer,
-    half_names: &[String; 4],
+    halves: &[Option<[String; 4]>; 2],
     half: Half,
     cur: &crate::kernels::cuda::DeviceBuffer,
     n: usize,
 ) -> Result<(), EngError> {
-    let sh = m.static_hyper_site()?;
-    if half == Half::Mixer && matches!(layer.mixer, Mixer::None) {
-        if let Some((s_read, s_norm)) = layer.forward.pre_mixer_shortcut() {
+    let Some(half_names) = active_static_hyper_half(m.family(), layer, halves, half)? else {
+        if half == Half::Mixer
+            && let Some((s_read, s_norm)) = layer.forward.pre_mixer_shortcut()
+        {
             m.static_hyper_shortcut(s_read, s_norm, cur, n)?;
         }
         return Ok(());
-    }
-    if half == Half::Forward && matches!(layer.forward, Forward::None) {
-        return Ok(());
-    }
+    };
+    let sh = m.static_hyper_site()?;
     check_site_input(
         m.family(),
         m.core(),
@@ -1711,6 +1739,38 @@ fn read_static_hyper_site<M: Model>(
         m.static_hyper_shortcut(s_read, s_norm, cur, n)?;
     }
     quantize_site_if_needed(m, io, layer, half, sh.input, n)
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn apply_static_hyper_site<M: Model>(
+    m: &M,
+    io: &StepIo<'_>,
+    layer: &Layer,
+    halves: &[Option<[String; 4]>; 2],
+    half: Half,
+    cur: usize,
+    next: usize,
+    branch: &crate::kernels::cuda::DeviceBuffer,
+    n: usize,
+) -> Result<(), EngError> {
+    let Some(half_names) = active_static_hyper_half(m.family(), layer, halves, half)? else {
+        return Ok(());
+    };
+    let core = m.core();
+    let sh = m.static_hyper_site()?;
+    let [_, _, mix_t, write_w] = half_names;
+    sh.apply(
+        io,
+        io.raw(mix_t)?,
+        io.raw(write_w)?,
+        &core.resid[cur],
+        &core.resid[next],
+        branch,
+        n,
+    )?;
+    core.cur.set(next);
+    Ok(())
 }
 
 #[cfg(feature = "native-cuda")]
@@ -2024,7 +2084,7 @@ impl<M: Model> Visits for Walk<'_, M> {
                 return m.tap(visit, half, Stage::Read);
             }
             Site::StaticHyper { halves } => {
-                read_static_hyper_site(m, &io, layer, &halves[half as usize], half, cur, n)?;
+                read_static_hyper_site(m, &io, layer, halves, half, cur, n)?;
                 return m.tap(visit, half, Stage::Read);
             }
             Site::DepthAttention { queries, seal, .. } => {
@@ -2218,18 +2278,7 @@ impl<M: Model> Visits for Walk<'_, M> {
                 if (half == Half::Mixer && matches!(layer.mixer, Mixer::None))
                     || (half == Half::Forward && matches!(layer.forward, Forward::None)) => {}
             Site::StaticHyper { halves } => {
-                let sh = m.static_hyper_site()?;
-                let [_, _, mix_t, write_w] = &halves[half as usize];
-                sh.apply(
-                    &io,
-                    io.raw(mix_t)?,
-                    io.raw(write_w)?,
-                    &core.resid[cur],
-                    &core.resid[next],
-                    branch,
-                    n,
-                )?;
-                core.cur.set(next);
+                apply_static_hyper_site(m, &io, layer, halves, half, cur, next, branch, n)?;
             }
             Site::PostNorm { post, scale, eps } => {
                 let len = n * h;
@@ -3269,8 +3318,8 @@ mod gate_fuse_tests {
                 norms: [None, None],
                 site: Site::StaticHyper {
                     halves: [
-                        ["r0".into(), "n0".into(), "m0".into(), "w0".into()],
-                        ["r1".into(), "n1".into(), "m1".into(), "w1".into()],
+                        Some(["r0".into(), "n0".into(), "m0".into(), "w0".into()]),
+                        Some(["r1".into(), "n1".into(), "m1".into(), "w1".into()]),
                     ],
                 },
                 mixer: Mixer::Attend {
@@ -3290,6 +3339,22 @@ mod gate_fuse_tests {
                 ]
             );
             assert!(sh.writes_persistent_state());
+
+            let sh_single = Layer {
+                norms: [None, None],
+                site: Site::StaticHyper {
+                    halves: [
+                        Some(["r0".into(), "n0".into(), "m0".into(), "w0".into()]),
+                        None,
+                    ],
+                },
+                mixer: Mixer::Attend {
+                    scoring: Scoring::Relative,
+                    slot: 0,
+                },
+                forward: Forward::None,
+            };
+            assert_eq!(sh_single.tensors(), ["r0", "n0", "m0", "w0"]);
         }
 
         let latent = Layer {

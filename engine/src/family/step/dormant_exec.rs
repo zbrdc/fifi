@@ -9028,7 +9028,9 @@ impl StepPlanSpec {
     /// authoritative [`KvPlanePair::spec_tag`] for genuine packed representations).
     pub(crate) fn kv_format_label(&self, q8_kv: bool) -> &'static str {
         if let Some(pair) = self.kv_pair
-            && super::is_packed_kv_pair(pair)
+            && (super::is_packed_kv_pair(pair)
+                || (pair.k == crate::family::kv_format::KvFormat::F32
+                    && pair.v == crate::family::kv_format::KvFormat::F32))
         {
             return pair.spec_tag();
         }
@@ -11544,6 +11546,14 @@ fn session_limit_label(sessions: usize) -> String {
     crate::family::seq_plan::format_session_target(sessions.max(1), "unbounded")
 }
 
+fn uses_pinned_recurrent_geometry(spec: &StepPlanSpec) -> bool {
+    spec.delta_slots > 0
+        && !matches!(
+            spec.recurrent_kind,
+            RecurrentKind::Mamba | RecurrentKind::DeltaProduct
+        )
+}
+
 fn check_step_state_geometry(spec: &StepPlanSpec, state_dims: [usize; 6]) -> Result<(), EngError> {
     let [
         delta_key_dim,
@@ -11553,7 +11563,7 @@ fn check_step_state_geometry(spec: &StepPlanSpec, state_dims: [usize; 6]) -> Res
         feed_forward,
         row_splits,
     ] = state_dims;
-    if spec.delta_slots > 0 && spec.recurrent_kind != RecurrentKind::Mamba {
+    if uses_pinned_recurrent_geometry(spec) {
         if spec.single_plane_kv || spec.indexer.is_some() {
             attend::check_delta_mlp_geometry(
                 delta_key_dim,
@@ -17590,5 +17600,71 @@ mod tests {
             check_step_state_geometry(&sparse, bad_delta),
             Err(EngError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn delta_product_and_mamba_skip_pinned_recurrent_geometry() {
+        let base = StepPlanSpec::from_parts(
+            "test_geom_gate",
+            [1, 1, 1, 1],
+            [16, 2, 256],
+            false,
+            (64, [0; 4], 10_000.0, 1.0, 4_096),
+        );
+        assert!(uses_pinned_recurrent_geometry(&base));
+        assert!(!uses_pinned_recurrent_geometry(
+            &base.clone().with_recurrent_kind(RecurrentKind::Mamba)
+        ));
+        assert!(!uses_pinned_recurrent_geometry(
+            &base
+                .clone()
+                .with_recurrent_kind(RecurrentKind::DeltaProduct)
+        ));
+        let no_delta = StepPlanSpec::from_parts(
+            "test_geom_gate",
+            [0, 0, 0, 1],
+            [16, 2, 256],
+            false,
+            (64, [0; 4], 10_000.0, 1.0, 4_096),
+        );
+        assert!(!uses_pinned_recurrent_geometry(&no_delta));
+    }
+
+    #[test]
+    fn kv_format_label_distinguishes_f32_f16_int8_and_packed() {
+        use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
+        let base = StepPlanSpec::from_parts(
+            "test_kv_label",
+            [0, 0, 0, 1],
+            [16, 1, 128],
+            false,
+            (0, [0; 4], 10_000.0, 1.0, 4_096),
+        );
+        let f32_pair = KvPlanePair::uniform(KvFormat::F32, KvTransformMeta::NONE);
+        assert_eq!(
+            base.clone().with_kv_pair(f32_pair).kv_format_label(false),
+            "f32"
+        );
+        assert_eq!(
+            base.clone()
+                .with_kv_pair(KvPlanePair::F16)
+                .kv_format_label(false),
+            "f16"
+        );
+        assert_eq!(
+            base.clone()
+                .with_kv_pair(KvPlanePair::INT8_G32)
+                .kv_format_label(true),
+            "int8-g32"
+        );
+        let packed = KvPlanePair {
+            k: KvFormat::INT8_G32,
+            v: KvFormat::F16,
+            transform: KvTransformMeta::NONE,
+        };
+        assert_eq!(
+            base.with_kv_pair(packed).kv_format_label(true),
+            packed.spec_tag()
+        );
     }
 }

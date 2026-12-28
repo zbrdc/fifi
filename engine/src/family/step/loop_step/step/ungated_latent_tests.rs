@@ -596,18 +596,18 @@ fn build_spec(store: Option<UngatedExpertStore>, with_static_hyper: bool) -> Ste
             norms: [None, None],
             site: Site::StaticHyper {
                 halves: [
-                    [
+                    Some([
                         "blk.0.hc_attn_read.weight".into(),
                         "blk.0.attn_norm.weight".into(),
                         "blk.0.hc_attn_mix_t.weight".into(),
                         "blk.0.hc_attn_write.weight".into(),
-                    ],
-                    [
+                    ]),
+                    Some([
                         "blk.0.hc_ffn_read.weight".into(),
                         "blk.0.ffn_norm.weight".into(),
                         "blk.0.hc_ffn_mix_t.weight".into(),
                         "blk.0.hc_ffn_write.weight".into(),
-                    ],
+                    ]),
                 ],
             },
             mixer: Mixer::None,
@@ -621,18 +621,18 @@ fn build_spec(store: Option<UngatedExpertStore>, with_static_hyper: bool) -> Ste
             norms: [None, None],
             site: Site::StaticHyper {
                 halves: [
-                    [
+                    Some([
                         "blk.1.hc_attn_read.weight".into(),
                         "blk.1.attn_norm.weight".into(),
                         "blk.1.hc_attn_mix_t.weight".into(),
                         "blk.1.hc_attn_write.weight".into(),
-                    ],
-                    [
+                    ]),
+                    Some([
                         "blk.1.hc_ffn_read.weight".into(),
                         "blk.1.ffn_norm.weight".into(),
                         "blk.1.hc_ffn_mix_t.weight".into(),
                         "blk.1.hc_ffn_write.weight".into(),
-                    ],
+                    ]),
                 ],
             },
             mixer: Mixer::Attend {

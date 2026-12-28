@@ -122,6 +122,8 @@ impl Rows {
 #[allow(clippy::too_many_arguments)]
 fn build_scratch_spec(
     shape: &LoopShape,
+    delta_dims: delta::Dims,
+    householders: usize,
     dense_ff: usize,
     shared_ff: usize,
     has_gate: bool,
@@ -169,7 +171,26 @@ fn build_scratch_spec(
     } else {
         0
     };
+    let conv_width = shape
+        .conv_dim()
+        .max(delta_dims.conv_dim)
+        .max(delta::householder_conv_dim(
+            delta_dims.key_heads,
+            delta_dims.key_dim,
+            delta_dims.value_heads,
+            delta_dims.value_dim,
+            householders,
+        ))
+        .max(mamba_dims.map_or(0, |d| d.conv_dim()))
+        .max(1);
     let proj_width = (shape.qkvz_dim() + 2 * shape.delta_value_heads)
+        .max(delta::householder_proj_width(
+            conv_width,
+            delta_dims.key_heads,
+            delta_dims.value_heads,
+            delta_dims.value_dim,
+            householders,
+        ))
         .max(attn_proj)
         .max(mamba_dims.map_or(0, |d| d.proj_dim()))
         .max(1);
@@ -180,10 +201,7 @@ fn build_scratch_spec(
         streams: ext.streams,
         ff,
         proj_width,
-        conv_width: shape
-            .conv_dim()
-            .max(mamba_dims.map_or(0, |d| d.conv_dim()))
-            .max(1),
+        conv_width,
         value_width: value_width.max(1),
         q_width,
         kv_width: kv.len(),
@@ -210,6 +228,8 @@ fn build_scratch_spec(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_rows_and_moe_bytes(
     shape: &LoopShape,
+    delta_dims: delta::Dims,
+    householders: usize,
     dense_ff: usize,
     shared_ff: usize,
     has_gate: bool,
@@ -228,6 +248,8 @@ pub(super) fn plan_rows_and_moe_bytes(
 ) -> Result<u64, EngError> {
     let spec = build_scratch_spec(
         shape,
+        delta_dims,
+        householders,
         dense_ff,
         shared_ff,
         has_gate,
@@ -253,6 +275,8 @@ pub(super) fn plan_rows_and_moe_bytes(
 pub(super) fn open_rows_and_moe(
     ctx: &CudaContext,
     shape: &LoopShape,
+    delta_dims: delta::Dims,
+    householders: usize,
     dense_ff: usize,
     shared_ff: usize,
     has_gate: bool,
@@ -271,6 +295,8 @@ pub(super) fn open_rows_and_moe(
 ) -> Result<(Rows, Option<(moe::Dims, moe::Scratch)>), EngError> {
     let spec = build_scratch_spec(
         shape,
+        delta_dims,
+        householders,
         dense_ff,
         shared_ff,
         has_gate,
