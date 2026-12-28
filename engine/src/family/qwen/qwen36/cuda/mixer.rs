@@ -660,7 +660,7 @@ impl<'a> Mixers<'a> {
                 run.state.step_field(StepField::Pos)?,
                 status,
             )?;
-            ctx.sparse_decode(
+            ctx.sparse_decode_dispatch(
                 stream,
                 SparseDecodeShape {
                     n_kv_head: sp.n_kv_head(),
@@ -682,6 +682,7 @@ impl<'a> Mixers<'a> {
                     proj: Some(self.view(proj)?),
                     status,
                 },
+                sp.score_ordered(),
             )?;
             // R2, transactional: a refused decode wrote nothing to `out`, and this blocking
             // readback orders the chain before the dense fallback overwrites `out`.

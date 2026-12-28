@@ -349,6 +349,7 @@ pub(crate) struct SparseExec {
     fallbacks: std::cell::Cell<u64>,
     launches: Vec<std::cell::Cell<u64>>,
     sketch_prefix: sketch_binding::SketchPrefix,
+    score_ordered: bool,
     geom: SparseGeometry,
     cfg: SparseConfig,
     /// Admitted device bytes for receipts and teardown logs.
@@ -507,6 +508,7 @@ impl SparseExec {
         block_only: bool,
     ) -> Result<Self, EngError> {
         geom.check(&cfg)?;
+        let score_ordered = super::packed_topk::parse_score_ordered_env()?;
         let bytes = plane_bytes_with_sketch_options(
             &geom,
             &cfg,
@@ -646,6 +648,7 @@ impl SparseExec {
             fallbacks: std::cell::Cell::new(0),
             launches: vec![std::cell::Cell::new(0); geom.layers],
             sketch_prefix: sketch_binding::SketchPrefix::new(),
+            score_ordered,
             geom,
             cfg,
             admitted_bytes: bytes,
@@ -1002,6 +1005,11 @@ impl SparseExec {
 
     pub(crate) fn row(&self) -> usize {
         self.cfg.row()
+    }
+
+    /// Reports the resolved `FIFI_SPARSE_DECODE_SCORE_ORDERED` switch value.
+    pub(crate) fn score_ordered(&self) -> bool {
+        self.score_ordered
     }
 
     /// Clears the chain status word ahead of a queued `score -> topk -> decode` chain on `stream`.

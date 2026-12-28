@@ -217,7 +217,7 @@ impl CudaContext {
         not(test),
         allow(
             dead_code,
-            reason = "staged score-ordered sparse decode launcher until runtime dispatch wires it"
+            reason = "direct score-ordered entry retained for unit tests; runtime callers use sparse_decode_dispatch"
         )
     )]
     pub(crate) fn sparse_decode_score_ordered(
@@ -227,6 +227,17 @@ impl CudaContext {
         data: SparseDecodeData<'_>,
     ) -> Result<(), EngError> {
         self.sparse_decode_with_mode(stream, shape, data, true)
+    }
+
+    /// Dispatches [`Self::sparse_decode`] or its score-ordered variant from a resolved flag.
+    pub(crate) fn sparse_decode_dispatch(
+        &self,
+        stream: &DeviceStream,
+        shape: SparseDecodeShape,
+        data: SparseDecodeData<'_>,
+        score_ordered: bool,
+    ) -> Result<(), EngError> {
+        self.sparse_decode_with_mode(stream, shape, data, score_ordered)
     }
 
     fn sparse_decode_with_mode(

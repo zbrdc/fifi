@@ -61,10 +61,6 @@ pub(crate) fn parse_packed_topk_env() -> Result<bool, EngError> {
 }
 
 /// Reads `FIFI_SPARSE_DECODE_SCORE_ORDERED` (default off) and fails closed on malformed or non-UTF-8 text.
-#[allow(
-    dead_code,
-    reason = "production env reader staged for runtime dispatch wiring"
-)]
 pub(crate) fn parse_score_ordered_env() -> Result<bool, EngError> {
     parse_auto_or_bool_env(SPARSE_DECODE_SCORE_ORDERED_VAR)
         .map(|opt| opt.unwrap_or(false))
