@@ -906,7 +906,7 @@ fn sensenova_checks(
     checks: &mut Vec<Check>,
 ) {
     use crate::family::qwen::sensenova::serve::select_gguf;
-    use crate::server::config::check_sensenova_tokenizer_path;
+    use crate::family::serve_config::check_sensenova_tokenizer_path;
     use crate::tokenizer::gguf::GgufTokenizer;
 
     checks.retain(|check| check.name != "tokenizer files");
@@ -918,7 +918,6 @@ fn sensenova_checks(
         ));
     }
     let built = check_sensenova_tokenizer_path(model, tokenizer)
-        .map_err(|error| error.0)
         .and_then(|()| select_gguf(model).map_err(|error| error.describe()))
         .and_then(|path| {
             GgufTokenizer::read_alone(&path)
@@ -954,7 +953,7 @@ fn sensenova_decision_checks(
     checks: &mut Vec<Check>,
 ) {
     use crate::family::qwen::sensenova::decision::select_gguf;
-    use crate::server::config::check_sensenova_tokenizer_path;
+    use crate::family::serve_config::check_sensenova_tokenizer_path;
     use crate::tokenizer::gguf::GgufTokenizer;
 
     checks.retain(|check| check.name != "tokenizer files");
@@ -969,7 +968,6 @@ fn sensenova_decision_checks(
         ));
     }
     let built = check_sensenova_tokenizer_path(model, tokenizer)
-        .map_err(|error| error.0)
         .and_then(|()| select_gguf(model).map_err(|error| error.describe()))
         .and_then(|path| {
             GgufTokenizer::read_alone(&path)
@@ -1005,7 +1003,7 @@ fn nemochonk_checks(
     use crate::family::NEMOCHONK_TEMPLATE;
     use crate::family::nemochonk::checkpoint::CheckpointManifest;
     use crate::family::nemochonk::serve::{Backend, select_backend};
-    use crate::server::config::check_nemochonk_tokenizer_path;
+    use crate::family::serve_config::check_nemochonk_tokenizer_path;
     use crate::tokenizer::tekken::{
         bundle_from_tekken_dir_with_template, bundle_from_tekken_for_gguf,
     };
@@ -1019,7 +1017,6 @@ fn nemochonk_checks(
         ));
     }
     let built = check_nemochonk_tokenizer_path(model, tokenizer)
-        .map_err(|error| error.0)
         .and_then(|()| select_backend(model).map_err(|error| error.describe()))
         .and_then(|backend| match backend {
             Backend::Gguf(path) => bundle_from_tekken_for_gguf(

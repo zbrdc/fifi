@@ -387,7 +387,7 @@ pub(crate) fn collect(config: Option<&crate::server::config::Config>) -> BundleI
 /// at most one of the two is set, and the `or_else` never mixes members of
 /// both.
 fn engine_input(
-    engine: &crate::server::config::EngineConfig,
+    engine: &crate::family::serve_config::EngineConfig,
     facts: &HardwareFacts,
 ) -> EngineInput {
     let candidate = Candidate {
@@ -449,7 +449,7 @@ fn engine_input(
 /// The `config effective` rows for one entry, or the resolution
 /// refusal. Consults the same family environment settings as the CLI.
 fn effective_rows(
-    engine: &crate::server::config::EngineConfig,
+    engine: &crate::family::serve_config::EngineConfig,
     env: &crate::family::qwen::qwen36::settings::Q36Env,
 ) -> Result<Vec<Value>, String> {
     use crate::family::qwen::qwen36::factory::{DENSE_FAMILY, FAMILY};
@@ -982,9 +982,9 @@ mod tests {
     /// and without it there are no device rows to plan.
     fn flash_engine(
         flash_next: crate::family::qwen::flash_next::settings::FlashOptions,
-    ) -> (tempfile::TempDir, crate::server::config::EngineConfig) {
+    ) -> (tempfile::TempDir, crate::family::serve_config::EngineConfig) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let engine = crate::server::config::EngineConfig {
+        let engine = crate::family::serve_config::EngineConfig {
             id: "flash".to_string(),
             model_dir: dir.path().to_path_buf(),
             tokenizer_dir: dir.path().to_path_buf(),
@@ -1007,7 +1007,7 @@ mod tests {
         (dir, engine)
     }
 
-    fn flash_load_plan_detail(engine: &crate::server::config::EngineConfig) -> String {
+    fn flash_load_plan_detail(engine: &crate::family::serve_config::EngineConfig) -> String {
         let input = super::engine_input(engine, &synthetic_facts());
         let report = input
             .preflight
@@ -1118,7 +1118,7 @@ mod tests {
         let engine = &mut config.engines[0];
         let mut facts = synthetic_facts();
         facts.backends.cuda = true;
-        let settings_check = |engine: &crate::server::config::EngineConfig| {
+        let settings_check = |engine: &crate::family::serve_config::EngineConfig| {
             super::engine_input(engine, &facts)
                 .preflight
                 .expect("report")
@@ -1148,7 +1148,7 @@ mod tests {
     #[test]
     fn effective_rows_come_from_the_real_resolver_with_origins() {
         let model = q36_dir();
-        let engine = crate::server::config::EngineConfig {
+        let engine = crate::family::serve_config::EngineConfig {
             id: "q36".to_string(),
             model_dir: model.path().to_path_buf(),
             tokenizer_dir: model.path().to_path_buf(),

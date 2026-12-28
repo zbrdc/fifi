@@ -24,10 +24,11 @@ use crate::family::qwen::qwen36::{
     settings::Q36Options,
 };
 use crate::family::qwen::sensenova;
-use crate::server::config::{
-    Config, EngineConfig, StartupError, check_nemochonk_tokenizer_path,
-    check_sensenova_tokenizer_path, default_tokenizer_dir,
+use crate::family::serve_config::{
+    EngineConfig, check_nemochonk_tokenizer_path, check_sensenova_tokenizer_path,
+    default_tokenizer_dir,
 };
+use crate::server::config::{Config, StartupError};
 #[cfg(test)]
 use crate::server::config::{MINICPM5_FAMILY, RAON1_FAMILY};
 
@@ -236,7 +237,7 @@ fn validate_combined_slo(parsed: &ModelServeArgs) -> Result<(), StartupError> {
         || parsed.slo_adaptive_chunk
         || parsed.slo_itl_target_ms.is_some()
     {
-        let opts = crate::server::config::SloOptions {
+        let opts = crate::family::serve_config::SloOptions {
             mode: parsed.slo_mode.clone(),
             ttft_ms: parsed.slo_ttft_ms,
             tpot_ms: parsed.slo_tpot_ms,
@@ -899,7 +900,7 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
                 || args.slo_prefill_chunk.is_some()
                 || args.slo_adaptive_chunk
                 || args.slo_itl_target_ms.is_some())
-            .then_some(crate::server::config::SloOptions {
+            .then_some(crate::family::serve_config::SloOptions {
                 mode: args.slo_mode.clone(),
                 ttft_ms: args.slo_ttft_ms,
                 tpot_ms: args.slo_tpot_ms,
@@ -917,7 +918,10 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
     }
 }
 
-fn insert_slo_json(entry: &mut serde_json::Value, slo: Option<&crate::server::config::SloOptions>) {
+fn insert_slo_json(
+    entry: &mut serde_json::Value,
+    slo: Option<&crate::family::serve_config::SloOptions>,
+) {
     use serde_json::json;
     let Some(slo) = slo else {
         return;

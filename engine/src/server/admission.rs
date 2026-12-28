@@ -72,8 +72,9 @@ use crate::weights::{
     resolve_single_or_split_gguf, resolve_single_or_split_gguf_any_type,
 };
 
-use super::config::{EngineConfig, MINICPM5_ARCHITECTURE, RAON1_ARCHITECTURE};
+use super::config::{MINICPM5_ARCHITECTURE, RAON1_ARCHITECTURE};
 use super::fake;
+use crate::family::serve_config::EngineConfig;
 
 const DEFAULT_HEADER_LIMIT: u64 = 100_000_000;
 const DEFAULT_TENSOR_LIMIT: u64 = 1 << 30;

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::admission::RuntimeMemoryDemand;
-use super::config::{Config, EngineConfig, ResidencyOptions, StartupError};
+use super::config::{Config, ResidencyOptions, StartupError};
 #[cfg(test)]
 use super::residency_staging::reclaim_model_file_page_cache;
 use super::residency_staging::{
@@ -41,6 +41,7 @@ use crate::family::mem::{
     HOST_LEDGER_STAGE_KEY_ENV, HOST_LEDGER_VAR, HOST_LEDGER_WORKER_GRANT_ENV, HostFacts,
     HostLedger, Provenance, canonical_gpu_device_key,
 };
+use crate::family::serve_config::EngineConfig;
 use crate::weights::host_backing::{
     HostBackingClass, HostWeightBackingReceipt, LogicalRegionKind, SharedHostWeightBacking,
     WeightRegionExtent, host_weight_backing_enabled,

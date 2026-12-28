@@ -4,9 +4,9 @@
 //! client fixtures. It runs no model and makes no claim about any real family.
 //! The tokenizer files of the engine are trusted as found, because the files carry no pin.
 
-use super::config::EngineConfig;
 use crate::EngError;
 use crate::family::executor::{ExecutorOps, GenerationState};
+use crate::family::serve_config::EngineConfig;
 use crate::sched::worker::{Engine, ReadyNote, spawn_engine_noted};
 use crate::tokenizer::{DecodeBatch, DecodeFinish, Tokenizer, TokenizerBundle, TokenizerPin};
 use sha2::{Digest, Sha256};
@@ -189,9 +189,9 @@ mod tests {
     use super::{DEFAULT_REPLY, FakeEngine, ReplyExecutor, ReplySession, load_bundle, start};
     use crate::EngError;
     use crate::family::executor::{ExecutorOps, GenerationState};
+    use crate::family::serve_config::{EngineConfig, FakeOptions};
     use crate::sched::job::{Job, JobEvent};
     use crate::sched::worker::EngineState;
-    use crate::server::config::{EngineConfig, FakeOptions};
     use crate::tokenizer::{DecodeFinish, IncrementalDecoder};
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;

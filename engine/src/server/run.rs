@@ -10,9 +10,7 @@
 
 use std::io::Write as _;
 
-use super::config::{
-    Config, EngineConfig, MINICPM5_ARCHITECTURE, RAON1_ARCHITECTURE, StartupError, config_path,
-};
+use super::config::{Config, MINICPM5_ARCHITECTURE, RAON1_ARCHITECTURE, StartupError, config_path};
 use super::fake;
 use super::router::router;
 use super::state::{AppState, EngineEntry};
@@ -31,6 +29,7 @@ use crate::family::qwen::qwen36::factory as q36_factory;
 use crate::family::qwen::sensenova;
 use crate::family::raon::raon1;
 use crate::family::sampler::{LoadedDefaults, SamplingDefaults, file_extensions_enabled};
+use crate::family::serve_config::EngineConfig;
 use crate::sched::worker::{Engine, EngineNote, ReadyNote, ShutdownReport};
 use crate::storage_guard;
 use crate::tokenizer::TokenizerBundle;
@@ -604,7 +603,7 @@ fn start_engines(file: &Config) -> Result<(Vec<Engine>, Vec<EngineEntry>), Start
 /// loader, one evidence trail. `file_prefix_reuse` is the configuration file's flag, the one input
 /// the loop body took from the document.
 pub(crate) fn start_one(
-    config: &crate::server::config::EngineConfig,
+    config: &crate::family::serve_config::EngineConfig,
     file_prefix_reuse: Option<bool>,
 ) -> Result<(Engine, EngineEntry), StartupError> {
     check_family_backend(config).map_err(|error| {
@@ -792,7 +791,7 @@ pub(crate) fn start_one(
 }
 
 fn load_engine_defaults(
-    config: &crate::server::config::EngineConfig,
+    config: &crate::family::serve_config::EngineConfig,
 ) -> Result<(LoadedDefaults, std::path::PathBuf), StartupError> {
     // A Raon-1 directory or GGUF without `generation_config.json` reads sampling defaults
     // from the weights file's header, and the start line names that file directly.
@@ -838,7 +837,7 @@ fn load_engine_defaults(
 }
 
 fn resolve_engine_prefix_reuse(
-    config: &crate::server::config::EngineConfig,
+    config: &crate::family::serve_config::EngineConfig,
     file_prefix_reuse: Option<bool>,
 ) -> Result<(bool, String), StartupError> {
     // Resolve the flag once, before anything consumes it: qualified Flint
@@ -2779,9 +2778,10 @@ mod tests {
     use crate::family::qwen::qwen36::factory as q36_factory;
     use crate::family::qwen::qwen36::settings::Q36Options;
     use crate::family::sampler::SamplingDefaults;
+    use crate::family::serve_config::{EngineConfig, FakeOptions};
     use crate::sched::worker::PrefixCapability;
     use crate::sched::worker::{EngineNote, EngineState, ShutdownReport};
-    use crate::server::config::{Config, EngineConfig, FakeOptions, StartupError};
+    use crate::server::config::{Config, StartupError};
     use crate::server::state::AppState;
     use crate::server::testkit;
     use std::io::{Read, Write};

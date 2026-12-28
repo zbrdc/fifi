@@ -1,7 +1,7 @@
 //! The registry is a lookup — no starter runs here.
 
-use super::config::EngineConfig;
 use super::run::{StartedEngine, family_starter};
+use crate::family::serve_config::EngineConfig;
 use crate::sched::worker::ReadyNote;
 
 /// The registry is a lookup TABLE: two rows with the same name would

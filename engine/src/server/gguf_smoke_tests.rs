@@ -3,7 +3,8 @@
 //! SenseNova-Loop twin, which must give the same tokens with the DFlash2 draft step off and on,
 //! and the Inkling-2 parity of the sampling-file extensions policy, switch off, on and `0`.
 
-use super::{config::EngineConfig, run, state::AppState, testkit};
+use super::{run, state::AppState, testkit};
+use crate::family::serve_config::EngineConfig;
 use crate::{family::qwen::flash_next::settings::FlashEnv, sched::worker::Engine};
 use serde_json::{Value, json};
 use sha2::Digest as _;
