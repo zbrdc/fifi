@@ -6745,6 +6745,7 @@ impl<E: PartHost> WindowRows for PooledSessions<E> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PooledSessionsRefusal {
     Dflash2Active,
+    SpeculationActive,
     EnvDisabled,
 }
 
@@ -6752,6 +6753,7 @@ impl PooledSessionsRefusal {
     pub(crate) const fn reason(self) -> &'static str {
         match self {
             Self::Dflash2Active => "dflash2 speculation is active",
+            Self::SpeculationActive => "speculative decoding is active",
             Self::EnvDisabled => "FIFI_STEP_POOLED_SESSIONS is disabled",
         }
     }
@@ -6776,14 +6778,16 @@ pub(crate) fn pooled_sessions_refusal(
     None
 }
 
-/// Formats the operator notice for a DFlash-2 multi-session pooling refusal, or `None` for
-/// single-session starts and non-DFlash-2 refusals.
+/// Formats a speculation refusal notice for multi-session starts.
 pub(crate) fn format_pooled_sessions_refusal_notice(
     max_seqs: Option<usize>,
     refusal: PooledSessionsRefusal,
 ) -> Option<String> {
     let seqs = max_seqs.filter(|n| *n > 1)?;
-    if refusal != PooledSessionsRefusal::Dflash2Active {
+    if !matches!(
+        refusal,
+        PooledSessionsRefusal::Dflash2Active | PooledSessionsRefusal::SpeculationActive
+    ) {
         return None;
     }
     let target = if seqs == usize::MAX {
@@ -6795,6 +6799,23 @@ pub(crate) fn format_pooled_sessions_refusal_notice(
         "fifi: pooled multi-session serving disabled (requested max_seqs={target}, reason={}). Running single-session executor.",
         refusal.reason(),
     ))
+}
+
+/// Resolves a pooled start and logs a speculation refusal notice.
+pub(crate) fn resolve_pooled_with_speculation_notice(
+    pooled_preferred: bool,
+    speculation_active: bool,
+) -> bool {
+    if pooled_preferred && speculation_active {
+        if let Some(msg) = format_pooled_sessions_refusal_notice(
+            Some(usize::MAX),
+            PooledSessionsRefusal::SpeculationActive,
+        ) {
+            eprintln!("{msg}");
+        }
+        return false;
+    }
+    pooled_preferred
 }
 
 /// Resolves the funded pooled session count for a card start and logs a notice on DFlash-2
@@ -14412,5 +14433,36 @@ mod tests {
             resolve_pooled_sessions_with_notice(Some(8), false, true),
             None
         );
+    }
+
+    #[test]
+    fn pooled_sessions_speculation_refusal_formats_and_resolves() {
+        assert_eq!(
+            PooledSessionsRefusal::SpeculationActive.reason(),
+            "speculative decoding is active"
+        );
+        let msg = format_pooled_sessions_refusal_notice(
+            Some(usize::MAX),
+            PooledSessionsRefusal::SpeculationActive,
+        )
+        .expect("unbounded speculation refusal emits notice");
+        assert!(msg.contains("requested max_seqs=unbounded"));
+        assert!(msg.contains("reason=speculative decoding is active"));
+        assert!(msg.contains("Running single-session executor."));
+
+        for inactive in [Some(1), None] {
+            assert_eq!(
+                format_pooled_sessions_refusal_notice(
+                    inactive,
+                    PooledSessionsRefusal::SpeculationActive
+                ),
+                None
+            );
+        }
+
+        assert!(!resolve_pooled_with_speculation_notice(true, true));
+        assert!(resolve_pooled_with_speculation_notice(true, false));
+        assert!(!resolve_pooled_with_speculation_notice(false, true));
+        assert!(!resolve_pooled_with_speculation_notice(false, false));
     }
 }

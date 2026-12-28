@@ -1,12 +1,12 @@
 //! Both reference backends use the shared token session and sampler.
 
-use crate::family::inkling::inkling2::switches::Switch;
 use std::path::Path;
 
 use super::{
     TextBackend,
     cpu_forward::{CpuForward, ServeState},
     phase_profile::{Step, Work},
+    switches::Switch,
 };
 use crate::{
     EngError,
@@ -14,6 +14,7 @@ use crate::{
         engine_announce as planned,
         executor::{EitherExecutor, SerialDecode, SpeculativeDecode},
         inkling::pooled::emit_prefix_io_log,
+        pooled_sessions::resolve_pooled_with_speculation_notice,
         sampler::Sampler,
         session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits},
         speculate::{driver::Speculator, dspark::DsparkDrafter, dspark_gguf::DsparkGguf},
@@ -128,9 +129,11 @@ pub(crate) fn start_engine(
         let limits = settings.prefix_limits();
         forward.validate_tokenizer(vocab_size, &eos)?;
         let t_cuda = std::time::Instant::now();
-        let pooled_init =
-            (backend == TextBackend::Cuda && draft.is_none() && pooled_pref == Some(true))
-                .then(|| crate::family::cell_pool::INITIAL_CELLS.min(context as usize));
+        let pooled_init = resolve_pooled_with_speculation_notice(
+            backend == TextBackend::Cuda && pooled_pref == Some(true),
+            draft.is_some(),
+        )
+        .then(|| crate::family::cell_pool::INITIAL_CELLS.min(context as usize));
         let mut forward = match backend {
             TextBackend::Cpu => forward,
             TextBackend::Cuda => {
