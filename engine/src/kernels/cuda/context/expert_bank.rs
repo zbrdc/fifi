@@ -1057,11 +1057,11 @@ mod tests {
             quant: [GgufType::F32, GgufType::Iq2Xxs, GgufType::Iq3S],
         };
         let cases = [
-            ([GgufType::Iq1M, GgufType::Iq3S], [28_672, 56_320]),
+            ([GgufType::Q2K, GgufType::Iq3S], [43_008, 56_320]),
             ([GgufType::Iq2Xxs, GgufType::Iq2S], [33_792, 41_984]),
             ([GgufType::Iq2Xs, GgufType::Iq3Xxs], [37_888, 50_176]),
             ([GgufType::Q20, GgufType::Iq4Xs], [36_864, 69_632]),
-            ([GgufType::Q2K, GgufType::Iq4Nl], [43_008, 73_728]),
+            ([GgufType::Iq1M, GgufType::Iq4Nl], [28_672, 73_728]),
         ];
         for (pair, want) in cases {
             let geom = ExpertBankGeometry {

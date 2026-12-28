@@ -452,8 +452,9 @@ impl GgufExpertIndex {
         Ok(Some(first))
     }
 
-    /// Refuses any present stack whose type has no native kernel or whose row length is not whole
-    /// blocks of its type. Supports both gated and ungated layers and names the offending tensor.
+    /// Refuses any present stack whose type has no native kernel or whose row length is off its
+    /// block grid. Uses `hidden` for gate and up, and `inter` for down. Supports both gated and
+    /// ungated layers and names the offending tensor.
     pub fn require_native_rows(&self, hidden: usize, inter: usize) -> Result<(), LocatorError> {
         for layer in 0..self.layers.len() {
             let slices = self.slices(layer, 0)?;
@@ -1353,12 +1354,55 @@ mod tests {
         .expect("index with F32 opens before native check");
         let err = bad_index
             .require_native_rows(SHAPE.0, SHAPE.1)
-            .expect_err("F32 rejected");
+            .expect_err("F32 up rejected");
         assert!(
             matches!(
                 &err,
                 LocatorError::BadTensor { name, why }
                     if name == "blk.0.ffn_up_exps.weight" && why.contains("F32")
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        let bad_down_tensors = vec![
+            T {
+                name: "blk.0.ffn_up_exps.weight".into(),
+                dims: vec![SHAPE.0 as u64, SHAPE.1 as u64, N_EXPERTS as u64],
+                ty: GgufType::Iq3S,
+                payload: vec![0u8; 56_320 * N_EXPERTS],
+            },
+            T {
+                name: "blk.0.ffn_down_exps.weight".into(),
+                dims: vec![SHAPE.1 as u64, SHAPE.0 as u64, N_EXPERTS as u64],
+                ty: GgufType::F32,
+                payload: vec![0u8; 524_288 * N_EXPERTS],
+            },
+        ];
+        let bad_down_path = dir.path().join("ungated_down_f32.gguf");
+        write(&bad_down_path, &[], &bad_down_tensors);
+        let bad_down_weights =
+            GgufWeights::open_any_type(&bad_down_path, LIMITS, None).expect("open bad down");
+        let bad_down_len = std::fs::metadata(&bad_down_path)
+            .expect("stat bad down")
+            .len();
+        let bad_down_index = GgufExpertIndex::new(
+            bad_down_weights.header(),
+            &[bad_down_len],
+            &ExpertTensorNames::up_down(),
+            1,
+            N_EXPERTS,
+            SHAPE,
+            None,
+        )
+        .expect("index with F32 down opens before native check");
+        let err = bad_down_index
+            .require_native_rows(SHAPE.0, SHAPE.1)
+            .expect_err("F32 down rejected");
+        assert!(
+            matches!(
+                &err,
+                LocatorError::BadTensor { name, why }
+                    if name == "blk.0.ffn_down_exps.weight" && why.contains("F32")
             ),
             "unexpected error: {err:?}"
         );
