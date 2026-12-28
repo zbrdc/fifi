@@ -79,10 +79,6 @@ pub(in crate::kernels::cuda) struct EmbedRaw<'a> {
     pub(in crate::kernels::cuda) k: c_int,
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(align)
-}
-
 struct Needs {
     tiles: usize,
     ids: usize,
@@ -116,10 +112,10 @@ fn needs(call: &EmbedRaw<'_>) -> Option<Needs> {
 
 fn check_embed(call: &EmbedRaw<'_>) -> Result<(), DeviceFailure> {
     let need = needs(call).ok_or_else(invalid_argument)?;
-    let sized = fits(&call.tiles, need.tiles, 16)
-        && fits(&call.ids, need.ids, 4)
-        && fits(&call.x, need.x, 16)
-        && fits(&call.status, size_of::<c_int>(), 4);
+    let sized = call.tiles.fits(need.tiles, 16)
+        && call.ids.fits(need.ids, 4)
+        && call.x.fits(need.x, 16)
+        && call.status.fits(size_of::<c_int>(), 4);
     let (tiles, ids) = (
         Span::of(&call.tiles, need.tiles),
         Span::of(&call.ids, need.ids),
@@ -256,10 +252,10 @@ fn dense_needs(call: &EmbedDenseRaw<'_>) -> Option<Needs> {
 
 fn check_dense(call: &EmbedDenseRaw<'_>) -> Result<(), DeviceFailure> {
     let need = dense_needs(call).ok_or_else(invalid_argument)?;
-    let sized = fits(&call.table, need.tiles, 16)
-        && fits(&call.ids, need.ids, 4)
-        && fits(&call.x, need.x, 16)
-        && fits(&call.status, size_of::<c_int>(), 4);
+    let sized = call.table.fits(need.tiles, 16)
+        && call.ids.fits(need.ids, 4)
+        && call.x.fits(need.x, 16)
+        && call.status.fits(size_of::<c_int>(), 4);
     let table = Span::of(&call.table, need.tiles);
     let ids = Span::of(&call.ids, need.ids);
     let x = Span::of(&call.x, need.x);

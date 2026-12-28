@@ -143,13 +143,10 @@ fn needs(ints: &SparseSketchInts) -> Result<Needs, DeviceFailure> {
 
 /// Alignment 4: the kernel reads f32 words and writes fp16 values in 2-byte cells at a 4-byte
 /// aligned base (the plane layout keeps every cell 2-aligned; the allocation is 4-aligned).
-fn fits(range: &RawRange<'_>, need: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(4)
-}
-
 fn check_data(io: &SparseSketchDataRaw<'_>) -> Result<(), DeviceFailure> {
     let need = needs(&io.ints)?;
-    if !(fits(&io.k, need.rows) && fits(&io.basis, need.basis) && fits(&io.sketch, need.sketch)) {
+    if !(io.k.fits(need.rows, 4) && io.basis.fits(need.basis, 4) && io.sketch.fits(need.sketch, 4))
+    {
         return Err(invalid_argument());
     }
     let written = Span::of(&io.sketch, need.sketch);
@@ -164,7 +161,7 @@ fn check_words(
     io: &SparseSketchDataRaw<'_>,
     words: &SparseSketchWordsRaw<'_>,
 ) -> Result<(), DeviceFailure> {
-    if !(fits(&words.pos, 4) && fits(&words.status, 4)) {
+    if !(words.pos.fits(4, 4) && words.status.fits(4, 4)) {
         return Err(invalid_argument());
     }
     let need = needs(&io.ints)?;

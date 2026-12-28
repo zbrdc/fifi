@@ -69,10 +69,6 @@ pub(in crate::kernels::cuda) struct StridedLogitsRaw<'a> {
     pub(in crate::kernels::cuda) logit_stride: usize,
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(align)
-}
-
 /// Queues the strided logits launch of `io`.
 pub(in crate::kernels::cuda) fn router_logits_strided_launch(
     stream: &RawStream,
@@ -100,9 +96,9 @@ pub(in crate::kernels::cuda) fn router_logits_strided_launch(
         .and_then(|floats| floats.checked_mul(4))
         .ok_or_else(invalid_argument)?;
     let logits = Span::of(&io.logits, logits_bytes);
-    if !(fits(&io.x, x_bytes, 16)
-        && fits(&io.w, w_bytes, 16)
-        && fits(&io.logits, logits_bytes, 4)
+    if !(io.x.fits(x_bytes, 16)
+        && io.w.fits(w_bytes, 16)
+        && io.logits.fits(logits_bytes, 4)
         && logits.apart(&Span::of(&io.x, x_bytes))
         && logits.apart(&Span::of(&io.w, w_bytes)))
     {

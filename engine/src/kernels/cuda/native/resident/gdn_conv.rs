@@ -153,19 +153,15 @@ fn call_sizes(call: &GdnConvRaw<'_>) -> Option<Sizes> {
     })
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(align)
-}
-
 /// `proj` and `w` are read only and may overlap each other; every range the kernel writes
 /// must be apart.
 fn check_gdn_conv(call: &GdnConvRaw<'_>) -> Result<(c_int, c_int, c_int), DeviceFailure> {
     let ints = call_ints(call).ok_or_else(invalid_argument)?;
     let need = call_sizes(call).ok_or_else(invalid_argument)?;
-    let sized = fits(&call.proj, need.proj, WORD_ALIGN)
-        && fits(&call.w, need.w, TAPS_ALIGN)
-        && fits(&call.state, need.state, WORD_ALIGN)
-        && fits(&call.out, need.out, WORD_ALIGN);
+    let sized = call.proj.fits(need.proj, WORD_ALIGN)
+        && call.w.fits(need.w, TAPS_ALIGN)
+        && call.state.fits(need.state, WORD_ALIGN)
+        && call.out.fits(need.out, WORD_ALIGN);
     let state = Span::of(&call.state, need.state);
     let out = Span::of(&call.out, need.out);
     let apart = state.apart(&out)

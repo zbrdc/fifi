@@ -299,10 +299,6 @@ fn product(factors: &[usize]) -> Result<usize, DeviceFailure> {
         .ok_or_else(invalid_argument)
 }
 
-fn fits(range: &RawRange<'_>, need: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(4)
-}
-
 pub(in crate::kernels::cuda) fn sparse_block_sketch_reset_launch(
     stream: &RawStream,
     bounds: RawRange<'_>,
@@ -315,7 +311,7 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_reset_launch(
         size(ints.rank)?,
         2,
     ])?;
-    if !fits(&bounds, need) {
+    if !bounds.fits(need, 4) {
         return Err(invalid_argument());
     }
     let args = ResetArgsRaw {
@@ -346,7 +342,7 @@ fn check_append_data(
     let k_need = product(&[rows, hkv, hd, 4])?;
     let b_need = product(&[hkv, rank, hd, 4])?;
     let bounds_need = product(&[hkv, blocks, 2, rank, 2])?;
-    if !(fits(&io.k, k_need) && fits(&io.basis, b_need) && fits(&io.bounds, bounds_need)) {
+    if !(io.k.fits(k_need, 4) && io.basis.fits(b_need, 4) && io.bounds.fits(bounds_need, 4)) {
         return Err(invalid_argument());
     }
     let written = Span::of(&io.bounds, bounds_need);
@@ -362,7 +358,7 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_append_launch(
     words: BlockSketchWordsRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let (k_need, b_need, bounds_need) = check_append_data(&io)?;
-    if !(fits(&words.pos, 4) && fits(&words.status, 4)) {
+    if !(words.pos.fits(4, 4) && words.status.fits(4, 4)) {
         return Err(invalid_argument());
     }
     let status_span = Span::of(&words.status, 4);
@@ -439,10 +435,10 @@ fn check_append_fused_data(
     let b_need = product(&[hkv, rank, hd, 4])?;
     let sketch_need = product(&[hkv, cells, rank, 2])?;
     let bounds_need = product(&[hkv, blocks, 2, rank, 2])?;
-    if !(fits(&io.k, k_need)
-        && fits(&io.basis, b_need)
-        && fits(&io.sketch, sketch_need)
-        && fits(&io.bounds, bounds_need))
+    if !(io.k.fits(k_need, 4)
+        && io.basis.fits(b_need, 4)
+        && io.sketch.fits(sketch_need, 4)
+        && io.bounds.fits(bounds_need, 4))
     {
         return Err(invalid_argument());
     }
@@ -467,7 +463,7 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_append_fused_launch(
     words: BlockSketchWordsRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let (k_need, b_need, sketch_need, bounds_need) = check_append_fused_data(&io)?;
-    if !(fits(&words.pos, 4) && fits(&words.status, 4)) {
+    if !(words.pos.fits(4, 4) && words.status.fits(4, 4)) {
         return Err(invalid_argument());
     }
     let status_span = Span::of(&words.status, 4);
@@ -575,11 +571,11 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_score_launch(
     let b_need = product(&[hkv, rank, hd, 4])?;
     let bounds_need = product(&[hkv, blocks, 2, rank, 2])?;
     let out_need = product(&[hkv, blocks, 4])?;
-    if !(fits(&io.q, q_need)
-        && fits(&io.basis, b_need)
-        && fits(&io.bounds, bounds_need)
-        && fits(&io.block_scores, out_need)
-        && fits(&io.status, 4))
+    if !(io.q.fits(q_need, 4)
+        && io.basis.fits(b_need, 4)
+        && io.bounds.fits(bounds_need, 4)
+        && io.block_scores.fits(out_need, 4)
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -676,12 +672,12 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_score_split_launch(
         .checked_add(qz_floats)
         .ok_or_else(invalid_argument)?;
     let part_need = product(&[part_floats, 4])?;
-    if !(fits(&io.q, q_need)
-        && fits(&io.basis, b_need)
-        && fits(&io.bounds, bounds_need)
-        && fits(&io.block_scores, out_need)
-        && fits(&partials, part_need)
-        && fits(&io.status, 4))
+    if !(io.q.fits(q_need, 4)
+        && io.basis.fits(b_need, 4)
+        && io.bounds.fits(bounds_need, 4)
+        && io.block_scores.fits(out_need, 4)
+        && partials.fits(part_need, 4)
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }

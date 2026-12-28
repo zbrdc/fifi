@@ -258,6 +258,11 @@ impl RawRange<'_> {
         self.bytes
     }
 
+    /// Returns `true` for a range holding at least `need` bytes at an `align`-byte offset.
+    pub(in crate::kernels::cuda) fn fits(&self, need: usize, align: usize) -> bool {
+        self.bytes >= need && self.offset.is_multiple_of(align)
+    }
+
     pub(in crate::kernels::cuda) fn address(&self) -> *mut c_void {
         // SAFETY: `RawRange::new` / `RawRange::new_leased_vmm` proved `offset + bytes <= alloc`
         // with `bytes > 0`, so the offset is inside the live allocation or leased VA reservation.
@@ -1220,7 +1225,7 @@ type Region<'c, 'a> = (&'c RawRange<'a>, usize, usize, bool);
 fn check_regions(regions: &[Region<'_, '_>]) -> Result<(), DeviceFailure> {
     let sized = regions
         .iter()
-        .all(|&(range, need, align, _)| range.bytes >= need && range.offset.is_multiple_of(align));
+        .all(|&(range, need, align, _)| range.fits(need, align));
     let spans: Vec<(Span<'_>, bool)> = regions
         .iter()
         .map(|&(range, need, _, written)| (Span::of(range, need), written))

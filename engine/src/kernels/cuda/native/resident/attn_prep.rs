@@ -140,25 +140,21 @@ fn needs(ints: &AttnInts) -> Result<Needs, DeviceFailure> {
     })
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(align)
-}
-
 fn check_fit(io: &AttnPrepRaw<'_>, need: &Needs) -> bool {
-    fits(&io.proj, need.proj, 4)
+    io.proj.fits(need.proj, 4)
         && io
             .norms
             .as_ref()
-            .is_none_or(|(q, k)| fits(q, need.norm, 4) && fits(k, need.norm, 4))
-        && fits(&io.q, need.q, 16)
-        && fits(&io.k_cache, need.cache, 16)
-        && fits(&io.v_cache, need.cache, 16)
-        && fits(&io.pos, 4, 4)
-        && fits(&io.status, 4, 4)
+            .is_none_or(|(q, k)| q.fits(need.norm, 4) && k.fits(need.norm, 4))
+        && io.q.fits(need.q, 16)
+        && io.k_cache.fits(need.cache, 16)
+        && io.v_cache.fits(need.cache, 16)
+        && io.pos.fits(4, 4)
+        && io.status.fits(4, 4)
         && io
             .inv_freq
             .as_ref()
-            .is_none_or(|range| fits(range, need.inv_freq, 4))
+            .is_none_or(|range| range.fits(need.inv_freq, 4))
 }
 
 /// The touched extents are compared, not the whole ranges, so `pos` and `status` may sit in

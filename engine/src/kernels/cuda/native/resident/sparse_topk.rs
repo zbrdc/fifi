@@ -218,10 +218,6 @@ fn needs_block_mass(ints: &SparseBlockMassInts) -> Result<(usize, usize), Device
 }
 
 /// Alignment 4: the f32 scores, the u32 index rows, the u32 counts and the device words.
-fn fits(range: &RawRange<'_>, need: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(4)
-}
-
 fn check_disjoint(written: &[Span], read: &[Span]) -> Result<(), DeviceFailure> {
     for (i, a) in written.iter().enumerate() {
         let apart = written[i + 1..]
@@ -241,11 +237,11 @@ pub(in crate::kernels::cuda) fn sparse_topk_launch(
     words: SparseTopkWordsRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let (scores, indices, counts) = needs(&io.ints)?;
-    if !(fits(&io.scores, scores)
-        && fits(&io.indices, indices)
-        && fits(&io.counts, counts)
-        && fits(&words.pos, 4)
-        && fits(&words.status, 4))
+    if !(io.scores.fits(scores, 4)
+        && io.indices.fits(indices, 4)
+        && io.counts.fits(counts, 4)
+        && words.pos.fits(4, 4)
+        && words.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -291,10 +287,10 @@ pub(in crate::kernels::cuda) fn sparse_block_mass_launch(
     words: SparseTopkWordsRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let (scores, block_sums) = needs_block_mass(&io.ints)?;
-    if !(fits(&io.scores, scores)
-        && fits(&io.block_sums, block_sums)
-        && fits(&words.pos, 4)
-        && fits(&words.status, 4))
+    if !(io.scores.fits(scores, 4)
+        && io.block_sums.fits(block_sums, 4)
+        && words.pos.fits(4, 4)
+        && words.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -354,12 +350,12 @@ pub(in crate::kernels::cuda) fn sparse_topk_packed_launch(
     words: SparseTopkWordsRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let (scores, indices, counts) = needs_packed(&io.ints)?;
-    if !(fits(&io.scores, scores)
-        && fits(&io.indices, indices)
-        && io.packed_keys.as_ref().is_none_or(|k| fits(k, indices))
-        && fits(&io.counts, counts)
-        && fits(&words.pos, 4)
-        && fits(&words.status, 4))
+    if !(io.scores.fits(scores, 4)
+        && io.indices.fits(indices, 4)
+        && io.packed_keys.as_ref().is_none_or(|k| k.fits(indices, 4))
+        && io.counts.fits(counts, 4)
+        && words.pos.fits(4, 4)
+        && words.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }

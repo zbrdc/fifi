@@ -176,10 +176,6 @@ pub(in crate::kernels::cuda) struct QsaAttnRaw<'a> {
     pub(in crate::kernels::cuda) kv_f32: bool,
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes() >= need && range.offset().is_multiple_of(align)
-}
-
 fn check_attn(call: &QsaAttnRaw<'_>) -> Result<QsaAttnBytes, DeviceFailure> {
     let need = call
         .dims
@@ -190,14 +186,14 @@ fn check_attn(call: &QsaAttnRaw<'_>) -> Result<QsaAttnBytes, DeviceFailure> {
         })
         .ok_or_else(invalid_argument)?;
     let proj = call.dims.proj_bytes(call.ld).ok_or_else(invalid_argument)?;
-    let word_fits = |r: &Option<RawRange<'_>>| r.as_ref().is_none_or(|r| fits(r, FLOAT, FLOAT));
-    let sized = fits(&call.q, need.q, WIDE)
-        && fits(&call.proj, proj, FLOAT)
-        && fits(&call.k_cache, need.cache, WIDE)
-        && fits(&call.v_cache, need.cache, WIDE)
-        && fits(&call.chosen, need.chosen, FLOAT)
-        && fits(&call.part, need.part, FLOAT)
-        && fits(&call.out, need.out, FLOAT)
+    let word_fits = |r: &Option<RawRange<'_>>| r.as_ref().is_none_or(|r| r.fits(FLOAT, FLOAT));
+    let sized = call.q.fits(need.q, WIDE)
+        && call.proj.fits(proj, FLOAT)
+        && call.k_cache.fits(need.cache, WIDE)
+        && call.v_cache.fits(need.cache, WIDE)
+        && call.chosen.fits(need.chosen, FLOAT)
+        && call.part.fits(need.part, FLOAT)
+        && call.out.fits(need.out, FLOAT)
         && word_fits(&call.pos)
         && word_fits(&call.status);
     let mut written = vec![

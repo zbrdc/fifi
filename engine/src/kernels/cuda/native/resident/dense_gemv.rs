@@ -319,15 +319,11 @@ fn projection_need(dims: GemvDims, dtype: DenseDtype) -> Option<DenseGemvBytes> 
     })
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes() >= need && range.offset().is_multiple_of(align)
-}
-
 /// The result is apart from both inputs; the inputs may share bytes.
 fn check(call: &DenseGemvRaw<'_>, need: DenseGemvBytes) -> Result<(), DeviceFailure> {
-    let sized = fits(&call.w, need.w, call.dtype.weight_alignment())
-        && fits(&call.x, need.x, FLOAT)
-        && fits(&call.y, need.y, FLOAT);
+    let sized = call.w.fits(need.w, call.dtype.weight_alignment())
+        && call.x.fits(need.x, FLOAT)
+        && call.y.fits(need.y, FLOAT);
     let out = Span::of(&call.y, need.y);
     let apart = out.apart(&Span::of(&call.w, need.w)) && out.apart(&Span::of(&call.x, need.x));
     if !(sized && apart) {
@@ -476,7 +472,7 @@ pub(in crate::kernels::cuda) fn try_expert_panel(
         return Ok(false);
     }
     let bytes = call.dims.rows * call.dims.cols * 2;
-    if !fits(&tmp, bytes, 16) || call.dims.ld_x > GEMV_MAX_LD || call.dims.ld_y > GEMV_MAX_LD {
+    if !tmp.fits(bytes, 16) || call.dims.ld_x > GEMV_MAX_LD || call.dims.ld_y > GEMV_MAX_LD {
         return Ok(false);
     }
     let need = typed_wmma_need(call.dims, call.dtype).ok_or_else(invalid_argument)?;

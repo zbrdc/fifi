@@ -112,12 +112,8 @@ fn needs(call: &CombineRaw<'_>) -> Option<Need> {
     })
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(align)
-}
-
 fn fits_if_given(range: Option<&RawRange<'_>>, need: usize, align: usize) -> bool {
-    range.is_none_or(|range| fits(range, need, align))
+    range.is_none_or(|range| range.fits(need, align))
 }
 
 fn out_apart(call: &CombineRaw<'_>, need: &Need) -> bool {
@@ -140,12 +136,12 @@ fn out_apart(call: &CombineRaw<'_>, need: &Need) -> bool {
 fn check_combine(call: &CombineRaw<'_>) -> Result<(), DeviceFailure> {
     let need = needs(call).ok_or_else(invalid_argument)?;
     let paired = call.shared_gate.is_some() == call.shared.is_some();
-    let sized = fits(&call.res, need.rows, 16)
-        && fits(&call.down, need.down, 16)
-        && fits(&call.weights, need.weights, 4)
+    let sized = call.res.fits(need.rows, 16)
+        && call.down.fits(need.down, 16)
+        && call.weights.fits(need.weights, 4)
         && fits_if_given(call.shared_gate.as_ref(), need.gate, 4)
         && fits_if_given(call.shared.as_ref(), need.rows, 16)
-        && fits(&call.out, need.rows, 16);
+        && call.out.fits(need.rows, 16);
     if !(paired && sized && out_apart(call, &need)) {
         return Err(invalid_argument());
     }

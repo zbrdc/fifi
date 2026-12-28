@@ -168,9 +168,9 @@ fn check_argmax_rows(call: &ArgmaxRowsRaw<'_>) -> Result<(usize, usize), DeviceF
         .ok_or_else(invalid_argument)?;
     let part_bytes = m * ARGMAX_PART_BYTES;
     let result_bytes = pair_table_bytes(m);
-    let sized = fits(&call.logits, logits_bytes, WORD_ALIGN)
-        && fits(&call.part, part_bytes, WORD_ALIGN)
-        && fits(&call.result, result_bytes, PAIR_ALIGN);
+    let sized = call.logits.fits(logits_bytes, WORD_ALIGN)
+        && call.part.fits(part_bytes, WORD_ALIGN)
+        && call.result.fits(result_bytes, PAIR_ALIGN);
     let logits = Span::of(&call.logits, logits_bytes);
     let part = Span::of(&call.part, part_bytes);
     let result = Span::of(&call.result, result_bytes);
@@ -235,12 +235,12 @@ fn check_verify_onehot(call: &VerifyOneHotRaw<'_>) -> Result<(), DeviceFailure> 
         .ok_or_else(invalid_argument)?;
     let drafts_bytes = (m - 1) * 4;
     let result_bytes = m * 8;
-    let sized = fits(&call.logits, logits_bytes, WORD_ALIGN)
-        && fits(&call.result, result_bytes, PAIR_ALIGN)
+    let sized = call.logits.fits(logits_bytes, WORD_ALIGN)
+        && call.result.fits(result_bytes, PAIR_ALIGN)
         && call
             .drafts
             .as_ref()
-            .is_none_or(|drafts| fits(drafts, drafts_bytes, WORD_ALIGN));
+            .is_none_or(|drafts| drafts.fits(drafts_bytes, WORD_ALIGN));
     let logits = Span::of(&call.logits, logits_bytes);
     let result = Span::of(&call.result, result_bytes);
     let mut apart = logits.apart(&result);
@@ -301,8 +301,8 @@ pub(in crate::kernels::cuda) fn window_status_fold_launch(
     let params = Span::of(&call.params, STEP_PARAMS_BYTES);
     let flag = Span::of(&call.flag, FLAG_BYTES);
     let table = Span::of(&call.result, table_bytes);
-    if !(fits(&call.flag, FLAG_BYTES, WORD_ALIGN)
-        && fits(&call.result, table_bytes, PAIR_ALIGN)
+    if !(call.flag.fits(FLAG_BYTES, WORD_ALIGN)
+        && call.result.fits(table_bytes, PAIR_ALIGN)
         && params.apart(&flag)
         && params.apart(&table)
         && flag.apart(&table))
@@ -350,8 +350,8 @@ pub(in crate::kernels::cuda) fn verify_greedy_launch(
     let table_bytes = report_table_bytes(m);
     let ids = Span::of(&call.ids, ids_bytes);
     let table = Span::of(&call.result, table_bytes);
-    if !(fits(&call.ids, ids_bytes, WORD_ALIGN)
-        && fits(&call.result, table_bytes, PAIR_ALIGN)
+    if !(call.ids.fits(ids_bytes, WORD_ALIGN)
+        && call.result.fits(table_bytes, PAIR_ALIGN)
         && ids.apart(&table))
     {
         return Err(invalid_argument());
@@ -372,12 +372,8 @@ pub(in crate::kernels::cuda) fn verify_greedy_launch(
     checked(status, stage)
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(align)
-}
-
 fn check_params(params: &RawRange<'_>) -> Result<(), DeviceFailure> {
-    if fits(params, STEP_PARAMS_BYTES, WORD_ALIGN) {
+    if params.fits(STEP_PARAMS_BYTES, WORD_ALIGN) {
         return Ok(());
     }
     Err(invalid_argument())
