@@ -1,18 +1,23 @@
-//! Admission counters for the live scheduler, plus the staged whole-context
-//! admission, latency-budgeted prefill chunking, and preemption policy.
+//! Admission counters and runtime scheduling policies for the live scheduler,
+//! plus the staged whole-context admission and latency-budgeted chunking model.
 //!
-//! [`AdmissionCounters`] is the only production-wired contract: `sched::worker`
-//! and `sched::batch_worker` record into it, and its snapshot feeds the metrics
-//! and status routes. The policy types below it have no production caller, so
-//! they compile for tests only, which exercise them together with the staged
-//! `family::step_sessions` contract. Wiring a policy into `batch_worker` lifts
-//! its `#[cfg(test)]` gate in the same change and updates the shared execution
-//! ledger row that records the staged status.
+//! [`AdmissionCounters`], [`StepMixPolicy`], [`PreemptCandidate`],
+//! [`PreemptDecision`], and [`select_preemption_victim`] are production-wired:
+//! `sched::worker` and `sched::batch_worker` consume them behind the default-off
+//! `FIFI_STEP_MIX` and `FIFI_SCHED_PREEMPTION` switches, and counter snapshots
+//! feed the metrics and status routes. [`AdmissionPolicy`] and [`ChunkBudget`]
+//! remain test-only alongside the staged `family::step_sessions` contract.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
 use crate::EngError;
+
+/// Default-off tri-state switch enabling live scheduler preemption in `batch_worker`.
+pub(crate) const SCHED_PREEMPTION_VAR: &str = "FIFI_SCHED_PREEMPTION";
+
+/// Default-off tri-state switch enabling `StepMixPolicy` prefill row bounding under active decode.
+pub(crate) const STEP_MIX_VAR: &str = "FIFI_STEP_MIX";
 
 /// Default maximum share of usable KV block capacity that a single maximum-context
 /// sequence is permitted to occupy at startup.
@@ -305,19 +310,17 @@ impl ChunkBudget {
 /// Controls the prefill row budget per scheduler tick given active decode concurrency. The policy
 /// bounds the inter-token decode latency for cold prompts that arrive alongside live streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(test)]
 pub struct StepMixPolicy {
-    /// Total row budget per tick when decoding is active.
+    /// Total row budget per tick with active decoding.
     pub max_tick_rows: usize,
-    /// Minimum prefill rows granted per tick when cold prompts are waiting.
+    /// Minimum prefill rows granted per tick for waiting cold prompts.
     pub min_prefill_rows: usize,
-    /// Upper bound on prefill rows whenever at least one sequence is actively decoding.
+    /// Upper bound on prefill rows with at least one sequence actively decoding.
     pub max_prefill_rows_with_decode: usize,
     /// Row-equivalent budget consumed by each active decode sequence.
     pub decode_row_weight: usize,
 }
 
-#[cfg(test)]
 impl Default for StepMixPolicy {
     fn default() -> Self {
         Self {
@@ -329,7 +332,6 @@ impl Default for StepMixPolicy {
     }
 }
 
-#[cfg(test)]
 impl StepMixPolicy {
     /// Computes the prefill row budget for one tick given `active_decode` ready sequences.
     pub fn prefill_row_budget(&self, active_decode: usize) -> usize {
@@ -344,6 +346,58 @@ impl StepMixPolicy {
     }
 }
 
+/// Parses [`SCHED_PREEMPTION_VAR`] with default-off polarity and fail-closed diagnostics.
+pub(crate) fn preemption_enabled_from_raw(raw: Option<&str>) -> (bool, Option<String>) {
+    match crate::env_switch::resolve_tri_state_override(SCHED_PREEMPTION_VAR, None, raw, false) {
+        Ok(enabled) => (enabled, None),
+        Err(err) => (false, Some(err)),
+    }
+}
+
+/// Reads [`SCHED_PREEMPTION_VAR`] through the shared env resolver (default off, fails closed).
+pub(crate) fn preemption_enabled_from_env() -> bool {
+    let raw = match crate::env_switch::read_env_opt(
+        SCHED_PREEMPTION_VAR,
+        std::env::var(SCHED_PREEMPTION_VAR),
+    ) {
+        Ok(val) => val,
+        Err(err) => {
+            eprintln!("sched: {err}; keeping {SCHED_PREEMPTION_VAR}=0");
+            return false;
+        }
+    };
+    let (enabled, warn) = preemption_enabled_from_raw(raw.as_deref());
+    if let Some(msg) = warn {
+        eprintln!("sched: {msg}; keeping {SCHED_PREEMPTION_VAR}=0");
+    }
+    enabled
+}
+
+/// Parses [`STEP_MIX_VAR`] with default-off polarity and fail-closed diagnostics.
+pub(crate) fn step_mix_from_raw(raw: Option<&str>) -> (Option<StepMixPolicy>, Option<String>) {
+    match crate::env_switch::resolve_tri_state_override(STEP_MIX_VAR, None, raw, false) {
+        Ok(true) => (Some(StepMixPolicy::default()), None),
+        Ok(false) => (None, None),
+        Err(err) => (None, Some(err)),
+    }
+}
+
+/// Reads [`STEP_MIX_VAR`] through the shared env resolver (default off, fails closed).
+pub(crate) fn step_mix_from_env() -> Option<StepMixPolicy> {
+    let raw = match crate::env_switch::read_env_opt(STEP_MIX_VAR, std::env::var(STEP_MIX_VAR)) {
+        Ok(val) => val,
+        Err(err) => {
+            eprintln!("sched: {err}; keeping {STEP_MIX_VAR}=0");
+            return None;
+        }
+    };
+    let (policy, warn) = step_mix_from_raw(raw.as_deref());
+    if let Some(msg) = warn {
+        eprintln!("sched: {msg}; keeping {STEP_MIX_VAR}=0");
+    }
+    policy
+}
+
 /// Recovery strategy chosen for a preempted sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreemptAction {
@@ -355,7 +409,6 @@ pub enum PreemptAction {
 
 /// Live sequence eligible for preemption consideration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(test)]
 pub struct PreemptCandidate {
     /// Stable sequence identifier.
     pub seq_id: u64,
@@ -372,7 +425,6 @@ pub struct PreemptCandidate {
 
 /// Outcome of victim selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(test)]
 pub struct PreemptDecision {
     pub seq_id: u64,
     pub action: PreemptAction,
@@ -385,7 +437,6 @@ pub struct PreemptDecision {
 /// parser state is never torn down mid-generation. Sequences holding zero blocks
 /// are also skipped because preempting them reclaims no KV capacity. Ties break
 /// deterministically by largest `held_blocks`, then highest `seq_id`.
-#[cfg(test)]
 pub fn select_preemption_victim(
     candidates: &[PreemptCandidate],
     allow_swap: bool,
@@ -673,8 +724,8 @@ mod tests {
         lines[start..at].join("\n")
     }
 
-    /// The policy contracts have no production caller, so they stay compiled for tests
-    /// only, and the scheduler keeps consuming the one contract that is live.
+    /// Unwired policy contracts stay compiled for tests only, while the batch
+    /// worker consumes the live step-mix, preemption, and counter contracts.
     #[test]
     fn policy_contracts_stay_test_only_while_the_scheduler_consumes_the_counters() {
         let this_file = include_str!("admission.rs");
@@ -689,26 +740,29 @@ mod tests {
             "impl AdmissionPolicy {",
             "pub struct ChunkBudget {",
             "impl ChunkBudget {",
-            "pub struct StepMixPolicy {",
-            "impl Default for StepMixPolicy {",
-            "impl StepMixPolicy {",
-            "pub struct PreemptCandidate {",
-            "pub struct PreemptDecision {",
-            "pub fn select_preemption_victim(",
         ] {
             assert!(
                 attributes_above(production, item).contains("#[cfg(test)]"),
                 "{item} stays behind #[cfg(test)] until the scheduler consumes it"
             );
         }
-        // The only constructor of the policies is the staged step session pool.
         let family_modules = include_str!("../family/mod.rs");
         assert!(
             attributes_above(family_modules, "mod step_sessions;").contains("#[cfg(test)]"),
             "family::step_sessions is the staged pool and stays test-only"
         );
-        // The live contract: both scheduler loops record into the counters.
-        for scheduler in [include_str!("batch_worker.rs"), include_str!("worker.rs")] {
+        let batch_worker = include_str!("batch_worker.rs");
+        for needle in [
+            "select_preemption_victim(",
+            "prefill_row_budget(",
+            "record_preempted(",
+        ] {
+            assert!(
+                batch_worker.contains(needle),
+                "batch_worker.rs must consume live contract {needle}"
+            );
+        }
+        for scheduler in [batch_worker, include_str!("worker.rs")] {
             assert!(
                 scheduler.contains("record_admitted()"),
                 "admissions stay counted"
@@ -718,6 +772,29 @@ mod tests {
                 "rejections stay counted"
             );
         }
+    }
+
+    #[test]
+    fn preemption_and_step_mix_env_switches_default_off_and_fail_closed() {
+        assert_eq!(preemption_enabled_from_raw(None), (false, None));
+        assert_eq!(preemption_enabled_from_raw(Some("")), (false, None));
+        for on in ["1", "true", "TRUE", "on", " On "] {
+            assert_eq!(preemption_enabled_from_raw(Some(on)), (true, None));
+            assert_eq!(
+                step_mix_from_raw(Some(on)),
+                (Some(StepMixPolicy::default()), None)
+            );
+        }
+        for off in ["0", "false", "FALSE", "off", "no", " NO "] {
+            assert_eq!(preemption_enabled_from_raw(Some(off)), (false, None));
+            assert_eq!(step_mix_from_raw(Some(off)), (None, None));
+        }
+        let (p_enabled, p_warn) = preemption_enabled_from_raw(Some("maybe"));
+        assert!(!p_enabled);
+        assert!(p_warn.unwrap().contains(SCHED_PREEMPTION_VAR));
+        let (m_policy, m_warn) = step_mix_from_raw(Some("auto"));
+        assert!(m_policy.is_none());
+        assert!(m_warn.unwrap().contains(STEP_MIX_VAR));
     }
 
     #[test]

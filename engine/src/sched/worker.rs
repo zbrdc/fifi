@@ -219,6 +219,10 @@ struct Shared {
     /// In-flight cold-prefix coalescing policy (`FIFI_HONEYCOMB_COALESCE`) plus whether a test
     /// explicitly pinned the value via `set_coalesce_config`.
     coalesce: Mutex<(crate::sched::coalesce::CoalesceConfig, bool)>,
+    /// Default-off opt-in enabling live scheduler preemption (`FIFI_SCHED_PREEMPTION`).
+    preemption_enabled: AtomicBool,
+    /// Default-off opt-in bounding prefill rows under active decode (`FIFI_STEP_MIX`).
+    step_mix: Mutex<Option<crate::sched::admission::StepMixPolicy>>,
 }
 
 struct ActiveJob {
@@ -266,6 +270,10 @@ impl Shared {
             total_kv_cells: AtomicUsize::new(0),
             max_session_cells: AtomicUsize::new(0),
             coalesce: Mutex::new((crate::sched::coalesce::CoalesceConfig::from_env(), false)),
+            preemption_enabled: AtomicBool::new(
+                crate::sched::admission::preemption_enabled_from_env(),
+            ),
+            step_mix: Mutex::new(crate::sched::admission::step_mix_from_env()),
         }
     }
 
@@ -319,6 +327,27 @@ impl Shared {
     #[cfg(test)]
     pub(super) fn set_coalesce_config(&self, cfg: crate::sched::coalesce::CoalesceConfig) {
         *lock(&self.coalesce) = (cfg, true);
+    }
+
+    pub(super) fn preemption_enabled(&self) -> bool {
+        self.preemption_enabled.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn step_mix_policy(&self) -> Option<crate::sched::admission::StepMixPolicy> {
+        *lock(&self.step_mix)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_preemption_enabled(&self, enabled: bool) {
+        self.preemption_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_step_mix_policy(
+        &self,
+        policy: Option<crate::sched::admission::StepMixPolicy>,
+    ) {
+        *lock(&self.step_mix) = policy;
     }
 
     pub(super) fn sync_session_capacity(
@@ -683,6 +712,19 @@ impl EngineHandle {
     /// config, and live SLO telemetry counters/gauges.
     pub(crate) fn slo_inspect(&self) -> crate::sched::slo::SloInspect {
         self.shared.slo.inspect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_preemption_enabled(&self, enabled: bool) {
+        self.shared.set_preemption_enabled(enabled);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_step_mix_policy(
+        &self,
+        policy: Option<crate::sched::admission::StepMixPolicy>,
+    ) {
+        self.shared.set_step_mix_policy(policy);
     }
 
     /// Queues a job without waiting. A refused job is dropped, and its channel closes.
@@ -1135,7 +1177,7 @@ fn run<E, F>(
     ready_note: ReadyNote,
     make: F,
     jobs: &Receiver<Message>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     prefill_chunk: usize,
     window_token: Option<crate::family::mem::EngineWindowToken>,
 ) where
@@ -1160,7 +1202,7 @@ fn run_either<A, B, F>(
     ready_note: ReadyNote,
     make: F,
     jobs: &Receiver<Message>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     prefill_chunk: usize,
     window_token: Option<crate::family::mem::EngineWindowToken>,
 ) where
@@ -1259,7 +1301,7 @@ fn work<E, F>(
     ready_note: ReadyNote,
     make: F,
     jobs: &Receiver<Message>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     prefill_chunk: usize,
     window_token: Option<crate::family::mem::EngineWindowToken>,
     current: &mut Option<mpsc::Sender<JobEvent>>,
@@ -1293,7 +1335,7 @@ fn work_loaded<E: ExecutorOps>(
     mut session: E::Session,
     stages: Stages<'_>,
     jobs: &Receiver<Message>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     prefill_chunk: usize,
     current: &mut Option<mpsc::Sender<JobEvent>>,
 ) {
@@ -1417,6 +1459,7 @@ fn work_loaded<E: ExecutorOps>(
             root_boundary,
             tenant_scope,
             span,
+            resume: _,
         } = job;
         // Every transition this iteration reports nests under the job's span, on this
         // thread, until the iteration ends; a panic unwinds through the guard.

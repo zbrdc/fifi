@@ -574,6 +574,15 @@ fn finish_name(finish: DecodeFinish) -> &'static str {
     }
 }
 
+/// Preserved usage and emitted token prefix for a job preempted and re-queued by `batch_worker`.
+pub(super) struct PreemptResumeState {
+    pub(super) original_prompt_tokens: u32,
+    pub(super) prior_completion_tokens: u32,
+    pub(super) prior_first_token_margin: Option<f32>,
+    pub(super) emitted_tokens: Vec<u32>,
+    pub(super) swapped: bool,
+}
+
 pub(crate) struct Job {
     pub(super) prompt: Vec<u32>,
     pub(super) generation: GenerationState,
@@ -595,6 +604,8 @@ pub(crate) struct Job {
     pub(super) root_boundary: Option<usize>,
     /// Canonical tenant or trusted shared-namespace cache scope resolved at request auth.
     pub(super) tenant_scope: Option<Arc<str>>,
+    /// Saved generation continuity for a preempted and re-queued job.
+    pub(super) resume: Option<PreemptResumeState>,
     /// The job's tracing span. It carries `request_id` under `spans` after a caller names the
     /// request with `set_request_id`. Until then, and with tracing off, it is a disabled span whose
     /// `enter` is a no-op.
@@ -666,6 +677,7 @@ impl Job {
                 prefix_boundary: None,
                 root_boundary: None,
                 tenant_scope: None,
+                resume: None,
                 span: tracing::Span::none(),
             },
             JobHandle {
@@ -713,6 +725,7 @@ impl Job {
                 prefix_boundary: None,
                 root_boundary: None,
                 tenant_scope: None,
+                resume: None,
                 span: tracing::Span::none(),
             },
             JobHandle {

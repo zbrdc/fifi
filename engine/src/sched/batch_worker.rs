@@ -17,9 +17,12 @@ use crate::EngError;
 use crate::family::executor::ExecutorOps;
 use crate::family::session::SaveKind;
 use crate::family::session_park::{AnchorKind, ParkReason, SessionParkReport};
+use crate::sched::admission::{
+    PreemptAction, PreemptCandidate, PreemptDecision, select_preemption_victim,
+};
 use crate::sched::job::{
-    Job, JobEvent, JobState, JobUsage, PrefillPieces, QUEUE_CAPACITY, ScoreJob, send_cancelled,
-    send_data, send_terminal,
+    Job, JobEvent, JobState, JobUsage, PreemptResumeState, PrefillPieces, QUEUE_CAPACITY, ScoreJob,
+    send_cancelled, send_data, send_terminal,
 };
 use crate::tokenizer::{DecodeBatch, DecodeFinish};
 use std::collections::VecDeque;
@@ -59,6 +62,8 @@ struct Slot<S> {
     exhausted_restart: bool,
     /// RAII SLO prefill/in-flight reservation. Dropping the slot releases all reserved tokens.
     reserve: crate::sched::slo::PrefillReserve,
+    /// Generated tokens committed while `FIFI_SCHED_PREEMPTION` is active, for lossless resume.
+    emitted_tokens: Vec<u32>,
     /// Ends the request's sampler lifetime at the departure of the slot, however the request ended.
     sampler: crate::family::mem::alloc_sampler::RequestScope,
 }
@@ -610,8 +615,17 @@ fn finish_slot_after_restore<E: ExecutorOps>(
         )
         .into()
     };
-    slot.usage.prompt_tokens = prompt_tokens(&slot.job.prompt);
-    slot.usage.reused_tokens = u32::try_from(restored).unwrap_or(u32::MAX);
+    if let Some(resume) = &slot.job.resume {
+        slot.usage.prompt_tokens = resume.original_prompt_tokens;
+        slot.usage.completion_tokens = resume.prior_completion_tokens;
+        slot.usage.first_token_margin = resume.prior_first_token_margin;
+        slot.usage.reused_tokens = u32::try_from(restored)
+            .unwrap_or(u32::MAX)
+            .min(resume.original_prompt_tokens);
+    } else {
+        slot.usage.prompt_tokens = prompt_tokens(&slot.job.prompt);
+        slot.usage.reused_tokens = u32::try_from(restored).unwrap_or(u32::MAX);
+    }
     slot.usage.prefix = prefix;
     // A restart re-feeds from the cursor, so the piece count keeps only the run that
     // served the prompt, never the aborted attempt's pieces (mirrors the single worker).
@@ -654,6 +668,7 @@ fn setup_slot_inner<E: ExecutorOps>(
         slot.job.generation.remaining_tokens(),
         slot.job.prefix_boundary.is_some(),
     )?;
+    let allow_async_h2d = allow_async_h2d && !slot.job.resume.as_ref().is_some_and(|r| r.swapped);
     if allow_async_h2d
         && slot.job.prefix_boundary.is_some()
         && let Some(restored) = executor.begin_async_h2d_restore(
@@ -666,7 +681,11 @@ fn setup_slot_inner<E: ExecutorOps>(
         slot.usage.prefix = executor.prefix_report();
         return Ok(Some((restored, restore_started)));
     }
-    let restored = if let Some(tip) = slot.job.prefix_boundary {
+    let restored = if slot.job.resume.as_ref().is_some_and(|r| r.swapped)
+        && executor.semantic_anchors_armed()
+    {
+        executor.restore_prefix(&mut slot.session, &slot.job.prompt)?
+    } else if let Some(tip) = slot.job.prefix_boundary {
         executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, tip)?
     } else if executor.session_parking_armed() || executor.semantic_anchors_armed() {
         executor.restore_prefix(&mut slot.session, &slot.job.prompt)?
@@ -722,6 +741,10 @@ fn build_slot<E: ExecutorOps>(
             Err(error) => return Err((error, Box::new(job))),
         },
     };
+    let (emitted_tokens, retried) = match &job.resume {
+        Some(resume) => (resume.emitted_tokens.clone(), true),
+        None => (Vec::new(), false),
+    };
     let mut slot = Slot {
         slot_id: 0,
         session,
@@ -747,9 +770,10 @@ fn build_slot<E: ExecutorOps>(
         finish: None,
         slow: false,
         prefill_bank: None,
-        retried: false,
+        retried,
         exhausted_restart: false,
         reserve: crate::sched::slo::PrefillReserve::disabled(),
+        emitted_tokens,
     };
     match setup_slot_inner(executor, &mut slot, prefill_chunk, shared, allow_async_h2d) {
         Ok(None) => Ok(BuiltSlot::Ready(slot)),
@@ -1336,7 +1360,7 @@ pub(super) fn work<E: ExecutorOps>(
     executor: &mut E,
     session: E::Session,
     jobs: &Receiver<Message>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     prefill_chunk: usize,
     iteration_rows: usize,
     max_seqs: usize,
@@ -1359,7 +1383,7 @@ fn work_loop<E: ExecutorOps>(
     executor: &mut E,
     session: E::Session,
     jobs: &Receiver<Message>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     prefill_chunk: usize,
     iteration_rows: usize,
     max_seqs: usize,
@@ -1534,9 +1558,11 @@ fn work_loop<E: ExecutorOps>(
                 piece,
                 prefill_chunk,
                 defer_save,
+                h2d_active: h2d_restoring.is_some(),
                 prompt_rows: &mut prompt_rows,
                 async_prefill_tokens: &mut async_prefill_tokens,
                 async_prefill_wall: &mut async_prefill_wall,
+                waiting: &mut waiting,
                 coalesce_waiting: &mut coalesce_waiting,
                 coalesce_ready: &mut coalesce_ready,
                 shared,
@@ -1552,12 +1578,17 @@ fn work_loop<E: ExecutorOps>(
             break;
         }
         join_finished_prefills(&mut slots, prompt_rows);
+        let mut decode_state = DecodeWindowState {
+            waiting: &mut waiting,
+            h2d_active: h2d_restoring.is_some(),
+            async_prefill_tokens: &mut async_prefill_tokens,
+            async_prefill_wall: &mut async_prefill_wall,
+        };
         if let Err(error) = run_decode_window_phase(
             executor,
             &mut pool,
             &mut slots,
-            &mut async_prefill_tokens,
-            &mut async_prefill_wall,
+            &mut decode_state,
             &mut tick,
             shared,
         ) {
@@ -2123,6 +2154,9 @@ fn extract_refused_decode_slots<E: ExecutorOps>(
             slot.finished = batch.finish.is_some();
             slot.finish = batch.finish;
             if !batch.tokens.is_empty() {
+                if shared.preemption_enabled() {
+                    slot.emitted_tokens.extend(batch.tokens.iter().copied());
+                }
                 slot.job.generation.flush_logprobs();
             }
             if !send_data(&slot.job.events, JobEvent::Batch(batch)) {
@@ -2332,7 +2366,7 @@ fn compute_prefill_tick_budget<E: ExecutorOps>(
             max_slot_remaining,
             earliest_cold,
         });
-    let active_chunk = if decode_rows > 0 {
+    let mut active_chunk = if decode_rows > 0 {
         chunk_cap.map_or(prefill_chunk, |cap| prefill_chunk.min(cap.max(1)))
     } else {
         prefill_chunk
@@ -2348,6 +2382,13 @@ fn compute_prefill_tick_budget<E: ExecutorOps>(
         && let Some(cap) = chunk_cap
     {
         prompt_rows = prompt_rows.min(cap.max(1));
+    }
+    if decode_rows > 0
+        && let Some(mix) = shared.step_mix_policy()
+    {
+        let mix_cap = mix.prefill_row_budget(decode_rows).max(1);
+        active_chunk = active_chunk.min(mix_cap);
+        prompt_rows = prompt_rows.min(mix_cap);
     }
     let piece = executor
         .prefill_piece()
@@ -2490,9 +2531,231 @@ fn fail_and_park_slot<E: ExecutorOps>(
 }
 
 enum PrefillRetryOutcome {
-    Restarted,
-    Removed,
+    Restarted { preempted: bool },
+    Removed { preempted: bool },
     NativeFailed(EngError),
+}
+
+struct PreemptContext<'a, S> {
+    slots: &'a mut Vec<Slot<S>>,
+    waiting: &'a mut VecDeque<Waiting>,
+    exclude_slot_id: Option<u64>,
+    wait_live_target: usize,
+}
+
+/// Heuristic token-per-block divisor used solely for preemption tie-breaking.
+const PREEMPT_HEURISTIC_BLOCK_TOKENS: usize = 16;
+
+fn build_preempt_candidates<S>(
+    slots: &[Slot<S>],
+    exclude_slot_id: Option<u64>,
+    allow_swap: bool,
+) -> Vec<PreemptCandidate> {
+    slots
+        .iter()
+        .filter(|slot| {
+            exclude_slot_id != Some(slot.slot_id)
+                && !slot.slow
+                && !slot.finished
+                && !slot.job.generation.cancel.load(Ordering::SeqCst)
+        })
+        .map(|slot| {
+            let held_blocks = if slot.cursor == 0 {
+                0
+            } else {
+                let prior_emitted = slot
+                    .job
+                    .resume
+                    .as_ref()
+                    .map_or(0, |r| r.emitted_tokens.len());
+                let new_emitted = slot.emitted_tokens.len().saturating_sub(prior_emitted);
+                slot.cursor
+                    .saturating_add(new_emitted)
+                    .div_ceil(PREEMPT_HEURISTIC_BLOCK_TOKENS)
+            };
+            PreemptCandidate {
+                seq_id: slot.slot_id,
+                generated_tokens: slot.usage.completion_tokens as usize,
+                held_blocks,
+                constrained_output: slot.job.generation.sampler.is_constrained(),
+                swappable: allow_swap
+                    && !slot.ready
+                    && slot.cursor >= 2
+                    && slot.cursor < slot.job.prompt.len(),
+            }
+        })
+        .collect()
+}
+
+fn preempt_victim_slot<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    ctx: PreemptContext<'_, E::Session>,
+    shared: &Arc<Shared>,
+) -> Result<Option<PreemptDecision>, EngError> {
+    let allow_swap = executor.semantic_anchors_armed();
+    let candidates = build_preempt_candidates(ctx.slots, ctx.exclude_slot_id, allow_swap);
+    let Some(decision) = select_preemption_victim(&candidates, allow_swap) else {
+        return Ok(None);
+    };
+    let Some(pos) = ctx.slots.iter().position(|s| s.slot_id == decision.seq_id) else {
+        return Ok(None);
+    };
+    let mut victim = ctx.slots.remove(pos);
+    executor.set_tenant_scope(victim.job.tenant_scope.as_deref());
+    let mut actual_action = PreemptAction::Recompute;
+    if decision.action == PreemptAction::Swap
+        && !victim.ready
+        && victim.cursor >= 2
+        && victim.cursor < victim.job.prompt.len()
+    {
+        match executor.save_semantic_anchor(
+            &victim.session,
+            &victim.job.prompt[..victim.cursor],
+            AnchorKind::PostDecode,
+            &victim.job.generation.cancel,
+        ) {
+            Ok(true) => {
+                sync_prefix_catalog(shared, executor);
+                actual_action = PreemptAction::Swap;
+            }
+            Ok(false) => {}
+            Err(err @ EngError::Backend { .. }) => return Err(err),
+            Err(_) => {}
+        }
+    }
+    executor.set_tenant_scope(victim.job.tenant_scope.as_deref());
+    if let Err(err @ EngError::Backend { .. }) = executor.park_idle_session(
+        &mut victim.session,
+        ParkReason::Cancelled,
+        &victim.job.generation.cancel,
+    ) {
+        return Err(err);
+    }
+    pool.give(victim.session);
+    shared.admission.record_preempted(actual_action);
+
+    let (original_prompt_tokens, already_appended) = match &victim.job.resume {
+        Some(prev) => (prev.original_prompt_tokens, prev.emitted_tokens.len()),
+        None => (prompt_tokens(&victim.job.prompt), 0),
+    };
+    if victim.emitted_tokens.len() > already_appended {
+        victim
+            .job
+            .prompt
+            .extend_from_slice(&victim.emitted_tokens[already_appended..]);
+    }
+    victim.job.resume = Some(PreemptResumeState {
+        original_prompt_tokens,
+        prior_completion_tokens: victim.usage.completion_tokens,
+        prior_first_token_margin: victim.usage.first_token_margin,
+        emitted_tokens: victim.emitted_tokens,
+        swapped: actual_action == PreemptAction::Swap,
+    });
+    ctx.waiting.push_back(Waiting {
+        job: victim.job,
+        ticket: QueueTicket::reserve(shared),
+        reserve: victim.reserve,
+        live: ctx.wait_live_target,
+        retry_at: Instant::now() + WAIT_RETRY,
+    });
+    Ok(Some(PreemptDecision {
+        action: actual_action,
+        ..decision
+    }))
+}
+
+struct PrefillPlanContext<'a> {
+    waiting: &'a mut VecDeque<Waiting>,
+    h2d_active: bool,
+    prefill_chunk: usize,
+    shared: &'a Arc<Shared>,
+}
+
+fn try_preempt_and_setup_slot<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    slots: &mut Vec<Slot<E::Session>>,
+    current_slot_id: u64,
+    ctx: &mut PrefillPlanContext<'_>,
+) -> Option<PrefillRetryOutcome> {
+    if !ctx.shared.preemption_enabled() || slots.len() <= 1 {
+        return None;
+    }
+    let wait_live_target = slots.len().saturating_sub(1) + usize::from(ctx.h2d_active);
+    let preempt_ctx = PreemptContext {
+        slots,
+        waiting: ctx.waiting,
+        exclude_slot_id: Some(current_slot_id),
+        wait_live_target,
+    };
+    match preempt_victim_slot(executor, pool, preempt_ctx, ctx.shared) {
+        Ok(Some(_)) => {}
+        Ok(None) => return None,
+        Err(native) => return Some(PrefillRetryOutcome::NativeFailed(native)),
+    }
+    let Some(new_idx) = slots.iter().position(|s| s.slot_id == current_slot_id) else {
+        return Some(PrefillRetryOutcome::Removed { preempted: true });
+    };
+    let retried = setup_slot(executor, &mut slots[new_idx], ctx.prefill_chunk, ctx.shared);
+    Some(finish_prefill_retry(
+        executor, pool, slots, new_idx, retried, true, ctx.shared,
+    ))
+}
+
+fn finish_prefill_retry<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    slots: &mut Vec<Slot<E::Session>>,
+    index: usize,
+    retried: Result<(), EngError>,
+    preempted: bool,
+    shared: &Shared,
+) -> PrefillRetryOutcome {
+    match retried {
+        Ok(()) => {
+            let prompt_len = slots[index].job.prompt.len();
+            let cursor = slots[index].cursor;
+            slots[index]
+                .reserve
+                .reconcile_after_restore(prompt_len, cursor);
+            PrefillRetryOutcome::Restarted { preempted }
+        }
+        Err(native @ EngError::Backend { .. }) => PrefillRetryOutcome::NativeFailed(native),
+        Err(EngError::MemoryPlan(message)) => {
+            if remove_cancelled(executor, slots, index, shared, pool) {
+                return PrefillRetryOutcome::Removed { preempted };
+            }
+            fail_and_park_slot(
+                executor,
+                pool,
+                slots,
+                index,
+                SlotError {
+                    error: EngError::MemoryPlan(message),
+                    stage: "prefill",
+                    classify: true,
+                },
+                shared,
+            );
+            PrefillRetryOutcome::Removed { preempted }
+        }
+        Err(other) => {
+            fail_and_park_slot(
+                executor,
+                pool,
+                slots,
+                index,
+                SlotError {
+                    error: other,
+                    stage: "prefill",
+                    classify: false,
+                },
+                shared,
+            );
+            PrefillRetryOutcome::Removed { preempted }
+        }
+    }
 }
 
 fn size_prefill_eviction<E: ExecutorOps>(executor: &mut E, slot: &mut Slot<E::Session>) -> bool {
@@ -2524,20 +2787,25 @@ fn handle_prefill_memory_plan<E: ExecutorOps>(
     slots: &mut Vec<Slot<E::Session>>,
     index: usize,
     error: EngError,
-    prefill_chunk: usize,
-    shared: &Shared,
+    ctx: &mut PrefillPlanContext<'_>,
 ) -> PrefillRetryOutcome {
+    let current_slot_id = slots[index].slot_id;
     slots[index].retried = true;
     let exhausted_once = slots[index].exhausted_restart;
     let terminal = size_prefill_eviction(executor, &mut slots[index]);
     if terminal {
-        if remove_cancelled(executor, slots, index, shared, pool) {
-            return PrefillRetryOutcome::Removed;
+        if remove_cancelled(executor, slots, index, ctx.shared, pool) {
+            return PrefillRetryOutcome::Removed { preempted: false };
         }
         let fits_not = executor
             .pool_prompt_ceiling(&slots[index].session)
             .is_some_and(|ceiling| ceiling < u64::from(prompt_tokens(&slots[index].job.prompt)));
         if fits_not || exhausted_once {
+            if let Some(outcome) =
+                try_preempt_and_setup_slot(executor, pool, slots, current_slot_id, ctx)
+            {
+                return outcome;
+            }
             fail_and_park_slot(
                 executor,
                 pool,
@@ -2548,17 +2816,17 @@ fn handle_prefill_memory_plan<E: ExecutorOps>(
                     stage: "prefill",
                     classify: true,
                 },
-                shared,
+                ctx.shared,
             );
-            return PrefillRetryOutcome::Removed;
+            return PrefillRetryOutcome::Removed { preempted: false };
         }
         // The ONE no-save recovery after exhaustion: record it, so the next exhausted denial
         // classifies above instead of restarting again.
         slots[index].exhausted_restart = true;
     } else {
-        sync_prefix_catalog(shared, executor);
+        sync_prefix_catalog(ctx.shared, executor);
     }
-    let mut retried = setup_slot(executor, &mut slots[index], prefill_chunk, shared);
+    let mut retried = setup_slot(executor, &mut slots[index], ctx.prefill_chunk, ctx.shared);
     while let Err(EngError::MemoryPlan(_)) = &retried {
         let slot = &slots[index];
         if !evict_for_retry(
@@ -2569,53 +2837,16 @@ fn handle_prefill_memory_plan<E: ExecutorOps>(
         ) {
             break;
         }
-        sync_prefix_catalog(shared, executor);
-        retried = setup_slot(executor, &mut slots[index], prefill_chunk, shared);
+        sync_prefix_catalog(ctx.shared, executor);
+        retried = setup_slot(executor, &mut slots[index], ctx.prefill_chunk, ctx.shared);
     }
-    match retried {
-        Ok(()) => {
-            let prompt_len = slots[index].job.prompt.len();
-            let cursor = slots[index].cursor;
-            slots[index]
-                .reserve
-                .reconcile_after_restore(prompt_len, cursor);
-            PrefillRetryOutcome::Restarted
-        }
-        Err(native @ EngError::Backend { .. }) => PrefillRetryOutcome::NativeFailed(native),
-        Err(EngError::MemoryPlan(message)) => {
-            if remove_cancelled(executor, slots, index, shared, pool) {
-                return PrefillRetryOutcome::Removed;
-            }
-            fail_and_park_slot(
-                executor,
-                pool,
-                slots,
-                index,
-                SlotError {
-                    error: EngError::MemoryPlan(message),
-                    stage: "prefill",
-                    classify: true,
-                },
-                shared,
-            );
-            PrefillRetryOutcome::Removed
-        }
-        Err(other) => {
-            fail_and_park_slot(
-                executor,
-                pool,
-                slots,
-                index,
-                SlotError {
-                    error: other,
-                    stage: "prefill",
-                    classify: false,
-                },
-                shared,
-            );
-            PrefillRetryOutcome::Removed
-        }
+    if matches!(&retried, Err(EngError::MemoryPlan(_)))
+        && let Some(outcome) =
+            try_preempt_and_setup_slot(executor, pool, slots, current_slot_id, ctx)
+    {
+        return outcome;
     }
+    finish_prefill_retry(executor, pool, slots, index, retried, false, ctx.shared)
 }
 
 struct DequeuedJob {
@@ -2995,12 +3226,71 @@ struct PrefillPassContext<'a> {
     piece: usize,
     prefill_chunk: usize,
     defer_save: bool,
+    h2d_active: bool,
     prompt_rows: &'a mut usize,
     async_prefill_tokens: &'a mut usize,
     async_prefill_wall: &'a mut Duration,
+    waiting: &'a mut VecDeque<Waiting>,
     coalesce_waiting: &'a mut Vec<CoalesceWaiting>,
     coalesce_ready: &'a mut VecDeque<CoalesceReady>,
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
+}
+
+enum PrefillStepAction {
+    Advance,
+    Continue,
+    Break,
+}
+
+fn handle_prefill_error<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    slots: &mut Vec<Slot<E::Session>>,
+    index: usize,
+    error: EngError,
+    ctx: &mut PrefillPassContext<'_>,
+) -> Result<PrefillStepAction, EngError> {
+    if matches!(error, EngError::Backend { .. }) {
+        return Err(error);
+    }
+    if !matches!(error, EngError::MemoryPlan(_)) {
+        fail_and_park_slot(
+            executor,
+            pool,
+            slots,
+            index,
+            SlotError {
+                error,
+                stage: "prefill",
+                classify: false,
+            },
+            ctx.shared,
+        );
+        return Ok(PrefillStepAction::Continue);
+    }
+    let mut plan_ctx = PrefillPlanContext {
+        waiting: ctx.waiting,
+        h2d_active: ctx.h2d_active,
+        prefill_chunk: ctx.prefill_chunk,
+        shared: ctx.shared,
+    };
+    match handle_prefill_memory_plan(executor, pool, slots, index, error, &mut plan_ctx) {
+        PrefillRetryOutcome::Restarted { preempted } => {
+            *ctx.async_prefill_tokens = 0;
+            *ctx.async_prefill_wall = Duration::ZERO;
+            Ok(if preempted {
+                PrefillStepAction::Break
+            } else {
+                PrefillStepAction::Advance
+            })
+        }
+        PrefillRetryOutcome::Removed { preempted } => Ok(if preempted {
+            PrefillStepAction::Break
+        } else {
+            PrefillStepAction::Continue
+        }),
+        PrefillRetryOutcome::NativeFailed(native) => Err(native),
+    }
 }
 
 fn run_prefill_pass<E: ExecutorOps>(
@@ -3013,98 +3303,70 @@ fn run_prefill_pass<E: ExecutorOps>(
     let mut cold = 0;
     let mut index = 0;
     while index < slots.len() {
-        if !slots[index].ready {
-            if ctx.shared.stop.load(Ordering::SeqCst) {
-                break;
+        if slots[index].ready {
+            index += 1;
+            continue;
+        }
+        if ctx.shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let pieces = ctx.grants[cold];
+        cold += 1;
+        if remove_cancelled(executor, slots, index, ctx.shared, pool) {
+            continue;
+        }
+        if pieces == 0 {
+            index += 1;
+            continue;
+        }
+        let cursor = slots[index].cursor;
+        let leader_id = slots[index].slot_id;
+        let coalesce_min_waiter = ctx
+            .coalesce_waiting
+            .iter()
+            .filter(|w| w.leader_id == leader_id)
+            .map(|w| w.shared_len)
+            .min();
+        let called = Instant::now();
+        let result = prefill_pieces(
+            executor,
+            &mut slots[index],
+            ctx.active_chunk,
+            pieces,
+            ctx.shared,
+            ctx.defer_save,
+            coalesce_min_waiter,
+        );
+        tick.executor_call(called);
+        if let Ok((pf_elapsed, saves)) = &result {
+            let fed = slots[index].cursor.saturating_sub(cursor);
+            TickCounters::add(&ctx.shared.ticks.prefill_rows, fed as u64);
+            slots[index].reserve.consume_prefill(fed);
+            *ctx.async_prefill_tokens = ctx.async_prefill_tokens.saturating_add(fed);
+            *ctx.async_prefill_wall += *pf_elapsed;
+            for &(saved_at, saved_ok) in saves {
+                wake_coalesce_waiters(
+                    leader_id,
+                    saved_at,
+                    saved_ok,
+                    ctx.coalesce_waiting,
+                    ctx.coalesce_ready,
+                    &ctx.shared.ticks,
+                );
             }
-            let pieces = ctx.grants[cold];
-            cold += 1;
-            if remove_cancelled(executor, slots, index, ctx.shared, pool) {
-                continue;
-            }
-            if pieces == 0 {
-                index += 1;
-                continue;
-            }
-            let cursor = slots[index].cursor;
-            let leader_id = slots[index].slot_id;
-            let coalesce_min_waiter = ctx
-                .coalesce_waiting
-                .iter()
-                .filter(|w| w.leader_id == leader_id)
-                .map(|w| w.shared_len)
-                .min();
-            let called = Instant::now();
-            let result = prefill_pieces(
-                executor,
-                &mut slots[index],
-                ctx.active_chunk,
-                pieces,
-                ctx.shared,
-                ctx.defer_save,
-                coalesce_min_waiter,
-            );
-            tick.executor_call(called);
-            if let Ok((pf_elapsed, saves)) = &result {
-                let fed = slots[index].cursor.saturating_sub(cursor);
-                TickCounters::add(&ctx.shared.ticks.prefill_rows, fed as u64);
-                slots[index].reserve.consume_prefill(fed);
-                *ctx.async_prefill_tokens = ctx.async_prefill_tokens.saturating_add(fed);
-                *ctx.async_prefill_wall += *pf_elapsed;
-                for &(saved_at, saved_ok) in saves {
-                    wake_coalesce_waiters(
-                        leader_id,
-                        saved_at,
-                        saved_ok,
-                        ctx.coalesce_waiting,
-                        ctx.coalesce_ready,
-                        &ctx.shared.ticks,
-                    );
-                }
-            }
-            // A denied call can already have fed rows. Charge its grant and retry on a later tick.
-            // Successful short pieces return unused rows immediately.
-            *ctx.prompt_rows = ctx.prompt_rows.saturating_sub(if result.is_ok() {
-                slots[index].cursor - cursor
-            } else {
-                pieces * ctx.piece
-            });
-            if let Err(error) = result {
-                if matches!(error, EngError::Backend { .. }) {
-                    return Err(error);
-                }
-                if let EngError::MemoryPlan(_) = error {
-                    match handle_prefill_memory_plan(
-                        executor,
-                        pool,
-                        slots,
-                        index,
-                        error,
-                        ctx.prefill_chunk,
-                        ctx.shared,
-                    ) {
-                        PrefillRetryOutcome::Restarted => {
-                            *ctx.async_prefill_tokens = 0;
-                            *ctx.async_prefill_wall = Duration::ZERO;
-                        }
-                        PrefillRetryOutcome::Removed => continue,
-                        PrefillRetryOutcome::NativeFailed(native) => return Err(native),
-                    }
-                } else {
-                    fail_and_park_slot(
-                        executor,
-                        pool,
-                        slots,
-                        index,
-                        SlotError {
-                            error,
-                            stage: "prefill",
-                            classify: false,
-                        },
-                        ctx.shared,
-                    );
-                    continue;
-                }
+        }
+        // A denied call can already have fed rows. Charge its grant and retry on a later tick.
+        // Successful short pieces return unused rows immediately.
+        *ctx.prompt_rows = ctx.prompt_rows.saturating_sub(if result.is_ok() {
+            slots[index].cursor - cursor
+        } else {
+            pieces * ctx.piece
+        });
+        if let Err(error) = result {
+            match handle_prefill_error(executor, pool, slots, index, error, ctx)? {
+                PrefillStepAction::Advance => {}
+                PrefillStepAction::Continue => continue,
+                PrefillStepAction::Break => break,
             }
         }
         index += 1;
@@ -3112,14 +3374,20 @@ fn run_prefill_pass<E: ExecutorOps>(
     Ok(())
 }
 
+struct DecodeWindowState<'a> {
+    waiting: &'a mut VecDeque<Waiting>,
+    h2d_active: bool,
+    async_prefill_tokens: &'a mut usize,
+    async_prefill_wall: &'a mut Duration,
+}
+
 fn run_decode_window_phase<E: ExecutorOps>(
     executor: &mut E,
     pool: &mut Pool<'_, E::Session>,
     slots: &mut Vec<Slot<E::Session>>,
-    async_prefill_tokens: &mut usize,
-    async_prefill_wall: &mut Duration,
+    state: &mut DecodeWindowState<'_>,
     tick: &mut TickTimer<'_>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
 ) -> Result<(), EngError> {
     let count = slots.iter().filter(|slot| slot.ready).count();
     TickCounters::add(&shared.ticks.ticks, 1);
@@ -3151,15 +3419,15 @@ fn run_decode_window_phase<E: ExecutorOps>(
     }
     tick.executor_call(called);
     let dormant_snapshot = if batches.is_ok() {
-        if *async_prefill_tokens > 0 {
+        if *state.async_prefill_tokens > 0 {
             shared.slo.record_mixed_tick(
-                *async_prefill_tokens,
-                *async_prefill_wall,
+                *state.async_prefill_tokens,
+                *state.async_prefill_wall,
                 count,
                 dec_elapsed,
             );
-            *async_prefill_tokens = 0;
-            *async_prefill_wall = Duration::ZERO;
+            *state.async_prefill_tokens = 0;
+            *state.async_prefill_wall = Duration::ZERO;
         } else {
             shared.slo.record_decode_window(count, dec_elapsed);
         }
@@ -3178,8 +3446,8 @@ fn run_decode_window_phase<E: ExecutorOps>(
             if matches!(error, EngError::Backend { .. }) {
                 return Err(error);
             }
-            *async_prefill_tokens = 0;
-            *async_prefill_wall = Duration::ZERO;
+            *state.async_prefill_tokens = 0;
+            *state.async_prefill_wall = Duration::ZERO;
             window_failed(slots, shared, &error);
             return Ok(());
         }
@@ -3192,6 +3460,26 @@ fn run_decode_window_phase<E: ExecutorOps>(
         return Err(batches.swap_remove(pos).expect_err("checked backend err"));
     }
     let any_advanced = batches.iter().any(|row| row.is_ok());
+    if !any_advanced
+        && shared.preemption_enabled()
+        && slots.len() > 1
+        && batches
+            .iter()
+            .all(|row| matches!(row, Err(EngError::MemoryPlan(_))))
+    {
+        let wait_live_target = slots.len().saturating_sub(1) + usize::from(state.h2d_active);
+        let preempt_ctx = PreemptContext {
+            slots,
+            waiting: state.waiting,
+            exclude_slot_id: None,
+            wait_live_target,
+        };
+        if preempt_victim_slot(executor, pool, preempt_ctx, shared)?.is_some() {
+            *state.async_prefill_tokens = 0;
+            *state.async_prefill_wall = Duration::ZERO;
+            return Ok(());
+        }
+    }
     let emitted =
         extract_refused_decode_slots(executor, pool, slots, batches, any_advanced, shared);
     if !emitted {
@@ -3357,7 +3645,7 @@ fn process_dequeued_job<E: ExecutorOps>(
     dequeued: DequeuedJob,
     ctx: &mut AdmitStepContext<'_, E::Session>,
     jobs: &Receiver<Message>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
 ) -> ProcessOutcome {
     let DequeuedJob {
         mut job,
@@ -3429,63 +3717,27 @@ fn process_dequeued_job<E: ExecutorOps>(
     ticket = t;
     reserve = r;
     *ctx.allow_decode_turn = false;
-    let coalesce_cfg = shared.coalesce_config();
-    if coalesce_cfg.enabled
-        && !already_promoted
-        && !(from_coalesce && !coalesce_fallback)
-        && let Some(tip) = job.prefix_boundary
-    {
-        match try_coalesce_follower(
-            executor,
-            ctx.slots,
-            ctx.coalesce_waiting,
-            tip,
-            (job, ticket, reserve),
-            coalesce_cfg,
-        ) {
-            None => return ProcessOutcome::Continue,
-            Some((j, t, r)) => {
-                job = j;
-                ticket = t;
-                reserve = r;
-            }
-        }
-    }
-    if !already_promoted && job.prefix_boundary.is_some() {
-        executor.set_tenant_scope(job.tenant_scope.as_deref());
-        match executor.start_async_disk_promote(
-            &job.prompt,
-            job.prefix_boundary,
-            Arc::clone(&job.generation.cancel),
-        ) {
-            crate::family::executor::AsyncDiskPromoteStart::Started(promote_id) => {
-                ctx.disk_promoting.push(DiskPromoting {
-                    promote_id,
-                    job,
-                    ticket,
-                    reserve,
-                });
-                return ProcessOutcome::Continue;
-            }
-            crate::family::executor::AsyncDiskPromoteStart::Busy => {
-                ctx.disk_wait_queue.push_back(DiskPromoting {
-                    promote_id: 0,
-                    job,
-                    ticket,
-                    reserve,
-                });
-                return ProcessOutcome::Continue;
-            }
-            crate::family::executor::AsyncDiskPromoteStart::NotNeeded => {}
-        }
-    }
+    let Some((j, t, r)) = try_stage_prefix_work(
+        executor,
+        (job, ticket, reserve),
+        ctx,
+        (already_promoted, from_coalesce && !coalesce_fallback),
+        shared,
+    ) else {
+        return ProcessOutcome::Continue;
+    };
+    job = j;
+    ticket = t;
+    reserve = r;
     match admit_prepared_job(
         executor,
         pool,
         (job, ticket, reserve),
         ctx,
-        was_waiting,
-        from_coalesce && !coalesce_fallback,
+        AdmitJobFlags {
+            was_waiting,
+            record_coalesce: from_coalesce && !coalesce_fallback,
+        },
         shared,
     ) {
         AdmitOutcome::Continue => ProcessOutcome::Continue,
@@ -3494,15 +3746,80 @@ fn process_dequeued_job<E: ExecutorOps>(
     }
 }
 
+fn try_stage_prefix_work<E: ExecutorOps>(
+    executor: &mut E,
+    incoming: QueuedJob,
+    ctx: &mut AdmitStepContext<'_, E::Session>,
+    flags: (bool, bool),
+    shared: &Shared,
+) -> Option<QueuedJob> {
+    let (already_promoted, skip_coalesce) = flags;
+    let (mut job, mut ticket, mut reserve) = incoming;
+    if job.resume.is_some() || already_promoted {
+        return Some((job, ticket, reserve));
+    }
+    let Some(tip) = job.prefix_boundary else {
+        return Some((job, ticket, reserve));
+    };
+    let coalesce_cfg = shared.coalesce_config();
+    if coalesce_cfg.enabled && !skip_coalesce {
+        let (j, t, r) = try_coalesce_follower(
+            executor,
+            ctx.slots,
+            ctx.coalesce_waiting,
+            tip,
+            (job, ticket, reserve),
+            coalesce_cfg,
+        )?;
+        job = j;
+        ticket = t;
+        reserve = r;
+    }
+    executor.set_tenant_scope(job.tenant_scope.as_deref());
+    match executor.start_async_disk_promote(
+        &job.prompt,
+        Some(tip),
+        Arc::clone(&job.generation.cancel),
+    ) {
+        crate::family::executor::AsyncDiskPromoteStart::Started(promote_id) => {
+            ctx.disk_promoting.push(DiskPromoting {
+                promote_id,
+                job,
+                ticket,
+                reserve,
+            });
+            None
+        }
+        crate::family::executor::AsyncDiskPromoteStart::Busy => {
+            ctx.disk_wait_queue.push_back(DiskPromoting {
+                promote_id: 0,
+                job,
+                ticket,
+                reserve,
+            });
+            None
+        }
+        crate::family::executor::AsyncDiskPromoteStart::NotNeeded => Some((job, ticket, reserve)),
+    }
+}
+
+struct AdmitJobFlags {
+    was_waiting: bool,
+    record_coalesce: bool,
+}
+
 fn admit_prepared_job<E: ExecutorOps>(
     executor: &mut E,
     pool: &mut Pool<'_, E::Session>,
     incoming: QueuedJob,
     ctx: &mut AdmitStepContext<'_, E::Session>,
-    was_waiting: bool,
-    record_coalesce: bool,
-    shared: &Shared,
+    flags: AdmitJobFlags,
+    shared: &Arc<Shared>,
 ) -> AdmitOutcome {
+    let AdmitJobFlags {
+        was_waiting,
+        record_coalesce,
+    } = flags;
     let (job, ticket, mut reserve) = incoming;
     // The qualification fault fails this job before any executor call, the way a window's device
     // error fails the worker.
@@ -3520,71 +3837,118 @@ fn admit_prepared_job<E: ExecutorOps>(
     let prompt_len = prompt_tokens(&job.prompt);
     let allow_async_h2d = ctx.h2d_restoring.is_none();
     let admit_t0 = Instant::now();
-    match admit(
-        executor,
-        pool,
-        job,
-        ctx.prefill_chunk,
-        shared,
-        allow_async_h2d,
-    ) {
-        Ok(BuiltSlot::Ready(mut slot)) => {
-            *ctx.tick_admit_wall += admit_t0.elapsed();
-            shared.admission.record_admitted();
-            drop(ticket);
-            reserve.reconcile_after_restore(slot.job.prompt.len(), slot.cursor);
-            slot.reserve = reserve;
-            if record_coalesce && slot.cursor > 0 {
-                TickCounters::add(&shared.ticks.coalesced_followers, 1);
-                TickCounters::add(&shared.ticks.coalesced_tokens_saved, slot.cursor as u64);
+    let mut current_job = job;
+    let mut tried_preempt = false;
+    loop {
+        match admit(
+            executor,
+            pool,
+            current_job,
+            ctx.prefill_chunk,
+            shared,
+            allow_async_h2d && !tried_preempt,
+        ) {
+            Ok(BuiltSlot::Ready(mut slot)) => {
+                *ctx.tick_admit_wall += admit_t0.elapsed();
+                shared.admission.record_admitted();
+                drop(ticket);
+                reserve.reconcile_after_restore(slot.job.prompt.len(), slot.cursor);
+                slot.reserve = reserve;
+                if record_coalesce && slot.cursor > 0 {
+                    TickCounters::add(&shared.ticks.coalesced_followers, 1);
+                    TickCounters::add(&shared.ticks.coalesced_tokens_saved, slot.cursor as u64);
+                }
+                slot.slot_id = *ctx.next_slot_id;
+                *ctx.next_slot_id = ctx.next_slot_id.wrapping_add(1);
+                ctx.slots.push(slot);
+                return AdmitOutcome::Continue;
             }
-            slot.slot_id = *ctx.next_slot_id;
-            *ctx.next_slot_id = ctx.next_slot_id.wrapping_add(1);
-            ctx.slots.push(slot);
-            AdmitOutcome::Continue
-        }
-        Ok(BuiltSlot::AsyncH2d {
-            slot,
-            restored,
-            restore_started,
-        }) => {
-            let mut h2d_ctx = AsyncH2dContext {
-                slots: ctx.slots,
-                h2d_restoring: ctx.h2d_restoring,
-                next_slot_id: ctx.next_slot_id,
-                tick_admit_wall: ctx.tick_admit_wall,
-                prefill_chunk: ctx.prefill_chunk,
-                had_ready_decoders: ctx.had_ready_decoders,
-                shared,
-            };
-            let pending = AsyncH2dPending {
+            Ok(BuiltSlot::AsyncH2d {
                 slot,
-                ticket,
-                reserve,
                 restored,
                 restore_started,
-                admit_t0,
-                from_coalesce: record_coalesce,
-                events,
-                span,
-            };
-            handle_admit_async_h2d(executor, &mut h2d_ctx, pending)
-        }
-        Err((error, job_back)) => {
-            let active_now = ctx.slots.len() + usize::from(ctx.h2d_restoring.is_some());
-            let failure = AdmitFailure {
-                error,
-                job_back,
-                ticket,
-                reserve,
-                active_now,
-                was_waiting,
-                events,
-                span,
-                cancel,
-                prompt_len,
-            };
-            handle_admit_error(shared, ctx.waiting, failure)
+            }) => {
+                let mut h2d_ctx = AsyncH2dContext {
+                    slots: ctx.slots,
+                    h2d_restoring: ctx.h2d_restoring,
+                    next_slot_id: ctx.next_slot_id,
+                    tick_admit_wall: ctx.tick_admit_wall,
+                    prefill_chunk: ctx.prefill_chunk,
+                    had_ready_decoders: ctx.had_ready_decoders,
+                    shared,
+                };
+                let pending = AsyncH2dPending {
+                    slot,
+                    ticket,
+                    reserve,
+                    restored,
+                    restore_started,
+                    admit_t0,
+                    from_coalesce: record_coalesce,
+                    events,
+                    span,
+                };
+                return handle_admit_async_h2d(executor, &mut h2d_ctx, pending);
+            }
+            Err((error @ EngError::MemoryPlan(_), job_back))
+                if !tried_preempt
+                    && job_back.resume.is_none()
+                    && shared.preemption_enabled()
+                    && !cancel.load(Ordering::SeqCst)
+                    && !ctx.slots.is_empty() =>
+            {
+                tried_preempt = true;
+                let wait_live_target = ctx.slots.len() + usize::from(ctx.h2d_restoring.is_some());
+                let preempt_ctx = PreemptContext {
+                    slots: ctx.slots,
+                    waiting: ctx.waiting,
+                    exclude_slot_id: None,
+                    wait_live_target,
+                };
+                match preempt_victim_slot(executor, pool, preempt_ctx, shared) {
+                    Ok(Some(_)) => {
+                        current_job = *job_back;
+                        continue;
+                    }
+                    Ok(None) => {
+                        let active_now = ctx.slots.len() + usize::from(ctx.h2d_restoring.is_some());
+                        let failure = AdmitFailure {
+                            error,
+                            job_back,
+                            ticket,
+                            reserve,
+                            active_now,
+                            was_waiting,
+                            events,
+                            span,
+                            cancel,
+                            prompt_len,
+                        };
+                        return handle_admit_error(shared, ctx.waiting, failure);
+                    }
+                    Err(native) => {
+                        drop(ticket);
+                        drop(reserve);
+                        return AdmitOutcome::NativeFailed(native);
+                    }
+                }
+            }
+            Err((error, job_back)) => {
+                let active_now = ctx.slots.len() + usize::from(ctx.h2d_restoring.is_some());
+                let failure = AdmitFailure {
+                    error,
+                    job_back,
+                    ticket,
+                    reserve,
+                    active_now,
+                    was_waiting,
+                    events,
+                    span,
+                    cancel,
+                    prompt_len,
+                };
+                return handle_admit_error(shared, ctx.waiting, failure);
+            }
         }
     }
 }
@@ -3642,7 +4006,7 @@ fn run_admission_loop<E: ExecutorOps>(
     pool: &mut Pool<'_, E::Session>,
     state: &mut AdmissionLoopState<'_, E::Session>,
     jobs: &Receiver<Message>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
 ) -> bool {
     // Bound queue polling as well as live sessions. A stream of cancelled submissions
     // must not starve the jobs already decoding.
