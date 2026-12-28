@@ -22,96 +22,108 @@ use super::{
 pub(crate) use crate::family::mem::CUDA_HOST_STAGING_RESERVE;
 use crate::family::mem::CUDA_UNGATED_RING_SLOTS;
 
-/// Bytes of one MXFP4 expert slice in the GGUF block layout using [`GgufType::Mxfp4`] geometry.
-pub(crate) fn mxfp4_slice_bytes(
-    rows: usize,
-    cols: usize,
-    x_len: usize,
-    name: &str,
-) -> Result<usize, EngError> {
-    let block_elems = usize::try_from(GgufType::Mxfp4.block_elems())
-        .map_err(|_| EngError::MemoryPlan("nemochonk cuda: block_elems overflow".into()))?;
-    let block_bytes = usize::try_from(GgufType::Mxfp4.block_bytes())
-        .map_err(|_| EngError::MemoryPlan("nemochonk cuda: block_bytes overflow".into()))?;
-    if rows == 0 || cols == 0 || !cols.is_multiple_of(block_elems) || x_len != cols {
-        return Err(EngError::BadRequest(format!(
-            "nemochonk cuda: expert tensor {name} slice {rows}x{cols} needs {cols} inputs, got {x_len}"
-        )));
-    }
-    let row_bytes = (cols / block_elems)
-        .checked_mul(block_bytes)
-        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: row overflow".into()))?;
-    rows.checked_mul(row_bytes)
-        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: slice overflow".into()))
-}
-
 const CUDA_MAX_PIECE: usize = 16;
 const CUDA_STAGE_SLOTS: usize = 32;
 const CUDA_SCRATCH_BASE_BYTES: u64 = 64 << 20;
 
-/// Device- and host-budget arithmetic matching `CudaStep::open` and `UngatedExpertStore`,
-/// shared by admission planning so both size the same tiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn cuda_workspace_bytes(dense_ff: usize, expert_ff: usize, vocab: usize) -> Result<u64, EngError> {
+    let ovf = || EngError::MemoryPlan("nemochonk cuda: workspace size overflow".into());
+    (dense_ff.max(expert_ff) as u64)
+        .checked_mul(8)
+        .and_then(|v| v.checked_add(vocab as u64))
+        .and_then(|v| v.checked_mul(CUDA_MAX_PIECE as u64))
+        .and_then(|v| v.checked_mul(size_of::<f32>() as u64))
+        .and_then(|v| v.checked_add(CUDA_SCRATCH_BASE_BYTES))
+        .ok_or_else(ovf)
+}
+
+/// Returns the byte length of one native quantized expert slice in GGUF block layout.
+pub(crate) fn gguf_slice_bytes(
+    ty: GgufType,
+    rows: usize,
+    cols: usize,
+    name: &str,
+) -> Result<u64, EngError> {
+    let (be, bb) = (ty.block_elems(), ty.block_bytes());
+    if !ty.has_native_kernel() || rows == 0 || cols == 0 || !(cols as u64).is_multiple_of(be) {
+        return Err(EngError::BadRequest(format!(
+            "nemochonk cuda: expert tensor {name} ({}) invalid for {rows}x{cols}",
+            ty.name()
+        )));
+    }
+    (rows as u64)
+        .checked_mul(cols as u64 / be)
+        .and_then(|v| v.checked_mul(bb))
+        .ok_or_else(|| EngError::MemoryPlan(format!("nemochonk cuda: slice overflow for {name}")))
+}
+
+/// Device- and host-budget demand derived from a GGUF header across mixed quantizations.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CudaDemandGeometry {
-    pub(crate) moe_layers: usize,
-    pub(crate) layer_bytes: u64,
+    pub(crate) layer_bytes: Vec<u64>,
     pub(crate) workspace_bytes: u64,
     pub(crate) stage_vram_bytes: u64,
     pub(crate) stage_host_ring_bytes: u64,
 }
 
-pub(crate) fn cuda_demand_geometry(
-    moe_layers: usize,
-    dense_ff: usize,
-    vocab: usize,
-    expert_ff: usize,
-    latent: usize,
-    experts: usize,
-    top_k: usize,
+/// Reads per-layer expert byte lengths and staging demand from `header` and `g`.
+pub(crate) fn cuda_demand_geometry_from_header(
+    header: &GgufHeader,
+    g: &Geometry,
 ) -> Result<CudaDemandGeometry, EngError> {
-    if moe_layers == 0
-        || expert_ff == 0
-        || latent == 0
-        || experts == 0
-        || top_k == 0
-        || top_k > experts
+    let (mut layer_bytes, mut max_up, mut max_dn) = (Vec::new(), 0u64, 0u64);
+    let experts = g.experts as u64;
+    let ovf = |w: &str| EngError::MemoryPlan(format!("nemochonk cuda: {w} overflow"));
+    for (b, plan) in g
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.ffn == FfnKind::Moe)
     {
+        let _ = plan;
+        let up_n = format!("blk.{b}.ffn_up_exps.weight");
+        let dn_n = format!("blk.{b}.ffn_down_exps.weight");
+        let miss = |n: &str| EngError::Checkpoint(format!("nemochonk cuda: missing {n}"));
+        let up = header.tensor(&up_n).ok_or_else(|| miss(&up_n))?;
+        let dn = header.tensor(&dn_n).ok_or_else(|| miss(&dn_n))?;
+        let up_s = gguf_slice_bytes(up.ggml_type(), g.expert_ff, g.latent, &up_n)?;
+        let dn_s = gguf_slice_bytes(dn.ggml_type(), g.latent, g.expert_ff, &dn_n)?;
+        for (n, got, slice) in [(&up_n, up.byte_len(), up_s), (&dn_n, dn.byte_len(), dn_s)] {
+            let want = slice
+                .checked_mul(experts)
+                .ok_or_else(|| ovf("tensor size"))?;
+            if got != want {
+                return Err(EngError::Checkpoint(format!(
+                    "nemochonk cuda: tensor {n} has {got} bytes, expected {want}"
+                )));
+            }
+        }
+        max_up = max_up.max(up_s);
+        max_dn = max_dn.max(dn_s);
+        layer_bytes.push(
+            up_s.checked_add(dn_s)
+                .and_then(|p| p.checked_mul(experts))
+                .ok_or_else(|| ovf("layer size"))?,
+        );
+    }
+    if layer_bytes.is_empty() || g.experts == 0 || g.top_k == 0 || g.top_k > g.experts {
         return Err(EngError::BadRequest(
-            "nemochonk cuda: invalid dense or expert geometry".into(),
+            "nemochonk cuda: invalid MoE header geometry".into(),
         ));
     }
-    let up_bytes = mxfp4_slice_bytes(expert_ff, latent, latent, "ffn_up_exps")? as u64;
-    let down_bytes = mxfp4_slice_bytes(latent, expert_ff, expert_ff, "ffn_down_exps")? as u64;
-    let pair_bytes = up_bytes
-        .checked_add(down_bytes)
-        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: expert pair size overflow".into()))?;
-    let layer_bytes = pair_bytes.checked_mul(experts as u64).ok_or_else(|| {
-        EngError::MemoryPlan("nemochonk cuda: resident layer size overflow".into())
-    })?;
-    let stage_slots = CUDA_STAGE_SLOTS.min(experts).max(top_k) as u64;
-    let stage_vram_bytes = pair_bytes
-        .checked_mul(2)
-        .and_then(|v| v.checked_mul(stage_slots))
-        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: staging VRAM overflow".into()))?;
-    let stage_host_ring_bytes = up_bytes
-        .max(down_bytes)
-        .checked_mul(CUDA_UNGATED_RING_SLOTS)
-        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: staging ring overflow".into()))?;
-    let work_elems = (dense_ff.max(expert_ff) as u64)
-        .checked_mul(8)
-        .and_then(|v| v.checked_add(vocab as u64))
-        .and_then(|v| v.checked_mul(CUDA_MAX_PIECE as u64))
-        .and_then(|v| v.checked_mul(size_of::<f32>() as u64))
-        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: workspace size overflow".into()))?;
-    let workspace_bytes = work_elems
-        .checked_add(CUDA_SCRATCH_BASE_BYTES)
-        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: workspace size overflow".into()))?;
+    let slots = CUDA_STAGE_SLOTS.min(g.experts).max(g.top_k) as u64;
     Ok(CudaDemandGeometry {
-        moe_layers,
         layer_bytes,
-        workspace_bytes,
-        stage_vram_bytes,
-        stage_host_ring_bytes,
+        workspace_bytes: cuda_workspace_bytes(g.dense_ff, g.expert_ff, g.vocab)?,
+        stage_vram_bytes: max_up
+            .checked_add(max_dn)
+            .and_then(|p| p.checked_mul(2))
+            .and_then(|v| v.checked_mul(slots))
+            .ok_or_else(|| ovf("staging VRAM"))?,
+        stage_host_ring_bytes: max_up
+            .max(max_dn)
+            .checked_mul(CUDA_UNGATED_RING_SLOTS)
+            .ok_or_else(|| ovf("staging ring"))?,
     })
 }
 
@@ -389,45 +401,16 @@ pub(crate) fn choose_host_pinned_layers(
     layer_bytes: u64,
     host_spare: u64,
 ) -> Result<Vec<u32>, EngError> {
-    use crate::family::mem::layer_rung::{
-        self, Home as RungHome, Placement as RungPlacement, RungBudget, RungModel,
-    };
-    if cold_layers.is_empty() {
-        return Ok(Vec::new());
-    }
-    let model = RungModel {
-        layers: vec![layer_bytes; cold_layers.len()],
-        card_fixed_bytes: 0,
-        host_table_bytes: 0,
-    };
-    let budget = RungBudget {
-        card_free: layer_bytes,
-        state_bytes: 0,
-        reserve_bytes: 0,
+    let mask = crate::family::mem::layer_rung::plan_host_pinned_with_spare(
+        &vec![layer_bytes; cold_layers.len()],
         host_spare,
-    };
-    let placement = layer_rung::place(&model, &budget).map_err(|refusal| {
-        EngError::MemoryPlan(format!(
-            "nemochonk cuda: host layer rung refused {}: needs {} bytes, has {}",
-            refusal.what, refusal.needed, refusal.have
-        ))
-    })?;
-    Ok(match placement {
-        RungPlacement::Resident => {
-            let room = host_spare.saturating_sub(layer_rung::STAGE_CHUNK_RING_BYTES);
-            if layer_bytes <= room {
-                cold_layers.to_vec()
-            } else {
-                Vec::new()
-            }
-        }
-        RungPlacement::Streamed(rung) => cold_layers
-            .iter()
-            .copied()
-            .zip(rung.homes)
-            .filter_map(|(layer, home)| (home == RungHome::Pinned).then_some(layer))
-            .collect(),
-    })
+    );
+    Ok(cold_layers
+        .iter()
+        .copied()
+        .zip(mask)
+        .filter_map(|(layer, pinned)| pinned.then_some(layer))
+        .collect())
 }
 
 pub(crate) struct NemoProjector {
@@ -530,7 +513,7 @@ fn backend_missing(name: &str) -> EngError {
 
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod tests {
-    use super::{choose_host_pinned_layers, mxfp4_slice_bytes};
+    use super::{GgufType, choose_host_pinned_layers, gguf_slice_bytes};
 
     #[test]
     fn host_pinned_layers_follow_the_shared_rung_and_host_budget() {
@@ -575,33 +558,55 @@ mod tests {
     }
 
     #[test]
-    fn mxfp4_slice_bytes_checks_geometry_and_overflow() {
+    fn gguf_slice_bytes_checks_geometry_and_overflow() {
         assert_eq!(
-            mxfp4_slice_bytes(4096, 768, 768, "up").unwrap(),
-            4096 * 24 * 17
+            gguf_slice_bytes(GgufType::Mxfp4, 4096, 768, "up").unwrap(),
+            1_671_168
         );
         assert_eq!(
-            mxfp4_slice_bytes(768, 4096, 4096, "down").unwrap(),
-            768 * 128 * 17
+            gguf_slice_bytes(GgufType::Mxfp4, 768, 4096, "down").unwrap(),
+            1_671_168
         );
-        let bad = error(mxfp4_slice_bytes(8, 30, 30, "bad"));
+        assert_eq!(
+            gguf_slice_bytes(GgufType::Iq2Xxs, 256, 256, "iq2xxs").unwrap(),
+            16_896
+        );
+        assert_eq!(
+            gguf_slice_bytes(GgufType::Iq3S, 256, 256, "iq3s").unwrap(),
+            28_160
+        );
+        assert_eq!(
+            gguf_slice_bytes(GgufType::Q4K, 256, 256, "q4k").unwrap(),
+            36_864
+        );
+        let non_native = error(gguf_slice_bytes(GgufType::F32, 8, 64, "f32"));
         assert!(
-            bad.starts_with("BadRequest") && bad.contains("needs 30 inputs"),
-            "{bad}"
+            non_native.starts_with("BadRequest") && non_native.contains("F32"),
+            "{non_native}"
         );
-        let mismatch = error(mxfp4_slice_bytes(8, 64, 32, "mismatch"));
+        let bad_mxfp4 = error(gguf_slice_bytes(GgufType::Mxfp4, 8, 30, "bad_mxfp4"));
         assert!(
-            mismatch.starts_with("BadRequest") && mismatch.contains("got 32"),
-            "{mismatch}"
+            bad_mxfp4.starts_with("BadRequest") && bad_mxfp4.contains("invalid"),
+            "{bad_mxfp4}"
         );
-        let overflow = error(mxfp4_slice_bytes(usize::MAX, 64, 64, "overflow"));
+        let bad_q4k = error(gguf_slice_bytes(GgufType::Q4K, 8, 32, "bad_q4k"));
+        assert!(
+            bad_q4k.starts_with("BadRequest") && bad_q4k.contains("invalid"),
+            "{bad_q4k}"
+        );
+        let overflow = error(gguf_slice_bytes(
+            GgufType::Mxfp4,
+            usize::MAX,
+            64,
+            "overflow",
+        ));
         assert!(
             overflow.starts_with("MemoryPlan") && overflow.contains("slice overflow"),
             "{overflow}"
         );
-        let empty = error(mxfp4_slice_bytes(0, 64, 64, "empty"));
+        let empty = error(gguf_slice_bytes(GgufType::Mxfp4, 0, 64, "empty"));
         assert!(empty.starts_with("BadRequest"), "{empty}");
-        let zero_cols = error(mxfp4_slice_bytes(8, 0, 0, "zero"));
+        let zero_cols = error(gguf_slice_bytes(GgufType::Mxfp4, 8, 0, "zero"));
         assert!(zero_cols.starts_with("BadRequest"), "{zero_cols}");
     }
 }

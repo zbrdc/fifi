@@ -308,6 +308,69 @@ pub(crate) fn write_admission_four_moe_fixture(dir: &Path) -> PathBuf {
     write_admission_fixture_with(dir, &geometry)
 }
 
+fn four_moe_mixed_quant_geometry() -> GgufGeometry {
+    let mut geometry = tiny_geometry();
+    geometry.latent = 256;
+    geometry.expert_ff = 256;
+    geometry.experts = 32;
+    geometry.top_k = 2;
+    geometry.blocks = vec![
+        tiny_block(
+            0,
+            MixerKind::SparseAttention,
+            FfnKind::Moe,
+            DsaSharing::Full,
+        ),
+        tiny_block(1, MixerKind::Gdp, FfnKind::Dense, DsaSharing::Off),
+        tiny_block(2, MixerKind::Gdp, FfnKind::Moe, DsaSharing::Off),
+        tiny_block(3, MixerKind::Gdp, FfnKind::Moe, DsaSharing::Off),
+        tiny_block(4, MixerKind::Gdp, FfnKind::Moe, DsaSharing::Off),
+    ];
+    geometry
+}
+
+fn write_four_moe_with_expert_types(
+    dir: &Path,
+    overrides: &[(usize, GgufType, GgufType)],
+) -> PathBuf {
+    let geometry = four_moe_mixed_quant_geometry();
+    let mut tensors = fixture_tensors(&geometry);
+    for &(block, up_ty, down_ty) in overrides {
+        let up_name = format!("blk.{block}.ffn_up_exps.weight");
+        let down_name = format!("blk.{block}.ffn_down_exps.weight");
+        for tensor in &mut tensors {
+            if tensor.name == up_name {
+                tensor.ty = up_ty;
+            } else if tensor.name == down_name {
+                tensor.ty = down_ty;
+            }
+        }
+    }
+    let path = dir.join("tiny.gguf");
+    write_gguf(&path, &fixture_metadata(&geometry), &tensors);
+    path
+}
+
+/// Writes a four-MoE GGUF (`latent=256`, `expert_ff=256`, `experts=32`) with mixed GSQ-RCO
+/// expert quantizations across layers and up/down stacks.
+pub(crate) fn write_admission_four_moe_mixed_quant_fixture(dir: &Path) -> PathBuf {
+    write_four_moe_with_expert_types(
+        dir,
+        &[
+            (0, GgufType::Iq2Xxs, GgufType::Iq3S),
+            (2, GgufType::Q2K, GgufType::Iq4Xs),
+            (3, GgufType::Q6K, GgufType::Q4K),
+            (4, GgufType::Q80, GgufType::Mxfp4),
+        ],
+    )
+}
+
+/// Writes a four-MoE GGUF with a non-native `F32` `blk.0.ffn_up_exps.weight` tensor for
+/// rejection tests.
+pub(crate) fn write_admission_f32_expert_fixture(dir: &Path) -> PathBuf {
+    write_four_moe_with_expert_types(dir, &[(0, GgufType::F32, GgufType::Mxfp4)])
+}
+
 fn write_admission_fixture_with(dir: &Path, geometry: &GgufGeometry) -> PathBuf {
     let path = dir.join("tiny.gguf");
     write_gguf(

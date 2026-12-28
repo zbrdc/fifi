@@ -14,7 +14,7 @@ use crate::{
     EngError,
     weights::{
         ExpertTensorNames, GgufExpertIndex, GgufHeader, GgufLimits, GgufType, GgufWeights,
-        MetaValue, dequantize_into,
+        LocatorError, MetaValue, dequantize_into,
     },
 };
 
@@ -487,8 +487,20 @@ impl Weights {
             &moe_blocks,
             geometry.experts,
             (geometry.latent, geometry.expert_ff),
-            Some(&[GgufType::Mxfp4]),
+            None,
         )?;
+        for layer in 0..moe_blocks.len() {
+            let slices = expert_index.slices(layer, 0)?;
+            for s in [&slices.up, &slices.down] {
+                if !s.ty.has_native_kernel() {
+                    return Err(LocatorError::BadTensor {
+                        name: s.name.to_owned(),
+                        why: format!("type {} has no native kernel", s.ty.name()),
+                    }
+                    .into());
+                }
+            }
+        }
         for tensor in header.tensors() {
             if !expected.contains(tensor.name()) {
                 return Err(reject(format!(

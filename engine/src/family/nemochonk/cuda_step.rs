@@ -231,7 +231,12 @@ fn alloc_q8(ctx: &CudaContext, label: &str, k: usize, n: usize) -> Result<Device
     ctx.allocate(bytes)
 }
 
-fn estimate_scratch_bytes(g: &Geometry, limit: usize) -> (u64, u64) {
+fn estimate_scratch_bytes(
+    g: &Geometry,
+    limit: usize,
+    max_up_slice: u64,
+    max_down_slice: u64,
+) -> (u64, u64) {
     let kv_w = g.kv_heads.saturating_mul(g.head_dim);
     let sp_blocks = g
         .blocks
@@ -254,11 +259,11 @@ fn estimate_scratch_bytes(g: &Geometry, limit: usize) -> (u64, u64) {
                 .saturating_add(g.inner().saturating_mul(g.qk_head_dim))) as u64,
         )
         .saturating_mul(F32 as u64);
-    let stage_slice = (g.expert_ff as u64)
-        .saturating_mul(g.latent.div_ceil(32) as u64)
-        .saturating_mul(17);
     let stage_slots = STAGE_SLOTS.min(g.experts).max(g.top_k) as u64;
-    let stage_bytes = stage_slice.saturating_mul(4).saturating_mul(stage_slots);
+    let stage_bytes = max_up_slice
+        .saturating_add(max_down_slice)
+        .saturating_mul(2)
+        .saturating_mul(stage_slots);
     let work = (MAX_PIECE as u64)
         .saturating_mul(
             (g.dense_ff
@@ -571,16 +576,20 @@ impl CudaStep {
             DEVICE.runtime_overhead_floor,
             Some(ctx.physical_device_key()),
         )?);
+        let (mut max_up, mut max_dn) = (0u64, 0u64);
         let layer_bytes: Vec<u64> = moe_names
             .iter()
             .map(|n| {
                 let up = gguf.header().tensor(&n.up).map_or(0, |t| t.byte_len());
                 let down = gguf.header().tensor(&n.down).map_or(0, |t| t.byte_len());
+                let e = (g.experts.max(1)) as u64;
+                max_up = max_up.max(up.div_ceil(e));
+                max_dn = max_dn.max(down.div_ceil(e));
                 up.saturating_add(down)
             })
             .collect();
         let free = u64::try_from(info.free).unwrap_or(0);
-        let (base_work, stage_res) = estimate_scratch_bytes(&g, limit);
+        let (base_work, stage_res) = estimate_scratch_bytes(&g, limit, max_up, max_dn);
         let base_res = base_work.saturating_add(DEVICE.expert_tier_headroom);
         let resident_layers =
             plan_resident_layers_with_stage(&layer_bytes, free, base_res, stage_res);

@@ -159,6 +159,45 @@ pub(crate) fn place(model: &RungModel, budget: &RungBudget) -> Result<Placement,
     }))
 }
 
+/// Runs [`place`] against `host_spare` to choose which cold layers pin in host RAM.
+pub(crate) fn plan_host_pinned_with_spare(cold_bytes: &[u64], host_spare: u64) -> Vec<bool> {
+    let mut mask = vec![false; cold_bytes.len()];
+    if cold_bytes.is_empty() || host_spare == 0 {
+        return mask;
+    }
+    let Some(&max_layer) = cold_bytes.iter().max() else {
+        return mask;
+    };
+    let model = RungModel {
+        layers: cold_bytes.to_vec(),
+        card_fixed_bytes: 0,
+        host_table_bytes: 0,
+    };
+    let budget = RungBudget {
+        card_free: max_layer,
+        state_bytes: 0,
+        reserve_bytes: 0,
+        host_spare,
+    };
+    let Ok(placement) = place(&model, &budget) else {
+        return mask;
+    };
+    match placement {
+        Placement::Resident => {
+            let room = host_spare.saturating_sub(STAGE_CHUNK_RING_BYTES);
+            if cold_bytes.len() == 1 && cold_bytes[0] <= room {
+                mask[0] = true;
+            }
+        }
+        Placement::Streamed(rung) => {
+            for (slot, home) in mask.iter_mut().zip(rung.homes) {
+                *slot = home == Home::Pinned;
+            }
+        }
+    }
+    mask
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +345,26 @@ mod tests {
             last = kept;
         }
         assert!(last > 0);
+    }
+
+    #[test]
+    fn plan_host_pinned_with_spare_selects_largest_fitting_mixed_layers() {
+        let ring = STAGE_CHUNK_RING_BYTES;
+        assert!(plan_host_pinned_with_spare(&[], ring + 1_000_000).is_empty());
+        assert_eq!(
+            plan_host_pinned_with_spare(&[1000, 2000], 0),
+            [false, false]
+        );
+        assert_eq!(plan_host_pinned_with_spare(&[1000], ring + 1000), [true]);
+        assert_eq!(plan_host_pinned_with_spare(&[1000], ring + 999), [false]);
+        let mixed = [1_802_240, 2_899_968, 3_342_336];
+        assert_eq!(
+            plan_host_pinned_with_spare(&mixed, ring + 2_899_968),
+            [false, true, false]
+        );
+        assert_eq!(
+            plan_host_pinned_with_spare(&mixed, ring + 3_342_336),
+            [false, false, true]
+        );
     }
 }
