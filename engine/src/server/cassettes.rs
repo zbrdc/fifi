@@ -1107,7 +1107,8 @@ mod tests {
         let manifest_in = write_bundle(root.path(), "ok", 2, &[2, 3, 4, 5], &[9, 9, 9, 9]);
         let manifest_out = write_bundle(outside.path(), "esc", 2, &[2, 3, 4, 5], &[8, 8, 8, 8]);
 
-        let engine = spawn_cassette_engine(1, None);
+        let mem = Arc::new(Mutex::new(vec![0u8, 1, 2, 3, 4, 5, 6, 7]));
+        let engine = spawn_cassette_engine(1, Some(mem));
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);
 
         // Unset FIFI_CASSETTE_DIR fails closed with 503 even when FIFI_CASSETTES=1.
