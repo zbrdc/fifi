@@ -46,14 +46,6 @@ fn word_counts<'r, 'a: 'r>(
     .collect()
 }
 
-/// True for written rows sharing no byte with another written row or a read row.
-fn written_apart(written: &[Span<'_>], read: &[Span<'_>]) -> bool {
-    written.iter().enumerate().all(|(at, span)| {
-        written[at + 1..].iter().all(|other| span.apart(other))
-            && read.iter().all(|other| span.apart(other))
-    })
-}
-
 /// Zero every row in one launch, a block per row. No two rows share a byte.
 pub(in crate::kernels::cuda) fn zero_word_rows(
     stream: &RawStream,
@@ -61,7 +53,7 @@ pub(in crate::kernels::cuda) fn zero_word_rows(
 ) -> Result<(), DeviceFailure> {
     let words = word_counts(rows.iter())?;
     let spans: Vec<Span<'_>> = rows.iter().map(|r| Span::of(r, r.bytes)).collect();
-    if !written_apart(&spans, &[]) {
+    if !Span::written_apart(&spans, &[]) {
         return Err(invalid_argument());
     }
     let pointers: Vec<*mut c_void> = rows.iter().map(RawRange::address).collect();
@@ -92,7 +84,7 @@ pub(in crate::kernels::cuda) fn copy_word_rows(
     }
     let sources: Vec<Span<'_>> = pairs.iter().map(|(s, _)| Span::of(s, s.bytes)).collect();
     let destinations: Vec<Span<'_>> = pairs.iter().map(|(_, d)| Span::of(d, d.bytes)).collect();
-    if !written_apart(&destinations, &sources) {
+    if !Span::written_apart(&destinations, &sources) {
         return Err(invalid_argument());
     }
     let source: Vec<*const c_void> = pairs

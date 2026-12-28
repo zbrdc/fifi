@@ -159,10 +159,7 @@ pub(in crate::kernels::cuda) fn mix_jobs(
         reads.extend([state, query]);
         writes.push(Span::of(&job.out, row));
     }
-    let apart = writes.iter().enumerate().all(|(at, write)| {
-        reads.iter().all(|read| write.apart(read))
-            && writes[at + 1..].iter().all(|other| write.apart(other))
-    });
+    let apart = Span::written_apart(&writes, &reads);
     if !apart {
         return Err(invalid_argument());
     }

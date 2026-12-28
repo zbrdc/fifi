@@ -197,11 +197,8 @@ fn check_data(io: &Kv8DataRaw<'_>) -> Result<(), DeviceFailure> {
         Span::of(&io.v_scales, need.scales),
     ];
     let read = [Span::of(&io.k, need.rows), Span::of(&io.v, need.rows)];
-    for (i, a) in written.iter().enumerate() {
-        let apart_from_written = written[i + 1..].iter().all(|b| a.apart(b));
-        if !(apart_from_written && read.iter().all(|b| a.apart(b))) {
-            return Err(invalid_argument());
-        }
+    if !Span::written_apart(&written, &read) {
+        return Err(invalid_argument());
     }
     Ok(())
 }

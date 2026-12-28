@@ -543,13 +543,6 @@ pub(in crate::kernels::cuda) struct GemmQMmidRaw<'a> {
     pub(in crate::kernels::cuda) ints: GemmQMmidInts,
 }
 
-fn written_apart(written: &[Span<'_>], read: &[Span<'_>]) -> bool {
-    written.iter().enumerate().all(|(i, span)| {
-        written[i + 1..].iter().all(|other| span.apart(other))
-            && read.iter().all(|other| span.apart(other))
-    })
-}
-
 fn check_build_ids(io: &GemmQBuildIdsRaw<'_>) -> Result<(), DeviceFailure> {
     let (e, m, top_k) = (
         size(io.ints.n_experts)?,
@@ -597,7 +590,7 @@ fn check_build_ids(io: &GemmQBuildIdsRaw<'_>) -> Result<(), DeviceFailure> {
     if let Some(weights) = &io.weights {
         read.push(Span::of(weights, rows));
     }
-    if !(sized && aligned && written_apart(&written, &read)) {
+    if !(sized && aligned && Span::written_apart(&written, &read)) {
         return Err(invalid_argument());
     }
     Ok(())

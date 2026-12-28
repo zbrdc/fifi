@@ -305,12 +305,8 @@ fn check_slab_apart(
         Span::of(v_codes, codes),
         Span::of(v_scales, scales),
     ];
-    for (i, a) in spans.iter().enumerate() {
-        for b in &spans[i + 1..] {
-            if !a.apart(b) {
-                return Err(invalid_argument());
-            }
-        }
+    if !Span::written_apart(&spans, &[]) {
+        return Err(invalid_argument());
     }
     Ok([])
 }
@@ -381,10 +377,8 @@ pub(in crate::kernels::cuda) fn kv8_bt_chunk_launch(
         Span::of(&call.v, row_bytes),
         Span::of(&call.block_table, bt_bytes),
     ];
-    for (i, w) in writes.iter().enumerate() {
-        if !reads.iter().all(|r| w.apart(r)) || !writes[i + 1..].iter().all(|o| w.apart(o)) {
-            return Err(invalid_argument());
-        }
+    if !Span::written_apart(&writes, &reads) {
+        return Err(invalid_argument());
     }
     let args = ChunkArgsRaw {
         k: call.k.address().cast_const(),

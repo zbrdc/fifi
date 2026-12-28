@@ -117,11 +117,8 @@ fn check_add_norm(io: &AddNormRaw<'_>) -> Result<(), DeviceFailure> {
     written.extend(io.norm_out.map(|out| Span::of(&out, need.row)));
     let mut read = vec![Span::of(&io.weight, need.weight)];
     read.extend(io.delta.map(|delta| Span::of(&delta, need.row)));
-    for (i, a) in written.iter().enumerate() {
-        let apart_from_written = written[i + 1..].iter().all(|b| a.apart(b));
-        if !(apart_from_written && read.iter().all(|b| a.apart(b))) {
-            return Err(invalid_argument());
-        }
+    if !Span::written_apart(&written, &read) {
+        return Err(invalid_argument());
     }
     Ok(())
 }

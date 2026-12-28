@@ -329,10 +329,7 @@ fn check_read(call: &HyperReadRaw<'_>) -> Result<HyperReadBytes, DeviceFailure> 
     if let Some(inject) = &call.inject {
         read.push(Span::of(inject, need.inject));
     }
-    let apart = written.iter().enumerate().all(|(index, out)| {
-        read.iter().all(|input| out.apart(input))
-            && written[index + 1..].iter().all(|other| out.apart(other))
-    });
+    let apart = Span::written_apart(&written, &read);
     if !(paired && eps_ok && sized && apart) {
         return Err(invalid_argument());
     }

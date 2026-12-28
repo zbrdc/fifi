@@ -179,14 +179,6 @@ pub(in crate::kernels::cuda) fn ple_rows_launch(
     checked(status, stage)
 }
 
-/// True when every written extent shares no byte with another written extent or with a read.
-fn written_apart(written: &[Span<'_>], read: &[Span<'_>]) -> bool {
-    written.iter().enumerate().all(|(i, span)| {
-        written[i + 1..].iter().all(|other| span.apart(other))
-            && read.iter().all(|other| span.apart(other))
-    })
-}
-
 /// Proves the shape, the sizes and the alignment, and that each written range shares no byte
 /// with any other range; the read ranges may overlap.
 fn check_gate(call: &PleGateRaw<'_>) -> Result<(), DeviceFailure> {
@@ -221,7 +213,7 @@ fn check_gate(call: &PleGateRaw<'_>) -> Result<(), DeviceFailure> {
         Span::of(&call.norm_query, width),
         Span::of(&call.norm_conv, width),
     ];
-    if !(sized && written_apart(&written, &read)) {
+    if !(sized && Span::written_apart(&written, &read)) {
         return Err(invalid_argument());
     }
     Ok(())
@@ -276,7 +268,7 @@ fn check_conv(call: &PleConvRaw<'_>) -> Result<(), DeviceFailure> {
         Span::of(&call.normed, width),
         Span::of(&call.conv, conv),
     ];
-    if !(sized && written_apart(&written, &read)) {
+    if !(sized && Span::written_apart(&written, &read)) {
         return Err(invalid_argument());
     }
     Ok(())

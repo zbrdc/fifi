@@ -1201,6 +1201,14 @@ impl<'a> Span<'a> {
             || self.start.saturating_add(self.len) <= other.start
             || other.start.saturating_add(other.len) <= self.start
     }
+
+    /// Returns `true` for pairwise disjoint `written` spans that share no byte with `read`.
+    pub(in crate::kernels::cuda) fn written_apart(written: &[Self], read: &[Self]) -> bool {
+        written.iter().enumerate().all(|(i, span)| {
+            written[i + 1..].iter().all(|other| span.apart(other))
+                && read.iter().all(|other| span.apart(other))
+        })
+    }
 }
 
 /// One range of a call: the range, the bytes it must hold, its alignment, and whether the kernel
@@ -1482,10 +1490,8 @@ fn check_attn_prep_rows_for(
             return Err(invalid_argument());
         }
     }
-    for (i, a) in written.iter().enumerate() {
-        if !(written[i + 1..].iter().all(|b| a.apart(b)) && read.iter().all(|b| a.apart(b))) {
-            return Err(invalid_argument());
-        }
+    if !Span::written_apart(&written, &read) {
+        return Err(invalid_argument());
     }
     Ok(())
 }

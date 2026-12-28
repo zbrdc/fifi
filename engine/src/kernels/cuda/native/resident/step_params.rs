@@ -126,10 +126,8 @@ fn check_argmax(call: &ArgmaxRaw<'_>) -> Result<usize, DeviceFailure> {
     if let Some(result) = &call.result {
         spans.push(Span::of(result, RESULT_PAIR_BYTES));
     }
-    for (i, a) in spans.iter().enumerate() {
-        if !spans[i + 1..].iter().all(|b| a.apart(b)) {
-            return Err(invalid_argument());
-        }
+    if !Span::written_apart(&spans, &[]) {
+        return Err(invalid_argument());
     }
     Ok(n)
 }

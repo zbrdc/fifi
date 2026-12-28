@@ -239,10 +239,7 @@ fn check_prep_chunk(io: &AttnPrepChunkRaw<'_>) -> Result<(), DeviceFailure> {
     if let Some(range) = &io.inv_freq {
         reads.push(Span::of(range, need.inv_freq));
     }
-    let apart = written.iter().enumerate().all(|(i, claim)| {
-        written[i + 1..].iter().all(|other| claim.apart(other))
-            && reads.iter().all(|read| claim.apart(read))
-    });
+    let apart = Span::written_apart(&written, &reads);
     if !(sized && aligned && apart) {
         return Err(invalid_argument());
     }

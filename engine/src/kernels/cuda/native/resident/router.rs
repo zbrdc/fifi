@@ -111,10 +111,7 @@ fn outputs_apart(io: &RouterRaw<'_>, need: &Need) -> bool {
     if let Some(w_shared) = &io.w_shared {
         inputs.push(Span::of(w_shared, need.w_shared));
     }
-    outputs.iter().enumerate().all(|(index, out)| {
-        inputs.iter().all(|input| out.apart(input))
-            && outputs[index + 1..].iter().all(|other| out.apart(other))
-    })
+    Span::written_apart(&outputs, &inputs)
 }
 
 fn check_router(io: &RouterRaw<'_>) -> Result<(), DeviceFailure> {
