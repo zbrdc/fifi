@@ -603,6 +603,238 @@ mod cuda {
         Ok(guard)
     }
 
+    struct StepCowCascadeConfig {
+        policy: CascadeAttnPolicy,
+        tc_enabled: bool,
+        tc_supported: bool,
+        tc_sm_count: usize,
+    }
+
+    fn validate_cow_dormant_reserve(
+        family: &'static str,
+        geom: CowKvGeometry,
+        logical_cells: usize,
+        dormant_cfg: Option<&DormantExecConfig>,
+        dormant_hot_blocks: Option<usize>,
+    ) -> Result<u64, EngError> {
+        let Some(cfg) = dormant_cfg else {
+            return Ok(0);
+        };
+        if cfg.mode != DormantMode::Exact {
+            return Err(EngError::BadRequest(format!(
+                "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 requires FIFI_KV_DORMANT_MODE=exact"
+            )));
+        }
+        if geom.heads_q != 8 * geom.heads_kv {
+            return Err(EngError::BadRequest(format!(
+                "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 currently requires G=8 (got hq={}, hkv={})",
+                geom.heads_q, geom.heads_kv
+            )));
+        }
+        if cfg.block_tokens != KV8_BT_BLOCK_TOKENS {
+            return Err(EngError::BadRequest(format!(
+                "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 requires block_tokens={KV8_BT_BLOCK_TOKENS} (got {})",
+                cfg.block_tokens
+            )));
+        }
+        if cfg.peer.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 does not support PeerKvTier"
+            )));
+        }
+        let reserve_hot = dormant_hot_blocks.unwrap_or_else(|| cfg.high_watermark_blocks.max(2));
+        StepDormantExecutor::cow_dormant_working_set_bytes(
+            logical_cells,
+            reserve_hot,
+            geom.heads_q,
+            geom.heads_kv,
+            geom.head_dim,
+            cfg.block_tokens,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_backing_gpu_pool(
+        ctx: &CudaContext,
+        family: &'static str,
+        geom: CowKvGeometry,
+        ceiling_cells: usize,
+        logical_cells: usize,
+        total_blocks: usize,
+        staging_reserved_blocks: usize,
+        dormant_backed: bool,
+        vmm_ledger: Option<&Arc<ResourceLedger>>,
+        vmm_switch_cfg: VmmSwitchConfig,
+    ) -> Result<GpuKvBlockPool, EngError> {
+        if let Some(ledger) = vmm_ledger
+            && vmm_switch_cfg.enabled
+        {
+            let owner_label = format!("{family}.step_cow_pool");
+            let owner = ledger.register_owner(ResourceOwnerKind::PagedKv, &owner_label);
+            let hooks = ledger.device_vmm_hooks(owner, ResourceCategory::GlobalKv);
+            let max_va_blocks = if dormant_backed {
+                total_blocks
+            } else {
+                logical_cells
+                    .div_ceil(KV8_BT_BLOCK_TOKENS)
+                    .saturating_add(1)
+                    .saturating_add(staging_reserved_blocks)
+                    .max(total_blocks)
+            };
+            let min_initial_blocks = 2usize.saturating_add(staging_reserved_blocks);
+            let initial_blocks = ceiling_cells
+                .min(DEFAULT_INITIAL_PHYSICAL_TOKENS)
+                .div_ceil(KV8_BT_BLOCK_TOKENS)
+                .saturating_add(1)
+                .saturating_add(staging_reserved_blocks)
+                .clamp(min_initial_blocks, max_va_blocks);
+            GpuKvBlockPool::new_elastic_vmm(
+                ctx,
+                hooks,
+                geom.attend_slots,
+                geom.heads_kv,
+                geom.head_dim,
+                initial_blocks,
+                GpuKvVmmConfig {
+                    mode: GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: false },
+                    max_blocks: max_va_blocks,
+                    switch_cfg: vmm_switch_cfg,
+                    tenant_epoch: 1,
+                },
+            )
+        } else {
+            GpuKvBlockPool::new(
+                ctx,
+                geom.attend_slots,
+                geom.heads_kv,
+                geom.head_dim,
+                total_blocks,
+            )
+        }
+    }
+
+    fn resolve_cascade_config(
+        ctx: &CudaContext,
+        family: &'static str,
+        geom: CowKvGeometry,
+    ) -> Result<StepCowCascadeConfig, EngError> {
+        let cascade_raw =
+            crate::env_switch::read_env_opt(CASCADE_ATTN_VAR, std::env::var(CASCADE_ATTN_VAR))
+                .map_err(EngError::BadRequest)?;
+        let cascade_qualified = ctx
+            .device_attributes_cached()
+            .ok()
+            .zip(ctx.is_integrated().ok())
+            .is_some_and(|(attrs, integrated)| {
+                is_cascade_qualified_device(attrs.compute_capability, integrated)
+            });
+        let policy = cascade_attn_policy_from_raw(cascade_raw.as_deref(), cascade_qualified)?;
+        match policy {
+            CascadeAttnPolicy::ExplicitOptIn => {
+                eprintln!(
+                    "{family} cuda: step cow cascade_attn = on ({CASCADE_ATTN_VAR}=1, layers={}, hq={}, hkv={}, d={}, tx={})",
+                    geom.attend_slots,
+                    geom.heads_q,
+                    geom.heads_kv,
+                    geom.head_dim,
+                    geom.kv_transform.tag(),
+                );
+            }
+            CascadeAttnPolicy::QualifiedAuto => {
+                eprintln!(
+                    "{family} cuda: step cow cascade_attn = auto (discrete sm_86/sm_89, min_prefix_b4={CASCADE_AUTO_MIN_PREFIX_B4}, min_prefix_b2={CASCADE_AUTO_MIN_PREFIX_B2}, layers={}, hq={}, hkv={}, d={}, tx={})",
+                    geom.attend_slots,
+                    geom.heads_q,
+                    geom.heads_kv,
+                    geom.head_dim,
+                    geom.kv_transform.tag(),
+                );
+            }
+            CascadeAttnPolicy::Disabled => {}
+        }
+        let tc_qualified_default = ctx
+            .device_attributes_cached()
+            .ok()
+            .zip(ctx.is_integrated().ok())
+            .is_some_and(|(attrs, integrated)| {
+                is_cascade_tc_qualified_device(
+                    attrs.compute_capability,
+                    integrated,
+                    [geom.heads_q, geom.heads_kv, geom.head_dim],
+                )
+            });
+        let tc_raw = crate::env_switch::read_env_opt(CASCADE_TC_VAR, std::env::var(CASCADE_TC_VAR))
+            .map_err(EngError::BadRequest)?;
+        let (tc_enabled, tc_source) =
+            cascade_tc_enabled_from_raw(tc_raw.as_deref(), tc_qualified_default)?;
+        let tc_supported =
+            if tc_enabled && is_cascade_tc_geom([geom.heads_q, geom.heads_kv, geom.head_dim]) {
+                if geom.head_dim == 256 {
+                    ctx.attn_prefill_q8_d256_fa2_paged_supported()
+                        .unwrap_or(false)
+                } else {
+                    ctx.attn_prefill_d128_paged_supported(geom.heads_q / geom.heads_kv, true)
+                        .unwrap_or(false)
+                }
+            } else {
+                false
+            };
+        let tc_sm_count = ctx
+            .device_attributes_cached()
+            .ok()
+            .map_or(0, |a| a.sm_count as usize);
+        if tc_enabled {
+            eprintln!(
+                "{family} cuda: step cow cascade_tc = {} ({CASCADE_TC_VAR} source={tc_source}, supported={tc_supported}, sm={tc_sm_count}, hq={}, hkv={}, d={})",
+                if tc_supported {
+                    "on"
+                } else {
+                    "fallback-scalar"
+                },
+                geom.heads_q,
+                geom.heads_kv,
+                geom.head_dim,
+            );
+        }
+        Ok(StepCowCascadeConfig {
+            policy,
+            tc_enabled,
+            tc_supported,
+            tc_sm_count,
+        })
+    }
+
+    fn open_active_host_stage(
+        ctx: &CudaContext,
+        family: &'static str,
+        pool: &Rc<RefCell<GpuKvBlockPool>>,
+        wanted: bool,
+    ) -> Result<Option<Rc<RefCell<ActiveHostSnapshotStage>>>, EngError> {
+        if !wanted {
+            return Ok(None);
+        }
+        let copy_stream = ctx.stream()?;
+        let staging = PingPongStaging::new(ctx, ACTIVE_HOST_STAGE_PINNED_SLOT_BYTES)?;
+        let stage = ActiveHostKvStagePool::open(
+            ctx,
+            &copy_stream,
+            &mut pool.borrow_mut(),
+            ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS,
+        )?;
+        eprintln!(
+            "{family} cuda: active_host_kv_stage = on ({ACTIVE_HOST_KV_STAGE_VAR}=1, wave_blocks={ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS}, reserved_blocks={}, pools={}/{})",
+            ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS * 2,
+            pool.borrow().in_use_blocks(),
+            pool.borrow().usable_blocks(),
+        );
+        Ok(Some(Rc::new(RefCell::new(ActiveHostSnapshotStage {
+            pool: Rc::clone(pool),
+            stage: Some(stage),
+            staging,
+            copy_stream,
+        }))))
+    }
+
     /// Pool-owned active-host snapshot stager. Reserves `2 * wave_blocks` physical blocks through
     /// the shared [`GpuKvBlockPool`], stages coalesced host snapshot waves on its own copy stream
     /// with hardware compute fences, and returns every staged block to the pool on drop.
@@ -713,42 +945,13 @@ mod cuda {
             }
             let logical_cells = trained_ceiling_cells.max(ceiling_cells);
             let dormant_backed = dormant_cfg.is_some();
-            let working_set_reserve = if let Some(cfg) = dormant_cfg {
-                if cfg.mode != DormantMode::Exact {
-                    return Err(EngError::BadRequest(format!(
-                        "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 requires FIFI_KV_DORMANT_MODE=exact"
-                    )));
-                }
-                if geom.heads_q != 8 * geom.heads_kv {
-                    return Err(EngError::BadRequest(format!(
-                        "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 currently requires G=8 (got hq={}, hkv={})",
-                        geom.heads_q, geom.heads_kv
-                    )));
-                }
-                if cfg.block_tokens != KV8_BT_BLOCK_TOKENS {
-                    return Err(EngError::BadRequest(format!(
-                        "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 requires block_tokens={KV8_BT_BLOCK_TOKENS} (got {})",
-                        cfg.block_tokens
-                    )));
-                }
-                if cfg.peer.is_some() {
-                    return Err(EngError::BadRequest(format!(
-                        "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 does not support PeerKvTier"
-                    )));
-                }
-                let reserve_hot =
-                    dormant_hot_blocks.unwrap_or_else(|| cfg.high_watermark_blocks.max(2));
-                StepDormantExecutor::cow_dormant_working_set_bytes(
-                    logical_cells,
-                    reserve_hot,
-                    geom.heads_q,
-                    geom.heads_kv,
-                    geom.head_dim,
-                    cfg.block_tokens,
-                )?
-            } else {
-                0
-            };
+            let working_set_reserve = validate_cow_dormant_reserve(
+                family,
+                geom,
+                logical_cells,
+                dormant_cfg,
+                dormant_hot_blocks,
+            )?;
             let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
             let bytes_per_block = geom.bytes_per_block();
             let staging_reserved_blocks = if active_host_stage_wanted {
@@ -782,51 +985,18 @@ mod cuda {
                         / (1024.0 * 1024.0),
                 )));
             }
-            let gpu_pool = if let Some(ledger) = vmm_ledger
-                && vmm_switch_cfg.enabled
-            {
-                let owner_label = format!("{family}.step_cow_pool");
-                let owner = ledger.register_owner(ResourceOwnerKind::PagedKv, &owner_label);
-                let hooks = ledger.device_vmm_hooks(owner, ResourceCategory::GlobalKv);
-                let max_va_blocks = if dormant_backed {
-                    total_blocks
-                } else {
-                    logical_cells
-                        .div_ceil(KV8_BT_BLOCK_TOKENS)
-                        .saturating_add(1)
-                        .saturating_add(staging_reserved_blocks)
-                        .max(total_blocks)
-                };
-                let min_initial_blocks = 2usize.saturating_add(staging_reserved_blocks);
-                let initial_blocks = ceiling_cells
-                    .min(DEFAULT_INITIAL_PHYSICAL_TOKENS)
-                    .div_ceil(KV8_BT_BLOCK_TOKENS)
-                    .saturating_add(1)
-                    .saturating_add(staging_reserved_blocks)
-                    .clamp(min_initial_blocks, max_va_blocks);
-                GpuKvBlockPool::new_elastic_vmm(
-                    ctx,
-                    hooks,
-                    geom.attend_slots,
-                    geom.heads_kv,
-                    geom.head_dim,
-                    initial_blocks,
-                    GpuKvVmmConfig {
-                        mode: GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: false },
-                        max_blocks: max_va_blocks,
-                        switch_cfg: vmm_switch_cfg,
-                        tenant_epoch: 1,
-                    },
-                )?
-            } else {
-                GpuKvBlockPool::new(
-                    ctx,
-                    geom.attend_slots,
-                    geom.heads_kv,
-                    geom.head_dim,
-                    total_blocks,
-                )?
-            };
+            let gpu_pool = open_backing_gpu_pool(
+                ctx,
+                family,
+                geom,
+                ceiling_cells,
+                logical_cells,
+                total_blocks,
+                staging_reserved_blocks,
+                dormant_backed,
+                vmm_ledger,
+                vmm_switch_cfg,
+            )?;
             let repr = gpu_pool.repr_desc(geom.kv_transform)?;
             let repr_bytes = repr.allocated_bytes_per_block()?;
             if repr_bytes != bytes_per_block {
@@ -883,114 +1053,10 @@ mod cuda {
                 },
                 None,
             );
-            let cascade_raw =
-                crate::env_switch::read_env_opt(CASCADE_ATTN_VAR, std::env::var(CASCADE_ATTN_VAR))
-                    .map_err(EngError::BadRequest)?;
-            let cascade_qualified = ctx
-                .device_attributes_cached()
-                .ok()
-                .zip(ctx.is_integrated().ok())
-                .is_some_and(|(attrs, integrated)| {
-                    is_cascade_qualified_device(attrs.compute_capability, integrated)
-                });
-            let cascade_policy =
-                cascade_attn_policy_from_raw(cascade_raw.as_deref(), cascade_qualified)?;
-            match cascade_policy {
-                CascadeAttnPolicy::ExplicitOptIn => {
-                    eprintln!(
-                        "{family} cuda: step cow cascade_attn = on ({CASCADE_ATTN_VAR}=1, layers={}, hq={}, hkv={}, d={}, tx={})",
-                        geom.attend_slots,
-                        geom.heads_q,
-                        geom.heads_kv,
-                        geom.head_dim,
-                        geom.kv_transform.tag(),
-                    );
-                }
-                CascadeAttnPolicy::QualifiedAuto => {
-                    eprintln!(
-                        "{family} cuda: step cow cascade_attn = auto (discrete sm_86/sm_89, min_prefix_b4={CASCADE_AUTO_MIN_PREFIX_B4}, min_prefix_b2={CASCADE_AUTO_MIN_PREFIX_B2}, layers={}, hq={}, hkv={}, d={}, tx={})",
-                        geom.attend_slots,
-                        geom.heads_q,
-                        geom.heads_kv,
-                        geom.head_dim,
-                        geom.kv_transform.tag(),
-                    );
-                }
-                CascadeAttnPolicy::Disabled => {}
-            }
-            let cascade_tc_qualified_default = ctx
-                .device_attributes_cached()
-                .ok()
-                .zip(ctx.is_integrated().ok())
-                .is_some_and(|(attrs, integrated)| {
-                    is_cascade_tc_qualified_device(
-                        attrs.compute_capability,
-                        integrated,
-                        [geom.heads_q, geom.heads_kv, geom.head_dim],
-                    )
-                });
-            let cascade_tc_raw =
-                crate::env_switch::read_env_opt(CASCADE_TC_VAR, std::env::var(CASCADE_TC_VAR))
-                    .map_err(EngError::BadRequest)?;
-            let (cascade_tc_enabled, cascade_tc_source) = cascade_tc_enabled_from_raw(
-                cascade_tc_raw.as_deref(),
-                cascade_tc_qualified_default,
-            )?;
-            let cascade_tc_supported = if cascade_tc_enabled
-                && is_cascade_tc_geom([geom.heads_q, geom.heads_kv, geom.head_dim])
-            {
-                if geom.head_dim == 256 {
-                    ctx.attn_prefill_q8_d256_fa2_paged_supported()
-                        .unwrap_or(false)
-                } else {
-                    ctx.attn_prefill_d128_paged_supported(geom.heads_q / geom.heads_kv, true)
-                        .unwrap_or(false)
-                }
-            } else {
-                false
-            };
-            let cascade_tc_sm_count = ctx
-                .device_attributes_cached()
-                .ok()
-                .map_or(0, |a| a.sm_count as usize);
-            if cascade_tc_enabled {
-                eprintln!(
-                    "{family} cuda: step cow cascade_tc = {} ({CASCADE_TC_VAR} source={cascade_tc_source}, supported={cascade_tc_supported}, sm={cascade_tc_sm_count}, hq={}, hkv={}, d={})",
-                    if cascade_tc_supported {
-                        "on"
-                    } else {
-                        "fallback-scalar"
-                    },
-                    geom.heads_q,
-                    geom.heads_kv,
-                    geom.head_dim,
-                );
-            }
+            let cascade = resolve_cascade_config(ctx, family, geom)?;
             let pool = Rc::new(RefCell::new(gpu_pool));
-            let active_host_stage = if active_host_stage_wanted {
-                let copy_stream = ctx.stream()?;
-                let staging = PingPongStaging::new(ctx, ACTIVE_HOST_STAGE_PINNED_SLOT_BYTES)?;
-                let stage = ActiveHostKvStagePool::open(
-                    ctx,
-                    &copy_stream,
-                    &mut pool.borrow_mut(),
-                    ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS,
-                )?;
-                eprintln!(
-                    "{family} cuda: active_host_kv_stage = on ({ACTIVE_HOST_KV_STAGE_VAR}=1, wave_blocks={ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS}, reserved_blocks={}, pools={}/{})",
-                    ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS * 2,
-                    pool.borrow().in_use_blocks(),
-                    pool.borrow().usable_blocks(),
-                );
-                Some(Rc::new(RefCell::new(ActiveHostSnapshotStage {
-                    pool: Rc::clone(&pool),
-                    stage: Some(stage),
-                    staging,
-                    copy_stream,
-                })))
-            } else {
-                None
-            };
+            let active_host_stage =
+                open_active_host_stage(ctx, family, &pool, active_host_stage_wanted)?;
             let l2_persist_guard =
                 open_l2_persist_guard(ctx, family, pool.borrow().shape().code_span_bytes())?;
             Ok(Some(Self {
@@ -1001,10 +1067,10 @@ mod cuda {
                 max_blocks_per_seq,
                 dormant_backed,
                 window_rows_buf: RefCell::new(None),
-                cascade_policy,
-                cascade_tc_enabled,
-                cascade_tc_supported,
-                cascade_tc_sm_count,
+                cascade_policy: cascade.policy,
+                cascade_tc_enabled: cascade.tc_enabled,
+                cascade_tc_supported: cascade.tc_supported,
+                cascade_tc_sm_count: cascade.tc_sm_count,
                 cascade_dispatches: Cell::new(0),
                 cascade_tc_dispatches: Cell::new(0),
                 cascade_shared_tokens_total: Cell::new(0),
