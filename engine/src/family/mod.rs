@@ -100,6 +100,14 @@ pub(crate) mod kv_ring;
     )
 )]
 pub(crate) mod kvq_codec;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged: #174 Slice 2A pure-Rust media input and preprocessing contract"
+    )
+)]
+pub(crate) mod media_input;
 pub(crate) mod mellum;
 pub(crate) mod mem;
 pub mod minicpm;
