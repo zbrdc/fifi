@@ -115,14 +115,14 @@ fn needs(ints: &SparseScoreInts) -> Result<(usize, usize, usize, usize), DeviceF
     ))
 }
 
-/// Alignment 4: every buffer the kernel touches is f32 words, an f16 plane at a 4-byte aligned
-/// base, or a device word.
 pub(in crate::kernels::cuda) fn sparse_score_launch(
     stream: &RawStream,
     io: SparseScoreDataRaw<'_>,
     words: SparseScoreWordsRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let (q, basis, sketch, scores) = needs(&io.ints)?;
+    // Alignment 4: every buffer the kernel touches is f32 words, an f16 plane at a 4-byte aligned
+    // base, or a device word.
     if !(io.q.fits(q, 4)
         && io.basis.fits(basis, 4)
         && io.sketch.fits(sketch, 4)

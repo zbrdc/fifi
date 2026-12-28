@@ -141,10 +141,10 @@ fn needs(ints: &SparseSketchInts) -> Result<Needs, DeviceFailure> {
     })
 }
 
-/// Alignment 4: the kernel reads f32 words and writes fp16 values in 2-byte cells at a 4-byte
-/// aligned base (the plane layout keeps every cell 2-aligned; the allocation is 4-aligned).
 fn check_data(io: &SparseSketchDataRaw<'_>) -> Result<(), DeviceFailure> {
     let need = needs(&io.ints)?;
+    // Alignment 4: the kernel reads f32 words and writes fp16 values in 2-byte cells at a 4-byte
+    // aligned base (the plane layout keeps every cell 2-aligned; the allocation is 4-aligned).
     if !(io.k.fits(need.rows, 4) && io.basis.fits(need.basis, 4) && io.sketch.fits(need.sketch, 4))
     {
         return Err(invalid_argument());

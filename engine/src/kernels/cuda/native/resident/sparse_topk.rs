@@ -217,7 +217,6 @@ fn needs_block_mass(ints: &SparseBlockMassInts) -> Result<(usize, usize), Device
     ))
 }
 
-/// Alignment 4: the f32 scores, the u32 index rows, the u32 counts and the device words.
 fn check_disjoint(written: &[Span], read: &[Span]) -> Result<(), DeviceFailure> {
     for (i, a) in written.iter().enumerate() {
         let apart = written[i + 1..]
@@ -237,6 +236,7 @@ pub(in crate::kernels::cuda) fn sparse_topk_launch(
     words: SparseTopkWordsRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let (scores, indices, counts) = needs(&io.ints)?;
+    // Alignment 4: the f32 scores, the u32 index rows, the u32 counts and the device words.
     if !(io.scores.fits(scores, 4)
         && io.indices.fits(indices, 4)
         && io.counts.fits(counts, 4)
