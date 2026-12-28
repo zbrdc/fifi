@@ -290,6 +290,30 @@ pub(crate) fn q5k_prefill_enabled() -> bool {
     crate::env_switch::rollback_default_on("FIFI_CUDA_GEMM_Q_Q5K")
 }
 
+/// Evaluates `FIFI_CUDA_DENSE_GEMM_Q_CODEBOOK` (default off, opt-in `1`/`true`/`on`).
+pub(crate) fn dense_gemm_q_codebook_enabled_for(env: Option<&std::ffi::OsStr>) -> bool {
+    crate::env_switch::eval_scoped_switch("FIFI_CUDA_DENSE_GEMM_Q_CODEBOOK", env, false)
+}
+
+/// Whether dense `gemm_q` dispatch admits codebook / 2-bit formats (`GemmQType::of_prefill`).
+/// Default off during qualification. Set `FIFI_CUDA_DENSE_GEMM_Q_CODEBOOK=1` to opt in
+/// (still subject to `FIFI_CUDA_GEMM_Q_CODEBOOK=0` rollback).
+pub(crate) fn dense_gemm_q_codebook_enabled() -> bool {
+    let env = std::env::var_os("FIFI_CUDA_DENSE_GEMM_Q_CODEBOOK");
+    dense_gemm_q_codebook_enabled_for(env.as_deref())
+}
+
+/// Resolves the dense `gemm_q` type for `quant` given whether codebook opt-in is active.
+/// With `codebook_opt_in` true, delegates to [`GemmQType::of_prefill`] so
+/// `FIFI_CUDA_GEMM_Q_Q5K=0` and `FIFI_CUDA_GEMM_Q_CODEBOOK=0` stay authoritative rollbacks.
+pub(crate) fn dense_gemm_q_type(quant: QuantType, codebook_opt_in: bool) -> Option<GemmQType> {
+    if codebook_opt_in {
+        GemmQType::of_prefill(quant)
+    } else {
+        GemmQType::of(quant).filter(|&ty| ty != GemmQType::Q5K || q5k_prefill_enabled())
+    }
+}
+
 /// Policy for sub-256 reduction grids (`K=64` for `Q8_0`/`Q5_0`/`Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4`
 /// and `K=128` for `NVFP4`):
 /// - `FIFI_CUDA_GEMM_Q_SUB256=0` rolls back to legacy gates (`K=256` for `Q5_0`/`Q8_0`/`NVFP4`,
@@ -571,21 +595,19 @@ pub(crate) fn dense_gemm_q_serves<W: NativeBlocks + ?Sized>(ctx: &CudaContext, w
         return false;
     }
     let (quant, k) = (weight.quant(), weight.k());
-    let Some(ty) = GemmQType::of(quant) else {
+    let Some(ty) = dense_gemm_q_type(quant, dense_gemm_q_codebook_enabled()) else {
         return false;
     };
-    if ty == GemmQType::Q5K && !q5k_prefill_enabled() {
-        return false;
-    }
     if !ty.prefill_k_valid(ctx, k) {
         return false;
     }
-    ty.weight_bytes(weight.n_rows(), k).is_some_and(|need| {
-        weight
-            .offset()
-            .checked_add(need)
-            .is_some_and(|end| weight.buffer().bytes() >= end)
-    })
+    weight.offset().is_multiple_of(16)
+        && ty.weight_bytes(weight.n_rows(), k).is_some_and(|need| {
+            weight
+                .offset()
+                .checked_add(need)
+                .is_some_and(|end| weight.buffer().bytes() >= end)
+        })
 }
 
 /// Whether `weight` is served by batched dense prefill (`gemm_q` on Ampere+ with `k % 256 == 0`,

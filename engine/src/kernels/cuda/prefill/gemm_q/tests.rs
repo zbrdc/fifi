@@ -4863,3 +4863,240 @@ fn gemm_q_q2k_edge_scales_and_negative_x_match_fp64() {
     let got_m = testkit::read_bytes(&ctx, &dst_m_buf, dst_m_total + CANARY);
     check_q2k_edge_output(&got_m, tc, n_m, ld_m, col_off, &want_m, "q2k edge mmid");
 }
+
+#[test]
+fn dense_gemm_q_codebook_switch_policy() {
+    use super::{dense_gemm_q_codebook_enabled_for, dense_gemm_q_type, dense_takes};
+    use std::ffi::OsStr;
+
+    for off in [
+        None,
+        Some(OsStr::new("0")),
+        Some(OsStr::new("false")),
+        Some(OsStr::new("off")),
+        Some(OsStr::new("yes")),
+        Some(OsStr::new("")),
+        Some(OsStr::new("bogus")),
+    ] {
+        assert!(
+            !dense_gemm_q_codebook_enabled_for(off),
+            "expected off for {off:?}"
+        );
+    }
+    for on in ["1", "true", "ON"] {
+        assert!(
+            dense_gemm_q_codebook_enabled_for(Some(OsStr::new(on))),
+            "expected on for {on:?}"
+        );
+    }
+
+    for (q, expected) in [
+        (QuantType::Q4K, GemmQType::Q4K),
+        (QuantType::Q6K, GemmQType::Q6K),
+        (QuantType::Q80, GemmQType::Q80),
+        (QuantType::Q50, GemmQType::Q50),
+    ] {
+        assert_eq!(dense_gemm_q_type(q, false), Some(expected));
+        assert_eq!(dense_gemm_q_type(q, true), Some(expected));
+    }
+
+    for (q, expected) in [
+        (QuantType::Q3K, GemmQType::Q3K),
+        (QuantType::Q40, GemmQType::Q40),
+        (QuantType::Iq4Nl, GemmQType::Iq4Nl),
+        (QuantType::Iq4Xs, GemmQType::Iq4Xs),
+        (QuantType::Iq3Xxs, GemmQType::Iq3Xxs),
+        (QuantType::Iq3S, GemmQType::Iq3S),
+        (QuantType::Iq2Xxs, GemmQType::Iq2Xxs),
+        (QuantType::Iq2Xs, GemmQType::Iq2Xs),
+        (QuantType::Iq2S, GemmQType::Iq2S),
+        (QuantType::Iq1S, GemmQType::Iq1S),
+        (QuantType::Iq1M, GemmQType::Iq1M),
+        (QuantType::Q20, GemmQType::Q20),
+        (QuantType::Mxfp4, GemmQType::Mxfp4),
+    ] {
+        assert_eq!(dense_gemm_q_type(q, false), None, "default off for {q:?}");
+        assert_eq!(
+            dense_gemm_q_type(q, true),
+            Some(expected),
+            "opt in for {q:?}"
+        );
+    }
+    assert_eq!(dense_gemm_q_type(QuantType::Q2K, true), None);
+    assert!(!dense_takes(QuantType::Iq4Xs));
+}
+
+#[test]
+#[ignore = "requires an admitted Ampere+ CUDA device"]
+fn dense_product_codebook_opt_in_routes_to_gemm_q_and_matches_dq() {
+    use super::{DenseProduct, GemmQDenseNativeCall, dense_product};
+    use crate::kernels::cuda::NativeWeight;
+    use crate::kernels::cuda::prefill::gemm_dq::GemmDqTypedCall;
+
+    const DENSE_CODEBOOK_MODE_ENV: &str = "GEMM_Q_DENSE_CB_CHILD_MODE";
+    const DENSE_CODEBOOK_SWITCH_ENV: &str = "FIFI_CUDA_DENSE_GEMM_Q_CODEBOOK";
+    const CODEBOOK_ROLLBACK_ENV: &str = "FIFI_CUDA_GEMM_Q_CODEBOOK";
+
+    if let Ok(mode) = std::env::var(DENSE_CODEBOOK_MODE_ENV) {
+        let Some((ctx, stream, fixup, fixup_bytes, _)) =
+            open_ampere("dense_product_codebook_opt_in_routes_to_gemm_q_and_matches_dq")
+        else {
+            return;
+        };
+        let expect_product = match mode.as_str() {
+            "optin" => DenseProduct::GemmQ,
+            "unset" | "rollback" => DenseProduct::GemmDq,
+            other => panic!("unexpected mode: {other}"),
+        };
+        let (k, n) = (4096usize, 512usize);
+        for ty in [
+            GemmQType::Q3K,
+            GemmQType::Iq3Xxs,
+            GemmQType::Iq4Xs,
+            GemmQType::Mxfp4,
+            GemmQType::Q40,
+        ] {
+            let quant = QuantType::from_gguf(gguf_of(ty)).expect("quant");
+            let w_host = make_weights(ty, n, k, 0xD11C_0001 + ty.ggml() as u64);
+            let w_len = w_host.len();
+            let weight =
+                NativeWeight::from_buffer(testkit::upload_bytes(&ctx, &w_host), quant, k, n, None)
+                    .expect("native weight");
+            assert_eq!(
+                dense_product(&ctx, &weight),
+                Some(expect_product),
+                "mode={mode} ty={ty:?}"
+            );
+            if expect_product != DenseProduct::GemmQ {
+                continue;
+            }
+            for m in [4usize, 8, 16] {
+                let x_host = make_activations(m, k, k, 0xD11C_1001 + m as u64 + ty.ggml() as u64);
+                let x_buf = testkit::upload_f32(&ctx, &x_host);
+                let y_bytes = gemm_q_act_bytes(k, m).expect("act bytes");
+                let y_buf = testkit::upload_filled(&ctx, POISON, y_bytes);
+                let dst_bytes = m * n * 4;
+                let dst_q = testkit::upload_filled(&ctx, POISON, dst_bytes);
+                let dst_dq = testkit::upload_filled(&ctx, POISON, dst_bytes);
+                ctx.gemm_q_quantize(
+                    &stream,
+                    GemmQQuantizeCall {
+                        k,
+                        row_stride: k,
+                        m,
+                        x: x_buf.range(0, x_buf.bytes()).expect("x"),
+                        y: y_buf.range(0, y_bytes).expect("y"),
+                    },
+                )
+                .expect("quantize");
+                ctx.gemm_q_dense_native(
+                    &stream,
+                    GemmQDenseNativeCall {
+                        weight: &weight,
+                        w_seg: None,
+                        m,
+                        q8_1: y_buf.range(0, y_bytes).expect("q8_1"),
+                        dst: dst_q.range(0, dst_bytes).expect("dst_q"),
+                        ld: n,
+                        col_off: 0,
+                        fixup: fixup.range(0, fixup_bytes).expect("fixup"),
+                    },
+                )
+                .expect("gemm_q_dense_native");
+                ctx.gemm_dq(
+                    &stream,
+                    quant,
+                    GemmDqTypedCall {
+                        w: weight.buffer().range(0, w_len).expect("w"),
+                        x: x_buf.range(0, x_buf.bytes()).expect("x"),
+                        y: dst_dq.range(0, dst_bytes).expect("dst_dq"),
+                        k,
+                        rows: n,
+                        ncols: m,
+                        x_col_stride: k,
+                        y_col_stride: n,
+                        x_f32: true,
+                    },
+                )
+                .expect("gemm_dq");
+                stream.synchronize().expect("sync");
+                let got_q = testkit::floats(&testkit::read_bytes(&ctx, &dst_q, dst_bytes));
+                let got_dq = testkit::floats(&testkit::read_bytes(&ctx, &dst_dq, dst_bytes));
+                let got_q_f64: Vec<f64> = got_q.iter().copied().map(f64::from).collect();
+                let got_dq_f64: Vec<f64> = got_dq.iter().copied().map(f64::from).collect();
+                assert!(
+                    got_q_f64.iter().all(|v| v.is_finite())
+                        && got_dq_f64.iter().all(|v| v.is_finite()),
+                    "non-finite output for {ty:?} m={m}"
+                );
+                let nmse = energy_nmse(&got_q_f64, &got_dq_f64);
+                let dot: f64 = got_q_f64.iter().zip(&got_dq_f64).map(|(a, b)| a * b).sum();
+                let nq: f64 = got_q_f64.iter().map(|a| a * a).sum::<f64>().sqrt();
+                let nd: f64 = got_dq_f64.iter().map(|b| b * b).sum::<f64>().sqrt();
+                let cos = dot / (nq * nd);
+                let max_abs = got_q_f64
+                    .iter()
+                    .zip(&got_dq_f64)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f64, f64::max);
+                println!(
+                    "DENSE_CB_PARITY ty={ty:?} m={m} nmse={nmse:.3e} cos={cos:.6} max_abs={max_abs:.4e}"
+                );
+                assert!(
+                    nmse < 5e-4 && cos > 0.999,
+                    "{ty:?} m={m}: nmse={nmse:.3e} cos={cos:.6} max_abs={max_abs:.4e}"
+                );
+            }
+        }
+        return;
+    }
+
+    if open_ampere("dense_product_codebook_opt_in_routes_to_gemm_q_and_matches_dq").is_none() {
+        return;
+    }
+    let exe = std::env::current_exe().expect("current test exe");
+    let test_path = format!(
+        "{}::dense_product_codebook_opt_in_routes_to_gemm_q_and_matches_dq",
+        module_path!()
+            .split_once("::")
+            .expect("crate-qualified module path")
+            .1
+    );
+    for mode in ["unset", "optin", "rollback"] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([
+            &test_path,
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        for (k, _) in std::env::vars_os() {
+            if let Some(s) = k.to_str()
+                && s.starts_with("FIFI_")
+            {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.env(DENSE_CODEBOOK_MODE_ENV, mode);
+        match mode {
+            "unset" => {}
+            "optin" => {
+                cmd.env(DENSE_CODEBOOK_SWITCH_ENV, "1");
+            }
+            "rollback" => {
+                cmd.env(DENSE_CODEBOOK_SWITCH_ENV, "1");
+                cmd.env(CODEBOOK_ROLLBACK_ENV, "0");
+            }
+            _ => unreachable!(),
+        }
+        let output = cmd.output().expect("spawn dense codebook child");
+        assert!(
+            output.status.success(),
+            "dense codebook child mode={mode} failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
