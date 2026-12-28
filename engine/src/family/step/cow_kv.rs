@@ -3414,7 +3414,10 @@ mod cuda {
         cow.evict_watermark_if_needed(ctx, stream, visible_end, dormant)
     }
 
-    fn window_batch_layers_ok(layers: &[crate::family::step::recipe::Layer]) -> bool {
+    fn window_batch_layers_ok(
+        layers: &[crate::family::step::recipe::Layer],
+        allow_unnormed: bool,
+    ) -> bool {
         use crate::family::step::attend;
         use crate::family::step::recipe::{Mixer, Site};
         layers.iter().all(|l| {
@@ -3423,7 +3426,7 @@ mod cuda {
                     Mixer::Attend {
                         scoring: attend::Scoring::Rotary { norms, sinks, .. },
                         ..
-                    } => *norms && sinks.is_none(),
+                    } => (*norms || allow_unnormed) && sinks.is_none(),
                     Mixer::Attend {
                         scoring: attend::Scoring::Sparse { attend, .. },
                         ..
@@ -3511,17 +3514,24 @@ mod cuda {
     /// Shared batched-window eligibility predicate for `LoopStep` across layer mixers, geometry,
     /// KV format, transform, GPU CoW, and dormant KV recall capabilities.
     /// `dims = [heads, kv_heads, head_dim, delta_k_dim, delta_v_dim]`,
-    /// `flags = [q8_kv, batched_window, dq, exact_chunks, has_gate]`.
+    /// `flags = [q8_kv, batched_window, dq, exact_chunks, has_gate, allow_unnormed]`.
     pub(crate) fn step_can_batch_window_caps(
         spec: &StepPlanSpec,
         layers: &[crate::family::step::recipe::Layer],
         dims: [usize; 5],
-        flags: [bool; 5],
+        flags: [bool; 6],
         kv_transform: KvTransformMeta,
         cow_pool: Option<&StepCowPool>,
         dormant: Option<&StepDormantExecutor>,
     ) -> bool {
-        let [q8_kv, batched_window, dq, exact_chunks, has_gate] = flags;
+        let [
+            q8_kv,
+            batched_window,
+            dq,
+            exact_chunks,
+            has_gate,
+            allow_unnormed,
+        ] = flags;
         let [_, _, _, delta_k_dim, delta_v_dim] = dims;
         let (has_dense_rotary, has_sparse) = window_batch_layer_kinds(layers);
         let packed = spec
@@ -3538,7 +3548,7 @@ mod cuda {
         };
         let sliding = spec.has_sliding_windows();
         has_gate
-            && window_batch_layers_ok(layers)
+            && window_batch_layers_ok(layers, allow_unnormed)
             && batched_window
             && !dormant.is_some_and(StepDormantExecutor::is_cow_backed)
             && (!sliding || (cow_pool.is_none() && !packed && dormant.is_none()))
@@ -7993,8 +8003,8 @@ mod tests {
         );
         let dims = [32, 2, 128, 0, 0];
         let mamba_dims = [32, 2, 128, 128, 128];
-        let flags = [true, true, false, false, true];
-        let ungated_flags = [true, true, false, false, false];
+        let flags = [true, true, false, false, true, false];
+        let ungated_flags = [true, true, false, false, false, false];
         let rotary_layer = Layer {
             norms: [Some("n".into()), None],
             site: Site::Plain,
@@ -8125,7 +8135,7 @@ mod tests {
         let sparse_spec = base_spec.clone().with_indexer(idx_spec);
         let sparse_layer = make_sparse_layer(true, None);
         let dims = [4, 1, 256, 0, 0];
-        let f16_flags = [false, true, false, false, true];
+        let f16_flags = [false, true, false, false, true, false];
         assert!(step_can_batch_window_caps(
             &sparse_spec,
             std::slice::from_ref(&sparse_layer),
@@ -8140,7 +8150,7 @@ mod tests {
             &sparse_spec,
             std::slice::from_ref(&sparse_layer),
             dims,
-            [true, true, false, false, true],
+            [true, true, false, false, true, false],
             KvTransformMeta::NONE,
             None,
             None,
@@ -8167,7 +8177,7 @@ mod tests {
             &sparse_spec,
             std::slice::from_ref(&sparse_layer),
             dims,
-            [false, true, false, false, false],
+            [false, true, false, false, false, false],
             KvTransformMeta::NONE,
             None,
             None,
@@ -8265,6 +8275,144 @@ mod tests {
             &mixed_layers,
             [8, 1, 256, 0, 0],
             f16_flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn step_can_batch_window_caps_gates_unnormed_dense_rotary_only() {
+        use crate::family::spec::IndexerGeometry;
+        use crate::family::step::attend;
+        use crate::family::step::dormant_exec::StepPlanSpec;
+        use crate::family::step::indexer::{Indexer, IndexerNames};
+        use crate::family::step::layout::{QsaIndexFormat, QsaIndexerSpec};
+        use crate::family::step::recipe::{Forward, Layer, Mixer, Site};
+        let dims = [32, 2, 128, 0, 0];
+        let dense_unnormed = Layer {
+            norms: [Some("n".into()), None],
+            site: Site::Plain,
+            mixer: Mixer::Attend {
+                scoring: attend::Scoring::rotary("a".into(), Some("g".into()), false),
+                slot: 0,
+            },
+            forward: Forward::None,
+        };
+        let dense_sinks = Layer {
+            norms: [Some("n".into()), None],
+            site: Site::Plain,
+            mixer: Mixer::Attend {
+                scoring: attend::Scoring::Rotary {
+                    stem: "a".into(),
+                    gate: Some("g".into()),
+                    norms: false,
+                    sinks: Some("s".into()),
+                },
+                slot: 0,
+            },
+            forward: Forward::None,
+        };
+        for q8_kv in [false, true] {
+            let spec = StepPlanSpec::with_geometry(
+                "unnormed-caps",
+                0,
+                0,
+                0,
+                1,
+                32,
+                2,
+                128,
+                q8_kv,
+                (0, [0; 4], 10_000.0, 1.0, 4096),
+            );
+            assert!(!step_can_batch_window_caps(
+                &spec,
+                std::slice::from_ref(&dense_unnormed),
+                dims,
+                [q8_kv, true, false, false, true, false],
+                KvTransformMeta::NONE,
+                None,
+                None,
+            ));
+            assert!(step_can_batch_window_caps(
+                &spec,
+                std::slice::from_ref(&dense_unnormed),
+                dims,
+                [q8_kv, true, false, false, true, true],
+                KvTransformMeta::NONE,
+                None,
+                None,
+            ));
+            assert!(!step_can_batch_window_caps(
+                &spec,
+                std::slice::from_ref(&dense_sinks),
+                dims,
+                [q8_kv, true, false, false, true, true],
+                KvTransformMeta::NONE,
+                None,
+                None,
+            ));
+            assert!(!step_can_batch_window_caps(
+                &spec,
+                std::slice::from_ref(&dense_unnormed),
+                dims,
+                [q8_kv, true, false, false, false, true],
+                KvTransformMeta::NONE,
+                None,
+                None,
+            ));
+        }
+        let sparse_unnormed = Layer {
+            norms: [Some("n".into()), None],
+            site: Site::Plain,
+            mixer: Mixer::Attend {
+                scoring: attend::Scoring::Sparse {
+                    attend: Box::new(attend::Scoring::Rotary {
+                        stem: "a".into(),
+                        gate: None,
+                        norms: false,
+                        sinks: None,
+                    }),
+                    indexer: Box::new(Indexer {
+                        names: IndexerNames {
+                            query: "iq".into(),
+                            key: "ik".into(),
+                            q_norm: "iqn".into(),
+                            k_norm: "ikn".into(),
+                        },
+                        geometry: IndexerGeometry {
+                            heads: 2,
+                            key_heads: 1,
+                            head_dim: 32,
+                            ratio: 4,
+                            budget: 4,
+                        },
+                    }),
+                },
+                slot: 0,
+            },
+            forward: Forward::None,
+        };
+        let sparse_spec = StepPlanSpec::with_geometry(
+            "sparse-unnormed",
+            0,
+            0,
+            0,
+            1,
+            4,
+            1,
+            256,
+            false,
+            (0, [0; 4], 10_000.0, 1.0, 64),
+        )
+        .with_indexer(QsaIndexerSpec::with_format(4, 32, QsaIndexFormat::Int8G32).unwrap());
+        assert!(!step_can_batch_window_caps(
+            &sparse_spec,
+            std::slice::from_ref(&sparse_unnormed),
+            [4, 1, 256, 0, 0],
+            [false, true, false, false, true, true],
             KvTransformMeta::NONE,
             None,
             None,

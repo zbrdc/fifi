@@ -268,9 +268,9 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
         n: usize,
     ) -> Result<(), EngError> {
         let step = self.0;
-        if !gated || !norms || sinks.is_some() {
+        if !gated || (!norms && !step.batched_window_unnormed) || sinks.is_some() {
             return Err(EngError::BadRequest(format!(
-                "{}: batched multi-sequence decode requires rotary gated attention without sinks",
+                "{}: batched multi-sequence decode requires rotary gated attention without sinks (unnormed needs FIFI_STEP_BATCHED_WINDOW_UNNORMED=1)",
                 step.family
             )));
         }
@@ -1280,6 +1280,12 @@ impl LoopStep<'_> {
         self.batched_window = enabled;
     }
 
+    /// Overrides unnormed dense rotary batched-window enablement for tests.
+    #[cfg(test)]
+    pub(crate) fn set_batched_window_unnormed(&mut self, enabled: bool) {
+        self.batched_window_unnormed = enabled;
+    }
+
     /// Whether this step can run batched multi-sequence decode windows. Opt out with
     /// `FIFI_STEP_BATCHED_WINDOW=0`.
     pub(crate) fn can_batch_window(&self) -> bool {
@@ -1291,6 +1297,7 @@ impl LoopStep<'_> {
             self.dq,
             self.exact_chunks,
             self.has_gate,
+            self.batched_window_unnormed,
         ];
         self.direct_window_rows() >= 2
             && self.check_sessions().is_ok()

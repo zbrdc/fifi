@@ -210,6 +210,9 @@ pub(crate) struct LoopStep<'a> {
     kv_transform: crate::family::kv_format::KvTransformMeta,
     /// Whether batched multi-sequence decode windows are enabled (`FIFI_STEP_BATCHED_WINDOW`).
     batched_window: bool,
+    /// Opt-in gate for unnormed dense rotary layers in batched windows
+    /// (`FIFI_STEP_BATCHED_WINDOW_UNNORMED`, default off).
+    batched_window_unnormed: bool,
     /// Whether multi-sequence decode window CUDA Graph capture/replay is enabled
     /// (`FIFI_STEP_WINDOW_GRAPH`, default off pending qualification).
     window_graph_enabled: bool,
@@ -1954,6 +1957,7 @@ impl<'a> LoopStep<'a> {
             q8_kv,
             kv_transform,
             batched_window: sessions::step_batched_window_from_env(),
+            batched_window_unnormed: crate::family::decode_step::window::unnormed_from_env()?,
             window_graph_enabled: crate::family::decode_step::window::step_window_graph_from_env()?,
             window_cow_buf_bytes: Cell::new(0),
             window: None,

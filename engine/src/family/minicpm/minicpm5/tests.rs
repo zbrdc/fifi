@@ -2068,6 +2068,110 @@ mod device {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Opt-in `FIFI_STEP_BATCHED_WINDOW_UNNORMED` enables batched multi-sequence decode windows on
+    /// MiniCPM5 (`head_dim=128, GQA=16, has_gate=true, norms=false`). Verifies two live sessions
+    /// match solo sequential decode for both F16 and Int8G32 KV caches.
+    #[test]
+    fn minicpm5_unnormed_batched_window_matches_solo_decode() {
+        use crate::family::sampler::{Sampler, SamplingParams};
+        let Some(ctx) = context() else {
+            return;
+        };
+        let spec = device_spec();
+        let (vocab, hidden) = (spec.vocab as usize, spec.hidden as usize);
+        let path = temp_path("minicpm5-unnormed-window-parity");
+        std::fs::write(&path, mild_file(spec)).unwrap();
+        let model = open_with_spec(&path, None, spec).expect("the tiny member opens");
+        let embd = model.read_f32("token_embd.weight").expect("the embedding");
+        let gather = |ids: &[u32]| -> Vec<f32> {
+            ids.iter()
+                .flat_map(|&t| {
+                    embd[t as usize * hidden..(t as usize + 1) * hidden]
+                        .iter()
+                        .copied()
+                })
+                .collect()
+        };
+        let argmax = |logits: &[f32]| -> u32 {
+            logits
+                .iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                    if v > bv { (i, v) } else { (bi, bv) }
+                })
+                .0 as u32
+        };
+        let file = GgufWeights::open(&path, LIMITS, None).expect("the file opens");
+        let weights = load_device_weights(&ctx, &file, spec);
+        let prompts: [Vec<u32>; 2] = [
+            (0..5u32).map(|i| (i * 7 + 3) % (vocab as u32)).collect(),
+            (0..19u32).map(|i| (i * 11 + 5) % (vocab as u32)).collect(),
+        ];
+        let greedy = Sampler::new(SamplingParams::greedy(), 0);
+        for (q8_kv, label) in [(false, "f16"), (true, "int8-g32")] {
+            let mut batched = open_minicpm5_model(Rc::clone(&ctx), &weights, spec, 64, q8_kv, 64)
+                .expect("open batched step");
+            batched.set_batched_window_unnormed(false);
+            assert!(
+                !batched.can_batch_window(),
+                "kv={label}: unnormed batched window must stay disabled when off"
+            );
+            batched.set_batched_window_unnormed(true);
+            assert!(
+                batched.can_batch_window(),
+                "kv={label}: opt-in unnormed flag must enable MiniCPM5 batched window"
+            );
+            let mut seq = open_minicpm5_model(Rc::clone(&ctx), &weights, spec, 64, q8_kv, 64)
+                .expect("open solo step");
+            let mut parts_b = [
+                batched.new_part(64).expect("batched part 0"),
+                batched.new_part(64).expect("batched part 1"),
+            ];
+            let mut parts_s = [
+                seq.new_part(64).expect("solo part 0"),
+                seq.new_part(64).expect("solo part 1"),
+            ];
+            for i in 0..2 {
+                let emb = gather(&prompts[i]);
+                batched.swap_part(&mut parts_b[i]);
+                batched.prefill(&emb, 0).expect("batched prefill");
+                batched.swap_part(&mut parts_b[i]);
+                parts_b[i].fed = prompts[i].len();
+
+                seq.swap_part(&mut parts_s[i]);
+                seq.prefill(&emb, 0).expect("solo prefill");
+                seq.swap_part(&mut parts_s[i]);
+                parts_s[i].fed = prompts[i].len();
+            }
+            let mut cur = [17u32 % vocab as u32, 42u32 % vocab as u32];
+            for step_idx in 0..6usize {
+                let [p0, p1] = &mut parts_b;
+                let drawn_b = batched
+                    .step_parts_drawn(&mut [p0, p1], &cur, &[&greedy, &greedy], vocab, |t| {
+                        Ok(gather(t))
+                    })
+                    .expect("unnormed batched step_parts_drawn");
+                let mut drawn_s = Vec::with_capacity(2);
+                for i in 0..2 {
+                    let emb = gather(&[cur[i]]);
+                    let pos = parts_s[i].fed;
+                    seq.swap_part(&mut parts_s[i]);
+                    seq.decode(&emb, pos).expect("solo decode");
+                    let logits = read_logits(&seq, vocab);
+                    seq.swap_part(&mut parts_s[i]);
+                    parts_s[i].fed = pos + 1;
+                    drawn_s.push(argmax(&logits));
+                }
+                assert_eq!(
+                    drawn_b, drawn_s,
+                    "kv={label}: unnormed batched WindowWalk diverged from solo decode at step {step_idx}"
+                );
+                cur = [drawn_b[0], drawn_b[1]];
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Full-130,560-vocab F16 vs Int8G32 logit parity on the real `MiniCPM5-15B-A2.5B-Q4_K_M`
     /// checkpoint. The test covers both short (`512` tok) and multi-chunk (`2048` tok)
     /// prompts, plus `16` teacher-forced decode steps per span (`34` scored positions total).

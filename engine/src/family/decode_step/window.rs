@@ -38,6 +38,10 @@ pub(crate) fn batched_window_enabled(value: Option<&str>) -> bool {
 /// (default off until qualified and measured; `=1`/`true`/`on`/`yes` opts in, `=0` rolls back).
 pub(crate) const STEP_WINDOW_GRAPH_VAR: &str = "FIFI_STEP_WINDOW_GRAPH";
 
+/// Opt-in tri-state switch permitting unnormed dense rotary attention layers in batched
+/// multi-sequence decode windows (default off pending checkpoint parity qualification).
+pub(crate) const STEP_BATCHED_WINDOW_UNNORMED_VAR: &str = "FIFI_STEP_BATCHED_WINDOW_UNNORMED";
+
 /// Default VRAM node budget for multi-sequence decode window CUDA graphs (10 KiB/node).
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) const WINDOW_GRAPH_BUDGET_BYTES: usize = 256 << 20;
@@ -90,6 +94,26 @@ pub(crate) fn step_window_graph_from_env() -> Result<bool, EngError> {
     )
     .map_err(EngError::BadRequest)?;
     step_window_graph_from_raw(raw.as_deref())
+}
+
+/// Parses [`STEP_BATCHED_WINDOW_UNNORMED_VAR`] through the shared tri-state parser (default off).
+pub(crate) fn step_batched_window_unnormed_from_raw(raw: Option<&str>) -> Result<bool, EngError> {
+    Ok(
+        crate::env_switch::parse_auto_or_bool(STEP_BATCHED_WINDOW_UNNORMED_VAR, raw)
+            .map_err(EngError::BadRequest)?
+            .unwrap_or(false),
+    )
+}
+
+/// Reads and validates [`STEP_BATCHED_WINDOW_UNNORMED_VAR`] from the process environment.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn unnormed_from_env() -> Result<bool, EngError> {
+    let raw = crate::env_switch::read_env_opt(
+        STEP_BATCHED_WINDOW_UNNORMED_VAR,
+        std::env::var(STEP_BATCHED_WINDOW_UNNORMED_VAR),
+    )
+    .map_err(EngError::BadRequest)?;
+    step_batched_window_unnormed_from_raw(raw.as_deref())
 }
 
 /// Executes a batched decode window trunk walk through `replays`, reclaiming orphaned graphs when
@@ -404,5 +428,18 @@ mod tests {
         assert_eq!(window_capacity(16).unwrap(), 16);
         assert_eq!(window_capacity(17).unwrap(), 32);
         assert!(window_capacity(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn step_batched_window_unnormed_switch_defaults_off_and_rejects_invalid() {
+        assert!(!step_batched_window_unnormed_from_raw(None).unwrap());
+        assert!(!step_batched_window_unnormed_from_raw(Some("")).unwrap());
+        assert!(!step_batched_window_unnormed_from_raw(Some("auto")).unwrap());
+        assert!(!step_batched_window_unnormed_from_raw(Some("0")).unwrap());
+        assert!(!step_batched_window_unnormed_from_raw(Some("false")).unwrap());
+        assert!(step_batched_window_unnormed_from_raw(Some("1")).unwrap());
+        assert!(step_batched_window_unnormed_from_raw(Some("true")).unwrap());
+        assert!(step_batched_window_unnormed_from_raw(Some("on")).unwrap());
+        assert!(step_batched_window_unnormed_from_raw(Some("maybe")).is_err());
     }
 }
