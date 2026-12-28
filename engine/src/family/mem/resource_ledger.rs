@@ -894,6 +894,8 @@ pub(crate) enum ResourceOwnerKind {
     HostStepState,
     PagedKv,
     Staging,
+    /// Shared vision or video projector weights and ephemeral workspace (#174).
+    VisionEncoder,
 }
 
 /// Stable identifier issued by [`ResourceLedger::register_owner`] for multi-owner accounting,

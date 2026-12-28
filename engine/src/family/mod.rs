@@ -128,6 +128,11 @@ pub(crate) mod mlx_report;
     target_arch = "aarch64"
 ))]
 mod mlx_stream_stats;
+#[allow(
+    dead_code,
+    reason = "staged shared GGUF mmproj vision and video contract (#174)"
+)]
+pub(crate) mod mmproj;
 pub(crate) mod muse_glimmer;
 pub mod nemochonk;
 pub mod nemotron;
