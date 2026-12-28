@@ -240,6 +240,7 @@ pub(crate) fn staged_layer_snapshot_bytes(
 /// Repacks block `block_idx` of one canonical host layer snapshot into the per-block payload
 /// layout expected by `ActiveHostKvStagePool::stage_wave_async`:
 /// `[plane][kv_head][128 tokens][unit]` with unused tail tokens zero-padded.
+#[cfg(test)]
 pub(crate) fn pack_staged_layer_block_payload(
     layer_snapshot: &[u8],
     fed: usize,
@@ -338,6 +339,7 @@ pub(crate) fn pack_staged_layer_block_payload_for(
 /// Computes the exact number of common leading non-null physical blocks shared by all
 /// `tables.len() >= 2` sequences strictly below each sequence's current append position `pos`
 /// (so every sequence has `kv_len = pos + 1 > shared_blocks * block_tokens`).
+#[cfg(test)]
 pub(crate) fn common_shared_prefix_blocks_from_tables(tables: &[(&[u32], usize)]) -> usize {
     common_shared_prefix_blocks_from_tables_for(tables, COW_KV_BLOCK_TOKENS)
 }
@@ -442,6 +444,7 @@ impl CowKvGeometry {
 
     /// Physical VRAM bytes of one 128-token block across all attention visits, derived from the
     /// authoritative shared [`KvBlockReprDesc`] / [`KvFormat`] contract.
+    #[cfg(test)]
     pub(crate) fn bytes_per_block(&self) -> usize {
         self.bytes_per_block_for(COW_KV_BLOCK_TOKENS)
     }
@@ -516,6 +519,7 @@ pub(crate) fn plan_cow_pool_blocks(
 /// Like [`plan_cow_pool_blocks`], but adds `reserved_blocks` beyond the sequence ceiling's
 /// logical cap (e.g. fixed active-host staging slots) so a bounded reservation never steals
 /// capacity from the model's configured context.
+#[cfg(test)]
 pub(crate) fn plan_cow_pool_blocks_with_reserved(
     free_bytes: u64,
     keep_free: u64,
@@ -588,9 +592,9 @@ mod cuda {
         CASCADE_TC_VAR, COW_KV_BLOCK_TOKENS, CascadeAttnPolicy, CowBlockAccounting, CowKvGeometry,
         active_host_kv_stage_wanted_from_env, cascade_attn_policy_from_raw,
         cascade_tc_enabled_from_raw, cascade_tc_prefix_part_bytes, cascade_tc_prefix_splits,
-        common_shared_prefix_blocks_from_tables, is_cascade_qualified_device, is_cascade_tc_geom,
-        is_cascade_tc_qualified_device, pack_staged_layer_block_payload,
-        plan_cow_pool_blocks_with_reserved, staged_layer_snapshot_bytes,
+        common_shared_prefix_blocks_from_tables_for, is_cascade_qualified_device,
+        is_cascade_tc_geom, is_cascade_tc_qualified_device, pack_staged_layer_block_payload_for,
+        plan_cow_pool_blocks_with_reserved_for, staged_layer_snapshot_bytes,
         window_graph_cascade_key_for,
     };
     use crate::EngError;
@@ -1179,6 +1183,7 @@ mod cuda {
             dormant_backed: bool,
             l2_persist_guard: Option<L2PersistGuard>,
         ) -> Self {
+            let block_tokens = pool.borrow().block_tokens();
             Self {
                 pool,
                 ns: RefCell::new(ns),
