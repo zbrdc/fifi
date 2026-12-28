@@ -1008,8 +1008,26 @@ impl SparseExec {
     }
 
     /// Reports the resolved `FIFI_SPARSE_DECODE_SCORE_ORDERED` switch value.
+    ///
+    /// Note: `sparse_topk` emits ascending cell order, so score-ordered decode uses its rescaling
+    /// fallback until paired with `sparse_topk_packed`.
     pub(crate) fn score_ordered(&self) -> bool {
         self.score_ordered
+    }
+
+    /// Builds the `SparseDecodeShape` matching this executor geometry and attention `scale`.
+    pub(crate) fn decode_shape(
+        &self,
+        scale: f32,
+    ) -> crate::kernels::cuda::resident::sparse_decode::SparseDecodeShape {
+        crate::kernels::cuda::resident::sparse_decode::SparseDecodeShape {
+            n_kv_head: self.geom.n_kv_head,
+            n_head: self.geom.n_q_head,
+            head_dim: self.geom.head_dim,
+            cells: self.geom.capacity,
+            row: self.cfg.row(),
+            scale,
+        }
     }
 
     /// Clears the chain status word ahead of a queued `score -> topk -> decode` chain on `stream`.

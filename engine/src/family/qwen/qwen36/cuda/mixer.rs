@@ -54,7 +54,6 @@ use crate::{
             kv_f16_append::{KvF16AppendData, KvF16AppendShape},
             quantize_q8_1::QuantizeCall,
             sparse_decode::SparseDecodeData,
-            sparse_decode::SparseDecodeShape,
             sparse_score::{SparseScoreData, SparseScoreShape},
             sparse_sketch::{SparseSketchData, SparseSketchShape},
             sparse_topk::{SparseTopkData, SparseTopkShape},
@@ -662,14 +661,7 @@ impl<'a> Mixers<'a> {
             )?;
             ctx.sparse_decode_dispatch(
                 stream,
-                SparseDecodeShape {
-                    n_kv_head: sp.n_kv_head(),
-                    n_head: sp.n_head(),
-                    head_dim: sp.head_dim(),
-                    cells: sp.cells(),
-                    row: sp.row(),
-                    scale: g.attn.scale,
-                },
+                sp.decode_shape(g.attn.scale),
                 SparseDecodeData {
                     q: self.view(q)?,
                     k_codes: run.state.kv_plane(run.ordinal, k_codes)?,
