@@ -1419,6 +1419,8 @@ impl MetalStepRunner {
             cache_rows,
             family: spec.family,
             kv_format: KvFormat::F16,
+            state_layout,
+            derived_ring_rows,
             snapshot_shape,
             position_encoding: spec.position_encoding,
             weights_hex,
