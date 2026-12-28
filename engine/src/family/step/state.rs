@@ -177,6 +177,16 @@ pub(crate) struct VmmF16ResizeReport {
     pub(crate) backing_generation: u64,
 }
 
+/// Per-visit chunk transition and target sub-region offsets for [`State::resize_vmm_f16`].
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy)]
+struct VmmF16SlotPlan {
+    slot: usize,
+    old_chunks: usize,
+    new_chunks: usize,
+    new_sub: super::layout::StandalonePlaneSubregions,
+}
+
 /// Recurrent-state allocations shared by every standalone backing mode.
 struct AllocatedRecurrent<B> {
     raw_rings: Option<B>,
@@ -1321,8 +1331,6 @@ impl State<DefaultBuffer> {
         tenant_epoch: u64,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<VmmF16ResizeReport, EngError> {
-        use crate::kernels::vmm_core::{VmmAccountingHooks, VmmCreditSubdivider};
-
         let Some(meta) = self.vmm_f16.as_ref() else {
             return Err(EngError::BadRequest(
                 "step state resize_vmm_f16 requires VMM-backed F16 state".into(),
@@ -1354,7 +1362,31 @@ impl State<DefaultBuffer> {
             });
         }
 
-        let mut slot_deltas: Vec<(usize, usize, usize)> = Vec::new();
+        let plan = self.plan_vmm_f16_resize(new_rows, chunk_bytes)?;
+        if new_rows > old_rows {
+            self.map_vmm_f16_growth(&hooks, chunk_bytes, &plan, tenant_epoch, cancelled)?;
+            self.apply_vmm_f16_layout(new_rows, &plan);
+            let avoided = (fed as u64).saturating_mul(self.global_kv_bytes_per_position());
+            if let Some(m) = self.vmm_f16.as_mut() {
+                m.avoided_copy_bytes = m.avoided_copy_bytes.saturating_add(avoided);
+                m.grow_ops = m.grow_ops.saturating_add(1);
+            }
+            self.rebacked();
+            return Ok(self.vmm_f16_resize_report(old_rows, new_rows, old_phys, avoided));
+        }
+
+        self.shrink_vmm_f16(new_rows, &plan)?;
+        Ok(self.vmm_f16_resize_report(old_rows, new_rows, old_phys, 0))
+    }
+
+    /// Computes old and target VMM chunk counts and sub-region offsets for non-sliding visits.
+    #[cfg(feature = "native-cuda")]
+    fn plan_vmm_f16_resize(
+        &self,
+        new_rows: usize,
+        chunk_bytes: usize,
+    ) -> Result<Vec<VmmF16SlotPlan>, EngError> {
+        let mut plan = Vec::new();
         for (slot, spec) in self.visit_meta.iter().enumerate() {
             if spec.sliding.is_some() {
                 continue;
@@ -1366,153 +1398,155 @@ impl State<DefaultBuffer> {
                 spec.physical_rows,
             )?
             .total_bytes;
-            let new_bytes = standalone_plane_subregions(
+            let new_sub = standalone_plane_subregions(
                 KvFormat::F16,
                 spec.transform,
                 spec.row_shape,
                 new_rows,
-            )?
-            .total_bytes;
-            let old_chunks = old_bytes.div_ceil(chunk_bytes);
-            let new_chunks = new_bytes.div_ceil(chunk_bytes);
-            slot_deltas.push((slot, old_chunks, new_chunks));
-        }
-
-        if new_rows > old_rows {
-            let total_add_bytes: u64 = slot_deltas
-                .iter()
-                .map(|&(_, old_c, new_c)| {
-                    (new_c.saturating_sub(old_c) as u64)
-                        .saturating_mul(chunk_bytes as u64)
-                        .saturating_mul(2)
-                })
-                .sum();
-            if total_add_bytes > 0 {
-                let aggregate_credit = hooks.reserve_physical(total_add_bytes)?;
-                let mut subdivider =
-                    VmmCreditSubdivider::from_pre_reserved(&hooks, aggregate_credit);
-                let mut mapped_ok: Vec<(usize, usize, usize, bool, bool)> =
-                    Vec::with_capacity(slot_deltas.len());
-                let never_cancel = || false;
-                for &(slot, old_c, new_c) in &slot_deltas {
-                    if new_c <= old_c {
-                        continue;
-                    }
-                    if cancelled() {
-                        for &(ps, po, pn, pk, pv) in mapped_ok.iter().rev() {
-                            if pv
-                                && let Some(vmm) =
-                                    self.values[ps].as_mut().and_then(|b| b.vmm_mut())
-                            {
-                                let _ = vmm.unmap_chunks(po..pn, &never_cancel);
-                            }
-                            if pk && let Some(vmm) = self.keys[ps].vmm_mut() {
-                                let _ = vmm.unmap_chunks(po..pn, &never_cancel);
-                            }
-                        }
-                        self.rebacked();
-                        return Err(crate::kernels::vmm_core::vmm_cancelled_error());
-                    }
-                    let mut k_ok = false;
-                    let mut v_ok = false;
-                    let res: Result<(), EngError> = (|| {
-                        self.keys[slot]
-                            .vmm_mut()
-                            .expect("VMM k plane")
-                            .map_chunks_pre_reserved(
-                                old_c..new_c,
-                                tenant_epoch,
-                                &mut subdivider,
-                                cancelled,
-                            )?;
-                        k_ok = true;
-                        self.values[slot]
-                            .as_mut()
-                            .expect("VMM v plane")
-                            .vmm_mut()
-                            .expect("VMM v plane")
-                            .map_chunks_pre_reserved(
-                                old_c..new_c,
-                                tenant_epoch,
-                                &mut subdivider,
-                                cancelled,
-                            )?;
-                        v_ok = true;
-                        Ok(())
-                    })();
-                    if let Err(err) = res {
-                        if v_ok
-                            && let Some(vmm) = self.values[slot].as_mut().and_then(|b| b.vmm_mut())
-                        {
-                            let _ = vmm.unmap_chunks(old_c..new_c, &never_cancel);
-                        }
-                        if k_ok && let Some(vmm) = self.keys[slot].vmm_mut() {
-                            let _ = vmm.unmap_chunks(old_c..new_c, &never_cancel);
-                        }
-                        for &(ps, po, pn, pk, pv) in mapped_ok.iter().rev() {
-                            if pv
-                                && let Some(vmm) =
-                                    self.values[ps].as_mut().and_then(|b| b.vmm_mut())
-                            {
-                                let _ = vmm.unmap_chunks(po..pn, &never_cancel);
-                            }
-                            if pk && let Some(vmm) = self.keys[ps].vmm_mut() {
-                                let _ = vmm.unmap_chunks(po..pn, &never_cancel);
-                            }
-                        }
-                        self.rebacked();
-                        return Err(err);
-                    }
-                    mapped_ok.push((slot, old_c, new_c, k_ok, v_ok));
-                }
-            }
-            self.rows = new_rows;
-            for spec in &mut self.visit_meta {
-                if spec.sliding.is_none() {
-                    let sub = standalone_plane_subregions(
-                        KvFormat::F16,
-                        spec.transform,
-                        spec.row_shape,
-                        new_rows,
-                    )?;
-                    spec.physical_rows = new_rows;
-                    spec.k_hi_offset = sub.hi_offset;
-                    spec.k_scales_offset = sub.scales_offset;
-                    spec.k_sink_offset = sub.sink_offset;
-                    spec.v_hi_offset = sub.hi_offset;
-                    spec.v_scales_offset = sub.scales_offset;
-                    spec.v_sink_offset = sub.sink_offset;
-                }
-            }
-            let avoided = (fed as u64).saturating_mul(self.global_kv_bytes_per_position());
-            if let Some(m) = self.vmm_f16.as_mut() {
-                m.avoided_copy_bytes = m.avoided_copy_bytes.saturating_add(avoided);
-                m.grow_ops = m.grow_ops.saturating_add(1);
-            }
-            self.rebacked();
-            let (new_phys, _, _) = self.category_backed_bytes();
-            let dense = (new_rows as u64).saturating_mul(self.global_kv_bytes_per_position());
-            return Ok(VmmF16ResizeReport {
-                old_rows,
-                new_rows,
-                old_physical_bytes: old_phys,
-                new_physical_bytes: new_phys,
-                avoided_copy_bytes: avoided,
-                stranded_bytes: new_phys.saturating_sub(dense),
-                backing_generation: self.backing_generation(),
+            )?;
+            plan.push(VmmF16SlotPlan {
+                slot,
+                old_chunks: old_bytes.div_ceil(chunk_bytes),
+                new_chunks: new_sub.total_bytes.div_ceil(chunk_bytes),
+                new_sub,
             });
         }
+        Ok(plan)
+    }
 
-        // Contraction path (`new_rows < old_rows`, `fed <= new_rows`): pre-validate every target
-        // VMM plane before mutating logical rows/subregions so refusal under an active backing
-        // lease, capture window, poison, or terminal state leaves logical capacity intact (B3).
-        for &(slot, old_c, new_c) in &slot_deltas {
-            if old_c > new_c {
-                self.keys[slot]
+    /// Maps additional VMM tail chunks across `plan` under one pre-reserved credit token.
+    /// Rolls back mapped chunks and advances the backing generation on cancel or error.
+    #[cfg(feature = "native-cuda")]
+    fn map_vmm_f16_growth(
+        &mut self,
+        hooks: &crate::family::mem::resource_ledger::ResourceLedgerVmmHooks,
+        chunk_bytes: usize,
+        plan: &[VmmF16SlotPlan],
+        tenant_epoch: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), EngError> {
+        use crate::kernels::vmm_core::{VmmAccountingHooks, VmmCreditSubdivider};
+
+        let total_add_bytes: u64 = plan
+            .iter()
+            .map(|entry| {
+                (entry.new_chunks.saturating_sub(entry.old_chunks) as u64)
+                    .saturating_mul(chunk_bytes as u64)
+                    .saturating_mul(2)
+            })
+            .sum();
+        if total_add_bytes == 0 {
+            return Ok(());
+        }
+        let aggregate_credit = hooks.reserve_physical(total_add_bytes)?;
+        let mut subdivider = VmmCreditSubdivider::from_pre_reserved(hooks, aggregate_credit);
+        let mut mapped_ok: Vec<(usize, usize, usize)> = Vec::with_capacity(plan.len());
+        for entry in plan {
+            if entry.new_chunks <= entry.old_chunks {
+                continue;
+            }
+            if cancelled() {
+                self.rollback_vmm_f16_mapped(&mapped_ok);
+                self.rebacked();
+                return Err(crate::kernels::vmm_core::vmm_cancelled_error());
+            }
+            if let Err((err, k_ok)) = self.map_vmm_f16_slot(
+                entry.slot,
+                entry.old_chunks..entry.new_chunks,
+                tenant_epoch,
+                &mut subdivider,
+                cancelled,
+            ) {
+                if k_ok && let Some(vmm) = self.keys[entry.slot].vmm_mut() {
+                    let never_cancel = || false;
+                    let _ = vmm.unmap_chunks(entry.old_chunks..entry.new_chunks, &never_cancel);
+                }
+                self.rollback_vmm_f16_mapped(&mapped_ok);
+                self.rebacked();
+                return Err(err);
+            }
+            mapped_ok.push((entry.slot, entry.old_chunks, entry.new_chunks));
+        }
+        Ok(())
+    }
+
+    /// Maps `range` on both K and V planes of `slot`. Returns whether the K plane mapped before
+    /// an error so the caller unmaps only the plane that succeeded.
+    #[cfg(feature = "native-cuda")]
+    fn map_vmm_f16_slot(
+        &mut self,
+        slot: usize,
+        range: std::ops::Range<usize>,
+        tenant_epoch: u64,
+        subdivider: &mut crate::kernels::vmm_core::VmmCreditSubdivider<
+            '_,
+            crate::family::mem::resource_ledger::ResourceLedgerVmmHooks,
+        >,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), (EngError, bool)> {
+        if let Err(err) = self.keys[slot]
+            .vmm_mut()
+            .expect("VMM k plane")
+            .map_chunks_pre_reserved(range.clone(), tenant_epoch, subdivider, cancelled)
+        {
+            return Err((err, false));
+        }
+        if let Err(err) = self.values[slot]
+            .as_mut()
+            .expect("VMM v plane")
+            .vmm_mut()
+            .expect("VMM v plane")
+            .map_chunks_pre_reserved(range, tenant_epoch, subdivider, cancelled)
+        {
+            return Err((err, true));
+        }
+        Ok(())
+    }
+
+    /// Unmaps previously mapped VMM chunk ranges in reverse order, values before keys.
+    #[cfg(feature = "native-cuda")]
+    fn rollback_vmm_f16_mapped(&mut self, mapped_ok: &[(usize, usize, usize)]) {
+        let never_cancel = || false;
+        for &(ps, po, pn) in mapped_ok.iter().rev() {
+            if let Some(vmm) = self.values[ps].as_mut().and_then(|b| b.vmm_mut()) {
+                let _ = vmm.unmap_chunks(po..pn, &never_cancel);
+            }
+            if let Some(vmm) = self.keys[ps].vmm_mut() {
+                let _ = vmm.unmap_chunks(po..pn, &never_cancel);
+            }
+        }
+    }
+
+    /// Commits logical row capacity and precomputed sub-region offsets for `plan`.
+    #[cfg(feature = "native-cuda")]
+    fn apply_vmm_f16_layout(&mut self, new_rows: usize, plan: &[VmmF16SlotPlan]) {
+        self.rows = new_rows;
+        for entry in plan {
+            let spec = &mut self.visit_meta[entry.slot];
+            let sub = entry.new_sub;
+            spec.physical_rows = new_rows;
+            spec.k_hi_offset = sub.hi_offset;
+            spec.k_scales_offset = sub.scales_offset;
+            spec.k_sink_offset = sub.sink_offset;
+            spec.v_hi_offset = sub.hi_offset;
+            spec.v_scales_offset = sub.scales_offset;
+            spec.v_sink_offset = sub.sink_offset;
+        }
+    }
+
+    /// Pre-validates, logically commits, and unmaps VMM tail chunks for contraction.
+    #[cfg(feature = "native-cuda")]
+    fn shrink_vmm_f16(&mut self, new_rows: usize, plan: &[VmmF16SlotPlan]) -> Result<(), EngError> {
+        // Pre-validate every target VMM plane before mutating logical rows/subregions so refusal
+        // under an active backing lease, capture window, poison, or terminal state leaves logical
+        // capacity intact (B3).
+        for entry in plan {
+            if entry.old_chunks > entry.new_chunks {
+                self.keys[entry.slot]
                     .vmm()
                     .expect("VMM k plane")
                     .check_unmap_ready()?;
-                self.values[slot]
+                self.values[entry.slot]
                     .as_ref()
                     .expect("VMM v plane")
                     .vmm()
@@ -1523,58 +1557,32 @@ impl State<DefaultBuffer> {
         // Commit logical contraction and advance `backing_generation` BEFORE irreversible
         // multi-slot physical unmap/release, so any partial release failure leaves unresolved
         // handles conservatively quarantined without exposing unmapped rows to subsequent readers.
-        let new_subs: Vec<Option<super::layout::StandalonePlaneSubregions>> = self
-            .visit_meta
-            .iter()
-            .map(|spec| {
-                if spec.sliding.is_none() {
-                    Ok(Some(standalone_plane_subregions(
-                        KvFormat::F16,
-                        spec.transform,
-                        spec.row_shape,
-                        new_rows,
-                    )?))
-                } else {
-                    Ok(None)
-                }
-            })
-            .collect::<Result<_, EngError>>()?;
-        self.rows = new_rows;
-        for (spec, maybe_sub) in self.visit_meta.iter_mut().zip(new_subs) {
-            if let Some(sub) = maybe_sub {
-                spec.physical_rows = new_rows;
-                spec.k_hi_offset = sub.hi_offset;
-                spec.k_scales_offset = sub.scales_offset;
-                spec.k_sink_offset = sub.sink_offset;
-                spec.v_hi_offset = sub.hi_offset;
-                spec.v_scales_offset = sub.scales_offset;
-                spec.v_sink_offset = sub.sink_offset;
-            }
-        }
+        self.apply_vmm_f16_layout(new_rows, plan);
         self.rebacked();
 
         let never_cancel = || false;
         let mut first_err: Option<EngError> = None;
-        for &(slot, old_c, new_c) in &slot_deltas {
-            if old_c > new_c {
-                if let Err(err) = self.keys[slot]
-                    .vmm_mut()
-                    .expect("VMM k plane")
-                    .unmap_chunks(new_c..old_c, &never_cancel)
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
-                if let Err(err) = self.values[slot]
-                    .as_mut()
-                    .expect("VMM v plane")
-                    .vmm_mut()
-                    .expect("VMM v plane")
-                    .unmap_chunks(new_c..old_c, &never_cancel)
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
+        for entry in plan {
+            if entry.old_chunks <= entry.new_chunks {
+                continue;
+            }
+            if let Err(err) = self.keys[entry.slot]
+                .vmm_mut()
+                .expect("VMM k plane")
+                .unmap_chunks(entry.new_chunks..entry.old_chunks, &never_cancel)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if let Err(err) = self.values[entry.slot]
+                .as_mut()
+                .expect("VMM v plane")
+                .vmm_mut()
+                .expect("VMM v plane")
+                .unmap_chunks(entry.new_chunks..entry.old_chunks, &never_cancel)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
             }
         }
         if let Some(err) = first_err {
@@ -1583,17 +1591,29 @@ impl State<DefaultBuffer> {
         if let Some(m) = self.vmm_f16.as_mut() {
             m.shrink_ops = m.shrink_ops.saturating_add(1);
         }
+        Ok(())
+    }
+
+    /// Builds a resize receipt from live physical backing bytes and dense KV occupancy.
+    #[cfg(feature = "native-cuda")]
+    fn vmm_f16_resize_report(
+        &self,
+        old_rows: usize,
+        new_rows: usize,
+        old_phys: u64,
+        avoided_copy_bytes: u64,
+    ) -> VmmF16ResizeReport {
         let (new_phys, _, _) = self.category_backed_bytes();
         let dense = (new_rows as u64).saturating_mul(self.global_kv_bytes_per_position());
-        Ok(VmmF16ResizeReport {
+        VmmF16ResizeReport {
             old_rows,
             new_rows,
             old_physical_bytes: old_phys,
             new_physical_bytes: new_phys,
-            avoided_copy_bytes: 0,
+            avoided_copy_bytes,
             stranded_bytes: new_phys.saturating_sub(dense),
             backing_generation: self.backing_generation(),
-        })
+        }
     }
 
     /// Returns exact global-attention KV plus QSA indexer key bytes per logical cell.
