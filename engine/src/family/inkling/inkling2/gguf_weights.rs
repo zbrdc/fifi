@@ -96,10 +96,10 @@ impl<'a> Metadata<'a> {
     }
 
     pub(super) fn float(&self, key: &str) -> Result<f32, EngError> {
-        match self.0.meta(key) {
-            Some(MetaValue::F32(value)) if value.is_finite() => Ok(*value),
-            _ => Err(bad(format!("GGUF is missing finite {key}"))),
-        }
+        self.0
+            .meta_f32(key)
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| bad(format!("GGUF is missing finite {key}")))
     }
 }
 

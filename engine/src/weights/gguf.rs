@@ -954,6 +954,21 @@ impl GgufHeader {
         self.meta_u64(key)
             .and_then(|value| u32::try_from(value).ok())
     }
+    /// A float key stored as f32. The result is `None` for an absent key or a key that holds
+    /// another type.
+    pub fn meta_f32(&self, key: &str) -> Option<f32> {
+        match self.meta(key)? {
+            MetaValue::F32(value) => Some(*value),
+            _ => None,
+        }
+    }
+    /// A bool key. The result is `None` for an absent key or a key that holds another type.
+    pub fn meta_bool(&self, key: &str) -> Option<bool> {
+        match self.meta(key)? {
+            MetaValue::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
     #[cfg_attr(
         not(any(
             test,

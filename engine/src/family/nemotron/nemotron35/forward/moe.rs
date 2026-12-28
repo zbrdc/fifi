@@ -448,33 +448,21 @@ fn finite(values: &[f32]) -> Result<(), EngError> {
 }
 
 fn f32_bytes<'a>(t: &'a Tensor, shape: &[u32]) -> Result<&'a [u8], EngError> {
-    if t.dtype() != Dtype::F32 || t.shape() != shape {
-        return Err(invalid("unexpected dtype or shape"));
-    }
-    t.host_bytes()
-        .ok_or_else(|| invalid("expected host-backed tensor"))
+    super::f32_bytes(
+        t,
+        shape,
+        invalid,
+        "unexpected dtype or shape",
+        "expected host-backed tensor",
+    )
 }
 
 fn read_f32(t: &Tensor, shape: &[u32]) -> Result<Vec<f32>, EngError> {
-    let bytes = f32_bytes(t, shape)?;
-    let (chunks, _) = bytes.as_chunks::<4>();
-    let mut values = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        let value = f32::from_le_bytes(*chunk);
-        if !value.is_finite() {
-            return Err(invalid("non-finite tensor value"));
-        }
-        values.push(value);
-    }
-    Ok(values)
+    super::read_f32_le(f32_bytes(t, shape)?, invalid, "non-finite tensor value")
 }
 
 fn validated_f32_bytes<'a>(t: &'a Tensor, shape: &[u32]) -> Result<&'a [u8], EngError> {
-    let bytes = f32_bytes(t, shape)?;
-    if !t.is_f32_finite() {
-        return Err(invalid("non-finite tensor value"));
-    }
-    Ok(bytes)
+    super::check_finite(t, f32_bytes(t, shape)?, invalid, "non-finite tensor value")
 }
 
 fn tensor(shape: &[u32], values: Vec<f32>) -> Result<Tensor, EngError> {

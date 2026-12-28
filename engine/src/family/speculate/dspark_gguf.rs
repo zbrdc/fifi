@@ -69,7 +69,7 @@ impl DsparkConfig {
             "dflash.has_confidence_head",
             "dflash.attention.causal",
         ] {
-            if !matches!(weights.header().meta(key), Some(MetaValue::Bool(false))) {
+            if weights.header().meta_bool(key) != Some(false) {
                 return Err(checkpoint(format!(
                     "{key} must be false for dense recurrent DSpark"
                 )));

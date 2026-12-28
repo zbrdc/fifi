@@ -201,17 +201,18 @@ fn require_usize(weights: &GgufWeights, key: &str) -> Result<usize, EngError> {
 }
 
 fn require_f32(weights: &GgufWeights, key: &str) -> Result<f32, EngError> {
-    match weights.header().meta(key) {
-        Some(MetaValue::F32(v)) if v.is_finite() => Ok(*v),
-        _ => Err(bad(format!("missing or non-finite f32 metadata {key}"))),
-    }
+    weights
+        .header()
+        .meta_f32(key)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| bad(format!("missing or non-finite f32 metadata {key}")))
 }
 
 fn require_bool(weights: &GgufWeights, key: &str) -> Result<bool, EngError> {
-    match weights.header().meta(key) {
-        Some(MetaValue::Bool(v)) => Ok(*v),
-        _ => Err(bad(format!("missing bool metadata {key}"))),
-    }
+    weights
+        .header()
+        .meta_bool(key)
+        .ok_or_else(|| bad(format!("missing bool metadata {key}")))
 }
 
 fn read_bool_array(
@@ -265,10 +266,7 @@ fn parse_and_validate(weights: &GgufWeights) -> Result<Dflash2Config, EngError> 
     let is_dflash_arch = crate::family::gguf_model::read_architecture(h, EngError::Checkpoint)
         .is_ok_and(|a| a == "dflash");
     let has_selector_top_k = h.meta_u32("dflash.selector_top_k").is_some_and(|k| k > 0);
-    let has_softcap_flag = matches!(
-        h.meta("dflash.selector_softcap_after_correction"),
-        Some(MetaValue::Bool(true))
-    );
+    let has_softcap_flag = h.meta_bool("dflash.selector_softcap_after_correction") == Some(true);
     if !is_dflash_arch || (!has_selector_top_k && !has_softcap_flag) {
         return Err(bad("not a DFlash2 checkpoint"));
     }

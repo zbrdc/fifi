@@ -325,34 +325,19 @@ fn checked_len(rows: u32, cols: u32) -> Result<usize, EngError> {
     .ok_or_else(|| invalid("tensor byte length exceeds host limits"))
 }
 
-fn read_f32(tensor: &Tensor, shape: &[u32]) -> Result<Vec<f32>, EngError> {
-    let bytes = validated_f32_bytes(tensor, shape)?;
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect())
+fn f32_bytes<'a>(t: &'a Tensor, shape: &[u32]) -> Result<&'a [u8], EngError> {
+    let shape_msg = "tensor dtype or shape does not match the block geometry";
+    super::f32_bytes(t, shape, invalid, shape_msg, "tensor is not host-backed")
 }
 
-fn validated_f32_bytes<'a>(tensor: &'a Tensor, shape: &[u32]) -> Result<&'a [u8], EngError> {
-    if tensor.dtype() != Dtype::F32 || tensor.shape() != shape {
-        return Err(invalid(
-            "tensor dtype or shape does not match the block geometry",
-        ));
-    }
-    let bytes = tensor
-        .host_bytes()
-        .ok_or_else(|| invalid("tensor is not host-backed"))?;
-    if bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|b| !f32::from_le_bytes(*b).is_finite())
-    {
-        return Err(invalid("input tensors must contain finite values"));
-    }
-    Ok(bytes)
+fn read_f32(t: &Tensor, shape: &[u32]) -> Result<Vec<f32>, EngError> {
+    let msg = "input tensors must contain finite values";
+    super::read_f32_le(f32_bytes(t, shape)?, invalid, msg)
+}
+
+fn validated_f32_bytes<'a>(t: &'a Tensor, shape: &[u32]) -> Result<&'a [u8], EngError> {
+    let msg = "input tensors must contain finite values";
+    super::check_finite(t, f32_bytes(t, shape)?, invalid, msg)
 }
 
 #[allow(clippy::too_many_arguments)]

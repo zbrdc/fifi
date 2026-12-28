@@ -5,11 +5,7 @@ use super::{
     HEADER_BYTES, RECORD_BYTES, ROWS_HEADER_BYTES, ROWS_MAGIC, Sidecar, bad, parse_bos_override,
     parse_write_rows_flag, window_prefill_bos,
 };
-use crate::{
-    EngError,
-    family::session::TokenStepper,
-    weights::{MetaValue, shared_header},
-};
+use crate::{EngError, family::session::TokenStepper, weights::shared_header};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -171,7 +167,7 @@ impl Run {
             return Ok(self);
         }
         let header = shared_header(model, 32 << 20)?;
-        self.bos = if header.meta("tokenizer.ggml.add_bos_token") == Some(&MetaValue::Bool(true)) {
+        self.bos = if header.meta_bool("tokenizer.ggml.add_bos_token") == Some(true) {
             let id = header
                 .meta_u32("tokenizer.ggml.bos_token_id")
                 .ok_or_else(|| {

@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     EngError,
-    weights::{GgufLimits, GgufWeights, MetaValue},
+    weights::{GgufLimits, GgufWeights},
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -245,10 +245,7 @@ fn detect_dflash_kind(path: &Path) -> Result<DflashKind, EngError> {
         EngError::BadRequest(format!("DFlash sidecar: {msg}"))
     })?;
     let is_dflash2 = h.meta_u32("dflash.selector_top_k").is_some_and(|k| k > 0)
-        || matches!(
-            h.meta("dflash.selector_softcap_after_correction"),
-            Some(MetaValue::Bool(true))
-        );
+        || h.meta_bool("dflash.selector_softcap_after_correction") == Some(true);
     if is_dflash2 {
         Ok(DflashKind::Dflash2)
     } else {

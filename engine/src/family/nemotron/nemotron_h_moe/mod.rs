@@ -498,10 +498,9 @@ fn req_f32(header: &GgufHeader, key: &str) -> Result<f32, EngError> {
 }
 
 fn req_bool(header: &GgufHeader, key: &str) -> Result<bool, EngError> {
-    match header.meta(key) {
-        Some(MetaValue::Bool(v)) => Ok(*v),
-        _ => Err(spec_err(format!("missing or non-bool metadata key {key}"))),
-    }
+    header
+        .meta_bool(key)
+        .ok_or_else(|| spec_err(format!("missing or non-bool metadata key {key}")))
 }
 
 fn req_u32_array(

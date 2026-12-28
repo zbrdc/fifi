@@ -328,38 +328,24 @@ fn checked_len(shape: &[u32]) -> Result<usize, EngError> {
         .ok_or_else(|| extent("tensor byte length exceeds host limits"))
 }
 
-fn checked_bytes<'a>(tensor: &'a Tensor, shape: &[u32]) -> Result<&'a [u8], EngError> {
+fn f32_bytes<'a>(t: &'a Tensor, shape: &[u32]) -> Result<&'a [u8], EngError> {
     let expected = checked_len(shape)?;
-    if tensor.dtype() != Dtype::F32 || tensor.shape() != shape {
-        return Err(extent(
-            "tensor dtype or shape does not match block geometry",
-        ));
-    }
-    let bytes = tensor
-        .host_bytes()
-        .ok_or_else(|| extent("tensor is not host-backed"))?;
+    let shape_msg = "tensor dtype or shape does not match block geometry";
+    let bytes = super::f32_bytes(t, shape, extent, shape_msg, "tensor is not host-backed")?;
     if bytes.len() != expected {
         return Err(extent("tensor byte length does not match block geometry"));
-    }
-    if bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|b| !f32::from_le_bytes(*b).is_finite())
-    {
-        return Err(invalid("input tensors must contain finite values"));
     }
     Ok(bytes)
 }
 
-fn read_f32(tensor: &Tensor, shape: &[u32]) -> Result<Vec<f32>, EngError> {
-    let bytes = checked_bytes(tensor, shape)?;
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect())
+fn checked_bytes<'a>(t: &'a Tensor, shape: &[u32]) -> Result<&'a [u8], EngError> {
+    let msg = "input tensors must contain finite values";
+    super::check_finite(t, f32_bytes(t, shape)?, invalid, msg)
+}
+
+fn read_f32(t: &Tensor, shape: &[u32]) -> Result<Vec<f32>, EngError> {
+    let msg = "input tensors must contain finite values";
+    super::read_f32_le(f32_bytes(t, shape)?, invalid, msg)
 }
 
 fn make_tensor(shape: &[u32], values: Vec<f32>) -> Result<Tensor, EngError> {

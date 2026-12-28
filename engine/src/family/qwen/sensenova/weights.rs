@@ -145,12 +145,9 @@ pub(super) fn shape_from_header(
         }
     };
     let f32_of = |key: &str| -> Result<f32, EngError> {
-        match header.meta(key) {
-            Some(MetaValue::F32(v)) => Ok(*v),
-            _ => Err(reject(format!(
-                "metadata key {key} is missing or not an f32"
-            ))),
-        }
+        header
+            .meta_f32(key)
+            .ok_or_else(|| reject(format!("metadata key {key} is missing or not an f32")))
     };
     let head_dim = u32_of(&format!("{arch}.attention.key_length"))?;
     let value_heads = u32_of(&format!("{arch}.ssm.time_step_rank"))?;

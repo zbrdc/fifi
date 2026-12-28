@@ -20,7 +20,6 @@
 use crate::EngError;
 use crate::family::raon::raon1::{Raon1Model, Raon1Spec};
 use crate::weights::GgufType;
-use crate::weights::MetaValue;
 
 /// Hyperparameters the fork's raon1 loader reads from the checkpoint header.
 /// Read, not hardcoded: the opener pins geometry only.
@@ -48,10 +47,10 @@ fn reject(message: impl Into<String>) -> EngError {
 }
 
 fn meta_f32(model: &Raon1Model, key: &str) -> Result<f32, EngError> {
-    match model.header().meta(key) {
-        Some(MetaValue::F32(v)) => Ok(*v),
-        _ => Err(reject(format!("metadata key {key} is missing or not f32"))),
-    }
+    model
+        .header()
+        .meta_f32(key)
+        .ok_or_else(|| reject(format!("metadata key {key} is missing or not f32")))
 }
 
 fn meta_u32(model: &Raon1Model, key: &str) -> Result<u32, EngError> {
@@ -62,10 +61,10 @@ fn meta_u32(model: &Raon1Model, key: &str) -> Result<u32, EngError> {
 }
 
 fn meta_bool(model: &Raon1Model, key: &str) -> Result<bool, EngError> {
-    match model.header().meta(key) {
-        Some(MetaValue::Bool(v)) => Ok(*v),
-        _ => Err(reject(format!("metadata key {key} is missing or not bool"))),
-    }
+    model
+        .header()
+        .meta_bool(key)
+        .ok_or_else(|| reject(format!("metadata key {key} is missing or not bool")))
 }
 
 /// Reads the Raon-1 hyperparameters the reference needs, rejecting values the
@@ -112,7 +111,7 @@ pub fn hyper(model: &Raon1Model, spec: Raon1Spec) -> Result<Hyper, EngError> {
         used_experts: meta_u32(model, "raon1.expert_used_count")? as usize,
         weights_norm: meta_bool(model, "raon1.expert_weights_norm")?,
         gate_lower_bound: meta_f32(model, "raon1.kda.gate_lower_bound")?,
-        rope_dim: meta_u32(model, "raon1.rope.dimension_count")? as usize,
+        rope_dim,
     })
 }
 

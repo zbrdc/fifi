@@ -694,10 +694,7 @@ fn geometry_from_header(weights: &GgufWeights) -> Result<Geometry, EngError> {
     if !routed_scale.is_finite() || routed_scale <= 0.0 {
         return Err(reject("invalid expert_weights_scale"));
     }
-    if !matches!(
-        header.meta("nemochonk.expert_weights_norm"),
-        Some(MetaValue::Bool(true))
-    ) {
+    if header.meta_bool("nemochonk.expert_weights_norm") != Some(true) {
         return Err(reject("expert_weights_norm must be true"));
     }
     if u32_of(header, "nemochonk.expert_gating_func")? != 2 {
