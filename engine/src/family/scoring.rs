@@ -204,6 +204,7 @@ impl ScoreOutput {
     /// executor cannot see the tokenizer, so its records carry zero until this pass; the byte
     /// summary is recomputed from the attached lengths. A length that does not match the
     /// continuation is refused rather than silently mis-attributing bytes.
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn attach_token_bytes(&mut self, bytes: Vec<usize>) -> Result<()> {
         if bytes.len() != self.continuation.len() {
             return Err(score_error(format!(
@@ -219,6 +220,7 @@ impl ScoreOutput {
         Ok(())
     }
 
+    #[cfg(any(feature = "server", test))]
     fn refresh_byte_summary(&mut self) {
         let bytes = self.continuation.iter().map(|record| record.bytes).sum();
         let bits = self.nll.map(|nll| nll / LN2);

@@ -235,7 +235,7 @@ pub fn resolve_single_or_split_gguf(
 }
 
 /// Verifies and opens a single GGUF file or complete split GGUF set using
-/// [`GgufWeights::open_any_type`] (matching Flint/SenseNova loaders). The call returns the reader
+/// `GgufWeights::open_any_type` (matching Flint/SenseNova loaders). The call returns the reader
 /// and its deduplicated physical shard files.
 pub fn resolve_single_or_split_gguf_any_type(
     path: &Path,

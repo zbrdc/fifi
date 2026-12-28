@@ -666,7 +666,7 @@ fn class_probabilities<P: Projector<Weight = GgufMatrix>>(
 
 /// A loaded checkpoint with its tokenizer. The questions of a request share it. Each
 /// question is one whole-sequence pass.
-pub(crate) struct DecisionEngine {
+pub struct DecisionEngine {
     weights: DecisionWeights,
     tokenizer: TokenizerBundle,
     readout: u32,
@@ -679,7 +679,7 @@ pub(crate) struct DecisionEngine {
 }
 
 impl DecisionEngine {
-    pub(crate) fn open(model: &Path) -> Result<Self, EngError> {
+    pub fn open(model: &Path) -> Result<Self, EngError> {
         crate::storage_guard::require_local(model, "SenseNova Decision model")?;
         let tokenizer = bundle_from_lone_gguf_for(model, QWEN_PROTOCOL)?;
         let readout = tokenizer
@@ -903,7 +903,7 @@ impl DecisionRunner for DecisionExecutor {
 }
 
 /// Starts a serving worker for SenseNova-Decision and returns `(started, backend, env_explicit)`.
-pub(crate) fn start_engine(
+pub fn start_engine(
     model_dir: &Path,
     ready_note: ReadyNote,
 ) -> Result<(StartedEngine, &'static str, bool), EngError> {
@@ -973,7 +973,7 @@ pub(crate) fn start_engine(
 /// Apple silicon `native-metal` builds use Metal automatically for at least 7.41 GB free.
 /// `--device cpu`, `FIFI_SENSENOVA_DECISION_CUDA=0`, and `FIFI_SENSENOVA_DECISION_METAL=0` keep the host trunk.
 /// `--device cuda`, `--device metal`, and value `1` force the selected device.
-pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
+pub fn run(args: &[String]) -> Result<(), EngError> {
     let mut model: Option<PathBuf> = None;
     let mut device: Option<DeviceChoice> = None;
     let mut workers = std::thread::available_parallelism().map_or(1, |count| count.get());
@@ -1058,13 +1058,13 @@ fn parse_device_choice(raw: Option<&str>) -> Result<DeviceChoice, EngError> {
 pub(super) const ENV_SWITCH: &str = "FIFI_SENSENOVA_DECISION_CUDA";
 
 /// The raw value of the environment switch. The result is `None` for an unset switch.
-pub(crate) fn switch_raw() -> Option<String> {
+pub fn switch_raw() -> Option<String> {
     std::env::var(ENV_SWITCH).ok()
 }
 
 /// The setting of the environment switch for its raw value. The result is `None` for an unset
 /// or blank switch. An unknown word is `BadRequest`.
-pub(crate) fn switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
+pub fn switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
     parse_tri_state_bool(ENV_SWITCH, raw, false).map_err(|message| bad(&message))
 }
 
@@ -1123,11 +1123,11 @@ fn with_device_for_serve(mut engine: DecisionEngine) -> Result<DecisionEngine, E
 
 const METAL_ENV_SWITCH: &str = "FIFI_SENSENOVA_DECISION_METAL";
 
-pub(crate) fn metal_switch_raw() -> Option<String> {
+pub fn metal_switch_raw() -> Option<String> {
     std::env::var(METAL_ENV_SWITCH).ok()
 }
 
-pub(crate) fn metal_switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
+pub fn metal_switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
     parse_tri_state_bool(METAL_ENV_SWITCH, raw, false).map_err(|message| bad(&message))
 }
 
@@ -1155,7 +1155,7 @@ fn resolve_planned_serve_backend(
 }
 
 /// Returns the planned startup banner backend derived from compiled features and explicit CPU rollback.
-pub(crate) fn planned_serve_backend() -> &'static str {
+pub fn planned_serve_backend() -> &'static str {
     resolve_planned_serve_backend(
         cfg!(all(feature = "native-cuda", target_os = "linux")),
         cfg!(all(

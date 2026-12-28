@@ -27,7 +27,7 @@ pub(crate) mod tests;
 /// the server factory.
 pub(crate) const FAMILY: &str = "gemma4";
 
-pub(crate) use config::Gemma4Options;
+pub use config::{Gemma4Options, MaxSeqs, PromptRows};
 pub use config::{check_bolt_config, check_google_31b_config, check_humanizer_config};
 pub(crate) use gguf::open_bolt_weights;
 #[cfg(feature = "native-cuda")]

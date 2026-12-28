@@ -11,6 +11,7 @@ use super::hardware_capability::StaticCapability;
 use super::plan_decision::PlanDecision;
 use super::switch_table::switch_table;
 use crate::EngError;
+#[cfg(any(feature = "server", test))]
 use crate::sched::job::{PrefixHit, PrefixReport, PrefixSource};
 use serde::Serialize;
 use serde_json::Value;
@@ -29,24 +30,25 @@ switch_table! {
 // capability record, so the format is version 2 and no version 1 profile has two shapes.
 const PROFILE_SCHEMA: u32 = 2;
 const IDENTITY_SCHEMA: u32 = 1;
+#[cfg(any(feature = "server", test))]
 const RECEIPT_SCHEMA: u32 = 1;
 
 /// What this binary was built from. The versions are the ones the build or the loaded driver
 /// reports; a field no build step or driver has filled yet stays `None`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct BuildIdentity {
-    pub(crate) version: &'static str,
-    pub(crate) commit: Option<String>,
-    pub(crate) dirty: bool,
-    pub(crate) rustc: Option<String>,
-    pub(crate) backends: Vec<&'static str>,
-    pub(crate) cuda_toolkit: Option<String>,
-    pub(crate) cuda_runtime: Option<String>,
-    pub(crate) driver: Option<String>,
+pub struct BuildIdentity {
+    pub version: &'static str,
+    pub commit: Option<String>,
+    pub dirty: bool,
+    pub rustc: Option<String>,
+    pub backends: Vec<&'static str>,
+    pub cuda_toolkit: Option<String>,
+    pub cuda_runtime: Option<String>,
+    pub driver: Option<String>,
 }
 
 impl BuildIdentity {
-    pub(crate) fn of_this_build() -> Self {
+    pub fn of_this_build() -> Self {
         let backends = crate::capability::probe::CompiledBackends::of_this_build();
         let compiled = backends.compiled_names();
         Self {
@@ -69,39 +71,39 @@ impl BuildIdentity {
 /// One device of this host, by fact and never by index, so two GPUs of one model in one host
 /// stay two devices. The hardware capability record is its only home.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct DeviceRef {
-    pub(crate) name: Option<String>,
-    pub(crate) uuid: Option<String>,
-    pub(crate) compute_capability: Option<String>,
-    pub(crate) sm_count: Option<u32>,
-    pub(crate) vram_total_bytes: Option<u64>,
-    pub(crate) driver: Option<String>,
-    pub(crate) cuda_runtime: Option<String>,
-    pub(crate) unified_addressing: Option<bool>,
-    pub(crate) managed_memory: Option<bool>,
+pub struct DeviceRef {
+    pub name: Option<String>,
+    pub uuid: Option<String>,
+    pub compute_capability: Option<String>,
+    pub sm_count: Option<u32>,
+    pub vram_total_bytes: Option<u64>,
+    pub driver: Option<String>,
+    pub cuda_runtime: Option<String>,
+    pub unified_addressing: Option<bool>,
+    pub managed_memory: Option<bool>,
     /// Whether the device shares memory with the host (`cudaDevAttrIntegrated`). `None` means
     /// nobody reported it, and an unknown fact never grants a capability.
-    pub(crate) integrated: Option<bool>,
+    pub integrated: Option<bool>,
     /// PCIe link (generation, width); `None` when no owner reports one.
-    pub(crate) pcie_link: Option<(u32, u32)>,
+    pub pcie_link: Option<(u32, u32)>,
 }
 
 /// The physical execution profile: what this process runs on and what it planned. Immutable
 /// for the life of a load.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub(crate) struct ExecutionProfile {
-    pub(crate) schema: u32,
-    pub(crate) build: BuildIdentity,
-    pub(crate) decisions: Vec<PlanDecision>,
+pub struct ExecutionProfile {
+    pub schema: u32,
+    pub build: BuildIdentity,
+    pub decisions: Vec<PlanDecision>,
     /// The static half of the hardware capability contract: the devices and named operations
     /// of this host. Volatile observations never enter this profile.
-    pub(crate) hardware: StaticCapability,
+    pub hardware: StaticCapability,
     /// SHA-256 over the domain tag and the canonical JSON of the fields above.
-    pub(crate) digest: String,
+    pub digest: String,
 }
 
 impl ExecutionProfile {
-    pub(crate) fn new(
+    pub fn new(
         build: BuildIdentity,
         decisions: Vec<PlanDecision>,
         hardware: StaticCapability,
@@ -124,53 +126,53 @@ impl ExecutionProfile {
 /// `kv_disk`, `park`, `checkpoint`; `source_identity_digest` is the source's own identity,
 /// which no subsystem reports per request yet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Restoration {
-    pub(crate) source: &'static str,
-    pub(crate) source_identity_digest: Option<String>,
-    pub(crate) matched: bool,
-    pub(crate) reason: Option<String>,
+pub struct Restoration {
+    pub source: &'static str,
+    pub source_identity_digest: Option<String>,
+    pub matched: bool,
+    pub reason: Option<String>,
 }
 
 /// The terms a subsystem prepares once per load or per request. A term is `null` until the
 /// subsystem that owns it reports it; the name and the shape are fixed now so a report lands
 /// without a vocabulary change.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub(crate) struct PreparedTerms {
+pub struct PreparedTerms {
     /// A `RecurrenceDescriptor`, once a looped-depth load reports it.
-    pub(crate) recurrence: Option<Value>,
+    pub recurrence: Option<Value>,
     /// `{ digest, kind }` of real adapter tensors.
-    pub(crate) adapter: Option<Value>,
+    pub adapter: Option<Value>,
     /// `{ mode, drafter, max_rows, window_rows, verify_numerics }`.
-    pub(crate) speculation: Option<Value>,
+    pub speculation: Option<Value>,
     /// `{ codec, version }` of a secondary KV quantizer (KVQ).
-    pub(crate) kvq: Option<Value>,
+    pub kvq: Option<Value>,
     /// Canonical KV transform metadata (`basis`, `sign`, `sink`, `repr`, `tag`), kept distinct
     /// from secondary `kvq` derived state.
-    pub(crate) kv_transform: Option<Value>,
+    pub kv_transform: Option<Value>,
     /// `{ peer_engine, peer_identity_digest, protocol }` of a mid-generation handoff.
-    pub(crate) handoff: Option<Value>,
+    pub handoff: Option<Value>,
     /// What this request restored.
-    pub(crate) restoration: Option<Restoration>,
+    pub restoration: Option<Restoration>,
     /// `{ ranks: [DeviceRef], reduction }`.
-    pub(crate) topology: Option<Value>,
+    pub topology: Option<Value>,
 }
 
 /// The identity a reply and a receipt name: the profile digest, the digest of the numerical
 /// identity strings this process resolved, and the prepared terms. Immutable for the life of a
 /// load.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub(crate) struct ExecutionIdentity {
-    pub(crate) schema: u32,
-    pub(crate) build: BuildIdentity,
-    pub(crate) profile_digest: String,
+pub struct ExecutionIdentity {
+    pub schema: u32,
+    pub build: BuildIdentity,
+    pub profile_digest: String,
     /// `None` when the process resolved no numerical identity string.
-    pub(crate) numerical_digest: Option<String>,
-    pub(crate) prepared: PreparedTerms,
-    pub(crate) digest: String,
+    pub numerical_digest: Option<String>,
+    pub prepared: PreparedTerms,
+    pub digest: String,
 }
 
 impl ExecutionIdentity {
-    pub(crate) fn new(
+    pub fn new(
         profile: &ExecutionProfile,
         numerical_terms: &[String],
         prepared: PreparedTerms,
@@ -202,6 +204,7 @@ impl ExecutionIdentity {
     /// The receipt of one request under this identity. Telemetry is recorded, never hashed
     /// into an identity. The mutable state kinds one job reported sit beside it; absent
     /// leaves the receipt's wire shape unchanged.
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn receipt(
         &self,
         telemetry: Value,
@@ -220,13 +223,14 @@ impl ExecutionIdentity {
 
 /// What happened in one request, and under which identity.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub(crate) struct ExecutionReceipt {
-    pub(crate) schema: u32,
-    pub(crate) identity: String,
-    pub(crate) telemetry: Value,
-    pub(crate) prepared: PreparedTerms,
+pub struct ExecutionReceipt {
+    pub schema: u32,
+    pub identity: String,
+    pub telemetry: Value,
+    pub prepared: PreparedTerms,
     /// The state kinds this job reported, absent until one builds a [`crate::sched::job::JobState`]. Absent keeps
     /// the receipt's wire shape unchanged, so schema 1 still describes it exactly.
+    #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) state: Option<crate::sched::job::JobState>,
 }
@@ -234,6 +238,7 @@ pub(crate) struct ExecutionReceipt {
 /// The prefix store's restoration term of one job: `None` for a job with no prefix report,
 /// otherwise the tier that served the restore and whether the store matched. A miss is
 /// reported, so a deliberate migration is distinguishable from a store that was never asked.
+#[cfg(any(feature = "server", test))]
 pub(crate) fn restoration(prefix: Option<&PrefixReport>) -> Option<Restoration> {
     let prefix = prefix?;
     Some(Restoration {
@@ -253,7 +258,7 @@ static IDENTITY: OnceLock<Option<ExecutionIdentity>> = OnceLock::new();
 /// This process's identity, built on the first question, or `None` while the switch is off.
 /// It has no numerical terms until a loaded executor reports them; its decisions are the
 /// capability refusals named by the time it is first asked for.
-pub(crate) fn process_identity() -> Option<&'static ExecutionIdentity> {
+pub fn process_identity() -> Option<&'static ExecutionIdentity> {
     IDENTITY
         .get_or_init(|| {
             if !ExecutionFingerprint::Enabled.on() {
@@ -590,6 +595,7 @@ pub(crate) fn digest_of(tag: &str, value: &impl Serialize) -> String {
 
 /// Canonical R2b prepared term for a non-identity [`crate::family::kv_format::KvTransformMeta`].
 /// Returns `None` when [`KvTransformMeta::is_none`] so stock loads emit no extra term.
+#[cfg(any(feature = "server", test))]
 pub(crate) fn kv_transform_term(tx: crate::family::kv_format::KvTransformMeta) -> Option<Value> {
     if tx.is_none() {
         return None;

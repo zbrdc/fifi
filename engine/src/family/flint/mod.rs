@@ -11,7 +11,7 @@ pub(crate) mod cuda_ffn;
 pub(crate) mod cuda_kv;
 #[cfg(test)]
 mod cuda_kv_tests;
-pub(crate) mod factory;
+pub mod factory;
 #[cfg(test)]
 mod metal_selection_tests;
 #[cfg_attr(
@@ -85,7 +85,7 @@ pub(crate) fn prefix_reuse_env(value: std::result::Result<String, std::env::VarE
 
 /// Resolves `FIFI_FLINT_PREFIX_REUSE` for `default_on` (`true` on Flint GGUF CUDA/Metal and `false`
 /// on MLX safetensors). Always `false` on builds without a Flint prefix store.
-pub(crate) fn prefix_reuse_for_default(default_on: bool) -> bool {
+pub fn prefix_reuse_for_default(default_on: bool) -> bool {
     if !cfg!(any(
         all(
             feature = "native-mlx",
@@ -106,12 +106,12 @@ pub(crate) fn prefix_reuse_for_default(default_on: bool) -> bool {
 }
 
 /// The server's entry flag: the environment opt-in alone arms the store.
-pub(crate) fn prefix_reuse_entry_enabled() -> bool {
+pub fn prefix_reuse_entry_enabled() -> bool {
     prefix_reuse_opt_in()
 }
 
 /// FIFI_FLINT_PREFIX_REUSE, read once per process (opt-in polarity for MLX safetensors).
-pub(crate) fn prefix_reuse_opt_in() -> bool {
+pub fn prefix_reuse_opt_in() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| prefix_reuse_for_default(false))
 }

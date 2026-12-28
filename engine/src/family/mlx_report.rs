@@ -7,13 +7,13 @@ use serde::Serialize;
 
 use super::plan_decision::PlanDecision;
 #[cfg(any(
-    test,
+    all(feature = "server", test),
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 use super::plan_decision::{PlanAlternative, PlanFixity};
 
 #[cfg(any(
-    test,
+    all(feature = "server", test),
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -65,7 +65,7 @@ pub(crate) struct LoadedMlxExecution {
 }
 
 #[cfg(any(
-    test,
+    all(feature = "server", test),
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 impl MlxExecutionPlan {

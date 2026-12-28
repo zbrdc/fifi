@@ -28,7 +28,7 @@ use crate::{
     tokenizer::TokenizerBundle,
 };
 
-pub(crate) fn start_engine(
+pub fn start_engine(
     backend: TextBackend,
     model_dir: &Path,
     tokenizer_dir: &Path,
@@ -1016,13 +1016,13 @@ impl TokenStepper for CpuForward {
     }
 }
 
-pub(crate) struct TextSettings {
+pub struct TextSettings {
     /// Explicit context override (`config.context_limit` or `FIFI_INKLING_CONTEXT_TOKENS`).
     /// `None` plans from the model maximum and available memory on CUDA (or `DEFAULT_TEXT_CONTEXT`
     /// on the CPU reference backend).
-    pub(crate) context: Option<u32>,
-    pub(crate) prefix_reuse: bool,
-    pub(crate) kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
+    pub context: Option<u32>,
+    pub prefix_reuse: bool,
+    pub kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
 }
 
 pub(crate) struct InklingDraft {

@@ -42,7 +42,7 @@ pub(crate) fn section_core_marks() -> bool {
         .map(|value| value == "1")
         .unwrap_or(false)
 }
-pub(crate) mod settings;
+pub mod settings;
 #[cfg(test)]
 mod sparse_reference;
 #[cfg(test)]

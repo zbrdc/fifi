@@ -13,7 +13,7 @@ use crate::{EngError, checkpoint_json::UniqueValue, weights::read_stored_header}
 
 pub mod attention;
 pub mod dense;
-pub(crate) mod factory;
+pub mod factory;
 pub mod gguf;
 mod gguf_dense;
 pub mod gguf_metadata;

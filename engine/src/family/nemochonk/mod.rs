@@ -13,7 +13,7 @@ pub(crate) mod cuda_step;
 pub(crate) mod gguf;
 pub(crate) mod metal_serve;
 pub(crate) mod project;
-pub(crate) mod serve;
+pub mod serve;
 pub(crate) mod step;
 pub(crate) mod weights;
 pub use crate::tokenizer::tekken::{SpecialMode, TekkenTokenizer};

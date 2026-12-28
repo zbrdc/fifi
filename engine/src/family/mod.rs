@@ -1,4 +1,4 @@
-pub(crate) mod admission;
+pub mod admission;
 pub(crate) mod admission_sketch;
 pub(crate) mod card_fit;
 pub(crate) mod cell_pool;
@@ -9,22 +9,22 @@ pub(in crate::family) mod prefill_rows;
 pub(crate) mod prefix_index;
 pub(crate) mod prompt_feed;
 // Gated with the CUDA families: the step's result pair and kernels are device types.
-pub(crate) mod decision;
+pub mod decision;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(
     dead_code,
     reason = "report and cache-form helpers that the CUDA step reaches only under test or tracing"
 )]
 pub(crate) mod decode_step;
-pub(crate) mod engine_announce;
+pub mod engine_announce;
 pub(crate) mod engine_identity;
-pub(crate) mod execution_identity;
+pub mod execution_identity;
 #[allow(
     dead_code,
     reason = "the worker and the server jobs run the seam and every family executor implements it; the allow covers the members only tests still reach"
 )]
-pub(crate) mod executor;
-pub(crate) mod hardware_capability;
+pub mod executor;
+pub mod hardware_capability;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(in crate::family) mod hf_names;
 
@@ -90,7 +90,7 @@ pub mod keys;
         reason = "the re-exports are used by the CUDA families only"
     )
 )]
-pub(crate) mod kv_disk;
+pub mod kv_disk;
 pub(crate) mod kv_format;
 pub(crate) mod kv_ring;
 #[cfg_attr(
@@ -109,7 +109,7 @@ pub(crate) mod kvq_codec;
     )
 )]
 pub(crate) mod media_input;
-pub(crate) mod mellum;
+pub mod mellum;
 pub(crate) mod mem;
 pub mod minicpm;
 #[cfg(any(
@@ -144,17 +144,17 @@ pub mod raon;
     reason = "the recipe types are live in the Flash-Next GGUF loader (qwen4_recipe and the native step module); StepStateLayout::from_recipe is test-only until S5.4 opens a model from the recipe"
 )]
 pub(crate) mod recipe;
-pub(crate) mod registry;
+pub mod registry;
 #[cfg_attr(
     not(all(feature = "native-cuda", target_os = "linux")),
     allow(dead_code, reason = "CUDA decode step is the active producer")
 )]
 pub(crate) mod route_stage;
-pub(crate) mod serve_config;
+pub mod serve_config;
 pub(crate) mod session_park;
-pub(crate) mod settings_types;
+pub mod settings_types;
 pub(crate) mod slot_request;
-pub(crate) mod step;
+pub mod step;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod step_dims;
 #[cfg(test)]
@@ -188,7 +188,7 @@ pub(crate) use math::sigmoid;
     reason = "no engine path calls the store yet; only its tests do"
 )]
 pub(crate) mod parking;
-pub(crate) mod plan_decision;
+pub mod plan_decision;
 pub(crate) mod plan_rows;
 /// The shared prefill core promoted from the first chunked family: the admission arithmetic
 /// (device-free) and the CUDA arena-fill and chunk-driver primitives. Family plans stay with their
@@ -207,7 +207,7 @@ pub mod route;
     reason = "the server jobs and the family executors build samplers through the seam; the allow covers the members only tests still reach"
 )]
 pub(crate) mod sampler;
-pub(crate) mod scoring;
+pub mod scoring;
 #[allow(
     dead_code,
     reason = "the Bolt start plans its sequence count with it; the allow covers host builds, where only the tests call it"

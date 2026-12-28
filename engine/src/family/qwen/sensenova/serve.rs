@@ -58,7 +58,7 @@ fn trained_context(file: &Path) -> Result<u32, EngError> {
     }
 }
 
-pub(crate) fn start_engine(
+pub fn start_engine(
     model: &Path,
     requested_context: Option<u32>,
     prefix_reuse: bool,

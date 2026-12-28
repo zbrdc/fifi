@@ -37,7 +37,7 @@ use crate::{
 /// The two execution shapes of the lineage: which executor serves a model and which readers
 /// its loader has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Shape {
+pub enum Shape {
     /// Qwen3.6-Flash: group-norm attention, MoE, standard residual.
     Hybrid,
     /// Qwen3.8-Flash-Next and Qwen4-35B-A3B: DeltaNet and QSA in alternation, 4-branch hyper
@@ -49,7 +49,7 @@ impl Shape {
     /// The family name the server keys its starters, protocols, reuse defaults and option gates
     /// by: the representative of the shape. Every model of a shape takes that starter, and a
     /// model's own name is known to the loaders through the checkpoint they read.
-    pub(crate) fn family(self) -> &'static str {
+    pub fn family(self) -> &'static str {
         match self {
             Self::Hybrid => QWEN3_6_35B_A3B.name,
             Self::Next => QWEN3_8_FLASH_NEXT.name,
@@ -58,7 +58,7 @@ impl Shape {
 }
 
 /// The execution shape of a model of the family.
-pub(crate) fn shape_of(spec: &FamilySpec) -> Shape {
+pub fn shape_of(spec: &FamilySpec) -> Shape {
     if spec.hyper.is_some() {
         Shape::Next
     } else {
@@ -68,7 +68,7 @@ pub(crate) fn shape_of(spec: &FamilySpec) -> Shape {
 
 /// The model whose `model_type` is among `seen`; `None` when none is. Shared model types
 /// between two models are refused by the spec tests.
-pub(crate) fn by_model_type(seen: &[String]) -> Option<&'static FamilySpec> {
+pub fn by_model_type(seen: &[String]) -> Option<&'static FamilySpec> {
     QWEN_VARIANTS.iter().find(|spec| {
         seen.iter()
             .any(|mt| spec.model_types.contains(&mt.as_str()))
@@ -78,7 +78,7 @@ pub(crate) fn by_model_type(seen: &[String]) -> Option<&'static FamilySpec> {
 /// The model whose [`FamilySpec`] a weights file's `general.architecture` belongs to: the
 /// representative of the shape the architecture serves. Of the next shape that is only a
 /// candidate, since both its models carry `qwen4exp`: [`identify`] tells them apart by geometry.
-pub(crate) fn by_architecture(architecture: &str) -> Option<&'static FamilySpec> {
+pub fn by_architecture(architecture: &str) -> Option<&'static FamilySpec> {
     match architecture {
         "qwen35moe" => Some(&QWEN3_6_35B_A3B),
         "qwen4exp" => Some(&QWEN3_8_FLASH_NEXT),
@@ -169,7 +169,7 @@ pub(crate) fn protocol_of_dir(dir: &Path) -> Result<ChatProtocol, EngError> {
 /// The model of a weights directory: by `config.json` `model_type`, else by the metadata of its
 /// largest weights file of a lineage architecture (for one model, size orders the quantizations
 /// by bits per weight). `Err` names the directory and what was looked for or found.
-pub(crate) fn identify(model_dir: &Path) -> Result<&'static FamilySpec, EngError> {
+pub fn identify(model_dir: &Path) -> Result<&'static FamilySpec, EngError> {
     let inspection = inspect::inspect(model_dir, model_dir)?;
     if let Some(spec) = by_model_type(&inspection.config_model_types) {
         return from_config(&inspection.model_dir, spec, &inspection.config_model_types);

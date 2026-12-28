@@ -76,7 +76,7 @@ fn process_nonce() -> [u8; 32] {
 
 /// This test binary, one named test, with `FIFI_ENGINE_IDENTITY=1`: the on-path of the
 /// production callers without an environment change racing the tests that read the switch.
-#[cfg(test)]
+#[cfg(all(feature = "server", test))]
 pub(crate) fn run_test_with_the_switch_on(test: &str) {
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args([test, "--exact", "--test-threads=1"])

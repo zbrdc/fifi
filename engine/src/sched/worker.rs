@@ -59,7 +59,7 @@ pub(crate) use batch_worker::TickSnapshot;
 /// The state of one engine. The values follow the `Engine.state` order in `server.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum EngineState {
+pub enum EngineState {
     Loading = 0,
     Ready = 1,
     Busy = 2,
@@ -515,7 +515,7 @@ pub(crate) const UNENFORCED_CONSTRAINT: &str = "this engine does not enforce out
 
 /// The portable, shareable front of one engine thread.
 #[derive(Clone)]
-pub(crate) struct EngineHandle {
+pub struct EngineHandle {
     queue: SyncSender<Message>,
     shared: Arc<Shared>,
 }
@@ -943,23 +943,23 @@ pub(crate) struct EngineMetricsSnapshot {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ShutdownReport {
-    pub(crate) state: EngineState,
+pub struct ShutdownReport {
+    pub state: EngineState,
     /// The cause of an `Error` or `NativeFailed` state, including every panic.
-    pub(crate) failure: Option<String>,
+    pub failure: Option<String>,
 }
 
-pub(crate) struct Engine {
+pub struct Engine {
     handle: EngineHandle,
     thread: JoinHandle<()>,
 }
 
 impl Engine {
-    pub(crate) fn handle(&self) -> EngineHandle {
+    pub fn handle(&self) -> EngineHandle {
         self.handle.clone()
     }
 
-    pub(crate) fn configure_slo(&self, config: crate::sched::slo::SloConfig) {
+    pub fn configure_slo(&self, config: crate::sched::slo::SloConfig) {
         self.handle.configure_slo(config);
     }
 
@@ -967,7 +967,7 @@ impl Engine {
     /// a `Cancelled` batch and a usage event. The call waits for the running pass and the
     /// thread, but not for other `EngineHandle` clones: the thread stops while they live, and
     /// they then see `Unavailable`. A panic is reported in the result, never discarded.
-    pub(crate) fn shutdown(self) -> ShutdownReport {
+    pub fn shutdown(self) -> ShutdownReport {
         let Engine { handle, thread } = self;
         let shared = Arc::clone(&handle.shared);
         shared.stop.store(true, Ordering::SeqCst);
@@ -1006,9 +1006,9 @@ impl Engine {
 /// can ever cut a rolling Block entry. It also gives the spacing the executor itself cuts with.
 /// Every field comes from the built executor
 /// - never a factory flag, never the process-wide parse.
-pub(crate) struct PrefixCapability {
-    pub(crate) cuts_block: bool,
-    pub(crate) spacing: Option<usize>,
+pub struct PrefixCapability {
+    pub cuts_block: bool,
+    pub spacing: Option<usize>,
 }
 
 /// The one predicate every store-capability decision shares. A store that cannot hold two entries
@@ -1020,7 +1020,7 @@ fn cuts_intermediate(limits: StoreLimits) -> bool {
 /// What the engine thread reports through its one-shot note. The note carries either the built
 /// executor's prefix [`PrefixCapability`] for the ready engine, or the failure cause at the moment
 /// the engine gives up loading.
-pub(crate) enum EngineNote {
+pub enum EngineNote {
     Ready(PrefixCapability),
     Failed(String),
 }
@@ -1029,7 +1029,7 @@ pub(crate) enum EngineNote {
 /// with the built executor's prefix [`PrefixCapability`] for the ready engine,
 /// or [`EngineNote::Failed`] with the same cause string `record_failure` stores for a failing
 /// `make`. `None` fires nothing.
-pub(crate) type ReadyNote = Option<Box<dyn FnOnce(EngineNote) + Send>>;
+pub type ReadyNote = Option<Box<dyn FnOnce(EngineNote) + Send>>;
 
 /// The handle an engine's start closure uses to announce which of its own phases it is
 /// entering. Each announcement stores the stage for `/v1/models` (`load_stage`, present only

@@ -3,13 +3,13 @@
 //!
 //! Rules: the request log's rule (`server::reqlog`) — counts, timings, codes, names and clocks only,
 //! never prompt text, reply text, a key or a header value. A field whose name is not on
-//! [`FIELD_ALLOWLIST`] is written as `"[redacted]"`, so an event a later slice adds cannot leak by
+//! `FIELD_ALLOWLIST` is written as `"[redacted]"`, so an event a later slice adds cannot leak by
 //! accident. A line is one JSON object on standard error or in `FIFI_TRACE_FILE`. It never goes to
 //! standard output, whose first line is the listening banner. It also never carries a top-level
 //! `request_id`, which is what tells a request-log line from a trace line.
 //!
-//! With tracing on, a line is bounded. A value is cut at [`MAX_VALUE_BYTES`]. An object carries at
-//! most [`MAX_FIELDS`] fields. One process writes at most [`MAX_TRACE_BYTES`] before the one line
+//! With tracing on, a line is bounded. A value is cut at `MAX_VALUE_BYTES`. An object carries at
+//! most `MAX_FIELDS` fields. One process writes at most `MAX_TRACE_BYTES` before the one line
 //! that says the trace stopped. [`TRACE_TARGET`] narrows what is traced to the module paths it
 //! names. A line is written with one call, so two sessions never share a line or a span.
 //!

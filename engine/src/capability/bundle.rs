@@ -353,7 +353,7 @@ fn sanitize_value(value: &Value, home: &str) -> Value {
 /// nothing else. No network, no weights: the preflight is the
 /// non-probing validator, and a model directory that cannot even be
 /// inspected becomes that engine's `unavailable` text.
-pub(crate) fn collect(engines: &[crate::family::serve_config::EngineConfig]) -> BundleInputs {
+pub fn collect(engines: &[crate::family::serve_config::EngineConfig]) -> BundleInputs {
     let facts = probe::probe();
     let engines = engines
         .iter()
@@ -555,7 +555,7 @@ pub fn write_atomically(path: &Path, body: &str) -> Result<(), String> {
 /// line text to print. An invalid config degrades to an engines
 /// section that says so — a broken config is exactly the situation
 /// the bundle exists for. `Err` text is the CLI's error convention.
-pub(crate) fn write_bundle(
+pub fn write_bundle(
     path: &Path,
     engines: &[crate::family::serve_config::EngineConfig],
     config_note: Option<String>,

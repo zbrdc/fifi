@@ -12,7 +12,7 @@
 //! - Serving, session, sampling & grammar: `SerialDecode`, `DecodeSession`, `Sampler`,
 //!   `LazyGrammar`, `bounded_context`, `spawn_engine_noted`.
 
-pub(crate) mod serve;
+pub mod serve;
 #[cfg(any(test, not(all(feature = "native-cuda", target_os = "linux"))))]
 pub(crate) mod step;
 pub(crate) mod weights;

@@ -25,9 +25,9 @@ use crate::{
     },
 };
 
-pub(crate) use super::backend::{
-    Backend, has_checkpoint, select_backend, select_gguf, weight_format,
-};
+pub(crate) use super::backend::{Backend, select_backend};
+#[cfg(feature = "server")]
+pub(crate) use super::backend::{has_checkpoint, select_gguf, weight_format};
 use super::{
     FAMILY,
     backend::checkpoint_context,
@@ -73,7 +73,7 @@ pub(crate) fn cuda_enabled_for_gguf() -> bool {
     )
 }
 
-pub(crate) fn start_engine(
+pub fn start_engine(
     model: &Path,
     tokenizer_dir: &Path,
     requested_context: Option<u32>,

@@ -696,7 +696,7 @@ impl NvmlSampler {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "server", test))]
     pub(crate) fn from_static_snapshot_for_test(
         gpus: Vec<GpuSnapshot>,
         samples_total: u64,

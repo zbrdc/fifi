@@ -245,7 +245,7 @@ pub(crate) fn start_cuda_engine(
 /// Non-CUDA reference host engine using shared `SerialDecode<Step>` directly (zero custom
 /// `ExecutorOps` wrapper).
 #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-pub(crate) fn start_engine(
+pub fn start_engine(
     model_dir: &Path,
     requested_context: Option<u32>,
     _prefix_reuse: bool,

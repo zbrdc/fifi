@@ -13,7 +13,7 @@ use crate::tokenizer::TokenizerBundle;
 /// Starts a Mellum 2.1 routed-expert GGUF engine on native Metal (`MetalStepRunner` + shared
 /// `SerialDecode` with optional warm prefix reuse).
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn start_mellum_entry(
+pub fn start_mellum_entry(
     model_dir: &Path,
     tokenizer_dir: &Path,
     context_limit: Option<u32>,
@@ -73,7 +73,7 @@ pub(crate) fn start_mellum_entry(
 }
 
 #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
-pub(crate) fn start_mellum_entry(
+pub fn start_mellum_entry(
     _model_dir: &Path,
     _tokenizer_dir: &Path,
     context_limit: Option<u32>,

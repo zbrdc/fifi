@@ -74,7 +74,7 @@ fn present<T>(value: &Option<T>) -> Origin {
 /// Returns the principal Qwen3.6 settings with their origins. `env_cache_limit`
 /// is the `Q36_CACHE_LIMIT` fallback exactly as the factory reads it. Callers
 /// in a diagnostic process read the real environment, and tests inject.
-pub(crate) fn q36_effective(
+pub fn q36_effective(
     options: &Q36Options,
     env_cache_limit: Option<&str>,
     backend: Backend,
@@ -510,7 +510,7 @@ fn append_mlx_inputs(rows: &mut Vec<EffectiveSetting>, flint: bool) {
     }
 }
 
-pub(crate) fn flash_mlx_effective(
+pub fn flash_mlx_effective(
     options: &crate::family::qwen::flash_next::settings::FlashOptions,
     env: &crate::family::qwen::flash_next::settings::FlashEnv,
     settings: &crate::family::qwen::flash_next::settings::FlashSettings,
@@ -549,7 +549,7 @@ pub(crate) fn flash_mlx_effective(
     rows
 }
 
-pub(crate) fn flash_mlx_config_effective(
+pub fn flash_mlx_config_effective(
     model_dir: &std::path::Path,
     tokenizer_dir: &std::path::Path,
     options: Option<&crate::family::qwen::flash_next::settings::FlashOptions>,

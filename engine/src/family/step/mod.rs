@@ -63,7 +63,7 @@ pub(crate) mod attend;
 pub(crate) mod block_sketch;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod card_device;
-pub(crate) mod cassette;
+pub mod cassette;
 #[allow(
     dead_code,
     reason = "host builds compile and test causal rolling-prefix chunk identity; CUDA families adopt StepDormantExecutor incrementally"
@@ -149,7 +149,7 @@ pub(crate) mod embed_norm;
     dead_code,
     reason = "host builds compile and test routed-expert host spillover planning; CUDA loaders consume it via expert_store"
 )]
-pub(crate) mod expert_placement;
+pub mod expert_placement;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod expert_store;
 #[cfg(feature = "native-cuda")]

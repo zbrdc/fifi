@@ -28,7 +28,7 @@ pub(crate) mod job;
     dead_code,
     reason = "the engine worker is live in the server (server/run.rs imports Engine and EngineNote); the allow covers the dormant/H4 fields no production caller reads yet"
 )]
-pub(crate) mod worker;
+pub mod worker;
 
 pub struct SessionBudget {
     cap: u64,

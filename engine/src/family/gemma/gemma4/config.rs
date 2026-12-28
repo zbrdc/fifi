@@ -12,7 +12,7 @@ const BOLT_ARCHITECTURE: &str = "Gemma4ForConditionalGeneration";
 /// client holds one session and the window rows of the plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawMaxSeqs")]
-pub(crate) enum MaxSeqs {
+pub enum MaxSeqs {
     Count(usize),
     Auto,
 }
@@ -83,34 +83,22 @@ impl TryFrom<RawMaxSeqs> for MaxSeqs {
 /// The options of a `gemma4` engine entry.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Gemma4Options {
+pub struct Gemma4Options {
     /// The sessions served at once. Absent means the count the free memory funds.
-    #[cfg_attr(
-        not(feature = "native-cuda"),
-        allow(dead_code, reason = "only the CUDA starter reads the count")
-    )]
-    pub(crate) max_seqs: Option<MaxSeqs>,
+    pub max_seqs: Option<MaxSeqs>,
     /// The prompt rows fed per tick while several sessions are live, over all cold sessions
     /// together. Absent means the automatic share.
-    #[cfg_attr(
-        not(feature = "native-cuda"),
-        allow(dead_code, reason = "only the CUDA starter reads the share")
-    )]
-    pub(crate) prompt_rows: Option<PromptRows>,
+    pub prompt_rows: Option<PromptRows>,
     /// The on-disk prefix cache: the same object every family takes (`dir`, `quota_bytes`,
     /// `enabled`). Absent means the default.
-    #[cfg_attr(
-        not(feature = "native-cuda"),
-        allow(dead_code, reason = "only the CUDA starter reads the cache settings")
-    )]
-    pub(crate) kv_cache: Option<crate::family::kv_disk::KvCacheOptions>,
+    pub kv_cache: Option<crate::family::kv_disk::KvCacheOptions>,
 }
 
 /// A prompt share per tick: from the smallest prefill chunk of the Bolt ladder to 4,096 rows. The worker
 /// feeds at least a whole piece per tick, so a smaller share is refused rather than raised.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawPromptRows")]
-pub(crate) struct PromptRows(pub(crate) usize);
+pub struct PromptRows(pub usize);
 
 #[derive(Deserialize)]
 #[serde(untagged)]

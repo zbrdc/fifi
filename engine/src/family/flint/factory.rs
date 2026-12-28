@@ -183,7 +183,7 @@ pub(crate) fn check_backend() -> Result<(), EngError> {
     }
 }
 
-pub(crate) fn start_engine(
+pub fn start_engine(
     model_dir: &Path,
     tokenizer_dir: &Path,
     ready_note: ReadyNote,

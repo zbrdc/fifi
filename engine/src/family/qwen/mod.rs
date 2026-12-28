@@ -6,9 +6,9 @@
     dead_code,
     reason = "the factory wires the MLX and the opt-in CUDA executors (`cuda_decode`); the allow covers the pieces still reached only by tests until the family is qualified"
 )]
-pub(crate) mod flash_next;
+pub mod flash_next;
 /// The `qwen` family: which model a checkpoint is, and which starter serves it.
-pub(crate) mod identity;
+pub mod identity;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod quality_run;
 #[allow(
@@ -27,6 +27,6 @@ pub mod qwen36;
 pub(crate) mod recipe;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod reuse_device_tests;
-pub(crate) mod sensenova;
+pub mod sensenova;
 #[cfg(all(test, feature = "native-cuda"))]
 mod serve_startup_tests;

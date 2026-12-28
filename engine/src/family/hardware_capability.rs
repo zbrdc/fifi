@@ -47,11 +47,11 @@ const ROOT_LABEL: &str = "hardware capability record";
 /// One volatile figure with its owner and sampling instant. `value` is `None` when no owner
 /// reported it, and `unknown_because` says why.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub(crate) struct Observation<T> {
-    pub(crate) value: Option<T>,
-    pub(crate) source: &'static str,
-    pub(crate) sampled_at_unix_s: Option<u64>,
-    pub(crate) unknown_because: Option<String>,
+pub struct Observation<T> {
+    pub value: Option<T>,
+    pub source: &'static str,
+    pub sampled_at_unix_s: Option<u64>,
+    pub unknown_because: Option<String>,
 }
 
 impl<T> Observation<T> {
@@ -78,7 +78,7 @@ impl<T> Observation<T> {
 /// vocabulary; only the calibration pass writes [`CapabilityState::Calibrated`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum CapabilityState {
+pub enum CapabilityState {
     /// No owner says whether it exists here.
     Unknown,
     /// It exists in principle and cannot be had right now: no device, a switch off. Reserved:
@@ -100,10 +100,10 @@ pub(crate) enum CapabilityState {
 
 /// One named operation and what is known about it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Capability {
-    pub(crate) name: &'static str,
-    pub(crate) state: CapabilityState,
-    pub(crate) because: Option<String>,
+pub struct Capability {
+    pub name: &'static str,
+    pub state: CapabilityState,
+    pub because: Option<String>,
 }
 
 impl Capability {
@@ -124,7 +124,7 @@ impl Capability {
     dead_code,
     reason = "a class no build constructs today is still part of the vocabulary"
 )]
-pub(crate) enum MemoryTopologyClass {
+pub enum MemoryTopologyClass {
     #[default]
     Unknown,
     CpuOnly,
@@ -150,18 +150,18 @@ impl MemoryTopologyClass {
 
 /// The part of the contract that does not change while the process runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct StaticCapability {
-    pub(crate) cpu_arch: &'static str,
-    pub(crate) cpu_isa: Option<String>,
-    pub(crate) memory_topology: MemoryTopologyClass,
-    pub(crate) devices: Vec<DeviceRef>,
+pub struct StaticCapability {
+    pub cpu_arch: &'static str,
+    pub cpu_isa: Option<String>,
+    pub memory_topology: MemoryTopologyClass,
+    pub devices: Vec<DeviceRef>,
     /// The named operations of this build and host, each with its state.
-    pub(crate) capabilities: Vec<Capability>,
+    pub capabilities: Vec<Capability>,
 }
 
 impl StaticCapability {
     /// What this process knows about its host without probing a device.
-    pub(crate) fn of_this_process() -> Self {
+    pub fn of_this_process() -> Self {
         Self {
             cpu_arch: std::env::consts::ARCH,
             cpu_isa: Some(crate::capability::cpu_isa()),
@@ -262,17 +262,17 @@ fn device_ref_of(device: &tuning::DeviceFacts) -> DeviceRef {
 /// One storage root: which filesystem holds it, the free bytes of that filesystem, and what is
 /// known about its I/O. The filesystem id is the identity the storage budgets group directories by.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub(crate) struct StorageMount {
-    pub(crate) root: String,
-    pub(crate) filesystem_id: Observation<u64>,
-    pub(crate) free_bytes: Observation<u64>,
-    pub(crate) io: Capability,
+pub struct StorageMount {
+    pub root: String,
+    pub filesystem_id: Observation<u64>,
+    pub free_bytes: Observation<u64>,
+    pub io: Capability,
 }
 
 impl StorageMount {
     /// The facts of the filesystem that holds `root`, probed through its nearest existing
     /// ancestor, so a root that does not exist yet is judged on the filesystem that will hold it.
-    pub(crate) fn of(root: &Path, at: u64) -> Self {
+    pub fn of(root: &Path, at: u64) -> Self {
         let probe = nearest_existing(root);
         let filesystem_id = match filesystem_id_of(probe) {
             Some(id) => Observation::known(id, STAT, at),
@@ -330,31 +330,31 @@ fn filesystem_id_of(_path: &Path) -> Option<u64> {
 
 /// The volatile part: every figure read at engine start, each with its owner and instant.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub(crate) struct Observations {
+pub struct Observations {
     /// The threads this process may use now; a CPU quota is a figure of the moment, so it stays
     /// out of the static part.
-    pub(crate) cpu_threads: Observation<u32>,
-    pub(crate) host_memory_total: Observation<u64>,
-    /// The available host memory. On Linux this is [`HostFacts::budget`]: `MemAvailable` clamped
+    pub cpu_threads: Observation<u32>,
+    pub host_memory_total: Observation<u64>,
+    /// The available host memory. On Linux this is `HostFacts::budget`: `MemAvailable` clamped
     /// by every enclosing cgroup's remaining bytes when the cgroup tree is verified, and bare
     /// `MemAvailable` when it is not, in both cases before a plan's own reserve (which
     /// `host_memory_reserved` reports). Off Linux no owner measures available memory;
-    /// [`HostFacts::from_unified`] fills that figure with the physical total, so there the
+    /// `HostFacts::from_unified` fills that figure with the physical total, so there the
     /// observation is unknown.
-    pub(crate) host_memory_available: Observation<u64>,
+    pub host_memory_available: Observation<u64>,
     /// The bytes of the host budget a plan keeps back: the OS floor, or the cgroup's clamp.
-    pub(crate) host_memory_reserved: Observation<u64>,
-    pub(crate) host_memory_reclaimable: Observation<u64>,
-    pub(crate) host_commitments: Observation<u64>,
-    pub(crate) host_pressure: Observation<u64>,
-    pub(crate) device_memory_available: Observation<u64>,
-    pub(crate) residency: Observation<u64>,
-    pub(crate) storage: Vec<StorageMount>,
+    pub host_memory_reserved: Observation<u64>,
+    pub host_memory_reclaimable: Observation<u64>,
+    pub host_commitments: Observation<u64>,
+    pub host_pressure: Observation<u64>,
+    pub device_memory_available: Observation<u64>,
+    pub residency: Observation<u64>,
+    pub storage: Vec<StorageMount>,
 }
 
 impl Observations {
     /// What the owners reachable at engine start report now.
-    pub(crate) fn read() -> Self {
+    pub fn read() -> Self {
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|since| since.as_secs())
@@ -420,14 +420,14 @@ fn commitments(host: &Result<HostFacts, EngError>, ledger_on: bool, at: u64) -> 
 
 /// The record: the static contract and the volatile observations read with it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub(crate) struct CapabilityRecord {
-    pub(crate) schema: u32,
-    pub(crate) statics: StaticCapability,
-    pub(crate) observations: Observations,
+pub struct CapabilityRecord {
+    pub schema: u32,
+    pub statics: StaticCapability,
+    pub observations: Observations,
 }
 
 impl CapabilityRecord {
-    pub(crate) fn new(statics: StaticCapability, observations: Observations) -> Self {
+    pub fn new(statics: StaticCapability, observations: Observations) -> Self {
         Self {
             schema: RECORD_SCHEMA,
             statics,
@@ -436,12 +436,12 @@ impl CapabilityRecord {
     }
 
     /// This process's record: the host's static facts and the observations read now.
-    pub(crate) fn observe() -> Self {
+    pub fn observe() -> Self {
         Self::new(StaticCapability::of_this_process(), Observations::read())
     }
 
     /// The whole record on one line, for a start log.
-    pub(crate) fn line(&self) -> String {
+    pub fn line(&self) -> String {
         serde_json::to_string(self).expect("the record is plain data")
     }
 }
@@ -450,13 +450,13 @@ static RECORD: OnceLock<CapabilityRecord> = OnceLock::new();
 
 /// This process's record: read once at engine start, on every host. It is computed silently;
 /// `print_record` writes the line an operator asked for.
-pub(crate) fn record() -> &'static CapabilityRecord {
+pub fn record() -> &'static CapabilityRecord {
     RECORD.get_or_init(CapabilityRecord::observe)
 }
 
 /// Whether the record was explicitly asked for. One implementation for every entry point, so
 /// `fifisrv serve` and `fifisrv doctor` agree on what turns it on.
-pub(crate) fn record_requested(value: Option<&str>) -> bool {
+pub fn record_requested(value: Option<&str>) -> bool {
     value.is_some_and(|raw| {
         let value = raw.trim();
         value.eq_ignore_ascii_case("1")
@@ -466,7 +466,7 @@ pub(crate) fn record_requested(value: Option<&str>) -> bool {
 }
 
 /// Print the record when `FIFI_CAPABILITY_RECORD` asks for it. Ordinary output stays quiet.
-pub(crate) fn print_record_if_requested() {
+pub fn print_record_if_requested() {
     if record_requested(std::env::var("FIFI_CAPABILITY_RECORD").ok().as_deref()) {
         print_record();
     }
@@ -475,7 +475,7 @@ pub(crate) fn print_record_if_requested() {
 /// Writes this process's capability record as one line on standard error. The server calls it
 /// only when `FIFI_CAPABILITY_RECORD` asks for it: the record is a diagnostic, and ordinary
 /// startup output stays the banner.
-pub(crate) fn print_record() {
+pub fn print_record() {
     eprintln!("hardware capability: {}", record().line());
 }
 
@@ -484,7 +484,7 @@ pub(crate) fn print_record() {
 /// shortcut: an identity already built keeps its digest, so a refusal named after that question
 /// is in the live list and in no emitted digest, upgrade when the calibration pass makes an
 /// identity rebuildable.
-pub(crate) fn profile_of_this_process(build: BuildIdentity) -> ExecutionProfile {
+pub fn profile_of_this_process(build: BuildIdentity) -> ExecutionProfile {
     profile_of_record(build, record(), &recorded_refusals())
 }
 
@@ -556,7 +556,7 @@ pub(crate) fn record_refusal(gate: &str, reason: &str) {
 
 /// Every refusal this process has named, ordered by gate and reason so two starts that hit the
 /// gates in a different order carry the same profile digest.
-pub(crate) fn recorded_refusals() -> Vec<PlanDecision> {
+pub fn recorded_refusals() -> Vec<PlanDecision> {
     let mut rows = REFUSALS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

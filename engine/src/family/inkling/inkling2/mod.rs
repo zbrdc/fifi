@@ -73,7 +73,7 @@ pub(crate) use dspark::configured_draft;
 #[cfg(target_pointer_width = "64")]
 pub(crate) use gguf_weights::{GgufPlan, gguf_path};
 #[cfg(target_pointer_width = "64")]
-pub(crate) use serve::{TextSettings, start_engine};
+pub use serve::{TextSettings, start_engine};
 
 pub(crate) use checkpoint::inspect_checkpoint;
 use serde::Deserialize;
@@ -106,7 +106,7 @@ pub(crate) fn text_context() -> Result<u32, EngError> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TextBackend {
+pub enum TextBackend {
     Cpu,
     Cuda,
 }

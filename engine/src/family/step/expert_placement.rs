@@ -163,7 +163,7 @@ pub(crate) fn select_whole_stack_spill(
 /// Aligned with Part C's `MemoryTopology`: on [`Self::Unified`], host RAM and device memory share
 /// one physical DRAM pool and never sum independently.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PlacementTopology {
+pub enum PlacementTopology {
     #[default]
     Discrete,
     Unified {

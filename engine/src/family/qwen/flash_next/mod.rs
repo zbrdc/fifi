@@ -39,7 +39,7 @@ mod qsa;
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 mod resident;
-pub(crate) mod settings;
+pub mod settings;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod start;
 mod step;

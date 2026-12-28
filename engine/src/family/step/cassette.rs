@@ -101,6 +101,10 @@ pub(crate) struct CassetteApplyOutcome {
     pub(crate) result: Result<CassetteSelectReply, EngError>,
     pub(crate) invalidated: bool,
     pub(crate) active_after: bool,
+    #[cfg_attr(
+        not(any(feature = "server", feature = "native-cuda", test)),
+        allow(dead_code)
+    )]
     pub(crate) generation_after: u64,
 }
 

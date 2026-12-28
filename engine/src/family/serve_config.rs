@@ -24,82 +24,82 @@ use std::path::{Path, PathBuf};
 
 /// The serving family of the `fake` starter. The server's own `fake` module names the same
 /// family, and a test in the server pins the two names.
-pub(crate) const FAKE_FAMILY: &str = "fake";
+pub const FAKE_FAMILY: &str = "fake";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct EngineConfig {
-    pub(crate) id: String,
-    pub(crate) model_dir: PathBuf,
+pub struct EngineConfig {
+    pub id: String,
+    pub model_dir: PathBuf,
     /// Directory or GGUF file holding the tokenizer. The field may be omitted (or `null`) for a
     /// `model_dir` that is a `.gguf` file or a directory containing a GGUF with an embedded
     /// vocabulary. An explicit empty string `""` is always refused.
     #[serde(default, deserialize_with = "deserialize_tokenizer_dir")]
-    pub(crate) tokenizer_dir: PathBuf,
-    pub(crate) family: String,
-    pub(crate) model: Option<String>,
+    pub tokenizer_dir: PathBuf,
+    pub family: String,
+    pub model: Option<String>,
     /// Context limit for families that size runtime KV caches dynamically.
-    pub(crate) context_limit: Option<u32>,
-    pub(crate) fake: Option<FakeOptions>,
-    pub(crate) flash_next: Option<FlashOptions>,
+    pub context_limit: Option<u32>,
+    pub fake: Option<FakeOptions>,
+    pub flash_next: Option<FlashOptions>,
     /// Options shared by `qwen3_6_35b_a3b` and `qwen3_8_27b_dense`.
-    pub(crate) qwen36: Option<Q36Options>,
-    pub(crate) nemotron: Option<NemotronOptions>,
+    pub qwen36: Option<Q36Options>,
+    pub nemotron: Option<NemotronOptions>,
     /// Options of the `gemma4` family: the session count.
-    pub(crate) gemma4: Option<Gemma4Options>,
+    pub gemma4: Option<Gemma4Options>,
     /// Per-entry opt-out of resent-thinking replay (default: the template's own resolution — on iff
     /// the pinned-template eligibility says so). The flag can only turn replay off. `false`
     /// disables replay and the notice wrap for this entry only. `true` is rejected. An absent flag
     /// means the default. `ENGINESRV_THINK_REPLAY=0` forces replay off in every case, whatever this
     /// field says.
-    pub(crate) think_replay: Option<bool>,
+    pub think_replay: Option<bool>,
     /// Per-entry opt-out of the notice wrap alone. The flag requires replay to stay on. `false`
     /// renders demoted notices plain for this entry only. Like `think_replay`, the flag can only
     /// opt out: `true` is rejected.
-    pub(crate) notice_toolwrap: Option<bool>,
+    pub notice_toolwrap: Option<bool>,
     /// Opt-in spell check reporting: the path of a Hunspell `.dic` word list. The `.aff` rules
     /// beside it (same stem) are applied for an existing rules file. `POST /v1/spell-check` reports
     /// the unknown prose words of a text or of USER-role message content with the dictionary's
     /// nearest words. The engine never changes a prompt. Whether to apply a suggestion is the
     /// client's decision. Absent: the route refuses with 400.
-    pub(crate) spell_check: Option<PathBuf>,
+    pub spell_check: Option<PathBuf>,
     /// Word lists layered onto the engine's `spell_check` dictionary, whose words the dictionary
     /// then knows (`fifi`, `gguf`, `prefill`), so the report never carries them. Omitted: the
     /// word lists the engine ships (`engine/dictionaries/`). `[]`: the dictionary alone. A
     /// non-empty list: those files, each UTF-8 with one term per line. A list without
     /// `spell_check` is refused.
     #[serde(default)]
-    pub(crate) spell_check_terms: Option<Vec<PathBuf>>,
+    pub spell_check_terms: Option<Vec<PathBuf>>,
     /// This engine's prefix reuse, overriding the file's `prefix_reuse` for this entry only.
     /// `true` marks the prompt boundary so the engine can save and restore a prefix state. `false`
     /// serves every turn as a full prefill. An unset value takes a set file flag, else the family
     /// default (`default_prefix_reuse`).
-    pub(crate) prefix_reuse: Option<bool>,
+    pub prefix_reuse: Option<bool>,
     /// The on-disk prefix cache of this engine: the one object every family that keeps saved
     /// prefixes in memory takes (`dir`, `quota_bytes`, `enabled`). The server refuses a family
     /// whose options object also names it (`qwen36.kv_cache`, `gemma4.kv_cache`) with both
     /// keys set.
-    pub(crate) kv_cache: Option<crate::family::kv_disk::KvCacheOptions>,
+    pub kv_cache: Option<crate::family::kv_disk::KvCacheOptions>,
     /// Opt-in SLO-aware admission control and prefill chunk bounding (default: disabled).
     #[serde(default)]
-    pub(crate) slo: Option<SloOptions>,
+    pub slo: Option<SloOptions>,
 }
 
 /// Per-engine opt-in SLO admission, observation, and prefill-chunking configuration.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SloOptions {
-    pub(crate) mode: Option<String>,
-    pub(crate) ttft_ms: Option<f64>,
-    pub(crate) tpot_ms: Option<f64>,
-    pub(crate) prefill_chunk: Option<usize>,
+pub struct SloOptions {
+    pub mode: Option<String>,
+    pub ttft_ms: Option<f64>,
+    pub tpot_ms: Option<f64>,
+    pub prefill_chunk: Option<usize>,
     #[serde(default)]
-    pub(crate) adaptive_chunk: bool,
-    pub(crate) itl_target_ms: Option<f64>,
+    pub adaptive_chunk: bool,
+    pub itl_target_ms: Option<f64>,
 }
 
 impl SloOptions {
-    pub(crate) fn try_to_slo_config(&self) -> Result<crate::sched::slo::SloConfig, String> {
+    pub fn try_to_slo_config(&self) -> Result<crate::sched::slo::SloConfig, String> {
         let adaptive_chunk = self.adaptive_chunk || self.itl_target_ms.is_some();
         let mode = match &self.mode {
             Some(raw) => crate::sched::slo::SloMode::parse(raw)?,
@@ -128,10 +128,10 @@ impl SloOptions {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct FakeOptions {
-    pub(crate) reply: Option<String>,
+pub struct FakeOptions {
+    pub reply: Option<String>,
     #[serde(default)]
-    pub(crate) token_delay_ms: u64,
+    pub token_delay_ms: u64,
 }
 
 /// Rejects an explicit `"tokenizer_dir": ""`. An omitted or `null` value becomes an empty path,
@@ -154,7 +154,7 @@ where
 /// vocabulary and chat template without reading unrelated sibling files. The exception is the
 /// Inkling text checkpoints, which keep sidecars in their parent directory. For a directory, the
 /// directory itself.
-pub(crate) fn default_tokenizer_dir(model: &Path) -> PathBuf {
+pub fn default_tokenizer_dir(model: &Path) -> PathBuf {
     if crate::family::gguf_select::is_gguf_file(model) || crate::family::gguf_select::is_gguf(model)
     {
         let first = crate::family::gguf_select::first_shard(model);
@@ -206,7 +206,7 @@ impl EngineConfig {
     /// Returns the resolved [`crate::sched::slo::SloConfig`], disabled for an omitted `slo`. An
     /// invalid `slo` block is an error, never a silent disable: a caller that skips the startup
     /// gate must not serve without the configured admission contract.
-    pub(crate) fn slo_config(&self) -> Result<crate::sched::slo::SloConfig, String> {
+    pub fn slo_config(&self) -> Result<crate::sched::slo::SloConfig, String> {
         match self.slo.as_ref() {
             None => Ok(crate::sched::slo::SloConfig::disabled()),
             Some(options) => options.try_to_slo_config(),
@@ -241,7 +241,7 @@ impl EngineConfig {
         }
     }
 
-    pub(crate) fn model_name(&self) -> String {
+    pub fn model_name(&self) -> String {
         self.model.clone().unwrap_or_else(|| self.family.clone())
     }
 }
@@ -285,11 +285,7 @@ impl KvCacheLockTarget {
     }
 }
 
-pub(crate) fn collect_engine_family_errors(
-    index: usize,
-    engine: &EngineConfig,
-    errors: &mut Vec<String>,
-) {
+pub fn collect_engine_family_errors(index: usize, engine: &EngineConfig, errors: &mut Vec<String>) {
     if engine.fake.is_some() && engine.family != FAKE_FAMILY {
         errors.push(format!(
             "engines[{index}] sets fake, which only the {FAKE_FAMILY} family takes"
@@ -356,10 +352,7 @@ pub(crate) fn collect_engine_family_errors(
     }
 }
 
-pub(crate) fn collect_shared_kv_cache_dir_errors(
-    engines: &[EngineConfig],
-    errors: &mut Vec<String>,
-) {
+pub fn collect_shared_kv_cache_dir_errors(engines: &[EngineConfig], errors: &mut Vec<String>) {
     let xdg = std::env::var("XDG_CACHE_HOME").ok();
     let home = std::env::var("HOME").ok();
     let default_root = crate::family::kv_disk::default_dir(xdg.as_deref(), home.as_deref());
@@ -393,7 +386,7 @@ pub(crate) fn collect_shared_kv_cache_dir_errors(
     }
 }
 
-pub(crate) fn flint_is_gguf_checkpoint(model_dir: &Path) -> bool {
+pub fn flint_is_gguf_checkpoint(model_dir: &Path) -> bool {
     if crate::family::gguf_select::is_gguf_file(model_dir) {
         return true;
     }
@@ -412,22 +405,19 @@ pub(crate) fn flint_is_gguf_checkpoint(model_dir: &Path) -> bool {
 /// key, because they mark a boundary nothing restores. The two modes are the tiered experts and the
 /// P2P store (Q36_P2P_PREFIX=1). PrefixMemory stays Disabled for them, so the worker would split
 /// the prefill and save a tip it can never reuse.
-pub(crate) fn default_prefix_reuse(engine: &EngineConfig) -> bool {
+pub fn default_prefix_reuse(engine: &EngineConfig) -> bool {
     default_prefix_reuse_with(engine, std::env::var_os("Q36_P2P_PREFIX").as_deref())
 }
 
 /// The pure core of the default, the P2P env passed in so tests pin the
 /// table without mutating the process environment.
-pub(crate) fn default_prefix_reuse_with(
-    engine: &EngineConfig,
-    p2p_env: Option<&std::ffi::OsStr>,
-) -> bool {
+pub fn default_prefix_reuse_with(engine: &EngineConfig, p2p_env: Option<&std::ffi::OsStr>) -> bool {
     default_prefix_reuse_reason(engine, p2p_env).0
 }
 
 /// The default and the reason for it, in one place: the decision, the startup note and the
 /// `GET /v1/system` reason all read this, so they cannot disagree.
-pub(crate) fn default_prefix_reuse_reason(
+pub fn default_prefix_reuse_reason(
     engine: &EngineConfig,
     p2p_env: Option<&std::ffi::OsStr>,
 ) -> (bool, String) {
@@ -517,7 +507,7 @@ pub(crate) fn default_prefix_reuse_reason(
 }
 
 /// The Mac decision for a Qwen3.6 entry that sets no `prefix_reuse`, with its reason.
-pub(crate) fn auto_mlx_prefix_reuse(engine: &EngineConfig) -> (bool, String) {
+pub fn auto_mlx_prefix_reuse(engine: &EngineConfig) -> (bool, String) {
     crate::family::qwen::qwen36::factory::mlx_auto_prefix_reuse(
         &engine.family,
         &engine.model_dir,

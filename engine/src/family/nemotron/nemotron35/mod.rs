@@ -9,7 +9,7 @@ pub mod exec;
     reason = "Nemotron executor wiring is scoped separately from this adapter packet"
 )]
 pub(crate) mod executor;
-pub(crate) mod factory;
+pub mod factory;
 pub mod forward;
 pub mod index;
 mod keys;

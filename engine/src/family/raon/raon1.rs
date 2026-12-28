@@ -583,7 +583,7 @@ pub(crate) mod cuda;
 ))]
 pub(crate) mod recipe;
 pub mod reference;
-pub(crate) mod serve;
+pub mod serve;
 
 #[cfg(all(test, feature = "native-cuda"))]
 mod cuda_tests;

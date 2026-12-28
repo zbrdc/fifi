@@ -16,7 +16,7 @@ use crate::{
 pub(crate) const FAMILY: &str = "minicpm5";
 
 #[cfg(not(feature = "native-cuda"))]
-pub(crate) fn start_minicpm5_engine(
+pub fn start_minicpm5_engine(
     model_path: &Path,
     context_limit: Option<u32>,
     bundle: TokenizerBundle,
@@ -38,7 +38,7 @@ pub(crate) fn start_minicpm5_engine(
 }
 
 #[cfg(feature = "native-cuda")]
-pub(crate) use device::start_minicpm5_engine;
+pub use device::start_minicpm5_engine;
 
 #[cfg(feature = "native-cuda")]
 mod device {
@@ -67,7 +67,7 @@ mod device {
 
     /// Starts the engine thread for the GGUF at `model_path` (the file, or a directory with one
     /// MiniCPM5 GGUF) through `super::super::cuda::start_minicpm5` over shared `CardDevice` / `LoopStep`.
-    pub(crate) fn start_minicpm5_engine(
+    pub fn start_minicpm5_engine(
         model_path: &Path,
         context_limit: Option<u32>,
         bundle: TokenizerBundle,

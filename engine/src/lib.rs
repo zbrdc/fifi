@@ -1,12 +1,3 @@
-#![cfg_attr(
-    not(feature = "server"),
-    allow(
-        dead_code,
-        unused_imports,
-        reason = "library-only builds omit pub mod server, leaving server-facing pub(crate) helpers unused until the public library facade lands"
-    )
-)]
-
 pub mod capability;
 pub mod cats;
 mod checkpoint_json;

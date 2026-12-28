@@ -85,7 +85,7 @@ pub(crate) fn raon_metal_active() -> bool {
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 )))]
-pub(crate) fn start_raon1_engine(
+pub fn start_raon1_engine(
     model_path: &Path,
     context_limit: Option<u32>,
     bundle: TokenizerBundle,
@@ -107,7 +107,7 @@ pub(crate) fn start_raon1_engine(
 }
 
 #[cfg(feature = "native-cuda")]
-pub(crate) use device::start_raon1_engine;
+pub use device::start_raon1_engine;
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) use device::{RaonStep, start_raon1_pooled_engine};
 #[cfg(all(
@@ -116,7 +116,7 @@ pub(crate) use device::{RaonStep, start_raon1_pooled_engine};
     target_os = "macos",
     target_arch = "aarch64"
 ))]
-pub(crate) use metal_device::start_raon1_engine;
+pub use metal_device::start_raon1_engine;
 
 #[cfg(all(
     not(feature = "native-cuda"),
@@ -143,7 +143,7 @@ mod metal_device {
     const DEFAULT_METAL_CONTEXT: u32 = 8_192;
     const MAX_METAL_CONTEXT: u32 = 262_144;
 
-    pub(crate) fn start_raon1_engine(
+    pub fn start_raon1_engine(
         model_path: &Path,
         context_limit: Option<u32>,
         bundle: TokenizerBundle,
@@ -696,7 +696,7 @@ mod device {
         )
     }
 
-    pub(crate) fn start_raon1_engine(
+    pub fn start_raon1_engine(
         model_path: &Path,
         context_limit: Option<u32>,
         bundle: TokenizerBundle,

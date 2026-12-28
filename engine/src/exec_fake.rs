@@ -234,11 +234,13 @@ impl FakeExecutor {
     }
 
     /// Attaches a host byte buffer so cassette switch route tests run through the worker thread.
+    #[cfg(feature = "server")]
     pub(crate) fn with_cassette_buffer(&mut self, buf: Arc<Mutex<Vec<u8>>>) {
         self.cassette_mem = Some(buf);
     }
 
     /// Attaches an accounting publication point the engine worker owns.
+    #[cfg(feature = "server")]
     pub(crate) fn with_accounting_slot(
         &mut self,
         slot: crate::family::mem::accounting_report::AccountingSlot,
@@ -246,6 +248,7 @@ impl FakeExecutor {
         self.accounting = Some(slot);
     }
 
+    #[cfg(feature = "server")]
     pub(crate) fn with_mlx_plan(&mut self, plan: crate::family::mlx_report::MlxExecutionPlan) {
         self.mlx_plan = Some(plan);
     }

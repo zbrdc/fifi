@@ -26,6 +26,7 @@ pub(crate) enum Backend {
     Checkpoint(PathBuf),
 }
 
+#[cfg(any(feature = "server", test))]
 pub(crate) fn weight_format(model: &Path) -> &'static str {
     match select_backend(model) {
         Ok(Backend::Checkpoint(_)) => "safetensors",

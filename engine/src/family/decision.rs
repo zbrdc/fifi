@@ -18,9 +18,9 @@ pub(crate) struct DecisionRequest {
 
 /// The rendered JSON reply and token count returned by a decision executor.
 #[derive(Clone, Debug)]
-pub(crate) struct DecisionOutput {
-    pub(crate) body: Value,
-    pub(crate) input_tokens: u32,
+pub struct DecisionOutput {
+    pub body: Value,
+    pub input_tokens: u32,
 }
 
 /// Backend contract wrapped by `executor::DecisionAdapter` for `POST /v1/decision`.

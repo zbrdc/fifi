@@ -52,6 +52,7 @@ macro_rules! switch_table {
             /// Whether the path is on: the environment value when it is a recognized boolean
             /// word, else the default. A row that defaults to `auto` is on only under an
             /// explicit enable word.
+            #[allow(dead_code, reason = "a table may be queried by server or tests alone")]
             $vis fn on(self) -> bool {
                 self.value() == Some(true)
             }
@@ -59,6 +60,7 @@ macro_rules! switch_table {
             /// The row's value, read once per process: `Some` under a recognized boolean word;
             /// `None` when the default is `auto` and the name is unset, holds `auto` or another
             /// value: the code that runs the path then decides.
+            #[allow(dead_code, reason = "a table may be queried by server or tests alone")]
             $vis fn value(self) -> Option<bool> {
                 static VALUES: std::sync::OnceLock<Vec<Option<bool>>> = std::sync::OnceLock::new();
                 VALUES.get_or_init(|| {

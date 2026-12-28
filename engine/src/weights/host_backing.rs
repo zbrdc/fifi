@@ -3,7 +3,7 @@
 //! Coordinates stable logical weight-region identity, transactional host admission, concurrent
 //! lock-free reads into upload staging rings, independent region prefetching, and pressure-aware
 //! reclamation. The coordination goes through existing engine authorities ([`MappedFile`],
-//! [`HostFacts`], and [`LocalGuard`]) without introducing a separate cache manager, allocator,
+//! `HostFacts`, and `LocalGuard`) without introducing a separate cache manager, allocator,
 //! or daemon.
 //!
 //! Physical backing classes stay explicitly distinct:
@@ -439,7 +439,7 @@ impl<'a> BackingReaderGuard<'a> {
 
     /// Re-checks every shard's open inode length and modification time.
     #[cfg(test)]
-    pub(crate) fn verify_unchanged(&self) -> Result<(), MapError> {
+    pub fn verify_unchanged(&self) -> Result<(), MapError> {
         self.backing.verify_unchanged()
     }
 }
@@ -615,9 +615,9 @@ impl Drop for StreamingPteReaperGuard {
 ///
 /// Multiple workers or loader threads can share the underlying read-only `MAP_SHARED` inode pages
 /// concurrently with zero extra copies and zero writeback. For a reclaim under pressure,
-/// [`Self::reclaim_under_pressure`] signals fast exit to any staging loop and drains all active
+/// `Self::reclaim_under_pressure` signals fast exit to any staging loop and drains all active
 /// readers via `reclaim_lock`. The method also marks the handle reclaimed and releases mapped PTEs
-/// + clean OS page cache via [`MappedFile::unmap`] and [`MappedFile::drop_cache`].
+/// + clean OS page cache via `MappedFile::unmap` and `MappedFile::drop_cache`.
 #[derive(Debug)]
 pub struct SharedHostWeightBacking {
     logical_id: LogicalBackingId,
@@ -635,7 +635,7 @@ pub struct SharedHostWeightBacking {
 
 impl SharedHostWeightBacking {
     /// Opens read-only shared immutable host-weight backing for local checkpoint `shards`
-    /// after checking `storage_guard::LocalGuard` and transactional [`HostFacts`] admission.
+    /// after checking `storage_guard::LocalGuard` and transactional `HostFacts` admission.
     ///
     /// Returns `Ok(Ok(Arc<Self>))` for an admitted backing and `Ok(Err(reason))` for a clean
     /// policy/headroom fallback to cold loading. The call returns `Err` only for an unexpected
@@ -979,7 +979,7 @@ impl SharedHostWeightBacking {
     }
 
     /// Re-checks every mapped shard's inode length and modification time.
-    pub(crate) fn verify_unchanged(&self) -> Result<(), MapError> {
+    pub fn verify_unchanged(&self) -> Result<(), MapError> {
         for shard in &self.shards {
             shard.check_unchanged()?;
         }

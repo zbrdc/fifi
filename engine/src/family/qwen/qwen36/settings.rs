@@ -163,7 +163,7 @@ pub(crate) fn open_with_fewer_sessions<T>(
 /// The `qwen36` object of an engine entry. Every member is optional.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Q36Options {
+pub struct Q36Options {
     /// Optional content pin for the selected CUDA GGUF file: exactly 64 hex digits.
     pub(crate) gguf_sha256: Option<String>,
     /// The MLX allocator cache limit in bytes. Fallback: `Q36_CACHE_LIMIT`. There is no default.
@@ -468,7 +468,7 @@ fn speculation_of(options: &Q36Options, backend: Backend) -> Result<SpecConfig, 
 /// would read the new bytes without any fault).
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct TieredOptions {
+pub struct TieredOptions {
     /// An exact count of resident experts or "auto" for the largest count that fits.
     pub(crate) slots: Option<SlotRequest>,
     /// CPU worker threads, from 1 to 8. The default is 6.
@@ -716,7 +716,7 @@ pub(crate) fn chunked_prefill_allowed(act: Dtype) -> bool {
 
 /// The checked settings of one Q36 engine.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Q36Settings {
+pub struct Q36Settings {
     /// The selected descriptor, shared by admission and executor loading.
     pub(crate) spec: FamilySpec,
     /// The checkpoint directory with the safetensors shards and `config.json`.

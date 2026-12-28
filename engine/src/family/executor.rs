@@ -46,11 +46,11 @@ impl Default for BatchPolicy {
 pub(crate) const IDLE_PIECES_PER_TICK: usize = 8;
 
 /// Engine handle, tokenizer bundle, and admitted context limit returned by a family factory.
-pub(crate) struct StartedEngine {
+pub struct StartedEngine {
     /// The engine thread. The caller stops it with `Engine::shutdown`.
-    pub(crate) engine: Engine,
-    pub(crate) bundle: TokenizerBundle,
-    pub(crate) context_limit: u32,
+    pub engine: Engine,
+    pub bundle: TokenizerBundle,
+    pub context_limit: u32,
 }
 
 /// How long a batch engine sits with no request before it keeps one session. A chat user pauses

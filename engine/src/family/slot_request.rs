@@ -5,7 +5,7 @@ use serde::Deserialize;
 /// How many bank slots per layer the banked load holds: an exact operator count, or `Fit` for
 /// the largest count the admission arithmetic admits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SlotRequest {
+pub enum SlotRequest {
     Fit,
     Exactly(usize),
 }

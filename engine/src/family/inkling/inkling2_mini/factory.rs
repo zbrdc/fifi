@@ -31,10 +31,7 @@ pub(crate) fn check_backend() -> Result<(), EngError> {
     check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref())
 }
 
-pub(crate) fn check_backend_for_entry(
-    model_dir: &Path,
-    context: Option<u32>,
-) -> Result<(), EngError> {
+pub fn check_backend_for_entry(model_dir: &Path, context: Option<u32>) -> Result<(), EngError> {
     let selection = super::metal_serve::inkling2_mini_metal_selection(model_dir, context)?;
     if selection.use_metal() {
         return super::metal_serve::check_inkling2_mini_metal_backend();
@@ -77,17 +74,14 @@ pub(crate) fn load_tokenizer(dir: &Path) -> Result<TokenizerBundle, EngError> {
     crate::family::chat_protocols::load_inkling_tokenizer(dir, crate::family::INKLING_MINI_PROTOCOL)
 }
 
-pub(crate) fn prefix_reuse_metal_enabled(
+pub fn prefix_reuse_metal_enabled(
     model_dir: &Path,
     context: Option<u32>,
 ) -> Result<bool, EngError> {
     super::metal_serve::inkling2_mini_metal_prefix_reuse_allowed(model_dir, context)
 }
 
-pub(crate) fn prefix_reuse_allowed(
-    model_dir: &Path,
-    context: Option<u32>,
-) -> Result<bool, EngError> {
+pub fn prefix_reuse_allowed(model_dir: &Path, context: Option<u32>) -> Result<bool, EngError> {
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     if uses_mlx_backend(model_dir, context) {
         return Ok(true);
@@ -95,7 +89,7 @@ pub(crate) fn prefix_reuse_allowed(
     prefix_reuse_metal_enabled(model_dir, context)
 }
 
-pub(crate) fn start_engine(
+pub fn start_engine(
     model_dir: &Path,
     tokenizer_dir: &Path,
     context: Option<u32>,

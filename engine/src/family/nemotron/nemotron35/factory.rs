@@ -29,8 +29,8 @@ pub(crate) const FAMILY: &str = "nemotron35";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NemotronOptions {
-    pub(crate) backend: String,
+pub struct NemotronOptions {
+    pub backend: String,
     context_limit: u32,
     /// Omitted means the host cache is fitted to the measured budget at load.
     #[serde(default)]
@@ -40,12 +40,12 @@ pub(crate) struct NemotronOptions {
     /// share one exact pass (Mamba and attention per row, routed MoE batched), with larger
     /// windows chunked at eight rows; hybrid stacks fall back to sequential rows.
     #[serde(default)]
-    pub(crate) max_seqs: Option<u32>,
+    pub max_seqs: Option<u32>,
 }
 
 impl NemotronOptions {
     /// The explicit entry count, or None when the fit is selected by omission.
-    pub(crate) fn cache_entries(&self) -> Option<usize> {
+    pub fn cache_entries(&self) -> Option<usize> {
         self.cache_entries
     }
 
@@ -95,7 +95,7 @@ enum StackAdmission {
     Cuda(admission::cuda::CudaAdmission),
 }
 
-pub(crate) fn start_engine(
+pub fn start_engine(
     model_dir: &Path,
     tokenizer_dir: &Path,
     options: Option<&NemotronOptions>,

@@ -7,7 +7,7 @@
 
 #[cfg(test)]
 mod metal_selection_tests;
-pub(crate) mod serve;
+pub mod serve;
 
 use crate::EngError;
 use crate::family::step::metal_profile::{

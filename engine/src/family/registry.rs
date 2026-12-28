@@ -25,7 +25,7 @@ const INKLING_MINI_MODEL_TYPES: &[&str] = &[inkling2_mini::MODEL_TYPE];
 /// Where a family stores its on-disk prefix cache options in `EngineConfig` and which
 /// subdirectory name it uses under the default cache root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KvCacheSlot {
+pub enum KvCacheSlot {
     /// Family does not accept on-disk prefix cache options.
     None,
     /// Uses `EngineConfig::kv_cache` with the named default cache subdirectory.
@@ -38,7 +38,7 @@ pub(crate) enum KvCacheSlot {
 
 /// Declarative preflight route selected by `capability::preflight::evaluate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PreflightKind {
+pub enum PreflightKind {
     Shallow,
     SenseNova,
     SenseNovaDecision,
@@ -55,43 +55,36 @@ pub(crate) enum PreflightKind {
 /// Declarative per-family registration metadata shared by config validation, runtime
 /// launch detection, engine-starter policy, and preflight dispatch.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FamilyMeta {
-    pub(crate) name: &'static str,
-    pub(crate) preflight: PreflightKind,
+pub struct FamilyMeta {
+    pub name: &'static str,
+    pub preflight: PreflightKind,
     /// Builds a Metal-resident executor on a `native-mlx` build (auto-budget one-model rule).
-    #[cfg_attr(
-        not(any(
-            test,
-            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-        )),
-        allow(dead_code)
-    )]
-    pub(crate) metal_resident_on_mlx: bool,
+    pub metal_resident_on_mlx: bool,
     /// Weights live for the process lifetime (one-engine-per-process guard).
-    pub(crate) holds_memory_until_restart: bool,
+    pub holds_memory_until_restart: bool,
     /// GGUF `general.architecture` that identifies this family with no `config.json`.
-    pub(crate) gguf_architecture: Option<&'static str>,
+    pub gguf_architecture: Option<&'static str>,
     /// `config.json` `model_type` values for auto-detection (`Some(&[])` for the `qwen` alias).
-    pub(crate) model_types: Option<&'static [&'static str]>,
+    pub model_types: Option<&'static [&'static str]>,
     /// Whether `config.rs` accepts `context_limit` in a config file entry.
-    pub(crate) accepts_context_limit: bool,
+    pub accepts_context_limit: bool,
     /// Whether `serve --model` / `POST /v1/engines` accepts an explicit `context_limit`. Note:
     /// intentionally preserves the existing divergence from `accepts_context_limit`
     /// (`qwen3_6_35b_a3b` / `qwen3_8_27b_dense` runtime-only, `fake` / `inkling2_mini` /
     /// `mellum2_1` config-only).
-    pub(crate) runtime_context_limit: bool,
+    pub runtime_context_limit: bool,
     /// `kv_dtype` values accepted by `serve --model` / `POST /v1/engines`.
-    pub(crate) runtime_kv_dtypes: &'static [&'static str],
+    pub runtime_kv_dtypes: &'static [&'static str],
     /// Whether `serve --model` / `POST /v1/engines` exposes this family in `GET /v1/system`.
-    pub(crate) runtime_launchable: bool,
+    pub runtime_launchable: bool,
     /// Whether `GET /v1/system` reports route trace support for this family.
-    pub(crate) supports_route_trace: bool,
+    pub supports_route_trace: bool,
     /// On-disk prefix cache configuration slot and default cache subdirectory.
-    pub(crate) kv_cache_slot: KvCacheSlot,
+    pub kv_cache_slot: KvCacheSlot,
 }
 
 /// Authoritative registration metadata for all 17 families recognized by this build.
-pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
+pub const FAMILY_METADATA: &[FamilyMeta] = &[
     FamilyMeta {
         // `server::fake` owns this name. The literal keeps the family tree free of a reference
         // into the server; the starter linkage test fails if the two names ever differ.
@@ -373,14 +366,13 @@ pub(crate) fn gguf_architecture_families() -> impl Iterator<Item = (&'static str
         .filter_map(|entry| entry.gguf_architecture.map(|arch| (arch, entry.name)))
 }
 
-pub(crate) fn detectable_families() -> impl Iterator<Item = (&'static str, &'static [&'static str])>
-{
+pub fn detectable_families() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     FAMILY_METADATA
         .iter()
         .filter_map(|entry| entry.model_types.map(|types| (entry.name, types)))
 }
 
-pub(crate) fn is_detectable_family(family: &str) -> bool {
+pub fn is_detectable_family(family: &str) -> bool {
     find(family).is_some_and(|entry| entry.model_types.is_some())
 }
 
@@ -392,35 +384,35 @@ pub(crate) fn metal_resident_on_mlx(family: &str) -> bool {
     find(family).is_some_and(|entry| entry.metal_resident_on_mlx)
 }
 
-pub(crate) fn holds_memory_until_restart(family: &str) -> bool {
+pub fn holds_memory_until_restart(family: &str) -> bool {
     find(family).is_some_and(|entry| entry.holds_memory_until_restart)
 }
 
-pub(crate) fn accepts_context_limit(family: &str) -> bool {
+pub fn accepts_context_limit(family: &str) -> bool {
     find(family).is_some_and(|entry| entry.accepts_context_limit)
 }
 
-pub(crate) fn supports_runtime_context_limit(family: &str) -> bool {
+pub fn supports_runtime_context_limit(family: &str) -> bool {
     find(family).is_some_and(|entry| entry.runtime_context_limit)
 }
 
-pub(crate) fn supported_runtime_kv_dtypes(family: &str) -> &'static [&'static str] {
+pub fn supported_runtime_kv_dtypes(family: &str) -> &'static [&'static str] {
     find(family).map_or(EMPTY_SLICE, |entry| entry.runtime_kv_dtypes)
 }
 
-pub(crate) fn supports_route_trace(family: &str) -> bool {
+pub fn supports_route_trace(family: &str) -> bool {
     find(family).is_some_and(|entry| entry.supports_route_trace)
 }
 
-pub(crate) fn kv_cache_slot(family: &str) -> KvCacheSlot {
+pub fn kv_cache_slot(family: &str) -> KvCacheSlot {
     find(family).map_or(KvCacheSlot::None, |entry| entry.kv_cache_slot)
 }
 
-pub(crate) fn preflight_kind(family: &str) -> PreflightKind {
+pub fn preflight_kind(family: &str) -> PreflightKind {
     find(family).map_or(PreflightKind::Shallow, |entry| entry.preflight)
 }
 
-pub(crate) fn runtime_launch_families() -> Vec<(&'static str, bool, &'static [&'static str])> {
+pub fn runtime_launch_families() -> Vec<(&'static str, bool, &'static [&'static str])> {
     FAMILY_METADATA
         .iter()
         .filter(|entry| entry.runtime_launchable)

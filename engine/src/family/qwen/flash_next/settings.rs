@@ -21,7 +21,7 @@ pub(crate) const MAX_PREFILL_CHUNK: u32 = 2048;
 /// The `flash_next` object of an engine entry. Every member is optional.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct FlashOptions {
+pub struct FlashOptions {
     /// The artifact manifest (`download-manifest.json`) that names the tokenizer files.
     /// Fallbacks: `FLASH_NEXT_ARTIFACT_MANIFEST`, then `download-manifest.json` in the model
     /// directory (or the tokenizer directory).
@@ -94,7 +94,7 @@ impl FlashOptions {
 /// The K/V storage formats a `kv_format` value names.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum KvFormatName {
+pub enum KvFormatName {
     F16,
     Int8,
 }
@@ -211,7 +211,7 @@ const MAX_CUDA_SLOTS: u32 = 512;
 
 /// The environment fallbacks, read by the caller so that this file stays pure.
 #[derive(Debug, Default)]
-pub(crate) struct FlashEnv {
+pub struct FlashEnv {
     /// `FLASH_NEXT_ARTIFACT_MANIFEST`.
     pub(crate) manifest: Option<String>,
     /// `FLASH_NEXT_CACHE_LIMIT`, a byte count.
@@ -268,7 +268,7 @@ pub(super) fn gguf_serve_text(raw: Option<&str>) -> Result<bool, EngError> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FlashSettings {
+pub struct FlashSettings {
     /// The artifact directory with the safetensors shards and `config.json`.
     pub(crate) artifact: PathBuf,
     /// The directory with `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, and

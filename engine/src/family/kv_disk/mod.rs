@@ -32,7 +32,8 @@ mod rows;
 mod slab;
 mod tier;
 
-pub(crate) use config::{KV_CACHE_DEFAULT_ON, KvCacheOptions, KvCacheSettings};
+pub(crate) use config::KV_CACHE_DEFAULT_ON;
+pub use config::{KvCacheOptions, KvCacheSettings};
 #[cfg(test)]
 pub(crate) use host_store::AsyncPromoteStart;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]

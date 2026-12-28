@@ -22,6 +22,7 @@ use crate::family::engine_announce::bounded_context;
 use crate::family::host_shape::HostShape;
 use crate::family::kv_format::{KvFormat, KvPlanePair, KvRowShape};
 use crate::family::mem::moe_evict::{HARD_MAX_EVICT_PCT, MoeEvictConfig};
+#[cfg(any(feature = "server", test))]
 use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::mem::{DEVICE, hybrid_kv};
 use crate::family::minicpm::minicpm5::{self, MiniCPM5Spec};
@@ -109,49 +110,48 @@ const Q36_MAX_CONTEXT_FLOOR: u32 = INITIAL_CELLS as u32;
 
 /// Discrete or unified memory domain of a worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PhysicalBackendDomain {
+pub enum PhysicalBackendDomain {
     DiscreteGpu,
     UnifiedMemory,
 }
 
 /// Target physical budget passed to loader-converged pre-spawn demand planning.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PhysicalAdmissionBudget {
-    pub(crate) free_device_bytes: Option<u64>,
-    pub(crate) outstanding_device_reservations_bytes: u64,
-    pub(crate) host_available_bytes: Option<u64>,
-    pub(crate) topology: PlacementTopology,
+pub struct PhysicalAdmissionBudget {
+    pub free_device_bytes: Option<u64>,
+    pub outstanding_device_reservations_bytes: u64,
+    pub host_available_bytes: Option<u64>,
+    pub topology: PlacementTopology,
 }
 
 /// Structured runtime memory demand breakdown for pre-spawn admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RuntimeMemoryDemand {
-    #[allow(dead_code, reason = "diagnostic family label attached to demand plans")]
-    pub(crate) family: String,
-    pub(crate) referenced_files: Vec<PathBuf>,
-    pub(crate) unique_file_bytes: u64,
-    pub(crate) deduplicated_links: usize,
+pub struct RuntimeMemoryDemand {
+    pub family: String,
+    pub referenced_files: Vec<PathBuf>,
+    pub unique_file_bytes: u64,
+    pub deduplicated_links: usize,
     /// Model trunk, attention, norm, output, and device-resident routed experts.
-    pub(crate) weights_device_bytes: u64,
+    pub weights_device_bytes: u64,
     /// Upload repack/widening (Q8_0, small half->F32 vectors, MLA factors, conv taps, alignment).
-    pub(crate) expansion_and_repack_bytes: u64,
+    pub expansion_and_repack_bytes: u64,
     /// Inference state: global/SWA KV caches, DeltaNet/Mamba/RDA recurrent state, QSA indexer state.
-    pub(crate) inference_state_bytes: u64,
+    pub inference_state_bytes: u64,
     /// Execution workspace and temporary allocation/upload peak buffers.
-    pub(crate) workspace_and_peak_bytes: u64,
+    pub workspace_and_peak_bytes: u64,
     /// Device-side persistent runtime allocations and staging buffers.
-    pub(crate) persistent_and_staging_bytes: u64,
+    pub persistent_and_staging_bytes: u64,
     /// Host RAM / pinned DMA staging (`HostLedger`) and host-spilled experts/embeddings.
-    pub(crate) host_pinned_and_staging_bytes: u64,
+    pub host_pinned_and_staging_bytes: u64,
     /// Host-resident persistent backing retained post-load (`HostRam` experts / embeddings).
-    pub(crate) host_persistent_bytes: u64,
+    pub host_persistent_bytes: u64,
     /// Canonical reserve from `family::mem::DEVICE`.
-    pub(crate) headroom_bytes: u64,
+    pub headroom_bytes: u64,
 }
 
 impl RuntimeMemoryDemand {
     /// Total runtime device memory required for clean startup and admitted execution.
-    pub(crate) fn total_device_bytes(&self) -> u64 {
+    pub fn total_device_bytes(&self) -> u64 {
         self.weights_device_bytes
             .saturating_add(self.expansion_and_repack_bytes)
             .saturating_add(self.inference_state_bytes)
@@ -161,7 +161,7 @@ impl RuntimeMemoryDemand {
     }
 
     /// Total host RAM demand (pinned staging + host-spilled weights/state) during worker startup.
-    pub(crate) fn total_host_bytes(&self) -> u64 {
+    pub fn total_host_bytes(&self) -> u64 {
         self.host_pinned_and_staging_bytes
             .max(self.host_persistent_bytes)
     }
@@ -185,17 +185,18 @@ impl RuntimeMemoryDemand {
     }
 
     /// Ceiling MiB requirement used against measured physical free VRAM.
-    pub(crate) fn required_mib(&self) -> u64 {
+    pub fn required_mib(&self) -> u64 {
         self.total_device_bytes().div_ceil(MIB)
     }
 
     /// Ceiling MiB requirement for host RAM (`HostRam` / `HostLedger`).
-    pub(crate) fn required_host_mib(&self) -> u64 {
+    pub fn required_host_mib(&self) -> u64 {
         self.total_host_bytes().div_ceil(MIB)
     }
 
     /// Maps device resource components into canonical [`PhysicalMemoryDomain`] /
     /// [`ResourceCategory`] tuples (non-zero entries only).
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn device_ledger_requests(
         &self,
     ) -> Vec<(crate::family::mem::resource_ledger::ResourceCategory, u64)> {
@@ -226,6 +227,7 @@ impl RuntimeMemoryDemand {
     /// The margin is the parent's own: it is not a commitment to anyone. Thus it is neither a
     /// finalized requirement nor an outstanding commitment. A later reconciliation may reclaim it
     /// after an authoritative report establishes the category's state.
+    #[cfg(feature = "server")]
     pub(crate) fn device_finalized_requirements(
         &self,
     ) -> Vec<(crate::family::mem::resource_ledger::ResourceCategory, u64)> {
@@ -251,14 +253,14 @@ impl RuntimeMemoryDemand {
     }
 
     /// Splits host RAM demand into `(persistent_expert_bytes, transient_staging_bytes)`.
-    pub(crate) fn split_host_bytes(&self) -> (u64, u64) {
+    pub fn split_host_bytes(&self) -> (u64, u64) {
         let persistent = self.host_persistent_bytes;
         let transient = self.total_host_bytes().saturating_sub(persistent);
         (persistent, transient)
     }
 
     /// Formats component byte breakdown for admission diagnostics and HTTP 409 bodies.
-    pub(crate) fn describe_breakdown(&self) -> String {
+    pub fn describe_breakdown(&self) -> String {
         let mib = |bytes: u64| bytes.div_ceil(MIB);
         format!(
             "files={} ({} MiB unique, {} deduplicated link(s)), device weights {} MiB, expansion/repack {} MiB, kv/recurrent/qsa state {} MiB, workspace/peak {} MiB, staging/persistent {} MiB, host pinned/spilled {} MiB, headroom {} MiB",
@@ -328,7 +330,7 @@ fn read_bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, EngError> {
 
 /// Resolves the exact deduplicated physical checkpoint files referenced by an engine's
 /// loader without initializing a GPU context.
-pub(crate) fn resolved_checkpoint_files(engine: &EngineConfig) -> Result<Vec<PathBuf>, String> {
+pub fn resolved_checkpoint_files(engine: &EngineConfig) -> Result<Vec<PathBuf>, String> {
     if engine.family == FAKE_FAMILY {
         return Ok(Vec::new());
     }
@@ -336,7 +338,7 @@ pub(crate) fn resolved_checkpoint_files(engine: &EngineConfig) -> Result<Vec<Pat
 }
 
 /// Refuses explicit multi-device CUDA plans at callers that can fund only a scalar device pool.
-pub(crate) fn check_scalar_worker_device_set(engine: &EngineConfig) -> Result<(), String> {
+pub fn check_scalar_worker_device_set(engine: &EngineConfig) -> Result<(), String> {
     if matches!(
         engine.family.as_str(),
         qwen36::factory::FAMILY | qwen36::factory::DENSE_FAMILY
@@ -355,13 +357,12 @@ pub(crate) fn check_scalar_worker_device_set(engine: &EngineConfig) -> Result<()
 
 /// Resolves checkpoint shards via the active family's loader rules and computes its
 /// runtime device memory demand before spawning a worker process.
-pub(crate) fn plan_runtime_memory_demand(
-    engine: &EngineConfig,
-) -> Result<RuntimeMemoryDemand, String> {
+pub fn plan_runtime_memory_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String> {
     plan_runtime_memory_demand_for_budget(engine, PhysicalAdmissionBudget::default())
 }
 
 /// The admission budget a supervisor builds from its ledger's physical headroom.
+#[cfg(any(feature = "server", test))]
 pub(crate) fn admission_budget_from_ledger(
     ledger: &ResourceLedger,
     backend: PhysicalBackendDomain,
@@ -387,7 +388,7 @@ pub(crate) fn admission_budget_from_ledger(
 }
 
 /// Converged loader-derived memory demand planning parameterized by the target device/host budget.
-pub(crate) fn plan_runtime_memory_demand_for_budget(
+pub fn plan_runtime_memory_demand_for_budget(
     engine: &EngineConfig,
     budget: PhysicalAdmissionBudget,
 ) -> Result<RuntimeMemoryDemand, String> {

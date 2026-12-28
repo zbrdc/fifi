@@ -6,7 +6,7 @@ use crate::tensor::Dtype;
 
 /// Target backend for a served engine entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Backend {
+pub enum Backend {
     Mlx,
     Cuda,
 }
@@ -28,7 +28,7 @@ pub(crate) fn backend_of_build() -> Backend {
 
 /// Decode activation and KV-scale dtype selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Activation {
+pub enum Activation {
     F32,
     Bf16,
 }
@@ -76,7 +76,7 @@ pub(crate) const Q8_BITS: u32 = 8;
 
 /// KV cache storage form reported by configuration, admission, and served identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KvDtype {
+pub enum KvDtype {
     /// F32 KV buffers.
     F32,
     /// Two-byte F16 `LoopStep` planes without scales.
