@@ -3,8 +3,9 @@
 //! Reads dense GQA transformer metadata from the GGUF header.
 //! Packs weights into [`VulkanWeights`] slabs and allocates [`Core`] and [`State`] through
 //! [`OnVulkan`].
-//! Runs [`walk::visits`] with [`DeviceWalk`] and [`Head`] in one [`VulkanFrame`] submission per
-//! chunk or token. [`VulkanTokenStepper`] adapts the runner to [`TokenStepper`].
+//! Runs [`walk::visits`] with [`DeviceWalk`] and [`Head`] through a batched [`VulkanFrame`],
+//! fitting up to 39 dense layers per discrete-GPU submission. [`VulkanTokenStepper`] adapts the
+//! runner to [`TokenStepper`].
 
 use std::path::Path;
 
@@ -305,27 +306,6 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn read_f32(
-    ctx: &VulkanContext,
-    buffer: &VulkanBuffer,
-    count: usize,
-) -> Result<Vec<f32>, EngError> {
-    let mut raw = vec![0u8; count * 4];
-    VulkanBuffer::download(ctx, buffer, 0, &mut raw)?;
-    Ok(raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect())
-}
-
-fn read_u32(ctx: &VulkanContext, buffer: &VulkanBuffer) -> Result<u32, EngError> {
-    let mut raw = [0u8; 4];
-    VulkanBuffer::download(ctx, buffer, 0, &mut raw)?;
-    Ok(u32::from_le_bytes(raw))
-}
-
 fn read_embed_row(
     file: &GgufWeights,
     ty: GgufType,
@@ -350,19 +330,22 @@ pub(crate) struct VulkanStepRunner {
     weights: VulkanWeights,
     core: Core<VulkanBuffer>,
     state: State<VulkanBuffer>,
+    embed_staging: VulkanBuffer,
+    logits_staging: VulkanBuffer,
     ffn_gate_up: VulkanBuffer,
     ffn_act: VulkanBuffer,
     ffn_act_q8: VulkanBuffer,
     attn_query: VulkanBuffer,
     attn_part: VulkanBuffer,
     inv_freq: VulkanBuffer,
-    pos_buf: VulkanBuffer,
-    kv_len_buf: VulkanBuffer,
-    attn_status: VulkanBuffer,
     ctx: VulkanContext,
     file: GgufWeights,
     embd_type: GgufType,
     embd_row_bytes: usize,
+    embed_raw: Vec<u8>,
+    embed_host: Vec<f32>,
+    embed_bytes: Vec<u8>,
+    logits_raw: Vec<u8>,
     layers: Vec<Layer>,
     attn_dims: attend::Dims,
     head_weight_name: &'static str,
@@ -487,6 +470,17 @@ impl VulkanStepRunner {
                 fixup: 4,
             },
         )?;
+        let embed_elems = chunk.checked_mul(spec.hidden).ok_or_else(|| {
+            EngError::Checkpoint(format!("{}: embed staging size overflows", spec.family))
+        })?;
+        let embed_bytes_len = embed_elems.checked_mul(4).ok_or_else(|| {
+            EngError::Checkpoint(format!("{}: embed staging bytes overflow", spec.family))
+        })?;
+        let logits_bytes_len = spec.vocab.checked_mul(4).ok_or_else(|| {
+            EngError::Checkpoint(format!("{}: logits staging bytes overflow", spec.family))
+        })?;
+        let embed_staging = VulkanBuffer::staging(&ctx, embed_bytes_len as u64)?;
+        let logits_staging = VulkanBuffer::staging_dst(&ctx, logits_bytes_len as u64)?;
         let ffn_gate_up = alloc.floats(ffn_gate_up_len)?;
         let ffn_act = alloc.floats(ffn_act_len)?;
         let ffn_act_q8 = alloc.bytes(4)?;
@@ -504,12 +498,6 @@ impl VulkanStepRunner {
         if !inv_freq_bytes.is_empty() {
             VulkanBuffer::upload(&ctx, &inv_freq, 0, &inv_freq_bytes)?;
         }
-        let pos_buf = VulkanBuffer::device_local(&ctx, 4)?;
-        let kv_len_buf = VulkanBuffer::device_local(&ctx, 4)?;
-        let attn_status = VulkanBuffer::device_local(&ctx, 4)?;
-        VulkanBuffer::upload(&ctx, &pos_buf, 0, &0i32.to_le_bytes())?;
-        VulkanBuffer::upload(&ctx, &kv_len_buf, 0, &1i32.to_le_bytes())?;
-        attn_status.zero(&frame)?;
 
         let position_encoding = PositionEncoding::rotary(
             spec.rot_dims,
@@ -549,19 +537,22 @@ impl VulkanStepRunner {
             weights,
             core,
             state,
+            embed_staging,
+            logits_staging,
             ffn_gate_up,
             ffn_act,
             ffn_act_q8,
             attn_query,
             attn_part,
             inv_freq,
-            pos_buf,
-            kv_len_buf,
-            attn_status,
             ctx,
             file,
             embd_type,
             embd_row_bytes,
+            embed_raw: vec![0u8; embd_row_bytes],
+            embed_host: vec![0.0f32; embed_elems],
+            embed_bytes: vec![0u8; embed_bytes_len],
+            logits_raw: vec![0u8; logits_bytes_len],
             layers,
             attn_dims,
             head_weight_name: spec.head_weight_name,
@@ -595,15 +586,57 @@ impl VulkanStepRunner {
         self.vocab
     }
 
-    /// Zeroes all KV planes and resets the attention status word.
-    pub(crate) fn reset(&mut self) -> Result<(), EngError> {
-        self.state.reset_on::<Vulkan>(&self.frame)?;
-        self.attn_status.zero(&self.frame)
+    /// Returns the configured maximum prompt chunk size in tokens.
+    pub(crate) fn max_chunk(&self) -> usize {
+        self.max_chunk
     }
 
-    fn upload_embeddings(&self, tokens: &[u32]) -> Result<(), EngError> {
-        let mut raw_buf = vec![0u8; self.embd_row_bytes];
-        let mut host = vec![0.0f32; tokens.len() * self.hidden];
+    /// Returns the queue submission count recorded on the runner frame.
+    #[cfg(test)]
+    pub(crate) fn submit_count(&self) -> u64 {
+        self.frame.submit_count()
+    }
+
+    /// Clears the queue submission counter on the runner frame.
+    #[cfg(test)]
+    pub(crate) fn reset_submit_count(&self) {
+        self.frame.reset_submit_count();
+    }
+
+    /// Returns the physical device type of the active Vulkan context.
+    #[cfg(test)]
+    pub(crate) fn device_type(&self) -> ash::vk::PhysicalDeviceType {
+        self.ctx.capabilities().device_type
+    }
+
+    /// Returns the dispatch batch limit configured on the runner frame.
+    #[cfg(test)]
+    pub(crate) fn max_dispatches_per_submit(&self) -> u32 {
+        self.frame.max_dispatches_per_submit()
+    }
+
+    /// Zeroes all KV planes on the runner frame.
+    pub(crate) fn reset(&mut self) -> Result<(), EngError> {
+        self.state.reset_on::<Vulkan>(&self.frame)
+    }
+
+    fn stage_embeddings(&mut self, tokens: &[u32]) -> Result<usize, EngError> {
+        self.frame.ensure_idle()?;
+        let elems = tokens
+            .len()
+            .checked_mul(self.hidden)
+            .ok_or_else(|| EngError::BadRequest("embedding element count overflows".to_owned()))?;
+        let byte_len = elems
+            .checked_mul(4)
+            .ok_or_else(|| EngError::BadRequest("embedding byte count overflows".to_owned()))?;
+        if byte_len > self.embed_bytes.len() {
+            return Err(EngError::BadRequest(format!(
+                "{}: embedding batch of {} tokens exceeds staging chunk {}",
+                self.family,
+                tokens.len(),
+                self.max_chunk
+            )));
+        }
         for (i, &tok) in tokens.iter().enumerate() {
             if tok as usize >= self.vocab {
                 return Err(EngError::BadRequest(format!(
@@ -611,29 +644,39 @@ impl VulkanStepRunner {
                     self.family, self.vocab
                 )));
             }
-            let dst = &mut host[i * self.hidden..(i + 1) * self.hidden];
+            let dst = &mut self.embed_host[i * self.hidden..(i + 1) * self.hidden];
             read_embed_row(
                 &self.file,
                 self.embd_type,
                 self.embd_row_bytes,
                 self.hidden,
                 tok,
-                &mut raw_buf,
+                &mut self.embed_raw,
                 dst,
             )?;
         }
-        VulkanBuffer::upload(&self.ctx, &self.core.resid[0], 0, &f32_bytes(&host))
+        for (dst, &val) in self.embed_bytes[..byte_len]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&self.embed_host[..elems])
+        {
+            *dst = val.to_le_bytes();
+        }
+        self.embed_staging.write(0, &self.embed_bytes[..byte_len])?;
+        Ok(byte_len)
     }
 
-    fn check_status(&self) -> Result<(), EngError> {
-        let status = read_u32(&self.ctx, &self.attn_status)?;
-        if status != 0 {
-            return Err(EngError::Backend {
-                operation: "vulkan step",
-                message: format!("{}: attention status fault 0x{status:x}", self.family),
-            });
-        }
-        Ok(())
+    fn record_embed_copy(&self, bytes: usize) -> Result<(), EngError> {
+        let src = VulkanRange::whole(&self.embed_staging)
+            .slice(0, bytes)
+            .ok_or_else(|| EngError::BadRequest("embed staging slice out of bounds".to_owned()))?;
+        let dst = VulkanRange::whole(&self.core.resid[0])
+            .slice(0, bytes)
+            .ok_or_else(|| {
+                EngError::BadRequest("residual upload slice out of bounds".to_owned())
+            })?;
+        self.frame.copy_range(src, dst)
     }
 
     /// Runs prompt tokens starting at `p0` through the trunk without the output head.
@@ -655,24 +698,19 @@ impl VulkanStepRunner {
             let piece = &tokens[offset..(offset + self.max_chunk).min(tokens.len())];
             let pos = p0 + offset;
             let n = piece.len();
-            if n == 1 {
-                VulkanBuffer::upload(&self.ctx, &self.pos_buf, 0, &(pos as i32).to_le_bytes())?;
-                VulkanBuffer::upload(
-                    &self.ctx,
-                    &self.kv_len_buf,
-                    0,
-                    &((pos + 1) as i32).to_le_bytes(),
-                )?;
-            }
-            self.upload_embeddings(piece)?;
+            let bytes = self.stage_embeddings(piece)?;
             self.frame.begin()?;
-            let walk_res = walk::visits(&mut DeviceWalk::<_, Vulkan>::new(self), n, pos, |_, _| {
-                Ok(())
-            });
-            let finish_res = self.frame.finish();
-            walk_res?;
-            finish_res?;
-            self.check_status()?;
+            let res = (|| -> Result<(), EngError> {
+                self.record_embed_copy(bytes)?;
+                walk::visits(&mut DeviceWalk::<_, Vulkan>::new(self), n, pos, |_, _| {
+                    Ok(())
+                })
+            })();
+            if let Err(err) = res {
+                self.frame.abort();
+                return Err(err);
+            }
+            self.frame.finish()?;
             offset += n;
         }
         Ok(())
@@ -686,23 +724,22 @@ impl VulkanStepRunner {
                 self.family, self.cache_rows
             )));
         }
-        VulkanBuffer::upload(&self.ctx, &self.pos_buf, 0, &(pos as i32).to_le_bytes())?;
-        VulkanBuffer::upload(
-            &self.ctx,
-            &self.kv_len_buf,
-            0,
-            &((pos + 1) as i32).to_le_bytes(),
-        )?;
-        self.upload_embeddings(&[token])?;
+        let bytes = self.stage_embeddings(&[token])?;
+        let logits_bytes = self.logits_raw.len();
         self.frame.begin()?;
         let res = (|| -> Result<(), EngError> {
+            self.record_embed_copy(bytes)?;
             walk::visits(&mut DeviceWalk::<_, Vulkan>::new(self), 1, pos, |_, _| {
                 Ok(())
             })?;
             let io = self.io(false);
             let cur = self.core.cur.get();
+            let hidden_bytes = self
+                .hidden
+                .checked_mul(4)
+                .ok_or_else(|| EngError::BadRequest("hidden byte size overflows".to_owned()))?;
             let x = VulkanRange::whole(&self.core.resid[cur])
-                .slice(0, self.hidden * 4)
+                .slice(0, hidden_bytes)
                 .ok_or_else(|| EngError::BadRequest("residual slice out of bounds".to_owned()))?;
             let head = Head {
                 norm: Some(io.raw("output_norm.weight")?),
@@ -712,13 +749,30 @@ impl VulkanStepRunner {
                 normed: self.core.normed_rows_for::<Vulkan>(),
                 logits: &self.core.logits,
             };
-            head.logits(&io, x)
+            head.logits(&io, x)?;
+            let logits_src = VulkanRange::whole(&self.core.logits)
+                .slice(0, logits_bytes)
+                .ok_or_else(|| EngError::BadRequest("logits slice out of bounds".to_owned()))?;
+            let logits_dst = VulkanRange::whole(&self.logits_staging)
+                .slice(0, logits_bytes)
+                .ok_or_else(|| {
+                    EngError::BadRequest("logits staging slice out of bounds".to_owned())
+                })?;
+            self.frame.copy_range(logits_src, logits_dst)
         })();
-        let finish_res = self.frame.finish();
-        res?;
-        finish_res?;
-        self.check_status()?;
-        let logits = read_f32(&self.ctx, &self.core.logits, self.vocab)?;
+        if let Err(err) = res {
+            self.frame.abort();
+            return Err(err);
+        }
+        self.frame.finish()?;
+        self.logits_staging.read(0, &mut self.logits_raw)?;
+        let logits: Vec<f32> = self
+            .logits_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
         if let Some((idx, &val)) = logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
             return Err(EngError::Backend {
                 operation: "vulkan decode logits",
@@ -769,7 +823,7 @@ impl Model<Vulkan> for VulkanStepRunner {
 
     fn attend(
         &self,
-        n: usize,
+        _n: usize,
         p0: usize,
     ) -> Result<(attend::Dims, AttendRows<'_, Vulkan>, At<'_, Vulkan>), EngError> {
         let rows = AttendRows {
@@ -783,15 +837,7 @@ impl Model<Vulkan> for VulkanStepRunner {
             out: &self.core.mix_out,
             q8: None,
         };
-        let at = if n > 1 {
-            At::Chunk { p0, sm_count: 1 }
-        } else {
-            At::Row {
-                pos: VulkanRange::whole(&self.pos_buf),
-                kv_len: VulkanRange::whole(&self.kv_len_buf),
-                status: VulkanRange::whole(&self.attn_status),
-            }
-        };
+        let at = At::Chunk { p0, sm_count: 1 };
         Ok((self.attn_dims, rows, at))
     }
 
@@ -851,6 +897,10 @@ impl TokenStepper for VulkanTokenStepper {
         self.runner.feed_tokens(tokens, self.fed)?;
         self.fed += tokens.len();
         Ok(())
+    }
+
+    fn stepper_prefill_piece(&self) -> Option<usize> {
+        Some(self.runner.max_chunk())
     }
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
@@ -977,6 +1027,7 @@ mod tests {
             runner.weight_bytes(),
         );
 
+        runner.reset_submit_count();
         let t_prefill = Instant::now();
         let last_idx = prompt_ids.len() - 1;
         if last_idx > 0 {
@@ -988,20 +1039,61 @@ mod tests {
             .decode_logits(prompt_ids[last_idx], last_idx)
             .expect("first logits");
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        let prefill_submits = runner.submit_count();
 
+        runner.reset_submit_count();
         let t_decode = Instant::now();
         let mut generated = vec![argmax(&first_logits)];
-        for pos in prompt_ids.len()..prompt_ids.len() + 23 {
+        let decode_steps = 23usize;
+        for pos in prompt_ids.len()..prompt_ids.len() + decode_steps {
             let next_in = *generated.last().expect("last token");
             let logits = runner.decode_logits(next_in, pos).expect("decode logits");
             generated.push(argmax(&logits));
         }
         let decode_s = t_decode.elapsed().as_secs_f64();
+        let decode_submits = runner.submit_count();
+        let dispatches_per_token = runner.layers.len() * 13 + 2;
+        let expected_per_token =
+            dispatches_per_token.div_ceil(runner.max_dispatches_per_submit() as usize);
+        let expected_decode_submits = (expected_per_token * decode_steps) as u64;
+        if runner.device_type() == ash::vk::PhysicalDeviceType::DISCRETE_GPU {
+            assert_eq!(
+                decode_submits,
+                expected_decode_submits,
+                "discrete GPU decode submit count mismatch (layers={}, cap={})",
+                runner.layers.len(),
+                runner.max_dispatches_per_submit()
+            );
+        }
         let decoded = bundle.tokenizer().decode(&generated).expect("decode text");
         let tok_s = (generated.len().saturating_sub(1)) as f64 / decode_s.max(1e-9);
         eprintln!(
-            "[vulkan] prefill_ms={prefill_ms:.1} decode_tok_s={tok_s:.2} ids={generated:?} text={decoded:?}"
+            "[vulkan] prefill_ms={prefill_ms:.1} prefill_submits={prefill_submits} decode_tok_s={tok_s:.2} decode_submits={decode_submits} ids={generated:?} text={decoded:?}"
         );
         assert!(!decoded.trim().is_empty(), "decoded text was empty");
+
+        if last_idx > 1 {
+            runner.reset().expect("reset before single-token check");
+            for (pos, &tok) in prompt_ids[..last_idx].iter().enumerate() {
+                runner.feed_tokens(&[tok], pos).expect("single-token feed");
+            }
+            let single_logits = runner
+                .decode_logits(prompt_ids[last_idx], last_idx)
+                .expect("single-token first logits");
+            let max_diff = first_logits
+                .iter()
+                .zip(&single_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= 1e-3,
+                "chunk prefill diverged from single-token feed (max_diff={max_diff})"
+            );
+            assert_eq!(
+                argmax(&single_logits),
+                generated[0],
+                "chunk prefill argmax diverged from single-token feed"
+            );
+        }
     }
 }

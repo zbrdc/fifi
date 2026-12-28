@@ -27,9 +27,21 @@ const MAX_DESCRIPTOR_SETS: u32 = 2048;
 /// Maximum storage buffer descriptors allocated before the frame flushes and resets its pool.
 const MAX_DESCRIPTORS: u32 = 16_384;
 
-/// Maximum dispatches batched into one submission before flushing to stay below driver watchdog
-/// timeouts.
-const MAX_DISPATCHES_PER_SUBMIT: u32 = 16;
+/// Selects the default dispatch batch limit from the physical device type.
+///
+/// Discrete GPUs put up to 39 dense decode layers in one queue submission. Integrated GPUs
+/// stay conservative to remain below watchdog timeouts on smaller compute arrays. CPU rasterizers
+/// keep the smallest batch limit.
+pub fn default_max_dispatches_per_submit(device_type: vk::PhysicalDeviceType) -> u32 {
+    match device_type {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 512,
+        vk::PhysicalDeviceType::INTEGRATED_GPU
+        | vk::PhysicalDeviceType::VIRTUAL_GPU
+        | vk::PhysicalDeviceType::OTHER => 32,
+        vk::PhysicalDeviceType::CPU => 16,
+        _ => 32,
+    }
+}
 
 /// Builds the backend error for this module.
 fn fail(message: impl Into<String>) -> EngError {
@@ -48,6 +60,8 @@ struct FrameState {
     descriptors_used: u32,
     recording: bool,
     needs_barrier: bool,
+    in_flight: bool,
+    submit_count: u64,
 }
 
 /// Reusable queue submission handle carrying a command buffer, fence, and descriptor pool.
@@ -55,6 +69,7 @@ pub struct VulkanFrame {
     device: ash::Device,
     queue: vk::Queue,
     queue_family: u32,
+    max_dispatches_per_submit: u32,
     dummy: VulkanBuffer,
     state: RefCell<FrameState>,
 }
@@ -128,10 +143,14 @@ impl VulkanFrame {
             }
         };
 
+        let max_dispatches_per_submit =
+            default_max_dispatches_per_submit(context.capabilities().device_type)
+                .min(MAX_DESCRIPTOR_SETS);
         let frame = Self {
             device,
             queue,
             queue_family,
+            max_dispatches_per_submit,
             dummy,
             state: RefCell::new(FrameState {
                 pool,
@@ -142,9 +161,12 @@ impl VulkanFrame {
                 descriptors_used: 0,
                 recording: false,
                 needs_barrier: false,
+                in_flight: false,
+                submit_count: 0,
             }),
         };
         frame.fill_zero(&frame.dummy)?;
+        frame.reset_submit_count();
         Ok(frame)
     }
 
@@ -156,6 +178,42 @@ impl VulkanFrame {
     /// Returns the queue family index.
     pub fn queue_family(&self) -> u32 {
         self.queue_family
+    }
+
+    /// Returns the maximum dispatches batched into one submission on this frame.
+    pub fn max_dispatches_per_submit(&self) -> u32 {
+        self.max_dispatches_per_submit
+    }
+
+    /// Returns the number of queue submissions issued by this frame.
+    pub fn submit_count(&self) -> u64 {
+        self.state.borrow().submit_count
+    }
+
+    /// Clears the recorded queue submission counter.
+    pub fn reset_submit_count(&self) {
+        self.state.borrow_mut().submit_count = 0;
+    }
+
+    /// Verifies that no recording or unresolved submission is active on this frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::Backend`] after a failed fence wait, or [`EngError::BadRequest`]
+    /// while recording is open.
+    pub fn ensure_idle(&self) -> Result<(), EngError> {
+        let state = self.state.borrow();
+        if state.in_flight {
+            return Err(fail(
+                "previous Vulkan submission is still in flight after a failed wait",
+            ));
+        }
+        if state.recording {
+            return Err(EngError::BadRequest(
+                "VulkanFrame is currently recording".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns a zeroed device-local range bound in place of unused optional SSBO slots.
@@ -192,6 +250,32 @@ impl VulkanFrame {
         self.finish_locked(&mut state)
     }
 
+    /// Stops the open recording window without submitting it.
+    ///
+    /// Resets the command buffer and descriptor pool for idle frames.
+    pub fn abort(&self) {
+        let mut state = self.state.borrow_mut();
+        if !state.recording {
+            return;
+        }
+        state.recording = false;
+        state.needs_barrier = false;
+        if state.in_flight {
+            return;
+        }
+        // SAFETY: no submission holds this command buffer or descriptor pool.
+        unsafe {
+            let _ = self
+                .device
+                .reset_command_buffer(state.command, vk::CommandBufferResetFlags::empty());
+            let _ = self
+                .device
+                .reset_descriptor_pool(state.desc_pool, vk::DescriptorPoolResetFlags::empty());
+        }
+        state.sets_used = 0;
+        state.descriptors_used = 0;
+    }
+
     /// Records a compute dispatch into the frame. Submits immediately outside `begin`/`finish`.
     ///
     /// # Errors
@@ -218,7 +302,7 @@ impl VulkanFrame {
         let one_shot = !state.recording;
         if one_shot {
             self.begin_locked(&mut state)?;
-        } else if state.sets_used >= MAX_DISPATCHES_PER_SUBMIT
+        } else if state.sets_used >= self.max_dispatches_per_submit
             || state.sets_used >= MAX_DESCRIPTOR_SETS
             || state.descriptors_used.saturating_add(desc_count) > MAX_DESCRIPTORS
         {
@@ -354,6 +438,11 @@ impl VulkanFrame {
     }
 
     fn begin_locked(&self, state: &mut FrameState) -> Result<(), EngError> {
+        if state.in_flight {
+            return Err(fail(
+                "previous Vulkan submission is still in flight after a failed wait",
+            ));
+        }
         // SAFETY: the previous submission finished before returning from `finish_locked`.
         unsafe {
             self.device
@@ -396,14 +485,24 @@ impl VulkanFrame {
         let commands = [state.command];
         let submit = vk::SubmitInfo::default().command_buffers(&commands);
         // SAFETY: command buffer is executable and fence is unsignaled.
-        let submitted = unsafe { self.device.queue_submit(self.queue, &[submit], state.fence) }
+        let submit_res = unsafe { self.device.queue_submit(self.queue, &[submit], state.fence) }
             .map_err(|error| fail(format!("submit command buffer: {error}")));
-        let waited = submitted.and_then(|()| {
-            // SAFETY: fence belongs to the submission above.
-            unsafe { self.device.wait_for_fences(&[state.fence], true, u64::MAX) }
-                .map_err(|error| fail(format!("wait for submission: {error}")))
-        });
+        let submitted_ok = submit_res.is_ok();
+        let waited = match submit_res {
+            Ok(()) => {
+                state.submit_count = state.submit_count.saturating_add(1);
+                // SAFETY: fence belongs to the submission above.
+                unsafe { self.device.wait_for_fences(&[state.fence], true, u64::MAX) }
+                    .map_err(|error| fail(format!("wait for submission: {error}")))
+            }
+            Err(error) => Err(error),
+        };
         if waited.is_ok() {
+            state.in_flight = false;
+            reset_pool(state);
+        } else if submitted_ok {
+            state.in_flight = true;
+        } else {
             reset_pool(state);
         }
         waited
@@ -440,8 +539,8 @@ impl VulkanFrame {
 impl Drop for VulkanFrame {
     fn drop(&mut self) {
         let state = self.state.get_mut();
-        if state.recording {
-            // SAFETY: drain queue on panic unwind before destroying pool objects.
+        if state.recording || state.in_flight {
+            // SAFETY: drain queue on panic unwind or unresolved wait before destroying handles.
             unsafe {
                 let _ = self.device.queue_wait_idle(self.queue);
             }
@@ -452,5 +551,34 @@ impl Drop for VulkanFrame {
             self.device.destroy_descriptor_pool(state.desc_pool, None);
             self.device.destroy_command_pool(state.pool, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_max_dispatches_tracks_device_type() {
+        assert_eq!(
+            default_max_dispatches_per_submit(vk::PhysicalDeviceType::DISCRETE_GPU),
+            512
+        );
+        assert_eq!(
+            default_max_dispatches_per_submit(vk::PhysicalDeviceType::INTEGRATED_GPU),
+            32
+        );
+        assert_eq!(
+            default_max_dispatches_per_submit(vk::PhysicalDeviceType::VIRTUAL_GPU),
+            32
+        );
+        assert_eq!(
+            default_max_dispatches_per_submit(vk::PhysicalDeviceType::OTHER),
+            32
+        );
+        assert_eq!(
+            default_max_dispatches_per_submit(vk::PhysicalDeviceType::CPU),
+            16
+        );
     }
 }

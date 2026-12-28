@@ -256,6 +256,21 @@ impl VulkanBuffer {
         )
     }
 
+    /// Creates a host-visible coherent staging buffer for downloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::BadRequest`] for a size of zero, and [`EngError::Backend`] for a
+    /// missing memory type or failed Vulkan call.
+    pub fn staging_dst(context: &VulkanContext, size: u64) -> Result<Self, EngError> {
+        Self::new(
+            context,
+            size,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            staging_properties(),
+        )
+    }
+
     /// Copies `bytes` into `target` at `offset` reusing host-visible `staging` in chunks.
     ///
     /// # Errors
