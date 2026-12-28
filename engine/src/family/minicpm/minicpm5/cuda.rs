@@ -423,7 +423,7 @@ pub(crate) fn open_minicpm5_device_step(
         kv_per_cell.saturating_mul(u64::try_from(cells).unwrap_or(1)),
         &["FIFI_HOST_EXPERT_BYTES"],
     )?;
-    let loaded = Arc::new(loaded);
+    let loaded = Rc::new(loaded);
     let piece = PrefillGeometry::default().piece_rows;
     let step = open_minicpm5_planned_with_experts(
         ctx,
@@ -524,7 +524,7 @@ fn load_minicpm5_step(
         )?;
         (loaded, None)
     };
-    let loaded = Arc::new(loaded);
+    let loaded = Rc::new(loaded);
     let mut step = open_minicpm5_planned_with_experts(
         Rc::clone(&ctx),
         loaded,

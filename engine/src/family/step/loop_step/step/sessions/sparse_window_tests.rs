@@ -2,7 +2,6 @@
 //! in `LoopStep` pooled sessions and `WindowWalk` (`zbrdc/fifi-internal#261`).
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use half::f16;
 
@@ -487,13 +486,13 @@ fn owned_loop_step_reclaims_device_bytes_on_drop_and_reloads_sequentially() {
     let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
     let live_before = crate::kernels::cuda::live_device_bytes();
 
-    // Cycle 1: owned LoopStep<'static> plus CudaHeadRef keep Arc<CudaWeights> alive until both drop.
+    // Cycle 1: owned LoopStep<'static> plus CudaHeadRef keep Rc<CudaWeights> alive until both drop.
     let (spec, weights) = build_fixture(Rc::clone(&ctx));
-    let weights = Arc::new(weights);
+    let weights = Rc::new(weights);
     let mut none_store = None;
     let mut step: LoopStep<'static> = LoopStep::open_spec_with(
         Rc::clone(&ctx),
-        Arc::clone(&weights),
+        Rc::clone(&weights),
         spec,
         CACHE_ROWS,
         false,
@@ -518,7 +517,7 @@ fn owned_loop_step_reclaims_device_bytes_on_drop_and_reloads_sequentially() {
     assert_eq!(head_ref.as_weight().n_rows(), VOCAB);
     assert!(
         crate::kernels::cuda::live_device_bytes() > live_before,
-        "CudaHeadRef must keep Arc<CudaWeights> alive after LoopStep drops"
+        "CudaHeadRef must keep Rc<CudaWeights> alive after LoopStep drops"
     );
     drop(head_ref);
     assert_eq!(
@@ -529,7 +528,7 @@ fn owned_loop_step_reclaims_device_bytes_on_drop_and_reloads_sequentially() {
 
     // Cycle 2: a second owned LoopStep<'static> opens sequentially in the same process.
     let (spec2, weights2) = build_fixture(Rc::clone(&ctx));
-    let weights2 = Arc::new(weights2);
+    let weights2 = Rc::new(weights2);
     let mut none_store2 = None;
     let mut step2: LoopStep<'static> = LoopStep::open_spec_with(
         Rc::clone(&ctx),

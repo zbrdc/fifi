@@ -484,7 +484,7 @@ mod tests {
             }
         }
         let load_s = t_load.elapsed().as_secs_f64();
-        let loaded = Arc::new(loaded);
+        let loaded = Rc::new(loaded);
         let mut expert_store = None;
         let piece = std::env::var("FIFI_CASCADE3_PIECE")
             .ok()

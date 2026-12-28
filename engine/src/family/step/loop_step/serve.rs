@@ -8,7 +8,7 @@
 //! host sampler. The embedding row is gathered on the host: the table is not part of the device
 //! load.
 //!
-//! Lifetime: [`LoopStep`] owns `Arc<CudaWeights>` directly and frees device weights on drop
+//! Lifetime: [`LoopStep`] owns `Rc<CudaWeights>` directly and frees device weights on drop
 //! after draining pending stream work, so multiple engines can load and unload without a restart.
 
 use std::{path::PathBuf, rc::Rc, sync::Arc, time::Instant};
@@ -176,11 +176,11 @@ pub(crate) fn load_card_step(
     let weights_upload_ms = t_weights.elapsed().as_secs_f64() * 1e3;
     crate::family::mem::alloc_sampler::sample("q36_weights");
     let t_step = Instant::now();
-    let loaded = Arc::new(loaded);
+    let loaded = Rc::new(loaded);
     let trained = (effective_trained as usize).min(model.shape.context);
     let mut step = match LoopStep::open_planned_with_experts(
         Rc::clone(&ctx),
-        Arc::clone(&loaded),
+        Rc::clone(&loaded),
         &model,
         routing,
         trained,
@@ -590,7 +590,7 @@ pub(crate) fn start_loop_card(
         let keep_free = keep_free.saturating_add(if desc.dflash2.is_some() { 2 << 30 } else { 0 });
         let (loaded, mut expert_store) =
             load_weights(&ctx, &gguf, &file, piece, slack, requested, keep_free)?;
-        let loaded = Arc::new(loaded);
+        let loaded = Rc::new(loaded);
         let mut step = LoopStep::open_spec_planned(
             Rc::clone(&ctx),
             loaded,

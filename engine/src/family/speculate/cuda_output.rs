@@ -36,13 +36,13 @@ struct ShortlistScratch {
 pub(crate) enum CudaHeadRef {
     Static(&'static NativeWeight),
     Owned {
-        weights: Arc<CudaWeights>,
+        weights: Rc<CudaWeights>,
         index: usize,
     },
 }
 
 impl CudaHeadRef {
-    pub(crate) fn from_owned(weights: Arc<CudaWeights>, index: usize) -> Result<Self, EngError> {
+    pub(crate) fn from_owned(weights: Rc<CudaWeights>, index: usize) -> Result<Self, EngError> {
         if weights.native_at(index).is_none() {
             return Err(EngError::BadRequest(format!(
                 "cuda draft head index {index} does not reference a native weight"
@@ -57,8 +57,9 @@ impl CudaHeadRef {
                 w.native_at(index)
                     .expect("validated output.weight native index"),
             ),
-            WeightsBacking::Owned(w) => Self::from_owned(Arc::clone(w), index)
-                .expect("validated output.weight native index"),
+            WeightsBacking::Owned(w) => {
+                Self::from_owned(Rc::clone(w), index).expect("validated output.weight native index")
+            }
         }
     }
 
@@ -570,6 +571,13 @@ impl DraftOutput for CudaHeadOutput {
     }
 }
 
+impl Drop for CudaHeadOutput {
+    fn drop(&mut self) {
+        // Drain pending GPU work before owned weights and buffers release.
+        let _ = self.stream.synchronize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,7 +823,7 @@ mod tests {
 
     #[test]
     fn cuda_head_ref_rejects_out_of_range_index() {
-        let empty = Arc::new(CudaWeights::from_weights(Vec::new()).expect("empty weights"));
+        let empty = Rc::new(CudaWeights::from_weights(Vec::new()).expect("empty weights"));
         let err = match CudaHeadRef::from_owned(empty, 0) {
             Ok(_) => panic!("missing native head index must fail"),
             Err(err) => err,
@@ -825,12 +833,5 @@ mod tests {
                 .contains("does not reference a native weight"),
             "{err:?}"
         );
-    }
-}
-
-impl Drop for CudaHeadOutput {
-    fn drop(&mut self) {
-        // Drain pending GPU work before owned weights and buffers release.
-        let _ = self.stream.synchronize();
     }
 }

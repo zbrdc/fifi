@@ -36,7 +36,7 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     fs::File,
-    sync::Arc,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -532,7 +532,7 @@ impl Drop for CudaWeights {
 #[derive(Clone)]
 pub(crate) enum WeightsBacking<'a> {
     Borrowed(&'a CudaWeights),
-    Owned(Arc<CudaWeights>),
+    Owned(Rc<CudaWeights>),
 }
 
 impl std::ops::Deref for WeightsBacking<'_> {
@@ -552,8 +552,8 @@ impl<'a> From<&'a CudaWeights> for WeightsBacking<'a> {
     }
 }
 
-impl From<Arc<CudaWeights>> for WeightsBacking<'static> {
-    fn from(weights: Arc<CudaWeights>) -> Self {
+impl From<Rc<CudaWeights>> for WeightsBacking<'static> {
+    fn from(weights: Rc<CudaWeights>) -> Self {
         Self::Owned(weights)
     }
 }
