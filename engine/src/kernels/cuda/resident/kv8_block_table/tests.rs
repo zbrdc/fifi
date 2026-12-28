@@ -5713,3 +5713,490 @@ fn gpu_kv_pool_tiered_eviction_recall_cow_shared_safety_and_stage_copy() {
         pool.release_sequence(child).unwrap();
     }
 }
+
+#[test]
+fn kv8_bt_variable_block_tokens_parity_and_guards() {
+    use super::{Kv8BtCopyBlockCall, kv8_bt_max_blocks_for, kv8_bt_valid_block_tokens};
+
+    if !testkit::device_present("kv8_bt_variable_block_tokens_parity_and_guards") {
+        return;
+    }
+    let rig = Rig::new();
+    let mut rng = Rng::new(0xB10C_70CE_301B_3001);
+    let (n_kv_head, n_head, head_dim) = (2usize, 8usize, 128usize);
+    let scale = (head_dim as f32).sqrt().recip();
+    let split = AttnSplit {
+        max_splits: 16,
+        min_keys: 64,
+    };
+    let prefill_len = 256usize;
+    let dec_steps = 4usize;
+    let kv_len = prefill_len + dec_steps;
+    let window = 69usize; // first = 191 -> off0 = 15 (5 blocks at bt=16) and off0 = 31 (3 blocks at bt=32)
+    let shared_prefix_tokens = 256usize;
+    let k_all = rand_f32(&mut rng, kv_len * n_kv_head * head_dim, 0.8);
+    let v_all = rand_f32(&mut rng, kv_len * n_kv_head * head_dim, 0.8);
+    let q_dec = rand_f32(&mut rng, n_head * head_dim, 0.9);
+    let q_cas = rand_f32(&mut rng, 2 * n_head * head_dim, 0.9);
+    let q_pre = rand_f32(&mut rng, 16 * n_head * head_dim, 0.9);
+    let k_dev = rig.up_f32(&k_all);
+    let v_dev = rig.up_f32(&v_all);
+    let q_dec_dev = rig.up_f32(&q_dec);
+    let q_cas_dev = rig.up_f32(&q_cas);
+    let q_pre_dev = rig.up_f32(&q_pre);
+    let status = rig.up_u32(&[0]);
+    let part_1 = rig
+        .ctx
+        .allocate(attn_q8_part_bytes_for(1, n_head, head_dim, split.max_splits).unwrap())
+        .unwrap();
+    let part_2 = rig
+        .ctx
+        .allocate(attn_q8_part_bytes_for(2, n_head, head_dim, split.max_splits).unwrap())
+        .unwrap();
+    let out_1 = rig.ctx.allocate(n_head * head_dim * 4).unwrap();
+    let out_2 = rig.ctx.allocate(2 * n_head * head_dim * 4).unwrap();
+    let out_pre = rig.ctx.allocate(16 * n_head * head_dim * 4).unwrap();
+
+    // Negative controls: invalid block widths.
+    assert!(kv8_bt_valid_block_tokens(16));
+    assert!(kv8_bt_valid_block_tokens(256));
+    for bad_bt in [0usize, 24, 48, 512] {
+        assert!(!kv8_bt_valid_block_tokens(bad_bt));
+        let bad_shape =
+            Kv8BtSlabShape::conventional(n_kv_head, head_dim, 4).with_block_tokens(bad_bt);
+        assert_eq!(bad_shape.code_bytes(), bad_bt * n_kv_head * head_dim * 4);
+        let dummy = rig.ctx.allocate(4096).unwrap();
+        let bt_ok = rig.up_u32(&[1, 2]);
+        let slab = Kv8BtSlab {
+            shape: bad_shape,
+            k_codes: dummy.range(0, 4096).unwrap(),
+            k_scales: dummy.range(0, 4096).unwrap(),
+            v_codes: dummy.range(0, 4096).unwrap(),
+            v_scales: dummy.range(0, 4096).unwrap(),
+        };
+        assert!(
+            rig.ctx
+                .kv8_bt_copy_block(
+                    &rig.stream,
+                    Kv8BtCopyBlockCall {
+                        slab,
+                        src_block: 1,
+                        dst_block: 2,
+                        valid_tokens: 1,
+                    },
+                )
+                .is_err(),
+            "bad_bt={bad_bt} must fail host validation"
+        );
+        assert!(
+            rig.ctx
+                .kv8_bt_chunk(
+                    &rig.stream,
+                    Kv8BtChunkCall {
+                        slab,
+                        k: k_dev.range(0, n_kv_head * head_dim * 4).unwrap(),
+                        v: v_dev.range(0, n_kv_head * head_dim * 4).unwrap(),
+                        block_table: bt_ok.range(0, 8).unwrap(),
+                        status: status.range(0, 4).unwrap(),
+                        pos0: 0,
+                        rows: 1,
+                        max_blocks: 2,
+                        code_scale: Kv8CodeScale::StoredHalf,
+                    },
+                )
+                .is_err(),
+            "bad_bt={bad_bt} chunk must fail host validation"
+        );
+    }
+
+    let mut ref_full = Vec::new();
+    let mut ref_win = Vec::new();
+    let mut ref_pre = Vec::new();
+    let mut ref_cas = Vec::new();
+    let run_order = [128usize, 16, 32, 64, 256];
+
+    for &bt in &run_order {
+        let data_blocks = kv_len.div_ceil(bt);
+        let shared_blocks = shared_prefix_tokens / bt;
+        let max_blocks = data_blocks;
+        // Include reserved NULL_BLOCK (0), scrambled data blocks, plus 1 spare copy target.
+        let total_blocks = 1 + data_blocks + 1;
+        let copy_dst = (total_blocks - 1) as u32;
+        let scrambled: Vec<u32> = (0..data_blocks).map(|i| (data_blocks - i) as u32).collect();
+        let bt_dev = rig.up_u32(&scrambled);
+        let step_dec = rig.up_step((kv_len - 1) as i32, kv_len as i32);
+        let step_dec_2 = rig.up_step((kv_len - 1) as i32, kv_len as i32);
+
+        for layout_idx in 0..2usize {
+            if bt == 128 && layout_idx == 1 {
+                continue;
+            }
+            let shape = if layout_idx == 0 {
+                Kv8BtSlabShape::conventional(n_kv_head, head_dim, total_blocks)
+            } else {
+                Kv8BtSlabShape::block_major(n_kv_head, head_dim, total_blocks)
+            }
+            .with_block_tokens(bt);
+            let layout_name = shape.layout.label();
+            let slab = GpuKvLayerSlab::allocate(&rig.ctx, shape).expect("var bt slab");
+            let s = slab.as_slab().unwrap();
+            assert_eq!(rig.read_i32_word(&status, 0), 0);
+
+            // Guard checks for copy_block valid_tokens, cascade alignment, and chunk max_blocks.
+            assert!(
+                rig.ctx
+                    .kv8_bt_copy_block(
+                        &rig.stream,
+                        Kv8BtCopyBlockCall {
+                            slab: s,
+                            src_block: scrambled[0],
+                            dst_block: copy_dst,
+                            valid_tokens: bt + 1,
+                        },
+                    )
+                    .is_err()
+            );
+            assert!(
+                rig.ctx
+                    .kv8_bt_chunk(
+                        &rig.stream,
+                        Kv8BtChunkCall {
+                            slab: s,
+                            k: k_dev.range(0, n_kv_head * head_dim * 4).unwrap(),
+                            v: v_dev.range(0, n_kv_head * head_dim * 4).unwrap(),
+                            block_table: bt_dev.range(0, max_blocks * 4).unwrap(),
+                            status: status.range(0, 4).unwrap(),
+                            pos0: 0,
+                            rows: 1,
+                            max_blocks: kv8_bt_max_blocks_for(bt) + 1,
+                            code_scale: Kv8CodeScale::StoredHalf,
+                        },
+                    )
+                    .is_err()
+            );
+
+            // Prefill chunk [0..256) + 4 multi-row decode appends [256..260).
+            rig.ctx
+                .kv8_bt_chunk(
+                    &rig.stream,
+                    Kv8BtChunkCall {
+                        slab: s,
+                        k: k_dev
+                            .range(0, prefill_len * n_kv_head * head_dim * 4)
+                            .unwrap(),
+                        v: v_dev
+                            .range(0, prefill_len * n_kv_head * head_dim * 4)
+                            .unwrap(),
+                        block_table: bt_dev.range(0, max_blocks * 4).unwrap(),
+                        status: status.range(0, 4).unwrap(),
+                        pos0: 0,
+                        rows: prefill_len,
+                        max_blocks,
+                        code_scale: Kv8CodeScale::StoredHalf,
+                    },
+                )
+                .unwrap();
+            for step in 0..dec_steps {
+                let pos = prefill_len + step;
+                let st = rig.up_step(pos as i32, (pos + 1) as i32);
+                let rows = rig
+                    .ctx
+                    .kv8_bt_rows(&[Kv8BtRow {
+                        block_table: bt_dev.range(0, max_blocks * 4).unwrap(),
+                        step: st.range(0, 32).unwrap(),
+                        max_blocks,
+                    }])
+                    .unwrap();
+                let off = pos * n_kv_head * head_dim * 4;
+                let len = n_kv_head * head_dim * 4;
+                rig.ctx
+                    .kv8_bt_append_multi(
+                        &rig.stream,
+                        Kv8BtAppendMultiCall {
+                            slab: s,
+                            k: k_dev.range(off, len).unwrap(),
+                            v: v_dev.range(off, len).unwrap(),
+                            rows: &rows,
+                            code_scale: Kv8CodeScale::StoredHalf,
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                rig.read_i32_word(&status, 0),
+                0,
+                "bt={bt} {layout_name} unexpected status"
+            );
+
+            // Split-KV decode: full prefix and unaligned sliding window (5 blocks at bt=16).
+            let dec_rows = rig
+                .ctx
+                .kv8_bt_rows(&[Kv8BtRow {
+                    block_table: bt_dev.range(0, max_blocks * 4).unwrap(),
+                    step: step_dec.range(0, 32).unwrap(),
+                    max_blocks,
+                }])
+                .unwrap();
+            rig.ctx
+                .kv8_bt_decode_multi(
+                    &rig.stream,
+                    Kv8BtDecodeMultiCall {
+                        slab: s,
+                        n_head,
+                        ld: 0,
+                        split,
+                        window: 0,
+                        scale,
+                        q: q_dec_dev.range(0, n_head * head_dim * 4).unwrap(),
+                        proj: None,
+                        rows: &dec_rows,
+                        part: part_1.range(0, part_1.bytes()).unwrap(),
+                        out: out_1.range(0, n_head * head_dim * 4).unwrap(),
+                    },
+                )
+                .unwrap();
+            let got_full = rig.read_f32(&out_1, n_head * head_dim);
+            rig.ctx
+                .kv8_bt_decode_multi(
+                    &rig.stream,
+                    Kv8BtDecodeMultiCall {
+                        slab: s,
+                        n_head,
+                        ld: 0,
+                        split,
+                        window,
+                        scale,
+                        q: q_dec_dev.range(0, n_head * head_dim * 4).unwrap(),
+                        proj: None,
+                        rows: &dec_rows,
+                        part: part_1.range(0, part_1.bytes()).unwrap(),
+                        out: out_1.range(0, n_head * head_dim * 4).unwrap(),
+                    },
+                )
+                .unwrap();
+            let got_win = rig.read_f32(&out_1, n_head * head_dim);
+
+            // Causal prefill over window=69 (hits 5-block spans at bt=16, 3-block at bt=32).
+            rig.ctx
+                .kv8_bt_prefill(
+                    &rig.stream,
+                    Kv8BtPrefillCall {
+                        slab: s,
+                        n_head,
+                        ld: 0,
+                        pos0: prefill_len - 12,
+                        rows: 16,
+                        max_blocks,
+                        window,
+                        scale,
+                        q: q_pre_dev.range(0, 16 * n_head * head_dim * 4).unwrap(),
+                        proj: None,
+                        block_table: bt_dev.range(0, max_blocks * 4).unwrap(),
+                        out: out_pre.range(0, 16 * n_head * head_dim * 4).unwrap(),
+                    },
+                )
+                .unwrap();
+            let got_pre = rig.read_f32(&out_pre, 16 * n_head * head_dim);
+
+            // Two-row cascade decode sharing [0..256) with guard check on unaligned prefix.
+            let cas_rows = rig
+                .ctx
+                .kv8_bt_rows(&[
+                    Kv8BtRow {
+                        block_table: bt_dev.range(0, max_blocks * 4).unwrap(),
+                        step: step_dec.range(0, 32).unwrap(),
+                        max_blocks,
+                    },
+                    Kv8BtRow {
+                        block_table: bt_dev.range(0, max_blocks * 4).unwrap(),
+                        step: step_dec_2.range(0, 32).unwrap(),
+                        max_blocks,
+                    },
+                ])
+                .unwrap();
+            assert!(
+                rig.ctx
+                    .kv8_bt_cascade_decode_multi(
+                        &rig.stream,
+                        Kv8BtDecodeMultiCall {
+                            slab: s,
+                            n_head,
+                            ld: 0,
+                            split,
+                            window: 0,
+                            scale,
+                            q: q_cas_dev.range(0, 2 * n_head * head_dim * 4).unwrap(),
+                            proj: None,
+                            rows: &cas_rows,
+                            part: part_2.range(0, part_2.bytes()).unwrap(),
+                            out: out_2.range(0, 2 * n_head * head_dim * 4).unwrap(),
+                        },
+                        shared_prefix_tokens + 8,
+                    )
+                    .is_err()
+            );
+            rig.ctx
+                .kv8_bt_cascade_decode_multi(
+                    &rig.stream,
+                    Kv8BtDecodeMultiCall {
+                        slab: s,
+                        n_head,
+                        ld: 0,
+                        split,
+                        window: 0,
+                        scale,
+                        q: q_cas_dev.range(0, 2 * n_head * head_dim * 4).unwrap(),
+                        proj: None,
+                        rows: &cas_rows,
+                        part: part_2.range(0, part_2.bytes()).unwrap(),
+                        out: out_2.range(0, 2 * n_head * head_dim * 4).unwrap(),
+                    },
+                    shared_prefix_tokens,
+                )
+                .unwrap();
+            let got_cas = rig.read_f32(&out_2, 2 * n_head * head_dim);
+
+            // Partial-block D2D copy verification via swapped block_table[0] = copy_dst.
+            let copy_toks = bt - 3;
+            rig.ctx
+                .kv8_bt_copy_block(
+                    &rig.stream,
+                    Kv8BtCopyBlockCall {
+                        slab: s,
+                        src_block: scrambled[0],
+                        dst_block: copy_dst,
+                        valid_tokens: copy_toks,
+                    },
+                )
+                .unwrap();
+            let mut swapped = scrambled.clone();
+            swapped[0] = copy_dst;
+            let bt_swap = rig.up_u32(&swapped);
+            let step_copy = rig.up_step((copy_toks - 1) as i32, copy_toks as i32);
+            let orig_rows = rig
+                .ctx
+                .kv8_bt_rows(&[Kv8BtRow {
+                    block_table: bt_dev.range(0, max_blocks * 4).unwrap(),
+                    step: step_copy.range(0, 32).unwrap(),
+                    max_blocks,
+                }])
+                .unwrap();
+            rig.ctx
+                .kv8_bt_decode_multi(
+                    &rig.stream,
+                    Kv8BtDecodeMultiCall {
+                        slab: s,
+                        n_head,
+                        ld: 0,
+                        split,
+                        window: 0,
+                        scale,
+                        q: q_dec_dev.range(0, n_head * head_dim * 4).unwrap(),
+                        proj: None,
+                        rows: &orig_rows,
+                        part: part_1.range(0, part_1.bytes()).unwrap(),
+                        out: out_1.range(0, n_head * head_dim * 4).unwrap(),
+                    },
+                )
+                .unwrap();
+            let copy_ref = rig.read_f32(&out_1, n_head * head_dim);
+            let swap_rows = rig
+                .ctx
+                .kv8_bt_rows(&[Kv8BtRow {
+                    block_table: bt_swap.range(0, max_blocks * 4).unwrap(),
+                    step: step_copy.range(0, 32).unwrap(),
+                    max_blocks,
+                }])
+                .unwrap();
+            rig.ctx
+                .kv8_bt_decode_multi(
+                    &rig.stream,
+                    Kv8BtDecodeMultiCall {
+                        slab: s,
+                        n_head,
+                        ld: 0,
+                        split,
+                        window: 0,
+                        scale,
+                        q: q_dec_dev.range(0, n_head * head_dim * 4).unwrap(),
+                        proj: None,
+                        rows: &swap_rows,
+                        part: part_1.range(0, part_1.bytes()).unwrap(),
+                        out: out_1.range(0, n_head * head_dim * 4).unwrap(),
+                    },
+                )
+                .unwrap();
+            let copy_got = rig.read_f32(&out_1, n_head * head_dim);
+            assert_bits_eq(
+                &copy_got,
+                &copy_ref,
+                &format!("copy_block bt={bt} {layout_name}"),
+            );
+
+            if bt == 128 {
+                ref_full = got_full;
+                ref_win = got_win;
+                ref_pre = got_pre;
+                ref_cas = got_cas;
+                assert_eq!(shared_blocks, 2);
+            } else {
+                assert_bits_eq(&got_full, &ref_full, &format!("full bt={bt} {layout_name}"));
+                assert_bits_eq(&got_win, &ref_win, &format!("window bt={bt} {layout_name}"));
+                assert_bits_eq(
+                    &got_pre,
+                    &ref_pre,
+                    &format!("prefill bt={bt} {layout_name}"),
+                );
+                assert_bits_eq(
+                    &got_cas,
+                    &ref_cas,
+                    &format!("cascade bt={bt} {layout_name}"),
+                );
+            }
+
+            // NULL_BLOCK poison inside a 5-block tile at bt=16 affects only offending row.
+            if bt == 16 && layout_idx == 0 {
+                let mut bad_bt = scrambled.clone();
+                bad_bt[13] = NULL_BLOCK;
+                let bad_bt_dev = rig.up_u32(&bad_bt);
+                let step_bad = rig.up_step((kv_len - 1) as i32, kv_len as i32);
+                let mix_rows = rig
+                    .ctx
+                    .kv8_bt_rows(&[
+                        Kv8BtRow {
+                            block_table: bt_dev.range(0, max_blocks * 4).unwrap(),
+                            step: step_dec.range(0, 32).unwrap(),
+                            max_blocks,
+                        },
+                        Kv8BtRow {
+                            block_table: bad_bt_dev.range(0, max_blocks * 4).unwrap(),
+                            step: step_bad.range(0, 32).unwrap(),
+                            max_blocks,
+                        },
+                    ])
+                    .unwrap();
+                rig.ctx
+                    .kv8_bt_decode_multi(
+                        &rig.stream,
+                        Kv8BtDecodeMultiCall {
+                            slab: s,
+                            n_head,
+                            ld: 0,
+                            split,
+                            window,
+                            scale,
+                            q: q_cas_dev.range(0, 2 * n_head * head_dim * 4).unwrap(),
+                            proj: None,
+                            rows: &mix_rows,
+                            part: part_2.range(0, part_2.bytes()).unwrap(),
+                            out: out_2.range(0, 2 * n_head * head_dim * 4).unwrap(),
+                        },
+                    )
+                    .unwrap();
+                let mix_out = rig.read_f32(&out_2, 2 * n_head * head_dim);
+                assert!(mix_out[..n_head * head_dim].iter().all(|v| v.is_finite()));
+                assert!(mix_out[n_head * head_dim..].iter().all(|v| v.is_nan()));
+            }
+        }
+    }
+}

@@ -23,7 +23,7 @@ use crate::kernels::cuda::native::resident::kv8_block_table::{
     Kv8BtDecodeMultiRaw, Kv8BtPrefillRaw, Kv8BtRowRaw, LAYOUT_BLOCK_MAJOR, LAYOUT_HEAD_MAJOR,
     MAX_ROWS, STEP_BYTES, kv8_bt_append_multi_launch, kv8_bt_cascade_decode_multi_launch,
     kv8_bt_cascade_suffix_combine_launch, kv8_bt_chunk_launch, kv8_bt_copy_block_launch,
-    kv8_bt_decode_multi_launch, kv8_bt_prefill_launch,
+    kv8_bt_decode_multi_launch, kv8_bt_prefill_launch, max_blocks_for, valid_block_tokens,
 };
 use crate::kernels::cuda::resident::attn_decode::AttnSplit;
 use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
@@ -31,12 +31,22 @@ use crate::kernels::cuda::resident::kv8_append::{
     GROUP as QUANT_GROUP, Kv8CodeScale, MAX_CHUNK_ROWS, MAX_HEAD_DIM, MAX_N_KV_HEAD, MIN_HEAD_DIM,
 };
 
-/// Tokens per physical KV8 block (`128`, matching `SessionParkStore::BLOCK_TOKENS`).
+/// Default tokens per physical KV8 block (`128`, matching `SessionParkStore::BLOCK_TOKENS`).
 pub(crate) const KV8_BT_BLOCK_TOKENS: usize = BLOCK_TOKENS;
-/// Maximum physical blocks per slab (`total_blocks * 128 < 2^30`).
+/// Maximum physical blocks per slab at default `block_tokens = 128` (`total_blocks * 128 < 2^30`).
 pub(crate) const KV8_BT_MAX_BLOCKS: usize = (1 << 23) - 1;
 /// Bytes of one device row descriptor (`inference_cuda_kv8_bt_row`).
 pub(crate) const KV8_BT_ROW_BYTES: usize = BT_ROW_BYTES;
+
+/// Checks that `block_tokens` is a supported `kv8_block_table` block width.
+pub(crate) const fn kv8_bt_valid_block_tokens(block_tokens: usize) -> bool {
+    valid_block_tokens(block_tokens)
+}
+
+/// Returns the maximum physical block count keeping `total_blocks * block_tokens < 2^30`.
+pub(crate) const fn kv8_bt_max_blocks_for(block_tokens: usize) -> usize {
+    max_blocks_for(block_tokens)
+}
 
 /// Single source of truth for `(n_head, n_kv_head, head_dim)` geometries compiled into
 /// `kv8_block_table.cu` (mirrors C `valid_gqa_head_dim`).
@@ -102,6 +112,8 @@ pub(crate) struct Kv8BtSlabShape {
     /// Virtual head stride in blocks for `k_scales`/`v_scales` (`>= total_blocks` for `HeadMajor`,
     /// `== total_blocks` for `BlockMajor`).
     pub(crate) scale_stride_blocks: usize,
+    /// Logical tokens per physical block (`16`, `32`, `64`, `128`, or `256`).
+    pub(crate) block_tokens: usize,
 }
 
 impl Kv8BtSlabShape {
@@ -118,6 +130,7 @@ impl Kv8BtSlabShape {
             layout: Kv8BtSlabLayout::HeadMajor,
             code_stride_blocks: total_blocks,
             scale_stride_blocks: total_blocks,
+            block_tokens: KV8_BT_BLOCK_TOKENS,
         }
     }
 
@@ -136,10 +149,11 @@ impl Kv8BtSlabShape {
             layout: Kv8BtSlabLayout::HeadMajor,
             code_stride_blocks,
             scale_stride_blocks,
+            block_tokens: KV8_BT_BLOCK_TOKENS,
         }
     }
 
-    /// Block-major `[pb][kvh][128][elem]` slab for elastic VMM backing with a single contiguous tail.
+    /// Block-major `[pb][kvh][block_tokens][elem]` slab for elastic VMM backing with a single contiguous tail.
     pub(crate) const fn block_major(
         n_kv_head: usize,
         head_dim: usize,
@@ -152,11 +166,18 @@ impl Kv8BtSlabShape {
             layout: Kv8BtSlabLayout::BlockMajor,
             code_stride_blocks: total_blocks,
             scale_stride_blocks: total_blocks,
+            block_tokens: KV8_BT_BLOCK_TOKENS,
         }
     }
 
+    /// Returns a copy of this slab shape using `block_tokens` tokens per physical block.
+    pub(crate) const fn with_block_tokens(mut self, block_tokens: usize) -> Self {
+        self.block_tokens = block_tokens;
+        self
+    }
+
     pub(crate) fn cells(&self) -> usize {
-        self.total_blocks.saturating_mul(KV8_BT_BLOCK_TOKENS)
+        self.total_blocks.saturating_mul(self.block_tokens)
     }
 
     /// Dense payload bytes of one mapped code plane (`k_codes` or `v_codes`), excluding VA holes.
@@ -182,7 +203,7 @@ impl Kv8BtSlabShape {
                 .saturating_sub(1)
                 .saturating_mul(self.code_stride_blocks)
                 .saturating_add(self.total_blocks)
-                .saturating_mul(KV8_BT_BLOCK_TOKENS)
+                .saturating_mul(self.block_tokens)
                 .saturating_mul(self.head_dim),
             Kv8BtSlabLayout::BlockMajor => self.code_bytes(),
         }
@@ -196,7 +217,7 @@ impl Kv8BtSlabShape {
                 .saturating_sub(1)
                 .saturating_mul(self.scale_stride_blocks)
                 .saturating_add(self.total_blocks)
-                .saturating_mul(KV8_BT_BLOCK_TOKENS)
+                .saturating_mul(self.block_tokens)
                 .saturating_mul(self.head_dim / QUANT_GROUP)
                 .saturating_mul(2),
             Kv8BtSlabLayout::BlockMajor => self.scale_bytes(),
@@ -226,12 +247,12 @@ impl Kv8BtSlabShape {
                 kv_head
                     .saturating_mul(stride)
                     .saturating_add(phys_block)
-                    .saturating_mul(KV8_BT_BLOCK_TOKENS)
+                    .saturating_mul(self.block_tokens)
             }
             Kv8BtSlabLayout::BlockMajor => phys_block
                 .saturating_mul(self.n_kv_head)
                 .saturating_add(kv_head)
-                .saturating_mul(KV8_BT_BLOCK_TOKENS),
+                .saturating_mul(self.block_tokens),
         };
         cell.saturating_mul(unit)
     }
@@ -243,6 +264,10 @@ impl Kv8BtSlabShape {
     }
 
     fn validate(&self, tag: &str) -> Result<(), EngError> {
+        if !kv8_bt_valid_block_tokens(self.block_tokens) {
+            return Err(rule(tag, "block_tokens must be in {16, 32, 64, 128, 256}"));
+        }
+        let max_blocks = kv8_bt_max_blocks_for(self.block_tokens);
         if !(1..=MAX_N_KV_HEAD).contains(&self.n_kv_head) {
             return Err(rule(tag, "n_kv_head outside 1..=64"));
         }
@@ -251,19 +276,22 @@ impl Kv8BtSlabShape {
         {
             return Err(rule(tag, "head_dim must be a multiple of 32 in 32..=1024"));
         }
-        if !(2..=KV8_BT_MAX_BLOCKS).contains(&self.total_blocks) {
-            return Err(rule(tag, "total_blocks outside 2..=KV8_BT_MAX_BLOCKS"));
+        if !(2..=max_blocks).contains(&self.total_blocks) {
+            return Err(rule(
+                tag,
+                "total_blocks outside 2..=kv8_bt_max_blocks_for(block_tokens)",
+            ));
         }
         match self.layout {
             Kv8BtSlabLayout::HeadMajor => {
                 if self.code_stride_blocks < self.total_blocks
-                    || self.code_stride_blocks > KV8_BT_MAX_BLOCKS
+                    || self.code_stride_blocks > max_blocks
                     || self.scale_stride_blocks < self.total_blocks
-                    || self.scale_stride_blocks > KV8_BT_MAX_BLOCKS
+                    || self.scale_stride_blocks > max_blocks
                 {
                     return Err(rule(
                         tag,
-                        "HeadMajor stride_blocks must be in total_blocks..=KV8_BT_MAX_BLOCKS",
+                        "HeadMajor stride_blocks must be in total_blocks..=kv8_bt_max_blocks_for(block_tokens)",
                     ));
                 }
             }
@@ -357,6 +385,18 @@ impl Kv8BtRows<'_> {
         }
     }
 
+    fn check_max_blocks(&self, tag: &str, max_blocks: usize) -> Result<(), EngError> {
+        for row in &self.rows {
+            if row.max_blocks == 0 || row.max_blocks > max_blocks {
+                return Err(rule(
+                    tag,
+                    "row max_blocks exceeds kv8_bt_max_blocks_for(block_tokens)",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn check_apart_from(&self, claims: &[Claim<'_>]) -> Result<(), EngError> {
         for row in &self.rows {
             let step = Claim::of("step", &row.step, STEP_BYTES);
@@ -434,10 +474,10 @@ impl CudaContext {
         let mut bytes = Vec::with_capacity(rows.len() * BT_ROW_BYTES);
         let mut step_claims = Vec::with_capacity(rows.len());
         for row in rows {
-            if row.max_blocks == 0 || row.max_blocks > KV8_BT_MAX_BLOCKS {
+            if row.max_blocks == 0 || row.max_blocks > kv8_bt_max_blocks_for(16) {
                 return Err(rule(
                     "max_blocks",
-                    "max_blocks must be in 1..=KV8_BT_MAX_BLOCKS",
+                    "max_blocks must be in 1..=kv8_bt_max_blocks_for(16)",
                 ));
             }
             require_fit("block_table", &row.block_table, row.max_blocks * 4, 4)?;
@@ -522,7 +562,9 @@ impl CudaContext {
         if !(1..=MAX_CHUNK_ROWS).contains(&call.rows) {
             return Err(rule("chunk", "rows must be in 1..=65535"));
         }
-        if call.max_blocks == 0 || call.max_blocks > KV8_BT_MAX_BLOCKS {
+        if call.max_blocks == 0
+            || call.max_blocks > kv8_bt_max_blocks_for(call.slab.shape.block_tokens)
+        {
             return Err(rule("chunk", "max_blocks out of range"));
         }
         call.slab.check_fit()?;
@@ -571,6 +613,7 @@ impl CudaContext {
             layout_mode: call.slab.shape.layout.raw_mode(),
             code_stride_blocks: call.slab.shape.code_stride_blocks,
             scale_stride_blocks: call.slab.shape.scale_stride_blocks,
+            block_tokens: call.slab.shape.block_tokens,
         };
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_chunk_launch(raw_stream, raw)
@@ -585,6 +628,10 @@ impl CudaContext {
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
         call.slab.shape.validate("append_multi")?;
+        call.rows.check_max_blocks(
+            "append_multi",
+            kv8_bt_max_blocks_for(call.slab.shape.block_tokens),
+        )?;
         call.slab.check_fit()?;
         call.slab.check_planes_apart()?;
         let n = call.rows.len();
@@ -624,6 +671,7 @@ impl CudaContext {
             layout_mode: call.slab.shape.layout.raw_mode(),
             code_stride_blocks: call.slab.shape.code_stride_blocks,
             scale_stride_blocks: call.slab.shape.scale_stride_blocks,
+            block_tokens: call.slab.shape.block_tokens,
         };
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_append_multi_launch(raw_stream, raw)
@@ -666,6 +714,8 @@ impl CudaContext {
         window: usize,
     ) -> Result<Kv8BtDecodeMultiRaw<'b>, EngError> {
         let shape = call.slab.shape;
+        call.rows
+            .check_max_blocks("decode_multi", kv8_bt_max_blocks_for(shape.block_tokens))?;
         let n = call.rows.len();
         let q_bytes = n * call.n_head * shape.head_dim * 4;
         let part_bytes =
@@ -720,6 +770,7 @@ impl CudaContext {
             layout_mode: shape.layout.raw_mode(),
             code_stride_blocks: shape.code_stride_blocks,
             scale_stride_blocks: shape.scale_stride_blocks,
+            block_tokens: shape.block_tokens,
         })
     }
 
@@ -757,15 +808,16 @@ impl CudaContext {
         require_fit("k_scales", &call.slab.k_scales, shape.scale_span_bytes(), 8)?;
         require_fit("v_scales", &call.slab.v_scales, shape.scale_span_bytes(), 8)?;
         let n = call.rows.len();
+        let bt = shape.block_tokens;
         if n < 2
             || call.window != 0
-            || shared_prefix_tokens < BLOCK_TOKENS
-            || !shared_prefix_tokens.is_multiple_of(BLOCK_TOKENS)
-            || (shared_prefix_tokens / BLOCK_TOKENS) >= shape.total_blocks
+            || shared_prefix_tokens < bt
+            || !shared_prefix_tokens.is_multiple_of(bt)
+            || (shared_prefix_tokens / bt) >= shape.total_blocks
         {
             return Err(rule(
                 "cascade_decode_multi",
-                "requires n>=2, window=0, and valid shared_prefix_tokens multiple of 128",
+                "requires n>=2, window=0, and valid shared_prefix_tokens multiple of block_tokens",
             ));
         }
         Self::validate_decode_multi_plan(
@@ -800,6 +852,7 @@ impl CudaContext {
         require_fit("k_scales", &call.slab.k_scales, shape.scale_span_bytes(), 8)?;
         require_fit("v_scales", &call.slab.v_scales, shape.scale_span_bytes(), 8)?;
         let n = call.rows.len();
+        let bt = shape.block_tokens;
         if n < 2
             || call.window != 0
             || n_prefix_splits == 0
@@ -807,13 +860,13 @@ impl CudaContext {
             || prefix_min_keys < 32
             || !prefix_min_keys.is_multiple_of(32)
             || prefix_min_keys > (1 << 20)
-            || shared_prefix_tokens < BLOCK_TOKENS
-            || !shared_prefix_tokens.is_multiple_of(BLOCK_TOKENS)
-            || (shared_prefix_tokens / BLOCK_TOKENS) >= shape.total_blocks
+            || shared_prefix_tokens < bt
+            || !shared_prefix_tokens.is_multiple_of(bt)
+            || (shared_prefix_tokens / bt) >= shape.total_blocks
         {
             return Err(rule(
                 "cascade_suffix_combine",
-                "requires n>=2, window=0, 1<=n_prefix_splits<max_splits, prefix_min_keys multiple of 32, and valid shared_prefix_tokens multiple of 128",
+                "requires n>=2, window=0, 1<=n_prefix_splits<max_splits, prefix_min_keys multiple of 32, and valid shared_prefix_tokens multiple of block_tokens",
             ));
         }
         Self::validate_decode_multi_plan(
@@ -881,8 +934,11 @@ impl CudaContext {
                 "invalid or aliasing src_block/dst_block",
             ));
         }
-        if !(1..=KV8_BT_BLOCK_TOKENS).contains(&call.valid_tokens) {
-            return Err(rule("copy_block", "valid_tokens must be in 1..=128"));
+        if !(1..=call.slab.shape.block_tokens).contains(&call.valid_tokens) {
+            return Err(rule(
+                "copy_block",
+                "valid_tokens must be in 1..=block_tokens",
+            ));
         }
         call.slab.check_fit()?;
         call.slab.check_planes_apart()?;
@@ -900,6 +956,7 @@ impl CudaContext {
             layout_mode: call.slab.shape.layout.raw_mode(),
             code_stride_blocks: call.slab.shape.code_stride_blocks,
             scale_stride_blocks: call.slab.shape.scale_stride_blocks,
+            block_tokens: call.slab.shape.block_tokens,
         };
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_copy_block_launch(raw_stream, raw)
@@ -917,10 +974,14 @@ impl CudaContext {
         call.slab.shape.validate("prefill")?;
         call.slab.check_fit()?;
         let shape = call.slab.shape;
+        require_fit("k_codes", &call.slab.k_codes, shape.code_span_bytes(), 16)?;
+        require_fit("v_codes", &call.slab.v_codes, shape.code_span_bytes(), 16)?;
+        require_fit("k_scales", &call.slab.k_scales, shape.scale_span_bytes(), 8)?;
+        require_fit("v_scales", &call.slab.v_scales, shape.scale_span_bytes(), 8)?;
         if !(1..=MAX_CHUNK_ROWS).contains(&call.rows) {
             return Err(rule("prefill", "rows must be in 1..=65535"));
         }
-        if call.max_blocks == 0 || call.max_blocks > KV8_BT_MAX_BLOCKS {
+        if call.max_blocks == 0 || call.max_blocks > kv8_bt_max_blocks_for(shape.block_tokens) {
             return Err(rule("prefill", "max_blocks out of range"));
         }
         if !kv8_bt_supports_attn_geom(call.n_head, shape.n_kv_head, shape.head_dim) {
@@ -989,6 +1050,7 @@ impl CudaContext {
             layout_mode: shape.layout.raw_mode(),
             code_stride_blocks: shape.code_stride_blocks,
             scale_stride_blocks: shape.scale_stride_blocks,
+            block_tokens: shape.block_tokens,
         };
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_prefill_launch(raw_stream, raw)

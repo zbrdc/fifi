@@ -26,10 +26,8 @@ using kv_decode::reduce_gqa;
 using kv_decode::warp_max_a;
 using kv_decode::warp_sum_a;
 
-constexpr int kBlockTokens = INFERENCE_CUDA_KV8_BT_BLOCK_TOKENS;  // 128
-constexpr int kBlockShift = 7;                                     // log2(128)
-constexpr int kBlockMask = kBlockTokens - 1;                       // 127
 constexpr uint32_t kNullBlock = INFERENCE_CUDA_KV8_BT_NULL_BLOCK;  // 0
+constexpr int kMaxTileBlocks = 5;  // ceil(64 / 16) + 1 for unaligned tiles at block_tokens=16
 constexpr int kStoredHalf = 1;
 constexpr int kUnroundedF32 = 2;
 constexpr int kQuant = 32;
@@ -38,9 +36,23 @@ constexpr int kMaxChunk = 65535;
 constexpr int kMaxKvHeads = 64;
 constexpr int kMinHead = 32;
 constexpr int kMaxHead = 1024;
-constexpr int kMaxBlocks = (1 << 23) - 1;  // total_blocks * 128 < 2^30
+constexpr int kMaxTokenSpan = (1 << 30) - 1;
 constexpr int kMaxSplits = 128;
 constexpr int kStatusInvalidStepState = 4;
+
+bool valid_block_tokens(int bt) {
+    return bt == 16 || bt == 32 || bt == 64 || bt == 128 || bt == 256;
+}
+
+int block_shift_for(int bt) {
+    if (bt == 16) return 4;
+    if (bt == 32) return 5;
+    if (bt == 64) return 6;
+    if (bt == 128) return 7;
+    return 8;
+}
+
+int max_blocks_for(int bt) { return kMaxTokenSpan / bt; }
 
 __device__ inline float fmax_nan(float a, float b) {
     const float m = fmaxf(a, b);
@@ -90,12 +102,13 @@ struct ChunkArgs {
     size_t scale_head_cells;
     size_t block_stride_cells;
     int pos0, t, n_kv_head, head_dim, total_blocks, max_blocks, code_scale;
+    int block_shift, block_mask;
 };
 
 __global__ void kv8_bt_chunk_k(ChunkArgs a) {
     const int kvh = blockIdx.x, row = blockIdx.y, d = threadIdx.x;
     const long long pos = (long long)a.pos0 + row;
-    const long long lb = pos >> kBlockShift;
+    const long long lb = pos >> a.block_shift;
     const uint32_t pb =
         (pos >= 0 && lb < (long long)a.max_blocks) ? a.block_table[lb] : kNullBlock;
     if (pos < 0 || lb >= (long long)a.max_blocks || pb == kNullBlock ||
@@ -105,7 +118,7 @@ __global__ void kv8_bt_chunk_k(ChunkArgs a) {
         }
         return;
     }
-    const size_t cell = (size_t)pb * a.block_stride_cells + (size_t)(pos & kBlockMask);
+    const size_t cell = (size_t)pb * a.block_stride_cells + (size_t)(pos & a.block_mask);
     const int groups = a.head_dim / kQuant;
     const size_t in_at = ((size_t)row * a.n_kv_head + kvh) * a.head_dim + d;
     const size_t code_at = (size_t)kvh * a.code_head_cells * a.head_dim + cell * a.head_dim + d;
@@ -139,6 +152,7 @@ struct AppendMultiArgs {
     size_t scale_head_cells;
     size_t block_stride_cells;
     int n, n_kv_head, head_dim, total_blocks, code_scale;
+    int block_shift, block_mask;
 };
 
 __global__ void kv8_bt_append_multi_k(AppendMultiArgs a) {
@@ -146,7 +160,7 @@ __global__ void kv8_bt_append_multi_k(AppendMultiArgs a) {
     const inference_cuda_kv8_bt_row &row = a.rows[r];
     int *status = (int *)((char *)row.step + INFERENCE_CUDA_STEP_STATUS_OFFSET);
     const long long pos = *(const int *)((const char *)row.step + INFERENCE_CUDA_STEP_POS_OFFSET);
-    const long long lb = pos >> kBlockShift;
+    const long long lb = pos >> a.block_shift;
     const uint32_t *bt = (const uint32_t *)row.block_table;
     const uint32_t pb =
         (pos >= 0 && row.max_blocks > 0 && lb < (long long)row.max_blocks && bt != nullptr)
@@ -159,7 +173,7 @@ __global__ void kv8_bt_append_multi_k(AppendMultiArgs a) {
         }
         return;
     }
-    const size_t cell = (size_t)pb * a.block_stride_cells + (size_t)(pos & kBlockMask);
+    const size_t cell = (size_t)pb * a.block_stride_cells + (size_t)(pos & a.block_mask);
     const int groups = a.head_dim / kQuant;
     const size_t in_at = ((size_t)r * a.n_kv_head + kvh) * a.head_dim + d;
     const size_t code_at = (size_t)kvh * a.code_head_cells * a.head_dim + cell * a.head_dim + d;
@@ -225,6 +239,7 @@ struct DecodeMultiArgs {
     size_t scale_head_cells;
     size_t block_stride_cells;
     int n, ld, n_head, n_kv_head, total_blocks, max_splits, min_keys, window;
+    int block_tokens, block_shift, block_mask;
     float scale;
 };
 
@@ -295,7 +310,7 @@ __device__ __forceinline__ void kv8_bt_accum_v_span(const signed char *vc,
     }
 }
 
-template <int D, int G>
+template <int D, int G, bool kMultiBlock>
 __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
     constexpr int NCH = D / 128;              // 1 (D=128), 2 (D=256), 4 (D=512)
     constexpr int VDIMS = (D + 255) / 256;    // 1 (D=128,256), 2 (D=512)
@@ -305,13 +320,15 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
     __shared__ float s_sc[G][kTile + 1];
     __shared__ __align__(16) float s_p[kTile][G];
     __shared__ float s_corr[G];
+    [[maybe_unused]] __shared__ uint32_t s_tile_pb[kMultiBlock ? kMaxTileBlocks : 1];
+    [[maybe_unused]] __shared__ int s_tile_poison;
 
     const int s = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const inference_cuda_kv8_bt_row &rw = a.rows[t];
     const int kv_len = *(const int *)((const char *)rw.step + INFERENCE_CUDA_STEP_KV_LEN_OFFSET);
     const uint32_t *bt = (const uint32_t *)rw.block_table;
-    const long long max_tokens = (long long)rw.max_blocks * kBlockTokens;
+    const long long max_tokens = (long long)rw.max_blocks * a.block_tokens;
     if (kv_len < 1 || rw.max_blocks <= 0 || bt == nullptr || (long long)kv_len > max_tokens) {
         return;
     }
@@ -367,29 +384,60 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
     for (int base = k_begin; base < k_end; base += kTile) {
         const int nvalid = min(kTile, k_end - base);
         const int pos0 = first + base;
-        const int lb0 = pos0 >> kBlockShift;
-        const int off0 = pos0 & kBlockMask;
-        // Fast path: 64-key tile lies inside one 128-token physical block (100% of linear tiles).
-        const bool single_block = (off0 + nvalid) <= kBlockTokens;
-        const uint32_t pb0 = (lb0 < rw.max_blocks) ? bt[lb0] : kNullBlock;
-        const uint32_t pb1 =
-            single_block ? pb0 : ((lb0 + 1 < rw.max_blocks) ? bt[lb0 + 1] : kNullBlock);
-        if (pb0 == kNullBlock || pb0 >= (uint32_t)a.total_blocks || pb1 == kNullBlock ||
-            pb1 >= (uint32_t)a.total_blocks) {
-            poisoned = true;
-            break;
+        const int lb0 = pos0 >> a.block_shift;
+        const int off0 = pos0 & a.block_mask;
+        bool single_block = true;
+        size_t phys0 = 0, phys1 = 0;
+        int split_j = nvalid;
+        int n_blk = 1;
+        if constexpr (kMultiBlock) {
+            n_blk = (off0 + nvalid + a.block_mask) >> a.block_shift;
+            if (tid == 0) {
+                int p = 0;
+                for (int b = 0; b < n_blk; ++b) {
+                    const uint32_t pb = (lb0 + b < rw.max_blocks) ? bt[lb0 + b] : kNullBlock;
+                    if (pb == kNullBlock || pb >= (uint32_t)a.total_blocks) {
+                        p = 1;
+                    }
+                    s_tile_pb[b] = pb;
+                }
+                s_tile_poison = p;
+            }
+            __syncthreads();
+            if (s_tile_poison != 0) {
+                poisoned = true;
+                break;
+            }
+        } else {
+            // Fast path: 64-key tile spans at most two blocks when block_tokens >= 64.
+            single_block = (off0 + nvalid) <= a.block_tokens;
+            const uint32_t pb0 = (lb0 < rw.max_blocks) ? bt[lb0] : kNullBlock;
+            const uint32_t pb1 =
+                single_block ? pb0 : ((lb0 + 1 < rw.max_blocks) ? bt[lb0 + 1] : kNullBlock);
+            if (pb0 == kNullBlock || pb0 >= (uint32_t)a.total_blocks || pb1 == kNullBlock ||
+                pb1 >= (uint32_t)a.total_blocks) {
+                poisoned = true;
+                break;
+            }
+            phys0 = (size_t)pb0 * a.block_stride_cells + off0;
+            phys1 = (size_t)pb1 * a.block_stride_cells;
+            split_j = a.block_tokens - off0;
         }
-        const size_t phys0 = (size_t)pb0 * a.block_stride_cells + off0;
-        const size_t phys1 = (size_t)pb1 * a.block_stride_cells;
-        const int split_j = kBlockTokens - off0;
 
         // Phase 1: scores. Each warp scores 8 keys of the tile.
 #pragma unroll
         for (int i = 0; i < kTile / 8; ++i) {
             const int j = warp + 8 * i;
             if (j < nvalid) {
-                const size_t phys_cell =
-                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                size_t phys_cell;
+                if constexpr (kMultiBlock) {
+                    const int rel = off0 + j;
+                    phys_cell = (size_t)s_tile_pb[rel >> a.block_shift] * a.block_stride_cells +
+                                (size_t)(rel & a.block_mask);
+                } else {
+                    phys_cell =
+                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                }
                 const signed char *kc = k_codes_h + phys_cell * D;
                 const unsigned short *ks = k_scales_h + phys_cell * groups;
                 float dots[G];
@@ -459,12 +507,26 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
             if (d < D) {
                 const signed char *vcol = v_codes_h + d;
                 const unsigned short *vrow = v_scales_h + (d / kQuant);
-                const int n0 = single_block ? nvalid : min(nvalid, split_j);
-                kv8_bt_accum_v_span<D, G>(vcol + phys0 * D, vrow + phys0 * groups, s_p, 0, n0,
-                                          acc[vd]);
-                if (n0 < nvalid) {
-                    kv8_bt_accum_v_span<D, G>(vcol + phys1 * D, vrow + phys1 * groups, s_p, n0,
-                                              nvalid - n0, acc[vd]);
+                if constexpr (kMultiBlock) {
+                    int j_cur = 0;
+                    int off_cur = off0;
+                    for (int b = 0; b < n_blk; ++b) {
+                        const int take = min(nvalid - j_cur, a.block_tokens - off_cur);
+                        const size_t phys =
+                            (size_t)s_tile_pb[b] * a.block_stride_cells + (size_t)off_cur;
+                        kv8_bt_accum_v_span<D, G>(vcol + phys * D, vrow + phys * groups, s_p, j_cur,
+                                                  take, acc[vd]);
+                        j_cur += take;
+                        off_cur = 0;
+                    }
+                } else {
+                    const int n0 = single_block ? nvalid : min(nvalid, split_j);
+                    kv8_bt_accum_v_span<D, G>(vcol + phys0 * D, vrow + phys0 * groups, s_p, 0, n0,
+                                              acc[vd]);
+                    if (n0 < nvalid) {
+                        kv8_bt_accum_v_span<D, G>(vcol + phys1 * D, vrow + phys1 * groups, s_p, n0,
+                                                  nvalid - n0, acc[vd]);
+                    }
                 }
             }
         }
@@ -505,7 +567,7 @@ __global__ void __launch_bounds__(D) kv8_bt_decode_combine_k(DecodeMultiArgs a) 
     float *o = a.out + ((size_t)t * a.n_head + h) * D + d;
     const inference_cuda_kv8_bt_row &rw = a.rows[t];
     const int kv_len = *(const int *)((const char *)rw.step + INFERENCE_CUDA_STEP_KV_LEN_OFFSET);
-    const long long max_tokens = (long long)rw.max_blocks * kBlockTokens;
+    const long long max_tokens = (long long)rw.max_blocks * a.block_tokens;
     if (kv_len < 1 || rw.max_blocks <= 0 || rw.block_table == nullptr ||
         (long long)kv_len > max_tokens) {
         *o = nan_f32();
@@ -540,10 +602,11 @@ bool valid_planes(const void *kc, const void *ks, const void *vc, const void *vs
            aligned_to(kc, 4) && aligned_to(ks, 4) && aligned_to(vc, 4) && aligned_to(vs, 4);
 }
 
-bool valid_append_geom(int n_kv_head, int head_dim, int total_blocks, int code_scale) {
-    return n_kv_head >= 1 && n_kv_head <= kMaxKvHeads && head_dim >= kMinHead &&
-           head_dim <= kMaxHead && head_dim % kQuant == 0 && total_blocks >= 2 &&
-           total_blocks <= kMaxBlocks &&
+bool valid_append_geom(int n_kv_head, int head_dim, int total_blocks, int code_scale,
+                       int block_tokens) {
+    return valid_block_tokens(block_tokens) && n_kv_head >= 1 && n_kv_head <= kMaxKvHeads &&
+           head_dim >= kMinHead && head_dim <= kMaxHead && head_dim % kQuant == 0 &&
+           total_blocks >= 2 && total_blocks <= max_blocks_for(block_tokens) &&
            (code_scale == kStoredHalf || code_scale == kUnroundedF32);
 }
 
@@ -561,10 +624,11 @@ bool valid_gqa_head_dim(int n_head, int n_kv_head, int head_dim, bool &g16, bool
 }
 
 bool valid_layout_strides(int layout_mode, int total_blocks, int code_stride_blocks,
-                          int scale_stride_blocks) {
+                          int scale_stride_blocks, int block_tokens) {
+    const int max_blocks = max_blocks_for(block_tokens);
     if (layout_mode == INFERENCE_CUDA_KV8_BT_LAYOUT_HEAD_MAJOR) {
-        return code_stride_blocks >= total_blocks && code_stride_blocks <= kMaxBlocks &&
-               scale_stride_blocks >= total_blocks && scale_stride_blocks <= kMaxBlocks;
+        return code_stride_blocks >= total_blocks && code_stride_blocks <= max_blocks &&
+               scale_stride_blocks >= total_blocks && scale_stride_blocks <= max_blocks;
     }
     if (layout_mode == INFERENCE_CUDA_KV8_BT_LAYOUT_BLOCK_MAJOR) {
         return code_stride_blocks == total_blocks && scale_stride_blocks == total_blocks;
@@ -573,23 +637,27 @@ bool valid_layout_strides(int layout_mode, int total_blocks, int code_stride_blo
 }
 
 void compute_layout_strides(int layout_mode, int n_kv_head, int code_stride_blocks,
-                            int scale_stride_blocks, size_t &code_head_cells,
+                            int scale_stride_blocks, int block_tokens, size_t &code_head_cells,
                             size_t &scale_head_cells, size_t &block_stride_cells) {
     if (layout_mode == INFERENCE_CUDA_KV8_BT_LAYOUT_HEAD_MAJOR) {
-        code_head_cells = (size_t)code_stride_blocks * kBlockTokens;
-        scale_head_cells = (size_t)scale_stride_blocks * kBlockTokens;
-        block_stride_cells = (size_t)kBlockTokens;
+        code_head_cells = (size_t)code_stride_blocks * block_tokens;
+        scale_head_cells = (size_t)scale_stride_blocks * block_tokens;
+        block_stride_cells = (size_t)block_tokens;
     } else {
-        code_head_cells = (size_t)kBlockTokens;
-        scale_head_cells = (size_t)kBlockTokens;
-        block_stride_cells = (size_t)n_kv_head * kBlockTokens;
+        code_head_cells = (size_t)block_tokens;
+        scale_head_cells = (size_t)block_tokens;
+        block_stride_cells = (size_t)n_kv_head * block_tokens;
     }
 }
 
 template <int D, int G>
 Failure launch_decode_spec(const DecodeMultiArgs &a, cudaStream_t s) {
     Failure failure;
-    kv8_bt_decode_part_k<D, G><<<dim3(a.max_splits, a.n_kv_head, a.n), 256, 0, s>>>(a);
+    if (a.block_tokens < kTile) {
+        kv8_bt_decode_part_k<D, G, true><<<dim3(a.max_splits, a.n_kv_head, a.n), 256, 0, s>>>(a);
+    } else {
+        kv8_bt_decode_part_k<D, G, false><<<dim3(a.max_splits, a.n_kv_head, a.n), 256, 0, s>>>(a);
+    }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     if (failure.ok()) {
         kv8_bt_decode_combine_k<D, G><<<dim3(a.n_head, a.n), D, 0, s>>>(a);
@@ -609,7 +677,7 @@ struct CascadeDecodeArgs {
     int p_chunk;
 };
 
-template <int D, int G>
+template <int D, int G, bool kMultiBlock>
 __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs a) {
     constexpr int NCH = D / 128;
     constexpr int VDIMS = (D + 255) / 256;
@@ -628,6 +696,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     __shared__ float s_corr[kCascadeM][G];
     __shared__ float s_m_run[kCascadeM][G];
     __shared__ float s_l_run[kCascadeM][G];
+    [[maybe_unused]] __shared__ uint32_t s_tile_pb[kMultiBlock ? kMaxTileBlocks : 1];
+    [[maybe_unused]] __shared__ int s_tile_poison;
 
     const int s = blockIdx.x, kvh = blockIdx.y, g0 = blockIdx.z * kCascadeM;
     const int m_seq = min(kCascadeM, a.base.n - g0);
@@ -639,7 +709,7 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     const int k_end = min(a.shared_prefix_tokens, k_begin + a.p_chunk);
     const inference_cuda_kv8_bt_row &rw0 = a.base.rows[g0];
     const uint32_t *bt0 = (const uint32_t *)rw0.block_table;
-    const int shared_blocks = a.shared_prefix_tokens >> kBlockShift;
+    const int shared_blocks = a.shared_prefix_tokens >> a.base.block_shift;
 
     const size_t code_stride = a.base.code_head_cells * D;
     const size_t scale_stride = a.base.scale_head_cells * kGroups;
@@ -666,20 +736,43 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     bool poisoned = (bt0 == nullptr || rw0.max_blocks < shared_blocks);
     for (int base = k_begin; !poisoned && base < k_end; base += kTile) {
         const int nvalid = min(kTile, k_end - base);
-        const int lb0 = base >> kBlockShift;
-        const int off0 = base & kBlockMask;
-        const bool single_block = (off0 + nvalid) <= kBlockTokens;
-        const uint32_t pb0 = (lb0 < rw0.max_blocks) ? bt0[lb0] : kNullBlock;
-        const uint32_t pb1 =
-            single_block ? pb0 : ((lb0 + 1 < rw0.max_blocks) ? bt0[lb0 + 1] : kNullBlock);
-        if (pb0 == kNullBlock || pb0 >= (uint32_t)a.base.total_blocks || pb1 == kNullBlock ||
-            pb1 >= (uint32_t)a.base.total_blocks) {
-            poisoned = true;
-            break;
+        const int lb0 = base >> a.base.block_shift;
+        const int off0 = base & a.base.block_mask;
+        bool single_block = true;
+        size_t phys0 = 0, phys1 = 0;
+        int split_j = nvalid;
+        if constexpr (kMultiBlock) {
+            const int n_blk = (off0 + nvalid + a.base.block_mask) >> a.base.block_shift;
+            if (tid == 0) {
+                int p = 0;
+                for (int b = 0; b < n_blk; ++b) {
+                    const uint32_t pb = (lb0 + b < rw0.max_blocks) ? bt0[lb0 + b] : kNullBlock;
+                    if (pb == kNullBlock || pb >= (uint32_t)a.base.total_blocks) {
+                        p = 1;
+                    }
+                    s_tile_pb[b] = pb;
+                }
+                s_tile_poison = p;
+            }
+            __syncthreads();
+            if (s_tile_poison != 0) {
+                poisoned = true;
+                break;
+            }
+        } else {
+            single_block = (off0 + nvalid) <= a.base.block_tokens;
+            const uint32_t pb0 = (lb0 < rw0.max_blocks) ? bt0[lb0] : kNullBlock;
+            const uint32_t pb1 =
+                single_block ? pb0 : ((lb0 + 1 < rw0.max_blocks) ? bt0[lb0 + 1] : kNullBlock);
+            if (pb0 == kNullBlock || pb0 >= (uint32_t)a.base.total_blocks || pb1 == kNullBlock ||
+                pb1 >= (uint32_t)a.base.total_blocks) {
+                poisoned = true;
+                break;
+            }
+            phys0 = (size_t)pb0 * a.base.block_stride_cells + off0;
+            phys1 = (size_t)pb1 * a.base.block_stride_cells;
+            split_j = a.base.block_tokens - off0;
         }
-        const size_t phys0 = (size_t)pb0 * a.base.block_stride_cells + off0;
-        const size_t phys1 = (size_t)pb1 * a.base.block_stride_cells;
-        const int split_j = kBlockTokens - off0;
 
         // Cooperative 128-bit HBM load of K tile ONCE for all m_seq sequences in this CTA group.
         {
@@ -688,16 +781,32 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
             for (int idx = tid; idx < nvalid * kVecPerKey; idx += 256) {
                 const int j = idx / kVecPerKey;
                 const int v_off = (idx % kVecPerKey) * 16;
-                const size_t phys_cell =
-                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                size_t phys_cell;
+                if constexpr (kMultiBlock) {
+                    const int rel = off0 + j;
+                    phys_cell =
+                        (size_t)s_tile_pb[rel >> a.base.block_shift] * a.base.block_stride_cells +
+                        (size_t)(rel & a.base.block_mask);
+                } else {
+                    phys_cell =
+                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                }
                 *reinterpret_cast<int4 *>(&s_kv_codes[j][v_off]) =
                     *reinterpret_cast<const int4 *>(kc_base + phys_cell * D + v_off);
             }
             for (int idx = tid; idx < nvalid * kScaleVecsPerKey; idx += 256) {
                 const int j = idx / kScaleVecsPerKey;
                 const int g_off = (idx % kScaleVecsPerKey) * 4;
-                const size_t phys_cell =
-                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                size_t phys_cell;
+                if constexpr (kMultiBlock) {
+                    const int rel = off0 + j;
+                    phys_cell =
+                        (size_t)s_tile_pb[rel >> a.base.block_shift] * a.base.block_stride_cells +
+                        (size_t)(rel & a.base.block_mask);
+                } else {
+                    phys_cell =
+                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                }
                 *reinterpret_cast<uint2 *>(&s_kv_scales[j][g_off]) =
                     *reinterpret_cast<const uint2 *>(ks_base + phys_cell * kGroups + g_off);
             }
@@ -777,16 +886,32 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
             for (int idx = tid; idx < nvalid * kVecPerKey; idx += 256) {
                 const int j = idx / kVecPerKey;
                 const int v_off = (idx % kVecPerKey) * 16;
-                const size_t phys_cell =
-                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                size_t phys_cell;
+                if constexpr (kMultiBlock) {
+                    const int rel = off0 + j;
+                    phys_cell =
+                        (size_t)s_tile_pb[rel >> a.base.block_shift] * a.base.block_stride_cells +
+                        (size_t)(rel & a.base.block_mask);
+                } else {
+                    phys_cell =
+                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                }
                 *reinterpret_cast<int4 *>(&s_kv_codes[j][v_off]) =
                     *reinterpret_cast<const int4 *>(vc_base + phys_cell * D + v_off);
             }
             for (int idx = tid; idx < nvalid * kScaleVecsPerKey; idx += 256) {
                 const int j = idx / kScaleVecsPerKey;
                 const int g_off = (idx % kScaleVecsPerKey) * 4;
-                const size_t phys_cell =
-                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                size_t phys_cell;
+                if constexpr (kMultiBlock) {
+                    const int rel = off0 + j;
+                    phys_cell =
+                        (size_t)s_tile_pb[rel >> a.base.block_shift] * a.base.block_stride_cells +
+                        (size_t)(rel & a.base.block_mask);
+                } else {
+                    phys_cell =
+                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                }
                 *reinterpret_cast<uint2 *>(&s_kv_scales[j][g_off]) =
                     *reinterpret_cast<const uint2 *>(vs_base + phys_cell * kGroups + g_off);
             }
@@ -851,7 +976,7 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     }
 }
 
-template <int D, int G>
+template <int D, int G, bool kMultiBlock>
 __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs a) {
     constexpr int NCH = D / 128;
     constexpr int VDIMS = (D + 255) / 256;
@@ -861,13 +986,15 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
     __shared__ float s_sc[G][kTile + 1];
     __shared__ __align__(16) float s_p[kTile][G];
     __shared__ float s_corr[G];
+    [[maybe_unused]] __shared__ uint32_t s_tile_pb[kMultiBlock ? kMaxTileBlocks : 1];
+    [[maybe_unused]] __shared__ int s_tile_poison;
 
     const int s = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const inference_cuda_kv8_bt_row &rw = a.base.rows[t];
     const int kv_len = *(const int *)((const char *)rw.step + INFERENCE_CUDA_STEP_KV_LEN_OFFSET);
     const uint32_t *bt = (const uint32_t *)rw.block_table;
-    const long long max_tokens = (long long)rw.max_blocks * kBlockTokens;
+    const long long max_tokens = (long long)rw.max_blocks * a.base.block_tokens;
     if (kv_len <= a.shared_prefix_tokens || rw.max_blocks <= 0 || bt == nullptr ||
         (long long)kv_len > max_tokens) {
         return;
@@ -925,27 +1052,59 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
     for (int base = k_begin; base < k_end; base += kTile) {
         const int nvalid = min(kTile, k_end - base);
         const int pos0 = first + base;
-        const int lb0 = pos0 >> kBlockShift;
-        const int off0 = pos0 & kBlockMask;
-        const bool single_block = (off0 + nvalid) <= kBlockTokens;
-        const uint32_t pb0 = (lb0 < rw.max_blocks) ? bt[lb0] : kNullBlock;
-        const uint32_t pb1 =
-            single_block ? pb0 : ((lb0 + 1 < rw.max_blocks) ? bt[lb0 + 1] : kNullBlock);
-        if (pb0 == kNullBlock || pb0 >= (uint32_t)a.base.total_blocks || pb1 == kNullBlock ||
-            pb1 >= (uint32_t)a.base.total_blocks) {
-            poisoned = true;
-            break;
+        const int lb0 = pos0 >> a.base.block_shift;
+        const int off0 = pos0 & a.base.block_mask;
+        bool single_block = true;
+        size_t phys0 = 0, phys1 = 0;
+        int split_j = nvalid;
+        int n_blk = 1;
+        if constexpr (kMultiBlock) {
+            n_blk = (off0 + nvalid + a.base.block_mask) >> a.base.block_shift;
+            if (tid == 0) {
+                int p = 0;
+                for (int b = 0; b < n_blk; ++b) {
+                    const uint32_t pb = (lb0 + b < rw.max_blocks) ? bt[lb0 + b] : kNullBlock;
+                    if (pb == kNullBlock || pb >= (uint32_t)a.base.total_blocks) {
+                        p = 1;
+                    }
+                    s_tile_pb[b] = pb;
+                }
+                s_tile_poison = p;
+            }
+            __syncthreads();
+            if (s_tile_poison != 0) {
+                poisoned = true;
+                break;
+            }
+        } else {
+            single_block = (off0 + nvalid) <= a.base.block_tokens;
+            const uint32_t pb0 = (lb0 < rw.max_blocks) ? bt[lb0] : kNullBlock;
+            const uint32_t pb1 =
+                single_block ? pb0 : ((lb0 + 1 < rw.max_blocks) ? bt[lb0 + 1] : kNullBlock);
+            if (pb0 == kNullBlock || pb0 >= (uint32_t)a.base.total_blocks || pb1 == kNullBlock ||
+                pb1 >= (uint32_t)a.base.total_blocks) {
+                poisoned = true;
+                break;
+            }
+            phys0 = (size_t)pb0 * a.base.block_stride_cells + off0;
+            phys1 = (size_t)pb1 * a.base.block_stride_cells;
+            split_j = a.base.block_tokens - off0;
         }
-        const size_t phys0 = (size_t)pb0 * a.base.block_stride_cells + off0;
-        const size_t phys1 = (size_t)pb1 * a.base.block_stride_cells;
-        const int split_j = kBlockTokens - off0;
 
 #pragma unroll
         for (int i = 0; i < kTile / 8; ++i) {
             const int j = warp + 8 * i;
             if (j < nvalid) {
-                const size_t phys_cell =
-                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                size_t phys_cell;
+                if constexpr (kMultiBlock) {
+                    const int rel = off0 + j;
+                    phys_cell =
+                        (size_t)s_tile_pb[rel >> a.base.block_shift] * a.base.block_stride_cells +
+                        (size_t)(rel & a.base.block_mask);
+                } else {
+                    phys_cell =
+                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                }
                 const signed char *kc = k_codes_h + phys_cell * D;
                 const unsigned short *ks = k_scales_h + phys_cell * groups;
                 float dots[G];
@@ -1013,12 +1172,26 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
             if (d < D) {
                 const signed char *vcol = v_codes_h + d;
                 const unsigned short *vrow = v_scales_h + (d / kQuant);
-                const int n0 = single_block ? nvalid : min(nvalid, split_j);
-                kv8_bt_accum_v_span<D, G>(vcol + phys0 * D, vrow + phys0 * groups, s_p, 0, n0,
-                                          acc[vd]);
-                if (n0 < nvalid) {
-                    kv8_bt_accum_v_span<D, G>(vcol + phys1 * D, vrow + phys1 * groups, s_p, n0,
-                                              nvalid - n0, acc[vd]);
+                if constexpr (kMultiBlock) {
+                    int j_cur = 0;
+                    int off_cur = off0;
+                    for (int b = 0; b < n_blk; ++b) {
+                        const int take = min(nvalid - j_cur, a.base.block_tokens - off_cur);
+                        const size_t phys =
+                            (size_t)s_tile_pb[b] * a.base.block_stride_cells + (size_t)off_cur;
+                        kv8_bt_accum_v_span<D, G>(vcol + phys * D, vrow + phys * groups, s_p, j_cur,
+                                                  take, acc[vd]);
+                        j_cur += take;
+                        off_cur = 0;
+                    }
+                } else {
+                    const int n0 = single_block ? nvalid : min(nvalid, split_j);
+                    kv8_bt_accum_v_span<D, G>(vcol + phys0 * D, vrow + phys0 * groups, s_p, 0, n0,
+                                              acc[vd]);
+                    if (n0 < nvalid) {
+                        kv8_bt_accum_v_span<D, G>(vcol + phys1 * D, vrow + phys1 * groups, s_p, n0,
+                                                  nvalid - n0, acc[vd]);
+                    }
                 }
             }
         }
@@ -1060,7 +1233,7 @@ __global__ void __launch_bounds__(D) kv8_bt_cascade_combine_k(CascadeDecodeArgs 
     float *o = a.base.out + ((size_t)t * a.base.n_head + h) * D + d;
     const inference_cuda_kv8_bt_row &rw = a.base.rows[t];
     const int kv_len = *(const int *)((const char *)rw.step + INFERENCE_CUDA_STEP_KV_LEN_OFFSET);
-    const long long max_tokens = (long long)rw.max_blocks * kBlockTokens;
+    const long long max_tokens = (long long)rw.max_blocks * a.base.block_tokens;
     if (kv_len <= a.shared_prefix_tokens || rw.max_blocks <= 0 || rw.block_table == nullptr ||
         (long long)kv_len > max_tokens) {
         *o = nan_f32();
@@ -1103,7 +1276,7 @@ __global__ void __launch_bounds__(D)
     float *o = a.base.out + ((size_t)t * a.base.n_head + h) * D + d;
     const inference_cuda_kv8_bt_row &rw = a.base.rows[t];
     const int kv_len = *(const int *)((const char *)rw.step + INFERENCE_CUDA_STEP_KV_LEN_OFFSET);
-    const long long max_tokens = (long long)rw.max_blocks * kBlockTokens;
+    const long long max_tokens = (long long)rw.max_blocks * a.base.block_tokens;
     if (kv_len <= a.shared_prefix_tokens || rw.max_blocks <= 0 || rw.block_table == nullptr ||
         (long long)kv_len > max_tokens) {
         *o = nan_f32();
@@ -1183,7 +1356,13 @@ Failure launch_cascade_suffix_combine_spec(const CascadeDecodeArgs &a, const flo
                                            int prefix_min_keys, cudaStream_t s) {
     Failure failure;
     const int rem_splits = a.base.max_splits - a.n_prefix_splits;
-    kv8_bt_cascade_suffix_k<D, G><<<dim3(rem_splits, a.base.n_kv_head, a.base.n), 256, 0, s>>>(a);
+    if (a.base.block_tokens < kTile) {
+        kv8_bt_cascade_suffix_k<D, G, true>
+            <<<dim3(rem_splits, a.base.n_kv_head, a.base.n), 256, 0, s>>>(a);
+    } else {
+        kv8_bt_cascade_suffix_k<D, G, false>
+            <<<dim3(rem_splits, a.base.n_kv_head, a.base.n), 256, 0, s>>>(a);
+    }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     if (failure.ok()) {
         kv8_bt_cascade_combine_tc_k<D, G>
@@ -1198,12 +1377,22 @@ Failure launch_cascade_decode_spec(const CascadeDecodeArgs &a, cudaStream_t s) {
     Failure failure;
     const int n_groups = (a.base.n + kCascadeM - 1) / kCascadeM;
     const int rem_splits = a.base.max_splits - a.n_prefix_splits;
-    kv8_bt_cascade_prefix_k<D, G>
-        <<<dim3(a.n_prefix_splits, a.base.n_kv_head, n_groups), 256, 0, s>>>(a);
+    if (a.base.block_tokens < kTile) {
+        kv8_bt_cascade_prefix_k<D, G, true>
+            <<<dim3(a.n_prefix_splits, a.base.n_kv_head, n_groups), 256, 0, s>>>(a);
+    } else {
+        kv8_bt_cascade_prefix_k<D, G, false>
+            <<<dim3(a.n_prefix_splits, a.base.n_kv_head, n_groups), 256, 0, s>>>(a);
+    }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     if (failure.ok()) {
-        kv8_bt_cascade_suffix_k<D, G><<<dim3(rem_splits, a.base.n_kv_head, a.base.n), 256, 0, s>>>(
-            a);
+        if (a.base.block_tokens < kTile) {
+            kv8_bt_cascade_suffix_k<D, G, true>
+                <<<dim3(rem_splits, a.base.n_kv_head, a.base.n), 256, 0, s>>>(a);
+        } else {
+            kv8_bt_cascade_suffix_k<D, G, false>
+                <<<dim3(rem_splits, a.base.n_kv_head, a.base.n), 256, 0, s>>>(a);
+        }
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     }
     if (failure.ok()) {
@@ -1228,10 +1417,11 @@ struct PrefillArgs {
     size_t scale_head_cells;
     size_t block_stride_cells;
     int pos0, m, ld, n_head, n_kv_head, total_blocks, max_blocks, window;
+    int block_tokens, block_shift, block_mask;
     float scale;
 };
 
-template <int D, int G>
+template <int D, int G, bool kMultiBlock>
 __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
     constexpr int NCH = D / 128;
     constexpr int VDIMS = (D + 255) / 256;
@@ -1242,11 +1432,13 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
     __shared__ __align__(16) float s_p[kTile][G];
     __shared__ float s_corr[G];
     __shared__ float s_l[G];
+    [[maybe_unused]] __shared__ uint32_t s_tile_pb[kMultiBlock ? kMaxTileBlocks : 1];
+    [[maybe_unused]] __shared__ int s_tile_poison;
 
     const int kvh = blockIdx.x, t = blockIdx.y;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int kv_len = a.pos0 + t + 1;
-    const long long max_tokens = (long long)a.max_blocks * kBlockTokens;
+    const long long max_tokens = (long long)a.max_blocks * a.block_tokens;
     if (kv_len < 1 || (long long)kv_len > max_tokens) {
 #pragma unroll
         for (int vd = 0; vd < VDIMS; ++vd) {
@@ -1307,27 +1499,58 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
     for (int base = 0; base < count; base += kTile) {
         const int nvalid = min(kTile, count - base);
         const int pos_b = first + base;
-        const int lb0 = pos_b >> kBlockShift;
-        const int off0 = pos_b & kBlockMask;
-        const bool single_block = (off0 + nvalid) <= kBlockTokens;
-        const uint32_t pb0 = (lb0 < a.max_blocks) ? a.block_table[lb0] : kNullBlock;
-        const uint32_t pb1 =
-            single_block ? pb0 : ((lb0 + 1 < a.max_blocks) ? a.block_table[lb0 + 1] : kNullBlock);
-        if (pb0 == kNullBlock || pb0 >= (uint32_t)a.total_blocks || pb1 == kNullBlock ||
-            pb1 >= (uint32_t)a.total_blocks) {
-            poisoned = true;
-            break;
+        const int lb0 = pos_b >> a.block_shift;
+        const int off0 = pos_b & a.block_mask;
+        bool single_block = true;
+        size_t phys0 = 0, phys1 = 0;
+        int split_j = nvalid;
+        int n_blk = 1;
+        if constexpr (kMultiBlock) {
+            n_blk = (off0 + nvalid + a.block_mask) >> a.block_shift;
+            if (tid == 0) {
+                int p = 0;
+                for (int b = 0; b < n_blk; ++b) {
+                    const uint32_t pb = (lb0 + b < a.max_blocks) ? a.block_table[lb0 + b] : kNullBlock;
+                    if (pb == kNullBlock || pb >= (uint32_t)a.total_blocks) {
+                        p = 1;
+                    }
+                    s_tile_pb[b] = pb;
+                }
+                s_tile_poison = p;
+            }
+            __syncthreads();
+            if (s_tile_poison != 0) {
+                poisoned = true;
+                break;
+            }
+        } else {
+            single_block = (off0 + nvalid) <= a.block_tokens;
+            const uint32_t pb0 = (lb0 < a.max_blocks) ? a.block_table[lb0] : kNullBlock;
+            const uint32_t pb1 =
+                single_block ? pb0 : ((lb0 + 1 < a.max_blocks) ? a.block_table[lb0 + 1] : kNullBlock);
+            if (pb0 == kNullBlock || pb0 >= (uint32_t)a.total_blocks || pb1 == kNullBlock ||
+                pb1 >= (uint32_t)a.total_blocks) {
+                poisoned = true;
+                break;
+            }
+            phys0 = (size_t)pb0 * a.block_stride_cells + off0;
+            phys1 = (size_t)pb1 * a.block_stride_cells;
+            split_j = a.block_tokens - off0;
         }
-        const size_t phys0 = (size_t)pb0 * a.block_stride_cells + off0;
-        const size_t phys1 = (size_t)pb1 * a.block_stride_cells;
-        const int split_j = kBlockTokens - off0;
 
 #pragma unroll
         for (int i = 0; i < kTile / 8; ++i) {
             const int j = warp + 8 * i;
             if (j < nvalid) {
-                const size_t phys_cell =
-                    (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                size_t phys_cell;
+                if constexpr (kMultiBlock) {
+                    const int rel = off0 + j;
+                    phys_cell = (size_t)s_tile_pb[rel >> a.block_shift] * a.block_stride_cells +
+                                (size_t)(rel & a.block_mask);
+                } else {
+                    phys_cell =
+                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                }
                 const signed char *kc = k_codes_h + phys_cell * D;
                 const unsigned short *ks = k_scales_h + phys_cell * groups;
                 float dots[G];
@@ -1395,12 +1618,31 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
             if (d < D) {
                 const signed char *vcol = v_codes_h + d;
                 const unsigned short *vrow = v_scales_h + (d / kQuant);
+                if constexpr (kMultiBlock) {
+                    int j_cur = 0;
+                    int off_cur = off0;
+                    for (int b = 0; b < n_blk; ++b) {
+                        const int take = min(nvalid - j_cur, a.block_tokens - off_cur);
+                        const size_t phys =
+                            (size_t)s_tile_pb[b] * a.block_stride_cells + (size_t)off_cur;
+                        const signed char *vc = vcol + phys * D;
+                        const unsigned short *vs = vrow + phys * groups;
+                        for (int jj = 0; jj < take; ++jj) {
+                            const float v = h2f(vs[(size_t)jj * groups]) * (float)vc[(size_t)jj * D];
+                            kv8_bt_accum_pv_row<G>(s_p[j_cur + jj], v, acc[vd]);
+                        }
+                        j_cur += take;
+                        off_cur = 0;
+                    }
+                } else {
 #pragma unroll 4
-                for (int j = 0; j < nvalid; ++j) {
-                    const size_t phys_cell =
-                        (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
-                    const float v = h2f(vrow[phys_cell * groups]) * (float)vcol[phys_cell * D];
-                    kv8_bt_accum_pv_row<G>(s_p[j], v, acc[vd]);
+                    for (int j = 0; j < nvalid; ++j) {
+                        const size_t phys_cell =
+                            (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
+                        const float v =
+                            h2f(vrow[phys_cell * groups]) * (float)vcol[phys_cell * D];
+                        kv8_bt_accum_pv_row<G>(s_p[j], v, acc[vd]);
+                    }
                 }
             }
         }
@@ -1439,7 +1681,11 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
 template <int D, int G>
 Failure launch_prefill_spec(const PrefillArgs &a, cudaStream_t s) {
     Failure failure;
-    kv8_bt_prefill_k<D, G><<<dim3(a.n_kv_head, a.m), 256, 0, s>>>(a);
+    if (a.block_tokens < kTile) {
+        kv8_bt_prefill_k<D, G, true><<<dim3(a.n_kv_head, a.m), 256, 0, s>>>(a);
+    } else {
+        kv8_bt_prefill_k<D, G, false><<<dim3(a.n_kv_head, a.m), 256, 0, s>>>(a);
+    }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     return failure;
 }
@@ -1456,9 +1702,12 @@ extern "C" int inference_cuda_kv8_bt_chunk_launch(const inference_cuda_kv8_bt_ch
             !aligned_to(in->status, 4) ||
             !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales) ||
             in->pos0 < 0 || in->t < 1 || in->t > kMaxChunk || in->max_blocks < 1 ||
-            !valid_append_geom(in->n_kv_head, in->head_dim, in->total_blocks, in->code_scale) ||
+            in->reserved != 0 ||
+            !valid_append_geom(in->n_kv_head, in->head_dim, in->total_blocks, in->code_scale,
+                               in->block_tokens) ||
+            in->max_blocks > max_blocks_for(in->block_tokens) ||
             !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
-                                  in->scale_stride_blocks)) {
+                                  in->scale_stride_blocks, in->block_tokens)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         ChunkArgs a = {};
@@ -1471,8 +1720,8 @@ extern "C" int inference_cuda_kv8_bt_chunk_launch(const inference_cuda_kv8_bt_ch
         a.block_table = (const uint32_t *)in->block_table;
         a.status = (int *)in->status;
         compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
-                               in->scale_stride_blocks, a.code_head_cells, a.scale_head_cells,
-                               a.block_stride_cells);
+                               in->scale_stride_blocks, in->block_tokens, a.code_head_cells,
+                               a.scale_head_cells, a.block_stride_cells);
         a.pos0 = in->pos0;
         a.t = in->t;
         a.n_kv_head = in->n_kv_head;
@@ -1480,6 +1729,8 @@ extern "C" int inference_cuda_kv8_bt_chunk_launch(const inference_cuda_kv8_bt_ch
         a.total_blocks = in->total_blocks;
         a.max_blocks = in->max_blocks;
         a.code_scale = in->code_scale;
+        a.block_shift = block_shift_for(in->block_tokens);
+        a.block_mask = in->block_tokens - 1;
         Failure failure;
         kv8_bt_chunk_k<<<dim3(a.n_kv_head, a.t), a.head_dim, 0, (cudaStream_t)stream>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
@@ -1498,10 +1749,11 @@ extern "C" int inference_cuda_kv8_bt_append_multi_launch(
             in->rows == nullptr || !aligned_to(in->k, 4) || !aligned_to(in->v, 4) ||
             !aligned_to(in->rows, 8) ||
             !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales) || in->n < 1 ||
-            in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS ||
-            !valid_append_geom(in->n_kv_head, in->head_dim, in->total_blocks, in->code_scale) ||
+            in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->reserved != 0 ||
+            !valid_append_geom(in->n_kv_head, in->head_dim, in->total_blocks, in->code_scale,
+                               in->block_tokens) ||
             !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
-                                  in->scale_stride_blocks)) {
+                                  in->scale_stride_blocks, in->block_tokens)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         AppendMultiArgs a = {};
@@ -1513,13 +1765,15 @@ extern "C" int inference_cuda_kv8_bt_append_multi_launch(
         a.v_scales = (unsigned short *)in->v_scales;
         a.rows = in->rows;
         compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
-                               in->scale_stride_blocks, a.code_head_cells, a.scale_head_cells,
-                               a.block_stride_cells);
+                               in->scale_stride_blocks, in->block_tokens, a.code_head_cells,
+                               a.scale_head_cells, a.block_stride_cells);
         a.n = in->n;
         a.n_kv_head = in->n_kv_head;
         a.head_dim = in->head_dim;
         a.total_blocks = in->total_blocks;
         a.code_scale = in->code_scale;
+        a.block_shift = block_shift_for(in->block_tokens);
+        a.block_mask = in->block_tokens - 1;
         Failure failure;
         kv8_bt_append_multi_k<<<dim3(a.n_kv_head, a.n), a.head_dim, 0, (cudaStream_t)stream>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
@@ -1545,13 +1799,14 @@ extern "C" int inference_cuda_kv8_bt_decode_multi_launch(
         const bool dim_ok = valid_gqa_head_dim(in->n_head, in->n_kv_head, in->head_dim, g16, g8);
         const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
         const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
-        if (!dim_ok || !gate_ok || !scale_ok || in->n < 1 ||
+        const bool bt_ok = valid_block_tokens(in->block_tokens);
+        if (!bt_ok || !dim_ok || !gate_ok || !scale_ok || in->n < 1 ||
             in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->total_blocks < 2 ||
-            in->total_blocks > kMaxBlocks || in->max_splits < 1 || in->max_splits > kMaxSplits ||
-            in->min_keys < kTile || in->min_keys % kTile != 0 || in->min_keys > (1 << 20) ||
-            in->window < 0 || in->reserved != 0 ||
+            in->total_blocks > max_blocks_for(in->block_tokens) || in->max_splits < 1 ||
+            in->max_splits > kMaxSplits || in->min_keys < kTile || in->min_keys % kTile != 0 ||
+            in->min_keys > (1 << 20) || in->window < 0 ||
             !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
-                                  in->scale_stride_blocks)) {
+                                  in->scale_stride_blocks, in->block_tokens)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         DecodeMultiArgs a = {};
@@ -1565,8 +1820,8 @@ extern "C" int inference_cuda_kv8_bt_decode_multi_launch(
         a.part = (float *)in->part;
         a.out = (float *)in->out;
         compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
-                               in->scale_stride_blocks, a.code_head_cells, a.scale_head_cells,
-                               a.block_stride_cells);
+                               in->scale_stride_blocks, in->block_tokens, a.code_head_cells,
+                               a.scale_head_cells, a.block_stride_cells);
         a.n = in->n;
         a.ld = in->ld;
         a.n_head = in->n_head;
@@ -1575,6 +1830,9 @@ extern "C" int inference_cuda_kv8_bt_decode_multi_launch(
         a.max_splits = in->max_splits;
         a.min_keys = in->min_keys;
         a.window = in->window;
+        a.block_tokens = in->block_tokens;
+        a.block_shift = block_shift_for(in->block_tokens);
+        a.block_mask = in->block_tokens - 1;
         a.scale = in->scale;
 
         const cudaStream_t s = (cudaStream_t)stream;
@@ -1618,16 +1876,17 @@ extern "C" int inference_cuda_kv8_bt_cascade_decode_multi_launch(
         const bool dim_ok = valid_gqa_head_dim(in->n_head, in->n_kv_head, in->head_dim, g16, g8);
         const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
         const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
-        const bool prefix_ok = cin->shared_prefix_tokens >= kBlockTokens &&
-                               (cin->shared_prefix_tokens % kBlockTokens) == 0 &&
-                               (cin->shared_prefix_tokens / kBlockTokens) < in->total_blocks;
-        if (!dim_ok || !gate_ok || !scale_ok || !prefix_ok || in->n < 2 ||
+        const bool bt_ok = valid_block_tokens(in->block_tokens);
+        const bool prefix_ok = bt_ok && cin->shared_prefix_tokens >= in->block_tokens &&
+                               (cin->shared_prefix_tokens % in->block_tokens) == 0 &&
+                               (cin->shared_prefix_tokens / in->block_tokens) < in->total_blocks;
+        if (!bt_ok || !dim_ok || !gate_ok || !scale_ok || !prefix_ok || in->n < 2 ||
             in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->total_blocks < 2 ||
-            in->total_blocks > kMaxBlocks || in->max_splits < 2 || in->max_splits > kMaxSplits ||
-            in->min_keys < kTile || in->min_keys % kTile != 0 || in->min_keys > (1 << 20) ||
-            in->window != 0 || in->reserved != 0 ||
+            in->total_blocks > max_blocks_for(in->block_tokens) || in->max_splits < 2 ||
+            in->max_splits > kMaxSplits || in->min_keys < kTile || in->min_keys % kTile != 0 ||
+            in->min_keys > (1 << 20) || in->window != 0 ||
             !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
-                                  in->scale_stride_blocks)) {
+                                  in->scale_stride_blocks, in->block_tokens)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         CascadeDecodeArgs ca = {};
@@ -1641,7 +1900,7 @@ extern "C" int inference_cuda_kv8_bt_cascade_decode_multi_launch(
         ca.base.part = (float *)in->part;
         ca.base.out = (float *)in->out;
         compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
-                               in->scale_stride_blocks, ca.base.code_head_cells,
+                               in->scale_stride_blocks, in->block_tokens, ca.base.code_head_cells,
                                ca.base.scale_head_cells, ca.base.block_stride_cells);
         ca.base.n = in->n;
         ca.base.ld = in->ld;
@@ -1651,6 +1910,9 @@ extern "C" int inference_cuda_kv8_bt_cascade_decode_multi_launch(
         ca.base.max_splits = in->max_splits;
         ca.base.min_keys = in->min_keys;
         ca.base.window = 0;
+        ca.base.block_tokens = in->block_tokens;
+        ca.base.block_shift = block_shift_for(in->block_tokens);
+        ca.base.block_mask = in->block_tokens - 1;
         ca.base.scale = in->scale;
         ca.shared_prefix_tokens = cin->shared_prefix_tokens;
         split_plan(ca.shared_prefix_tokens, ca.base.max_splits - 1, ca.base.min_keys, ca.p_chunk,
@@ -1699,18 +1961,20 @@ extern "C" int inference_cuda_kv8_bt_cascade_suffix_combine_launch(
         const bool dim_ok = valid_gqa_head_dim(in->n_head, in->n_kv_head, in->head_dim, g16, g8);
         const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
         const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
-        const bool prefix_ok = cin->shared_prefix_tokens >= kBlockTokens &&
-                               (cin->shared_prefix_tokens % kBlockTokens) == 0 &&
-                               (cin->shared_prefix_tokens / kBlockTokens) < in->total_blocks;
-        if (!dim_ok || !gate_ok || !scale_ok || !prefix_ok || in->n < 2 ||
+        const bool bt_ok = valid_block_tokens(in->block_tokens);
+        const bool prefix_ok = bt_ok && cin->shared_prefix_tokens >= in->block_tokens &&
+                               (cin->shared_prefix_tokens % in->block_tokens) == 0 &&
+                               (cin->shared_prefix_tokens / in->block_tokens) < in->total_blocks;
+        if (!bt_ok || !dim_ok || !gate_ok || !scale_ok || !prefix_ok || in->n < 2 ||
             in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->total_blocks < 2 ||
-            in->total_blocks > kMaxBlocks || in->max_splits < 2 || in->max_splits > kMaxSplits ||
-            n_prefix_splits < 1 || n_prefix_splits >= in->max_splits ||
-            prefix_min_keys < 32 || (prefix_min_keys % 32) != 0 || prefix_min_keys > (1 << 20) ||
+            in->total_blocks > max_blocks_for(in->block_tokens) || in->max_splits < 2 ||
+            in->max_splits > kMaxSplits || n_prefix_splits < 1 ||
+            n_prefix_splits >= in->max_splits || prefix_min_keys < 32 ||
+            (prefix_min_keys % 32) != 0 || prefix_min_keys > (1 << 20) ||
             in->min_keys < kTile || in->min_keys % kTile != 0 || in->min_keys > (1 << 20) ||
-            in->window != 0 || in->reserved != 0 ||
+            in->window != 0 ||
             !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
-                                  in->scale_stride_blocks)) {
+                                  in->scale_stride_blocks, in->block_tokens)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         CascadeDecodeArgs ca = {};
@@ -1724,7 +1988,7 @@ extern "C" int inference_cuda_kv8_bt_cascade_suffix_combine_launch(
         ca.base.part = (float *)in->part;
         ca.base.out = (float *)in->out;
         compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
-                               in->scale_stride_blocks, ca.base.code_head_cells,
+                               in->scale_stride_blocks, in->block_tokens, ca.base.code_head_cells,
                                ca.base.scale_head_cells, ca.base.block_stride_cells);
         ca.base.n = in->n;
         ca.base.ld = in->ld;
@@ -1734,6 +1998,9 @@ extern "C" int inference_cuda_kv8_bt_cascade_suffix_combine_launch(
         ca.base.max_splits = in->max_splits;
         ca.base.min_keys = in->min_keys;
         ca.base.window = 0;
+        ca.base.block_tokens = in->block_tokens;
+        ca.base.block_shift = block_shift_for(in->block_tokens);
+        ca.base.block_mask = in->block_tokens - 1;
         ca.base.scale = in->scale;
         ca.shared_prefix_tokens = cin->shared_prefix_tokens;
         ca.n_prefix_splits = n_prefix_splits;
@@ -1767,14 +2034,15 @@ extern "C" int inference_cuda_kv8_bt_copy_block_launch(
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (in == nullptr || stream == nullptr ||
             !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales) ||
-            in->n_kv_head < 1 || in->n_kv_head > kMaxKvHeads || in->head_dim < kMinHead ||
-            in->head_dim > kMaxHead || in->head_dim % kQuant != 0 || in->total_blocks < 3 ||
-            in->total_blocks > kMaxBlocks || in->src_block < 1 ||
+            !valid_block_tokens(in->block_tokens) || in->n_kv_head < 1 ||
+            in->n_kv_head > kMaxKvHeads || in->head_dim < kMinHead || in->head_dim > kMaxHead ||
+            in->head_dim % kQuant != 0 || in->total_blocks < 3 ||
+            in->total_blocks > max_blocks_for(in->block_tokens) || in->src_block < 1 ||
             in->src_block >= in->total_blocks || in->dst_block < 1 ||
             in->dst_block >= in->total_blocks || in->src_block == in->dst_block ||
-            in->valid_tokens < 1 || in->valid_tokens > kBlockTokens || in->reserved != 0 ||
+            in->valid_tokens < 1 || in->valid_tokens > in->block_tokens ||
             !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
-                                  in->scale_stride_blocks)) {
+                                  in->scale_stride_blocks, in->block_tokens)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         CopyBlockArgs a = {};
@@ -1783,8 +2051,8 @@ extern "C" int inference_cuda_kv8_bt_copy_block_launch(
         a.v_codes = (signed char *)in->v_codes;
         a.v_scales = (unsigned short *)in->v_scales;
         compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
-                               in->scale_stride_blocks, a.code_head_cells, a.scale_head_cells,
-                               a.block_stride_cells);
+                               in->scale_stride_blocks, in->block_tokens, a.code_head_cells,
+                               a.scale_head_cells, a.block_stride_cells);
         a.n_kv_head = in->n_kv_head;
         a.head_dim = in->head_dim;
         a.total_blocks = in->total_blocks;
@@ -1818,11 +2086,13 @@ extern "C" int inference_cuda_kv8_bt_prefill_launch(
         const bool dim_ok = valid_gqa_head_dim(in->n_head, in->n_kv_head, in->head_dim, g16, g8);
         const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
         const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
-        if (!dim_ok || !scale_ok || !gate_ok || in->pos0 < 0 || in->m < 1 || in->m > kMaxChunk ||
-            in->total_blocks < 2 || in->total_blocks > kMaxBlocks || in->max_blocks < 1 ||
-            in->window < 0 || in->reserved != 0 ||
+        const bool bt_ok = valid_block_tokens(in->block_tokens);
+        if (!bt_ok || !dim_ok || !scale_ok || !gate_ok || in->pos0 < 0 || in->m < 1 ||
+            in->m > kMaxChunk || in->total_blocks < 2 ||
+            in->total_blocks > max_blocks_for(in->block_tokens) || in->max_blocks < 1 ||
+            in->max_blocks > max_blocks_for(in->block_tokens) || in->window < 0 ||
             !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
-                                  in->scale_stride_blocks)) {
+                                  in->scale_stride_blocks, in->block_tokens)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         PrefillArgs a = {};
@@ -1835,8 +2105,8 @@ extern "C" int inference_cuda_kv8_bt_prefill_launch(
         a.block_table = (const uint32_t *)in->block_table;
         a.out = (float *)in->out;
         compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
-                               in->scale_stride_blocks, a.code_head_cells, a.scale_head_cells,
-                               a.block_stride_cells);
+                               in->scale_stride_blocks, in->block_tokens, a.code_head_cells,
+                               a.scale_head_cells, a.block_stride_cells);
         a.pos0 = in->pos0;
         a.m = in->m;
         a.ld = in->ld;
@@ -1845,6 +2115,9 @@ extern "C" int inference_cuda_kv8_bt_prefill_launch(
         a.total_blocks = in->total_blocks;
         a.max_blocks = in->max_blocks;
         a.window = in->window;
+        a.block_tokens = in->block_tokens;
+        a.block_shift = block_shift_for(in->block_tokens);
+        a.block_mask = in->block_tokens - 1;
         a.scale = in->scale;
 
         const cudaStream_t s = (cudaStream_t)stream;

@@ -8,8 +8,9 @@
  *   k_codes, v_codes     int8 [n_kv_head][total_blocks * 128][head_dim]
  *   k_scales, v_scales   fp16 [n_kv_head][total_blocks * 128][head_dim / 32]
  *
- * Block size is fixed at INFERENCE_CUDA_KV8_BT_BLOCK_TOKENS = 128 (aligned with
+ * Block size defaults to INFERENCE_CUDA_KV8_BT_BLOCK_TOKENS = 128 (aligned with
  * SessionParkStore::BLOCK_TOKENS and an exact multiple of the 64-key decode tile).
+ * Callers may pass block_tokens in {16, 32, 64, 128, 256} in every launch struct.
  * Block 0 (INFERENCE_CUDA_KV8_BT_NULL_BLOCK) is permanently reserved as unmapped;
  * any read or write resolving block 0 or block >= total_blocks is refused on device:
  *   - append/chunk writes nothing for that row and ORs mask 4 into its status word
@@ -31,6 +32,8 @@ extern "C" {
 #endif
 
 #define INFERENCE_CUDA_KV8_BT_BLOCK_TOKENS 128
+#define INFERENCE_CUDA_KV8_BT_MIN_BLOCK_TOKENS 16
+#define INFERENCE_CUDA_KV8_BT_MAX_BLOCK_TOKENS 256
 #define INFERENCE_CUDA_KV8_BT_NULL_BLOCK 0u
 #define INFERENCE_CUDA_KV8_BT_MAX_ROWS 256
 #define INFERENCE_CUDA_KV8_BT_LAYOUT_HEAD_MAJOR 0
@@ -64,6 +67,8 @@ typedef struct inference_cuda_kv8_bt_chunk_args {
     int layout_mode;         /* 0 = HeadMajor, 1 = BlockMajor */
     int code_stride_blocks;  /* HeadMajor: >= total_blocks; BlockMajor: == total_blocks */
     int scale_stride_blocks; /* HeadMajor: >= total_blocks; BlockMajor: == total_blocks */
+    int block_tokens;        /* 16, 32, 64, 128, or 256 */
+    int reserved;            /* must be 0 */
 } inference_cuda_kv8_bt_chunk_args;
 
 /* Batched multi-row decode append: n sequences sharing one physical layer slab. */
@@ -83,6 +88,8 @@ typedef struct inference_cuda_kv8_bt_append_multi_args {
     int layout_mode;         /* 0 = HeadMajor, 1 = BlockMajor */
     int code_stride_blocks;  /* HeadMajor: >= total_blocks; BlockMajor: == total_blocks */
     int scale_stride_blocks; /* HeadMajor: >= total_blocks; BlockMajor: == total_blocks */
+    int block_tokens;        /* 16, 32, 64, 128, or 256 */
+    int reserved;            /* must be 0 */
 } inference_cuda_kv8_bt_append_multi_args;
 
 /* Batched multi-row split-KV decode attention over a shared physical layer slab. */
@@ -109,7 +116,7 @@ typedef struct inference_cuda_kv8_bt_decode_multi_args {
     int layout_mode;         /* 0 = HeadMajor, 1 = BlockMajor */
     int code_stride_blocks;  /* HeadMajor: >= total_blocks; BlockMajor: == total_blocks */
     int scale_stride_blocks; /* HeadMajor: >= total_blocks; BlockMajor: == total_blocks */
-    int reserved;            /* must be 0 */
+    int block_tokens;        /* 16, 32, 64, 128, or 256 */
 } inference_cuda_kv8_bt_decode_multi_args;
 
 /* Two-stage shared-prefix cascade decode attention over a shared physical layer slab.
@@ -118,7 +125,7 @@ typedef struct inference_cuda_kv8_bt_decode_multi_args {
  * and combines all splits using the exact same attn_split_reduce path. */
 typedef struct inference_cuda_kv8_bt_cascade_decode_multi_args {
     inference_cuda_kv8_bt_decode_multi_args base;
-    int shared_prefix_tokens; /* >= 128, exact multiple of 128; all n sequences share blocks 0..P/128 */
+    int shared_prefix_tokens; /* >= block_tokens, multiple of block_tokens */
     int reserved;             /* must be 0 */
 } inference_cuda_kv8_bt_cascade_decode_multi_args;
 
@@ -133,11 +140,11 @@ typedef struct inference_cuda_kv8_bt_copy_block_args {
     int total_blocks;        /* mapped physical pool blocks including reserved block 0 (>= 3) */
     int src_block;           /* 1..total_blocks - 1 */
     int dst_block;           /* 1..total_blocks - 1, != src_block */
-    int valid_tokens;        /* 1..128 */
+    int valid_tokens;        /* 1..block_tokens */
     int layout_mode;         /* 0 = HeadMajor, 1 = BlockMajor */
     int code_stride_blocks;  /* HeadMajor: >= total_blocks; BlockMajor: == total_blocks */
     int scale_stride_blocks; /* HeadMajor: >= total_blocks; BlockMajor: == total_blocks */
-    int reserved;            /* must be 0 */
+    int block_tokens;        /* 16, 32, 64, 128, or 256 */
 } inference_cuda_kv8_bt_copy_block_args;
 
 /* Causal multi-row prefill attention over a shared physical block pool via device block_table. */
@@ -163,7 +170,7 @@ typedef struct inference_cuda_kv8_bt_prefill_args {
     int layout_mode;         /* 0 = HeadMajor, 1 = BlockMajor */
     int code_stride_blocks;  /* HeadMajor: >= total_blocks; BlockMajor: == total_blocks */
     int scale_stride_blocks; /* HeadMajor: >= total_blocks; BlockMajor: == total_blocks */
-    int reserved;            /* must be 0 */
+    int block_tokens;        /* 16, 32, 64, 128, or 256 */
 } inference_cuda_kv8_bt_prefill_args;
 
 #ifdef __cplusplus
@@ -171,21 +178,24 @@ static_assert(sizeof(inference_cuda_kv8_bt_row) == 24 &&
                   offsetof(inference_cuda_kv8_bt_row, step) == 8 &&
                   offsetof(inference_cuda_kv8_bt_row, max_blocks) == 16,
               "inference_cuda_kv8_bt_row layout");
-static_assert(sizeof(inference_cuda_kv8_bt_chunk_args) == 104 &&
+static_assert(sizeof(inference_cuda_kv8_bt_chunk_args) == 112 &&
                   offsetof(inference_cuda_kv8_bt_chunk_args, block_table) == 48 &&
                   offsetof(inference_cuda_kv8_bt_chunk_args, pos0) == 64 &&
-                  offsetof(inference_cuda_kv8_bt_chunk_args, layout_mode) == 92,
+                  offsetof(inference_cuda_kv8_bt_chunk_args, layout_mode) == 92 &&
+                  offsetof(inference_cuda_kv8_bt_chunk_args, block_tokens) == 104,
               "inference_cuda_kv8_bt_chunk_args layout");
-static_assert(sizeof(inference_cuda_kv8_bt_append_multi_args) == 88 &&
+static_assert(sizeof(inference_cuda_kv8_bt_append_multi_args) == 96 &&
                   offsetof(inference_cuda_kv8_bt_append_multi_args, rows) == 48 &&
                   offsetof(inference_cuda_kv8_bt_append_multi_args, n) == 56 &&
-                  offsetof(inference_cuda_kv8_bt_append_multi_args, layout_mode) == 76,
+                  offsetof(inference_cuda_kv8_bt_append_multi_args, layout_mode) == 76 &&
+                  offsetof(inference_cuda_kv8_bt_append_multi_args, block_tokens) == 88,
               "inference_cuda_kv8_bt_append_multi_args layout");
 static_assert(sizeof(inference_cuda_kv8_bt_decode_multi_args) == 128 &&
                   offsetof(inference_cuda_kv8_bt_decode_multi_args, rows) == 48 &&
                   offsetof(inference_cuda_kv8_bt_decode_multi_args, n) == 72 &&
                   offsetof(inference_cuda_kv8_bt_decode_multi_args, scale) == 108 &&
-                  offsetof(inference_cuda_kv8_bt_decode_multi_args, layout_mode) == 112,
+                  offsetof(inference_cuda_kv8_bt_decode_multi_args, layout_mode) == 112 &&
+                  offsetof(inference_cuda_kv8_bt_decode_multi_args, block_tokens) == 124,
               "inference_cuda_kv8_bt_decode_multi_args layout");
 static_assert(sizeof(inference_cuda_kv8_bt_cascade_decode_multi_args) == 136 &&
                   offsetof(inference_cuda_kv8_bt_cascade_decode_multi_args, shared_prefix_tokens) ==
@@ -194,34 +204,39 @@ static_assert(sizeof(inference_cuda_kv8_bt_cascade_decode_multi_args) == 136 &&
 static_assert(sizeof(inference_cuda_kv8_bt_copy_block_args) == 72 &&
                   offsetof(inference_cuda_kv8_bt_copy_block_args, n_kv_head) == 32 &&
                   offsetof(inference_cuda_kv8_bt_copy_block_args, valid_tokens) == 52 &&
-                  offsetof(inference_cuda_kv8_bt_copy_block_args, layout_mode) == 56,
+                  offsetof(inference_cuda_kv8_bt_copy_block_args, layout_mode) == 56 &&
+                  offsetof(inference_cuda_kv8_bt_copy_block_args, block_tokens) == 68,
               "inference_cuda_kv8_bt_copy_block_args layout");
 static_assert(sizeof(inference_cuda_kv8_bt_prefill_args) == 120 &&
                   offsetof(inference_cuda_kv8_bt_prefill_args, block_table) == 48 &&
                   offsetof(inference_cuda_kv8_bt_prefill_args, pos0) == 64 &&
                   offsetof(inference_cuda_kv8_bt_prefill_args, scale) == 100 &&
-                  offsetof(inference_cuda_kv8_bt_prefill_args, layout_mode) == 104,
+                  offsetof(inference_cuda_kv8_bt_prefill_args, layout_mode) == 104 &&
+                  offsetof(inference_cuda_kv8_bt_prefill_args, block_tokens) == 116,
               "inference_cuda_kv8_bt_prefill_args layout");
 #else
 _Static_assert(sizeof(inference_cuda_kv8_bt_row) == 24 &&
                    offsetof(inference_cuda_kv8_bt_row, step) == 8 &&
                    offsetof(inference_cuda_kv8_bt_row, max_blocks) == 16,
                "inference_cuda_kv8_bt_row layout");
-_Static_assert(sizeof(inference_cuda_kv8_bt_chunk_args) == 104 &&
+_Static_assert(sizeof(inference_cuda_kv8_bt_chunk_args) == 112 &&
                    offsetof(inference_cuda_kv8_bt_chunk_args, block_table) == 48 &&
                    offsetof(inference_cuda_kv8_bt_chunk_args, pos0) == 64 &&
-                   offsetof(inference_cuda_kv8_bt_chunk_args, layout_mode) == 92,
+                   offsetof(inference_cuda_kv8_bt_chunk_args, layout_mode) == 92 &&
+                   offsetof(inference_cuda_kv8_bt_chunk_args, block_tokens) == 104,
                "inference_cuda_kv8_bt_chunk_args layout");
-_Static_assert(sizeof(inference_cuda_kv8_bt_append_multi_args) == 88 &&
+_Static_assert(sizeof(inference_cuda_kv8_bt_append_multi_args) == 96 &&
                    offsetof(inference_cuda_kv8_bt_append_multi_args, rows) == 48 &&
                    offsetof(inference_cuda_kv8_bt_append_multi_args, n) == 56 &&
-                   offsetof(inference_cuda_kv8_bt_append_multi_args, layout_mode) == 76,
+                   offsetof(inference_cuda_kv8_bt_append_multi_args, layout_mode) == 76 &&
+                   offsetof(inference_cuda_kv8_bt_append_multi_args, block_tokens) == 88,
                "inference_cuda_kv8_bt_append_multi_args layout");
 _Static_assert(sizeof(inference_cuda_kv8_bt_decode_multi_args) == 128 &&
                    offsetof(inference_cuda_kv8_bt_decode_multi_args, rows) == 48 &&
                    offsetof(inference_cuda_kv8_bt_decode_multi_args, n) == 72 &&
                    offsetof(inference_cuda_kv8_bt_decode_multi_args, scale) == 108 &&
-                   offsetof(inference_cuda_kv8_bt_decode_multi_args, layout_mode) == 112,
+                   offsetof(inference_cuda_kv8_bt_decode_multi_args, layout_mode) == 112 &&
+                   offsetof(inference_cuda_kv8_bt_decode_multi_args, block_tokens) == 124,
                "inference_cuda_kv8_bt_decode_multi_args layout");
 _Static_assert(
     sizeof(inference_cuda_kv8_bt_cascade_decode_multi_args) == 136 &&
@@ -230,13 +245,15 @@ _Static_assert(
 _Static_assert(sizeof(inference_cuda_kv8_bt_copy_block_args) == 72 &&
                    offsetof(inference_cuda_kv8_bt_copy_block_args, n_kv_head) == 32 &&
                    offsetof(inference_cuda_kv8_bt_copy_block_args, valid_tokens) == 52 &&
-                   offsetof(inference_cuda_kv8_bt_copy_block_args, layout_mode) == 56,
+                   offsetof(inference_cuda_kv8_bt_copy_block_args, layout_mode) == 56 &&
+                   offsetof(inference_cuda_kv8_bt_copy_block_args, block_tokens) == 68,
                "inference_cuda_kv8_bt_copy_block_args layout");
 _Static_assert(sizeof(inference_cuda_kv8_bt_prefill_args) == 120 &&
                    offsetof(inference_cuda_kv8_bt_prefill_args, block_table) == 48 &&
                    offsetof(inference_cuda_kv8_bt_prefill_args, pos0) == 64 &&
                    offsetof(inference_cuda_kv8_bt_prefill_args, scale) == 100 &&
-                   offsetof(inference_cuda_kv8_bt_prefill_args, layout_mode) == 104,
+                   offsetof(inference_cuda_kv8_bt_prefill_args, layout_mode) == 104 &&
+                   offsetof(inference_cuda_kv8_bt_prefill_args, block_tokens) == 116,
                "inference_cuda_kv8_bt_prefill_args layout");
 #endif
 
