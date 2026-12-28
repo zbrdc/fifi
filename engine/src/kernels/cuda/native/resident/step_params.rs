@@ -91,12 +91,8 @@ pub(in crate::kernels::cuda) struct ArgmaxRaw<'a> {
     pub(in crate::kernels::cuda) n: c_int,
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(align)
-}
-
 fn check_params(params: &RawRange<'_>) -> Result<(), DeviceFailure> {
-    if fits(params, STEP_PARAMS_BYTES, WORD_ALIGN) {
+    if params.fits(STEP_PARAMS_BYTES, WORD_ALIGN) {
         return Ok(());
     }
     Err(invalid_argument())
@@ -109,12 +105,12 @@ fn check_argmax(call: &ArgmaxRaw<'_>) -> Result<usize, DeviceFailure> {
         .ok_or_else(invalid_argument)?;
     let logits_bytes = n.checked_mul(4).ok_or_else(invalid_argument)?;
     check_params(&call.params)?;
-    let sized = fits(&call.logits, logits_bytes, WORD_ALIGN)
-        && fits(&call.part, ARGMAX_PART_BYTES, WORD_ALIGN)
+    let sized = call.logits.fits(logits_bytes, WORD_ALIGN)
+        && call.part.fits(ARGMAX_PART_BYTES, WORD_ALIGN)
         && call
             .result
             .as_ref()
-            .is_none_or(|result| fits(result, RESULT_PAIR_BYTES, PAIR_ALIGN));
+            .is_none_or(|result| result.fits(RESULT_PAIR_BYTES, PAIR_ALIGN));
     if !sized {
         return Err(invalid_argument());
     }
@@ -176,11 +172,11 @@ pub(in crate::kernels::cuda) fn exl3_flag_clear_launch(
     stream: &RawStream,
     flag: RawRange<'_>,
 ) -> Result<(), DeviceFailure> {
-    if !fits(&flag, FLAG_BYTES, WORD_ALIGN) {
+    if !flag.fits(FLAG_BYTES, WORD_ALIGN) {
         return Err(invalid_argument());
     }
     let mut stage = STAGE_NONE;
-    // SAFETY: `fits` proved `flag` inside its live allocation, 4 bytes long and 4-byte aligned;
+    // SAFETY: `RawRange::fits` proved `flag` inside its live allocation, 4 bytes long and 4-byte aligned;
     // the entry repeats the alignment check on the address. The allocation outlives the queued
     // work (`inference_cuda_free` synchronizes first). `stream` is a live handle for the call and
     // `stage` is a live, writable c_int.
@@ -195,13 +191,13 @@ pub(in crate::kernels::cuda) fn exl3_flag_fold_launch(
     flag: RawRange<'_>,
 ) -> Result<(), DeviceFailure> {
     check_params(&params)?;
-    if !fits(&flag, FLAG_BYTES, WORD_ALIGN)
+    if !flag.fits(FLAG_BYTES, WORD_ALIGN)
         || !Span::of(&params, STEP_PARAMS_BYTES).apart(&Span::of(&flag, FLAG_BYTES))
     {
         return Err(invalid_argument());
     }
     let mut stage = STAGE_NONE;
-    // SAFETY: `check_params` and `fits` proved `params` (32 bytes) and `flag` (4 bytes) inside
+    // SAFETY: `check_params` and `RawRange::fits` proved `params` (32 bytes) and `flag` (4 bytes) inside
     // their live allocations, 4-byte aligned, and sharing no byte, so the two writes cannot
     // alias; the entry repeats the alignment checks on the addresses. The allocations outlive
     // the queued work (`inference_cuda_free` synchronizes first). `stream` is a live handle for

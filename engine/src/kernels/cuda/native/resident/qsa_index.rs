@@ -269,7 +269,7 @@ pub(in crate::kernels::cuda) struct QsaScoreRaw<'a> {
 
 /// `range` holds `need` bytes and starts 4-byte aligned.
 pub(super) fn fits(range: &RawRange<'_>, need: usize) -> bool {
-    range.bytes() >= need && range.offset().is_multiple_of(FLOAT)
+    range.fits(need, FLOAT)
 }
 
 fn word_fits(range: &Option<RawRange<'_>>) -> bool {

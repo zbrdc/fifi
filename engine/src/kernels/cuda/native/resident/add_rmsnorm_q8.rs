@@ -107,24 +107,21 @@ fn check_add_norm_q8(call: &AddNormQ8Raw<'_>) -> Result<(), DeviceFailure> {
     let all_rows = rows_bytes(row).ok_or_else(invalid_argument)?;
     let q8_need = q8_bytes_native(n).ok_or_else(invalid_argument)?;
     let q8_all = rows_bytes(q8_need).ok_or_else(invalid_argument)?;
-    let fits = |range: &RawRange<'_>, need: usize, align: usize| {
-        range.bytes >= need && range.offset.is_multiple_of(align)
-    };
     let h_stride = if call.h_stride == 0 { n } else { call.h_stride };
     let h_rows = h_stride
         .checked_mul(4)
         .and_then(|stride| stride.checked_mul(rows.saturating_sub(1)))
         .and_then(|lead| lead.checked_add(row))
         .ok_or_else(invalid_argument)?;
-    if !fits(&call.h, h_rows, 4)
+    if !call.h.fits(h_rows, 4)
         || h_stride < n
-        || !fits(&call.weight, row, 4)
-        || !fits(&call.norm_out, all_rows, 16)
-        || !fits(&call.q8, q8_all, 4)
+        || !call.weight.fits(row, 4)
+        || !call.norm_out.fits(all_rows, 16)
+        || !call.q8.fits(q8_all, 4)
         || call
             .delta
             .as_ref()
-            .is_some_and(|delta| !fits(delta, all_rows, 4))
+            .is_some_and(|delta| !delta.fits(all_rows, 4))
         || !(32..=32_768).contains(&n)
         || !n.is_multiple_of(32)
         || !call.eps.is_finite()

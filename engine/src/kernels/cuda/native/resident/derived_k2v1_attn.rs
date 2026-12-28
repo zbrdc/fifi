@@ -928,13 +928,9 @@ pub(in crate::kernels::cuda) struct DerivedK2v1DataRaw<'a> {
     pub(in crate::kernels::cuda) ints: DerivedK2v1Ints,
 }
 
-fn fits_aligned(r: &RawRange<'_>, need: usize, align: usize) -> bool {
-    r.bytes >= need && r.offset.is_multiple_of(align)
-}
-
 fn check_fits_all(checks: &[(&RawRange<'_>, usize, usize)]) -> Result<(), DeviceFailure> {
     for &(r, need, align) in checks {
-        if !fits_aligned(r, need, align) {
+        if !r.fits(need, align) {
             return Err(invalid_argument());
         }
     }
@@ -1099,17 +1095,17 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_launch(
     let aux_need = product(&[3, hd, 4])?;
     let sp_need = product(&[splits, 4])?;
     let out_v_need = product(&[splits, hd, 4])?;
-    if !(fits_aligned(&io.q, q_need, 4)
-        && fits_aligned(&io.k_packed, kp_need, 4)
-        && fits_aligned(&io.k_inv8, inv_need, 4)
-        && fits_aligned(&io.k_aux, aux_need, 4)
-        && fits_aligned(&io.v_packed, vp_need, 4)
-        && fits_aligned(&io.v_inv8, inv_need, 4)
-        && fits_aligned(&io.v_aux, aux_need, 4)
-        && fits_aligned(&io.out_m, sp_need, 4)
-        && fits_aligned(&io.out_l, sp_need, 4)
-        && fits_aligned(&io.out_v, out_v_need, 4)
-        && fits_aligned(&io.status, 4, 4))
+    if !(io.q.fits(q_need, 4)
+        && io.k_packed.fits(kp_need, 4)
+        && io.k_inv8.fits(inv_need, 4)
+        && io.k_aux.fits(aux_need, 4)
+        && io.v_packed.fits(vp_need, 4)
+        && io.v_inv8.fits(inv_need, 4)
+        && io.v_aux.fits(aux_need, 4)
+        && io.out_m.fits(sp_need, 4)
+        && io.out_l.fits(sp_need, 4)
+        && io.out_v.fits(out_v_need, 4)
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -1279,11 +1275,11 @@ pub(in crate::kernels::cuda) fn derived_k2v1_merge_launch(
     let m_need = product(&[total_parts, gqa, 4])?;
     let v_need = product(&[m_need, hd])?;
     let out_need = product(&[gqa, hd, 4])?;
-    if !(fits_aligned(&io.in_m, m_need, 4)
-        && fits_aligned(&io.in_l, m_need, 4)
-        && fits_aligned(&io.in_v, v_need, 4)
-        && fits_aligned(&io.out, out_need, 4)
-        && fits_aligned(&io.status, 4, 4))
+    if !(io.in_m.fits(m_need, 4)
+        && io.in_l.fits(m_need, 4)
+        && io.in_v.fits(v_need, 4)
+        && io.out.fits(out_need, 4)
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -1349,14 +1345,14 @@ pub(in crate::kernels::cuda) fn derived_exact_tail_launch(
     let kv_need = product(&[cache_rows, hkv, hd, 2])?;
     let m_need = product(&[hkv, gqa, n_splits, 4])?;
     let v_need = product(&[m_need, hd])?;
-    if !(fits_aligned(&io.q, q_need, 4)
-        && fits_aligned(&io.k_cache, kv_need, 2)
-        && fits_aligned(&io.v_cache, kv_need, 2)
-        && fits_aligned(&io.kv_len, 4, 4)
-        && fits_aligned(&io.out_m, m_need, 4)
-        && fits_aligned(&io.out_l, m_need, 4)
-        && fits_aligned(&io.out_v, v_need, 4)
-        && fits_aligned(&io.status, 4, 4))
+    if !(io.q.fits(q_need, 4)
+        && io.k_cache.fits(kv_need, 2)
+        && io.v_cache.fits(kv_need, 2)
+        && io.kv_len.fits(4, 4)
+        && io.out_m.fits(m_need, 4)
+        && io.out_l.fits(m_need, 4)
+        && io.out_v.fits(v_need, 4)
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -1474,7 +1470,7 @@ fn validate_merge_combine_sinks<'a>(
         return Ok(std::ptr::null());
     };
     let need = product(&[hg, 4])?;
-    if !fits_aligned(s, need, 4) {
+    if !s.fits(need, 4) {
         return Err(invalid_argument());
     }
     reads.push(Span::of(s, need));
@@ -1504,7 +1500,7 @@ fn validate_merge_combine_proj<'a>(
         return Err(invalid_argument());
     }
     let p_need = product(&[dims.m, ld, 4])?;
-    if !fits_aligned(p, p_need, 4) {
+    if !p.fits(p_need, 4) {
         return Err(invalid_argument());
     }
     reads.push(Span::of(p, p_need));
@@ -1642,10 +1638,7 @@ pub(in crate::kernels::cuda) fn derived_q_gram_launch(
     let tri_len = hd * (hd + 1) / 2;
     let q_need = product(&[n_rows, hkv, gqa, hd, 4])?;
     let gram_need = product(&[hkv, tri_len, 8])?;
-    if !(fits_aligned(&io.q, q_need, 4)
-        && fits_aligned(&io.q_gram, gram_need, 8)
-        && fits_aligned(&io.status, 4, 4))
-    {
+    if !(io.q.fits(q_need, 4) && io.q_gram.fits(gram_need, 8) && io.status.fits(4, 4)) {
         return Err(invalid_argument());
     }
     let q_span = Span::of(&io.q, q_need);
@@ -1714,17 +1707,17 @@ pub(in crate::kernels::cuda) fn derived_k2v1_prefill_gqa_launch(
     let aux_need = product(&[slots, 3, hd, 4])?;
     let sp_need = product(&[m, hkv, gqa, splits, 4])?;
     let out_v_need = product(&[sp_need, hd])?;
-    if !(fits_aligned(&io.q, q_need, 4)
-        && fits_aligned(&io.k_packed, kp_need, 4)
-        && fits_aligned(&io.k_inv8, inv_need, 4)
-        && fits_aligned(&io.k_aux, aux_need, 4)
-        && fits_aligned(&io.v_packed, vp_need, 4)
-        && fits_aligned(&io.v_inv8, inv_need, 4)
-        && fits_aligned(&io.v_aux, aux_need, 4)
-        && fits_aligned(&io.out_m, sp_need, 4)
-        && fits_aligned(&io.out_l, sp_need, 4)
-        && fits_aligned(&io.out_v, out_v_need, 4)
-        && fits_aligned(&io.status, 4, 4))
+    if !(io.q.fits(q_need, 4)
+        && io.k_packed.fits(kp_need, 4)
+        && io.k_inv8.fits(inv_need, 4)
+        && io.k_aux.fits(aux_need, 4)
+        && io.v_packed.fits(vp_need, 4)
+        && io.v_inv8.fits(inv_need, 4)
+        && io.v_aux.fits(aux_need, 4)
+        && io.out_m.fits(sp_need, 4)
+        && io.out_l.fits(sp_need, 4)
+        && io.out_v.fits(out_v_need, 4)
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -1858,7 +1851,7 @@ fn validate_exact_tail_kv_len<'a>(
         let Some(kvl) = kv_len else {
             return Err(invalid_argument());
         };
-        if m != 1 || !fits_aligned(kvl, 4, 4) {
+        if m != 1 || !kvl.fits(4, 4) {
             return Err(invalid_argument());
         }
         reads.push(Span::of(kvl, 4));
@@ -2082,10 +2075,7 @@ pub(in crate::kernels::cuda) fn derived_kv_mu_launch(
     let (cache_rows, hkv, hd) = check_window(io.ints)?;
     let kv_need = product(&[cache_rows, hkv, hd, 2])?;
     let mu_need = product(&[hkv, hd, 8])?;
-    if !(fits_aligned(&io.kv_cache, kv_need, 2)
-        && fits_aligned(&io.mu_out, mu_need, 8)
-        && fits_aligned(&io.status, 4, 4))
-    {
+    if !(io.kv_cache.fits(kv_need, 2) && io.mu_out.fits(mu_need, 8) && io.status.fits(4, 4)) {
         return Err(invalid_argument());
     }
     check_disjoint(
@@ -2118,10 +2108,10 @@ pub(in crate::kernels::cuda) fn derived_kv_cov_launch(
     let kv_need = product(&[cache_rows, hkv, hd, 2])?;
     let mu_need = product(&[hkv, hd, 8])?;
     let cov_need = product(&[hkv, hd * (hd + 1) / 2, 8])?;
-    if !(fits_aligned(&io.kv_cache, kv_need, 2)
-        && fits_aligned(&io.mu, mu_need, 8)
-        && fits_aligned(&io.cov_out, cov_need, 8)
-        && fits_aligned(&io.status, 4, 4))
+    if !(io.kv_cache.fits(kv_need, 2)
+        && io.mu.fits(mu_need, 8)
+        && io.cov_out.fits(cov_need, 8)
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -2162,12 +2152,12 @@ pub(in crate::kernels::cuda) fn derived_v_shape_launch(
     let fwd_need = product(&[hkv, hd, hd, 4])?;
     let gden_need = product(&[hkv, 4])?;
     let out_need = product(&[hkv, n_splits, hd, 8])?;
-    if !(fits_aligned(&io.v_cache, kv_need, 2)
-        && fits_aligned(&io.mu, mu_need, 4)
-        && fits_aligned(&io.fwd, fwd_need, 4)
-        && fits_aligned(&io.gain_den, gden_need, 4)
-        && fits_aligned(&io.shape_sq_out, out_need, 8)
-        && fits_aligned(&io.status, 4, 4))
+    if !(io.v_cache.fits(kv_need, 2)
+        && io.mu.fits(mu_need, 4)
+        && io.fwd.fits(fwd_need, 4)
+        && io.gain_den.fits(gden_need, 4)
+        && io.shape_sq_out.fits(out_need, 8)
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -2222,14 +2212,14 @@ pub(in crate::kernels::cuda) fn derived_kv_pack_launch(
     let bits_need = product(&[hkv, hd])?;
     let perm_need = product(&[hkv, hd, 2])?;
     let out_need = product(&[hkv, n_rows, row_words, 4])?;
-    if !(fits_aligned(&io.kv_cache, kv_need, 2)
-        && fits_aligned(&io.mu, mu_need, 4)
-        && fits_aligned(&io.fwd, fwd_need, 4)
-        && fits_aligned(&io.step, mu_need, 4)
-        && fits_aligned(&io.bits, bits_need, 1)
-        && fits_aligned(&io.perm, perm_need, 2)
-        && fits_aligned(&io.out_packed, out_need, 4)
-        && fits_aligned(&io.status, 4, 4))
+    if !(io.kv_cache.fits(kv_need, 2)
+        && io.mu.fits(mu_need, 4)
+        && io.fwd.fits(fwd_need, 4)
+        && io.step.fits(mu_need, 4)
+        && io.bits.fits(bits_need, 1)
+        && io.perm.fits(perm_need, 2)
+        && io.out_packed.fits(out_need, 4)
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -2246,7 +2236,7 @@ pub(in crate::kernels::cuda) fn derived_kv_pack_launch(
             return Err(invalid_argument());
         };
         let gd_need = product(&[hkv, 4])?;
-        if row_words < 2 || !fits_aligned(gd, gd_need, 4) {
+        if row_words < 2 || !gd.fits(gd_need, 4) {
             return Err(invalid_argument());
         }
         reads.push(Span::of(gd, gd_need));
@@ -2311,15 +2301,15 @@ pub(in crate::kernels::cuda) fn derived_kv_fit_cov_launch(
     let ws32_need = product(&[hkv, 2, hd, hd, 4])?;
     let mu32_need = product(&[hkv, hd, 4])?;
     let mat32_need = product(&[hkv, hd, hd, 4])?;
-    if !(fits_aligned(&io.mu_f64, mu64_need, 8)
-        && fits_aligned(&io.cov_f64, tri_need, 8)
-        && fits_aligned(&io.ws_f64, ws64_need, 8)
-        && fits_aligned(&io.ws_f32, ws32_need, 4)
-        && fits_aligned(&io.mu_out, mu32_need, 4)
-        && fits_aligned(&io.fwd_out, mat32_need, 4)
-        && fits_aligned(&io.inv_out, mat32_need, 4)
-        && fits_aligned(&io.sigma_out, mu32_need, 4)
-        && fits_aligned(&io.status, 4, 4))
+    if !(io.mu_f64.fits(mu64_need, 8)
+        && io.cov_f64.fits(tri_need, 8)
+        && io.ws_f64.fits(ws64_need, 8)
+        && io.ws_f32.fits(ws32_need, 4)
+        && io.mu_out.fits(mu32_need, 4)
+        && io.fwd_out.fits(mat32_need, 4)
+        && io.inv_out.fits(mat32_need, 4)
+        && io.sigma_out.fits(mu32_need, 4)
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -2338,7 +2328,7 @@ pub(in crate::kernels::cuda) fn derived_kv_fit_cov_launch(
     ];
     let (has_q_gram, q_gram_ptr) = match &io.q_gram {
         Some(qg) => {
-            if !fits_aligned(qg, tri_need, 8) {
+            if !qg.fits(tri_need, 8) {
                 return Err(invalid_argument());
             }
             reads.push(Span::of(qg, tri_need));
@@ -2351,7 +2341,7 @@ pub(in crate::kernels::cuda) fn derived_kv_fit_cov_launch(
             return Err(invalid_argument());
         };
         let gd_need = product(&[hkv, 4])?;
-        if !fits_aligned(gd, gd_need, 4) {
+        if !gd.fits(gd_need, 4) {
             return Err(invalid_argument());
         }
         writes.push(Span::of(gd, gd_need));
@@ -2413,15 +2403,15 @@ pub(in crate::kernels::cuda) fn derived_kv_finish_table_launch(
     let perm_need = product(&[hkv, hd, 2])?;
     let inv8_need = product(&[hkv, hd, hd])?;
     let aux_need = product(&[hkv, 3, hd, 4])?;
-    if !(fits_aligned(&io.mu, mu_need, 4)
-        && fits_aligned(&io.inv, inv_need, 4)
-        && fits_aligned(&io.sigma, mu_need, 4)
-        && fits_aligned(&io.step_out, mu_need, 4)
-        && fits_aligned(&io.bits_out, bits_need, 1)
-        && fits_aligned(&io.perm_out, perm_need, 2)
-        && fits_aligned(&io.inv8_out, inv8_need, 1)
-        && fits_aligned(&io.aux_out, aux_need, 4)
-        && fits_aligned(&io.status, 4, 4))
+    if !(io.mu.fits(mu_need, 4)
+        && io.inv.fits(inv_need, 4)
+        && io.sigma.fits(mu_need, 4)
+        && io.step_out.fits(mu_need, 4)
+        && io.bits_out.fits(bits_need, 1)
+        && io.perm_out.fits(perm_need, 2)
+        && io.inv8_out.fits(inv8_need, 1)
+        && io.aux_out.fits(aux_need, 4)
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -2432,7 +2422,7 @@ pub(in crate::kernels::cuda) fn derived_kv_finish_table_launch(
             return Err(invalid_argument());
         };
         let vs_need = product(&[hkv, v_splits, hd, 8])?;
-        if !(1..=64).contains(&v_splits) || !fits_aligned(vs, vs_need, 8) {
+        if !(1..=64).contains(&v_splits) || !vs.fits(vs_need, 8) {
             return Err(invalid_argument());
         }
         reads.push(Span::of(vs, vs_need));
