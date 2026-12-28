@@ -33,7 +33,7 @@ use crate::family::mem::resource_ledger::{PooledKvVmmTelemetryInput, ResourceLed
 use crate::family::project::cuda::CudaWeights;
 use crate::family::session::Kept;
 use crate::family::step::derived_attention::cuda_runtime as drv_rt;
-use crate::family::step::expert_store::CompactedExpertStore;
+use crate::family::step::expert_store::{self, CompactedExpertStore};
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
 use crate::family::step::progressive_kv::{self as prog_kv, StepProgressiveKvCoordinator};
 #[cfg(test)]
@@ -1727,18 +1727,15 @@ impl<'a> LoopStep<'a> {
         )?;
         let cache_rows = state.rows();
         let kv_vmm = cow_pool.as_ref().is_some_and(StepCowPool::is_vmm) || state.is_vmm_f16();
-        let vmm_ledger = crate::family::step::expert_store::retain_active_vmm_ledger(
-            vmm_ledger,
-            kv_vmm,
-            expert_store.as_ref(),
-        );
+        let vmm_ledger =
+            expert_store::retain_active_vmm_ledger(vmm_ledger, kv_vmm, expert_store.as_ref());
         let cow_backing_generation = cow_pool.as_ref().map_or(0, StepCowPool::backing_generation);
         let state_backing_generation = state.backing_generation();
         let (dormant, active_dormant_session) =
             StepDormantExecutor::bind_dormant_init(dormant, vmm_ledger.as_ref());
         let experts_per_layer = moe_dims.map_or(1, |d| d.experts);
         let (visit_to_routed, routed_count, expert_bytes) = if external_routed {
-            let (map_v, entries) = crate::family::step::expert_store::routed_visit_entries(&layers);
+            let (map_v, entries) = expert_store::routed_visit_entries(&layers);
             let e_bytes = expert_store
                 .as_ref()
                 .map_or(1, CompactedExpertStore::mean_expert_bytes);
@@ -2329,6 +2326,12 @@ impl<'a> LoopStep<'a> {
         self.tail.is_some()
     }
 
+    /// Stream count, whether a gated site is active, and whether n-gram rows are active.
+    pub(crate) fn stream_shape(&self) -> (usize, bool, bool) {
+        let g = self.gated_site.is_some();
+        (self.streams, g, self.ngram.is_some())
+    }
+
     /// One decode step from a token id at `pos`, wholly on the device: the embedding row is
     /// gathered there, the step runs, and the id of the largest of the first `vocab` logits is
     /// what the host reads (a tie goes to the lower id). The logits row stays on the device as
@@ -2348,12 +2351,9 @@ impl<'a> LoopStep<'a> {
         }
         ensure_rows(pos, 1, self.cache_rows)?;
         self.ensure_cow_writable(pos, pos + 1)?;
-        if self.tail.is_none() {
-            return Err(EngError::BadRequest(format!(
-                "{}: the step has no embedding table on the device",
-                self.family
-            )));
-        }
+        self.tail.as_ref().ok_or_else(|| {
+            EngError::BadRequest(format!("{}: no device embedding table", self.family))
+        })?;
         let params = StepParams::new(token as i32, pos as i32)?;
         self.params
             .write_at_enqueue(&self.stream, 0, &params.to_bytes())?;

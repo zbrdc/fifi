@@ -110,7 +110,10 @@ impl CardDevice {
         // eight bytes; without it the host gathers the row and reads the logits. A model whose
         // lookup carries a parameter-free RMSNorm (`NormedEmbedding`) keeps the host-gather
         // path so the norm runs on every lookup; the device table would bypass it.
+        let (_streams, has_gated, has_ngram) = step.stream_shape();
         if step.embed_norm_eps().is_none()
+            && !has_gated
+            && !has_ngram
             && let Some(table) = crate::family::step::tail::device_table_with_reserve(
                 step.context(),
                 file,
@@ -148,7 +151,12 @@ impl CardDevice {
             let hidden = rows.len() / tokens.len().max(1);
             super::embed_norm::norm_embed_rows(&mut rows, hidden, eps);
         }
-        Ok(rows)
+        let (streams, has_gated, _) = self.step.stream_shape();
+        super::embed_norm::expand_embed_streams(
+            rows,
+            tokens.len(),
+            if has_gated { streams } else { 1 },
+        )
     }
 
     /// The rows of a window: every token through one multi-row trunk pass (`prefill`, the
@@ -168,7 +176,11 @@ impl CardDevice {
         self.after_decode_sync()?;
         let rows = self.embed_rows(tokens)?;
         self.step.note_dormant_tokens(pos, tokens)?;
-        self.step.prefill(&rows, pos)?;
+        if self.step.stream_shape().2 {
+            self.step.prefill_with_ngram_tokens(&rows, tokens, pos)?;
+        } else {
+            self.step.prefill(&rows, pos)?;
+        }
         let io = self.step.shortlist_io();
         let mut out = Vec::with_capacity(tokens.len());
         for row in 0..tokens.len() {
@@ -547,7 +559,11 @@ impl DeviceStep for CardDevice {
             } else {
                 let rows = self.embed_rows(chunk)?;
                 self.step.note_dormant_tokens(cursor, chunk)?;
-                self.step.prefill(&rows, cursor)?;
+                if self.step.stream_shape().2 {
+                    self.step.prefill_with_ngram_tokens(&rows, chunk, cursor)?;
+                } else {
+                    self.step.prefill(&rows, cursor)?;
+                }
             }
             cursor = cursor.saturating_add(chunk.len());
         }
@@ -557,7 +573,11 @@ impl DeviceStep for CardDevice {
     fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
         let row = self.embed_rows(&[token])?;
         self.step.note_dormant_tokens(pos, &[token])?;
-        self.step.decode(&row, pos)
+        if self.step.stream_shape().2 {
+            self.step.decode_with_ngram_token(&row, pos, token)
+        } else {
+            self.step.decode(&row, pos)
+        }
     }
 
     fn compact_batch_size(&self) -> usize {
@@ -572,7 +592,8 @@ impl DeviceStep for CardDevice {
         sampler_vocab: usize,
     ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError> {
         let piece = self.compact_batch_size();
-        if piece <= 1 || inputs.len() < 2 {
+        let (_, has_gated, has_ngram) = self.step.stream_shape();
+        if piece <= 1 || inputs.len() < 2 || has_gated || has_ngram {
             return Ok(None);
         }
         let mut cursor = pos;

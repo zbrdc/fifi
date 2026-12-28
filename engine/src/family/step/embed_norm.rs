@@ -18,9 +18,49 @@ pub(crate) fn norm_embed_rows(rows: &mut [f32], hidden: usize, eps: f32) {
     }
 }
 
+/// Replicates each of `token_count` embedding rows `streams` times for multi-stream sites.
+///
+/// Single-stream steps (`streams <= 1`) and empty inputs return `rows` untouched without copying.
+pub(crate) fn expand_embed_streams(
+    rows: Vec<f32>,
+    token_count: usize,
+    streams: usize,
+) -> Result<Vec<f32>, crate::EngError> {
+    if streams <= 1 || token_count == 0 {
+        return Ok(rows);
+    }
+    if !rows.len().is_multiple_of(token_count) {
+        return Err(crate::EngError::BadRequest(format!(
+            "embed rows length {} is not divisible by token count {token_count}",
+            rows.len()
+        )));
+    }
+    let hidden = rows.len() / token_count;
+    if hidden == 0 {
+        return Err(crate::EngError::BadRequest(format!(
+            "embed rows are empty for token count {token_count}"
+        )));
+    }
+    let cap = rows
+        .len()
+        .checked_mul(streams)
+        .filter(|&n| {
+            n.checked_mul(size_of::<f32>())
+                .is_some_and(|b| b <= isize::MAX as usize)
+        })
+        .ok_or_else(|| crate::EngError::MemoryPlan("expanded embed rows overflow".to_owned()))?;
+    let mut out = Vec::with_capacity(cap);
+    for row in rows.chunks_exact(hidden) {
+        for _ in 0..streams {
+            out.extend_from_slice(row);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::norm_embed_rows;
+    use super::{expand_embed_streams, norm_embed_rows};
 
     #[test]
     fn norm_embed_rows_normalizes_each_row_without_scaling_weights() {
@@ -35,5 +75,25 @@ mod tests {
         }
         assert_eq!(&rows[4..6], &[0.0, 0.0]);
         assert!((rows[0] / rows[1] - 0.75).abs() < 1e-5);
+    }
+
+    #[test]
+    fn expand_embed_streams_preserves_single_and_replicates_multi_stream() {
+        assert_eq!(
+            expand_embed_streams(vec![1.0, 2.0, 3.0, 4.0], 2, 1).unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(
+            expand_embed_streams(Vec::new(), 0, 4).unwrap(),
+            Vec::<f32>::new()
+        );
+        assert_eq!(
+            expand_embed_streams(vec![1.0, 2.0, 3.0, 4.0], 2, 4).unwrap(),
+            vec![
+                1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0
+            ]
+        );
+        assert!(expand_embed_streams(vec![1.0, 2.0, 3.0], 2, 4).is_err());
+        assert!(expand_embed_streams(Vec::new(), 2, 4).is_err());
     }
 }
