@@ -3012,6 +3012,85 @@ impl HoneycombCostShadow {
         prof
     }
 
+    fn record_nvme_read_ewma(&mut self, nvme_bytes: u64, io_ms: f64) {
+        let sample_bps = (nvme_bytes as f64) / (io_ms / 1_000.0);
+        if !(sample_bps.is_finite() && sample_bps > 0.0) {
+            return;
+        }
+        let baseline = self.ewma_nvme_bps.unwrap_or(sample_bps);
+        self.read_dist.record_read(nvme_bytes, sample_bps, baseline);
+        match self.ewma_nvme_bps {
+            Some(prev) => {
+                let abs_err = (sample_bps - prev).abs();
+                self.ewma_nvme_bps = Some(0.30 * sample_bps + 0.70 * prev);
+                self.ewma_nvme_dev_bps = Some(match self.ewma_nvme_dev_bps {
+                    Some(d) => 0.30 * abs_err + 0.70 * d,
+                    None => abs_err,
+                });
+            }
+            None => {
+                self.ewma_nvme_bps = Some(sample_bps);
+                self.ewma_nvme_dev_bps = Some(sample_bps * 0.15);
+            }
+        }
+        self.nvme_samples = self.nvme_samples.saturating_add(1);
+    }
+
+    fn record_pipeline_overlap_sample(
+        &mut self,
+        nvme_bytes: u64,
+        io_verify_ms: f64,
+        h2d_ms: f64,
+        wall_body_ms: f64,
+    ) {
+        let serial_sum_ms = io_verify_ms + h2d_ms;
+        let bottleneck_ms = io_verify_ms.max(h2d_ms);
+        let ctx = OverlapContext {
+            backend: Self::overlap_backend(),
+            size_bucket: PayloadSizeBucket::of_bytes(nvme_bytes),
+            contended: false,
+        };
+        self.read_dist
+            .record_pipeline_overlap(ctx, serial_sum_ms, bottleneck_ms, wall_body_ms);
+        let max_savings = serial_sum_ms - bottleneck_ms;
+        if !(max_savings.is_finite() && max_savings > 1.0 && serial_sum_ms > 0.0) {
+            return;
+        }
+        // Convert inter-stage overlap into exposed-latency reduction fraction so
+        // `ResourceCostEstimator::estimate_kv_restore` (`nv_exp * (1 - overlap)`)
+        // never double-discounts the non-overlapped bottleneck stage.
+        let hidden_frac = ((serial_sum_ms - wall_body_ms) / serial_sum_ms).clamp(0.0, 0.95);
+        self.estimator
+            .record_transfer_overlap(TransferChannel::NvmeRead, nvme_bytes, hidden_frac);
+        if let Some(shared) = self.shared_cost.as_ref() {
+            shared.record_transfer_overlap(TransferChannel::NvmeRead, nvme_bytes, hidden_frac);
+        }
+    }
+
+    fn record_transfer_sample(
+        &mut self,
+        channel: TransferChannel,
+        bytes: u64,
+        elapsed_ms: f64,
+        now_secs: f64,
+    ) {
+        let contention = self
+            .shared_cost
+            .as_ref()
+            .map_or(ContentionState::Idle, |s| {
+                s.live_contention(channel, 0, false)
+            });
+        self.estimator
+            .record_transfer(channel, bytes, elapsed_ms, contention, now_secs);
+        if let Some(shared) = self.shared_cost.as_ref() {
+            // Publish only Honeycomb's measured transfer into shared calibration; never call
+            // `ingest_authoritative_storage_profile` from a consumer shadow so authoritative F3d
+            // degradation and measured H2D/D2H/NvmeWrite buckets cannot be overwritten by
+            // unmeasured placeholder defaults.
+            shared.record_transfer(channel, bytes, elapsed_ms, Some(contention));
+        }
+    }
+
     /// Records one completed Honeycomb restoration (either serialized or wave-overlapped) in
     /// read-only shadow mode: audits out-of-sample predicted vs. actual latency, updates the
     /// shared [`ResourceCostEstimator`], and learns empirical NVMe+H2D stage overlap when
@@ -3071,118 +3150,28 @@ impl HoneycombCostShadow {
             } else {
                 wall_body_ms
             };
-            let sample_bps = (nvme_bytes as f64) / (io_ms / 1_000.0);
-            if sample_bps.is_finite() && sample_bps > 0.0 {
-                let baseline = self.ewma_nvme_bps.unwrap_or(sample_bps);
-                self.read_dist.record_read(nvme_bytes, sample_bps, baseline);
-                match self.ewma_nvme_bps {
-                    Some(prev) => {
-                        let abs_err = (sample_bps - prev).abs();
-                        self.ewma_nvme_bps = Some(0.30 * sample_bps + 0.70 * prev);
-                        self.ewma_nvme_dev_bps = Some(match self.ewma_nvme_dev_bps {
-                            Some(d) => 0.30 * abs_err + 0.70 * d,
-                            None => abs_err,
-                        });
-                    }
-                    None => {
-                        self.ewma_nvme_bps = Some(sample_bps);
-                        self.ewma_nvme_dev_bps = Some(sample_bps * 0.15);
-                    }
-                }
-                self.nvme_samples = self.nvme_samples.saturating_add(1);
-            }
+            self.record_nvme_read_ewma(nvme_bytes, io_ms);
 
             if waves > 1 && io_verify_ms.is_finite() && io_verify_ms > 0.0 && include_h2d {
-                let serial_sum_ms = io_verify_ms + h2d_ms;
-                let bottleneck_ms = io_verify_ms.max(h2d_ms);
-                let ctx = OverlapContext {
-                    backend: Self::overlap_backend(),
-                    size_bucket: PayloadSizeBucket::of_bytes(nvme_bytes),
-                    contended: false,
-                };
-                self.read_dist.record_pipeline_overlap(
-                    ctx,
-                    serial_sum_ms,
-                    bottleneck_ms,
-                    wall_body_ms,
-                );
-                let max_savings = serial_sum_ms - bottleneck_ms;
-                if max_savings.is_finite() && max_savings > 1.0 && serial_sum_ms > 0.0 {
-                    // Convert inter-stage overlap into exposed-latency reduction fraction so
-                    // `ResourceCostEstimator::estimate_kv_restore` (`nv_exp * (1 - overlap)`)
-                    // never double-discounts the non-overlapped bottleneck stage.
-                    let hidden_frac =
-                        ((serial_sum_ms - wall_body_ms) / serial_sum_ms).clamp(0.0, 0.95);
-                    self.estimator.record_transfer_overlap(
-                        TransferChannel::NvmeRead,
-                        nvme_bytes,
-                        hidden_frac,
-                    );
-                    if let Some(shared) = self.shared_cost.as_ref() {
-                        shared.record_transfer_overlap(
-                            TransferChannel::NvmeRead,
-                            nvme_bytes,
-                            hidden_frac,
-                        );
-                    }
-                }
+                self.record_pipeline_overlap_sample(nvme_bytes, io_verify_ms, h2d_ms, wall_body_ms);
             }
 
-            let nvme_contention = self
-                .shared_cost
-                .as_ref()
-                .map_or(ContentionState::Idle, |s| {
-                    s.live_contention(TransferChannel::NvmeRead, 0, false)
-                });
-            self.estimator.record_transfer(
-                TransferChannel::NvmeRead,
-                nvme_bytes,
-                io_ms,
-                nvme_contention,
-                now_secs,
-            );
+            self.record_transfer_sample(TransferChannel::NvmeRead, nvme_bytes, io_ms, now_secs);
             let post_profile = self.storage_profile_for(nvme_bytes, fallback_nvme_bps);
             let mut post_input = post_profile.to_resource_calibration_input(nvme_bytes);
             // Overlap for `ResourceCostEstimator` is recorded directly as exposed-latency
             // reduction above rather than overwritten with the inter-stage ratio.
             post_input.learned_overlap = None;
             self.estimator.ingest_storage_profile(post_input, now_secs);
-            if let Some(shared) = self.shared_cost.as_ref() {
-                // Publish only Honeycomb's measured NVMe read transfer into shared calibration;
-                // never call `ingest_authoritative_storage_profile` from a consumer shadow so
-                // authoritative F3d degradation and measured H2D/D2H/NvmeWrite buckets cannot be
-                // overwritten by unmeasured placeholder defaults.
-                shared.record_transfer(
-                    TransferChannel::NvmeRead,
-                    nvme_bytes,
-                    io_ms,
-                    Some(nvme_contention),
-                );
-            }
         }
 
         if include_h2d {
-            let h2d_contention = self
-                .shared_cost
-                .as_ref()
-                .map_or(ContentionState::Idle, |s| {
-                    s.live_contention(TransferChannel::HostToDevicePcie, 0, false)
-                });
-            self.estimator.record_transfer(
+            self.record_transfer_sample(
                 TransferChannel::HostToDevicePcie,
                 h2d_bytes,
                 h2d_ms,
-                h2d_contention,
                 now_secs,
             );
-            if let Some(shared) = self.shared_cost.as_ref() {
-                shared.record_transfer(
-                    TransferChannel::HostToDevicePcie,
-                    h2d_bytes,
-                    h2d_ms,
-                    Some(h2d_contention),
-                );
-            }
         }
     }
 
