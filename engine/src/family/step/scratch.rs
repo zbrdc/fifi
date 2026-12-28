@@ -795,6 +795,7 @@ pub(crate) struct LoopStepScratchSpec {
     pub(crate) moe: Option<super::moe::Dims>,
     pub(crate) gated: Option<LoopStepGatedDims>,
     pub(crate) ngram: Option<LoopStepNgramDims>,
+    pub(crate) ungated_moe: Option<super::moe_ungated::LoopStepUngatedMoeDims>,
 }
 
 /// Optional gated multi-stream hyper-connection scratch buffers (`input` aliases `core.normed`).
@@ -906,6 +907,7 @@ pub(crate) struct LoopStepScratch<B = DeviceBuffer> {
     pub(crate) moe: Option<super::moe::Scratch<B>>,
     pub(crate) gated: Option<LoopStepGatedRows<B>>,
     pub(crate) ngram: Option<LoopStepNgramRows<B>>,
+    pub(crate) ungated_moe: Option<super::moe_ungated::LoopStepUngatedMoeRows<B>>,
 }
 
 #[cfg(feature = "native-cuda")]
@@ -1102,6 +1104,9 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
             "loop_step scratch: channel_delta dims must all be non-zero".to_owned(),
         ));
     }
+    if let Some(u) = s.ungated_moe {
+        u.validate(s.hidden)?;
+    }
     let rows = s.rows;
     let h = s.hidden;
     let router_q8_bytes = q8_1_bytes(2 * h, rows)
@@ -1236,16 +1241,29 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
     let latent = a.in_phase(2, 2, |a| {
         s.latent.map(|d| alloc_latent_rows(a, rows, d)).transpose()
     })?;
-    let (gu, act, q8f, moe) = a.in_phase(ffn_phase, ffn_phase, |a| {
+    let ungated_shortcut = a.in_phase(0, ffn_phase, |a| {
+        s.ungated_moe
+            .filter(|u| u.needs_shortcut)
+            .map(|_| a.floats(checked_scratch_elems("ungated shortcut", rows, h)?))
+            .transpose()
+    })?;
+    let (gu, act, q8f, moe, ungated_moe) = a.in_phase(ffn_phase, ffn_phase, |a| {
         let moe = s
             .moe
             .map(|dims| super::moe::Scratch::new(a, dims, rows))
+            .transpose()?;
+        let ungated_moe = s
+            .ungated_moe
+            .map(|u| {
+                super::moe_ungated::declare_ungated_moe_phase2(a, u, h, rows, ungated_shortcut)
+            })
             .transpose()?;
         Ok((
             a.floats(rows * 2 * s.ff)?,
             a.floats(rows * s.ff)?,
             a.bytes(q8_act_or_gemm_bytes(s.ff, rows)?)?,
             moe,
+            ungated_moe,
         ))
     })?;
     let ngram = a.in_phase(ngram_phase, ngram_phase, |a| {
@@ -1289,6 +1307,7 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
         moe,
         gated,
         ngram,
+        ungated_moe,
     })
 }
 
@@ -1521,6 +1540,7 @@ mod tests {
                     }),
                     gated: None,
                     ngram: None,
+                    ungated_moe: None,
                 },
             ),
             // Qwen4 / Flash-Next sparse-attention MoE geometry with QSA indexer.
@@ -1568,6 +1588,7 @@ mod tests {
                         rows_per_token: 2,
                         row_bytes: 90,
                     }),
+                    ungated_moe: None,
                 },
             ),
             // Dense hybrid LoopStep geometry (SenseNova).
@@ -1594,6 +1615,7 @@ mod tests {
                     moe: None,
                     gated: None,
                     ngram: None,
+                    ungated_moe: None,
                 },
             ),
         ];
@@ -1660,6 +1682,7 @@ mod tests {
                 moe: None,
                 gated: None,
                 ngram: None,
+                ungated_moe: None,
             };
             let count = ArenaCount::default();
             let _ = declare_loop_step_scratch(&count, &spec).expect("non-512 q8 scratch");
@@ -1726,6 +1749,7 @@ mod tests {
             }),
             gated: None,
             ngram: None,
+            ungated_moe: None,
         };
         let live_before = ctx.live_bytes();
         let (sc, planned) = open_loop_step_scratch(&ctx, &spec).expect("open loop step scratch");
@@ -1771,6 +1795,7 @@ mod tests {
             moe: None,
             gated: None,
             ngram: None,
+            ungated_moe: None,
         };
         let mixed = LoopStepScratchSpec {
             streams: super::super::site::MIXED,
@@ -1831,6 +1856,7 @@ mod tests {
             moe: None,
             gated: None,
             ngram: None,
+            ungated_moe: None,
         };
         let bad = [
             LoopStepScratchSpec { streams: 0, ..base },
@@ -1986,6 +2012,7 @@ mod tests {
             }),
             gated: None,
             ngram: None,
+            ungated_moe: None,
         };
         let count = ArenaCount::default();
         let _ = declare_loop_step_scratch(&count, &spec).expect("latent+mixed+moe");
@@ -2032,5 +2059,53 @@ mod tests {
             ..spec
         };
         assert!(plan_loop_step_scratch_bytes(&wide_lat).expect("64-head latent plan") > packed);
+    }
+
+    #[test]
+    fn loop_step_scratch_ungated_moe_shortcut_survives_mixer_phase() {
+        let spec = LoopStepScratchSpec {
+            rows: 16,
+            hidden: 128,
+            streams: 3,
+            ff: 256,
+            proj_width: 256,
+            conv_width: 128,
+            value_width: 128,
+            q_width: 128,
+            kv_width: 64,
+            vocab: 1024,
+            fixup: 4096,
+            q8_kv: false,
+            mixed_site: false,
+            channel_delta: None,
+            latent: None,
+            indexer: None,
+            dsa: None,
+            moe: None,
+            gated: None,
+            ngram: None,
+            ungated_moe: Some(super::super::moe_ungated::LoopStepUngatedMoeDims {
+                latent: Some(64),
+                experts: 16,
+                top_k: 4,
+                shared_ff: 128,
+                expert_inter: 128,
+                needs_shortcut: true,
+            }),
+        };
+        let count = ArenaCount::default();
+        let _ = declare_loop_step_scratch(&count, &spec).expect("ungated moe scratch");
+        let p02 = count
+            .tensors()
+            .iter()
+            .filter(|t| t.first == 0 && t.last == 2 && t.bytes == 16 * 128 * 4)
+            .count();
+        assert_eq!(p02, 1, "shortcut must live across phases 0..=2");
+        let p2 = count
+            .tensors()
+            .iter()
+            .filter(|t| t.first == 2 && t.last == 2)
+            .count();
+        assert!(p2 >= 16, "expected phase-2 ungated MoE buffers, got {p2}");
     }
 }

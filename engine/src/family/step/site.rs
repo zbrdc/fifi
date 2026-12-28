@@ -438,6 +438,49 @@ impl GatedSpec {
     }
 }
 
+/// Resolves an optional [`StaticHyperSpec`] into a [`StaticHyper`] view and rejects an absent spec.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn static_hyper_site_opt<'a>(
+    spec: Option<&StaticHyperSpec>,
+    family: &str,
+    hidden: usize,
+    eps: f32,
+    core: &'a super::scratch::Core,
+) -> Result<StaticHyper<'a>, EngError> {
+    let spec = spec
+        .ok_or_else(|| EngError::BadRequest(format!("{family}: missing static-hyper site spec")))?;
+    Ok(spec.site(hidden, eps, core))
+}
+
+/// Reads a pre-mixer static-hyper shortcut row into `shortcut_dst`.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_static_hyper_shortcut_opt(
+    io: &StepIo<'_>,
+    spec: Option<&StaticHyperSpec>,
+    shortcut_dst: Option<&DeviceBuffer>,
+    hidden: usize,
+    eps: f32,
+    read_w: &str,
+    norm_w: &str,
+    cur: &DeviceBuffer,
+    n: usize,
+) -> Result<(), EngError> {
+    let spec = spec.ok_or_else(|| {
+        EngError::BadRequest(format!("{}: missing static-hyper site spec", io.family))
+    })?;
+    let dst = shortcut_dst.ok_or_else(|| {
+        EngError::BadRequest(format!("{}: missing static-hyper shortcut", io.family))
+    })?;
+    let sh = StaticHyper {
+        branches: spec.branches,
+        hidden,
+        eps,
+        input: dst,
+    };
+    sh.read(io, io.raw(read_w)?, Some(io.raw(norm_w)?), cur, n)
+}
+
 /// Resolves an optional [`GatedSpec`] into a [`Gated`] view and rejects an absent spec.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn gated_site_opt<'a>(
@@ -480,7 +523,53 @@ pub(crate) fn gated_dtype_at_opt(
     spec.dtype_at(visit, half)
 }
 
-/// Dispatches either a mixed-stream head collapse, gated head read, or standard
+/// Static specification of a constant-weight multi-stream hyper-connection site and its final
+/// head read (`head_read` collapses `branches` streams into one hidden row before `output_norm`).
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Debug)]
+pub(crate) struct StaticHyperSpec {
+    pub(crate) branches: usize,
+    pub(crate) head_read: String,
+}
+
+#[cfg(feature = "native-cuda")]
+impl StaticHyperSpec {
+    /// Checks `hidden in 1..=16_384`, `branches in 1..=16`, and non-empty `head_read`, returning
+    /// `branches * hidden`.
+    pub(crate) fn validate(&self, hidden: usize) -> Result<usize, EngError> {
+        if !(1..=16_384).contains(&hidden) || self.branches == 0 || self.branches > 16 {
+            return Err(EngError::BadRequest(format!(
+                "static-hyper site requires hidden in 1..=16_384 ({hidden}) and branches in 1..=16 ({})",
+                self.branches
+            )));
+        }
+        if self.head_read.is_empty() {
+            return Err(EngError::BadRequest(
+                "static-hyper site requires a non-empty head_read tensor name".to_owned(),
+            ));
+        }
+        self.branches
+            .checked_mul(hidden)
+            .ok_or_else(|| EngError::BadRequest("static-hyper site width overflows".to_owned()))
+    }
+
+    /// Builds a [`StaticHyper`] view aliasing `core.normed`.
+    pub(crate) fn site<'a>(
+        &self,
+        hidden: usize,
+        eps: f32,
+        core: &'a super::scratch::Core,
+    ) -> StaticHyper<'a> {
+        StaticHyper {
+            branches: self.branches,
+            hidden,
+            eps,
+            input: &core.normed,
+        }
+    }
+}
+
+/// Dispatches a mixed-stream head collapse, gated head read, static-hyper head read, or standard
 /// `output_norm.weight` head row.
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -488,6 +577,7 @@ pub(crate) fn dispatch_native_head_row(
     io: &StepIo<'_>,
     mixed_rows: Option<&super::scratch::LoopStepMixedSiteRows>,
     gated_spec: Option<&GatedSpec>,
+    static_hyper_spec: Option<&StaticHyperSpec>,
     output_norm: Option<&DeviceBuffer>,
     gated_rows: Option<&super::scratch::LoopStepGatedRows>,
     hidden: usize,
@@ -521,6 +611,19 @@ pub(crate) fn dispatch_native_head_row(
     let output_norm = output_norm.ok_or_else(|| {
         EngError::BadRequest(format!("{}: missing output_norm.weight", io.family))
     })?;
+    if let Some(spec) = static_hyper_spec {
+        return static_hyper_native_head_row(
+            io,
+            spec,
+            output_norm,
+            hidden,
+            eps,
+            head,
+            softcap,
+            core,
+            row,
+        );
+    }
     super::dormant_exec::step_native_head_row(
         io,
         output_norm,
@@ -715,6 +818,43 @@ pub(crate) struct StaticHyper<'a> {
     pub(crate) input: &'a DeviceBuffer,
 }
 
+/// Runs a static-hyper head read on residual row `row`, projects via native `head`, and applies
+/// optional logit `softcap` into `core.logits`.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn static_hyper_native_head_row(
+    io: &StepIo<'_>,
+    spec: &StaticHyperSpec,
+    output_norm: &DeviceBuffer,
+    hidden: usize,
+    eps: f32,
+    head: &crate::kernels::cuda::NativeWeight,
+    softcap: Option<f32>,
+    core: &super::scratch::Core,
+    row: usize,
+) -> Result<(), EngError> {
+    use super::rows::{Cuda, Device};
+    let sh = spec.site(hidden, eps, core);
+    sh.read_at(
+        io,
+        io.raw(&spec.head_read)?,
+        Some(output_norm.range(0, hidden * F32)?),
+        &core.resid[core.cur.get()],
+        row,
+        1,
+    )?;
+    if !io.exact {
+        quantize_site_input(io, sh.input, &core.normed_q8, hidden, 1)?;
+    }
+    io.project(head, core.normed_rows(), &core.logits, 1)?;
+    if let Some(cap) = softcap {
+        let vocab = Cuda::weight_rows(head);
+        let logits = floats(&core.logits, 0, vocab)?;
+        Cuda::softcap_in_place(io, logits, vocab, cap)?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "native-cuda")]
 impl StaticHyper<'_> {
     /// Collapses `n` stream rows into `self.input` in one batched launch (`norm_w` optional).
@@ -726,12 +866,31 @@ impl StaticHyper<'_> {
         resid: &DeviceBuffer,
         n: usize,
     ) -> Result<(), EngError> {
+        self.read_at(io, read_w, norm_w, resid, 0, n)
+    }
+
+    /// Collapses `n` stream rows starting at `row_offset` into `self.input` in one batched launch.
+    pub(crate) fn read_at(
+        &self,
+        io: &StepIo<'_>,
+        read_w: DeviceRange<'_>,
+        norm_w: Option<DeviceRange<'_>>,
+        resid: &DeviceBuffer,
+        row_offset: usize,
+        n: usize,
+    ) -> Result<(), EngError> {
         if n == 0 {
             return Err(EngError::BadRequest(
                 "hc_static_read requires n >= 1".into(),
             ));
         }
         let width = self.branches * self.hidden;
+        let start = row_offset.checked_mul(width).ok_or_else(|| {
+            EngError::BadRequest("hc_static_read row_offset overflows".to_owned())
+        })?;
+        let elems = n
+            .checked_mul(width)
+            .ok_or_else(|| EngError::BadRequest("hc_static_read element count overflows".into()))?;
         let read_s = read_w.slice(0, self.branches * F32)?;
         let norm_s = match norm_w {
             Some(w) => Some(w.slice(0, self.hidden * F32)?),
@@ -742,7 +901,7 @@ impl StaticHyper<'_> {
             self.branches,
             self.hidden,
             self.eps,
-            floats(resid, 0, n * width)?,
+            floats(resid, start, elems)?,
             read_s,
             norm_s,
             floats(self.input, 0, n * self.hidden)?,

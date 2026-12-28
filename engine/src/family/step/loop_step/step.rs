@@ -84,6 +84,8 @@ mod latent_mixed_tests;
 pub(crate) mod paired;
 mod prefill;
 mod sessions;
+#[cfg(all(test, feature = "native-cuda"))]
+mod ungated_latent_tests;
 
 #[cfg(test)]
 pub(crate) use prefill::PREFILL_ROWS;
@@ -155,6 +157,7 @@ pub(crate) struct LoopStep<'a> {
     head_index: usize,
     output_norm_index: Option<usize>,
     gated_site: Option<crate::family::step::site::GatedSpec>,
+    ungated: crate::family::step::moe_ungated::UngatedStepState,
     gdn_form: delta::GdnHeadsForm,
     ngram: Option<crate::family::step::input_rows::LoopStepNgramRuntime>,
     softcap: Option<f32>,
@@ -304,6 +307,10 @@ pub(crate) struct StepExtensions {
     pub(crate) streams: usize,
     pub(crate) mixed_site: Option<MixedSiteConfig>,
     pub(crate) gated_site: Option<crate::family::step::site::GatedSpec>,
+    pub(crate) static_hyper: Option<crate::family::step::site::StaticHyperSpec>,
+    pub(crate) latent_ungated: Option<crate::family::step::moe_ungated::LatentUngatedConfig>,
+    pub(crate) ungated_expert_store:
+        Option<crate::family::step::expert_store_ungated::UngatedExpertStore>,
     pub(crate) gdn_form: delta::GdnHeadsForm,
     pub(crate) ngram: Option<crate::family::step::input_rows::LoopStepNgramSpec>,
     pub(crate) ffn_join: crate::family::step::ffn::Join,
@@ -321,6 +328,9 @@ impl Default for StepExtensions {
             streams: 1,
             mixed_site: None,
             gated_site: None,
+            static_hyper: None,
+            latent_ungated: None,
+            ungated_expert_store: None,
             gdn_form: delta::GdnHeadsForm::default(),
             ngram: None,
             ffn_join: crate::family::step::ffn::Join::Swiglu,
@@ -405,6 +415,15 @@ impl StepExtensions {
         if let Some(lat) = &self.latent {
             lat.validate(family)?;
         }
+        crate::family::step::moe_ungated::validate_extensions(
+            family,
+            self.streams,
+            self.mixed_site.is_some(),
+            self.gated_site.is_some(),
+            self.ngram.is_some(),
+            self.static_hyper.as_ref(),
+            self.latent_ungated,
+        )?;
         Ok(())
     }
 }
@@ -466,9 +485,13 @@ fn validate_step_extensions_for_layers(
     q8_kv: bool,
     ext: &StepExtensions,
 ) -> Result<(), EngError> {
-    if ext.streams > 1 && ext.mixed_site.is_none() && ext.gated_site.is_none() {
+    if ext.streams > 1
+        && ext.mixed_site.is_none()
+        && ext.gated_site.is_none()
+        && ext.static_hyper.is_none()
+    {
         return Err(EngError::BadRequest(format!(
-            "{family}: streams > 1 requires mixed_site or gated_site"
+            "{family}: streams > 1 requires mixed_site, gated_site, or static_hyper"
         )));
     }
     let delta_width = delta_dims
@@ -776,6 +799,12 @@ impl StepSpec {
                 row_bytes: n.row_bytes,
             }
         });
+        let ungated_moe_dims =
+            crate::family::step::moe_ungated::LoopStepUngatedMoeDims::from_layers(
+                &self.layers,
+                self.extensions.latent_ungated,
+                self.extensions.ungated_expert_store.as_ref(),
+            );
         let cache_rows = self.shape.context.max(1);
         let ceiling = max_rows.max(cache_rows);
         prefill::plan_rows_and_moe_bytes(
@@ -797,6 +826,7 @@ impl StepSpec {
             &self.extensions,
             gated_dims,
             ngram_dims,
+            ungated_moe_dims,
         )
     }
 
@@ -1939,7 +1969,7 @@ impl<'a> LoopStep<'a> {
             embed_norm_eps,
             mamba_dims,
             ungated_moe_rule,
-            extensions,
+            mut extensions,
             plan_spec: mut spec,
         } = desc;
         extensions.validate(family)?;
@@ -1965,11 +1995,24 @@ impl<'a> LoopStep<'a> {
             used,
             gated_shared,
         });
+        let (ungated, ungated_moe_dims) =
+            crate::family::step::moe_ungated::UngatedStepState::open_and_validate(
+                &map,
+                &layers,
+                h,
+                dense_ff,
+                extensions.streams,
+                prefill_rows,
+                extensions.static_hyper.clone(),
+                extensions.latent_ungated,
+                extensions.ungated_expert_store.take(),
+            )?;
+        let ext_routed = ungated.external_routed(external_routed);
         for (slot, layer) in layers.iter().enumerate() {
             let slot_attn = attn_slot_dims.get(slot).copied().unwrap_or(attn_dims);
-            layer.check_with_external_routed(&map, delta_dims, Some(slot_attn), external_routed)?;
+            layer.check_with_external_routed(&map, delta_dims, Some(slot_attn), ext_routed)?;
         }
-        let tiered_experts = external_routed || expert_store.is_some();
+        let tiered_experts = ext_routed || expert_store.is_some();
         let whole_stack_expert_residency =
             resolve_step_whole_stack_residency(family, weights_ref, &layers, tiered_experts)?;
         let (kv_pair, is_packed, kv_transform) = resolve_step_kv_pair_and_transform(
@@ -2127,6 +2170,7 @@ impl<'a> LoopStep<'a> {
             &extensions,
             gated_dims,
             ngram_dims,
+            ungated_moe_dims,
         )?;
         let mamba_scan = mamba_dims
             .map(|d| {
@@ -2188,6 +2232,7 @@ impl<'a> LoopStep<'a> {
             head_index,
             output_norm_index,
             gated_site: extensions.gated_site,
+            ungated,
             gdn_form: extensions.gdn_form,
             ngram: ngram_rt,
             softcap,
@@ -2323,7 +2368,8 @@ impl<'a> LoopStep<'a> {
                 .is_some_and(StepMoeHeat::disables_graph),
             self.expert_store
                 .as_ref()
-                .is_some_and(CompactedExpertStore::disables_graph),
+                .is_some_and(CompactedExpertStore::disables_graph)
+                || self.ungated.has_store(),
         )
     }
 
@@ -2454,6 +2500,18 @@ impl<'a> LoopStep<'a> {
         }
     }
 
+    fn can_capture_decode_graph(&self, eval_active: bool, drv_seal: bool, pos: usize) -> bool {
+        !eval_active
+            && !drv_seal
+            && !self.has_stage_trace()
+            && self.gated_site.is_none()
+            && !self.ungated.has_static_hyper()
+            && self.ngram.is_none()
+            && self.dsa_dims.is_none()
+            && self.latent_graph_ok()
+            && step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos)
+    }
+
     fn exec_decode_step(
         &mut self,
         pos: usize,
@@ -2474,14 +2532,7 @@ impl<'a> LoopStep<'a> {
         if drv_forget {
             self.forget_records();
         }
-        let can_capture = !eval_active
-            && !drv_seal
-            && !self.has_stage_trace()
-            && self.gated_site.is_none()
-            && self.ngram.is_none()
-            && self.dsa_dims.is_none()
-            && self.latent_graph_ok()
-            && step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos);
+        let can_capture = self.can_capture_decode_graph(eval_active, drv_seal, pos);
         let (heat_disables, store_disables) = self.graph_disablers();
         let use_graph = can_capture && !(heat_disables || store_disables);
         let use_trunk = can_capture && heat_disables && !store_disables;
@@ -2682,6 +2733,12 @@ impl<'a> LoopStep<'a> {
 
     pub(crate) fn set_embedding(&mut self, table: EmbedTable) -> Result<(), EngError> {
         self.reject_gated_or_ngram("device embedding tail")?;
+        if self.ungated.has_static_hyper() {
+            return Err(EngError::BadRequest(format!(
+                "{}: device embedding tail is unsupported on static-hyper steps",
+                self.family
+            )));
+        }
         let cap = self.rows.piece_rows.max(1);
         let tail = Tail::from_shared_chunks(&self.ctx, Rc::new(table), self.shape.vocab, cap)?;
         self.tail = Some(tail);
@@ -2694,6 +2751,7 @@ impl<'a> LoopStep<'a> {
         self.dormant.is_none()
             && self.embed_norm_eps.is_none()
             && self.gated_site.is_none()
+            && !self.ungated.has_static_hyper()
             && self.ngram.is_none()
             && self.tail.as_ref().is_some_and(|t| t.chunk_capacity() > 0)
     }
@@ -2727,9 +2785,9 @@ impl<'a> LoopStep<'a> {
     /// device tap staging, and batched verify logits/argmax scratch up to `max_drafts + 1` rows.
     pub(crate) fn enable_verify_spec(&mut self, max_drafts: usize) -> Result<(), EngError> {
         self.reject_unsupported_verify("speculative verify")?;
-        if self.dsa_dims.is_some() {
+        if self.dsa_dims.is_some() || self.ungated.has_static_hyper() || self.ungated.has_store() {
             return Err(EngError::BadRequest(format!(
-                "{}: speculative verify is unsupported on DSA steps",
+                "{}: speculative verify is unsupported on DSA, static-hyper, or ungated-store steps",
                 self.family
             )));
         }
@@ -3025,6 +3083,16 @@ impl<'a> LoopStep<'a> {
         self.expert_store.as_ref()
     }
 
+    #[cfg_attr(
+        not(all(test, feature = "native-cuda")),
+        allow(dead_code, reason = "consumed by Slice 2.3 NemoChonk LoopStep recipe")
+    )]
+    pub(crate) fn ungated_expert_store(
+        &self,
+    ) -> Option<&RefCell<crate::family::step::expert_store_ungated::UngatedExpertStore>> {
+        self.ungated.store()
+    }
+
     pub(crate) fn whole_stack_host_mapped_experts(&self) -> Option<WholeStackExpertResidency> {
         if self.expert_store.is_some() {
             return None;
@@ -3171,6 +3239,7 @@ impl<'a> LoopStep<'a> {
 
     pub(crate) fn bind_accounting_ledger(&self, ledger: &Arc<ResourceLedger>) {
         *self.accounting_ledger.borrow_mut() = Some(Arc::clone(ledger));
+        self.ungated.bind_accounting_ledger(ledger);
     }
 
     pub(crate) fn vmm_kv_telemetry_input(
@@ -3991,7 +4060,7 @@ mod step_extensions_tests {
             (64, [0; 4], 1e4, 1.0, 64),
         )
         .with_single_plane_kv();
-        let bad_cases: [(Vec<Layer>, StepPlanSpec, bool, StepExtensions); 5] = [
+        let bad_cases = [
             (
                 vec![],
                 single_spec.clone(),
@@ -4040,9 +4109,18 @@ mod step_extensions_tests {
             ),
             (
                 vec![make_latent()],
-                single_spec,
+                single_spec.clone(),
                 false,
                 StepExtensions::default(),
+            ),
+            (
+                vec![],
+                single_spec.clone(),
+                false,
+                StepExtensions {
+                    streams: 3,
+                    ..StepExtensions::default()
+                },
             ),
         ];
         for (layers, spec, q8, ext) in bad_cases {
@@ -4054,6 +4132,26 @@ mod step_extensions_tests {
                 "expected BadRequest for mismatched extensions/layers"
             );
         }
+        let static_hyper_ext = StepExtensions {
+            streams: 3,
+            static_hyper: Some(crate::family::step::site::StaticHyperSpec {
+                branches: 3,
+                head_read: "hc_head_read.weight".into(),
+            }),
+            ..StepExtensions::default()
+        };
+        assert!(
+            validate_step_extensions_for_layers(
+                "t",
+                &[],
+                delta_dims,
+                &single_spec,
+                false,
+                &static_hyper_ext,
+            )
+            .is_ok(),
+            "streams > 1 with static_hyper must pass validate_step_extensions_for_layers"
+        );
         let non_latent = StepPlanSpec::from_parts(
             "t",
             [0, 0, 0, 1],

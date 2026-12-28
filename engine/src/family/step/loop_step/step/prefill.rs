@@ -30,7 +30,7 @@ use crate::family::step::spec_host::{
 };
 use crate::family::step::state::{RunningCheckpoints, State};
 use crate::family::step::walk::{self, Half, Visits};
-use crate::family::step::{attend, delta, ffn, mamba, site};
+use crate::family::step::{attend, delta, ffn, mamba, recipe, site};
 use crate::weights::GgufHeader;
 
 /// Rows of one chunk unless the admitted geometry selects another size
@@ -136,6 +136,7 @@ fn build_scratch_spec(
     ext: &super::StepExtensions,
     gated: Option<LoopStepGatedDims>,
     ngram: Option<LoopStepNgramDims>,
+    ungated_moe: Option<crate::family::step::moe_ungated::LoopStepUngatedMoeDims>,
 ) -> Result<LoopStepScratchSpec, EngError> {
     let h = shape.hidden;
     let ff = shape.feed_forward.max(dense_ff).max(shared_ff);
@@ -200,6 +201,7 @@ fn build_scratch_spec(
         moe: moe_dims,
         gated,
         ngram,
+        ungated_moe,
     })
 }
 
@@ -222,10 +224,25 @@ pub(super) fn plan_rows_and_moe_bytes(
     ext: &super::StepExtensions,
     gated: Option<LoopStepGatedDims>,
     ngram: Option<LoopStepNgramDims>,
+    ungated_moe: Option<crate::family::step::moe_ungated::LoopStepUngatedMoeDims>,
 ) -> Result<u64, EngError> {
     let spec = build_scratch_spec(
-        shape, dense_ff, shared_ff, has_gate, layers, nsm, q8_kv, piece_rows, indexer, dsa,
-        moe_dims, mamba_dims, ext, gated, ngram,
+        shape,
+        dense_ff,
+        shared_ff,
+        has_gate,
+        layers,
+        nsm,
+        q8_kv,
+        piece_rows,
+        indexer,
+        dsa,
+        moe_dims,
+        mamba_dims,
+        ext,
+        gated,
+        ngram,
+        ungated_moe,
     )?;
     plan_loop_step_scratch_bytes(&spec)
 }
@@ -250,10 +267,25 @@ pub(super) fn open_rows_and_moe(
     ext: &super::StepExtensions,
     gated: Option<LoopStepGatedDims>,
     ngram: Option<LoopStepNgramDims>,
+    ungated_moe: Option<crate::family::step::moe_ungated::LoopStepUngatedMoeDims>,
 ) -> Result<(Rows, Option<(moe::Dims, moe::Scratch)>), EngError> {
     let spec = build_scratch_spec(
-        shape, dense_ff, shared_ff, has_gate, layers, nsm, q8_kv, piece_rows, indexer, dsa,
-        moe_dims, mamba_dims, ext, gated, ngram,
+        shape,
+        dense_ff,
+        shared_ff,
+        has_gate,
+        layers,
+        nsm,
+        q8_kv,
+        piece_rows,
+        indexer,
+        dsa,
+        moe_dims,
+        mamba_dims,
+        ext,
+        gated,
+        ngram,
+        ungated_moe,
     )?;
     let (mut sc, _) = open_loop_step_scratch(ctx, &spec)?;
     let moe = moe_dims.zip(sc.moe.take());
@@ -339,6 +371,7 @@ impl LoopStep<'_> {
                 || self.dormant.is_some()
                 || self.embed_norm_eps.is_some()
                 || self.gated_site.is_some()
+                || self.ungated.has_static_hyper()
                 || self.ngram.is_some()
             {
                 return Err(EngError::BadRequest(format!(
@@ -527,8 +560,8 @@ impl LoopStep<'_> {
             crate::family::step::stepper::select_largest_scratch_index(&scratch_sizes)
                 .expect("non-empty scratch candidates");
         let scratch_buf = scratch_candidates[scratch_idx].expect("largest scratch is present");
-        let rows = if let Some(batched) =
-            crate::family::step::stepper::score_native_head_rows_batched(
+        let rows = if !self.ungated.has_static_hyper()
+            && let Some(batched) = crate::family::step::stepper::score_native_head_rows_batched(
                 crate::family::step::stepper::BatchedNativeHead {
                     ctx: &self.ctx,
                     stream: &self.stream,
@@ -572,6 +605,7 @@ impl LoopStep<'_> {
             &self.io(exact),
             self.rows.mixed_site.as_ref(),
             self.gated_site.as_ref(),
+            self.ungated.static_hyper(),
             self.output_norm_buf(),
             self.rows.gated.as_ref(),
             self.shape.hidden,
@@ -637,6 +671,22 @@ impl LoopStep<'_> {
                     self.streams,
                     h,
                     ms.branch.range(0, m * h * F32)?,
+                    self.rows.core.resid[0].range(0, m * self.streams * h * F32)?,
+                )?,
+            )?;
+        } else if self.ungated.has_static_hyper() && self.streams > 1 {
+            let h = self.shape.hidden;
+            self.rows
+                .core
+                .normed
+                .write_at_enqueue(&self.stream, 0, embed)?;
+            self.ctx.block_op(
+                &self.stream,
+                crate::kernels::cuda::resident::block_ops::BlockOp::hc_broadcast(
+                    m,
+                    self.streams,
+                    h,
+                    self.rows.core.normed.range(0, m * h * F32)?,
                     self.rows.core.resid[0].range(0, m * self.streams * h * F32)?,
                 )?,
             )?;
@@ -816,7 +866,7 @@ impl Model for LoopStep<'_> {
     /// A chunk of a few rows reads its first position from the step parameters; Mamba-2 steps
     /// clear `OFFSET_STATUS` once here so per-layer kernels perform zero `cudaMemsetAsync`.
     fn begin(&self, n: usize) -> Result<(), EngError> {
-        if self.at_step_position(n) || self.mamba_dims.is_some() {
+        if self.at_step_position(n) || self.mamba_dims.is_some() || self.ungated.has_store() {
             self.ctx
                 .step_begin(&self.stream, bytes_range(&self.params, STEP_PARAMS_BYTES)?)?;
         }
@@ -1018,7 +1068,7 @@ impl Model for LoopStep<'_> {
 
     fn routed_ungated(
         &self,
-        _visit: usize,
+        visit: usize,
         router: &str,
         bias: Option<&str>,
         stacks: &[String; 2],
@@ -1049,6 +1099,21 @@ impl Model for LoopStep<'_> {
                 },
             )
         });
+        if self.ungated.has_plain_slot(visit) {
+            return self.ungated.forward_plain(
+                &io,
+                visit,
+                router,
+                bias,
+                rule,
+                shared_arg.map(|(n, s)| (n, s, &scratch.shared)),
+                self.rows.ungated_moe.as_ref(),
+                self.params_word(OFFSET_STATUS)?,
+                self.rows.core.normed_rows(),
+                n,
+                &self.rows.core.forward_out,
+            );
+        }
         moe::forward_ungated_relu2_cuda(
             &io,
             router,
@@ -1221,6 +1286,65 @@ impl Model for LoopStep<'_> {
         })
     }
 
+    fn dense_ungated(&self, _n: usize) -> Result<(&DeviceBuffer, StepRows<'_>), EngError> {
+        Ok((
+            &self.rows.gu,
+            StepRows::both(&self.rows.q8f, &self.rows.act),
+        ))
+    }
+
+    fn static_hyper_site(&self) -> Result<site::StaticHyper<'_>, EngError> {
+        site::static_hyper_site_opt(
+            self.ungated.static_hyper(),
+            self.family,
+            self.shape.hidden,
+            self.shape.eps,
+            &self.rows.core,
+        )
+    }
+
+    fn static_hyper_shortcut(
+        &self,
+        read_w: &str,
+        norm_w: &str,
+        cur: &DeviceBuffer,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let dst = self
+            .rows
+            .ungated_moe
+            .as_ref()
+            .and_then(|u| u.shortcut.as_ref());
+        site::read_static_hyper_shortcut_opt(
+            &self.io(self.exact(n)),
+            self.ungated.static_hyper(),
+            dst,
+            self.shape.hidden,
+            self.shape.eps,
+            read_w,
+            norm_w,
+            cur,
+            n,
+        )
+    }
+
+    fn routed_ungated_latent(
+        &self,
+        _visit: usize,
+        names: &recipe::LatentUngatedNames,
+        n: usize,
+    ) -> Result<(), EngError> {
+        self.ungated.forward_latent_opt(
+            &self.io(self.exact(n)),
+            names,
+            self.rows.ungated_moe.as_ref(),
+            self.rows.core.normed_rows(),
+            self.shape.hidden,
+            n,
+            &self.rows.core.forward_out,
+        )
+    }
+
     fn gated_site(&self) -> Result<site::Gated<'_>, EngError> {
         site::gated_site_opt(
             self.gated_site.as_ref(),
@@ -1334,6 +1458,8 @@ impl StepModelHost for LoopStep<'static> {
     }
     fn host_can_graph(&self, pos: usize) -> bool {
         self.gated_site.is_none()
+            && !self.ungated.has_static_hyper()
+            && !self.ungated.has_store()
             && self.ngram.is_none()
             && self.dsa_dims.is_none()
             && self.latent_graph_ok()

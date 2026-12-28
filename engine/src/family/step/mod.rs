@@ -293,6 +293,14 @@ pub(crate) mod metal_window;
 pub(crate) mod moe;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod moe_heat_gpu;
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "host builds compile and test LatentUngatedConfig validation; CUDA LoopStep runs execution"
+    )
+)]
+pub(crate) mod moe_ungated;
 pub(crate) mod packed_topk;
 #[allow(
     dead_code,

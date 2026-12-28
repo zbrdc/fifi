@@ -493,11 +493,69 @@ impl Mixer {
     }
 }
 
+/// Tensor names for one latent-routed ungated ReLU² MoE layer backed by an external
+/// [`crate::family::step::expert_store_ungated::UngatedExpertStore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LatentUngatedNames {
+    /// Optional `[shortcut_read, shortcut_norm]` captured before the mixer on `Site::StaticHyper`.
+    pub(crate) shortcut: Option<[String; 2]>,
+    pub(crate) router: String,
+    pub(crate) bias: String,
+    pub(crate) latent_down: String,
+    pub(crate) routed_norm: String,
+    pub(crate) latent_up: String,
+    /// Names of the `[up, down]` 3D expert stacks for non-external routing.
+    pub(crate) stacks: [String; 2],
+    /// Optional `[shared_up, shared_down]` ungated 2-matrix shared expert.
+    pub(crate) shared: Option<[String; 2]>,
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "read by CUDA LoopStep latent ungated MoE execution"
+        )
+    )]
+    pub(crate) store_slot: usize,
+}
+
+impl LatentUngatedNames {
+    /// Returns every tensor name owned by this layer in load order.
+    pub(crate) fn tensors(&self) -> Vec<String> {
+        let mut names = Vec::with_capacity(11);
+        if let Some(sc) = &self.shortcut {
+            names.extend(sc.iter().cloned());
+        }
+        names.push(self.router.clone());
+        names.push(self.bias.clone());
+        names.push(self.latent_down.clone());
+        names.push(self.routed_norm.clone());
+        names.push(self.latent_up.clone());
+        names.extend(self.stacks.iter().cloned());
+        if let Some(sh) = &self.shared {
+            names.extend(sh.iter().cloned());
+        }
+        names
+    }
+
+    /// Returns dense 2D projection tensors eligible for Q8_0 promotion on CUDA loads.
+    #[cfg(any(test, feature = "native-cuda"))]
+    pub(crate) fn dense_tensors(&self) -> Vec<String> {
+        let mut names = vec![self.latent_down.clone(), self.latent_up.clone()];
+        if let Some(sh) = &self.shared {
+            names.extend(sh.iter().cloned());
+        }
+        names
+    }
+}
+
 pub(crate) enum Forward {
     /// The gate, up and down matrices of a gated feed-forward.
     Dense([String; 3]),
     /// Ungated feed-forward `down(clamped_relu2(up(x), clamp))` reusing [`ffn::ungated`].
-    #[allow(dead_code, reason = "constructed by wide-residual recipes in Slice 2C")]
+    #[allow(
+        dead_code,
+        reason = "constructed by NemoChonk LoopStep recipe in Slice 2.3"
+    )]
     DenseUngated {
         up: String,
         down: String,
@@ -512,11 +570,38 @@ pub(crate) enum Forward {
         stacks: [String; 2],
         shared: Option<[String; 2]>,
     },
+    /// Latent-routed 2-matrix ungated ReLU² MoE (`dim -> latent -> dim` + `routed_norm` + optional
+    /// pre-mixer `Site::StaticHyper` shortcut and shared expert).
+    #[allow(
+        dead_code,
+        reason = "constructed by NemoChonk LoopStep recipe in Slice 2.3"
+    )]
+    RoutedUngatedLatent(Box<LatentUngatedNames>),
     /// Routed experts over fused gate-up and down GGUF stacks with per-expert scales and a
     /// host-rounded sigmoid router bias.
     StackedRouted,
     /// No feed-forward half on this visit (single-half mixer blocks such as Nemotron-H Mamba/Attn).
     None,
+}
+
+impl Forward {
+    /// Returns `[shortcut_read, shortcut_norm]` for a forward half that reads pre-mixer streams.
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "called by CUDA LoopStep static-hyper shortcut capture and unit tests"
+        )
+    )]
+    pub(crate) fn pre_mixer_shortcut(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::RoutedUngatedLatent(names) => names
+                .shortcut
+                .as_ref()
+                .map(|[r, n]| (r.as_str(), n.as_str())),
+            _ => None,
+        }
+    }
 }
 
 /// Where a half stands when a model may look at its rows.
@@ -623,6 +708,7 @@ impl Layer {
                     names.extend(shared.iter().cloned());
                 }
             }
+            Forward::RoutedUngatedLatent(latent) => names.extend(latent.tensors()),
             Forward::StackedRouted | Forward::None => {}
         }
         names
@@ -659,6 +745,7 @@ impl Layer {
                     names.extend(shared.iter().cloned());
                 }
             }
+            Forward::RoutedUngatedLatent(latent) => names.extend(latent.dense_tensors()),
             Forward::StackedRouted | Forward::None => {}
         }
         names
@@ -798,6 +885,26 @@ impl Layer {
                 }
                 if !external_routed {
                     stacks.iter().try_for_each(|n| map.native(n).map(drop))?;
+                }
+                Ok(())
+            }
+            Forward::RoutedUngatedLatent(names) => {
+                if let Some(sc) = &names.shortcut {
+                    sc.iter().try_for_each(|n| map.raw(n).map(drop))?;
+                }
+                map.raw(&names.router)?;
+                map.raw(&names.bias)?;
+                map.native(&names.latent_down)?;
+                map.raw(&names.routed_norm)?;
+                map.native(&names.latent_up)?;
+                if let Some(sh) = &names.shared {
+                    sh.iter().try_for_each(|n| map.native(n).map(drop))?;
+                }
+                if !external_routed {
+                    names
+                        .stacks
+                        .iter()
+                        .try_for_each(|n| map.native(n).map(drop))?;
                 }
                 Ok(())
             }
@@ -1045,6 +1152,30 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
             self.family(),
             "non-gated 2-matrix routed experts on this device walk",
         )
+    }
+    /// Latent-routed 2-matrix ungated ReLU² MoE (`dim -> latent -> dim`), writing
+    /// `core.forward_out`.
+    fn routed_ungated_latent(
+        &self,
+        _visit: usize,
+        _names: &LatentUngatedNames,
+        _n: usize,
+    ) -> Result<(), EngError> {
+        unsupported(
+            self.family(),
+            "latent-routed ungated MoE on this device walk",
+        )
+    }
+    /// Captures a pre-mixer `Site::StaticHyper` shortcut row before the mixer mutates streams.
+    #[cfg(feature = "native-cuda")]
+    fn static_hyper_shortcut(
+        &self,
+        _read_w: &str,
+        _norm_w: &str,
+        _cur: &crate::kernels::cuda::DeviceBuffer,
+        _n: usize,
+    ) -> Result<(), EngError> {
+        unsupported(self.family(), "a static-hyper pre-mixer shortcut")
     }
     /// The activation and the scratch of a dense feed-forward over `n` rows.
     fn dense(&self, _n: usize) -> Result<(ffn::Join, ffn::Scratch<'_, D>), EngError> {
@@ -1372,6 +1503,15 @@ fn read_static_hyper_site<M: Model>(
     n: usize,
 ) -> Result<(), EngError> {
     let sh = m.static_hyper_site()?;
+    if half == Half::Mixer && matches!(layer.mixer, Mixer::None) {
+        if let Some((s_read, s_norm)) = layer.forward.pre_mixer_shortcut() {
+            m.static_hyper_shortcut(s_read, s_norm, cur, n)?;
+        }
+        return Ok(());
+    }
+    if half == Half::Forward && matches!(layer.forward, Forward::None) {
+        return Ok(());
+    }
     check_site_input(
         m.family(),
         m.core(),
@@ -1382,6 +1522,11 @@ fn read_static_hyper_site<M: Model>(
     )?;
     let [read_w, norm_w, _, _] = half_names;
     sh.read(io, io.raw(read_w)?, Some(io.raw(norm_w)?), cur, n)?;
+    if half == Half::Mixer
+        && let Some((s_read, s_norm)) = layer.forward.pre_mixer_shortcut()
+    {
+        m.static_hyper_shortcut(s_read, s_norm, cur, n)?;
+    }
     quantize_site_if_needed(m, io, layer, half, sh.input, n)
 }
 
@@ -1819,6 +1964,10 @@ impl<M: Model> Visits for Walk<'_, M> {
                     m.routed_ungated(visit, router, bias.as_deref(), stacks, shared.as_ref(), n)?;
                     m.observe_routed(visit, n)?;
                 }
+                Forward::RoutedUngatedLatent(names) => {
+                    m.routed_ungated_latent(visit, names, n)?;
+                    m.observe_routed(visit, n)?;
+                }
                 Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
                 Forward::None => {}
             },
@@ -1882,6 +2031,9 @@ impl<M: Model> Visits for Walk<'_, M> {
                 // The apply adds under the gate in place, so the residual stays in `cur`.
                 gated.apply(&io, &core.resid[cur], branch, n)?;
             }
+            Site::StaticHyper { .. }
+                if (half == Half::Mixer && matches!(layer.mixer, Mixer::None))
+                    || (half == Half::Forward && matches!(layer.forward, Forward::None)) => {}
             Site::StaticHyper { halves } => {
                 let sh = m.static_hyper_site()?;
                 let [_, _, mix_t, write_w] = &halves[half as usize];
@@ -1971,6 +2123,76 @@ impl<M: Model> Visits for Walk<'_, M> {
     fn on_graph_phase(&self, visit: usize, is_post: bool, event: super::walk::GraphPhaseEvent) {
         self.0.on_trunk_graph_phase(visit, is_post, event);
     }
+}
+
+#[cfg(any(not(feature = "native-cuda"), feature = "native-vulkan"))]
+fn device_branch_forward<M: Model<D>, D: Device>(
+    m: &M,
+    io: &StepIo<'_, D>,
+    core: &Core<D::Buffer>,
+    visit: usize,
+    forward: &Forward,
+    n: usize,
+    p0: usize,
+) -> Result<(), EngError> {
+    match forward {
+        Forward::Dense([gate, up, down]) => {
+            let (join, scratch) = m.dense(n)?;
+            let weights = ffn::Weights::named(io, gate, up, down)?;
+            let x = core.normed_rows_for::<D>();
+            ffn::gated(io, weights, join, x, n, scratch, &core.forward_out)?;
+        }
+        Forward::DenseUngated { up, down, clamp } => {
+            let (up_buf, act) = m.dense_ungated(n)?;
+            let x = core.normed_rows_for::<D>();
+            ffn::ungated(
+                io,
+                io.native(up)?,
+                io.native(down)?,
+                x,
+                n,
+                *clamp,
+                up_buf,
+                act,
+                &core.forward_out,
+            )?;
+        }
+        Forward::Routed(names) => {
+            if !m.forward_routed_external(visit, names, n)? {
+                #[cfg(any(
+                    feature = "native-cuda",
+                    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+                ))]
+                {
+                    let (dims, scratch, shared) = m.routed_opt(n)?;
+                    let (x, out) = (core.normed_rows_for::<D>(), &core.forward_out);
+                    moe::forward_on(io, names, dims, scratch, shared, x, n, out)?;
+                }
+                #[cfg(not(any(
+                    feature = "native-cuda",
+                    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+                )))]
+                return unsupported(m.family(), "routed MoE forward on this device");
+            }
+            m.observe_routed(visit, n)?;
+        }
+        Forward::RoutedUngated {
+            router,
+            bias,
+            stacks,
+            shared,
+        } => {
+            m.routed_ungated(visit, router, bias.as_deref(), stacks, shared.as_ref(), n)?;
+            m.observe_routed(visit, n)?;
+        }
+        Forward::RoutedUngatedLatent(names) => {
+            m.routed_ungated_latent(visit, names, n)?;
+            m.observe_routed(visit, n)?;
+        }
+        Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
+        Forward::None => {}
+    }
+    Ok(())
 }
 
 #[cfg(any(not(feature = "native-cuda"), feature = "native-vulkan"))]
@@ -2237,67 +2459,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     }
                 },
             },
-            Half::Forward => match &layer.forward {
-                Forward::Dense([gate, up, down]) => {
-                    let (join, scratch) = m.dense(n)?;
-                    let weights = ffn::Weights::named(&io, gate, up, down)?;
-                    let x = core.normed_rows_for::<D>();
-                    ffn::gated(&io, weights, join, x, n, scratch, &core.forward_out)?;
-                }
-                Forward::DenseUngated { up, down, clamp } => {
-                    let (up_buf, act) = m.dense_ungated(n)?;
-                    let x = core.normed_rows_for::<D>();
-                    ffn::ungated(
-                        &io,
-                        io.native(up)?,
-                        io.native(down)?,
-                        x,
-                        n,
-                        *clamp,
-                        up_buf,
-                        act,
-                        &core.forward_out,
-                    )?;
-                }
-                Forward::Routed(names) => {
-                    if !m.forward_routed_external(visit, names, n)? {
-                        #[cfg(any(
-                            feature = "native-cuda",
-                            all(
-                                feature = "native-metal",
-                                target_os = "macos",
-                                target_arch = "aarch64"
-                            )
-                        ))]
-                        {
-                            let (dims, scratch, shared) = m.routed_opt(n)?;
-                            let (x, out) = (core.normed_rows_for::<D>(), &core.forward_out);
-                            moe::forward_on(&io, names, dims, scratch, shared, x, n, out)?;
-                        }
-                        #[cfg(not(any(
-                            feature = "native-cuda",
-                            all(
-                                feature = "native-metal",
-                                target_os = "macos",
-                                target_arch = "aarch64"
-                            )
-                        )))]
-                        return unsupported(m.family(), "routed MoE forward on this device");
-                    }
-                    m.observe_routed(visit, n)?;
-                }
-                Forward::RoutedUngated {
-                    router,
-                    bias,
-                    stacks,
-                    shared,
-                } => {
-                    m.routed_ungated(visit, router, bias.as_deref(), stacks, shared.as_ref(), n)?;
-                    m.observe_routed(visit, n)?;
-                }
-                Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
-                Forward::None => {}
-            },
+            Half::Forward => device_branch_forward(m, &io, core, visit, &layer.forward, n, p0)?,
         }
         if half == Half::Forward
             && let Some((name, scale)) = m.forward_steer(visit)
@@ -2946,6 +3108,34 @@ mod gate_fuse_tests {
             );
             assert!(sh.writes_persistent_state());
         }
+
+        let latent = Layer {
+            norms: [None, None],
+            site: Site::Plain,
+            mixer: Mixer::None,
+            forward: Forward::RoutedUngatedLatent(Box::new(LatentUngatedNames {
+                shortcut: Some(["sc_r".into(), "sc_n".into()]),
+                router: "gate".into(),
+                bias: "bias".into(),
+                latent_down: "lat_d".into(),
+                routed_norm: "rn".into(),
+                latent_up: "lat_u".into(),
+                stacks: ["exp_up".into(), "exp_dn".into()],
+                shared: Some(["sh_up".into(), "sh_dn".into()]),
+                store_slot: 0,
+            })),
+        };
+        assert_eq!(latent.forward.pre_mixer_shortcut(), Some(("sc_r", "sc_n")));
+        assert_eq!(
+            latent.tensors(),
+            [
+                "sc_r", "sc_n", "gate", "bias", "lat_d", "rn", "lat_u", "exp_up", "exp_dn",
+                "sh_up", "sh_dn"
+            ]
+        );
+        #[cfg(feature = "native-cuda")]
+        assert_eq!(latent.dense_tensors(), ["lat_d", "lat_u", "sh_up", "sh_dn"]);
+        assert!(latent.writes_persistent_state());
     }
 }
 

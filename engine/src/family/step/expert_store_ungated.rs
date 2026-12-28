@@ -865,6 +865,14 @@ impl UngatedExpertStore {
         );
     }
 
+    pub(crate) fn config(&self) -> UngatedStoreConfig {
+        self.cfg
+    }
+
+    pub(crate) fn resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
+        self.ledger.as_ref().map(|(ledger, _)| Arc::clone(ledger))
+    }
+
     pub(crate) fn layer_count(&self) -> usize {
         self.layers.len()
     }

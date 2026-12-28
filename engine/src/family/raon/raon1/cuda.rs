@@ -205,6 +205,7 @@ fn raon_scratch_spec(vocab: usize, fixup_bytes: usize) -> LoopStepScratchSpec {
         moe: Some(MOE),
         gated: None,
         ngram: None,
+        ungated_moe: None,
     }
 }
 
