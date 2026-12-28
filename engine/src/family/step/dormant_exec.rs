@@ -1923,6 +1923,76 @@ fn recall_compact_partial_tail(
     Ok(())
 }
 
+type OpenedDormantStages = (
+    Vec<DormantRecallStage>,
+    Vec<SlotScratch>,
+    Vec<SlotReuseCache>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn open_dormant_stages(
+    ctx: &CudaContext,
+    layers: usize,
+    heads_kv: usize,
+    tracker_cfg: DormantBlockConfig,
+    layout: &BlockPlaneLayout,
+    stage_storage: &HoneycombStorageConfig,
+    #[cfg(unix)] shared_disk_budget: Option<&Arc<SharedDiskBudget>>,
+    #[cfg(not(unix))] _shared_disk_budget: (),
+    is_sparse: bool,
+    exp_max_row: usize,
+) -> Result<OpenedDormantStages, EngError> {
+    let mut stages = Vec::with_capacity(layers);
+    let mut slot_scratch = Vec::with_capacity(if is_sparse { layers } else { 0 });
+    let mut reuse = Vec::with_capacity(if is_sparse { layers } else { 0 });
+    #[cfg(unix)]
+    let mut shared_uring: Option<super::dormant_stage::SharedUringReader> = None;
+    for slot in 0..layers {
+        let tracker = DormantBlockTracker::new(tracker_cfg)?;
+        #[cfg(unix)]
+        let stage = DormantRecallStage::from_storage_config_with_budget_and_uring(
+            ctx,
+            tracker,
+            layout.clone(),
+            stage_storage,
+            (slot as u64) + 1,
+            shared_disk_budget.cloned(),
+            slot == 0,
+            shared_uring.as_ref(),
+        )?;
+        #[cfg(unix)]
+        if shared_uring.is_none() {
+            shared_uring = stage.shared_uring_reader();
+        }
+        #[cfg(not(unix))]
+        let stage = DormantRecallStage::from_storage_config(
+            ctx,
+            tracker,
+            layout.clone(),
+            stage_storage,
+            (slot as u64) + 1,
+        )?;
+        stages.push(stage);
+        if is_sparse {
+            slot_scratch.push(SlotScratch {
+                phys_pos: ctx.allocate(4)?,
+                phys_indices: ctx.allocate(heads_kv * exp_max_row * 4)?,
+                phys_counts: ctx.allocate(heads_kv * 4)?,
+            });
+            reuse.push(SlotReuseCache {
+                valid: false,
+                cached_cand_hi: 0,
+                gpu_written_up_to: 0,
+                steps_since_select: 0,
+                mid_phys: (0..heads_kv)
+                    .map(|_| Vec::with_capacity(exp_max_row))
+                    .collect(),
+            });
+        }
+    }
+    Ok((stages, slot_scratch, reuse))
+}
+
 impl StepDormantExecutor {
     /// Device bytes per cached position added by [`SparseExec`] (`sketch` + `scores`).
     pub(crate) fn per_position_bytes(layers: usize, n_kv_head: usize, rank: usize) -> u64 {
@@ -2088,49 +2158,32 @@ impl StepDormantExecutor {
             peer: None,
         };
         let is_sparse = config.mode == DormantMode::Sparse;
-        let mut stages = Vec::with_capacity(layers);
-        let mut slot_scratch = Vec::with_capacity(if is_sparse { layers } else { 0 });
-        let mut reuse = Vec::with_capacity(if is_sparse { layers } else { 0 });
         let max_row = config.max_top_k + config.sink + config.recent;
         let exp_max_row = max_row + select_every + expand_hot_blocks * config.block_tokens;
-        for slot in 0..layers {
-            let tracker = DormantBlockTracker::new(tracker_cfg)?;
-            #[cfg(unix)]
-            let stage = DormantRecallStage::from_storage_config_with_budget_logged(
-                ctx,
-                tracker,
-                layout.clone(),
-                &stage_storage,
-                (slot as u64) + 1,
-                shared_disk_budget.clone(),
-                slot == 0,
-            )?;
-            #[cfg(not(unix))]
-            let stage = DormantRecallStage::from_storage_config(
-                ctx,
-                tracker,
-                layout.clone(),
-                &stage_storage,
-                (slot as u64) + 1,
-            )?;
-            stages.push(stage);
-            if is_sparse {
-                slot_scratch.push(SlotScratch {
-                    phys_pos: ctx.allocate(4)?,
-                    phys_indices: ctx.allocate(heads_kv * exp_max_row * 4)?,
-                    phys_counts: ctx.allocate(heads_kv * 4)?,
-                });
-                reuse.push(SlotReuseCache {
-                    valid: false,
-                    cached_cand_hi: 0,
-                    gpu_written_up_to: 0,
-                    steps_since_select: 0,
-                    mid_phys: (0..heads_kv)
-                        .map(|_| Vec::with_capacity(exp_max_row))
-                        .collect(),
-                });
-            }
-        }
+        #[cfg(unix)]
+        let (mut stages, slot_scratch, reuse) = open_dormant_stages(
+            ctx,
+            layers,
+            heads_kv,
+            tracker_cfg,
+            &layout,
+            &stage_storage,
+            shared_disk_budget.as_ref(),
+            is_sparse,
+            exp_max_row,
+        )?;
+        #[cfg(not(unix))]
+        let (mut stages, slot_scratch, reuse) = open_dormant_stages(
+            ctx,
+            layers,
+            heads_kv,
+            tracker_cfg,
+            &layout,
+            &stage_storage,
+            (),
+            is_sparse,
+            exp_max_row,
+        )?;
         let active_peer_pool =
             attach_peer_pool_tiers(ctx, layers, layout, &config, peer_pool, &mut stages)?;
 

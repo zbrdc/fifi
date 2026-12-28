@@ -913,6 +913,65 @@ impl FreeSlotPool {
     }
 }
 
+/// Shared cross-layer handle to a registered Linux `io_uring` fixed-buffer reader.
+///
+/// Reuses one ring and registered buffer pool across layers whose slot stride and alignment fit
+/// within the registered geometry, avoiding duplicate `RLIMIT_MEMLOCK` registrations.
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct SharedUringReader {
+    reader: Arc<std::sync::Mutex<FixedBufferUringReader>>,
+    report: IoUringProbeReport,
+    slot_bytes: usize,
+    align_bytes: usize,
+}
+
+#[cfg(unix)]
+fn resolve_uring_reader(
+    aligned_slot_stride_bytes: usize,
+    align: usize,
+    shared_uring: Option<&SharedUringReader>,
+) -> (
+    Option<Arc<std::sync::Mutex<FixedBufferUringReader>>>,
+    IoUringProbeReport,
+    usize,
+) {
+    if let Some(shared) = shared_uring
+        && shared.report.active
+        && shared.matches_geometry(aligned_slot_stride_bytes, align)
+    {
+        return (
+            Some(Arc::clone(&shared.reader)),
+            shared.report,
+            shared.align_bytes,
+        );
+    }
+    let (reader, report) =
+        FixedBufferUringReader::probe_and_open(DEFAULT_URING_QD, aligned_slot_stride_bytes, align);
+    (
+        reader.map(|r| Arc::new(std::sync::Mutex::new(r))),
+        report,
+        align,
+    )
+}
+
+#[cfg(unix)]
+impl SharedUringReader {
+    pub(crate) fn matches_geometry(&self, slot_bytes: usize, align_bytes: usize) -> bool {
+        self.slot_bytes >= slot_bytes && self.align_bytes == align_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.reader, &other.reader)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn report(&self) -> &IoUringProbeReport {
+        &self.report
+    }
+}
+
 /// Local-NVMe spill backing file for KV blocks evicted past `ParkStore` RAM capacity.
 ///
 /// Uses fixed-size slab slots (`slot_stride_bytes` logical payload max, rounded up to
@@ -924,8 +983,9 @@ pub(crate) struct NvmeSpillFile {
     file: Option<File>,
     direct_file: Option<File>,
     direct_io_report: DirectIoProbeReport,
-    uring_reader: Option<std::sync::Mutex<FixedBufferUringReader>>,
+    uring_reader: Option<Arc<std::sync::Mutex<FixedBufferUringReader>>>,
     uring_report: IoUringProbeReport,
+    uring_align_bytes: usize,
     io_buf: AlignedIoBuffer,
     path: PathBuf,
     slot_stride_bytes: usize,
@@ -1909,6 +1969,27 @@ impl NvmeSpillFile {
         budget: Option<Arc<SharedDiskBudget>>,
         direct_io_req: DirectIoRequest,
     ) -> Result<Self, EngError> {
+        Self::open_with_budget_and_uring(
+            dir,
+            entry_id,
+            slot_stride_bytes,
+            max_bytes,
+            budget,
+            direct_io_req,
+            None,
+        )
+    }
+
+    /// Opens a slab spill file with optional reuse of a compatible [`SharedUringReader`].
+    pub(crate) fn open_with_budget_and_uring(
+        dir: &Path,
+        entry_id: u64,
+        slot_stride_bytes: usize,
+        max_bytes: Option<u64>,
+        budget: Option<Arc<SharedDiskBudget>>,
+        direct_io_req: DirectIoRequest,
+        shared_uring: Option<&SharedUringReader>,
+    ) -> Result<Self, EngError> {
         if slot_stride_bytes == 0 {
             return Err(bad_request("NVMe spill slot_stride_bytes must be nonzero"));
         }
@@ -1986,10 +2067,10 @@ impl NvmeSpillFile {
             }
         };
         let io_buf = AlignedIoBuffer::with_alignment(direct_io_report.alignment.mem_align_bytes);
-        let (uring_reader, uring_report) = if !io_uring_enabled {
-            (None, IoUringProbeReport::disabled())
+        let (uring_reader, uring_report, uring_align_bytes) = if !io_uring_enabled {
+            (None, IoUringProbeReport::disabled(), 0)
         } else if !direct_io_report.active || direct_file.is_none() {
-            (None, IoUringProbeReport::direct_io_inactive())
+            (None, IoUringProbeReport::direct_io_inactive(), 0)
         } else {
             let align = direct_io_report
                 .alignment
@@ -1999,12 +2080,7 @@ impl NvmeSpillFile {
                         .unwrap_or(usize::MAX),
                 )
                 .max(crate::family::expert_bank::host_tier::SECTOR as usize);
-            let (reader, report) = FixedBufferUringReader::probe_and_open(
-                DEFAULT_URING_QD,
-                aligned_slot_stride_bytes,
-                align,
-            );
-            (reader.map(std::sync::Mutex::new), report)
+            resolve_uring_reader(aligned_slot_stride_bytes, align, shared_uring)
         };
         direct_io_report.emit_open_trace(
             "dormant_stage_nvme",
@@ -2018,6 +2094,7 @@ impl NvmeSpillFile {
             direct_io_report,
             uring_reader,
             uring_report,
+            uring_align_bytes,
             io_buf,
             path,
             slot_stride_bytes,
@@ -2858,6 +2935,19 @@ impl NvmeSpillFile {
         &self.uring_report
     }
 
+    pub(crate) fn shared_uring_reader(&self) -> Option<SharedUringReader> {
+        if !self.uring_report.active {
+            return None;
+        }
+        let reader = self.uring_reader.as_ref()?;
+        Some(SharedUringReader {
+            reader: Arc::clone(reader),
+            report: self.uring_report,
+            slot_bytes: self.uring_report.registered_slot_bytes,
+            align_bytes: self.uring_align_bytes,
+        })
+    }
+
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     fn execute_blocks_batch_io_uring(
         &self,
@@ -2890,25 +2980,16 @@ impl NvmeSpillFile {
             .map(|it| it.len.checked_next_multiple_of(align).unwrap_or(it.len) as u64)
             .sum();
         let mut packed = Vec::with_capacity(total_logical);
-        let mut items = Vec::with_capacity(plan.disk_items.len());
-        let mut bad_cids: Vec<ChunkId> = Vec::new();
-        let mut verify_ns = 0u64;
-        let mut guard = uring_mtx.lock().unwrap_or_else(|p| p.into_inner());
-        let io_res = guard.read_batch_with(direct_file, &requests, |idx, bytes| {
-            let it = &plan.disk_items[idx];
-            let tv = Instant::now();
-            let digest: [u8; 32] = Sha256::digest(bytes).into();
-            verify_ns = verify_ns.saturating_add(tv.elapsed().as_nanos() as u64);
-            if digest != it.expected_digest {
-                bad_cids.push(it.chunk_id);
-                return Ok(());
-            }
-            let off = packed.len();
-            packed.extend_from_slice(bytes);
-            items.push((it.out_idx, off, bytes.len()));
-            Ok(())
-        });
-        drop(guard);
+        let mut raw_slices: Vec<(usize, usize, usize)> = Vec::with_capacity(plan.disk_items.len());
+        let io_res = {
+            let mut guard = uring_mtx.lock().unwrap_or_else(|p| p.into_inner());
+            guard.read_batch_with(direct_file, &requests, |idx, bytes| {
+                let off = packed.len();
+                packed.extend_from_slice(bytes);
+                raw_slices.push((idx, off, bytes.len()));
+                Ok(())
+            })
+        };
         let item_errors = match io_res {
             Ok(errs) => errs,
             Err(ring_err) => {
@@ -2916,6 +2997,20 @@ impl NvmeSpillFile {
                 return Err((Vec::new(), ring_err));
             }
         };
+        // Verify SHA-256 off-lock so other layers can submit io_uring I/O concurrently.
+        let verify_t0 = Instant::now();
+        let mut items = Vec::with_capacity(raw_slices.len());
+        let mut bad_cids: Vec<ChunkId> = Vec::new();
+        for (idx, off, len) in raw_slices {
+            let it = &plan.disk_items[idx];
+            let digest: [u8; 32] = Sha256::digest(&packed[off..off + len]).into();
+            if digest != it.expected_digest {
+                bad_cids.push(it.chunk_id);
+                continue;
+            }
+            items.push((it.out_idx, off, len));
+        }
+        let verify_ns = verify_t0.elapsed().as_nanos() as u64;
         if !item_errors.is_empty() {
             let mut failed_cids: Vec<ChunkId> = item_errors
                 .iter()
@@ -3583,8 +3678,33 @@ impl DormantRecallStage {
         storage: &HoneycombStorageConfig,
         entry_id: u64,
         #[cfg(unix)] shared_budget: Option<Arc<SharedDiskBudget>>,
+        #[cfg(not(unix))] shared_budget: (),
+        log_direct_io: bool,
+    ) -> Result<Self, EngError> {
+        Self::from_storage_config_with_budget_and_uring(
+            ctx,
+            tracker,
+            layout,
+            storage,
+            entry_id,
+            shared_budget,
+            log_direct_io,
+            #[cfg(unix)]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_storage_config_with_budget_and_uring(
+        ctx: &CudaContext,
+        tracker: DormantBlockTracker,
+        layout: BlockPlaneLayout,
+        storage: &HoneycombStorageConfig,
+        entry_id: u64,
+        #[cfg(unix)] shared_budget: Option<Arc<SharedDiskBudget>>,
         #[cfg(not(unix))] _shared_budget: (),
         #[cfg_attr(not(unix), allow(unused_variables))] log_direct_io: bool,
+        #[cfg(unix)] shared_uring: Option<&SharedUringReader>,
     ) -> Result<Self, EngError> {
         storage.validate()?;
         if tracker.config().block_tokens != layout.block_tokens() {
@@ -3621,13 +3741,14 @@ impl DormantRecallStage {
                 .nvme_dir
                 .as_deref()
                 .map(|dir| {
-                    NvmeSpillFile::open_with_budget(
+                    NvmeSpillFile::open_with_budget_and_uring(
                         dir,
                         entry_id,
                         slot_stride_bytes,
                         storage.nvme_max_bytes,
                         shared_budget.clone(),
                         direct_io_req,
+                        shared_uring,
                     )
                 })
                 .transpose()?
@@ -3676,6 +3797,13 @@ impl DormantRecallStage {
             copy_stream,
             sync_event,
         })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn shared_uring_reader(&self) -> Option<SharedUringReader> {
+        self.nvme_spill
+            .as_ref()
+            .and_then(NvmeSpillFile::shared_uring_reader)
     }
 
     /// Attaches an explicit secondary-GPU [`PeerKvTier`] sharing `peer_ctx`.
@@ -6565,8 +6693,9 @@ mod tests {
             );
             return;
         };
-        spill.uring_reader = Some(std::sync::Mutex::new(reader));
+        spill.uring_reader = Some(Arc::new(std::sync::Mutex::new(reader)));
         spill.uring_report = report;
+        spill.uring_align_bytes = align;
 
         let p0 = vec![0x11_u8; stride];
         let d0: [u8; 32] = Sha256::digest(&p0).into();
@@ -6599,6 +6728,214 @@ mod tests {
         ));
         assert!(!spill.contains(0, [10; 32]));
         assert!(spill.contains(1, [11; 32]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_uring_reader_geometry_matching_and_disabled_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = NvmeSpillFile::open_with_budget_and_uring(
+            &dir.path().join("disabled"),
+            1,
+            4_096,
+            None,
+            None,
+            DirectIoRequest::DefaultOff,
+            None,
+        )
+        .unwrap();
+        assert!(spill.shared_uring_reader().is_none());
+        let (reader, report) = FixedBufferUringReader::probe_and_open(4, 16_384, 4_096);
+        let Some(reader) = reader else {
+            eprintln!(
+                "skipping SharedUringReader geometry check: {:?}",
+                report.fallback
+            );
+            return;
+        };
+        let shared = SharedUringReader {
+            reader: Arc::new(std::sync::Mutex::new(reader)),
+            report,
+            slot_bytes: report.registered_slot_bytes,
+            align_bytes: 4_096,
+        };
+        assert!(shared.matches_geometry(4_096, 4_096));
+        assert!(shared.matches_geometry(report.registered_slot_bytes, 4_096));
+        assert!(!shared.matches_geometry(report.registered_slot_bytes + 4_096, 4_096));
+        assert!(!shared.matches_geometry(4_096, 8_192));
+        assert!(!shared.matches_geometry(4_096, 2_048));
+        let (reused, reused_report, reused_align) =
+            resolve_uring_reader(4_096, 4_096, Some(&shared));
+        assert!(reused_report.active);
+        assert_eq!(reused_align, 4_096);
+        assert!(Arc::ptr_eq(&reused.expect("reused reader"), &shared.reader));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_file_shared_uring_pool_and_offlock_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill_root = dir.path().join("spill-shared-uring");
+        let stride = 16_384usize;
+        let mut s0 = NvmeSpillFile::open_with_budget_and_uring(
+            &spill_root,
+            20,
+            stride,
+            None,
+            None,
+            DirectIoRequest::OptIn,
+            None,
+        )
+        .unwrap();
+        if !s0.direct_io_report().active {
+            eprintln!("skipping shared io_uring test: direct I/O inactive");
+            return;
+        }
+        let align = s0
+            .direct_io_report()
+            .alignment
+            .mem_align_bytes
+            .max(
+                usize::try_from(s0.direct_io_report().alignment.read_offset_align_bytes)
+                    .unwrap_or(usize::MAX),
+            )
+            .max(crate::family::expert_bank::host_tier::SECTOR as usize);
+        let (reader, report) =
+            FixedBufferUringReader::probe_and_open(8, s0.aligned_slot_stride_bytes(), align);
+        let Some(reader) = reader else {
+            eprintln!("skipping shared io_uring test: {:?}", report.fallback);
+            return;
+        };
+        let shared = SharedUringReader {
+            reader: Arc::new(std::sync::Mutex::new(reader)),
+            report,
+            slot_bytes: report.registered_slot_bytes,
+            align_bytes: align,
+        };
+        s0.uring_reader = Some(Arc::clone(&shared.reader));
+        s0.uring_report = report;
+        s0.uring_align_bytes = align;
+        let mut s1 = NvmeSpillFile::open_with_budget_and_uring(
+            &spill_root,
+            21,
+            stride,
+            None,
+            None,
+            DirectIoRequest::OptIn,
+            Some(&shared),
+        )
+        .unwrap();
+        s1.uring_reader = Some(Arc::clone(&shared.reader));
+        s1.uring_report = report;
+        s1.uring_align_bytes = align;
+
+        let h0 = s0.shared_uring_reader().expect("s0 shared handle");
+        let h1 = s1.shared_uring_reader().expect("s1 shared handle");
+        assert!(
+            h0.ptr_eq(&h1),
+            "layers must share one registered io_uring reader"
+        );
+
+        let p0 = vec![0x33_u8; stride];
+        let d0: [u8; 32] = Sha256::digest(&p0).into();
+        let p1a = vec![0x44_u8; stride];
+        let d1a: [u8; 32] = Sha256::digest(&p1a).into();
+        let p1b = vec![0x55_u8; stride / 2];
+        let d1b: [u8; 32] = Sha256::digest(&p1b).into();
+        s0.write_block(0, [20; 32], 16, &p0, &d0).unwrap();
+        s1.write_block(0, [21; 32], 16, &p1a, &d1a).unwrap();
+        s1.write_block(1, [22; 32], 8, &p1b, &d1b).unwrap();
+
+        let got0 = s0.read_blocks_batch(&[(0, [20; 32])]).unwrap();
+        assert_eq!(got0[0].2.kv_rows, p0);
+        let got1 = s1
+            .read_blocks_batch(&[(0, [21; 32]), (1, [22; 32])])
+            .unwrap();
+        assert_eq!(got1[0].2.kv_rows, p1a);
+        assert_eq!(got1[1].2.kv_rows, p1b);
+
+        // Corrupt block 0 on slab 1; off-lock SHA-256 must purge only that block.
+        s1.file.as_ref().unwrap().write_at(&[0xFF], 0).unwrap();
+        assert!(matches!(
+            s1.read_blocks_batch(&[(0, [21; 32]), (1, [22; 32])]),
+            Err(EngError::Checkpoint(_))
+        ));
+        assert!(!s1.contains(0, [21; 32]));
+        assert!(s1.contains(1, [22; 32]));
+        assert!(s0.contains(0, [20; 32]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn nvme_spill_file_io_uring_qd_sweep_bench() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill_root = dir.path().join("spill-qd-sweep");
+        let stride = 16_384usize;
+        let n_blocks = 64usize;
+        let mut spill = NvmeSpillFile::open_with_budget(
+            &spill_root,
+            30,
+            stride,
+            None,
+            None,
+            DirectIoRequest::OptIn,
+        )
+        .unwrap();
+        if !spill.direct_io_report().active {
+            eprintln!("skipping QD sweep bench: direct I/O inactive");
+            return;
+        }
+        let align = spill
+            .direct_io_report()
+            .alignment
+            .mem_align_bytes
+            .max(
+                usize::try_from(spill.direct_io_report().alignment.read_offset_align_bytes)
+                    .unwrap_or(usize::MAX),
+            )
+            .max(crate::family::expert_bank::host_tier::SECTOR as usize);
+        let mut keys = Vec::with_capacity(n_blocks);
+        for b in 0..n_blocks {
+            let payload = vec![(b as u8).wrapping_mul(17).wrapping_add(3); stride];
+            let digest: [u8; 32] = Sha256::digest(&payload).into();
+            let mut cid = [0u8; 32];
+            cid[..8].copy_from_slice(&(b as u64).to_le_bytes());
+            spill.write_block(b, cid, 16, &payload, &digest).unwrap();
+            keys.push((b, cid));
+        }
+        let t0 = Instant::now();
+        for _ in 0..8 {
+            let got = spill.read_blocks_batch(&keys).unwrap();
+            assert_eq!(got.len(), n_blocks);
+        }
+        let pread_ms = t0.elapsed().as_secs_f64() * 1_000.0 / 8.0;
+        eprintln!("nvme_qd_sweep pread: {pread_ms:.3} ms ({n_blocks} x {stride}B)");
+        for qd in [1u32, 4, 16, 32, 64] {
+            let (reader, report) = FixedBufferUringReader::probe_and_open(
+                qd,
+                spill.aligned_slot_stride_bytes(),
+                align,
+            );
+            let Some(reader) = reader else {
+                eprintln!("nvme_qd_sweep qd={qd}: unavailable ({:?})", report.fallback);
+                continue;
+            };
+            spill.uring_reader = Some(Arc::new(std::sync::Mutex::new(reader)));
+            spill.uring_report = report;
+            spill.uring_align_bytes = align;
+            let t1 = Instant::now();
+            for _ in 0..8 {
+                let got = spill.read_blocks_batch(&keys).unwrap();
+                assert_eq!(got.len(), n_blocks);
+            }
+            let ms = t1.elapsed().as_secs_f64() * 1_000.0 / 8.0;
+            eprintln!(
+                "nvme_qd_sweep req_qd={qd} active_qd={}: {ms:.3} ms ratio={:.3}x",
+                report.queue_depth,
+                pread_ms / ms.max(1e-9)
+            );
+        }
     }
 
     #[test]
