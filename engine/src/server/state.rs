@@ -176,6 +176,8 @@ pub(crate) struct AppState {
     residency: Option<Arc<super::residency::ResidencyManager>>,
     /// Opt-in runtime MoE cassette control API (`FIFI_CASSETTES=1`, default off).
     cassettes_enabled: bool,
+    /// Allowlisted root directory for loading cassette bundles (`FIFI_CASSETTE_DIR`).
+    cassette_dir: Option<std::path::PathBuf>,
     /// The spell-check requests served at once. See `SPELL_CHECK_SLOTS`.
     spell_check_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -277,6 +279,7 @@ impl AppState {
             nvml: std::sync::OnceLock::new(),
             residency: None,
             cassettes_enabled: super::cassettes::cassettes_enabled_from_env(),
+            cassette_dir: super::cassettes::cassette_dir_from_env(),
             spell_check_slots: Arc::new(tokio::sync::Semaphore::new(SPELL_CHECK_SLOTS)),
         }
     }
@@ -297,9 +300,19 @@ impl AppState {
         self.cassettes_enabled
     }
 
+    pub(crate) fn cassette_dir(&self) -> Option<&std::path::Path> {
+        self.cassette_dir.as_deref()
+    }
+
     #[cfg(test)]
     pub(crate) fn with_cassettes_enabled(mut self, on: bool) -> Self {
         self.cassettes_enabled = on;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cassette_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.cassette_dir = dir;
         self
     }
 

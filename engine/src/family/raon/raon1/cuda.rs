@@ -902,6 +902,10 @@ impl Raon1Device {
             &self.stream,
             &self.weights,
             self.expert_store.as_ref(),
+            crate::family::step::cassette::CassetteTargetMetadata::new(
+                Some("raon1"),
+                Some(EXPERTS),
+            ),
             op,
         );
         if outcome.invalidated {

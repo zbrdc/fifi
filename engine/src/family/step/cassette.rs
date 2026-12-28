@@ -33,6 +33,9 @@ const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum cassette payload file size accepted from disk (2 GiB).
 const MAX_PAYLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Default cumulative payload byte cap across all loaded cassettes in one registry (2 GiB).
+pub const DEFAULT_MAX_REGISTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// One contiguous byte replacement inside a stacked expert, router, bias, or scale tensor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CassetteEntry {
@@ -80,8 +83,35 @@ pub struct CassetteSummary {
     pub active: bool,
 }
 
+/// Optional engine target fields validated before any revert or write.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CassetteTargetMetadata {
+    pub arch: Option<String>,
+    pub expert_count: Option<usize>,
+    pub source_file_size: Option<u64>,
+}
+
+impl CassetteTargetMetadata {
+    /// Builds target metadata from optional arch and expert count values.
+    #[cfg_attr(
+        not(any(all(feature = "native-cuda", target_os = "linux"), test)),
+        allow(dead_code)
+    )]
+    pub fn new(arch: Option<&str>, expert_count: Option<usize>) -> Self {
+        Self {
+            arch: arch.map(str::to_owned),
+            expert_count,
+            source_file_size: None,
+        }
+    }
+}
+
 /// Hardware-agnostic slice read and write interface for resident or host-mapped backends.
 pub trait CassetteBackend {
+    /// Validates manifest fields against engine target facts before any revert or write.
+    fn validate_manifest(&self, _manifest: &CassetteManifest) -> Result<(), EngError> {
+        Ok(())
+    }
     fn read_slice(&mut self, entry: &CassetteEntry, out: &mut [u8]) -> Result<(), EngError>;
     fn write_slice(&mut self, entry: &CassetteEntry, data: &[u8]) -> Result<(), EngError>;
     fn invalidate_after_swap(&mut self);
@@ -171,17 +201,92 @@ pub(crate) fn execute_cuda_cassette_op(
     stream: &DeviceStream,
     weights: &CudaWeights,
     expert_store: Option<&CompactedExpertStore>,
+    target: CassetteTargetMetadata,
     op: &CassetteSelectOp,
 ) -> CassetteApplyOutcome {
     let mut dummy_invalidated = false;
     let mut on_invalidate = || {
         dummy_invalidated = true;
     };
-    let mut backend =
-        CudaCassetteBackend::new(ctx, stream, weights, expert_store, &mut on_invalidate);
+    let mut backend = CudaCassetteBackend::new(
+        ctx,
+        stream,
+        weights,
+        expert_store,
+        target,
+        &mut on_invalidate,
+    );
     let mut outcome = op.execute_outcome(&mut backend);
     outcome.invalidated |= dummy_invalidated;
     outcome
+}
+
+/// Validates a cassette entry against resolved weight dtype and buffer size.
+#[cfg_attr(
+    not(any(all(feature = "native-cuda", target_os = "linux"), test)),
+    allow(dead_code)
+)]
+fn validate_weight_entry(
+    entry: &CassetteEntry,
+    weight_type_name: &str,
+    buf_bytes: usize,
+    expected_experts: Option<usize>,
+) -> Result<(), EngError> {
+    if !weight_type_name.eq_ignore_ascii_case(&entry.tensor_type) {
+        return Err(bad(format!(
+            "cassette tensor {} dtype mismatch: manifest says {}, engine holds {weight_type_name}",
+            entry.tensor, entry.tensor_type
+        )));
+    }
+    if let Some(experts) = expected_experts {
+        let expected_bytes = entry
+            .byte_len
+            .checked_mul(experts)
+            .ok_or_else(|| bad("cassette expected tensor byte length overflow"))?;
+        if experts == 0 || buf_bytes != expected_bytes {
+            return Err(bad(format!(
+                "cassette tensor {} size mismatch: engine holds {buf_bytes} bytes, expected {expected_bytes} ({experts} experts * {})",
+                entry.tensor, entry.byte_len
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates manifest fields against optional engine target facts.
+#[cfg_attr(
+    not(any(all(feature = "native-cuda", target_os = "linux"), test)),
+    allow(dead_code)
+)]
+fn validate_manifest_against_target(
+    manifest: &CassetteManifest,
+    target: &CassetteTargetMetadata,
+) -> Result<(), EngError> {
+    if let Some(arch) = target.arch.as_deref()
+        && manifest.arch != arch
+    {
+        return Err(bad(format!(
+            "cassette arch mismatch: manifest says {:?}, engine expects {arch:?}",
+            manifest.arch
+        )));
+    }
+    if let Some(experts) = target.expert_count
+        && manifest.expert_count != experts
+    {
+        return Err(bad(format!(
+            "cassette expert_count mismatch: manifest says {}, engine expects {experts}",
+            manifest.expert_count
+        )));
+    }
+    if let Some(file_size) = target.source_file_size
+        && manifest.source_file_size != file_size
+    {
+        return Err(bad(format!(
+            "cassette source_file_size mismatch: manifest says {}, engine expects {file_size}",
+            manifest.source_file_size
+        )));
+    }
+    Ok(())
 }
 
 /// Shared CUDA [`CassetteBackend`] operating on native or raw resident weight buffers.
@@ -195,6 +300,7 @@ pub(crate) struct CudaCassetteBackend<'a> {
     stream: &'a DeviceStream,
     weights: &'a CudaWeights,
     expert_store: Option<&'a CompactedExpertStore>,
+    target: CassetteTargetMetadata,
     synced: bool,
     on_invalidate: &'a mut dyn FnMut(),
 }
@@ -206,6 +312,7 @@ impl<'a> CudaCassetteBackend<'a> {
         stream: &'a DeviceStream,
         weights: &'a CudaWeights,
         expert_store: Option<&'a CompactedExpertStore>,
+        target: CassetteTargetMetadata,
         on_invalidate: &'a mut dyn FnMut(),
     ) -> Self {
         Self {
@@ -213,6 +320,7 @@ impl<'a> CudaCassetteBackend<'a> {
             stream,
             weights,
             expert_store,
+            target,
             synced: false,
             on_invalidate,
         }
@@ -227,14 +335,22 @@ impl<'a> CudaCassetteBackend<'a> {
     }
 
     fn resolve_buffer(&self, entry: &CassetteEntry) -> Result<(&'a DeviceBuffer, usize), EngError> {
-        let buf = if let Some(store) = self.expert_store
+        let (buf, weight_type_name, weight_experts) = if let Some(store) = self.expert_store
             && let Some(buf) = store.cassette_buffer(&entry.tensor)?
         {
-            buf
+            return Err(bad(format!(
+                "cassette tensor {} is managed by CompactedExpertStore ({} bytes)",
+                entry.tensor,
+                buf.bytes()
+            )));
         } else {
             match self.weights.get(&entry.tensor) {
-                Some(CudaWeight::Native { weight, .. }) => weight.buffer(),
-                Some(CudaWeight::Raw { buffer, .. }) => buffer,
+                Some(CudaWeight::Native { weight, .. }) => (
+                    weight.buffer(),
+                    weight.quant().gguf().name(),
+                    weight.experts(),
+                ),
+                Some(CudaWeight::Raw { ty, buffer, .. }) => (buffer, ty.name(), None),
                 Some(CudaWeight::Tiled { .. }) => {
                     return Err(bad(format!(
                         "cassette tensor {} uses tiled layout; native block layout required",
@@ -265,6 +381,8 @@ impl<'a> CudaCassetteBackend<'a> {
                 entry.tensor
             )));
         }
+        let expected_experts = self.target.expert_count.or(weight_experts);
+        validate_weight_entry(entry, weight_type_name, buf.bytes(), expected_experts)?;
         let offset = entry
             .slot
             .checked_mul(entry.byte_len)
@@ -286,6 +404,10 @@ impl<'a> CudaCassetteBackend<'a> {
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 impl CassetteBackend for CudaCassetteBackend<'_> {
+    fn validate_manifest(&self, manifest: &CassetteManifest) -> Result<(), EngError> {
+        validate_manifest_against_target(manifest, &self.target)
+    }
+
     fn read_slice(&mut self, entry: &CassetteEntry, out: &mut [u8]) -> Result<(), EngError> {
         let (buf, offset) = self.resolve_buffer(entry)?;
         self.ensure_synced()?;
@@ -312,13 +434,20 @@ struct SliceKey {
 }
 
 /// Single owner of loaded cassettes, active selection, generation counter, and base snapshots.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CassetteRegistry {
     bundles: BTreeMap<String, CassetteBundle>,
     active_id: Option<String>,
     dirty: bool,
     generation: u64,
+    max_total_bytes: u64,
     base_snapshots: BTreeMap<SliceKey, (CassetteEntry, Vec<u8>)>,
+}
+
+impl Default for CassetteRegistry {
+    fn default() -> Self {
+        Self::with_max_total_bytes(DEFAULT_MAX_REGISTRY_BYTES)
+    }
 }
 
 fn bad(message: impl Into<String>) -> EngError {
@@ -408,7 +537,90 @@ fn read_regular_file_capped(path: &Path, limit: u64, label: &str) -> Result<Vec<
     Ok(buf)
 }
 
+fn check_no_symlink_below(canon_root: &Path, target: &Path, label: &str) -> Result<(), EngError> {
+    let Ok(rel) = target.strip_prefix(canon_root) else {
+        return Ok(());
+    };
+    let mut cur = canon_root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|err| bad(format!("read cassette {label}: {:?}", err.kind())))?;
+        if meta.file_type().is_symlink() {
+            return Err(bad(format!("cassette {label} symlinks are not allowed")));
+        }
+    }
+    Ok(())
+}
+
+fn canonical_path_within_root(
+    canon_root: &Path,
+    path: &Path,
+    label: &str,
+) -> Result<std::path::PathBuf, EngError> {
+    let sym_meta = fs::symlink_metadata(path)
+        .map_err(|err| bad(format!("read cassette {label}: {:?}", err.kind())))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(bad(format!("cassette {label} symlinks are not allowed")));
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(bad(format!("cassette {label} is not a regular file")));
+    }
+    let canon = fs::canonicalize(path)
+        .map_err(|err| bad(format!("read cassette {label}: {:?}", err.kind())))?;
+    if !canon.starts_with(canon_root) || canon == canon_root {
+        return Err(bad(format!(
+            "cassette {label} path must stay inside the configured cassette directory"
+        )));
+    }
+    check_no_symlink_below(canon_root, &canon, label)?;
+    Ok(canon)
+}
+
 impl CassetteBundle {
+    /// Loads a cassette bundle whose manifest and payload sit strictly inside `root`.
+    /// All returned errors omit host filesystem paths.
+    pub fn load_within_root(manifest_path: &Path, root: &Path) -> Result<Self, EngError> {
+        let canon_root = fs::canonicalize(root)
+            .map_err(|_| bad("configured cassette directory is unavailable"))?;
+        let root_meta = fs::metadata(&canon_root)
+            .map_err(|_| bad("configured cassette directory is unavailable"))?;
+        if !root_meta.is_dir() {
+            return Err(bad("configured cassette directory is not a directory"));
+        }
+        let candidate = if manifest_path.is_absolute() {
+            manifest_path.to_path_buf()
+        } else {
+            if manifest_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(bad(
+                    "cassette manifest path must stay inside the configured cassette directory",
+                ));
+            }
+            canon_root.join(manifest_path)
+        };
+        check_no_symlink_below(&canon_root, &candidate, "manifest")?;
+        let canon_manifest = canonical_path_within_root(&canon_root, &candidate, "manifest")?;
+        let raw_bytes = read_regular_file_capped(&canon_manifest, MAX_MANIFEST_BYTES, "manifest")?;
+        let raw = String::from_utf8(raw_bytes)
+            .map_err(|_| bad("cassette manifest is not valid UTF-8"))?;
+        let manifest: CassetteManifest = serde_json::from_str(&raw)
+            .map_err(|err| bad(format!("parse cassette manifest: {err}")))?;
+        validate_single_filename(&manifest.payload_file)?;
+        if manifest.payload_bytes > MAX_PAYLOAD_BYTES {
+            return Err(bad("cassette payload exceeds maximum allowed size"));
+        }
+        let parent = canon_manifest
+            .parent()
+            .ok_or_else(|| bad("cassette manifest path has no parent directory"))?;
+        let payload_path = parent.join(&manifest.payload_file);
+        let canon_payload = canonical_path_within_root(&canon_root, &payload_path, "payload")?;
+        let payload = read_regular_file_capped(&canon_payload, MAX_PAYLOAD_BYTES, "payload")?;
+        Self::from_parts(manifest, payload)
+    }
+
     /// Load and fully validate a cassette bundle from its `manifest.json` path.
     pub fn load(manifest_path: &Path) -> Result<Self, EngError> {
         let raw_bytes = read_regular_file_capped(manifest_path, MAX_MANIFEST_BYTES, "manifest")?;
@@ -452,6 +664,7 @@ impl CassetteBundle {
         }
         validate_no_overlaps(&manifest.entries)?;
         let mut seen_slots: BTreeSet<(&str, usize)> = BTreeSet::new();
+        let mut tensor_meta: BTreeMap<&str, (&str, usize)> = BTreeMap::new();
         for entry in &manifest.entries {
             if entry.byte_len == 0 {
                 return Err(bad(format!(
@@ -464,6 +677,19 @@ impl CassetteBundle {
                     "cassette slot {} out of bounds for expert_count {}",
                     entry.slot, manifest.expert_count
                 )));
+            }
+            if let Some(&(prev_type, prev_len)) = tensor_meta.get(entry.tensor.as_str()) {
+                if prev_type != entry.tensor_type || prev_len != entry.byte_len {
+                    return Err(bad(format!(
+                        "inconsistent cassette metadata for {}: expected ({prev_type}, {prev_len} bytes), got ({}, {} bytes)",
+                        entry.tensor, entry.tensor_type, entry.byte_len
+                    )));
+                }
+            } else {
+                tensor_meta.insert(
+                    entry.tensor.as_str(),
+                    (entry.tensor_type.as_str(), entry.byte_len),
+                );
             }
             if !seen_slots.insert((entry.tensor.as_str(), entry.slot)) {
                 return Err(bad(format!(
@@ -492,6 +718,11 @@ impl CassetteBundle {
     /// Total replacement bytes written on activation.
     pub fn patch_bytes(&self) -> usize {
         self.manifest.entries.iter().map(|e| e.byte_len).sum()
+    }
+
+    /// Total host payload bytes retained in memory for this bundle.
+    pub fn payload_bytes(&self) -> usize {
+        self.payload.len()
     }
 
     fn replacement(&self, entry: &CassetteEntry) -> Result<&[u8], EngError> {
@@ -607,6 +838,17 @@ impl CassetteRegistry {
         Self::default()
     }
 
+    pub fn with_max_total_bytes(max_total_bytes: u64) -> Self {
+        Self {
+            bundles: BTreeMap::new(),
+            active_id: None,
+            dirty: false,
+            generation: 0,
+            max_total_bytes,
+            base_snapshots: BTreeMap::new(),
+        }
+    }
+
     pub fn active_id(&self) -> Option<&str> {
         self.active_id.as_deref()
     }
@@ -620,6 +862,13 @@ impl CassetteRegistry {
         self.generation
     }
 
+    /// Total host payload bytes retained across all loaded bundles.
+    pub fn total_payload_bytes(&self) -> u64 {
+        self.bundles.values().fold(0u64, |acc, bundle| {
+            acc.saturating_add(bundle.payload_bytes() as u64)
+        })
+    }
+
     /// Total host bytes currently retained in lazy base-weight snapshots.
     pub fn snapshot_bytes(&self) -> usize {
         self.base_snapshots
@@ -628,12 +877,13 @@ impl CassetteRegistry {
             .sum()
     }
 
-    /// Register a validated cassette bundle under `id`. Refuses to replace an active cassette.
+    /// Registers a cassette bundle under `id`. Refuses to replace an active cassette
+    /// or exceed `max_total_bytes`. Returns `Ok(true)` on overwrite of an inactive id.
     pub fn register(
         &mut self,
         id: impl Into<String>,
         bundle: CassetteBundle,
-    ) -> Result<(), EngError> {
+    ) -> Result<bool, EngError> {
         let id = id.into();
         if id.trim().is_empty() {
             return Err(bad("cassette id must not be empty"));
@@ -643,8 +893,24 @@ impl CassetteRegistry {
                 "cannot overwrite active cassette {id:?}; deactivate first"
             )));
         }
+        let existing_bytes = self
+            .bundles
+            .get(&id)
+            .map_or(0u64, |old| old.payload_bytes() as u64);
+        let replaced = self.bundles.contains_key(&id);
+        let incoming_bytes = bundle.payload_bytes() as u64;
+        let current_without_old = self.total_payload_bytes().saturating_sub(existing_bytes);
+        let projected = current_without_old
+            .checked_add(incoming_bytes)
+            .ok_or_else(|| bad("cassette payload exceeds registry byte cap"))?;
+        if projected > self.max_total_bytes {
+            return Err(bad(format!(
+                "cassette payload exceeds registry byte cap ({projected} > {} bytes)",
+                self.max_total_bytes
+            )));
+        }
         self.bundles.insert(id, bundle);
-        Ok(())
+        Ok(replaced)
     }
 
     /// List summaries for all loaded cassettes in deterministic ID order.
@@ -662,6 +928,49 @@ impl CassetteRegistry {
             .collect()
     }
 
+    fn recover_after_failed_apply<B: CassetteBackend>(
+        &mut self,
+        prev_id: Option<String>,
+        was_dirty: bool,
+        backend: &mut B,
+    ) {
+        if let Some(prev_id) = prev_id {
+            match reapply_bundle(&self.bundles[&prev_id], backend) {
+                Ok(()) => {
+                    self.dirty = false;
+                    if was_dirty {
+                        self.generation = self.generation.wrapping_add(1);
+                        backend.invalidate_after_swap();
+                    }
+                }
+                Err(true) => {
+                    self.base_snapshots.clear();
+                    self.active_id = None;
+                    self.dirty = false;
+                    self.generation = self.generation.wrapping_add(1);
+                    backend.invalidate_after_swap();
+                }
+                Err(false) => {
+                    self.dirty = true;
+                    self.generation = self.generation.wrapping_add(1);
+                    backend.invalidate_after_swap();
+                }
+            }
+        } else if !self.base_snapshots.is_empty() || was_dirty {
+            self.base_snapshots.clear();
+            self.dirty = false;
+            self.generation = self.generation.wrapping_add(1);
+            backend.invalidate_after_swap();
+        }
+    }
+
+    fn store_snapshots(&mut self, captured: Vec<(SliceKey, CassetteEntry, Vec<u8>)>) {
+        self.base_snapshots.clear();
+        for (key, entry, bytes) in captured {
+            self.base_snapshots.insert(key, (entry, bytes));
+        }
+    }
+
     /// Activate `target_id` at a step boundary, or pass `None` to revert to base weights.
     pub fn select<B: CassetteBackend>(
         &mut self,
@@ -671,10 +980,11 @@ impl CassetteRegistry {
         if !self.dirty && self.active_id.as_deref() == target_id {
             return Ok(self.generation);
         }
-        if let Some(id) = target_id
-            && !self.bundles.contains_key(id)
-        {
-            return Err(bad(format!("unknown cassette id {id:?}")));
+        if let Some(id) = target_id {
+            let Some(bundle) = self.bundles.get(id) else {
+                return Err(bad(format!("unknown cassette id {id:?}")));
+            };
+            backend.validate_manifest(&bundle.manifest)?;
         }
         let was_dirty = self.dirty;
         let prev_id = self.active_id.clone();
@@ -705,10 +1015,7 @@ impl CassetteRegistry {
         let restore_err = match verify_and_capture(id, &self.bundles[id], backend) {
             Ok(captured) => match apply_with_rollback(&self.bundles[id], &captured, backend) {
                 Ok(()) => {
-                    self.base_snapshots.clear();
-                    for (key, entry, bytes) in captured {
-                        self.base_snapshots.insert(key, (entry, bytes));
-                    }
+                    self.store_snapshots(captured);
                     self.active_id = Some(id.to_owned());
                     self.dirty = false;
                     self.generation = self.generation.wrapping_add(1);
@@ -716,12 +1023,8 @@ impl CassetteRegistry {
                     return Ok(self.generation);
                 }
                 Err((err, true)) => {
-                    // Prior `prev_id` slices were already reverted cleanly above; retain the
-                    // target's base snapshots so a later `select(None)` repairs every torn slice.
-                    self.base_snapshots.clear();
-                    for (key, entry, bytes) in captured {
-                        self.base_snapshots.insert(key, (entry, bytes));
-                    }
+                    // Retain the target's base snapshots so a later `select(None)` repairs torn slices.
+                    self.store_snapshots(captured);
                     self.active_id = None;
                     self.dirty = true;
                     self.generation = self.generation.wrapping_add(1);
@@ -732,35 +1035,7 @@ impl CassetteRegistry {
             },
             Err(err) => err,
         };
-
-        if let Some(prev_id) = prev_id {
-            match reapply_bundle(&self.bundles[&prev_id], backend) {
-                Ok(()) => {
-                    self.dirty = false;
-                    if was_dirty {
-                        self.generation = self.generation.wrapping_add(1);
-                        backend.invalidate_after_swap();
-                    }
-                }
-                Err(true) => {
-                    self.base_snapshots.clear();
-                    self.active_id = None;
-                    self.dirty = false;
-                    self.generation = self.generation.wrapping_add(1);
-                    backend.invalidate_after_swap();
-                }
-                Err(false) => {
-                    self.dirty = true;
-                    self.generation = self.generation.wrapping_add(1);
-                    backend.invalidate_after_swap();
-                }
-            }
-        } else if !self.base_snapshots.is_empty() || was_dirty {
-            self.base_snapshots.clear();
-            self.dirty = false;
-            self.generation = self.generation.wrapping_add(1);
-            backend.invalidate_after_swap();
-        }
+        self.recover_after_failed_apply(prev_id, was_dirty, backend);
         Err(restore_err)
     }
 
@@ -1549,5 +1824,190 @@ mod tests {
         let size_err =
             CassetteBundle::load(&big_path).expect_err("oversized manifest must be rejected");
         assert!(size_err.describe().contains("exceeds maximum allowed size"));
+    }
+
+    #[test]
+    fn registry_byte_cap_tracks_total_allows_overwrite_and_preserves_state() {
+        let mut reg = CassetteRegistry::with_max_total_bytes(16);
+        let b1 = make_bundle("raon1", 0, &[1, 2, 3, 4], &[5, 6, 7, 8]); // 8 payload bytes
+        let b2 = make_bundle("raon1", 0, &[1, 2, 3, 4], &[9, 9, 9, 9]); // 8 payload bytes
+        let b3 = make_bundle("raon1", 0, &[1, 2, 3, 4], &[7, 7, 7, 7]); // 8 payload bytes
+
+        assert!(!reg.register("a", b1).expect("first fits"));
+        assert_eq!(reg.total_payload_bytes(), 8);
+        assert!(!reg.register("b", b2.clone()).expect("second fits exactly"));
+        assert_eq!(reg.total_payload_bytes(), 16);
+
+        let err = reg
+            .register("c", b3.clone())
+            .expect_err("third exceeds cumulative cap");
+        assert!(err.describe().contains("registry byte cap"));
+        assert_eq!(reg.total_payload_bytes(), 16);
+        assert_eq!(reg.list().len(), 2);
+
+        // Overwriting an existing inactive entry frees its old payload size before checking cap.
+        assert!(reg.register("b", b3).expect("overwrite within cap"));
+        assert_eq!(reg.total_payload_bytes(), 16);
+    }
+
+    #[test]
+    fn from_parts_rejects_inconsistent_tensor_type_and_byte_len() {
+        let build = |ty2: &str, orig2: &[u8], new2: &[u8]| {
+            let orig1 = [1u8, 2, 3, 4];
+            let new1 = [9u8, 9, 9, 9];
+            let mut payload = Vec::new();
+            let o1 = payload.len() as u64;
+            payload.extend_from_slice(&orig1);
+            let n1 = payload.len() as u64;
+            payload.extend_from_slice(&new1);
+            let o2 = payload.len() as u64;
+            payload.extend_from_slice(orig2);
+            let n2 = payload.len() as u64;
+            payload.extend_from_slice(new2);
+            let manifest = CassetteManifest {
+                schema: CASSETTE_SCHEMA_VERSION,
+                kind: "test_patch".to_owned(),
+                arch: "raon1".to_owned(),
+                source_file_size: 64,
+                expert_count: 4,
+                payload_file: "patch.bin".to_owned(),
+                payload_bytes: payload.len() as u64,
+                entries: vec![
+                    CassetteEntry {
+                        layer: 1,
+                        slot: 0,
+                        tensor: "blk.1.ffn_gate_exps.weight".to_owned(),
+                        tensor_type: "F32".to_owned(),
+                        abs_offset: 0,
+                        byte_len: orig1.len(),
+                        orig_sha256: sha256_hex(&orig1),
+                        new_sha256: sha256_hex(&new1),
+                        orig_payload_offset: o1,
+                        new_payload_offset: n1,
+                    },
+                    CassetteEntry {
+                        layer: 1,
+                        slot: 1,
+                        tensor: "blk.1.ffn_gate_exps.weight".to_owned(),
+                        tensor_type: ty2.to_owned(),
+                        abs_offset: 16,
+                        byte_len: orig2.len(),
+                        orig_sha256: sha256_hex(orig2),
+                        new_sha256: sha256_hex(new2),
+                        orig_payload_offset: o2,
+                        new_payload_offset: n2,
+                    },
+                ],
+            };
+            CassetteBundle::from_parts(manifest, payload)
+        };
+        assert!(
+            build("F16", &[1, 2, 3, 4], &[8, 8, 8, 8])
+                .expect_err("type mismatch")
+                .describe()
+                .contains("inconsistent cassette metadata")
+        );
+        assert!(
+            build("F32", &[1, 2], &[8, 8])
+                .expect_err("byte_len mismatch")
+                .describe()
+                .contains("inconsistent cassette metadata")
+        );
+    }
+
+    #[test]
+    fn target_metadata_and_weight_checks_reject_before_mutation() {
+        struct MetaBackend {
+            inner: MemBackend,
+            target: CassetteTargetMetadata,
+        }
+        impl CassetteBackend for MetaBackend {
+            fn validate_manifest(&self, manifest: &CassetteManifest) -> Result<(), EngError> {
+                validate_manifest_against_target(manifest, &self.target)
+            }
+            fn read_slice(
+                &mut self,
+                entry: &CassetteEntry,
+                out: &mut [u8],
+            ) -> Result<(), EngError> {
+                self.inner.read_slice(entry, out)
+            }
+            fn write_slice(&mut self, entry: &CassetteEntry, data: &[u8]) -> Result<(), EngError> {
+                self.inner.write_slice(entry, data)
+            }
+            fn invalidate_after_swap(&mut self) {
+                self.inner.invalidate_after_swap();
+            }
+        }
+
+        let base = vec![0u8, 1, 2, 3, 4, 5, 6, 7];
+        let mut reg = CassetteRegistry::new();
+        let good = make_bundle("raon1", 2, &[2, 3, 4, 5], &[9, 9, 9, 9]);
+        let wrong_arch = make_bundle("other_arch", 2, &[2, 3, 4, 5], &[8, 8, 8, 8]);
+        let entry = good.manifest.entries[0].clone();
+        reg.register("good", good).expect("register good");
+        reg.register("wrong", wrong_arch).expect("register wrong");
+
+        let mut backend = MetaBackend {
+            inner: MemBackend {
+                bytes: base.clone(),
+                invalidations: 0,
+            },
+            target: CassetteTargetMetadata {
+                arch: Some("raon1".to_owned()),
+                expert_count: Some(4),
+                source_file_size: Some(64),
+            },
+        };
+        assert_eq!(reg.select(Some("good"), &mut backend).expect("apply"), 1);
+        let err = reg
+            .select(Some("wrong"), &mut backend)
+            .expect_err("arch mismatch");
+        assert!(err.describe().contains("arch mismatch"));
+        // Active cassette stays untouched with zero extra invalidation.
+        assert_eq!(reg.active_id(), Some("good"));
+        assert_eq!(reg.generation(), 1);
+        assert_eq!(backend.inner.invalidations, 1);
+        assert_eq!(backend.inner.bytes, vec![0, 1, 9, 9, 9, 9, 6, 7]);
+
+        assert!(validate_weight_entry(&entry, "F32", 16, Some(4)).is_ok());
+        assert!(
+            validate_weight_entry(&entry, "Q4_K", 16, Some(4))
+                .expect_err("dtype mismatch")
+                .describe()
+                .contains("dtype mismatch")
+        );
+        assert!(
+            validate_weight_entry(&entry, "F32", 12, Some(4))
+                .expect_err("size mismatch")
+                .describe()
+                .contains("size mismatch")
+        );
+        assert!(
+            validate_manifest_against_target(
+                &make_bundle("raon1", 0, &[1, 2, 3, 4], &[9, 9, 9, 9]).manifest,
+                &CassetteTargetMetadata {
+                    arch: None,
+                    expert_count: Some(8),
+                    source_file_size: None,
+                },
+            )
+            .expect_err("expert mismatch")
+            .describe()
+            .contains("expert_count mismatch")
+        );
+        assert!(
+            validate_manifest_against_target(
+                &make_bundle("raon1", 0, &[1, 2, 3, 4], &[9, 9, 9, 9]).manifest,
+                &CassetteTargetMetadata {
+                    arch: None,
+                    expert_count: None,
+                    source_file_size: Some(128),
+                },
+            )
+            .expect_err("file size mismatch")
+            .describe()
+            .contains("source_file_size mismatch")
+        );
     }
 }

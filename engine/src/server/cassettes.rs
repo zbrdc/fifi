@@ -14,7 +14,7 @@
 //!   active ID, monotonic generation counter, and base-weight snapshots.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::body::{Body, to_bytes};
@@ -30,7 +30,8 @@ use super::error::ServerError;
 use super::state::{AppState, EngineEntry};
 use crate::EngError;
 use crate::family::step::cassette::{
-    CassetteBackend, CassetteBundle, CassetteEntry, CassetteSelectOp, CassetteSummary,
+    CassetteBackend, CassetteBundle, CassetteEntry, CassetteRegistry, CassetteSelectOp,
+    CassetteSummary,
 };
 use crate::sched::worker::SubmitError;
 
@@ -48,6 +49,13 @@ pub(crate) fn cassettes_enabled_from_env() -> bool {
             "1" | "true" | "yes" | "on"
         )
     })
+}
+
+/// Reads the allowlisted cassette root directory from `FIFI_CASSETTE_DIR`.
+pub(crate) fn cassette_dir_from_env() -> Option<PathBuf> {
+    std::env::var_os("FIFI_CASSETTE_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Request body for `POST /v1/engines/{id}/cassettes`.
@@ -177,22 +185,47 @@ async fn read_json_body<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, B
     })
 }
 
-fn snapshot_engine(entry: &EngineEntry) -> Result<EngineCassetteList, Box<Response>> {
-    let reg = entry.cassettes.lock().map_err(|_| {
+async fn with_registry_blocking<T, F>(
+    registry: Arc<Mutex<CassetteRegistry>>,
+    f: F,
+) -> Result<T, Box<Response>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut CassetteRegistry) -> Result<T, Box<Response>> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let mut reg = registry.lock().map_err(|_| {
+            Box::new(err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cassette lock poisoned",
+            ))
+        })?;
+        f(&mut reg)
+    })
+    .await
+    .map_err(|_| {
         Box::new(err_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "cassette lock poisoned",
+            "cassette registry task failed",
         ))
-    })?;
-    Ok(EngineCassetteList {
-        engine: entry.id.clone(),
-        model: entry.model.clone(),
-        active_id: reg.active_id().map(str::to_owned),
-        dirty: reg.is_dirty(),
-        generation: reg.generation(),
-        snapshot_bytes: reg.snapshot_bytes(),
-        cassettes: reg.list(),
+    })?
+}
+
+async fn snapshot_engine(entry: Arc<EngineEntry>) -> Result<EngineCassetteList, Box<Response>> {
+    let engine_id = entry.id.clone();
+    let model = entry.model.clone();
+    with_registry_blocking(Arc::clone(&entry.cassettes), move |reg| {
+        Ok(EngineCassetteList {
+            engine: engine_id,
+            model,
+            active_id: reg.active_id().map(str::to_owned),
+            dirty: reg.is_dirty(),
+            generation: reg.generation(),
+            snapshot_bytes: reg.snapshot_bytes(),
+            cassettes: reg.list(),
+        })
     })
+    .await
 }
 
 fn map_submit_error(err: SubmitError) -> Response {
@@ -243,7 +276,7 @@ pub(crate) async fn list_all(
     }
     let mut engines = Vec::new();
     for entry in state.entries() {
-        match snapshot_engine(&entry) {
+        match snapshot_engine(entry).await {
             Ok(snap) => engines.push(snap),
             Err(resp) => return *resp,
         }
@@ -268,7 +301,7 @@ pub(crate) async fn list_engine(
         Ok(entry) => entry,
         Err(resp) => return *resp,
     };
-    let snap = match snapshot_engine(&entry) {
+    let snap = match snapshot_engine(entry).await {
         Ok(snap) => snap,
         Err(resp) => return *resp,
     };
@@ -309,55 +342,62 @@ pub(crate) async fn load_engine(
             "invalid cassette id (expected 1..=64 ASCII alphanumeric, '-', or '_')",
         );
     }
-    {
-        let Ok(reg) = entry.cassettes.lock() else {
-            return err_response(StatusCode::INTERNAL_SERVER_ERROR, "cassette lock poisoned");
-        };
-        if reg.active_id() == Some(req.id.as_str()) {
-            return err_response(
-                StatusCode::CONFLICT,
-                format!(
-                    "cannot overwrite active cassette {:?}; deactivate first",
-                    req.id
-                ),
-            );
-        }
-    }
+    let Some(cassette_root) = state.cassette_dir().map(PathBuf::from) else {
+        return err_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cassette directory is not configured (set FIFI_CASSETTE_DIR)",
+        );
+    };
+    let req_id = req.id.clone();
     let manifest_path = req.manifest_path;
-    let bundle =
-        match tokio::task::spawn_blocking(move || CassetteBundle::load(&manifest_path)).await {
-            Ok(Ok(b)) => b,
-            Ok(Err(err)) => return err_response(StatusCode::BAD_REQUEST, err.describe()),
-            Err(_) => {
-                return err_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "cassette bundle loader task failed",
-                );
+    let load_res = with_registry_blocking(Arc::clone(&entry.cassettes), move |reg| {
+        if reg.active_id() == Some(req_id.as_str()) {
+            return Err(Box::new(err_response(
+                StatusCode::CONFLICT,
+                format!("cannot overwrite active cassette {req_id:?}; deactivate first"),
+            )));
+        }
+        let bundle = CassetteBundle::load_within_root(&manifest_path, &cassette_root)
+            .map_err(|err| Box::new(err_response(StatusCode::BAD_REQUEST, err.describe())))?;
+        let patch_bytes = bundle.patch_bytes();
+        let entry_count = bundle.manifest.entries.len();
+        let replaced = match reg.register(req_id, bundle) {
+            Ok(replaced) => replaced,
+            Err(err) => {
+                let msg = err.describe();
+                let status = if msg.contains("cannot overwrite active cassette") {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return Err(Box::new(err_response(status, msg)));
             }
         };
-    let patch_bytes = bundle.patch_bytes();
-    let entry_count = bundle.manifest.entries.len();
-    let generation = {
-        let Ok(mut reg) = entry.cassettes.lock() else {
-            return err_response(StatusCode::INTERNAL_SERVER_ERROR, "cassette lock poisoned");
-        };
-        if let Err(err) = reg.register(req.id.clone(), bundle) {
-            return err_response(StatusCode::CONFLICT, err.describe());
-        }
-        reg.generation()
+        Ok((patch_bytes, entry_count, reg.generation(), replaced))
+    })
+    .await;
+    let (patch_bytes, entry_count, generation, replaced) = match load_res {
+        Ok(ok) => ok,
+        Err(resp) => return *resp,
+    };
+    let status = if replaced {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
     };
     state.record_event(&format!(
-        "cassette '{}' loaded for engine '{}' (entries={entry_count}, patch_bytes={patch_bytes})",
+        "cassette '{}' loaded for engine '{}' (entries={entry_count}, patch_bytes={patch_bytes}, replaced={replaced})",
         req.id, entry.id,
     ));
     (
-        StatusCode::CREATED,
+        status,
         Json(json!({
             "engine": entry.id,
             "id": req.id,
             "entry_count": entry_count,
             "patch_bytes": patch_bytes,
             "generation": generation,
+            "replaced": replaced,
         })),
     )
         .into_response()
@@ -452,21 +492,27 @@ pub(crate) async fn remove_engine(
     if !valid_cassette_id(&cassette_id) {
         return err_response(StatusCode::BAD_REQUEST, "invalid cassette id");
     }
-    let generation = {
-        let Ok(mut reg) = entry.cassettes.lock() else {
-            return err_response(StatusCode::INTERNAL_SERVER_ERROR, "cassette lock poisoned");
-        };
-        if reg.active_id() == Some(cassette_id.as_str()) {
-            return err_response(
+    let cid = cassette_id.clone();
+    let generation = match with_registry_blocking(Arc::clone(&entry.cassettes), move |reg| {
+        if reg.active_id() == Some(cid.as_str()) {
+            return Err(Box::new(err_response(
                 StatusCode::CONFLICT,
                 "cassette is active; revert to base weights before deleting",
-            );
+            )));
         }
         let mut noop = NoopBackend;
-        if let Err(err) = reg.unload(&cassette_id, &mut noop) {
-            return err_response(StatusCode::NOT_FOUND, err.describe());
+        if let Err(err) = reg.unload(&cid, &mut noop) {
+            return Err(Box::new(err_response(
+                StatusCode::NOT_FOUND,
+                err.describe(),
+            )));
         }
-        reg.generation()
+        Ok(reg.generation())
+    })
+    .await
+    {
+        Ok(generation) => generation,
+        Err(resp) => return *resp,
     };
     state.record_event(&format!(
         "cassette '{cassette_id}' unloaded from engine '{}'",
@@ -713,8 +759,11 @@ mod tests {
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);
         let entry = testkit::entry("e1", "model-a", &engine, 4_096);
         let cache = Arc::clone(&entry.chat_cache);
-        let state =
-            Arc::new(AppState::new(testkit::API_KEY, vec![entry]).with_cassettes_enabled(true));
+        let state = Arc::new(
+            AppState::new(testkit::API_KEY, vec![entry])
+                .with_cassettes_enabled(true)
+                .with_cassette_dir(Some(dir.path().to_path_buf())),
+        );
         let app = router(state);
 
         // Missing manifest must return 400 without leaking host path.
@@ -922,8 +971,11 @@ mod tests {
         let engine = spawn_cassette_engine(1, None);
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);
         let entry = testkit::entry("e1", "model-a", &engine, 4_096);
-        let state =
-            Arc::new(AppState::new(testkit::API_KEY, vec![entry]).with_cassettes_enabled(true));
+        let state = Arc::new(
+            AppState::new(testkit::API_KEY, vec![entry])
+                .with_cassettes_enabled(true)
+                .with_cassette_dir(Some(dir.path().to_path_buf())),
+        );
         let app = router(state);
 
         let (st, _, _) = testkit::send(
@@ -967,8 +1019,11 @@ mod tests {
         let cache = Arc::clone(&entry.chat_cache);
         let reg = Arc::clone(&entry.cassettes);
         let handle = entry.handle.clone();
-        let state =
-            Arc::new(AppState::new(testkit::API_KEY, vec![entry]).with_cassettes_enabled(true));
+        let state = Arc::new(
+            AppState::new(testkit::API_KEY, vec![entry])
+                .with_cassettes_enabled(true)
+                .with_cassette_dir(Some(dir.path().to_path_buf())),
+        );
         let app = router(state);
 
         let (st, _, _) = testkit::send(
@@ -1017,5 +1072,146 @@ mod tests {
         assert!(cache.epoch() > before_epoch);
         assert_eq!(cache.stats().3, 0);
         assert_eq!(*mem.lock().expect("mem"), vec![0, 1, 9, 9, 9, 9, 6, 7]);
+    }
+
+    #[tokio::test]
+    async fn cassette_load_requires_allowlist_blocks_escape_and_returns_200_on_overwrite() {
+        let root = tempfile::tempdir().expect("root dir");
+        let outside = tempfile::tempdir().expect("outside dir");
+        let manifest_in = write_bundle(root.path(), "ok", 2, &[2, 3, 4, 5], &[9, 9, 9, 9]);
+        let manifest_out = write_bundle(outside.path(), "esc", 2, &[2, 3, 4, 5], &[8, 8, 8, 8]);
+
+        let engine = spawn_cassette_engine(1, None);
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+
+        // Unset FIFI_CASSETTE_DIR fails closed with 503 even when FIFI_CASSETTES=1.
+        let entry_unset = testkit::entry("e1", "model-a", &engine, 4_096);
+        let app_unset = router(Arc::new(
+            AppState::new(testkit::API_KEY, vec![entry_unset])
+                .with_cassettes_enabled(true)
+                .with_cassette_dir(None),
+        ));
+        let (st, hdrs, _) = testkit::send(
+            &app_unset,
+            json_req(
+                Method::POST,
+                "/v1/engines/e1/cassettes",
+                Some(testkit::API_KEY),
+                Some(&json!({"id": "ok", "manifest_path": manifest_in})),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert_no_store(&hdrs);
+
+        let entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let app = router(Arc::new(
+            AppState::new(testkit::API_KEY, vec![entry])
+                .with_cassettes_enabled(true)
+                .with_cassette_dir(Some(root.path().to_path_buf())),
+        ));
+
+        // Escape via absolute path outside root and relative ../ traversal both fail path-free.
+        for bad_path in [manifest_out.clone(), "../outside.json".to_owned()] {
+            let (st, hdrs, raw) = testkit::send(
+                &app,
+                json_req(
+                    Method::POST,
+                    "/v1/engines/e1/cassettes",
+                    Some(testkit::API_KEY),
+                    Some(&json!({"id": "esc", "manifest_path": bad_path})),
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            assert_no_store(&hdrs);
+            let text = String::from_utf8(raw.to_vec()).expect("utf8");
+            assert!(
+                !text.contains(&bad_path)
+                    && !text.contains(&outside.path().to_string_lossy().into_owned()),
+                "error leaked path: {text}"
+            );
+        }
+
+        // First load returns 201 Created with replaced=false; overwrite returns 200 OK with replaced=true.
+        let (st1, _, raw1) = testkit::send(
+            &app,
+            json_req(
+                Method::POST,
+                "/v1/engines/e1/cassettes",
+                Some(testkit::API_KEY),
+                Some(&json!({"id": "ok", "manifest_path": manifest_in})),
+            ),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::CREATED);
+        let d1: Value = serde_json::from_slice(&raw1).expect("json");
+        assert_eq!(d1["replaced"], false);
+
+        let (st2, _, raw2) = testkit::send(
+            &app,
+            json_req(
+                Method::POST,
+                "/v1/engines/e1/cassettes",
+                Some(testkit::API_KEY),
+                Some(&json!({"id": "ok", "manifest_path": manifest_in})),
+            ),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        let d2: Value = serde_json::from_slice(&raw2).expect("json");
+        assert_eq!(d2["replaced"], true);
+
+        #[cfg(unix)]
+        {
+            let link_manifest = root.path().join("link.json");
+            std::os::unix::fs::symlink(&manifest_out, &link_manifest).expect("symlink manifest");
+            let (st, _, raw) = testkit::send(
+                &app,
+                json_req(
+                    Method::POST,
+                    "/v1/engines/e1/cassettes",
+                    Some(testkit::API_KEY),
+                    Some(&json!({"id": "sym", "manifest_path": "link.json"})),
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            let text = String::from_utf8(raw.to_vec()).expect("utf8");
+            assert!(text.contains("symlink"));
+            assert!(!text.contains(&root.path().to_string_lossy().into_owned()));
+
+            let payload_target = outside.path().join("esc.bin");
+            let sym_bin = root.path().join("sym.bin");
+            std::os::unix::fs::symlink(&payload_target, &sym_bin).expect("symlink payload");
+            let sym_manifest = serde_json::json!({
+                "schema": CASSETTE_SCHEMA_VERSION,
+                "kind": "test_patch",
+                "arch": "raon1",
+                "source_file_size": 64,
+                "expert_count": 4,
+                "payload_file": "sym.bin",
+                "payload_bytes": 8,
+                "entries": []
+            });
+            std::fs::write(
+                root.path().join("sym_payload.json"),
+                serde_json::to_vec(&sym_manifest).expect("serialize"),
+            )
+            .expect("write");
+            let (st, _, raw) = testkit::send(
+                &app,
+                json_req(
+                    Method::POST,
+                    "/v1/engines/e1/cassettes",
+                    Some(testkit::API_KEY),
+                    Some(&json!({"id": "sym2", "manifest_path": "sym_payload.json"})),
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            let text = String::from_utf8(raw.to_vec()).expect("utf8");
+            assert!(text.contains("symlink"));
+        }
     }
 }

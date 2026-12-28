@@ -2506,6 +2506,10 @@ impl<'a> LoopStep<'a> {
             &self.stream,
             self.weights,
             self.expert_store.as_ref(),
+            crate::family::step::cassette::CassetteTargetMetadata::new(
+                None,
+                self.moe.as_ref().map(|(d, _)| d.experts),
+            ),
             op,
         );
         if outcome.invalidated {
