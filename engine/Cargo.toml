@@ -100,5 +100,25 @@ name = "fifieval"
 path = "src/bin/fifieval.rs"
 required-features = ["eval-cli"]
 
+[[test]]
+name = "server_cli"
+path = "tests/server_cli.rs"
+required-features = ["server"]
+
+[[test]]
+name = "server_flash_cli"
+path = "tests/server_flash_cli.rs"
+required-features = ["server"]
+
+[[test]]
+name = "server_log"
+path = "tests/server_log.rs"
+required-features = ["server"]
+
+[[test]]
+name = "server_q36_cli"
+path = "tests/server_q36_cli.rs"
+required-features = ["server"]
+
 [lints.rust]
 unsafe_code = "deny"
