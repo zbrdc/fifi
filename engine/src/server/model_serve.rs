@@ -867,7 +867,7 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
         api_key_env: DEFAULT_API_KEY_ENV.to_string(),
         tenant_keys_env: Default::default(),
         tenant_namespaces: Default::default(),
-        // Unset, so the family default decides (`run::default_prefix_reuse`): the qualified
+        // Unset, so the family default decides (`serve_config::default_prefix_reuse`): the qualified
         // paths - Qwen3.6 and Bolt on CUDA, Qwen3.6 on Apple Silicon MLX when host memory fits -
         // come on by themselves, and every other family stays off. An explicit `false` in a
         // printed configuration is the rollback.

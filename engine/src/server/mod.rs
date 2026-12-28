@@ -10,6 +10,7 @@ mod cancel_tests;
 mod cassettes;
 mod chat;
 mod chat_cache;
+mod cli;
 mod completions;
 pub(crate) mod config;
 #[cfg(test)]

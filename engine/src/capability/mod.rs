@@ -28,7 +28,6 @@
 //! reads snapshots.
 
 pub mod bundle;
-pub mod cli;
 pub mod effective;
 pub mod inspect;
 pub(crate) mod nvml;

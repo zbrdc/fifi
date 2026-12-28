@@ -73,7 +73,7 @@ pub(crate) struct EngineConfig {
     /// This engine's prefix reuse, overriding the file's `prefix_reuse` for this entry only.
     /// `true` marks the prompt boundary so the engine can save and restore a prefix state. `false`
     /// serves every turn as a full prefill. An unset value takes a set file flag, else the family
-    /// default (`run::default_prefix_reuse`).
+    /// default (`default_prefix_reuse`).
     pub(crate) prefix_reuse: Option<bool>,
     /// The on-disk prefix cache of this engine: the one object every family that keeps saved
     /// prefixes in memory takes (`dir`, `quota_bytes`, `enabled`). The server refuses a family
@@ -390,5 +390,231 @@ pub(crate) fn collect_shared_kv_cache_dir_errors(
         } else {
             owners.push((engine.id.as_str(), target));
         }
+    }
+}
+
+pub(crate) fn flint_is_gguf_checkpoint(model_dir: &Path) -> bool {
+    if crate::family::gguf_select::is_gguf_file(model_dir) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(model_dir) else {
+        return false;
+    };
+    entries
+        .filter_map(Result::ok)
+        .any(|entry| crate::family::gguf_select::is_gguf_file(&entry.path()))
+}
+
+/// The unset-key default is on only where reuse is qualified, and off everywhere else. The
+/// qualified paths are Flash-Next CUDA, Qwen3.6 CUDA, Bolt (`gemma4`) CUDA, and Inkling 2 Loop
+/// (`inkling2_loop`) CUDA. The other qualified paths are Raon-1 (`raon1`) CUDA and Qwen3.6 Apple
+/// Silicon MLX on a host whose memory fits. Two Qwen3.6 CUDA modes also resolve OFF for an omitted
+/// key, because they mark a boundary nothing restores. The two modes are the tiered experts and the
+/// P2P store (Q36_P2P_PREFIX=1). PrefixMemory stays Disabled for them, so the worker would split
+/// the prefill and save a tip it can never reuse.
+pub(crate) fn default_prefix_reuse(engine: &EngineConfig) -> bool {
+    default_prefix_reuse_with(engine, std::env::var_os("Q36_P2P_PREFIX").as_deref())
+}
+
+/// The pure core of the default, the P2P env passed in so tests pin the
+/// table without mutating the process environment.
+pub(crate) fn default_prefix_reuse_with(
+    engine: &EngineConfig,
+    p2p_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    default_prefix_reuse_reason(engine, p2p_env).0
+}
+
+/// The default and the reason for it, in one place: the decision, the startup note and the
+/// `GET /v1/system` reason all read this, so they cannot disagree.
+pub(crate) fn default_prefix_reuse_reason(
+    engine: &EngineConfig,
+    p2p_env: Option<&std::ffi::OsStr>,
+) -> (bool, String) {
+    if cfg!(all(
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )) && engine.family == FLINT_FAMILY
+        && flint_is_gguf_checkpoint(&engine.model_dir)
+    {
+        return (
+            true,
+            "the Flint GGUF serve is qualified for prefix reuse".to_string(),
+        );
+    }
+    if cfg!(all(
+        feature = "native-mlx",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )) {
+        if engine.family == Q36_FAMILY {
+            return auto_mlx_prefix_reuse(engine);
+        }
+        return (
+            false,
+            format!(
+                "{} is not qualified for prefix reuse on this build",
+                engine.family
+            ),
+        );
+    }
+    if !cfg!(all(feature = "native-cuda", target_os = "linux")) {
+        return (
+            false,
+            "this build has no CUDA backend, so reuse stays off".to_string(),
+        );
+    }
+    match engine.family.as_str() {
+        FLASH_FAMILY => (true, "the Flash-Next CUDA resume is qualified".to_string()),
+        // Bolt's store is host memory sized by the start: a host that cannot fund one entry
+        // keeps the store on, and its saves wait until the host can fund one.
+        GEMMA4_FAMILY => (
+            true,
+            "the Bolt serve keeps its store in host memory".to_string(),
+        ),
+        // Inkling 2 Loop CUDA pairs prefix reuse with shared Honeycomb direct-park admission on
+        // qualified discrete Ampere+ GPUs (>= 20 GiB VRAM) and host-admitted fallback elsewhere.
+        INKLING2_FAMILY => (
+            true,
+            "the Inkling 2 Loop CUDA serve is qualified".to_string(),
+        ),
+        // Raon-1 CUDA combines scoped auto-pooled MLA parking with qualified prefix reuse.
+        RAON1_FAMILY => (true, "the Raon-1 CUDA serve is qualified".to_string()),
+        crate::family::muse_glimmer::FAMILY => (
+            true,
+            "the Muse Glimmer CUDA serve enables shared prefix reuse by default (live KV qualification pending in #123)".to_string(),
+        ),
+        // Flint GGUF CUDA uses the shared LoopStep / StepDiskTier prefix store with host admission.
+        FLINT_FAMILY => {
+            if flint_is_gguf_checkpoint(&engine.model_dir) {
+                (
+                    true,
+                    "the Flint GGUF serve is qualified for prefix reuse".to_string(),
+                )
+            } else {
+                (
+                    false,
+                    "the Flint checkpoint is not a GGUF file, so reuse stays off".to_string(),
+                )
+            }
+        }
+        Q36_FAMILY => {
+            let tiered = engine.qwen36.as_ref().is_some_and(|o| o.tiered.is_some());
+            if tiered {
+                (
+                    false,
+                    "the tiered expert mode resolves reuse off".to_string(),
+                )
+            } else if p2p_env == Some(std::ffi::OsStr::new("1")) {
+                (false, "Q36_P2P_PREFIX=1 resolves reuse off".to_string())
+            } else {
+                (true, "the Qwen3.6 CUDA serve is qualified".to_string())
+            }
+        }
+        other => (false, format!("{other} is not qualified for prefix reuse")),
+    }
+}
+
+/// The Mac decision for a Qwen3.6 entry that sets no `prefix_reuse`, with its reason.
+pub(crate) fn auto_mlx_prefix_reuse(engine: &EngineConfig) -> (bool, String) {
+    crate::family::qwen::qwen36::factory::mlx_auto_prefix_reuse(
+        &engine.family,
+        &engine.model_dir,
+        &engine.tokenizer_dir,
+        engine.qwen36.as_ref(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SloOptions;
+
+    #[test]
+    fn slo_options_resolve_modes_and_reject_invalid_combinations() {
+        use crate::sched::slo::SloMode;
+
+        // Default empty options stay Off.
+        let off = SloOptions::default()
+            .try_to_slo_config()
+            .expect("empty slo options");
+        assert_eq!(off.mode, SloMode::Off);
+        assert!(!off.adaptive_chunk);
+
+        // Backward compatibility: deadlines without explicit mode default to Enforce.
+        let legacy = SloOptions {
+            ttft_ms: Some(2_000.0),
+            ..Default::default()
+        }
+        .try_to_slo_config()
+        .expect("legacy enforce");
+        assert_eq!(legacy.mode, SloMode::Enforce);
+        assert!(legacy.admission_enabled());
+
+        // Adaptive chunking without deadlines defaults to Observe (never 503).
+        let adaptive = SloOptions {
+            adaptive_chunk: true,
+            itl_target_ms: Some(120.0),
+            ..Default::default()
+        }
+        .try_to_slo_config()
+        .expect("adaptive observe");
+        assert_eq!(adaptive.mode, SloMode::Observe);
+        assert!(adaptive.adaptive_chunk);
+        assert!(!adaptive.admission_enabled());
+
+        // Explicit observe with deadlines stays observe.
+        let observe = SloOptions {
+            mode: Some("observe".to_string()),
+            ttft_ms: Some(2_000.0),
+            tpot_ms: Some(50.0),
+            adaptive_chunk: true,
+            ..Default::default()
+        }
+        .try_to_slo_config()
+        .expect("explicit observe");
+        assert_eq!(observe.mode, SloMode::Observe);
+        assert!(!observe.admission_enabled());
+
+        // Explicit auto with contract succeeds and enables dynamic admission.
+        let auto_cfg = SloOptions {
+            mode: Some("auto".to_string()),
+            ttft_ms: Some(2_000.0),
+            tpot_ms: Some(50.0),
+            adaptive_chunk: true,
+            ..Default::default()
+        }
+        .try_to_slo_config()
+        .expect("explicit auto with contract");
+        assert_eq!(auto_cfg.mode, SloMode::Auto);
+        assert!(auto_cfg.admission_enabled());
+        assert!(auto_cfg.adaptive_chunk);
+
+        // Invalid combinations are rejected.
+        assert!(
+            SloOptions {
+                mode: Some("enforce".to_string()),
+                ..Default::default()
+            }
+            .try_to_slo_config()
+            .is_err()
+        );
+        assert!(
+            SloOptions {
+                mode: Some("auto".to_string()),
+                ..Default::default()
+            }
+            .try_to_slo_config()
+            .is_err()
+        );
+        assert!(
+            SloOptions {
+                mode: Some("off".to_string()),
+                adaptive_chunk: true,
+                ..Default::default()
+            }
+            .try_to_slo_config()
+            .is_err()
+        );
     }
 }

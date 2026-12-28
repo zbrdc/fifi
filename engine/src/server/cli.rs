@@ -8,12 +8,12 @@
 
 use std::path::PathBuf;
 
-use super::{
+use super::config::PreflightSummary;
+use crate::capability::{
     Probe, gib,
     preflight::{Candidate, PreflightReport, Verdict},
     probe::HardwareFacts,
 };
-use crate::server::config::PreflightSummary;
 
 pub const USAGE: &str = "\
 usage:
@@ -241,11 +241,11 @@ pub fn run(action: &Action) -> Result<(), String> {
             if let Some(destination) = bundle {
                 println!(
                     "{}\ninspect the bundle before sharing it: it is one JSON file with a summary",
-                    super::bundle::write_bundle(destination, config.as_deref())?
+                    write_doctor_bundle(destination, config.as_deref())?
                 );
                 return Ok(());
             }
-            let facts = super::probe::probe();
+            let facts = crate::capability::probe::probe();
             let validation = config.as_deref().map(validate_config);
             if *json {
                 // `to_value` rather than `json!`: a serialization failure is an error line and
@@ -292,9 +292,10 @@ pub fn run(action: &Action) -> Result<(), String> {
         } => {
             let default_tokenizer = crate::family::serve_config::default_tokenizer_dir(model_dir);
             let tokenizer = tokenizer_dir.as_deref().unwrap_or(&default_tokenizer);
-            let facts = super::probe::probe();
-            let report = super::preflight::preflight(model_dir, tokenizer, candidate, &facts)
-                .map_err(|error| super::describe_error(&error))?;
+            let facts = crate::capability::probe::probe();
+            let report =
+                crate::capability::preflight::preflight(model_dir, tokenizer, candidate, &facts)
+                    .map_err(|error| crate::capability::describe_error(&error))?;
             if *json {
                 println!(
                     "{}",
@@ -346,6 +347,35 @@ pub fn run(action: &Action) -> Result<(), String> {
     }
 }
 
+fn write_doctor_bundle(
+    destination: &std::path::Path,
+    config: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let mut config_note = None;
+    let loaded = match config {
+        Some(path) => match super::config::Config::from_file(path) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                config_note = Some(format!(
+                    "config {} is invalid: {}",
+                    crate::capability::bundle::sanitize_path(
+                        &path.display().to_string(),
+                        &std::env::var("HOME").unwrap_or_default()
+                    ),
+                    error
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+    let engines = loaded
+        .as_ref()
+        .map(|cfg| cfg.engines.as_slice())
+        .unwrap_or(&[]);
+    crate::capability::bundle::write_bundle(destination, engines, config_note)
+}
+
 /// The startup preflight of one configuration file: the same implementation
 /// `fifisrv --check-config` runs, so `config validate`, `doctor --config` and
 /// `--check-config` cannot disagree about whether a file would start. It reads no device, binds
@@ -360,7 +390,7 @@ pub fn validate_config_with(
     path: &std::path::Path,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<PreflightSummary, String> {
-    crate::server::config::preflight_config_errors(path, lookup).map_err(|errors| errors.join("; "))
+    super::config::preflight_config_errors(path, lookup).map_err(|errors| errors.join("; "))
 }
 
 /// The human-readable lines of a preflight summary.
@@ -391,7 +421,7 @@ pub fn summary_lines(summary: &PreflightSummary) -> Vec<String> {
 /// Qwen3.6 families), so what prints here is what the server would start with.
 /// A file that would refuse to start reports that refusal.
 fn run_config_effective(path: &std::path::Path, json: bool) -> Result<(), String> {
-    use crate::server::config::Config;
+    use super::config::Config;
     let config = Config::from_file(path).map_err(|error| error.to_string())?;
     let key_set = config.api_key(|name| std::env::var(name).ok()).is_ok();
     let mut rendered = String::new();
@@ -411,12 +441,12 @@ fn run_config_effective(path: &std::path::Path, json: bool) -> Result<(), String
             || engine.family == crate::family::qwen::qwen36::factory::DENSE_FAMILY;
         let is_flint = engine.family == crate::family::flint::FAMILY;
         let is_flash_mlx = engine.family == crate::family::qwen::flash_next::factory::FAMILY
-            && super::probe::CompiledBackends::of_this_build().mlx;
+            && crate::capability::probe::CompiledBackends::of_this_build().mlx;
         if is_flint || is_flash_mlx {
             let rows = if is_flint {
-                super::effective::flint_effective_for_build()
+                crate::capability::effective::flint_effective_for_build()
             } else {
-                super::effective::flash_mlx_config_effective(
+                crate::capability::effective::flash_mlx_config_effective(
                     &engine.model_dir,
                     &engine.tokenizer_dir,
                     engine.flash_next.as_ref(),
@@ -426,7 +456,7 @@ fn run_config_effective(path: &std::path::Path, json: bool) -> Result<(), String
                 format!(
                     "engine {} would not start: {}",
                     engine.id,
-                    super::describe_error(&error)
+                    crate::capability::describe_error(&error)
                 )
             })?;
             rendered.push_str(&format!(
@@ -443,17 +473,18 @@ fn run_config_effective(path: &std::path::Path, json: bool) -> Result<(), String
                     row.origin.name()
                 ));
             }
-            let settings = if is_flint && !super::probe::CompiledBackends::of_this_build().mlx {
-                serde_json::json!(
-                    rows.iter()
-                        .map(|row| serde_json::json!({
-                            "key": row.key, "value": row.value, "origin": row.origin.name()
-                        }))
-                        .collect::<Vec<_>>()
-                )
-            } else {
-                serde_json::json!(rows)
-            };
+            let settings =
+                if is_flint && !crate::capability::probe::CompiledBackends::of_this_build().mlx {
+                    serde_json::json!(
+                        rows.iter()
+                            .map(|row| serde_json::json!({
+                                "key": row.key, "value": row.value, "origin": row.origin.name()
+                            }))
+                            .collect::<Vec<_>>()
+                    )
+                } else {
+                    serde_json::json!(rows)
+                };
             json_engines.push(serde_json::json!({
                 "id": engine.id,
                 "family": engine.family,
@@ -462,7 +493,7 @@ fn run_config_effective(path: &std::path::Path, json: bool) -> Result<(), String
             continue;
         }
         if engine.family == crate::family::nemotron::nemotron35::factory::FAMILY {
-            use super::effective::{EffectiveSetting, Origin};
+            use crate::capability::effective::{EffectiveSetting, Origin};
             let (value, origin) = match engine
                 .nemotron
                 .as_ref()
@@ -532,19 +563,19 @@ fn run_config_effective(path: &std::path::Path, json: bool) -> Result<(), String
             format!(
                 "engine {} would not start: {}",
                 engine.id,
-                super::describe_error(&error)
+                crate::capability::describe_error(&error)
             )
         })?;
         let prefix_reuse = config
             .prefix_reuse
-            .unwrap_or_else(|| crate::server::run::default_prefix_reuse(engine));
+            .unwrap_or_else(|| crate::family::serve_config::default_prefix_reuse(engine));
         if prefix_reuse {
             settings
                 .check_prefix_reuse_cap(true)
-                .map_err(|error| super::describe_error(&error))?;
+                .map_err(|error| crate::capability::describe_error(&error))?;
         }
         let default_options = crate::family::qwen::qwen36::settings::Q36Options::default();
-        let rows = super::effective::q36_effective(
+        let rows = crate::capability::effective::q36_effective(
             engine.qwen36.as_ref().unwrap_or(&default_options),
             env.cache_limit.as_deref(),
             backend,
@@ -672,7 +703,7 @@ pub fn render_doctor(facts: &HardwareFacts) -> String {
 }
 
 pub fn render_preflight(report: &PreflightReport) -> String {
-    use super::preflight::CheckStatus;
+    use crate::capability::preflight::CheckStatus;
     let mut out = String::new();
     out.push_str(&format!("model_dir: {}\n", report.model_dir.display()));
     out.push_str(&format!(
@@ -724,18 +755,18 @@ pub fn render_preflight(report: &PreflightReport) -> String {
             gib(estimate.kv_bytes),
             estimate.kv_bytes_per_position,
             estimate.context_limit,
-            super::mib(estimate.fixed_state_bytes),
+            crate::capability::mib(estimate.fixed_state_bytes),
             gib(estimate.total_bytes),
         ));
         if !estimate.admission_charge_terms.is_empty() {
             let terms: Vec<String> = estimate
                 .admission_charge_terms
                 .iter()
-                .map(|(name, bytes)| format!("{name} {}", super::mib(*bytes)))
+                .map(|(name, bytes)| format!("{name} {}", crate::capability::mib(*bytes)))
                 .collect();
             out.push_str(&format!(
                 "runtime admission charges (estimate): {} total = {}\n",
-                super::mib(estimate.admission_charges_bytes),
+                crate::capability::mib(estimate.admission_charges_bytes),
                 terms.join(" + ")
             ));
         }
@@ -760,14 +791,16 @@ pub fn render_preflight(report: &PreflightReport) -> String {
             out.push_str(&format!("budget: {}\n", estimate.budget_kind));
         }
         let fit_line = match (estimate.fit, estimate.borderline) {
-            (super::preflight::ResourceFit::Fits, _) => "estimated fit: fits the measured budget\n",
-            (super::preflight::ResourceFit::DoesNotFit, _) => {
+            (crate::capability::preflight::ResourceFit::Fits, _) => {
+                "estimated fit: fits the measured budget\n"
+            }
+            (crate::capability::preflight::ResourceFit::DoesNotFit, _) => {
                 "estimated fit: exceeds the measured budget\n"
             }
-            (super::preflight::ResourceFit::Unknown, true) => {
+            (crate::capability::preflight::ResourceFit::Unknown, true) => {
                 "estimated fit: borderline (inside the measurement band); load-time admission decides\n"
             }
-            (super::preflight::ResourceFit::Unknown, false) => {
+            (crate::capability::preflight::ResourceFit::Unknown, false) => {
                 "estimated fit: unverified (no budget probed)\n"
             }
         };

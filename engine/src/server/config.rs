@@ -819,7 +819,7 @@ pub(crate) fn config_path(args: &[String]) -> Result<PathBuf, StartupError> {
 #[cfg(test)]
 mod tests {
     use super::{Config, StartupError, config_path, resolve_co_resident_admission_allowed};
-    use crate::family::serve_config::{FakeOptions, SloOptions};
+    use crate::family::serve_config::FakeOptions;
 
     /// A wrong invocation names what was wrong and points at `--help`.
     #[test]
@@ -2009,94 +2009,6 @@ mod tests {
                 "expected usage error for {bad:?}"
             );
         }
-    }
-
-    #[test]
-    fn slo_options_resolve_modes_and_reject_invalid_combinations() {
-        use crate::sched::slo::SloMode;
-
-        // Default empty options stay Off.
-        let off = SloOptions::default()
-            .try_to_slo_config()
-            .expect("empty slo options");
-        assert_eq!(off.mode, SloMode::Off);
-        assert!(!off.adaptive_chunk);
-
-        // Backward compatibility: deadlines without explicit mode default to Enforce.
-        let legacy = SloOptions {
-            ttft_ms: Some(2_000.0),
-            ..Default::default()
-        }
-        .try_to_slo_config()
-        .expect("legacy enforce");
-        assert_eq!(legacy.mode, SloMode::Enforce);
-        assert!(legacy.admission_enabled());
-
-        // Adaptive chunking without deadlines defaults to Observe (never 503).
-        let adaptive = SloOptions {
-            adaptive_chunk: true,
-            itl_target_ms: Some(120.0),
-            ..Default::default()
-        }
-        .try_to_slo_config()
-        .expect("adaptive observe");
-        assert_eq!(adaptive.mode, SloMode::Observe);
-        assert!(adaptive.adaptive_chunk);
-        assert!(!adaptive.admission_enabled());
-
-        // Explicit observe with deadlines stays observe.
-        let observe = SloOptions {
-            mode: Some("observe".to_string()),
-            ttft_ms: Some(2_000.0),
-            tpot_ms: Some(50.0),
-            adaptive_chunk: true,
-            ..Default::default()
-        }
-        .try_to_slo_config()
-        .expect("explicit observe");
-        assert_eq!(observe.mode, SloMode::Observe);
-        assert!(!observe.admission_enabled());
-
-        // Explicit auto with contract succeeds and enables dynamic admission.
-        let auto_cfg = SloOptions {
-            mode: Some("auto".to_string()),
-            ttft_ms: Some(2_000.0),
-            tpot_ms: Some(50.0),
-            adaptive_chunk: true,
-            ..Default::default()
-        }
-        .try_to_slo_config()
-        .expect("explicit auto with contract");
-        assert_eq!(auto_cfg.mode, SloMode::Auto);
-        assert!(auto_cfg.admission_enabled());
-        assert!(auto_cfg.adaptive_chunk);
-
-        // Invalid combinations are rejected.
-        assert!(
-            SloOptions {
-                mode: Some("enforce".to_string()),
-                ..Default::default()
-            }
-            .try_to_slo_config()
-            .is_err()
-        );
-        assert!(
-            SloOptions {
-                mode: Some("auto".to_string()),
-                ..Default::default()
-            }
-            .try_to_slo_config()
-            .is_err()
-        );
-        assert!(
-            SloOptions {
-                mode: Some("off".to_string()),
-                adaptive_chunk: true,
-                ..Default::default()
-            }
-            .try_to_slo_config()
-            .is_err()
-        );
     }
 
     #[test]

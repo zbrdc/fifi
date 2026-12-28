@@ -353,17 +353,12 @@ fn sanitize_value(value: &Value, home: &str) -> Value {
 /// nothing else. No network, no weights: the preflight is the
 /// non-probing validator, and a model directory that cannot even be
 /// inspected becomes that engine's `unavailable` text.
-pub(crate) fn collect(config: Option<&crate::server::config::Config>) -> BundleInputs {
+pub(crate) fn collect(engines: &[crate::family::serve_config::EngineConfig]) -> BundleInputs {
     let facts = probe::probe();
-    let engines = config
-        .map(|config| {
-            config
-                .engines
-                .iter()
-                .map(|engine| engine_input(engine, &facts))
-                .collect()
-        })
-        .unwrap_or_default();
+    let engines = engines
+        .iter()
+        .map(|engine| engine_input(engine, &facts))
+        .collect();
     BundleInputs {
         facts,
         engines,
@@ -560,26 +555,12 @@ pub(crate) fn write_atomically(path: &Path, body: &str) -> Result<(), String> {
 /// line text to print. An invalid config degrades to an engines
 /// section that says so — a broken config is exactly the situation
 /// the bundle exists for. `Err` text is the CLI's error convention.
-pub(crate) fn write_bundle(path: &Path, config_path: Option<&Path>) -> Result<String, String> {
-    let mut config_note = None;
-    let config = match config_path {
-        Some(path) => match crate::server::config::Config::from_file(path) {
-            Ok(config) => Some(config),
-            Err(error) => {
-                config_note = Some(format!(
-                    "config {} is invalid: {}",
-                    sanitize_path(
-                        &path.display().to_string(),
-                        &std::env::var("HOME").unwrap_or_default()
-                    ),
-                    error
-                ));
-                None
-            }
-        },
-        None => None,
-    };
-    let mut inputs = collect(config.as_ref());
+pub(crate) fn write_bundle(
+    path: &Path,
+    engines: &[crate::family::serve_config::EngineConfig],
+    config_note: Option<String>,
+) -> Result<String, String> {
+    let mut inputs = collect(engines);
     inputs.config_note = config_note;
     let bundle = build(&inputs);
     let body = serde_json::to_string_pretty(&bundle).map_err(|error| format!("doctor: {error}"))?;
@@ -913,8 +894,12 @@ mod tests {
     fn write_bundle_writes_a_readable_document_and_notes_a_broken_config() {
         let dir = tempfile::tempdir().expect("tempdir");
         let destination = dir.path().join("bundle.json");
-        let summary = write_bundle(&destination, Some(&dir.path().join("no-such-config.json")))
-            .expect("the bundle survives a broken config");
+        let summary = write_bundle(
+            &destination,
+            &[],
+            Some("config ~/no-such-config.json is invalid: missing file".to_string()),
+        )
+        .expect("the bundle survives a broken config");
         assert!(summary.contains("wrote"), "{summary}");
         let text = std::fs::read_to_string(&destination).expect("written");
         let bundle: Value = serde_json::from_str(&text).expect("the bundle is valid JSON");
@@ -1102,20 +1087,15 @@ mod tests {
     #[test]
     fn bundle_preflight_resolves_the_configured_qwen_gguf_options() {
         let model = q36_dir();
-        let config_path = model.path().join("engine.json");
-        let config = json!({
-            "listen": "127.0.0.1:18080",
-            "api_key_env": "UNUSED_BUNDLE_TEST_KEY",
-            "engines": [{
-                "id": "q36", "family": "qwen3_6_35b_a3b",
-                "model_dir": model.path(), "tokenizer_dir": model.path(),
-                "qwen36": {"weight_format": "gguf", "context_limit": 8192, "kv_dtype": "q8",
-                           "gguf_sha256": "not-a-content-pin"}
-            }]
+        let engine_json = json!({
+            "id": "q36", "family": "qwen3_6_35b_a3b",
+            "model_dir": model.path(), "tokenizer_dir": model.path(),
+            "qwen36": {"weight_format": "gguf", "context_limit": 8192, "kv_dtype": "q8",
+                       "gguf_sha256": "not-a-content-pin"}
         });
-        std::fs::write(&config_path, config.to_string()).expect("write config");
-        let mut config = crate::server::config::Config::from_file(&config_path).expect("config");
-        let engine = &mut config.engines[0];
+        let mut engine: crate::family::serve_config::EngineConfig =
+            serde_json::from_value(engine_json).expect("engine config");
+        let engine = &mut engine;
         let mut facts = synthetic_facts();
         facts.backends.cuda = true;
         let settings_check = |engine: &crate::family::serve_config::EngineConfig| {

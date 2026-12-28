@@ -29,7 +29,9 @@ use crate::family::qwen::qwen36::factory as q36_factory;
 use crate::family::qwen::sensenova;
 use crate::family::raon::raon1;
 use crate::family::sampler::{LoadedDefaults, SamplingDefaults, file_extensions_enabled};
-use crate::family::serve_config::EngineConfig;
+use crate::family::serve_config::{
+    EngineConfig, default_prefix_reuse, default_prefix_reuse_reason, flint_is_gguf_checkpoint,
+};
 use crate::sched::worker::{Engine, EngineNote, ReadyNote, ShutdownReport};
 use crate::storage_guard;
 use crate::tokenizer::TokenizerBundle;
@@ -117,7 +119,7 @@ fn purge_kv_caches(_config: &Config) -> Result<(), StartupError> {
 /// and the end of the supervised workers.
 ///
 /// Diagnostic commands (`doctor`, `check`, `config validate`, `--help`, `--version`) are
-/// dispatched first and never start the server. See `capability::cli`. The probing they do can
+/// dispatched first and never start the server. See `server::cli`. The probing they do can
 /// latch the CUDA backend on failure, which is safe only because they run instead of serving. A
 /// leading `serve` is stripped, so `fifisrv serve --config <path>` and `fifisrv --config <path>`
 /// are the same invocation.
@@ -130,9 +132,9 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
         println!("{}", summary.format_summary());
         return Ok(());
     }
-    if let Some(action) = crate::capability::cli::parse(args) {
+    if let Some(action) = super::cli::parse(args) {
         return action
-            .and_then(|action| crate::capability::cli::run(&action))
+            .and_then(|action| super::cli::run(&action))
             .map_err(StartupError);
     }
     // A SenseNova-Decision request is one-shot: no listener, no generation.
@@ -1028,18 +1030,6 @@ pub(crate) struct StartedEngine {
 /// The uniform starter signature: one config entry, the process-wide
 /// prefix_reuse flag, and the ready note.
 pub(crate) type Starter = fn(&EngineConfig, bool, ReadyNote) -> Result<StartedEngine, EngError>;
-
-fn flint_is_gguf_checkpoint(model_dir: &Path) -> bool {
-    if crate::family::gguf_select::is_gguf_file(model_dir) {
-        return true;
-    }
-    let Ok(entries) = std::fs::read_dir(model_dir) else {
-        return false;
-    };
-    entries
-        .filter_map(Result::ok)
-        .any(|entry| crate::family::gguf_select::is_gguf_file(&entry.path()))
-}
 
 fn check_flint_gguf_backend(config: &EngineConfig) -> Result<(), EngError> {
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -2380,127 +2370,6 @@ fn entry_prefix_reuse_with(
         && (engine.family != flint::FAMILY || flint_opt_in)
 }
 
-/// The unset-key default is on only where reuse is qualified, and off everywhere else. The
-/// qualified paths are Flash-Next CUDA, Qwen3.6 CUDA, Bolt (`gemma4`) CUDA, and Inkling 2 Loop
-/// (`inkling2_loop`) CUDA. The other qualified paths are Raon-1 (`raon1`) CUDA and Qwen3.6 Apple
-/// Silicon MLX on a host whose memory fits. Two Qwen3.6 CUDA modes also resolve OFF for an omitted
-/// key, because they mark a boundary nothing restores. The two modes are the tiered experts and the
-/// P2P store (Q36_P2P_PREFIX=1). PrefixMemory stays Disabled for them, so the worker would split
-/// the prefill and save a tip it can never reuse.
-pub(crate) fn default_prefix_reuse(engine: &EngineConfig) -> bool {
-    default_prefix_reuse_with(engine, std::env::var_os("Q36_P2P_PREFIX").as_deref())
-}
-
-/// The pure core of the default, the P2P env passed in so tests pin the
-/// table without mutating the process environment.
-pub(crate) fn default_prefix_reuse_with(
-    engine: &EngineConfig,
-    p2p_env: Option<&std::ffi::OsStr>,
-) -> bool {
-    default_prefix_reuse_reason(engine, p2p_env).0
-}
-
-/// The default and the reason for it, in one place: the decision, the startup note and the
-/// `GET /v1/system` reason all read this, so they cannot disagree.
-pub(crate) fn default_prefix_reuse_reason(
-    engine: &EngineConfig,
-    p2p_env: Option<&std::ffi::OsStr>,
-) -> (bool, String) {
-    if cfg!(all(
-        feature = "native-metal",
-        target_os = "macos",
-        target_arch = "aarch64"
-    )) && engine.family == flint::FAMILY
-        && flint_is_gguf_checkpoint(&engine.model_dir)
-    {
-        return (
-            true,
-            "the Flint GGUF serve is qualified for prefix reuse".to_string(),
-        );
-    }
-    if cfg!(all(
-        feature = "native-mlx",
-        target_os = "macos",
-        target_arch = "aarch64"
-    )) {
-        if engine.family == q36_factory::FAMILY {
-            return auto_mlx_prefix_reuse(engine);
-        }
-        return (
-            false,
-            format!(
-                "{} is not qualified for prefix reuse on this build",
-                engine.family
-            ),
-        );
-    }
-    if !cfg!(all(feature = "native-cuda", target_os = "linux")) {
-        return (
-            false,
-            "this build has no CUDA backend, so reuse stays off".to_string(),
-        );
-    }
-    match engine.family.as_str() {
-        factory::FAMILY => (true, "the Flash-Next CUDA resume is qualified".to_string()),
-        // Bolt's store is host memory sized by the start: a host that cannot fund one entry
-        // keeps the store on, and its saves wait until the host can fund one.
-        gemma4::FAMILY => (
-            true,
-            "the Bolt serve keeps its store in host memory".to_string(),
-        ),
-        // Inkling 2 Loop CUDA pairs prefix reuse with shared Honeycomb direct-park admission on
-        // qualified discrete Ampere+ GPUs (>= 20 GiB VRAM) and host-admitted fallback elsewhere.
-        crate::family::inkling::inkling2::FAMILY => (
-            true,
-            "the Inkling 2 Loop CUDA serve is qualified".to_string(),
-        ),
-        // Raon-1 CUDA combines scoped auto-pooled MLA parking with qualified prefix reuse.
-        raon1::serve::FAMILY => (true, "the Raon-1 CUDA serve is qualified".to_string()),
-        muse_glimmer::FAMILY => (
-            true,
-            "the Muse Glimmer CUDA serve enables shared prefix reuse by default (live KV qualification pending in #123)".to_string(),
-        ),
-        // Flint GGUF CUDA uses the shared LoopStep / StepDiskTier prefix store with host admission.
-        flint::FAMILY => {
-            if flint_is_gguf_checkpoint(&engine.model_dir) {
-                (
-                    true,
-                    "the Flint GGUF serve is qualified for prefix reuse".to_string(),
-                )
-            } else {
-                (
-                    false,
-                    "the Flint checkpoint is not a GGUF file, so reuse stays off".to_string(),
-                )
-            }
-        }
-        q36_factory::FAMILY => {
-            let tiered = engine.qwen36.as_ref().is_some_and(|o| o.tiered.is_some());
-            if tiered {
-                (
-                    false,
-                    "the tiered expert mode resolves reuse off".to_string(),
-                )
-            } else if p2p_env == Some(std::ffi::OsStr::new("1")) {
-                (false, "Q36_P2P_PREFIX=1 resolves reuse off".to_string())
-            } else {
-                (true, "the Qwen3.6 CUDA serve is qualified".to_string())
-            }
-        }
-        other => (false, format!("{other} is not qualified for prefix reuse")),
-    }
-}
-
-/// The Mac decision for a Qwen3.6 entry that sets no `prefix_reuse`, with its reason.
-pub(crate) fn auto_mlx_prefix_reuse(engine: &EngineConfig) -> (bool, String) {
-    q36_factory::mlx_auto_prefix_reuse(
-        &engine.family,
-        &engine.model_dir,
-        &engine.tokenizer_dir,
-        engine.qwen36.as_ref(),
-    )
-}
-
 /// The registry's family names, for the uniqueness pin in tests.
 #[cfg(test)]
 pub(crate) fn family_names() -> Vec<&'static str> {
@@ -2742,7 +2611,9 @@ mod tests {
     #[test]
     fn inkling_mlx_prefix_reuse_remains_default_off_and_accepts_explicit_opt_in() {
         let mut mini = engine_of(crate::family::inkling::inkling2_mini::FAMILY, None);
-        assert!(!super::default_prefix_reuse_with(&mini, None));
+        assert!(!crate::family::serve_config::default_prefix_reuse_with(
+            &mini, None
+        ));
         assert!(!super::entry_prefix_reuse_with(&mini, None, false, true));
         mini.prefix_reuse = Some(true);
         assert!(super::entry_prefix_reuse_with(&mini, None, false, true));
@@ -3020,7 +2891,7 @@ mod tests {
                 },
             );
             assert_eq!(
-                super::default_prefix_reuse_with(&engine, None),
+                crate::family::serve_config::default_prefix_reuse_with(&engine, None),
                 pinned,
                 "unset key must match the pinned table for {family} on this build"
             );
@@ -3033,8 +2904,10 @@ mod tests {
         // The Qwen3.6 containment: tiered experts and the P2P store resolve
         // OFF when the key is omitted, whatever the build.
         let tiered = engine_of(q36_factory::FAMILY, q36_options(true));
-        assert!(!super::default_prefix_reuse_with(&tiered, None));
-        assert!(!super::default_prefix_reuse_with(
+        assert!(!crate::family::serve_config::default_prefix_reuse_with(
+            &tiered, None
+        ));
+        assert!(!crate::family::serve_config::default_prefix_reuse_with(
             &engine_of(q36_factory::FAMILY, None),
             Some(std::ffi::OsStr::new("1"))
         ));
@@ -3157,7 +3030,7 @@ mod tests {
             ),
         ));
         assert_eq!(
-            super::default_prefix_reuse_with(&engine, None),
+            crate::family::serve_config::default_prefix_reuse_with(&engine, None),
             expected_default,
             "Flint GGUF unset-key default must be automatic on CUDA/Metal and off on CPU-only"
         );
@@ -3181,7 +3054,9 @@ mod tests {
         assert!(!entry_prefix_reuse(&engine, Some(false), env_unset_allows));
         // Non-GGUF (Flint MLX safetensors directory) remains default-off.
         let non_gguf = engine_of(crate::family::flint::FAMILY, None);
-        assert!(!super::default_prefix_reuse_with(&non_gguf, None));
+        assert!(!crate::family::serve_config::default_prefix_reuse_with(
+            &non_gguf, None
+        ));
     }
 
     #[test]
