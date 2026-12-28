@@ -347,9 +347,19 @@ impl GgufExpertIndex {
                  (ne0 is the contiguous row length)"
             )));
         }
-        let per_expert = want[0]
+        let block_elems = ty.block_elems();
+        if !want[0].is_multiple_of(block_elems) {
+            return Err(LocatorError::BadTensor {
+                name: name.to_owned(),
+                why: format!(
+                    "row length {} is not a multiple of {} block size {block_elems}",
+                    want[0],
+                    ty.name()
+                ),
+            });
+        }
+        let per_expert = (want[0] / block_elems)
             .checked_mul(want[1])
-            .and_then(|v| v.checked_div(ty.block_elems()))
             .and_then(|v| v.checked_mul(ty.block_bytes()))
             .ok_or(LocatorError::Overflow)?;
         let expected_len = per_expert
@@ -442,14 +452,17 @@ impl GgufExpertIndex {
         Ok(Some(first))
     }
 
-    /// Refuses a stack whose type has no native kernel. The method also refuses a stack whose row
-    /// length (`hidden` for gate and up, `inter` for down) is not whole blocks of its type. Either
-    /// refusal names the tensor.
+    /// Refuses any present stack whose type has no native kernel or whose row length is not whole
+    /// blocks of its type. Supports both gated and ungated layers and names the offending tensor.
     pub fn require_native_rows(&self, hidden: usize, inter: usize) -> Result<(), LocatorError> {
         for layer in 0..self.layers.len() {
             let slices = self.slices(layer, 0)?;
-            let [gate, up, down] = slices.three()?;
-            for (slice, row_len) in [(gate, hidden), (up, hidden), (down, inter)] {
+            for (slice, row_len) in slices
+                .gate
+                .iter()
+                .map(|s| (s, hidden))
+                .chain([(&slices.up, hidden), (&slices.down, inter)])
+            {
                 let ty = slice.ty;
                 let block =
                     usize::try_from(ty.block_elems()).map_err(|_| LocatorError::Overflow)?;
@@ -1112,5 +1125,242 @@ mod tests {
             .require_native_rows(SHAPE.0, SHAPE.1)
             .expect("whole blocks");
         assert_eq!(index.uniform_types().unwrap(), None);
+    }
+
+    #[test]
+    fn gsq_rco_heterogeneous_triples_index_and_read_every_native_type() {
+        const SHAPE: (usize, usize) = (512, 256);
+        const N_EXPERTS: usize = 2;
+        let layers: [([GgufType; 3], [u64; 3], u64); 7] = [
+            (
+                [GgufType::Iq1S, GgufType::Iq1M, GgufType::Iq2Xxs],
+                [25_600, 28_672, 33_792],
+                88_064,
+            ),
+            (
+                [GgufType::Iq2Xs, GgufType::Iq2S, GgufType::Q20],
+                [37_888, 41_984, 36_864],
+                116_736,
+            ),
+            (
+                [GgufType::Q2K, GgufType::Iq3Xxs, GgufType::Iq3S],
+                [43_008, 50_176, 56_320],
+                149_504,
+            ),
+            (
+                [GgufType::Q3K, GgufType::Iq4Xs, GgufType::Mxfp4],
+                [56_320, 69_632, 69_632],
+                195_584,
+            ),
+            (
+                [GgufType::Q40, GgufType::Iq4Nl, GgufType::Q4K],
+                [73_728, 73_728, 73_728],
+                221_184,
+            ),
+            (
+                [GgufType::Q50, GgufType::Q5K, GgufType::Q6K],
+                [90_112, 90_112, 107_520],
+                287_744,
+            ),
+            (
+                [GgufType::Q80, GgufType::Iq3S, GgufType::Q4K],
+                [139_264, 56_320, 73_728],
+                269_312,
+            ),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tensors: Vec<T> = layers
+            .iter()
+            .enumerate()
+            .flat_map(|(layer, &(tys, pers, _))| {
+                ["gate", "up", "down"]
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(part, name)| {
+                        let dims = if part == 2 {
+                            vec![SHAPE.1 as u64, SHAPE.0 as u64, N_EXPERTS as u64]
+                        } else {
+                            vec![SHAPE.0 as u64, SHAPE.1 as u64, N_EXPERTS as u64]
+                        };
+                        let per = pers[part] as usize;
+                        let mut payload = Vec::with_capacity(per * N_EXPERTS);
+                        for expert in 0..N_EXPERTS {
+                            let marker = ((layer * 8 + part * 2 + expert) as u8).wrapping_add(1);
+                            payload.extend(std::iter::repeat_n(marker, per));
+                        }
+                        T {
+                            name: format!("blk.{layer}.ffn_{name}_exps.weight"),
+                            dims,
+                            ty: tys[part],
+                            payload,
+                        }
+                    })
+            })
+            .collect();
+        let path = dir.path().join("gsq_rco_mixed.gguf");
+        write(&path, &[], &tensors);
+        let weights = GgufWeights::open_any_type(&path, LIMITS, None).expect("open");
+        let len = std::fs::metadata(&path).expect("stat").len();
+        let index = GgufExpertIndex::new(
+            weights.header(),
+            &[len],
+            &ExpertTensorNames::standard(),
+            layers.len(),
+            N_EXPERTS,
+            SHAPE,
+            None,
+        )
+        .expect("heterogeneous GSQ-RCO triples index");
+        assert_eq!(index.max_record_bytes().unwrap(), 287_744);
+        assert_eq!(index.total_bytes().unwrap(), 2_656_256);
+        assert_eq!(index.uniform_types().unwrap(), None);
+        index
+            .require_native_rows(SHAPE.0, SHAPE.1)
+            .expect("all 19 native types pass");
+        for (layer, &(tys, pers, rec_bytes)) in layers.iter().enumerate() {
+            assert_eq!(index.record_bytes(layer).unwrap(), rec_bytes);
+            assert_eq!(index.three_types(layer).unwrap(), tys);
+            for expert in 0..N_EXPERTS {
+                let mut record = vec![0u8; rec_bytes as usize];
+                index
+                    .read_record(&weights, layer, expert, &mut record)
+                    .expect("read heterogeneous record");
+                let mut off = 0usize;
+                for (part, &per) in pers.iter().enumerate() {
+                    let per = per as usize;
+                    let marker = ((layer * 8 + part * 2 + expert) as u8).wrapping_add(1);
+                    assert!(
+                        record[off..off + per].iter().all(|&b| b == marker),
+                        "layer {layer} part {part} expert {expert} marker mismatch"
+                    );
+                    off += per;
+                }
+                assert_eq!(off, record.len());
+            }
+        }
+    }
+
+    #[test]
+    fn ungated_gsq_rco_iq2_iq3_index_supports_require_native_rows() {
+        const SHAPE: (usize, usize) = (512, 256);
+        const N_EXPERTS: usize = 2;
+        let layers: [([GgufType; 2], [u64; 2], u64); 3] = [
+            ([GgufType::Iq2Xxs, GgufType::Iq3S], [33_792, 56_320], 90_112),
+            (
+                [GgufType::Iq2Xs, GgufType::Iq3Xxs],
+                [37_888, 50_176],
+                88_064,
+            ),
+            ([GgufType::Iq2S, GgufType::Iq4Xs], [41_984, 69_632], 111_616),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tensors: Vec<T> = layers
+            .iter()
+            .enumerate()
+            .flat_map(|(layer, &(tys, pers, _))| {
+                ["up", "down"]
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(part, name)| {
+                        let dims = if part == 1 {
+                            vec![SHAPE.1 as u64, SHAPE.0 as u64, N_EXPERTS as u64]
+                        } else {
+                            vec![SHAPE.0 as u64, SHAPE.1 as u64, N_EXPERTS as u64]
+                        };
+                        let per = pers[part] as usize;
+                        let mut payload = Vec::with_capacity(per * N_EXPERTS);
+                        for expert in 0..N_EXPERTS {
+                            let marker = ((layer * 4 + part * 2 + expert) as u8).wrapping_add(1);
+                            payload.extend(std::iter::repeat_n(marker, per));
+                        }
+                        T {
+                            name: format!("blk.{layer}.ffn_{name}_exps.weight"),
+                            dims,
+                            ty: tys[part],
+                            payload,
+                        }
+                    })
+            })
+            .collect();
+        let path = dir.path().join("ungated_gsq_rco.gguf");
+        write(&path, &[], &tensors);
+        let weights = GgufWeights::open_any_type(&path, LIMITS, None).expect("open");
+        let len = std::fs::metadata(&path).expect("stat").len();
+        let index = GgufExpertIndex::new(
+            weights.header(),
+            &[len],
+            &ExpertTensorNames::up_down(),
+            layers.len(),
+            N_EXPERTS,
+            SHAPE,
+            None,
+        )
+        .expect("ungated GSQ-RCO index");
+        assert_eq!(index.max_record_bytes().unwrap(), 111_616);
+        assert_eq!(index.total_bytes().unwrap(), 579_584);
+        index
+            .require_native_rows(SHAPE.0, SHAPE.1)
+            .expect("ungated native rows pass");
+        for (layer, &(tys, pers, rec_bytes)) in layers.iter().enumerate() {
+            assert_eq!(index.record_bytes(layer).unwrap(), rec_bytes);
+            assert_eq!(index.types(layer).unwrap(), tys.to_vec());
+            for expert in 0..N_EXPERTS {
+                let mut record = vec![0u8; rec_bytes as usize];
+                index
+                    .read_record(&weights, layer, expert, &mut record)
+                    .expect("read ungated record");
+                let mut off = 0usize;
+                for (part, &per) in pers.iter().enumerate() {
+                    let per = per as usize;
+                    let marker = ((layer * 4 + part * 2 + expert) as u8).wrapping_add(1);
+                    assert!(
+                        record[off..off + per].iter().all(|&b| b == marker),
+                        "layer {layer} part {part} expert {expert} marker mismatch"
+                    );
+                    off += per;
+                }
+                assert_eq!(off, record.len());
+            }
+        }
+
+        let bad_tensors = vec![
+            T {
+                name: "blk.0.ffn_up_exps.weight".into(),
+                dims: vec![SHAPE.0 as u64, SHAPE.1 as u64, N_EXPERTS as u64],
+                ty: GgufType::F32,
+                payload: vec![0u8; 524_288 * N_EXPERTS],
+            },
+            T {
+                name: "blk.0.ffn_down_exps.weight".into(),
+                dims: vec![SHAPE.1 as u64, SHAPE.0 as u64, N_EXPERTS as u64],
+                ty: GgufType::Iq3S,
+                payload: vec![0u8; 56_320 * N_EXPERTS],
+            },
+        ];
+        let bad_path = dir.path().join("ungated_f32.gguf");
+        write(&bad_path, &[], &bad_tensors);
+        let bad_weights = GgufWeights::open_any_type(&bad_path, LIMITS, None).expect("open bad");
+        let bad_len = std::fs::metadata(&bad_path).expect("stat bad").len();
+        let bad_index = GgufExpertIndex::new(
+            bad_weights.header(),
+            &[bad_len],
+            &ExpertTensorNames::up_down(),
+            1,
+            N_EXPERTS,
+            SHAPE,
+            None,
+        )
+        .expect("index with F32 opens before native check");
+        let err = bad_index
+            .require_native_rows(SHAPE.0, SHAPE.1)
+            .expect_err("F32 rejected");
+        assert!(
+            matches!(
+                &err,
+                LocatorError::BadTensor { name, why }
+                    if name == "blk.0.ffn_up_exps.weight" && why.contains("F32")
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

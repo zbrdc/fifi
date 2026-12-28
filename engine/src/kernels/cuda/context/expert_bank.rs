@@ -1047,4 +1047,53 @@ mod tests {
         assert!(gated.fill_ungated(&stream, 0, &dummy, &dummy).is_err());
         assert!(gated.into_stacks_ungated().is_err());
     }
+
+    #[test]
+    fn ungated_geometry_accepts_gsq_rco_mixed_quants_and_refuses_unsupported() {
+        let base = ExpertBankGeometry {
+            hidden: 512,
+            inter: 256,
+            top_k: 4,
+            quant: [GgufType::F32, GgufType::Iq2Xxs, GgufType::Iq3S],
+        };
+        let cases = [
+            ([GgufType::Iq1M, GgufType::Iq3S], [28_672, 56_320]),
+            ([GgufType::Iq2Xxs, GgufType::Iq2S], [33_792, 41_984]),
+            ([GgufType::Iq2Xs, GgufType::Iq3Xxs], [37_888, 50_176]),
+            ([GgufType::Q20, GgufType::Iq4Xs], [36_864, 69_632]),
+            ([GgufType::Q2K, GgufType::Iq4Nl], [43_008, 73_728]),
+        ];
+        for (pair, want) in cases {
+            let geom = ExpertBankGeometry {
+                quant: [GgufType::F32, pair[0], pair[1]],
+                ..base
+            };
+            assert_eq!(geom.ungated_slice_bytes().unwrap(), want, "{pair:?}");
+        }
+        let pairs: Vec<[GgufType; 2]> = cases.iter().map(|&(pair, _)| pair).collect();
+        let wide = ExpertBankGeometry::widest_ungated(base, &pairs).unwrap();
+        assert_eq!(wide.quant, [GgufType::F32, GgufType::Q2K, GgufType::Iq4Nl]);
+        assert_eq!(wide.ungated_slice_bytes().unwrap(), [43_008, 73_728]);
+
+        let nvfp4_err = ExpertBankGeometry {
+            quant: [GgufType::F32, GgufType::Nvfp4, GgufType::Iq3S],
+            ..base
+        }
+        .ungated_slice_bytes()
+        .expect_err("NVFP4 refused");
+        assert!(
+            matches!(&nvfp4_err, EngError::BadRequest(msg) if msg.contains("NVFP4")),
+            "unexpected error: {nvfp4_err:?}"
+        );
+        let f32_err = ExpertBankGeometry {
+            quant: [GgufType::F32, GgufType::Iq2Xs, GgufType::F32],
+            ..base
+        }
+        .ungated_slice_bytes()
+        .expect_err("F32 refused");
+        assert!(
+            matches!(&f32_err, EngError::BadRequest(msg) if msg.contains("F32")),
+            "unexpected error: {f32_err:?}"
+        );
+    }
 }
