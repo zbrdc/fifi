@@ -1040,8 +1040,7 @@ mod tests {
     fn tapped_spec_backend_forwards_swa_ring_spec() {
         let ring = SwaRingSpec {
             window: 8,
-            ring_rows: 16,
-            partial_ring_layers: false,
+            slack: 8,
         };
         let spec = resolve_tap_spec(&[1], 1, 2, Dflash2TapMode::Pre).expect("tap spec");
         let backend =

@@ -8,7 +8,7 @@ use crate::EngError;
 use crate::family::speculate::driver::DraftOutput;
 use crate::family::speculate::taps::TargetEmbedding;
 use crate::family::step::embed_norm::norm_embed_rows;
-use crate::family::step::rows::{Rows, StepIo, q8};
+use crate::family::step::rows::{Metal, Rows, StepIo, q8};
 use crate::kernels::metal::{DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalWeights};
 
 const F32: usize = size_of::<f32>();
@@ -114,7 +114,7 @@ impl MetalHeadOutput {
         }
         self.x_f32.write(0, &x_bytes)?;
         let res = (|| -> Result<(), EngError> {
-            let io = StepIo {
+            let io: StepIo<'_, Metal> = StepIo {
                 family: self.family,
                 ctx: &self.ctx,
                 stream: &self.frame,
@@ -196,18 +196,19 @@ impl DraftOutput for MetalHeadOutput {
 
 #[cfg(test)]
 mod tests {
-    use tokenizers::Tokenizer;
-
     use crate::family::executor::{ExecutorOps, GenerationState};
     use crate::family::sampler::{Sampler, SamplingParams};
     use crate::family::session::DecodeSession;
     use crate::family::speculate::dflash2::tests::synthetic_dflash2_gguf_for;
     use crate::family::speculate::rollback::SwaRingSpec;
     use crate::family::step::metal_runner::MetalStepRunner;
-    use crate::family::step::tapped_spec::{
-        Dflash2ServeOptions, Dflash2TapMode, TappedStep, open_tapped_dflash2_executor,
+    use crate::family::step::metal_runner::tests::{
+        write_synthetic_muse_gguf_with_ctx, write_synthetic_qwen35moe_gguf,
     };
-    use crate::tokenizer::IncrementalDecoder;
+    use crate::family::step::tapped_spec::{
+        Dflash2ServeOptions, Dflash2TapMode, open_tapped_dflash2_executor,
+    };
+    use crate::tokenizer::{IncrementalDecoder, Tokenizer};
 
     fn test_tokenizer(vocab: usize) -> Tokenizer {
         let entries: Vec<String> = (0..vocab).map(|i| format!(r#""t{i}":{i}"#)).collect();
@@ -262,7 +263,7 @@ mod tests {
         exec.prefill(&mut session, prompt).expect("prefill spec");
         let mut gstate =
             GenerationState::with_sampler(IncrementalDecoder::new(tok), Sampler::new(params, seed))
-                .with_max_tokens(steps);
+                .with_max_tokens(steps as u32);
         let mut out = Vec::new();
         loop {
             let batch = exec.decode(&mut session, &mut gstate).expect("decode spec");
@@ -284,7 +285,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let target_path = dir.path().join("tiny-muse.gguf");
         let draft_path = dir.path().join("tiny-dflash2.gguf");
-        MetalStepRunner::write_synthetic_muse_gguf_with_ctx(&target_path, 64);
+        write_synthetic_muse_gguf_with_ctx(&target_path, 64);
         std::fs::write(
             &draft_path,
             synthetic_dflash2_gguf_for("dflash.target_visits", &[0, 1], 128, 32, Some(1.0)),
@@ -354,7 +355,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let target_path = dir.path().join("tiny-qwen.gguf");
         let draft_path = dir.path().join("tiny-dflash2-qwen.gguf");
-        MetalStepRunner::write_synthetic_qwen35moe_gguf(&target_path);
+        write_synthetic_qwen35moe_gguf(&target_path);
         std::fs::write(
             &draft_path,
             synthetic_dflash2_gguf_for("dflash.target_visits", &[0, 1], 256, 64, None),
@@ -363,13 +364,13 @@ mod tests {
 
         let tok = test_tokenizer(64);
         let mut ref_runner =
-            MetalStepRunner::open_gguf_routed(&target_path, 64, 8).expect("open ref qwen");
+            MetalStepRunner::open_gguf_qwen(&target_path, 64, 8).expect("open ref qwen");
         let prompt = [1u32, 4, 2, 7];
         let greedy = SamplingParams::greedy();
         let expected = run_one_row(&mut ref_runner, &prompt, 6, greedy, 99);
 
         let spec_runner =
-            MetalStepRunner::open_gguf_routed(&target_path, 64, 8).expect("open spec qwen");
+            MetalStepRunner::open_gguf_qwen(&target_path, 64, 8).expect("open spec qwen");
         assert!(
             spec_runner.kept_bytes() > 0,
             "hybrid target carries recurrent state"

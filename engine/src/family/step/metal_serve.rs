@@ -267,7 +267,7 @@ fn build_metal_ledger(
     working_set: usize,
     live_bytes: usize,
     kept_bytes: u64,
-) -> crate::family::mem::resource_ledger::ResourceLedger {
+) -> std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger> {
     crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
         (working_set > 0).then_some(working_set as u64),
         (live_bytes as u64).saturating_sub(kept_bytes),

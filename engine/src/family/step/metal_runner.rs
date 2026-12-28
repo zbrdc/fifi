@@ -3519,32 +3519,39 @@ impl MetalStepRunner {
             self.kv_len_buf
                 .write(0, &((pos + 1) as i32).to_le_bytes())?;
         }
-        self.write_input_rows(embed_rows, n)?;
-        let _drv = self.derived.scope();
-        if let Some(ref s) = spec {
-            Walk(self).begin(n)?;
-            let total = self.layers.len();
-            for visit in 0..total {
-                walk::visits_in(&mut Walk(self), visit..visit + 1, n, pos, |_, _| Ok(()))?;
+        let encode_res = (|| -> Result<(), EngError> {
+            self.write_input_rows(embed_rows, n)?;
+            let _drv = self.derived.scope();
+            if let Some(ref s) = spec {
+                Walk(self).begin(n)?;
+                let total = self.layers.len();
+                for visit in 0..total {
+                    walk::visits_in(&mut Walk(self), visit..visit + 1, n, pos, |_, _| Ok(()))?;
+                    for (slot, &wanted) in s.visits.iter().enumerate() {
+                        if wanted == visit {
+                            self.encode_tap_slot(slot, n, false)?;
+                        }
+                    }
+                }
+            } else {
+                walk::visits(&mut Walk(self), n, pos, |_, _| Ok(()))?;
+            }
+            drop(_drv);
+            if let Some(ref s) = spec
+                && s.wants_final_norm()
+            {
+                self.encode_final_norm_rows(n)?;
                 for (slot, &wanted) in s.visits.iter().enumerate() {
-                    if wanted == visit {
-                        self.encode_tap_slot(slot, n, false)?;
+                    if wanted == FINAL_NORM_TAP_SENTINEL {
+                        self.encode_tap_slot(slot, n, true)?;
                     }
                 }
             }
-        } else {
-            walk::visits(&mut Walk(self), n, pos, |_, _| Ok(()))?;
-        }
-        drop(_drv);
-        if let Some(ref s) = spec
-            && s.wants_final_norm()
-        {
-            self.encode_final_norm_rows(n)?;
-            for (slot, &wanted) in s.visits.iter().enumerate() {
-                if wanted == FINAL_NORM_TAP_SENTINEL {
-                    self.encode_tap_slot(slot, n, true)?;
-                }
-            }
+            Ok(())
+        })();
+        if let Err(err) = encode_res {
+            let _ = self.frame.drain();
+            return Err(err);
         }
         self.drain_and_check()?;
         self.derived.capture_sinks_if_needed(&self.state, pos, n)?;
@@ -3600,7 +3607,7 @@ impl MetalStepRunner {
             family: self.family,
             ctx: &self.ctx,
             stream: &self.frame,
-            weights: &self.weights,
+            weights: self.weights.as_ref(),
             derived: None,
             product_q8: &self.core.product_q8,
             fixup: &self.core.fixup,
@@ -3932,7 +3939,7 @@ impl MetalStepRunner {
                         family: self.family,
                         ctx: &self.ctx,
                         stream: &self.frame,
-                        weights: &self.weights,
+                        weights: self.weights.as_ref(),
                         derived: None,
                         product_q8: &self.core.product_q8,
                         fixup: &self.core.fixup,
@@ -4184,7 +4191,7 @@ impl Model<Metal> for MetalStepRunner {
             family: self.family,
             ctx: &self.ctx,
             stream: &self.frame,
-            weights: &self.weights,
+            weights: self.weights.as_ref(),
             derived: None,
             product_q8: &self.core.product_q8,
             fixup: &self.core.fixup,
