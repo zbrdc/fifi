@@ -24,8 +24,71 @@ const DECODE_FLAG_GATE: u32 = 1 << 0;
 const DECODE_FLAG_SINKS: u32 = 1 << 1;
 const DECODE_FLAG_IMM_KV_LEN: u32 = 1 << 2;
 
+/// Maximum immediate position or KV length mirrored from `kMaxPos` and `kMaxKvLen`.
+const MAX_IMMEDIATE_POS: u64 = 0x4000_0000;
+
 /// Maximum `head_dim` supported by `attn_prep_rope.comp` and `attn_decode_gqa.comp`.
 pub const MAX_ATTN_HEAD_DIM: usize = 256;
+
+fn validate_immediate_prep_pos(
+    p0: i32,
+    m: usize,
+    rows: usize,
+    ring: usize,
+) -> Result<(), EngError> {
+    if p0 < 0 {
+        return Err(EngError::BadRequest(format!(
+            "attn_prep immediate p0 must be non-negative, got {p0}"
+        )));
+    }
+    let p0_u = p0 as u64;
+    if p0_u >= MAX_IMMEDIATE_POS {
+        return Err(EngError::BadRequest(format!(
+            "attn_prep immediate p0 {p0} exceeds limit {MAX_IMMEDIATE_POS}"
+        )));
+    }
+    if ring == 0 {
+        let end = p0_u
+            .checked_add(m as u64)
+            .ok_or_else(|| EngError::BadRequest("attn_prep position range overflows".to_owned()))?;
+        if end > rows as u64 {
+            return Err(EngError::BadRequest(format!(
+                "attn_prep immediate range {p0}..{end} exceeds rows {rows}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_immediate_kv_len(
+    kv_len: i32,
+    m: usize,
+    cache_rows: usize,
+    ring: usize,
+) -> Result<(), EngError> {
+    if kv_len < 1 {
+        return Err(EngError::BadRequest(format!(
+            "attn_decode immediate kv_len must be at least 1, got {kv_len}"
+        )));
+    }
+    let kv_u = kv_len as u64;
+    if kv_u >= MAX_IMMEDIATE_POS {
+        return Err(EngError::BadRequest(format!(
+            "attn_decode immediate kv_len {kv_len} exceeds limit {MAX_IMMEDIATE_POS}"
+        )));
+    }
+    if ring == 0 {
+        let end = kv_u
+            .checked_add(m.saturating_sub(1) as u64)
+            .ok_or_else(|| EngError::BadRequest("attn_decode kv_len range overflows".to_owned()))?;
+        if end > cache_rows as u64 {
+            return Err(EngError::BadRequest(format!(
+                "attn_decode immediate kv_len {kv_len} with m={m} exceeds cache_rows {cache_rows}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Parameters for [`rms_norm_f32`].
 pub struct RmsNormCall<'a> {
@@ -496,6 +559,7 @@ pub fn attn_prep_rope(
     let (pos_range, status_range, pos_need, status_need, imm_pos) = match call.position {
         PrepPosition::Device { pos, status } => (pos, status, 4u64, 4u64, 0i32),
         PrepPosition::Immediate(p0) => {
+            validate_immediate_prep_pos(p0, call.m, call.rows, call.ring)?;
             flags |= PREP_FLAG_IMM_POS;
             (frame.dummy_range(), frame.dummy_range(), 4u64, 4u64, p0)
         }
@@ -597,6 +661,12 @@ pub fn attn_decode_gqa(
             call.n_head, call.n_kv_head, call.head_dim
         )));
     }
+    if !call.scale.is_finite() {
+        return Err(EngError::BadRequest(format!(
+            "attn_decode scale must be finite, got {}",
+            call.scale
+        )));
+    }
     if call.has_gate && call.proj.is_none() {
         return Err(EngError::BadRequest(
             "attn_decode has_gate requires proj range".to_owned(),
@@ -632,6 +702,7 @@ pub fn attn_decode_gqa(
     let (kv_len_range, imm_kv_len) = match call.kv_len {
         DecodeKvLen::Device(range) => (range, 0i32),
         DecodeKvLen::Immediate(len) => {
+            validate_immediate_kv_len(len, call.m, call.cache_rows, call.ring)?;
             flags |= DECODE_FLAG_IMM_KV_LEN;
             (frame.dummy_range(), len)
         }
@@ -699,4 +770,45 @@ pub fn attn_decode_gqa(
         &push,
         [grid_x, grid_y, 1],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn immediate_prep_pos_mirrors_shader_bounds() {
+        validate_immediate_prep_pos(0, 4, 4, 0).expect("exact fit");
+        validate_immediate_prep_pos(4, 2, 1, 2).expect("ring ignores rows");
+        assert!(matches!(
+            validate_immediate_prep_pos(-1, 1, 8, 0),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_immediate_prep_pos(5, 4, 8, 0),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_immediate_prep_pos(MAX_IMMEDIATE_POS as i32, 1, 0, 4),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn immediate_kv_len_mirrors_shader_bounds() {
+        validate_immediate_kv_len(1, 4, 4, 0).expect("exact fit");
+        validate_immediate_kv_len(8, 2, 1, 4).expect("ring ignores cache_rows");
+        assert!(matches!(
+            validate_immediate_kv_len(0, 1, 8, 0),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_immediate_kv_len(6, 4, 8, 0),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_immediate_kv_len(MAX_IMMEDIATE_POS as i32, 1, 0, 4),
+            Err(EngError::BadRequest(_))
+        ));
+    }
 }
