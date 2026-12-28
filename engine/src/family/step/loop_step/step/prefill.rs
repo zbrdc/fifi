@@ -139,7 +139,8 @@ fn build_scratch_spec(
 ) -> Result<LoopStepScratchSpec, EngError> {
     let h = shape.hidden;
     let ff = shape.feed_forward.max(dense_ff).max(shared_ff);
-    let value_width = (shape.delta_value_heads * shape.delta_value_dim)
+    let value_width = shape
+        .delta_inner()
         .max(mamba_dims.map_or(0, |d| d.inner_size()))
         .max(
             ext.latent
@@ -167,7 +168,7 @@ fn build_scratch_spec(
     } else {
         0
     };
-    let proj_width = (qkvz_row(shape) + 2 * shape.delta_value_heads)
+    let proj_width = (shape.qkvz_dim() + 2 * shape.delta_value_heads)
         .max(attn_proj)
         .max(mamba_dims.map_or(0, |d| d.proj_dim()))
         .max(1);
