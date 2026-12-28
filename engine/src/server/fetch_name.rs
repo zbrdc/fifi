@@ -80,16 +80,23 @@ fn is_quant_token(token: &str) -> bool {
 }
 
 /// The quantization label in a GGUF path: the last name token that reads as one, with a `UD-`
-/// prefix kept. A file whose own name carries none takes its directory's.
+/// prefix and an immediately following `-mtp` suffix kept. A file whose own name carries none
+/// takes its directory's.
 pub(crate) fn quant_label(path: &str) -> Option<String> {
     let from_name = |name: &str| -> Option<String> {
         let tokens: Vec<&str> = name.split(['-', '.']).collect();
         let at = tokens.iter().rposition(|token| is_quant_token(token))?;
-        let label = tokens[at].to_string();
-        Some(match at.checked_sub(1).map(|before| tokens[before]) {
-            Some(before) if before.eq_ignore_ascii_case("UD") => format!("UD-{label}"),
-            _ => label,
-        })
+        let mut label = match at.checked_sub(1).map(|before| tokens[before]) {
+            Some(before) if before.eq_ignore_ascii_case("UD") => format!("UD-{}", tokens[at]),
+            _ => tokens[at].to_string(),
+        };
+        if let Some(next) = tokens.get(at + 1)
+            && next.eq_ignore_ascii_case("mtp")
+        {
+            label.push('-');
+            label.push_str(next);
+        }
+        Some(label)
     };
     let (dir, name) = match path.rsplit_once('/') {
         Some((dir, name)) => (dir.rsplit('/').next(), name),
@@ -99,16 +106,28 @@ pub(crate) fn quant_label(path: &str) -> Option<String> {
     from_name(stem).or_else(|| dir.and_then(from_name))
 }
 
-/// A GGUF file that is not the model's own weights: a vision projector, or the multi-token
-/// prediction head. Some repos ship the head beside the model, in the root or an `MTP/` directory.
-/// The header of such a file names another architecture.
+/// A GGUF file that is not a standalone model checkpoint: a vision projector, multi-token
+/// prediction head, draft/speculator sidecar (`dflash`, `dspark`, `dfly`), importance matrix, or
+/// Engram companion file. Some repos ship these beside the model, in the root or a subdirectory.
 fn is_auxiliary(lower_path: &str) -> bool {
-    lower_path
+    let (dir, name) = lower_path.rsplit_once('/').unwrap_or(("", lower_path));
+    let aux_prefix = |part: &str| {
+        part.starts_with("mmproj")
+            || part.starts_with("mtp")
+            || part.starts_with("dflash")
+            || part.starts_with("dspark")
+            || part.starts_with("dfly")
+            || part.starts_with("imatrix")
+    };
+    let dir_is_aux = dir
         .split('/')
-        .any(|part| part.starts_with("mmproj") || part.starts_with("mtp"))
+        .filter(|part| !part.is_empty())
+        .any(|part| aux_prefix(part) || part == "engram");
+    let name_is_engram = name.split(['-', '.', '_']).any(|token| token == "engram");
+    dir_is_aux || aux_prefix(name) || name_is_engram
 }
 
-/// The quantizations a listing holds: every complete GGUF set, projector files and empty files left
+/// The quantizations a listing holds: every complete GGUF set, auxiliary files and empty files left
 /// out, each with its label. A split set counts only with every shard of it listed. Of two sets
 /// with one label (two directories), the function keeps the larger.
 pub(crate) fn quants(files: &[HubFile]) -> Vec<Quant> {
@@ -725,5 +744,109 @@ mod tests {
         assert!(own.dir.exists());
         // A second planner cannot take a held directory's lock.
         assert!(try_lock(&held).is_none());
+    }
+
+    #[test]
+    fn gsq_rco_labels_auxiliaries_and_mtp_variants_are_distinguished() {
+        for (path, label) in [
+            (
+                "IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf",
+                "IQ2_XS",
+            ),
+            (
+                "Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf",
+                "Q2_0",
+            ),
+            (
+                "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf",
+                "Q2_K_XL",
+            ),
+            (
+                "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XL-00001-of-00002.gguf",
+                "Q3_K_XL",
+            ),
+            (
+                "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf",
+                "Q3_K_XXS",
+            ),
+            ("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", "Q4_K_S"),
+            ("Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf", "Q3_K_S"),
+            ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf", "IQ3_XXS"),
+            (
+                "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf",
+                "IQ2_XXS",
+            ),
+            ("Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf", "IQ3_S"),
+            ("Qwen3.8-27B-GSQ-RCO-IQ2_S.gguf", "IQ2_S"),
+            ("Qwen3.8-27B-GSQ-RCO-IQ2_S-mtp.gguf", "IQ2_S-mtp"),
+            ("Qwen3.8-27B-UD-IQ2_S-mtp.gguf", "UD-IQ2_S-mtp"),
+            ("Qwen3.8-27B-IQ2_S-mtp-00001-of-00002.gguf", "IQ2_S-mtp"),
+            ("Qwen3.8-27B-IQ2_S-MTP.gguf", "IQ2_S-MTP"),
+            ("IQ2_S-mtp/weights.gguf", "IQ2_S-mtp"),
+            (
+                "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00001-of-00006.gguf",
+                "IQ1_M",
+            ),
+        ] {
+            assert_eq!(quant_label(path).as_deref(), Some(label), "{path}");
+        }
+
+        let held = quants(&[
+            file("Qwen3.8-27B-GSQ-RCO-IQ2_S.gguf", 9_259),
+            file("Qwen3.8-27B-GSQ-RCO-IQ2_S-mtp.gguf", 9_608),
+            file("model-imatrix-Q4_K_M.gguf", 4_000),
+            file("unsloth-Qwen3.8-Flash-Next-engram/model-Q4_K_S.gguf", 5_000),
+            file("dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf", 500),
+            file("dflash/model-Q4_K.gguf", 500),
+            file("dspark-Inkling-2-Mini-BF16.gguf", 600),
+            file("dspark-Inkling-2-Mini-Q8_0.gguf", 300),
+            file("dfly-Hy4.1-flash-BF16.gguf", 700),
+            file("dfly-Hy4.1-flash-Q8_0.gguf", 350),
+            file("imatrix-qwen3.8-27b.gguf", 13),
+            file("Hy4.1-flash-Engram-BF16.gguf", 10_000),
+            file("Engram/model-IQ4_NL.gguf", 10_000),
+            file("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf", 110_595),
+            file("mmproj-Qwen3.8-27B-BF16.gguf", 931),
+        ]);
+        let summary: Vec<(&str, u64)> = held
+            .iter()
+            .map(|quant| (quant.label.as_str(), quant.bytes))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("IQ2_S", 9_259),
+                ("IQ2_S-mtp", 9_608),
+                ("Q4_K_M", 4_000),
+                ("Q4_K_S", 5_000),
+            ]
+        );
+
+        // `quants()` drops the 5-of-6 split set because shard 6 is absent from the stem set, and
+        // drops the Engram companion independently via `is_auxiliary`.
+        let incomplete_engram = quants(&[
+            file(
+                "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00001-of-00006.gguf",
+                5,
+            ),
+            file(
+                "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00002-of-00006.gguf",
+                39,
+            ),
+            file(
+                "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00003-of-00006.gguf",
+                38,
+            ),
+            file(
+                "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00004-of-00006.gguf",
+                39,
+            ),
+            file(
+                "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00005-of-00006.gguf",
+                3,
+            ),
+            file("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf", 110),
+        ]);
+        assert!(incomplete_engram.is_empty());
     }
 }
