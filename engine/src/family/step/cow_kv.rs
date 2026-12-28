@@ -53,9 +53,18 @@ impl CascadeAttnPolicy {
     }
 
     pub(crate) fn should_dispatch(self, n: usize, shared_prefix_tokens: usize) -> bool {
+        self.should_dispatch_for(n, shared_prefix_tokens, COW_KV_BLOCK_TOKENS)
+    }
+
+    pub(crate) fn should_dispatch_for(
+        self,
+        n: usize,
+        shared_prefix_tokens: usize,
+        block_tokens: usize,
+    ) -> bool {
         match self {
             Self::Disabled => false,
-            Self::ExplicitOptIn => n >= 2 && shared_prefix_tokens >= COW_KV_BLOCK_TOKENS,
+            Self::ExplicitOptIn => n >= 2 && shared_prefix_tokens >= block_tokens,
             Self::QualifiedAuto => {
                 (n >= 4 && shared_prefix_tokens >= CASCADE_AUTO_MIN_PREFIX_B4)
                     || (n >= 2 && shared_prefix_tokens >= CASCADE_AUTO_MIN_PREFIX_B2)
@@ -236,6 +245,26 @@ pub(crate) fn pack_staged_layer_block_payload(
     n_kv_head: usize,
     head_dim: usize,
 ) -> Result<Vec<u8>, crate::EngError> {
+    pack_staged_layer_block_payload_for(
+        layer_snapshot,
+        fed,
+        block_idx,
+        n_kv_head,
+        head_dim,
+        COW_KV_BLOCK_TOKENS,
+    )
+}
+
+/// Repacks block `block_idx` of one canonical host layer snapshot for `block_tokens` tokens per
+/// block (`[plane][kv_head][block_tokens][unit]`, tail zero-padded).
+pub(crate) fn pack_staged_layer_block_payload_for(
+    layer_snapshot: &[u8],
+    fed: usize,
+    block_idx: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    block_tokens: usize,
+) -> Result<Vec<u8>, crate::EngError> {
     let layer_bytes = staged_layer_snapshot_bytes(fed, n_kv_head, head_dim)?;
     if layer_snapshot.len() != layer_bytes {
         return Err(crate::EngError::BadRequest(format!(
@@ -243,7 +272,7 @@ pub(crate) fn pack_staged_layer_block_payload(
             layer_snapshot.len()
         )));
     }
-    let block_start = block_idx.checked_mul(COW_KV_BLOCK_TOKENS).ok_or_else(|| {
+    let block_start = block_idx.checked_mul(block_tokens).ok_or_else(|| {
         crate::EngError::BadRequest("active_host_kv_stage: block offset overflows".into())
     })?;
     if block_start >= fed {
@@ -251,14 +280,14 @@ pub(crate) fn pack_staged_layer_block_payload(
             "active_host_kv_stage: block {block_idx} starts at {block_start} >= fed {fed}"
         )));
     }
-    let valid_tokens = (fed - block_start).min(COW_KV_BLOCK_TOKENS);
+    let valid_tokens = (fed - block_start).min(block_tokens);
     let scale_unit = (head_dim / 32) * 2;
     let units = [head_dim, scale_unit, head_dim, scale_unit];
     let block_bytes = units
         .iter()
         .try_fold(0usize, |acc, &unit| {
             n_kv_head
-                .checked_mul(COW_KV_BLOCK_TOKENS)
+                .checked_mul(block_tokens)
                 .and_then(|v| v.checked_mul(unit))
                 .and_then(|v| acc.checked_add(v))
         })
@@ -269,7 +298,7 @@ pub(crate) fn pack_staged_layer_block_payload(
     let mut plane_base = 0usize;
     let mut out_off = 0usize;
     for &unit in &units {
-        let full_slice = COW_KV_BLOCK_TOKENS * unit;
+        let full_slice = block_tokens * unit;
         let valid_slice = valid_tokens * unit;
         for kv_head in 0..n_kv_head {
             let head_base = plane_base
@@ -301,14 +330,22 @@ pub(crate) fn pack_staged_layer_block_payload(
 
 /// Computes the exact number of common leading non-null physical blocks shared by all
 /// `tables.len() >= 2` sequences strictly below each sequence's current append position `pos`
-/// (so every sequence has `kv_len = pos + 1 > shared_blocks * 128`).
+/// (so every sequence has `kv_len = pos + 1 > shared_blocks * block_tokens`).
 pub(crate) fn common_shared_prefix_blocks_from_tables(tables: &[(&[u32], usize)]) -> usize {
-    if tables.len() < 2 {
+    common_shared_prefix_blocks_from_tables_for(tables, COW_KV_BLOCK_TOKENS)
+}
+
+/// Like [`common_shared_prefix_blocks_from_tables`], parameterized by `block_tokens`.
+pub(crate) fn common_shared_prefix_blocks_from_tables_for(
+    tables: &[(&[u32], usize)],
+    block_tokens: usize,
+) -> usize {
+    if tables.len() < 2 || block_tokens == 0 {
         return 0;
     }
     let min_full = tables
         .iter()
-        .map(|(bt, pos)| (*pos / COW_KV_BLOCK_TOKENS).min(bt.len()))
+        .map(|(bt, pos)| (*pos / block_tokens).min(bt.len()))
         .min()
         .unwrap_or(0);
     let mut shared = 0usize;
@@ -364,6 +401,14 @@ impl CowKvGeometry {
         reason = "Group C physical backing descriptor projection for StepCowPool"
     )]
     pub(crate) fn block_repr_desc(&self) -> Result<KvBlockReprDesc, crate::EngError> {
+        self.block_repr_desc_for(COW_KV_BLOCK_TOKENS)
+    }
+
+    /// Authoritative [`KvBlockReprDesc`] parameterized by `block_tokens`.
+    pub(crate) fn block_repr_desc_for(
+        &self,
+        block_tokens: usize,
+    ) -> Result<KvBlockReprDesc, crate::EngError> {
         let fmt = if self.q8_kv {
             KvFormat::INT8_G32
         } else {
@@ -376,17 +421,22 @@ impl CowKvGeometry {
                 head_dim: self.head_dim as u64,
             },
             self.attend_slots,
-            COW_KV_BLOCK_TOKENS,
+            block_tokens,
             DEFAULT_PLANE_ALIGN,
         )
+    }
+
+    /// Physical VRAM bytes of one `block_tokens`-wide block across all attention visits.
+    pub(crate) fn bytes_per_block_for(&self, block_tokens: usize) -> usize {
+        self.block_repr_desc_for(block_tokens)
+            .and_then(|d| d.numerical_bytes_per_block())
+            .unwrap_or(0)
     }
 
     /// Physical VRAM bytes of one 128-token block across all attention visits, derived from the
     /// authoritative shared [`KvBlockReprDesc`] / [`KvFormat`] contract.
     pub(crate) fn bytes_per_block(&self) -> usize {
-        self.block_repr_desc()
-            .and_then(|d| d.numerical_bytes_per_block())
-            .unwrap_or(0)
+        self.bytes_per_block_for(COW_KV_BLOCK_TOKENS)
     }
 }
 
@@ -468,11 +518,35 @@ pub(crate) fn plan_cow_pool_blocks_with_reserved(
     bytes_per_block: usize,
     reserved_blocks: usize,
 ) -> usize {
-    if ceiling_cells == 0 {
+    plan_cow_pool_blocks_with_reserved_for(
+        free_bytes,
+        keep_free,
+        delta_per_session,
+        sessions,
+        ceiling_cells,
+        bytes_per_block,
+        reserved_blocks,
+        COW_KV_BLOCK_TOKENS,
+    )
+}
+
+/// Like [`plan_cow_pool_blocks_with_reserved`], parameterized by `block_tokens`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_cow_pool_blocks_with_reserved_for(
+    free_bytes: u64,
+    keep_free: u64,
+    delta_per_session: u64,
+    sessions: usize,
+    ceiling_cells: usize,
+    bytes_per_block: usize,
+    reserved_blocks: usize,
+    block_tokens: usize,
+) -> usize {
+    if ceiling_cells == 0 || block_tokens == 0 {
         return 0;
     }
     let sessions = sessions.max(1);
-    let max_blocks_per_seq = ceiling_cells.div_ceil(COW_KV_BLOCK_TOKENS).max(1);
+    let max_blocks_per_seq = ceiling_cells.div_ceil(block_tokens).max(1);
     let logical_cap_blocks = sessions
         .saturating_mul(max_blocks_per_seq)
         .saturating_add(1)
@@ -664,6 +738,7 @@ mod cuda {
         total_blocks: usize,
         staging_reserved_blocks: usize,
         dormant_backed: bool,
+        block_tokens: usize,
         vmm_ledger: Option<&Arc<ResourceLedger>>,
         vmm_switch_cfg: VmmSwitchConfig,
     ) -> Result<GpuKvBlockPool, EngError> {
@@ -677,7 +752,7 @@ mod cuda {
                 total_blocks
             } else {
                 logical_cells
-                    .div_ceil(KV8_BT_BLOCK_TOKENS)
+                    .div_ceil(block_tokens)
                     .saturating_add(1)
                     .saturating_add(staging_reserved_blocks)
                     .max(total_blocks)
@@ -685,17 +760,18 @@ mod cuda {
             let min_initial_blocks = 2usize.saturating_add(staging_reserved_blocks);
             let initial_blocks = ceiling_cells
                 .min(DEFAULT_INITIAL_PHYSICAL_TOKENS)
-                .div_ceil(KV8_BT_BLOCK_TOKENS)
+                .div_ceil(block_tokens)
                 .saturating_add(1)
                 .saturating_add(staging_reserved_blocks)
                 .clamp(min_initial_blocks, max_va_blocks);
-            GpuKvBlockPool::new_elastic_vmm(
+            GpuKvBlockPool::new_elastic_vmm_with_block_tokens(
                 ctx,
                 hooks,
                 geom.attend_slots,
                 geom.heads_kv,
                 geom.head_dim,
                 initial_blocks,
+                block_tokens,
                 GpuKvVmmConfig {
                     mode: GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: false },
                     max_blocks: max_va_blocks,
@@ -704,12 +780,13 @@ mod cuda {
                 },
             )
         } else {
-            GpuKvBlockPool::new(
+            GpuKvBlockPool::new_with_block_tokens(
                 ctx,
                 geom.attend_slots,
                 geom.heads_kv,
                 geom.head_dim,
                 total_blocks,
+                block_tokens,
             )
         }
     }
@@ -718,6 +795,7 @@ mod cuda {
         ctx: &CudaContext,
         family: &'static str,
         geom: CowKvGeometry,
+        block_tokens: usize,
     ) -> Result<StepCowCascadeConfig, EngError> {
         let cascade_raw =
             crate::env_switch::read_env_opt(CASCADE_ATTN_VAR, std::env::var(CASCADE_ATTN_VAR))
@@ -768,8 +846,10 @@ mod cuda {
             .map_err(EngError::BadRequest)?;
         let (tc_enabled, tc_source) =
             cascade_tc_enabled_from_raw(tc_raw.as_deref(), tc_qualified_default)?;
-        let tc_supported =
-            if tc_enabled && is_cascade_tc_geom([geom.heads_q, geom.heads_kv, geom.head_dim]) {
+        let tc_supported = if tc_enabled
+            && block_tokens == KV8_BT_BLOCK_TOKENS
+            && is_cascade_tc_geom([geom.heads_q, geom.heads_kv, geom.head_dim])
+        {
                 if geom.head_dim == 256 {
                     ctx.attn_prefill_q8_d256_fa2_paged_supported()
                         .unwrap_or(false)
@@ -862,6 +942,7 @@ mod cuda {
         ns: RefCell<ScopedCausalNamespace>,
         geom: CowKvGeometry,
         family: &'static str,
+        block_tokens: usize,
         max_blocks_per_seq: usize,
         dormant_backed: bool,
         window_rows_buf: RefCell<Option<DeviceBuffer>>,
@@ -955,14 +1036,15 @@ mod cuda {
                 dormant_hot_blocks,
             )?;
             let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
-            let bytes_per_block = geom.bytes_per_block();
+            let pool_bt = KV8_BT_BLOCK_TOKENS;
+            let bytes_per_block = geom.bytes_per_block_for(pool_bt);
             let staging_reserved_blocks = if active_host_stage_wanted {
                 ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS.saturating_mul(2)
             } else {
                 0
             };
             let effective_keep_free = keep_free.saturating_add(working_set_reserve);
-            let mut total_blocks = plan_cow_pool_blocks_with_reserved(
+            let mut total_blocks = plan_cow_pool_blocks_with_reserved_for(
                 free,
                 effective_keep_free,
                 delta_per_session,
@@ -970,6 +1052,7 @@ mod cuda {
                 logical_cells,
                 bytes_per_block,
                 staging_reserved_blocks,
+                pool_bt,
             );
             if let Some(hot_b) = dormant_hot_blocks {
                 total_blocks =
@@ -996,6 +1079,7 @@ mod cuda {
                 total_blocks,
                 staging_reserved_blocks,
                 dormant_backed,
+                pool_bt,
                 vmm_ledger,
                 vmm_switch_cfg,
             )?;
@@ -1013,6 +1097,7 @@ mod cuda {
             let vram_bytes = gpu_pool.total_vram_bytes() as u64;
             let decision =
                 gpu_cow_plan_decision(cc, env_set.then_some(true), false, Some(vram_bytes));
+            let block_tokens = gpu_pool.block_tokens();
             eprintln!(
                 "{family} cuda: {} = {} (layers={}, usable_blocks={}/{}, max_blocks={}, backing={}, block_tokens={}, slab={:.1} MiB, tx={})",
                 decision.name,
@@ -1022,15 +1107,15 @@ mod cuda {
                 gpu_pool.total_blocks(),
                 gpu_pool.max_blocks(),
                 gpu_pool.backing_mode().label(),
-                KV8_BT_BLOCK_TOKENS,
+                block_tokens,
                 vram_bytes as f64 / (1024.0 * 1024.0),
                 geom.kv_transform.tag(),
             );
             let max_blocks_per_seq = if dormant_backed {
-                logical_cells.div_ceil(KV8_BT_BLOCK_TOKENS).max(1)
+                logical_cells.div_ceil(block_tokens).max(1)
             } else {
                 logical_cells
-                    .div_ceil(KV8_BT_BLOCK_TOKENS)
+                    .div_ceil(block_tokens)
                     .min(gpu_pool.max_blocks().saturating_sub(1))
                     .max(1)
             };
@@ -1043,7 +1128,7 @@ mod cuda {
                     global_layers: geom.attend_slots,
                     kv_heads: geom.heads_kv,
                     head_dim: geom.head_dim,
-                    block_tokens: KV8_BT_BLOCK_TOKENS,
+                    block_tokens,
                     attn_split: true,
                     attn_splits: 0,
                     wide_prefill: false,
@@ -1055,7 +1140,7 @@ mod cuda {
                 },
                 None,
             );
-            let cascade = resolve_cascade_config(ctx, family, geom)?;
+            let cascade = resolve_cascade_config(ctx, family, geom, block_tokens)?;
             let pool = Rc::new(RefCell::new(gpu_pool));
             let active_host_stage =
                 open_active_host_stage(ctx, family, &pool, active_host_stage_wanted)?;
@@ -1092,6 +1177,7 @@ mod cuda {
                 ns: RefCell::new(ns),
                 geom,
                 family,
+                block_tokens,
                 max_blocks_per_seq,
                 dormant_backed,
                 window_rows_buf: RefCell::new(None),
@@ -1237,16 +1323,20 @@ mod cuda {
             self.ns.borrow().digest()
         }
 
+        pub(crate) fn block_tokens(&self) -> usize {
+            self.block_tokens
+        }
+
         /// Maximum logical cells reachable through elastic VMM growth (or current usable cells
         /// for conventional fixed slabs; full logical ceiling when tiered with dormant recall).
         pub(crate) fn max_usable_cells(&self) -> usize {
             if self.dormant_backed {
-                return self.max_blocks_per_seq.saturating_mul(KV8_BT_BLOCK_TOKENS);
+                return self.max_blocks_per_seq.saturating_mul(self.block_tokens);
             }
             let p = self.pool.borrow();
             p.max_blocks()
                 .saturating_sub(1)
-                .saturating_mul(KV8_BT_BLOCK_TOKENS)
+                .saturating_mul(self.block_tokens)
         }
 
         pub(crate) fn is_vmm(&self) -> bool {
@@ -1416,7 +1506,7 @@ mod cuda {
                     global_layers: self.geom.attend_slots,
                     kv_heads: self.geom.heads_kv,
                     head_dim: self.geom.head_dim,
-                    block_tokens: KV8_BT_BLOCK_TOKENS,
+                    block_tokens: self.block_tokens,
                     attn_split: true,
                     attn_splits: row_splits,
                     wide_prefill: false,
@@ -1536,14 +1626,16 @@ mod cuda {
             shared_prefix_tokens: usize,
             n: usize,
         ) -> bool {
+            let bt = self.block_tokens;
             self.cascade_tc_enabled
                 && self.cascade_tc_supported
+                && bt == KV8_BT_BLOCK_TOKENS
                 && self.cascade_tc_sm_count > 0
                 && layout == Kv8BtSlabLayout::HeadMajor
                 && is_cascade_tc_geom([hq, hkv, hd])
-                && shared_prefix_tokens >= KV8_BT_BLOCK_TOKENS
-                && shared_prefix_tokens.is_multiple_of(KV8_BT_BLOCK_TOKENS)
-                && (shared_prefix_tokens / KV8_BT_BLOCK_TOKENS) < total_blocks
+                && shared_prefix_tokens >= bt
+                && shared_prefix_tokens.is_multiple_of(bt)
+                && (shared_prefix_tokens / bt) < total_blocks
                 && n <= shared_prefix_tokens
         }
 
@@ -1627,7 +1719,8 @@ mod cuda {
                 .iter()
                 .map(|&(p, pos)| (p.handle.host_blocks(), pos))
                 .collect();
-            common_shared_prefix_blocks_from_tables(&tables).saturating_mul(KV8_BT_BLOCK_TOKENS)
+            common_shared_prefix_blocks_from_tables_for(&tables, self.block_tokens)
+                .saturating_mul(self.block_tokens)
         }
 
         pub(crate) fn record_cascade_dispatch(&self, n: usize, shared_prefix_tokens: usize) {
@@ -1707,7 +1800,7 @@ mod cuda {
             CowBlockAccounting {
                 total_blocks: st.total_blocks,
                 usable_blocks: st.usable_blocks,
-                logical_committed_blocks: logical_tokens_total.div_ceil(KV8_BT_BLOCK_TOKENS),
+                logical_committed_blocks: logical_tokens_total.div_ceil(self.block_tokens),
                 physical_in_use_blocks: st.in_use_blocks,
                 reserved_private_blocks: 0,
                 cow_transient_peak_blocks: 1,
@@ -1754,6 +1847,7 @@ mod cuda {
                 ns: RefCell::new(ns),
                 geom,
                 family: "qwen36-test",
+                block_tokens: KV8_BT_BLOCK_TOKENS,
                 max_blocks_per_seq,
                 dormant_backed: false,
                 window_rows_buf: RefCell::new(None),
@@ -1959,8 +2053,9 @@ mod cuda {
                 && d.is_cow_backed()
                 && end_pos > start_pos
             {
-                let first_blk = start_pos / KV8_BT_BLOCK_TOKENS;
-                let last_blk = (end_pos - 1) / KV8_BT_BLOCK_TOKENS;
+                let bt = pool.block_tokens();
+                let first_blk = start_pos / bt;
+                let last_blk = (end_pos - 1) / bt;
                 let mut need_blocks = 0usize;
                 let hb = self.handle.host_blocks();
                 for b in first_blk..=last_blk {
@@ -2031,13 +2126,12 @@ mod cuda {
         }
 
         pub(crate) fn publish_full_blocks(&self, tokens: &[u32]) -> Result<usize, EngError> {
+            let mut pool = self.pool.borrow_mut();
             let usable_len = tokens.len().min(self.handle.token_len());
-            if usable_len < KV8_BT_BLOCK_TOKENS {
+            if usable_len < pool.block_tokens() {
                 return Ok(0);
             }
-            self.pool
-                .borrow_mut()
-                .publish_full_blocks(&self.handle, &tokens[..usable_len])
+            pool.publish_full_blocks(&self.handle, &tokens[..usable_len])
         }
 
         /// Exports DeltaNet recurrent+conv state from `state` plus `0..fed` KV8 planes directly
@@ -2056,6 +2150,13 @@ mod cuda {
             cancel: &std::sync::atomic::AtomicBool,
         ) -> Result<bool, EngError> {
             let mut pool = self.pool.borrow_mut();
+            if pool.block_tokens() != crate::family::session_park::BLOCK_TOKENS {
+                return Err(EngError::BadRequest(format!(
+                    "save_park_anchor requires block_tokens={} (got {})",
+                    crate::family::session_park::BLOCK_TOKENS,
+                    pool.block_tokens()
+                )));
+            }
             park.save_loop_step_cow_anchor_with_cold(
                 ctx,
                 stream,
@@ -2089,6 +2190,13 @@ mod cuda {
             limit: usize,
         ) -> Result<usize, EngError> {
             let mut pool = self.pool.borrow_mut();
+            if pool.block_tokens() != crate::family::session_park::BLOCK_TOKENS {
+                return Err(EngError::BadRequest(format!(
+                    "restore_park_anchor requires block_tokens={} (got {})",
+                    crate::family::session_park::BLOCK_TOKENS,
+                    pool.block_tokens()
+                )));
+            }
             let cow_dormant = dormant.filter(|d| d.is_cow_backed());
             park.restore_loop_step_cow_anchor_with_cold(
                 ctx,
@@ -2255,7 +2363,8 @@ mod cuda {
                     snap.buffer().len()
                 )));
             }
-            let full_fed = (fed / KV8_BT_BLOCK_TOKENS) * KV8_BT_BLOCK_TOKENS;
+            let pool_bt = self.pool.borrow().block_tokens();
+            let full_fed = (fed / pool_bt) * pool_bt;
             if gpu_matched < full_fed
                 && let Some(tokens) = prompt_tokens
                 && tokens.len() >= fed
@@ -2310,10 +2419,15 @@ mod cuda {
             )?;
             let at = state.import_cuda_fixed_from(stream, snap.buffer())?;
             if fed > 0 {
-                let (num_layers, n_kv_head, head_dim) = {
+                let (num_layers, n_kv_head, head_dim, pool_bt) = {
                     let pool = self.pool.borrow();
                     let shape = pool.shape();
-                    (pool.num_layers(), shape.n_kv_head, shape.head_dim)
+                    (
+                        pool.num_layers(),
+                        shape.n_kv_head,
+                        shape.head_dim,
+                        pool.block_tokens(),
+                    )
                 };
                 let layer_bytes = staged_layer_snapshot_bytes(fed, n_kv_head, head_dim)?;
                 let layers_bytes = num_layers.checked_mul(layer_bytes).ok_or_else(|| {
@@ -2327,8 +2441,8 @@ mod cuda {
                         snap.buffer().len()
                     )));
                 }
-                let skip_blocks = gpu_matched / KV8_BT_BLOCK_TOKENS;
-                let need_blocks = fed.div_ceil(KV8_BT_BLOCK_TOKENS);
+                let skip_blocks = gpu_matched / pool_bt;
+                let need_blocks = fed.div_ceil(pool_bt);
                 let cancel = std::sync::atomic::AtomicBool::new(false);
                 let mut wave_start = skip_blocks;
                 while wave_start < need_blocks {
@@ -2343,20 +2457,20 @@ mod cuda {
                         }
                         blocks[wave_start..wave_end].to_vec()
                     };
-                    let wave_valid_tokens = (wave_end * KV8_BT_BLOCK_TOKENS).min(fed)
-                        - wave_start * KV8_BT_BLOCK_TOKENS;
+                    let wave_valid_tokens = (wave_end * pool_bt).min(fed) - wave_start * pool_bt;
                     let mut payloads: Vec<Vec<Vec<u8>>> = Vec::with_capacity(num_layers);
                     for layer_idx in 0..num_layers {
                         let layer_off = at + layer_idx * layer_bytes;
                         let layer_slice = &snap.buffer()[layer_off..layer_off + layer_bytes];
                         let mut blocks = Vec::with_capacity(wave_end - wave_start);
                         for b in wave_start..wave_end {
-                            blocks.push(pack_staged_layer_block_payload(
+                            blocks.push(pack_staged_layer_block_payload_for(
                                 layer_slice,
                                 fed,
                                 b,
                                 n_kv_head,
                                 head_dim,
+                                pool_bt,
                             )?);
                         }
                         payloads.push(blocks);
@@ -2409,7 +2523,7 @@ mod cuda {
                                             slab,
                                             src_block: src_phys,
                                             dst_block: dst_phys,
-                                            valid_tokens: KV8_BT_BLOCK_TOKENS,
+                                            valid_tokens: pool_bt,
                                         },
                                     )
                                 });
@@ -2430,7 +2544,8 @@ mod cuda {
                 }
             }
             GpuKvBlockPool::upload_dirty_tables_batched(stream, &mut [(&mut self.handle, 0)])?;
-            let full_fed = (fed / KV8_BT_BLOCK_TOKENS) * KV8_BT_BLOCK_TOKENS;
+            let pool_bt = self.pool.borrow().block_tokens();
+            let full_fed = (fed / pool_bt) * pool_bt;
             if gpu_matched < full_fed
                 && let Some(tokens) = prompt_tokens
                 && tokens.len() >= fed
@@ -2687,10 +2802,11 @@ mod cuda {
                 Some(PagedTcFallbackReason::ExactMode)
             } else if slab.shape.layout != Kv8BtSlabLayout::HeadMajor {
                 Some(PagedTcFallbackReason::UnsupportedSlabLayout)
-            } else if !((hd == 128 || hd == 256)
-                && crate::kernels::cuda::resident::kv8_block_table::kv8_bt_supports_attn_geom(
-                    hq, hkv, hd,
-                ))
+            } else if slab.shape.block_tokens != KV8_BT_BLOCK_TOKENS
+                || !((hd == 128 || hd == 256)
+                    && crate::kernels::cuda::resident::kv8_block_table::kv8_bt_supports_attn_geom(
+                        hq, hkv, hd,
+                    ))
             {
                 Some(PagedTcFallbackReason::UnsupportedGeom)
             } else if hd == 128
@@ -2725,7 +2841,7 @@ mod cuda {
                     }
                     Some((plan, part_bytes)) => {
                         let views = kv8_slab_views(slab)?;
-                        let cells = slab.shape.total_blocks * KV8_BT_BLOCK_TOKENS;
+                        let cells = slab.shape.total_blocks * slab.shape.block_tokens;
                         io.ctx.attn_prefill_paged(
                             io.stream,
                             AttnPrefillCall {
@@ -2969,9 +3085,11 @@ mod cuda {
                 out: attended,
             };
             if row_splits >= 2
-                && cow_pool
-                    .cascade_policy()
-                    .should_dispatch(n, cascade_shared_prefix)
+                && cow_pool.cascade_policy().should_dispatch_for(
+                    n,
+                    cascade_shared_prefix,
+                    cow_pool.block_tokens(),
+                )
             {
                 if let (Some(prefix_bt), Some(pre_buf)) =
                     (cascade_prefix_bt, pre_buf_guard.as_ref())
@@ -3002,7 +3120,7 @@ mod cuda {
                                     n_head: hq,
                                     n_kv_head: hkv,
                                     head_dim: hd,
-                                    cache_rows: slab.shape.total_blocks * KV8_BT_BLOCK_TOKENS,
+                                    cache_rows: slab.shape.total_blocks * slab.shape.block_tokens,
                                     ld: 0,
                                 },
                                 span: CpfAttnSpan::FULL,
@@ -3296,7 +3414,7 @@ mod cuda {
                         "step cow snapshot import with dormant recall requires prompt_tokens covering fed".into(),
                     ));
                 }
-                let need_blocks = snap.fed().div_ceil(KV8_BT_BLOCK_TOKENS);
+                let need_blocks = snap.fed().div_ceil(pool.block_tokens());
                 let max_usable = pool.pool_rc().borrow().max_blocks().saturating_sub(1);
                 if need_blocks > max_usable {
                     return Err(EngError::ContextLimit(format!(
@@ -3326,7 +3444,7 @@ mod cuda {
                 let st = pool.pool_rc().borrow().stats();
                 let acct = pool.accounting(
                     st.in_use_blocks
-                        .saturating_mul(KV8_BT_BLOCK_TOKENS)
+                        .saturating_mul(pool.block_tokens())
                         .saturating_add(gpu_matched),
                 );
                 let _ = acct.can_admit_cow_mutation(0);
@@ -3396,7 +3514,7 @@ mod cuda {
             .filter(|d| d.is_cow_backed())
             .and_then(StepDormantExecutor::hot_pool_blocks)
             .map_or(usable, |hot| hot.min(usable));
-        Some((avail, target, KV8_BT_BLOCK_TOKENS))
+        Some((avail, target, pool.block_tokens()))
     }
 
     /// Enforces the dormant high-to-low watermark on an optional `StepCowPart`, returning
@@ -3654,9 +3772,9 @@ mod cuda {
         if let Some(cow) = cow
             && dormant.is_cow_backed()
             && kept_rows > 0
-            && !kept_rows.is_multiple_of(KV8_BT_BLOCK_TOKENS)
+            && !kept_rows.is_multiple_of(cow.pool.borrow().block_tokens())
         {
-            let tail_blk = kept_rows / KV8_BT_BLOCK_TOKENS;
+            let tail_blk = kept_rows / cow.pool.borrow().block_tokens();
             if tail_blk < cow.handle.host_blocks().len() && !cow.handle.is_block_hot(tail_blk) {
                 let mut pool = cow.pool.borrow_mut();
                 if pool.available_blocks() == 0 {
@@ -3734,10 +3852,11 @@ mod cuda {
         let st = pool.pool_rc().borrow().stats();
         let newly_pinned_blocks = st.shared_blocks_pinned_total.saturating_sub(pinned_before);
         if newly_pinned_blocks > 0 {
-            let gpu_matched = (newly_pinned_blocks as usize).saturating_mul(KV8_BT_BLOCK_TOKENS);
+            let pool_bt = pool.block_tokens();
+            let gpu_matched = (newly_pinned_blocks as usize).saturating_mul(pool_bt);
             let acct = pool.accounting(
                 st.in_use_blocks
-                    .saturating_mul(KV8_BT_BLOCK_TOKENS)
+                    .saturating_mul(pool_bt)
                     .saturating_add(gpu_matched),
             );
             let _ = acct.can_admit_cow_mutation(0);
@@ -4591,6 +4710,53 @@ pub(crate) use cuda::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variable_block_tokens_helpers_scale_without_fixed_128_assumptions() {
+        let geom = CowKvGeometry {
+            attend_slots: 2,
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 128,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        for &bt in &[16usize, 32, 64, 128, 256] {
+            assert!(CascadeAttnPolicy::ExplicitOptIn.should_dispatch_for(2, bt, bt));
+            assert!(!CascadeAttnPolicy::ExplicitOptIn.should_dispatch_for(2, bt - 1, bt));
+            let bpb = geom.bytes_per_block_for(bt);
+            assert_eq!(
+                bpb,
+                geom.block_repr_desc_for(bt)
+                    .unwrap()
+                    .numerical_bytes_per_block()
+                    .unwrap()
+            );
+            assert_eq!(
+                common_shared_prefix_blocks_from_tables_for(
+                    &[(&[1, 2, 3][..], 2 * bt + 1), (&[1, 2, 9][..], 2 * bt + 1)],
+                    bt,
+                ),
+                2
+            );
+            let planned =
+                plan_cow_pool_blocks_with_reserved_for(u64::MAX, 0, 0, 2, 2 * bt + 1, bpb, 0, bt);
+            assert_eq!(planned, 7);
+            let fed = bt + 3;
+            let layer_bytes = staged_layer_snapshot_bytes(fed, 2, 128).unwrap();
+            let snap = vec![7u8; layer_bytes];
+            let packed = pack_staged_layer_block_payload_for(&snap, fed, 1, 2, 128, bt).unwrap();
+            assert_eq!(packed.len(), bpb / geom.attend_slots);
+        }
+        assert_eq!(
+            common_shared_prefix_blocks_from_tables_for(&[(&[1, 2], 64), (&[1, 2], 64)], 0),
+            0
+        );
+        assert_eq!(
+            plan_cow_pool_blocks_with_reserved_for(1024, 0, 0, 1, 128, 16, 0, 0),
+            0
+        );
+    }
 
     #[test]
     fn active_host_kv_stage_switch_is_default_off_and_strict() {

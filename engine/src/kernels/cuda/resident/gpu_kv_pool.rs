@@ -31,8 +31,8 @@ use crate::family::mem::resource_ledger::{
 };
 use crate::family::session_park::PingPongStaging;
 use crate::kernels::cuda::resident::kv8_block_table::{
-    KV8_BT_BLOCK_TOKENS, KV8_BT_MAX_BLOCKS, Kv8BtCopyBlockCall, Kv8BtSlab, Kv8BtSlabLayout,
-    Kv8BtSlabShape,
+    KV8_BT_BLOCK_TOKENS, Kv8BtCopyBlockCall, Kv8BtSlab, Kv8BtSlabLayout, Kv8BtSlabShape,
+    kv8_bt_max_blocks_for, kv8_bt_valid_block_tokens,
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream};
 use crate::kernels::vmm_core::{
@@ -190,28 +190,34 @@ impl VmmSlabPlan {
         initial_blocks: usize,
         max_blocks: usize,
         chunk_bytes: usize,
+        block_tokens: usize,
     ) -> Result<(Self, Kv8BtSlabShape), EngError> {
         if !mode.is_vmm() {
             return Err(EngError::BadRequest(
                 "gpu_kv_pool: VmmSlabPlan requires a VMM backing mode".into(),
             ));
         }
+        if !kv8_bt_valid_block_tokens(block_tokens) {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: unsupported block_tokens {block_tokens}"
+            )));
+        }
         if chunk_bytes == 0 || n_kv_head == 0 || head_dim == 0 || !head_dim.is_multiple_of(32) {
             return Err(EngError::BadRequest(
                 "gpu_kv_pool: invalid VMM slab geometry or granularity".into(),
             ));
         }
-        if !(2..=KV8_BT_MAX_BLOCKS).contains(&max_blocks)
-            || !(2..=max_blocks).contains(&initial_blocks)
+        let max_bt_blocks = kv8_bt_max_blocks_for(block_tokens);
+        if !(2..=max_bt_blocks).contains(&max_blocks) || !(2..=max_blocks).contains(&initial_blocks)
         {
             return Err(EngError::BadRequest(format!(
-                "gpu_kv_pool: invalid VMM block bounds initial={initial_blocks}, max={max_blocks}"
+                "gpu_kv_pool: invalid VMM block bounds initial={initial_blocks}, max={max_blocks} (limit={max_bt_blocks})"
             )));
         }
-        let code_block_per_head = KV8_BT_BLOCK_TOKENS
+        let code_block_per_head = block_tokens
             .checked_mul(head_dim)
             .ok_or_else(|| EngError::BadRequest("gpu_kv_pool: code block byte overflow".into()))?;
-        let scale_block_per_head = KV8_BT_BLOCK_TOKENS
+        let scale_block_per_head = block_tokens
             .checked_mul((head_dim / 32) * 2)
             .ok_or_else(|| EngError::BadRequest("gpu_kv_pool: scale block byte overflow".into()))?;
         match mode {
@@ -242,7 +248,8 @@ impl VmmSlabPlan {
                     code_chunks_per_head: code_va / chunk_bytes,
                     scale_chunks_per_head: scale_va / chunk_bytes,
                 };
-                let shape = Kv8BtSlabShape::block_major(n_kv_head, head_dim, initial_blocks);
+                let shape = Kv8BtSlabShape::block_major(n_kv_head, head_dim, initial_blocks)
+                    .with_block_tokens(block_tokens);
                 Ok((plan, shape))
             }
             GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { scale_vmm } => {
@@ -254,9 +261,9 @@ impl VmmSlabPlan {
                         EngError::BadRequest("gpu_kv_pool: head-major code VA overflow".into())
                     })?;
                 let code_stride_blocks = code_head_va / code_block_per_head;
-                if code_stride_blocks > KV8_BT_MAX_BLOCKS {
+                if code_stride_blocks > max_bt_blocks {
                     return Err(EngError::BadRequest(format!(
-                        "gpu_kv_pool: head-major code stride {code_stride_blocks} exceeds KV8_BT_MAX_BLOCKS"
+                        "gpu_kv_pool: head-major code stride {code_stride_blocks} exceeds max blocks {max_bt_blocks}"
                     )));
                 }
                 let (scale_head_va, scale_stride_blocks) = if scale_vmm {
@@ -268,9 +275,9 @@ impl VmmSlabPlan {
                             EngError::BadRequest("gpu_kv_pool: head-major scale VA overflow".into())
                         })?;
                     let sb = va / scale_block_per_head;
-                    if sb > KV8_BT_MAX_BLOCKS {
+                    if sb > max_bt_blocks {
                         return Err(EngError::BadRequest(format!(
-                            "gpu_kv_pool: head-major scale stride {sb} exceeds KV8_BT_MAX_BLOCKS"
+                            "gpu_kv_pool: head-major scale stride {sb} exceeds max blocks {max_bt_blocks}"
                         )));
                     }
                     (va, sb)
@@ -301,7 +308,8 @@ impl VmmSlabPlan {
                     initial_blocks,
                     code_stride_blocks,
                     scale_stride_blocks,
-                );
+                )
+                .with_block_tokens(block_tokens);
                 Ok((plan, shape))
             }
         }
@@ -331,18 +339,18 @@ impl VmmSlabPlan {
         if self.mode.scale_vmm() {
             return 0;
         }
-        let scale_block_per_head = KV8_BT_BLOCK_TOKENS * (shape.head_dim / 32) * 2;
+        let scale_block_per_head = shape.block_tokens * (shape.head_dim / 32) * 2;
         shape.n_kv_head * self.max_blocks * scale_block_per_head
     }
 
     fn code_chunks_for_blocks(&self, shape: Kv8BtSlabShape, blocks: usize) -> usize {
         match self.mode {
             GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => {
-                let bytes = blocks * shape.n_kv_head * KV8_BT_BLOCK_TOKENS * shape.head_dim;
+                let bytes = blocks * shape.n_kv_head * shape.block_tokens * shape.head_dim;
                 bytes.div_ceil(self.chunk_bytes)
             }
             GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => {
-                let per_head_bytes = blocks * KV8_BT_BLOCK_TOKENS * shape.head_dim;
+                let per_head_bytes = blocks * shape.block_tokens * shape.head_dim;
                 per_head_bytes.div_ceil(self.chunk_bytes)
             }
             GpuKvSlabBackingMode::Conventional => 0,
@@ -356,11 +364,11 @@ impl VmmSlabPlan {
         let scale_unit = (shape.head_dim / 32) * 2;
         match self.mode {
             GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => {
-                let bytes = blocks * shape.n_kv_head * KV8_BT_BLOCK_TOKENS * scale_unit;
+                let bytes = blocks * shape.n_kv_head * shape.block_tokens * scale_unit;
                 bytes.div_ceil(self.chunk_bytes)
             }
             GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => {
-                let per_head_bytes = blocks * KV8_BT_BLOCK_TOKENS * scale_unit;
+                let per_head_bytes = blocks * shape.block_tokens * scale_unit;
                 per_head_bytes.div_ceil(self.chunk_bytes)
             }
             GpuKvSlabBackingMode::Conventional => 0,
@@ -426,10 +434,10 @@ impl VmmSlabPlan {
         let keep_chunks = self.code_chunks_for_blocks(shape, clamped);
         let block_bytes = match self.mode {
             GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => {
-                shape.n_kv_head * KV8_BT_BLOCK_TOKENS * shape.head_dim
+                shape.n_kv_head * shape.block_tokens * shape.head_dim
             }
             GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => {
-                KV8_BT_BLOCK_TOKENS * shape.head_dim
+                shape.block_tokens * shape.head_dim
             }
             GpuKvSlabBackingMode::Conventional => return shape.total_blocks,
         };
@@ -617,7 +625,7 @@ impl GpuKvLayerSlab {
                 } else {
                     (plan.code_head_va_bytes, shape.head_dim)
                 };
-                let mapped_per_head = shape.total_blocks * KV8_BT_BLOCK_TOKENS * unit;
+                let mapped_per_head = shape.total_blocks * shape.block_tokens * unit;
                 vmm.acquire_strided_lease(
                     shape.n_kv_head,
                     head_stride_bytes,
@@ -774,6 +782,7 @@ pub(crate) struct GpuKvSequenceHandle {
     /// resets and short attaches to patch only `[0..dirty_end]` instead of the full `max_blocks`.
     uploaded_len: usize,
     max_blocks: usize,
+    block_tokens: usize,
     token_len: usize,
     shared_prefix_blocks: usize,
     /// Private physical blocks reserved in `GpuKvBlockPool::reserved_private_blocks` for this
@@ -810,12 +819,16 @@ impl GpuKvSequenceHandle {
         self.max_blocks
     }
 
+    pub(crate) fn block_tokens(&self) -> usize {
+        self.block_tokens
+    }
+
     pub(crate) fn token_len(&self) -> usize {
         self.token_len
     }
 
     pub(crate) fn set_token_len(&mut self, len: usize) -> Result<(), EngError> {
-        if len > self.host_blocks.len().saturating_mul(KV8_BT_BLOCK_TOKENS) {
+        if len > self.host_blocks.len().saturating_mul(self.block_tokens) {
             return Err(EngError::BadRequest(format!(
                 "gpu_kv_pool: token_len {len} exceeds mapped capacity ({} blocks)",
                 self.host_blocks.len()
@@ -1045,12 +1058,38 @@ impl GpuKvBlockPool {
         head_dim: usize,
         total_blocks: usize,
     ) -> Result<Self, EngError> {
+        Self::new_with_block_tokens(
+            ctx,
+            num_layers,
+            n_kv_head,
+            head_dim,
+            total_blocks,
+            KV8_BT_BLOCK_TOKENS,
+        )
+    }
+
+    /// Allocates `num_layers` physical KV8 slabs with `block_tokens` tokens per block
+    /// (`{16, 32, 64, 128, 256}`; block `0` reserved as `NULL_BLOCK`).
+    pub(crate) fn new_with_block_tokens(
+        ctx: &CudaContext,
+        num_layers: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        total_blocks: usize,
+        block_tokens: usize,
+    ) -> Result<Self, EngError> {
         if num_layers == 0 {
             return Err(EngError::BadRequest(
                 "gpu_kv_pool: num_layers must be >= 1".into(),
             ));
         }
-        let shape = Kv8BtSlabShape::conventional(n_kv_head, head_dim, total_blocks);
+        if !kv8_bt_valid_block_tokens(block_tokens) {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: unsupported block_tokens {block_tokens}"
+            )));
+        }
+        let shape = Kv8BtSlabShape::conventional(n_kv_head, head_dim, total_blocks)
+            .with_block_tokens(block_tokens);
         let pool = PagedBlockPool::new(total_blocks)?;
         let mut layers = Vec::with_capacity(num_layers);
         for _ in 0..num_layers {
@@ -1105,22 +1144,59 @@ impl GpuKvBlockPool {
         initial_blocks: usize,
         cfg: GpuKvVmmConfig,
     ) -> Result<Self, EngError> {
+        Self::new_elastic_vmm_with_block_tokens(
+            ctx,
+            hooks,
+            num_layers,
+            n_kv_head,
+            head_dim,
+            initial_blocks,
+            KV8_BT_BLOCK_TOKENS,
+            cfg,
+        )
+    }
+
+    /// Creates an elastic VMM-capable [`GpuKvBlockPool`] with `block_tokens` tokens per block
+    /// (`{16, 32, 64, 128, 256}`), bound to authoritative [`ResourceLedgerVmmHooks`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_elastic_vmm_with_block_tokens(
+        ctx: &CudaContext,
+        hooks: ResourceLedgerVmmHooks,
+        num_layers: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        initial_blocks: usize,
+        block_tokens: usize,
+        cfg: GpuKvVmmConfig,
+    ) -> Result<Self, EngError> {
         if num_layers == 0 {
             return Err(EngError::BadRequest(
                 "gpu_kv_pool: num_layers must be >= 1".into(),
             ));
+        }
+        if !kv8_bt_valid_block_tokens(block_tokens) {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: unsupported block_tokens {block_tokens}"
+            )));
         }
         let caps = ctx.probe_vmm();
         let probe_logical = cfg
             .max_blocks
             .max(initial_blocks)
             .saturating_mul(n_kv_head)
-            .saturating_mul(KV8_BT_BLOCK_TOKENS)
+            .saturating_mul(block_tokens)
             .saturating_mul(head_dim)
             .max(1);
         let decision = decide_vmm_or_conventional(cfg.switch_cfg, &caps, probe_logical, None);
         if !cfg.mode.is_vmm() || !decision.is_vmm() {
-            let mut conv = Self::new(ctx, num_layers, n_kv_head, head_dim, initial_blocks)?;
+            let mut conv = Self::new_with_block_tokens(
+                ctx,
+                num_layers,
+                n_kv_head,
+                head_dim,
+                initial_blocks,
+                block_tokens,
+            )?;
             conv.fallback_decision = Some(decision);
             return Ok(conv);
         }
@@ -1132,6 +1208,7 @@ impl GpuKvBlockPool {
             initial_blocks,
             cfg.max_blocks,
             chunk_bytes,
+            block_tokens,
         )?;
         let pool = PagedBlockPool::new(initial_blocks)?;
 
@@ -1169,7 +1246,7 @@ impl GpuKvBlockPool {
         if !plan.mode.scale_vmm() {
             // Zero-initialize conventional fixed scale sidecars before publication so
             // cross-tenant hygiene matches VMM code planes and full-block tail evacuation
-            // (`valid_tokens = KV8_BT_BLOCK_TOKENS`) never reads uninitialized tail slots.
+            // (`valid_tokens = shape.block_tokens`) never reads uninitialized tail slots.
             let conv_bytes = plan.conventional_scale_bytes_per_plane(shape);
             if conv_bytes > 0 {
                 let zero_stream = ctx.stream()?;
@@ -1882,7 +1959,7 @@ impl GpuKvBlockPool {
                             slab,
                             src_block: src_pb,
                             dst_block: dst_pb,
-                            valid_tokens: KV8_BT_BLOCK_TOKENS,
+                            valid_tokens: self.shape.block_tokens,
                         },
                     )
                 }) {
@@ -2031,7 +2108,7 @@ impl GpuKvBlockPool {
     ) -> Result<(), EngError> {
         // Sanitize reclaimed tail slots in conventional fixed scale sidecars so evicted
         // tenant metadata cannot linger across subsequent elastic regrow.
-        let scale_block_per_head = KV8_BT_BLOCK_TOKENS * (self.shape.head_dim / 32) * 2;
+        let scale_block_per_head = self.shape.block_tokens * (self.shape.head_dim / 32) * 2;
         let tail_blocks = old_blocks - effective_target;
         match self.shape.layout {
             Kv8BtSlabLayout::BlockMajor => {
@@ -2198,13 +2275,14 @@ impl GpuKvBlockPool {
     }
 
     /// Derives the authoritative Contract B [`KvBlockReprDesc`] describing this pool's physical
-    /// representation (`Int8G32`, `KV8_BT_BLOCK_TOKENS`, `HeadMajorFixedVaStride` vs
+    /// representation (`Int8G32`, `block_tokens`, `HeadMajorFixedVaStride` vs
     /// `BlockMajorSlab`), consuming shared layout math rather than duplicating representation
     /// descriptors.
     pub(crate) fn repr_desc(
         &self,
         transform: KvTransformMeta,
     ) -> Result<KvBlockReprDesc, EngError> {
+        let bt = self.shape.block_tokens;
         let pair = KvPlanePair::uniform(
             KvFormat::Int8 {
                 group: 32,
@@ -2220,17 +2298,12 @@ impl GpuKvBlockPool {
                 EngError::BadRequest("gpu_kv_pool: head_dim exceeds u64".to_owned())
             })?,
         };
-        let desc = KvBlockReprDesc::derive(pair, row, self.layers.len(), KV8_BT_BLOCK_TOKENS, 1)?;
+        let desc = KvBlockReprDesc::derive(pair, row, self.layers.len(), bt, 1)?;
         let addressing = match self.shape.layout {
             Kv8BtSlabLayout::HeadMajor => KvAddressingLayout::HeadMajorFixedVaStride {
-                virtual_stride_rows: self
-                    .shape
-                    .code_stride_blocks
-                    .saturating_mul(KV8_BT_BLOCK_TOKENS),
+                virtual_stride_rows: self.shape.code_stride_blocks.saturating_mul(bt),
             },
-            Kv8BtSlabLayout::BlockMajor => KvAddressingLayout::BlockMajorSlab {
-                block_tokens: KV8_BT_BLOCK_TOKENS,
-            },
+            Kv8BtSlabLayout::BlockMajor => KvAddressingLayout::BlockMajorSlab { block_tokens: bt },
         };
         desc.with_addressing(addressing)
     }
@@ -2239,21 +2312,12 @@ impl GpuKvBlockPool {
     /// capacity, physical backing capacity, addressing stride, kernel-visible mapped rows, and
     /// live occupied tokens.
     pub(crate) fn capacity_bounds(&self, live_tokens: usize) -> KvCapacityBounds {
-        let logical_capacity_tokens = self
-            .max_blocks()
-            .saturating_sub(1)
-            .saturating_mul(KV8_BT_BLOCK_TOKENS);
-        let mapped_rows = self
-            .shape
-            .total_blocks
-            .saturating_sub(1)
-            .saturating_mul(KV8_BT_BLOCK_TOKENS);
+        let bt = self.shape.block_tokens;
+        let logical_capacity_tokens = self.max_blocks().saturating_sub(1).saturating_mul(bt);
+        let mapped_rows = self.shape.total_blocks.saturating_sub(1).saturating_mul(bt);
         let address_stride_rows = match self.shape.layout {
-            Kv8BtSlabLayout::HeadMajor => self
-                .shape
-                .code_stride_blocks
-                .saturating_mul(KV8_BT_BLOCK_TOKENS),
-            Kv8BtSlabLayout::BlockMajor => KV8_BT_BLOCK_TOKENS,
+            Kv8BtSlabLayout::HeadMajor => self.shape.code_stride_blocks.saturating_mul(bt),
+            Kv8BtSlabLayout::BlockMajor => bt,
         };
         KvCapacityBounds {
             logical_capacity_tokens,
@@ -2355,7 +2419,7 @@ impl GpuKvBlockPool {
     pub(crate) fn bytes_per_block(&self) -> usize {
         let per_pos =
             self.shape.n_kv_head * 2 * (self.shape.head_dim + (self.shape.head_dim / 32) * 2);
-        per_pos * KV8_BT_BLOCK_TOKENS * self.layers.len()
+        per_pos * self.shape.block_tokens * self.layers.len()
     }
 
     pub(crate) fn stats(&self) -> GpuKvPoolStats {
@@ -2440,7 +2504,7 @@ impl GpuKvBlockPool {
         crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
             fixed_bytes_per_part,
             bytes_per_block: self.bytes_per_block() as u64,
-            block_tokens: KV8_BT_BLOCK_TOKENS,
+            block_tokens: self.shape.block_tokens,
             slab_backed_bytes: self.total_vram_bytes() as u64,
             usable_blocks: self.pool.usable_blocks(),
             in_use_blocks: self.pool.in_use_blocks(),
@@ -2511,6 +2575,10 @@ impl GpuKvBlockPool {
 
     pub(crate) fn total_vram_bytes(&self) -> usize {
         self.layers.iter().map(GpuKvLayerSlab::vram_bytes).sum()
+    }
+
+    pub(crate) fn block_tokens(&self) -> usize {
+        self.shape.block_tokens
     }
 
     pub(crate) fn total_blocks(&self) -> usize {
@@ -2607,6 +2675,7 @@ impl GpuKvBlockPool {
             host_table_bytes: vec![0u8; max_blocks * 4],
             uploaded_len: 0,
             max_blocks,
+            block_tokens: self.shape.block_tokens,
             token_len: 0,
             shared_prefix_blocks: 0,
             reserved_private_blocks: 0,
@@ -2682,7 +2751,8 @@ impl GpuKvBlockPool {
             seq.upload_table(stream)?;
             return Ok(0);
         }
-        let needed_blocks = total_fed.div_ceil(KV8_BT_BLOCK_TOKENS);
+        let bt = self.shape.block_tokens;
+        let needed_blocks = total_fed.div_ceil(bt);
         if needed_blocks > seq.max_blocks {
             return Err(EngError::MemoryPlan(format!(
                 "gpu_kv_pool: attach total_fed {total_fed} needs {needed_blocks} blocks > max_blocks {}",
@@ -2691,7 +2761,7 @@ impl GpuKvBlockPool {
         }
         let max_probe_len = (total_fed + 1).min(prefix_probe.len());
         let probe = &prefix_probe[..max_probe_len];
-        let mut shared_blocks = if probe.len() > KV8_BT_BLOCK_TOKENS {
+        let mut shared_blocks = if probe.len() > bt {
             if let Some(cache) = self.caches.get_mut(&seq.namespace) {
                 cache
                     .match_prefix_in(&mut self.pool, &seq.namespace, probe, 1)?
@@ -2702,7 +2772,7 @@ impl GpuKvBlockPool {
         } else {
             Vec::new()
         };
-        let max_full = total_fed / KV8_BT_BLOCK_TOKENS;
+        let max_full = total_fed / bt;
         if shared_blocks.len() > max_full {
             let extra = shared_blocks.split_off(max_full);
             let _ = self.pool.release_all(&extra);
@@ -2749,7 +2819,7 @@ impl GpuKvBlockPool {
         } else {
             self.attach_misses = self.attach_misses.saturating_add(1);
         }
-        Ok(shared_count * KV8_BT_BLOCK_TOKENS)
+        Ok(shared_count * bt)
     }
 
     /// Ensures every logical block covering `[start_pos, end_pos)` is mapped in `seq` and
@@ -2771,7 +2841,7 @@ impl GpuKvBlockPool {
             return Ok(());
         }
         let last_pos = end_pos - 1;
-        let need_blocks = last_pos / KV8_BT_BLOCK_TOKENS + 1;
+        let need_blocks = last_pos / self.shape.block_tokens + 1;
         if need_blocks > seq.max_blocks {
             return Err(EngError::MemoryPlan(format!(
                 "gpu_kv_pool: position {last_pos} exceeds sequence max_blocks {}",
@@ -2856,16 +2926,13 @@ impl GpuKvBlockPool {
         last_pos: usize,
     ) -> Result<Vec<CowTarget>, EngError> {
         let old_len = seq.host_blocks.len();
-        let first_block = start_pos / KV8_BT_BLOCK_TOKENS;
-        let last_block = last_pos / KV8_BT_BLOCK_TOKENS;
+        let bt = self.shape.block_tokens;
+        let first_block = start_pos / bt;
+        let last_block = last_pos / bt;
         let mut cow_targets = Vec::new();
         for b in first_block..old_len.min(last_block + 1) {
             let old_phys = seq.host_blocks[b];
-            let preserve_tokens = if b == first_block {
-                start_pos % KV8_BT_BLOCK_TOKENS
-            } else {
-                0
-            };
+            let preserve_tokens = if b == first_block { start_pos % bt } else { 0 };
             if old_phys == NULL_BLOCK {
                 if preserve_tokens > 0 {
                     return Err(EngError::BadRequest(format!(
@@ -2979,7 +3046,7 @@ impl GpuKvBlockPool {
                 seq.shared_prefix_blocks = target.logical_block;
             }
         }
-        let per_pos_all_layers = self.bytes_per_block() / KV8_BT_BLOCK_TOKENS;
+        let per_pos_all_layers = self.bytes_per_block() / self.shape.block_tokens;
         self.cow_copies_total = self
             .cow_copies_total
             .saturating_add(copy_stats.copied_blocks);
@@ -3020,7 +3087,8 @@ impl GpuKvBlockPool {
         if fed == 0 {
             return Ok(0);
         }
-        let need_blocks = fed.div_ceil(KV8_BT_BLOCK_TOKENS);
+        let bt = self.shape.block_tokens;
+        let need_blocks = fed.div_ceil(bt);
         if seq.host_blocks.len() < need_blocks {
             return Err(EngError::BadRequest(format!(
                 "gpu_kv_pool: snapshot fed {fed} exceeds mapped blocks {}",
@@ -3060,8 +3128,7 @@ impl GpuKvBlockPool {
                 while b < need_blocks {
                     let p0 = active[b] as usize;
                     let src_off = self.shape.plane_block_byte_offset(is_scale, kv_head, p0);
-                    let mut run_bytes =
-                        (fed - b * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS) * unit;
+                    let mut run_bytes = (fed - b * bt).min(bt) * unit;
                     let mut run_end = b + 1;
                     // Coalesce consecutive physical blocks whose plane offsets form a single
                     // contiguous VRAM span (e.g., HeadMajor sequential runs).
@@ -3071,8 +3138,7 @@ impl GpuKvBlockPool {
                         if src_off.checked_add(run_bytes) != Some(next_off) {
                             break;
                         }
-                        let blk_len =
-                            (fed - run_end * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS);
+                        let blk_len = (fed - run_end * bt).min(bt);
                         run_bytes += blk_len * unit;
                         run_end += 1;
                     }
@@ -3123,7 +3189,8 @@ impl GpuKvBlockPool {
         if fed == 0 {
             return Ok(0);
         }
-        let need_blocks = fed.div_ceil(KV8_BT_BLOCK_TOKENS);
+        let bt = self.shape.block_tokens;
+        let need_blocks = fed.div_ceil(bt);
         if seq.host_blocks.len() < need_blocks {
             return Err(EngError::BadRequest(format!(
                 "gpu_kv_pool: snapshot fed {fed} exceeds mapped blocks {}",
@@ -3158,11 +3225,11 @@ impl GpuKvBlockPool {
         let mut at = 0usize;
         let mut plane_base_off = 0usize;
         for (buf, is_scale, unit) in slab.plane_buffers_with_kind() {
-            let head_block_bytes = KV8_BT_BLOCK_TOKENS * unit;
+            let head_block_bytes = bt * unit;
             for kv_head in 0..self.shape.n_kv_head {
                 let head_off = plane_base_off + kv_head * head_block_bytes;
                 for (b, &phys) in seq.host_blocks.iter().take(need_blocks).enumerate() {
-                    let len = (fed - b * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS);
+                    let len = (fed - b * bt).min(bt);
                     let bytes = len * unit;
                     if phys != NULL_BLOCK {
                         let src_off =
@@ -3191,7 +3258,8 @@ impl GpuKvBlockPool {
         fed: usize,
         cold_range: std::ops::Range<usize>,
     ) -> Result<(), EngError> {
-        let need_blocks = fed.div_ceil(KV8_BT_BLOCK_TOKENS);
+        let bt = self.shape.block_tokens;
+        let need_blocks = fed.div_ceil(bt);
         if need_blocks > seq.max_blocks {
             return Err(EngError::ContextLimit(format!(
                 "gpu_kv_pool: tiered restore needs {need_blocks} blocks > max_blocks {}",
@@ -3248,19 +3316,20 @@ impl GpuKvBlockPool {
         if fed == 0 {
             return Ok(0);
         }
-        if !skip_tokens.is_multiple_of(KV8_BT_BLOCK_TOKENS) || skip_tokens > fed {
+        let bt = self.shape.block_tokens;
+        if !skip_tokens.is_multiple_of(bt) || skip_tokens > fed {
             return Err(EngError::BadRequest(format!(
                 "gpu_kv_pool: invalid skip_tokens {skip_tokens} for fed {fed}"
             )));
         }
-        let need_blocks = fed.div_ceil(KV8_BT_BLOCK_TOKENS);
+        let need_blocks = fed.div_ceil(bt);
         if seq.host_blocks.len() < need_blocks {
             return Err(EngError::BadRequest(format!(
                 "gpu_kv_pool: restore fed {fed} exceeds mapped blocks {}",
                 seq.host_blocks.len()
             )));
         }
-        let skip_blocks = skip_tokens / KV8_BT_BLOCK_TOKENS;
+        let skip_blocks = skip_tokens / bt;
         let active = &seq.host_blocks[..need_blocks];
         if active[skip_blocks..].contains(&NULL_BLOCK) {
             return Err(EngError::BadRequest(
@@ -3302,8 +3371,7 @@ impl GpuKvBlockPool {
                 while b < need_blocks {
                     let p0 = active[b] as usize;
                     let dst_off = self.shape.plane_block_byte_offset(is_scale, kv_head, p0);
-                    let mut run_bytes =
-                        (fed - b * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS) * unit;
+                    let mut run_bytes = (fed - b * bt).min(bt) * unit;
                     let mut run_end = b + 1;
                     while run_end < need_blocks {
                         let pn = active[run_end] as usize;
@@ -3311,8 +3379,7 @@ impl GpuKvBlockPool {
                         if dst_off.checked_add(run_bytes) != Some(next_off) {
                             break;
                         }
-                        let blk_len =
-                            (fed - run_end * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS);
+                        let blk_len = (fed - run_end * bt).min(bt);
                         run_bytes += blk_len * unit;
                         run_end += 1;
                     }
@@ -3403,7 +3470,7 @@ impl GpuKvBlockPool {
                 "gpu_kv_pool: prompt_tokens must be non-empty".into(),
             ));
         }
-        let needed_blocks = prompt_tokens.len().div_ceil(KV8_BT_BLOCK_TOKENS);
+        let needed_blocks = prompt_tokens.len().div_ceil(self.shape.block_tokens);
         if max_blocks < needed_blocks {
             return Err(EngError::BadRequest(format!(
                 "gpu_kv_pool: max_blocks {max_blocks} < needed {needed_blocks}"
@@ -3443,6 +3510,7 @@ impl GpuKvBlockPool {
             host_table_bytes: vec![0u8; max_blocks * 4],
             uploaded_len: 0,
             max_blocks,
+            block_tokens: self.shape.block_tokens,
             token_len: prefix_match.matched_tokens,
             shared_prefix_blocks: shared_count,
             reserved_private_blocks: 0,
@@ -3464,7 +3532,7 @@ impl GpuKvBlockPool {
         seq: &mut GpuKvSequenceHandle,
         next_pos: usize,
     ) -> Result<(), EngError> {
-        let need_blocks = next_pos / KV8_BT_BLOCK_TOKENS + 1;
+        let need_blocks = next_pos / self.shape.block_tokens + 1;
         if need_blocks <= seq.host_blocks.len() {
             if seq.host_blocks[need_blocks - 1] == NULL_BLOCK {
                 return Err(EngError::BadRequest(format!(
@@ -3511,16 +3579,16 @@ impl GpuKvBlockPool {
             .iter()
             .take_while(|&&b| b != NULL_BLOCK)
             .count();
-        let publish_len = tokens
-            .len()
-            .min(contiguous_hot.saturating_mul(KV8_BT_BLOCK_TOKENS));
-        if publish_len < KV8_BT_BLOCK_TOKENS {
+        let bt = self.shape.block_tokens;
+        let publish_len = tokens.len().min(contiguous_hot.saturating_mul(bt));
+        if publish_len < bt {
             return Ok(0);
         }
         let ns = seq.namespace;
-        let cache = self.caches.entry(ns).or_insert_with(|| {
-            PrefixBlockCache::new(KV8_BT_BLOCK_TOKENS, ns).expect("block_size > 0")
-        });
+        let cache = self
+            .caches
+            .entry(ns)
+            .or_insert_with(|| PrefixBlockCache::new(bt, ns).expect("block_size > 0"));
         cache.insert_prefix_in(
             &mut self.pool,
             &ns,
@@ -3675,7 +3743,7 @@ impl GpuKvBlockPool {
         }
         for layer in &self.layers {
             for (buf, is_scale, unit) in layer.plane_buffers_with_kind() {
-                let block_bytes = KV8_BT_BLOCK_TOKENS * unit;
+                let block_bytes = self.shape.block_tokens * unit;
                 for kv_head in 0..self.shape.n_kv_head {
                     let off = self
                         .shape
@@ -3727,7 +3795,7 @@ impl GpuKvBlockPool {
         }
         let mut at = 0usize;
         for (buf, is_scale, unit) in slab.plane_buffers_with_kind() {
-            let bytes = KV8_BT_BLOCK_TOKENS * unit;
+            let bytes = self.shape.block_tokens * unit;
             for kv_head in 0..self.shape.n_kv_head {
                 let end = at + bytes;
                 let src_off = self
@@ -3767,7 +3835,7 @@ impl GpuKvBlockPool {
         }
         let mut at = 0usize;
         for (buf, is_scale, unit) in slab.plane_buffers_with_kind() {
-            let bytes = KV8_BT_BLOCK_TOKENS * unit;
+            let bytes = self.shape.block_tokens * unit;
             for kv_head in 0..self.shape.n_kv_head {
                 let end = at + bytes;
                 let dst_off = self
@@ -3802,13 +3870,12 @@ impl GpuKvBlockPool {
                 "gpu_kv_pool: copy_phys_block_to_linear_stage invalid phys {phys}"
             )));
         }
-        let row_offset = stage_block_slot
-            .checked_mul(KV8_BT_BLOCK_TOKENS)
-            .ok_or_else(|| {
-                EngError::BadRequest("gpu_kv_pool: linear stage row offset overflow".into())
-            })?;
+        let bt = self.shape.block_tokens;
+        let row_offset = stage_block_slot.checked_mul(bt).ok_or_else(|| {
+            EngError::BadRequest("gpu_kv_pool: linear stage row offset overflow".into())
+        })?;
         if row_offset
-            .checked_add(KV8_BT_BLOCK_TOKENS)
+            .checked_add(bt)
             .is_none_or(|end| end > stage_capacity_rows)
         {
             return Err(EngError::BadRequest(format!(
@@ -3827,7 +3894,7 @@ impl GpuKvBlockPool {
             for ((src_buf, lease, is_scale, unit), (dst_buf, dst_base)) in
                 planes.into_iter().zip(dst_specs)
             {
-                let block_bytes = KV8_BT_BLOCK_TOKENS * unit;
+                let block_bytes = bt * unit;
                 let dst_head_stride = stage_capacity_rows.checked_mul(unit).ok_or_else(|| {
                     EngError::BadRequest("gpu_kv_pool: linear stage stride overflow".into())
                 })?;
@@ -3869,24 +3936,21 @@ impl GpuKvBlockPool {
         parent: &GpuKvSequenceHandle,
         max_blocks: usize,
     ) -> Result<GpuKvFork, EngError> {
-        let needed_blocks = parent.token_len.div_ceil(KV8_BT_BLOCK_TOKENS);
+        let bt = self.shape.block_tokens;
+        let needed_blocks = parent.token_len.div_ceil(bt);
         if max_blocks < needed_blocks.max(1) {
             return Err(EngError::BadRequest(format!(
                 "gpu_kv_pool: fork max_blocks {max_blocks} < needed {}",
                 needed_blocks.max(1)
             )));
         }
-        if !parent.token_len.is_multiple_of(KV8_BT_BLOCK_TOKENS)
-            && self.pool.available_blocks() == 0
-        {
+        if !parent.token_len.is_multiple_of(bt) && self.pool.available_blocks() == 0 {
             self.ensure_available_blocks(1)?;
         }
         let active_parent_blocks = &parent.host_blocks[..needed_blocks];
-        let fork = self.pool.fork_sequence_tiered(
-            active_parent_blocks,
-            parent.token_len,
-            KV8_BT_BLOCK_TOKENS,
-        )?;
+        let fork = self
+            .pool
+            .fork_sequence_tiered(active_parent_blocks, parent.token_len, bt)?;
         let copy_done = if let Some(tail) = fork.tail_copy {
             for layer_idx in 0..self.layers.len() {
                 if let Err(err) = self.with_leased_layer_slab(ctx, stream, layer_idx, |slab| {
@@ -3931,7 +3995,7 @@ impl GpuKvBlockPool {
         let child_leading_shared_prefix = fork
             .child_blocks
             .iter()
-            .take(parent.token_len / KV8_BT_BLOCK_TOKENS)
+            .take(parent.token_len / bt)
             .take_while(|&&b| b != NULL_BLOCK)
             .count();
         let mut child = GpuKvSequenceHandle {
@@ -3941,6 +4005,7 @@ impl GpuKvBlockPool {
             host_table_bytes: vec![0u8; max_blocks * 4],
             uploaded_len: 0,
             max_blocks,
+            block_tokens: bt,
             token_len: parent.token_len,
             shared_prefix_blocks: child_leading_shared_prefix,
             reserved_private_blocks: 0,
@@ -4218,7 +4283,9 @@ impl ActiveHostKvStagePool {
                 self.wave_blocks
             )));
         }
-        let max_tokens = n_blocks.checked_mul(KV8_BT_BLOCK_TOKENS).ok_or_else(|| {
+        let shape = pool.shape();
+        let bt = shape.block_tokens;
+        let max_tokens = n_blocks.checked_mul(bt).ok_or_else(|| {
             EngError::BadRequest("active_host_kv_stage: valid_tokens capacity overflows".into())
         })?;
         if valid_tokens == 0 || valid_tokens > max_tokens {
@@ -4226,14 +4293,10 @@ impl ActiveHostKvStagePool {
                 "active_host_kv_stage: valid_tokens {valid_tokens} out of 1..={max_tokens}"
             )));
         }
-        let shape = pool.shape();
-        let code_slice_bytes =
-            KV8_BT_BLOCK_TOKENS
-                .checked_mul(shape.head_dim)
-                .ok_or_else(|| {
-                    EngError::BadRequest("active_host_kv_stage: code slice overflows".into())
-                })?;
-        let scale_slice_bytes = KV8_BT_BLOCK_TOKENS
+        let code_slice_bytes = bt.checked_mul(shape.head_dim).ok_or_else(|| {
+            EngError::BadRequest("active_host_kv_stage: code slice overflows".into())
+        })?;
+        let scale_slice_bytes = bt
             .checked_mul(shape.head_dim / 32)
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| {
@@ -4517,4 +4580,60 @@ pub(crate) fn run_slice(out: &mut [u8], dst: usize, len: usize) -> Result<&mut [
             "gpu_kv_pool: snapshot output len {out_len} < run end {end}"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vmm_slab_plan_supports_variable_block_tokens_and_rejects_invalid() {
+        let chunk = 2 * 1024 * 1024;
+        for &bt in &[16usize, 32, 64, 128, 256] {
+            for mode in [
+                GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: false },
+                GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { scale_vmm: true },
+            ] {
+                let (plan, shape) = VmmSlabPlan::compute(mode, 2, 128, 2, 16, chunk, bt).unwrap();
+                assert_eq!(shape.block_tokens, bt);
+                assert_eq!(shape.code_bytes(), bt * 128);
+                assert_eq!(shape.scale_bytes(), bt * (128 / 32) * 2);
+                assert_eq!(
+                    plan.conventional_scale_bytes_per_plane(shape),
+                    if mode.scale_vmm() {
+                        0
+                    } else {
+                        2 * 16 * bt * (128 / 32) * 2
+                    }
+                );
+                let shrink = plan.aligned_shrink_boundary(shape, 2);
+                assert!((2..=shape.total_blocks).contains(&shrink));
+            }
+            let max_bt = kv8_bt_max_blocks_for(bt);
+            assert!(
+                VmmSlabPlan::compute(
+                    GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: false },
+                    2,
+                    128,
+                    2,
+                    max_bt + 1,
+                    chunk,
+                    bt,
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            VmmSlabPlan::compute(
+                GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: false },
+                2,
+                128,
+                2,
+                16,
+                chunk,
+                48,
+            )
+            .is_err()
+        );
+    }
 }

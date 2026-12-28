@@ -42,7 +42,6 @@ use crate::family::step::walk::{self, Half, Visits};
 use crate::kernels::cuda::resident::attn_prep::RopeParams;
 use crate::kernels::cuda::resident::gdn_conv::ConvShape;
 use crate::kernels::cuda::resident::gdn_delta::{DeltaShape, DeltaWeights};
-use crate::kernels::cuda::resident::kv8_block_table::KV8_BT_BLOCK_TOKENS;
 use crate::kernels::cuda::resident::multi_row::{ConvMultiCall, DeltaMultiCall, PrepMultiCall};
 
 /// Opt-out switch for batched multi-sequence decode windows in shared [`LoopStep`]
@@ -720,7 +719,7 @@ impl LoopStep<'_> {
             if let Some(pool) = &self.cow_pool
                 && pool.is_vmm()
             {
-                let target_blocks = cells.div_ceil(KV8_BT_BLOCK_TOKENS).saturating_add(1);
+                let target_blocks = cells.div_ceil(pool.block_tokens()).saturating_add(1);
                 if pool.ensure_mapped_for_blocks(target_blocks)? {
                     part.invalidate_graphs();
                     self.window_replays.clear_mut();
@@ -934,9 +933,9 @@ impl LoopStep<'_> {
         target_tokens: usize,
         parts: &mut [&mut LoopPart],
     ) -> Result<u64, EngError> {
-        if self.cow_pool.as_ref().is_some_and(StepCowPool::is_vmm) {
+        if let Some(pool) = self.cow_pool.as_ref().filter(|p| p.is_vmm()) {
             let target_blocks = target_tokens
-                .div_ceil(crate::kernels::cuda::resident::kv8_block_table::KV8_BT_BLOCK_TOKENS)
+                .div_ceil(pool.block_tokens())
                 .saturating_add(1);
             let report = self.shrink_cow_pool(target_blocks, parts)?;
             return Ok(report.reclaimed_physical_bytes);
