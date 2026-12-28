@@ -16,7 +16,7 @@ use super::head::{Head, HeadWeight};
 use super::layout::{PositionEncoding, StepStateLayout};
 use super::recipe::{DeviceWalk, Forward, Layer, Mixer, Model, Scoring, Site};
 use super::rows::{Out, Rows, StepIo, Vulkan};
-use super::scratch::{Alloc, Core, OnVulkan, Widths, Zeroed};
+use super::scratch::{Alloc, Core, Count, OnVulkan, Widths, Zeroed};
 use super::state::State;
 use super::vulkan_serve::{
     VulkanLedgerCommitments, VulkanMemorySummary, memory_kind_for_device_type,
@@ -327,6 +327,133 @@ fn read_embed_row(
     gguf_dequant::dequantize_into(ty, &raw_buf[..row_bytes], &mut out_row[..hidden])
 }
 
+fn collect_dense_tensor_names(spec: &DenseSpec) -> (Vec<String>, Vec<String>) {
+    let mut raw_names: Vec<String> = vec!["output_norm.weight".to_owned()];
+    let mut native_names: Vec<String> = vec![spec.head_weight_name.to_owned()];
+    for slot in 0..spec.block_count {
+        let stem = format!("blk.{slot}");
+        raw_names.push(format!("{stem}.attn_norm.weight"));
+        raw_names.push(format!("{stem}.ffn_norm.weight"));
+        if spec.has_qk_norm {
+            raw_names.push(format!("{stem}.attn_q_norm.weight"));
+            raw_names.push(format!("{stem}.attn_k_norm.weight"));
+        }
+        native_names.push(format!("{stem}.attn_q.weight"));
+        native_names.push(format!("{stem}.attn_k.weight"));
+        native_names.push(format!("{stem}.attn_v.weight"));
+        native_names.push(format!("{stem}.attn_output.weight"));
+        native_names.push(format!("{stem}.ffn_gate.weight"));
+        native_names.push(format!("{stem}.ffn_up.weight"));
+        native_names.push(format!("{stem}.ffn_down.weight"));
+    }
+    (raw_names, native_names)
+}
+
+fn build_dense_state_layout(
+    spec: &DenseSpec,
+    cache_rows: usize,
+) -> Result<StepStateLayout, EngError> {
+    let position_encoding = PositionEncoding::rotary(
+        spec.rot_dims,
+        spec.freq_base,
+        1.0,
+        spec.context_limit,
+        [0; 3],
+        None,
+    );
+    StepStateLayout::builder(cache_rows)
+        .position_encoding(position_encoding)
+        .attention_uniform(
+            spec.block_count,
+            KvFormat::F16,
+            KvRowShape {
+                heads_kv: spec.heads_kv as u64,
+                head_dim: spec.head_dim as u64,
+            },
+            None,
+        )
+        .finalize()
+}
+
+struct DenseWidths {
+    q_width: usize,
+    proj_width: usize,
+    ffn_gate_up_len: usize,
+    ffn_act_len: usize,
+    attn_query_len: usize,
+    embed_elems: usize,
+    embed_bytes_len: usize,
+    logits_bytes_len: usize,
+}
+
+fn compute_dense_widths(spec: &DenseSpec, chunk: usize) -> Result<DenseWidths, EngError> {
+    let q_width = spec
+        .heads_q
+        .checked_mul(spec.head_dim)
+        .ok_or_else(|| EngError::Checkpoint(format!("{}: q_width overflows", spec.family)))?;
+    let kv_width = spec
+        .heads_kv
+        .checked_mul(spec.head_dim)
+        .ok_or_else(|| EngError::Checkpoint(format!("{}: kv_width overflows", spec.family)))?;
+    let proj_width = kv_width
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(q_width))
+        .ok_or_else(|| EngError::Checkpoint(format!("{}: proj_width overflows", spec.family)))?;
+    let ffn_gate_up_len = chunk
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(spec.ff_width))
+        .ok_or_else(|| {
+            EngError::Checkpoint(format!("{}: ffn_gate_up size overflows", spec.family))
+        })?;
+    let ffn_act_len = chunk
+        .checked_mul(spec.ff_width)
+        .ok_or_else(|| EngError::Checkpoint(format!("{}: ffn_act size overflows", spec.family)))?;
+    let attn_query_len = chunk.checked_mul(q_width).ok_or_else(|| {
+        EngError::Checkpoint(format!("{}: attn_query size overflows", spec.family))
+    })?;
+    let embed_elems = chunk.checked_mul(spec.hidden).ok_or_else(|| {
+        EngError::Checkpoint(format!("{}: embed staging size overflows", spec.family))
+    })?;
+    let embed_bytes_len = embed_elems.checked_mul(4).ok_or_else(|| {
+        EngError::Checkpoint(format!("{}: embed staging bytes overflow", spec.family))
+    })?;
+    let logits_bytes_len = spec.vocab.checked_mul(4).ok_or_else(|| {
+        EngError::Checkpoint(format!("{}: logits staging bytes overflow", spec.family))
+    })?;
+    Ok(DenseWidths {
+        q_width,
+        proj_width,
+        ffn_gate_up_len,
+        ffn_act_len,
+        attn_query_len,
+        embed_elems,
+        embed_bytes_len,
+        logits_bytes_len,
+    })
+}
+
+fn validate_dense_embd_row_bytes(
+    file: &GgufWeights,
+    spec: &DenseSpec,
+) -> Result<(GgufType, usize), EngError> {
+    let embd_tensor = file
+        .header()
+        .tensor("token_embd.weight")
+        .ok_or_else(|| EngError::Checkpoint("missing token_embd.weight".to_owned()))?;
+    let embd_type = embd_tensor.ggml_type();
+    if !embd_tensor.byte_len().is_multiple_of(spec.vocab as u64) {
+        return Err(EngError::Checkpoint(format!(
+            "{}: token_embd.weight byte length {} is not divisible by vocab {}",
+            spec.family,
+            embd_tensor.byte_len(),
+            spec.vocab
+        )));
+    }
+    let embd_row_bytes = usize::try_from(embd_tensor.byte_len() / spec.vocab as u64)
+        .map_err(|_| EngError::Checkpoint("embedding row bytes overflow usize".to_owned()))?;
+    Ok((embd_type, embd_row_bytes))
+}
+
 /// Shared resident Vulkan runner for dense GQA + SwiGLU GGUF checkpoints.
 ///
 /// Field declaration order drops all child Vulkan objects before `ctx`.
@@ -366,6 +493,89 @@ pub(crate) struct VulkanStepRunner {
 }
 
 impl VulkanStepRunner {
+    /// Estimates the memory footprint from the GGUF header without allocating device buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::Checkpoint`] for unsupported checkpoint layouts and
+    /// [`EngError::BadRequest`] for invalid geometry or overflow.
+    pub(crate) fn estimate_gguf_memory_summary(
+        ctx: &VulkanContext,
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+    ) -> Result<(&'static str, VulkanMemorySummary), EngError> {
+        if cache_rows == 0 {
+            return Err(EngError::BadRequest(
+                "VulkanStepRunner requires cache_rows above zero".to_owned(),
+            ));
+        }
+        let limits = GgufLimits {
+            max_header_bytes: GGUF_MAX_HEADER_BYTES,
+            max_tensor_bytes: GGUF_MAX_TENSOR_BYTES,
+        };
+        let file = GgufWeights::open(path, limits, None)?;
+        let spec = parse_dense_spec(&file)?;
+        if cache_rows > spec.context_limit {
+            return Err(EngError::BadRequest(format!(
+                "{}: cache_rows {cache_rows} exceeds context_length {}",
+                spec.family, spec.context_limit
+            )));
+        }
+        let (_embd_type, embd_row_bytes) = validate_dense_embd_row_bytes(&file, &spec)?;
+        let (raw_names, native_names) = collect_dense_tensor_names(&spec);
+        let mut weights_bytes = 0u64;
+        for name in raw_names.iter().chain(native_names.iter()) {
+            let tensor = file.header().tensor(name).ok_or_else(|| {
+                EngError::Checkpoint(format!("{}: missing tensor {name}", spec.family))
+            })?;
+            weights_bytes = weights_bytes.saturating_add(tensor.byte_len().max(4));
+        }
+        let chunk = max_chunk.clamp(1, DEFAULT_MAX_CHUNK).min(cache_rows);
+        let dims = compute_dense_widths(&spec, chunk)?;
+        let counter = Count::default();
+        let _ = Core::new(
+            &counter,
+            Widths {
+                rows: chunk,
+                hidden: spec.hidden,
+                streams: 1,
+                proj: dims.proj_width,
+                conv: 1,
+                read: dims.q_width,
+                product: 0,
+                vocab: spec.vocab,
+                fixup: 4,
+            },
+        )?;
+        let inv_freq_bytes = ((spec.rot_dims / 2).saturating_mul(4)).max(4) as u64;
+        let workspace_bytes = counter
+            .total()
+            .saturating_add((dims.ffn_gate_up_len.saturating_mul(4)).max(4) as u64)
+            .saturating_add((dims.ffn_act_len.saturating_mul(4)).max(4) as u64)
+            .saturating_add(4)
+            .saturating_add((dims.attn_query_len.saturating_mul(4)).max(4) as u64)
+            .saturating_add(4)
+            .saturating_add(inv_freq_bytes);
+        let state_layout = build_dense_state_layout(&spec, cache_rows)?;
+        let host_staging_bytes = (dims.embed_bytes_len as u64)
+            .saturating_mul(3)
+            .saturating_add((dims.logits_bytes_len as u64).saturating_mul(2))
+            .saturating_add(embd_row_bytes as u64);
+        let caps = ctx.capabilities();
+        Ok((
+            static_family_name(&spec.family),
+            VulkanMemorySummary {
+                kind: memory_kind_for_device_type(caps.device_type),
+                device_local_bytes: caps.device_local_heap_bytes,
+                weights_bytes,
+                kv_bytes: state_layout.kv_exact_bytes() as u64,
+                workspace_bytes,
+                host_staging_bytes,
+            },
+        ))
+    }
+
     /// Opens a dense GGUF checkpoint on `ctx` with KV cache capacity `cache_rows`.
     ///
     /// # Errors
@@ -396,72 +606,16 @@ impl VulkanStepRunner {
                 spec.family, spec.context_limit
             )));
         }
-        let embd_tensor = file
-            .header()
-            .tensor("token_embd.weight")
-            .ok_or_else(|| EngError::Checkpoint("missing token_embd.weight".to_owned()))?;
-        let embd_type = embd_tensor.ggml_type();
-        if !embd_tensor.byte_len().is_multiple_of(spec.vocab as u64) {
-            return Err(EngError::Checkpoint(format!(
-                "{}: token_embd.weight byte length {} is not divisible by vocab {}",
-                spec.family,
-                embd_tensor.byte_len(),
-                spec.vocab
-            )));
-        }
-        let embd_row_bytes = usize::try_from(embd_tensor.byte_len() / spec.vocab as u64)
-            .map_err(|_| EngError::Checkpoint("embedding row bytes overflow usize".to_owned()))?;
+        let (embd_type, embd_row_bytes) = validate_dense_embd_row_bytes(&file, &spec)?;
         let layers = build_dense_layers(&spec);
-        let mut raw_names: Vec<String> = vec!["output_norm.weight".to_owned()];
-        let mut native_names: Vec<String> = vec![spec.head_weight_name.to_owned()];
-        for slot in 0..spec.block_count {
-            let stem = format!("blk.{slot}");
-            raw_names.push(format!("{stem}.attn_norm.weight"));
-            raw_names.push(format!("{stem}.ffn_norm.weight"));
-            if spec.has_qk_norm {
-                raw_names.push(format!("{stem}.attn_q_norm.weight"));
-                raw_names.push(format!("{stem}.attn_k_norm.weight"));
-            }
-            native_names.push(format!("{stem}.attn_q.weight"));
-            native_names.push(format!("{stem}.attn_k.weight"));
-            native_names.push(format!("{stem}.attn_v.weight"));
-            native_names.push(format!("{stem}.attn_output.weight"));
-            native_names.push(format!("{stem}.ffn_gate.weight"));
-            native_names.push(format!("{stem}.ffn_up.weight"));
-            native_names.push(format!("{stem}.ffn_down.weight"));
-        }
+        let (raw_names, native_names) = collect_dense_tensor_names(&spec);
         let raw_refs: Vec<&str> = raw_names.iter().map(String::as_str).collect();
         let native_refs: Vec<&str> = native_names.iter().map(String::as_str).collect();
         let weights = VulkanWeights::load_gguf(&ctx, &file, &raw_refs, &native_refs)?;
         let frame = VulkanFrame::new(&ctx)?;
 
         let chunk = max_chunk.clamp(1, DEFAULT_MAX_CHUNK).min(cache_rows);
-        let q_width = spec
-            .heads_q
-            .checked_mul(spec.head_dim)
-            .ok_or_else(|| EngError::Checkpoint(format!("{}: q_width overflows", spec.family)))?;
-        let kv_width = spec
-            .heads_kv
-            .checked_mul(spec.head_dim)
-            .ok_or_else(|| EngError::Checkpoint(format!("{}: kv_width overflows", spec.family)))?;
-        let proj_width = kv_width
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(q_width))
-            .ok_or_else(|| {
-                EngError::Checkpoint(format!("{}: proj_width overflows", spec.family))
-            })?;
-        let ffn_gate_up_len = chunk
-            .checked_mul(2)
-            .and_then(|v| v.checked_mul(spec.ff_width))
-            .ok_or_else(|| {
-                EngError::Checkpoint(format!("{}: ffn_gate_up size overflows", spec.family))
-            })?;
-        let ffn_act_len = chunk.checked_mul(spec.ff_width).ok_or_else(|| {
-            EngError::Checkpoint(format!("{}: ffn_act size overflows", spec.family))
-        })?;
-        let attn_query_len = chunk.checked_mul(q_width).ok_or_else(|| {
-            EngError::Checkpoint(format!("{}: attn_query size overflows", spec.family))
-        })?;
+        let dims = compute_dense_widths(&spec, chunk)?;
         let alloc = Zeroed(OnVulkan(&ctx));
         let core = Core::new(
             &alloc,
@@ -469,29 +623,20 @@ impl VulkanStepRunner {
                 rows: chunk,
                 hidden: spec.hidden,
                 streams: 1,
-                proj: proj_width,
+                proj: dims.proj_width,
                 conv: 1,
-                read: q_width,
+                read: dims.q_width,
                 product: 0,
                 vocab: spec.vocab,
                 fixup: 4,
             },
         )?;
-        let embed_elems = chunk.checked_mul(spec.hidden).ok_or_else(|| {
-            EngError::Checkpoint(format!("{}: embed staging size overflows", spec.family))
-        })?;
-        let embed_bytes_len = embed_elems.checked_mul(4).ok_or_else(|| {
-            EngError::Checkpoint(format!("{}: embed staging bytes overflow", spec.family))
-        })?;
-        let logits_bytes_len = spec.vocab.checked_mul(4).ok_or_else(|| {
-            EngError::Checkpoint(format!("{}: logits staging bytes overflow", spec.family))
-        })?;
-        let embed_staging = VulkanBuffer::staging(&ctx, embed_bytes_len as u64)?;
-        let logits_staging = VulkanBuffer::staging_dst(&ctx, logits_bytes_len as u64)?;
-        let ffn_gate_up = alloc.floats(ffn_gate_up_len)?;
-        let ffn_act = alloc.floats(ffn_act_len)?;
+        let embed_staging = VulkanBuffer::staging(&ctx, dims.embed_bytes_len as u64)?;
+        let logits_staging = VulkanBuffer::staging_dst(&ctx, dims.logits_bytes_len as u64)?;
+        let ffn_gate_up = alloc.floats(dims.ffn_gate_up_len)?;
+        let ffn_act = alloc.floats(dims.ffn_act_len)?;
         let ffn_act_q8 = alloc.bytes(4)?;
-        let attn_query = alloc.floats(attn_query_len)?;
+        let attn_query = alloc.floats(dims.attn_query_len)?;
         let attn_part = alloc.bytes(4)?;
 
         let policy = YarnPolicy::unscaled(
@@ -506,26 +651,7 @@ impl VulkanStepRunner {
             VulkanBuffer::upload(&ctx, &inv_freq, 0, &inv_freq_bytes)?;
         }
 
-        let position_encoding = PositionEncoding::rotary(
-            spec.rot_dims,
-            spec.freq_base,
-            1.0,
-            spec.context_limit,
-            [0; 3],
-            None,
-        );
-        let state_layout = StepStateLayout::builder(cache_rows)
-            .position_encoding(position_encoding)
-            .attention_uniform(
-                spec.block_count,
-                KvFormat::F16,
-                KvRowShape {
-                    heads_kv: spec.heads_kv as u64,
-                    head_dim: spec.head_dim as u64,
-                },
-                None,
-            )
-            .finalize()?;
+        let state_layout = build_dense_state_layout(&spec, cache_rows)?;
         let state = State::from_layout(&alloc, &state_layout)?;
         let workspace_bytes = [
             core.resid[0].size(),
@@ -584,9 +710,9 @@ impl VulkanStepRunner {
             embd_type,
             embd_row_bytes,
             embed_raw: vec![0u8; embd_row_bytes],
-            embed_host: vec![0.0f32; embed_elems],
-            embed_bytes: vec![0u8; embed_bytes_len],
-            logits_raw: vec![0u8; logits_bytes_len],
+            embed_host: vec![0.0f32; dims.embed_elems],
+            embed_bytes: vec![0u8; dims.embed_bytes_len],
+            logits_raw: vec![0u8; dims.logits_bytes_len],
             layers,
             attn_dims,
             head_weight_name: spec.head_weight_name,
@@ -969,6 +1095,12 @@ impl VulkanTokenStepper {
         }
     }
 
+    /// Attaches the authoritative [`ResourceLedger`] before wrapping in `SerialDecode`.
+    pub(crate) fn with_ledger(mut self, ledger: Arc<ResourceLedger>) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
     /// Attaches authoritative [`ResourceLedger`] commitments released on drop.
     pub(crate) fn with_commitments(mut self, commitments: VulkanLedgerCommitments) -> Self {
         self._commitments = Some(commitments);
@@ -996,6 +1128,10 @@ impl TokenStepper for VulkanTokenStepper {
 
     fn enforces_output_constraints(&self) -> bool {
         false
+    }
+
+    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
+        self.ledger.clone()
     }
 
     fn bind_resource_ledger(&mut self, ledger: &Arc<ResourceLedger>) {
@@ -1106,6 +1242,90 @@ mod tests {
         assert_eq!(argmax(&[-3.0, 1.5, 0.2, 4.25, 4.25]), 4);
         assert_eq!(argmax(&[-5.0, -1.0, -2.0]), 1);
         assert_eq!(argmax(&[]), 0);
+    }
+
+    fn synthetic_gguf_header(tensors: &[(&str, &[u64])]) -> GgufHeader {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        let mut offset = 0u64;
+        for (name, dims) in tensors {
+            bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &dim in *dims {
+                bytes.extend_from_slice(&dim.to_le_bytes());
+            }
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            let elems = dims.iter().copied().product::<u64>();
+            offset = offset.saturating_add(elems.saturating_mul(4));
+        }
+        let rem = bytes.len() % 32;
+        if rem != 0 {
+            bytes.resize(bytes.len() + (32 - rem), 0);
+        }
+        let file_len = bytes.len() as u64 + offset + 32;
+        GgufHeader::from_bytes(&bytes, file_len, file_len).expect("synthetic gguf header")
+    }
+
+    #[test]
+    fn validate_dense_geometry_rejects_gemma_and_invalid_dims() {
+        validate_dense_geometry("llama", 64, 64).expect("valid llama geometry");
+        validate_dense_geometry("qwen3vl", 128, 64).expect("valid partial rope");
+        for arch in ["gemma", "gemma2", "gemma3", "gemma4"] {
+            assert!(matches!(
+                validate_dense_geometry(arch, 64, 64),
+                Err(EngError::Backend { .. })
+            ));
+        }
+        assert!(matches!(
+            validate_dense_geometry("llama", 0, 0),
+            Err(EngError::Checkpoint(_))
+        ));
+        assert!(matches!(
+            validate_dense_geometry("llama", 63, 62),
+            Err(EngError::Checkpoint(_))
+        ));
+        assert!(matches!(
+            validate_dense_geometry("llama", 258, 64),
+            Err(EngError::Checkpoint(_))
+        ));
+        assert!(matches!(
+            validate_dense_geometry("llama", 64, 63),
+            Err(EngError::Checkpoint(_))
+        ));
+        assert!(matches!(
+            validate_dense_geometry("llama", 64, 66),
+            Err(EngError::Checkpoint(_))
+        ));
+    }
+
+    #[test]
+    fn validate_dense_blocks_rejects_biases_post_norms_and_gated_q() {
+        let valid = synthetic_gguf_header(&[("blk.0.attn_q.weight", &[64, 64])]);
+        validate_dense_blocks(&valid, "llama", 1, 4, 16).expect("valid non-gated q");
+        for suffix in [
+            "attn_q.bias",
+            "attn_k.bias",
+            "attn_v.bias",
+            "post_attention_norm.weight",
+            "post_ffw_norm.weight",
+        ] {
+            let name = format!("blk.0.{suffix}");
+            let header = synthetic_gguf_header(&[(&name, &[64])]);
+            assert!(matches!(
+                validate_dense_blocks(&header, "llama", 1, 4, 16),
+                Err(EngError::Backend { .. })
+            ));
+        }
+        let gated_q = synthetic_gguf_header(&[("blk.0.attn_q.weight", &[64, 128])]);
+        assert!(matches!(
+            validate_dense_blocks(&gated_q, "llama", 1, 4, 16),
+            Err(EngError::Checkpoint(_))
+        ));
     }
 
     #[test]

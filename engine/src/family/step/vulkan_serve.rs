@@ -192,8 +192,10 @@ pub(crate) fn check_vulkan_memory_admission(
 /// Builds an authoritative [`ResourceLedger`] and records Vulkan weights, workspace, staging,
 /// and KV layout commitments.
 ///
-/// Dropping the returned [`VulkanLedgerCommitments`] releases the committed allocations from the
-/// ledger.
+/// Expects pre-allocation `host_facts` and `summary.device_local_bytes` so discrete and unified
+/// pools record each allocation once without double-counting external usage. Dropping the returned
+/// [`VulkanLedgerCommitments`] releases the committed allocations from the ledger. Each runner
+/// expects its own dedicated ledger (`active_sessions: 1`).
 ///
 /// # Errors
 ///
@@ -206,17 +208,12 @@ pub(crate) fn build_vulkan_resource_ledger(
 ) -> Result<(Arc<ResourceLedger>, VulkanLedgerCommitments), EngError> {
     let margin = DEVICE.admission_margin;
     let topology = match summary.kind {
-        VulkanMemoryKind::Discrete => {
-            let device_free = summary
-                .device_local_bytes
-                .saturating_sub(summary.device_used_bytes());
-            ProductionLedgerTopology::Discrete {
-                facts: host_facts,
-                device_capacity_bytes: summary.device_local_bytes,
-                device_free_bytes: device_free,
-                device_static_reserve_bytes: margin,
-            }
-        }
+        VulkanMemoryKind::Discrete => ProductionLedgerTopology::Discrete {
+            facts: host_facts,
+            device_capacity_bytes: summary.device_local_bytes,
+            device_free_bytes: summary.device_local_bytes,
+            device_static_reserve_bytes: margin,
+        },
         VulkanMemoryKind::Unified => ProductionLedgerTopology::Unified {
             facts: host_facts,
             dynamic_available_bytes: Some(host_facts.budget()),
@@ -295,14 +292,21 @@ pub(crate) fn open_vulkan_serial_decode(
 ) -> Result<SerialDecode<VulkanTokenStepper>, EngError> {
     let _load_guard = HostLedger::begin_load();
     let chunk = resolve_vulkan_prefill_chunk(max_chunk, context_limit)?;
-    let cache_rows = context_limit.saturating_add(1);
-    let runner = VulkanStepRunner::open_gguf(ctx, path, cache_rows, chunk)?;
+    let cache_rows = context_limit;
     let host_facts = HostFacts::read("vulkan step", "vulkan step")?;
-    let summary = runner.memory_summary();
-    check_vulkan_memory_admission(runner.family_name(), &summary, &host_facts, cache_rows)?;
-    let (ledger, commitments) =
-        build_vulkan_resource_ledger(&summary, &host_facts, runner.state_layout(), 0)?;
-    let stepper = VulkanTokenStepper::new(runner).with_commitments(commitments);
+    let (est_family, estimated) =
+        VulkanStepRunner::estimate_gguf_memory_summary(&ctx, path, cache_rows, chunk)?;
+    check_vulkan_memory_admission(est_family, &estimated, &host_facts, cache_rows)?;
+    let runner = VulkanStepRunner::open_gguf(ctx, path, cache_rows, chunk)?;
+    let (ledger, commitments) = build_vulkan_resource_ledger(
+        &runner.memory_summary(),
+        &host_facts,
+        runner.state_layout(),
+        0,
+    )?;
+    let stepper = VulkanTokenStepper::new(runner)
+        .with_ledger(Arc::clone(&ledger))
+        .with_commitments(commitments);
     Ok(SerialDecode::new(stepper, eos, sampler_vocab, context_limit).with_resource_ledger(ledger))
 }
 
@@ -470,6 +474,12 @@ mod tests {
             .occupied_bytes
                 > 0
         );
+        let dev_overhead = snap.domain_overhead[PhysicalMemoryDomain::DiscreteDevice.index()];
+        assert_eq!(dev_overhead.external_usage_bytes, 0);
+        assert_eq!(dev_overhead.static_reserve_bytes, DEVICE.admission_margin);
+        let dev_snap = snap.domain(PhysicalMemoryDomain::DiscreteDevice);
+        assert_eq!(dev_snap.backed_bytes, summary.device_used_bytes());
+        assert_eq!(dev_snap.external_usage_bytes, 0);
     }
 
     #[test]
