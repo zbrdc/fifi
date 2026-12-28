@@ -8507,12 +8507,12 @@ impl SessionParkStore {
                         // The slot predates this transaction: rollback must not remove it.
                         nvme.touch(&ev_cid);
                         self.tx_set_block_tier(tx, ev_cid, BlockTier::Nvme);
-                        self.recycle_evicted_payload(ev_payload);
+                        self.recycle_evicted_ram_payload(ev_payload);
                         continue;
                     }
                     if was_clean && !ev_pinned {
                         ram_dropped.push(ev_cid);
-                        self.recycle_evicted_payload(ev_payload);
+                        self.recycle_evicted_ram_payload(ev_payload);
                         continue;
                     }
                 }
@@ -9197,17 +9197,7 @@ impl SessionParkStore {
         reused: u64,
         written: u64,
     ) {
-        for anchor in &mut self.anchors {
-            if anchor.vram_owner_slot == Some(slot_id)
-                && anchor
-                    .block_chunks
-                    .iter()
-                    .all(|cid| self.block_tier.contains_key(cid))
-            {
-                anchor.vram_owner_slot = None;
-                self.anchor_meta_dirty.store(true, Ordering::Relaxed);
-            }
-        }
+        self.clear_satisfied_vram_owners(Some(slot_id));
         self.release_anchor_chunks(&tx.temp_pinned);
         self.telemetry.record_dedup_reused(reused);
         self.telemetry.record_block_writes(written);
@@ -9274,15 +9264,7 @@ impl SessionParkStore {
 
         self.touch_blocks_batch_logged(&reused_cids, Some(&mut tx));
         if let SaveHint::MaterializeBlocksOnly { slot_id, .. } = effective_hint {
-<<<<<<< HEAD
             self.finish_materialize_blocks_only(slot_id, tx, reused, written);
-=======
-            self.clear_satisfied_vram_owners(Some(slot_id));
-            self.release_anchor_chunks(&tx.temp_pinned);
-            self.telemetry.record_dedup_reused(reused);
-            self.telemetry.record_block_writes(written);
-            self.sync_tier_gauges();
->>>>>>> 9e1496e021 (refactor(kv): share spill recycling and scoped owner release)
             return Ok(true);
         }
 
