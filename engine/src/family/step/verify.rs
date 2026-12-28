@@ -13,14 +13,13 @@
 //! - commits full accepts at zero rollback cost, and on partial or single-row accepts restores the
 //!   pre-window snapshot via `put_back` and replays only the accepted input prefix via `feed_rows`
 //!   so recurrent state matches sequential one-row execution bit-for-bit;
-//! - routes uncaptured greedy draws through [`StepVerifyBackend::certified_greedy_row`] when
-//!   available and exposes per-row logits via [`WindowModel::row_logits`] for exact speculative
+//! - exposes per-row logits via [`WindowModel::row_logits`] for exact speculative
 //!   rejection sampling;
 //! - latches failure on any backend error, clears pending window state, and forces a full backend
 //!   reset with a generation increment on the next `reset`.
 //!
-//! The test-only [`StepVerifyCoordinator`] ties [`VerifyCostModel`], [`InFlightPipeline`], and an optional
-//! [`CertifiedHeadScreen`] together for callers orchestrating multi-round speculative decode.
+//! The test-only [`StepVerifyCoordinator`] ties [`VerifyCostModel`] and [`InFlightPipeline`]
+//! together for callers orchestrating multi-round speculative decode.
 
 use std::time::Instant;
 
@@ -37,8 +36,6 @@ use crate::family::speculate::window::Commit;
 use crate::family::step::async_pipe::InFlightPipeline;
 #[cfg(test)]
 use crate::family::step::async_pipe::{RoundCommit, RoundKey, RoundOutcome};
-#[cfg(test)]
-use crate::family::step::cert_head::{CertArgmaxResult, CertifiedHeadScreen};
 
 /// Model-side contract for single-row decode and multi-row speculative verification over a
 /// `family::step` backend.
@@ -136,13 +133,6 @@ pub(crate) trait StepVerifyBackend {
     /// Sliding-window attention ring bounds, when any layer uses a sliding ring cache.
     fn swa_ring(&self) -> Option<SwaRingSpec> {
         None
-    }
-
-    /// Optional lossless certified greedy argmax for window `row` over the first `vocab` ids.
-    ///
-    /// Returning `Ok(None)` falls back to host sampling over the row's logits.
-    fn certified_greedy_row(&self, _row: usize, _vocab: usize) -> Result<Option<u32>, EngError> {
-        Ok(None)
     }
 
     /// Execution mode of the most recent decode or verify step.
@@ -694,29 +684,12 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
             )));
         }
 
-        if sampler.allows_device_greedy() {
-            if let Some(tokens) = &active.window_greedy {
-                return Ok(tokens[row]);
-            }
-            let certified = self.backend.certified_greedy_row(row, sampler_vocab);
-            if let Some(token) = self.checked(certified)? {
-                if (token as usize) >= sampler_vocab {
-                    self.latch_failure();
-                    return Err(EngError::Backend {
-                        operation: B::OPERATION,
-                        message: format!(
-                            "certified greedy head returned token {token} outside sampler_vocab {sampler_vocab}"
-                        ),
-                    });
-                }
-                return Ok(token);
-            }
+        if sampler.allows_device_greedy()
+            && let Some(tokens) = &active.window_greedy
+        {
+            return Ok(tokens[row]);
         }
 
-        let active = self
-            .active_window
-            .as_ref()
-            .expect("active window checked above");
         let Some(logits) = active.window_logits.get(row) else {
             let mode = if active.window_device_only {
                 "device-only exact"
@@ -899,13 +872,12 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
     }
 }
 
-/// Multi-round speculative decode coordinator tying [`VerifyCostModel`], [`InFlightPipeline`],
-/// and an optional [`CertifiedHeadScreen`] together.
+/// Multi-round speculative decode coordinator tying [`VerifyCostModel`] and [`InFlightPipeline`]
+/// together.
 #[cfg(test)]
 pub(crate) struct StepVerifyCoordinator<M = usize> {
     cost_model: VerifyCostModel,
     pipeline: InFlightPipeline<M>,
-    cert_head: Option<CertifiedHeadScreen>,
     max_drafts: usize,
     next_assumed_pos: usize,
     last_depth: Option<DepthChoice>,
@@ -918,17 +890,10 @@ impl<M> StepVerifyCoordinator<M> {
         Self {
             cost_model,
             pipeline: InFlightPipeline::new(initial_pos),
-            cert_head: None,
             max_drafts,
             next_assumed_pos: initial_pos,
             last_depth: None,
         }
-    }
-
-    /// Attaches a [`CertifiedHeadScreen`] for lossless quantized greedy argmax screening.
-    pub(crate) fn with_certified_head(mut self, screen: CertifiedHeadScreen) -> Self {
-        self.cert_head = Some(screen);
-        self
     }
 
     pub(crate) fn cost_model(&self) -> &VerifyCostModel {
@@ -941,10 +906,6 @@ impl<M> StepVerifyCoordinator<M> {
 
     pub(crate) fn pipeline(&self) -> &InFlightPipeline<M> {
         &self.pipeline
-    }
-
-    pub(crate) fn certified_head(&self) -> Option<&CertifiedHeadScreen> {
-        self.cert_head.as_ref()
     }
 
     pub(crate) fn max_drafts(&self) -> usize {
@@ -1027,19 +988,6 @@ impl<M> StepVerifyCoordinator<M> {
         Ok(commit)
     }
 
-    /// Runs the attached [`CertifiedHeadScreen`] over `hidden`, returning `Ok(None)` if no screen
-    /// is configured.
-    pub(crate) fn certify_greedy(
-        &self,
-        hidden: &[f32],
-        exact_row: impl FnMut(usize) -> f64,
-    ) -> Result<Option<CertArgmaxResult>, EngError> {
-        let Some(screen) = &self.cert_head else {
-            return Ok(None);
-        };
-        screen.certify_argmax(hidden, exact_row).map(Some)
-    }
-
     /// Marks active in-flight rounds as `NoOp` and drains all deferred metadata in FIFO order.
     pub(crate) fn abort_and_flush(&mut self) -> Vec<M> {
         self.pipeline.abort_active();
@@ -1056,7 +1004,7 @@ impl<M> StepVerifyCoordinator<M> {
     }
 
     /// Flushes pending metadata and resets the pipeline to `initial_pos` while retaining learned
-    /// cost-model buckets and any attached certified head screen.
+    /// cost-model buckets.
     pub(crate) fn reset(&mut self, initial_pos: usize) -> Vec<M> {
         let released = self.pipeline.flush_all();
         self.pipeline = InFlightPipeline::new(initial_pos);
@@ -1077,7 +1025,6 @@ mod tests {
         DraftProb, probs_from_logits, verify_speculative_chain,
     };
     use crate::family::speculate::window::Window;
-    use crate::family::step::cert_head::exact_dot_f64;
 
     const VOCAB: usize = 16;
     const DIM: usize = 8;
@@ -1110,8 +1057,8 @@ mod tests {
     }
 
     /// Stateful fake backend with both a recurrent accumulator (rolling conv tail + nonlinear
-    /// hidden state) and a positional KV cache, plus optional SWA ring guard, certified head
-    /// screen, and fault injection hooks.
+    /// hidden state) and a positional KV cache, plus optional SWA ring guard and fault injection
+    /// hooks.
     struct FakeVerifyBackend {
         vocab: usize,
         dim: usize,
@@ -1120,16 +1067,13 @@ mod tests {
         recurrent: Vec<f32>,
         conv_ring: [u32; 4],
         kv_cache: Vec<Vec<f32>>,
-        last_window_hidden: Vec<Vec<f32>>,
         swa_ring: Option<SwaRingSpec>,
-        cert_screen: Option<CertifiedHeadScreen>,
         // Counters & fault hooks
         verify_calls: usize,
         feed_calls: usize,
         put_back_calls: usize,
         full_resets: usize,
         running_resets: usize,
-        cert_greedy_calls: Cell<usize>,
         fail_verify: bool,
         fail_feed: bool,
         fail_keep: Cell<Option<EngError>>,
@@ -1148,15 +1092,12 @@ mod tests {
                 recurrent: vec![0.0; dim],
                 conv_ring: [0; 4],
                 kv_cache: Vec::new(),
-                last_window_hidden: Vec::new(),
                 swa_ring: None,
-                cert_screen: None,
                 verify_calls: 0,
                 feed_calls: 0,
                 put_back_calls: 0,
                 full_resets: 0,
                 running_resets: 0,
-                cert_greedy_calls: Cell::new(0),
                 fail_verify: false,
                 fail_feed: false,
                 fail_keep: Cell::new(None),
@@ -1166,19 +1107,8 @@ mod tests {
             }
         }
 
-        fn with_weights(head_weights: Vec<f32>, vocab: usize, dim: usize) -> Self {
-            let mut backend = Self::new(1, vocab, dim);
-            backend.head_weights = head_weights;
-            backend
-        }
-
         fn with_swa(mut self, spec: SwaRingSpec) -> Self {
             self.swa_ring = Some(spec);
-            self
-        }
-
-        fn with_cert_screen(mut self, screen: CertifiedHeadScreen) -> Self {
-            self.cert_screen = Some(screen);
             self
         }
 
@@ -1232,7 +1162,10 @@ mod tests {
             (0..self.vocab)
                 .map(|v| {
                     let row = &self.head_weights[v * self.dim..(v + 1) * self.dim];
-                    exact_dot_f64(row, hidden) as f32
+                    row.iter()
+                        .zip(hidden.iter())
+                        .fold(0.0f64, |acc, (&w, &xv)| acc + (w as f64) * (xv as f64))
+                        as f32
                 })
                 .collect()
         }
@@ -1283,12 +1216,10 @@ mod tests {
                 });
             }
             self.verify_calls += 1;
-            self.last_window_hidden.clear();
             let mut rows = Vec::with_capacity(tokens.len());
             for (offset, &tok) in tokens.iter().enumerate() {
                 let hidden = self.step_one(tok, pos + offset);
                 rows.push(self.project_hidden(&hidden));
-                self.last_window_hidden.push(hidden);
             }
             if self.wrong_verify_row_count {
                 rows.pop();
@@ -1301,7 +1232,6 @@ mod tests {
             self.recurrent.fill(0.0);
             self.conv_ring = [0; 4];
             self.kv_cache.clear();
-            self.last_window_hidden.clear();
             Ok(())
         }
 
@@ -1309,7 +1239,6 @@ mod tests {
             self.running_resets += 1;
             self.recurrent.fill(0.0);
             self.conv_ring = [0; 4];
-            self.last_window_hidden.clear();
             Ok(())
         }
 
@@ -1350,23 +1279,6 @@ mod tests {
 
         fn swa_ring(&self) -> Option<SwaRingSpec> {
             self.swa_ring
-        }
-
-        fn certified_greedy_row(&self, row: usize, vocab: usize) -> Result<Option<u32>, EngError> {
-            let Some(screen) = &self.cert_screen else {
-                return Ok(None);
-            };
-            if vocab != screen.vocab() {
-                return Ok(None);
-            }
-            let Some(hidden) = self.last_window_hidden.get(row) else {
-                return Ok(None);
-            };
-            self.cert_greedy_calls.set(self.cert_greedy_calls.get() + 1);
-            let res = screen.certify_argmax(hidden, |v| {
-                exact_dot_f64(&self.head_weights[v * self.dim..(v + 1) * self.dim], hidden)
-            })?;
-            Ok(Some(res.token_id))
         }
 
         fn commit_rows(&mut self, committed_rows: usize) -> Result<(), EngError> {
@@ -1691,76 +1603,10 @@ mod tests {
     }
 
     #[test]
-    fn certified_greedy_head_matches_exact_row_argmax() {
-        let vocab = 64;
-        let dim = 16;
-        let mut weights = make_head_weights(0xCE17_0001, vocab, dim);
-
-        // Introduce exact tied rows at indices 9, 27, and 51 to verify lowest-id tie breaking.
-        let tied_row: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.21 - 1.3).cos()).collect();
-        for &idx in &[9usize, 27, 51] {
-            weights[idx * dim..(idx + 1) * dim].copy_from_slice(&tied_row);
-        }
-        // Make one strongly skewed row so interval screening prunes most rows on skewed inputs.
-        let screen = CertifiedHeadScreen::from_row_major(&weights, vocab, dim).unwrap();
-
-        let mut model = StepWindowModel::over(
-            FakeVerifyBackend::with_weights(weights.clone(), vocab, dim).with_cert_screen(screen),
-        );
-        model.feed_rows(&[2, 5, 11]).unwrap();
-
-        // Run a 4-row verify window and check every row against exact host `sample_logits`.
-        model.run_window(&[1, 3, 7, 13]).unwrap();
-        let mut greedy = Sampler::greedy();
-        let mut host_ref = Sampler::greedy();
-        for row in 0..4 {
-            let logits = model.row_logits(row, vocab).unwrap().unwrap();
-            let want = sample_logits("ref", &logits, &mut host_ref, vocab).unwrap();
-            let got = model.draw(row, &mut greedy, vocab).unwrap();
-            assert_eq!(got, want, "row {row} certified greedy mismatch");
-        }
-        assert_eq!(model.backend().cert_greedy_calls.get(), 4);
-
-        // Explicitly verify exact tie-breaking on both a non-zero tied row (rows 9/27/51 -> 9)
-        // and a zero hidden state (all rows tie at 0.0 -> lowest id 0).
-        let aligned_tied: Vec<f32> = tied_row.iter().map(|&v| v * 8.0).collect();
-        model.backend_mut().last_window_hidden[0] = aligned_tied.clone();
-        let tied_logits = model.backend().project_hidden(&aligned_tied);
-        let want_aligned =
-            sample_logits("ref", &tied_logits, &mut Sampler::greedy(), vocab).unwrap();
-        let got_aligned = model.draw(0, &mut greedy, vocab).unwrap();
-        assert_eq!(want_aligned, 9);
-        assert_eq!(got_aligned, 9);
-
-        let zero_hidden = vec![0.0; dim];
-        model.backend_mut().last_window_hidden[0] = zero_hidden.clone();
-        let zero_logits = model.backend().project_hidden(&zero_hidden);
-        let want_tie = sample_logits("ref", &zero_logits, &mut Sampler::greedy(), vocab).unwrap();
-        let got_tie = model.draw(0, &mut greedy, vocab).unwrap();
-        assert_eq!(want_tie, 0);
-        assert_eq!(got_tie, 0);
-        assert_eq!(model.backend().cert_greedy_calls.get(), 6);
-
-        // Armed capture bypasses certified_greedy_row and falls back to sample_logits.
-        let calls_before = model.backend().cert_greedy_calls.get();
-        let mut captured = Sampler::greedy();
-        let handle = captured.arm_capture(4);
-        let got_cap = model.draw(1, &mut captured, vocab).unwrap();
-        let logits_1 = model.row_logits(1, vocab).unwrap().unwrap();
-        let want_cap = sample_logits("ref", &logits_1, &mut Sampler::greedy(), vocab).unwrap();
-        assert_eq!(got_cap, want_cap);
-        assert_eq!(model.backend().cert_greedy_calls.get(), calls_before);
-        assert_eq!(handle.lock().unwrap().positions.len(), 1);
-    }
-
-    #[test]
     fn coordinator_tracks_depth_adaptation_and_early_eos_suppression() {
         // Low marginal per-row cost favors drafting when acceptance is high.
         let cost = VerifyCostModel::with_buckets([(1, 10.0), (2, 10.5), (4, 11.2)], 0.4, 0.1);
-        let weights = make_head_weights(0xC001, 32, 8);
-        let screen = CertifiedHeadScreen::from_row_major(&weights, 32, 8).unwrap();
-        let mut coord: StepVerifyCoordinator<u64> =
-            StepVerifyCoordinator::new(10, 3, cost).with_certified_head(screen);
+        let mut coord: StepVerifyCoordinator<u64> = StepVerifyCoordinator::new(10, 3, cost);
 
         // 1. High acceptance offer -> selects k > 0 and queues two rounds in flight.
         let good_offer = LaneOffer::from_ema(3, 0.9, 0.2, false);
@@ -1819,20 +1665,6 @@ mod tests {
         // Flushing drains remaining deferred metadata in FIFO order and re-enables rounds.
         assert_eq!(coord.flush_all(), vec![102]);
         assert_eq!(coord.next_assumed_pos(), c1.committed_pos);
-
-        // Certified head helper matches exact argmax.
-        let hidden = vec![0.5f32; 8];
-        let cert = coord
-            .certify_greedy(&hidden, |v| {
-                exact_dot_f64(&weights[v * 8..(v + 1) * 8], &hidden)
-            })
-            .unwrap()
-            .expect("certified head attached");
-        let logits: Vec<f32> = (0..32)
-            .map(|v| exact_dot_f64(&weights[v * 8..(v + 1) * 8], &hidden) as f32)
-            .collect();
-        let ref_tok = sample_logits("ref", &logits, &mut Sampler::greedy(), 32).unwrap();
-        assert_eq!(cert.token_id, ref_tok);
     }
 
     #[test]

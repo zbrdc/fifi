@@ -24,13 +24,12 @@
 //! to token: the rings, records and cache planes of its visits. [`keep`] copies the part of it
 //! that cannot be cut back to an earlier position, so a later request can start from that
 //! position. [`scratch`] is where a step's scratch comes from: one declaration both plans and
-//! allocates it. [`head`] is the final norm and the projection onto the vocabulary, and
-//! [`cert_head`] adds lossless certified quantized greedy screening over vocabulary rows.
+//! allocates it. [`head`] is the final norm and the projection onto the vocabulary.
 //! [`replay`] records one-row or budgeted multi-layout steps and replays them under a session
 //! VRAM limit with generation-based invalidation. [`async_pipe`] tracks a bounded two-round
 //! in-flight decode pipeline with overshoot correction and deferred resource release. [`verify`]
-//! wires shared multi-row speculative verification, recurrent rollback, certified greedy draws,
-//! and multi-round coordination over any step backend. [`tail`]
+//! wires shared multi-row speculative verification, recurrent rollback, and multi-round
+//! coordination over any step backend. [`tail`]
 //! is the token tail of a decode step: the embedding gather before it and the pick after it, on
 //! the device.
 //!
@@ -64,11 +63,6 @@ pub(crate) mod attend;
 pub(crate) mod block_sketch;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod card_device;
-#[allow(
-    dead_code,
-    reason = "host builds compile and test the certified quantized greedy head; CUDA families adopt it incrementally"
-)]
-pub(crate) mod cert_head;
 #[allow(
     dead_code,
     reason = "host builds compile and test causal rolling-prefix chunk identity; CUDA families adopt StepDormantExecutor incrementally"
