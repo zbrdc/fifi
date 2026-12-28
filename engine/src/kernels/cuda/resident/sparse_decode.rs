@@ -29,9 +29,7 @@ use std::ffi::c_int;
 
 use super::sparse_topk::{MAX_CELLS, MAX_N_KV_HEAD, MAX_TOP_K};
 use crate::EngError;
-use crate::kernels::cuda::context::{
-    Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
-};
+use crate::kernels::cuda::context::{Claim, CudaContext, DeviceRange, DeviceStream, require_fit};
 use crate::kernels::cuda::native::resident::sparse_decode::{
     SparseDecodeDataRaw, SparseDecodeInts, SparseDecodeSplitDataRaw, sparse_decode_launch,
     sparse_decode_score_ordered_launch, sparse_decode_split_launch,
@@ -278,11 +276,7 @@ impl CudaContext {
         if let Some(proj) = data.proj.as_ref() {
             read.push(Claim::of("proj", proj, gate));
         }
-        for (i, claim) in written.iter().enumerate() {
-            for other in written[i + 1..].iter().chain(read.iter()) {
-                require_apart(claim, other)?;
-            }
-        }
+        Claim::require_written_apart(&written, &read)?;
         let raw = SparseDecodeDataRaw {
             q: self.raw_range(&data.q)?,
             k_codes: self.raw_range(&data.k_codes)?,
@@ -394,11 +388,7 @@ impl CudaContext {
         if let Some(proj) = data.proj.as_ref() {
             read.push(Claim::of("proj", proj, gate));
         }
-        for (i, claim) in written.iter().enumerate() {
-            for other in written[i + 1..].iter().chain(read.iter()) {
-                require_apart(claim, other)?;
-            }
-        }
+        Claim::require_written_apart(&written, &read)?;
         let raw = SparseDecodeSplitDataRaw {
             q: self.raw_range(&data.q)?,
             k_codes: self.raw_range(&data.k_codes)?,

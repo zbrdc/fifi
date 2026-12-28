@@ -21,9 +21,7 @@
 use std::ffi::c_int;
 
 use crate::EngError;
-use crate::kernels::cuda::context::{
-    Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
-};
+use crate::kernels::cuda::context::{Claim, CudaContext, DeviceRange, DeviceStream, require_fit};
 use crate::kernels::cuda::native::resident::sparse_score::{
     SparseScoreDataRaw, SparseScoreInts, SparseScoreWordsRaw, sparse_score_launch,
 };
@@ -237,11 +235,7 @@ impl CudaContext {
             Claim::of("sketch", &data.sketch, sketch),
             Claim::of("pos", &pos, 4),
         ];
-        for (i, claim) in written.iter().enumerate() {
-            for other in written[i + 1..].iter().chain(read.iter()) {
-                require_apart(claim, other)?;
-            }
-        }
+        Claim::require_written_apart(&written, &read)?;
         let raw = SparseScoreDataRaw {
             q: self.raw_range(&data.q)?,
             basis: self.raw_range(&data.basis)?,

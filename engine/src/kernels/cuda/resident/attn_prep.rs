@@ -347,11 +347,7 @@ fn check_apart(call: &AttnPrepCall<'_>) -> Result<(), EngError> {
         read.push(Claim::of("q_norm", q_norm, norm_bytes(shape.head_dim)));
         read.push(Claim::of("k_norm", k_norm, norm_bytes(shape.head_dim)));
     }
-    for (i, claim) in written.iter().enumerate() {
-        for other in written[i + 1..].iter().chain(read.iter()) {
-            require_apart(claim, other)?;
-        }
-    }
+    Claim::require_written_apart(&written, &read)?;
     if let Some(inv_freq) = &call.inv_freq {
         let table = Claim::of("inv_freq", inv_freq, shape.n_rot / 2 * 4);
         for claim in &written {
@@ -524,11 +520,7 @@ fn check_rows_apart_for(call: &AttnPrepRowsCall<'_>, cache_rows: usize) -> Resul
         read.push(Claim::of("q_norm", q_norm, norm_bytes(shape.head_dim)));
         read.push(Claim::of("k_norm", k_norm, norm_bytes(shape.head_dim)));
     }
-    for (i, claim) in written.iter().enumerate() {
-        for other in written[i + 1..].iter().chain(read.iter()) {
-            require_apart(claim, other)?;
-        }
-    }
+    Claim::require_written_apart(&written, &read)?;
     if let Some(inv_freq) = &call.inv_freq {
         let table = Claim::of("inv_freq", inv_freq, shape.n_rot / 2 * 4);
         for claim in &written {

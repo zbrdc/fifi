@@ -1289,7 +1289,7 @@ impl<'b> GemmQIds<'b> {
     ) -> Result<Self, EngError> {
         check_build_ids_rules(shape)?;
         let inverse = check_host_ids(&shape, &host)?;
-        require_written_apart(&ids_out_claims(&out, &shape)?, &[])?;
+        Claim::require_written_apart(&ids_out_claims(&out, &shape)?, &[])?;
         write_ints(stream, &out.ids_dst, host.ids_dst)?;
         write_ints(stream, &out.ids_src1, &inverse)?;
         write_ints(stream, &out.expert_bounds, host.expert_bounds)?;
@@ -1312,7 +1312,7 @@ impl<'b> GemmQIds<'b> {
     ) -> Result<Self, EngError> {
         check_build_ids_rules(shape)?;
         check_host_ids_span(&shape, &host, span)?;
-        require_written_apart(&ids_out_claims(&out, &shape)?, &[])?;
+        Claim::require_written_apart(&ids_out_claims(&out, &shape)?, &[])?;
         Ok(Self {
             shape,
             ids_src1: out.ids_src1,
@@ -1370,15 +1370,6 @@ pub(crate) struct GemmQMmidCall<'b> {
     pub(crate) y_scale: Option<DeviceRange<'b>>,
 }
 
-fn require_written_apart(written: &[Claim<'_>], read: &[Claim<'_>]) -> Result<(), EngError> {
-    for (i, claim) in written.iter().enumerate() {
-        for other in written[i + 1..].iter().chain(read) {
-            require_apart(claim, other)?;
-        }
-    }
-    Ok(())
-}
-
 impl CudaContext {
     /// Guards router ids into `ids_g` and builds compact `expert_bounds`, `ids_dst`, and
     /// `ids_src1` on `stream`, returning a validated [`GemmQIds`] handle.
@@ -1424,7 +1415,7 @@ impl CudaContext {
             require_fit("weights", weights, rows_bytes, 4)?;
             read.push(Claim::of("weights", weights, rows_bytes));
         }
-        require_written_apart(&written, &read)?;
+        Claim::require_written_apart(&written, &read)?;
         let status = match &call.status {
             Some(s) => Some(self.raw_range(s)?),
             None => None,

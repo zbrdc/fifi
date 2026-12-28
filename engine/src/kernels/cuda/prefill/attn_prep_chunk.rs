@@ -33,9 +33,7 @@
 use std::ffi::c_int;
 
 use crate::EngError;
-use crate::kernels::cuda::context::{
-    Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
-};
+use crate::kernels::cuda::context::{Claim, CudaContext, DeviceRange, DeviceStream, require_fit};
 use crate::kernels::cuda::native::prefill::attn_prep_chunk::{
     AttnPrepChunkInts, AttnPrepChunkRaw, PrepChunkOut, attn_prep_chunk_launch,
 };
@@ -311,12 +309,7 @@ fn check_apart(call: &AttnPrepChunkCall<'_>) -> Result<(), EngError> {
     if let Some(inv_freq) = &call.inv_freq {
         read.push(Claim::of("inv_freq", inv_freq, shape.n_rot / 2 * 4));
     }
-    for (i, claim) in written.iter().enumerate() {
-        for other in written[i + 1..].iter().chain(read.iter()) {
-            require_apart(claim, other)?;
-        }
-    }
-    Ok(())
+    Claim::require_written_apart(&written, &read)
 }
 
 impl CudaContext {

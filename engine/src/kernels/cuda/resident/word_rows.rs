@@ -17,7 +17,7 @@ use std::mem::size_of;
 use crate::EngError;
 use crate::kernels::cuda::{
     CudaContext, DeviceRange, DeviceStream,
-    context::{Claim, require_apart, require_fit},
+    context::{Claim, require_fit},
 };
 
 use super::super::native::resident::word_rows as native;
@@ -46,16 +46,6 @@ fn require_words(name: &str, range: &DeviceRange<'_>) -> Result<(), EngError> {
     )))
 }
 
-/// `BadRequest` when a written claim shares a byte with another written claim or a read one.
-fn require_written_apart(written: &[Claim<'_>], read: &[Claim<'_>]) -> Result<(), EngError> {
-    for (at, claim) in written.iter().enumerate() {
-        for other in written[at + 1..].iter().chain(read) {
-            require_apart(claim, other)?;
-        }
-    }
-    Ok(())
-}
-
 impl CudaContext {
     /// Zero every row of `rows` in one launch on `stream`.
     pub(crate) fn zero_word_rows(
@@ -71,7 +61,7 @@ impl CudaContext {
             .iter()
             .map(|row| Claim::of("word row", row, row.bytes()))
             .collect();
-        require_written_apart(&claims, &[])?;
+        Claim::require_written_apart(&claims, &[])?;
         self.ensure_usable()?;
         let raw = rows
             .iter()
@@ -108,7 +98,7 @@ impl CudaContext {
                 Claim::of("word row destination", destination, destination.bytes())
             })
             .collect();
-        require_written_apart(&destinations, &sources)?;
+        Claim::require_written_apart(&destinations, &sources)?;
         self.ensure_usable()?;
         let raw = pairs
             .iter()

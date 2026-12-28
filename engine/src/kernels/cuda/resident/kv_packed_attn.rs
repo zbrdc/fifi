@@ -13,9 +13,7 @@ use std::ffi::c_int;
 
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvPlanePair, KvRowShape};
-use crate::kernels::cuda::context::{
-    Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
-};
+use crate::kernels::cuda::context::{Claim, CudaContext, DeviceRange, DeviceStream, require_fit};
 use crate::kernels::cuda::native::resident::kv_packed_attn::{
     AttnPackedDecodeRaw, KV_PACKED_INT4_ASYM_G32, KV_PACKED_INT4_SYM_G32, KV_PACKED_INT4_SYM_G64,
     KV_PACKED_INT5_SYM_G32, KV_PACKED_INT6_SYM_G32, KV_PACKED_INT8_SYM_G32, KvPackedPackRaw,
@@ -580,15 +578,6 @@ fn check_plane(
     Ok((lo_need, hi_need, sc_need))
 }
 
-fn check_disjoint(written: &[Claim<'_>], read: &[Claim<'_>]) -> Result<(), EngError> {
-    for (i, w) in written.iter().enumerate() {
-        for other in written[i + 1..].iter().chain(read.iter()) {
-            require_apart(w, other)?;
-        }
-    }
-    Ok(())
-}
-
 impl CudaContext {
     /// Packs `[rows][n_kv_head][head_dim]` F32 K/V inputs into genuine packed physical planes.
     pub(crate) fn kv_packed_pack(
@@ -674,7 +663,7 @@ impl CudaContext {
             require_fit("status_ptr", st, 4, 4)?;
             written.push(Claim::of("status_ptr", st, 4));
         }
-        check_disjoint(&written, &read)?;
+        Claim::require_written_apart(&written, &read)?;
 
         let raw = KvPackedPackRaw {
             k: self.raw_range(&call.k)?,
@@ -800,7 +789,7 @@ impl CudaContext {
             call.k_sink.as_ref(),
             call.v_sink.as_ref(),
         )?;
-        check_disjoint(&written, &read)?;
+        Claim::require_written_apart(&written, &read)?;
 
         let raw = AttnPackedDecodeRaw {
             q: self.raw_range(&call.q)?,
@@ -936,7 +925,7 @@ impl CudaContext {
             call.k_sink.as_ref(),
             call.v_sink.as_ref(),
         )?;
-        check_disjoint(&written, &read)?;
+        Claim::require_written_apart(&written, &read)?;
 
         let raw = AttnPackedDecodeRaw {
             q: self.raw_range(&call.q)?,
@@ -1222,7 +1211,7 @@ impl CudaContext {
             require_fit("learned_sinks", ls, ls_bytes, 4)?;
             read.push(Claim::of("learned_sinks", ls, ls_bytes));
         }
-        check_disjoint(&written, &read)?;
+        Claim::require_written_apart(&written, &read)?;
 
         let raw = AttnPackedDecodeRaw {
             q: self.raw_range(&call.q)?,

@@ -193,12 +193,7 @@ fn check_kv_carrier(tag: &str, shape: &Kv8Shape, data: &Kv8Data<'_>) -> Result<(
         Claim::of("v_scales", &data.v_scales, scales),
     ];
     let read = [Claim::of("k", &data.k, rows), Claim::of("v", &data.v, rows)];
-    for (i, w) in written.iter().enumerate() {
-        for other in written[i + 1..].iter().chain(read.iter()) {
-            require_apart(w, other)?;
-        }
-    }
-    Ok(())
+    Claim::require_written_apart(&written, &read)
 }
 
 impl CudaContext {
@@ -553,11 +548,7 @@ impl CudaContext {
             Claim::of("k", &call.k, in_bytes),
             Claim::of("v", &call.v, in_bytes),
         ];
-        for (i, w) in written.iter().enumerate() {
-            for other in written[i + 1..].iter().chain(read.iter()) {
-                require_apart(w, other)?;
-            }
-        }
+        Claim::require_written_apart(&written, &read)?;
         let raw = Kv4PackRaw {
             k: self.raw_range(&call.k)?,
             v: self.raw_range(&call.v)?,

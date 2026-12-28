@@ -23,9 +23,7 @@
 use std::ffi::c_int;
 
 use crate::EngError;
-use crate::kernels::cuda::context::{
-    Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
-};
+use crate::kernels::cuda::context::{Claim, CudaContext, DeviceRange, DeviceStream, require_fit};
 use crate::kernels::cuda::native::resident::kv_f16_append::{
     KvF16DataRaw, KvF16Ints, kv_f16_append_launch,
 };
@@ -172,11 +170,7 @@ impl CudaContext {
             Claim::of("v", &data.v, rows),
             Claim::of("pos", &pos, 4),
         ];
-        for (i, claim) in written.iter().enumerate() {
-            for other in written[i + 1..].iter().chain(read.iter()) {
-                require_apart(claim, other)?;
-            }
-        }
+        Claim::require_written_apart(&written, &read)?;
         let raw = KvF16DataRaw {
             k: self.raw_range(&data.k)?,
             v: self.raw_range(&data.v)?,

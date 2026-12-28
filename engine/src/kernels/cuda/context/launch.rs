@@ -327,6 +327,16 @@ impl<'a> Claim<'a> {
             bytes,
         }
     }
+
+    /// Rejects with `BadRequest` on any overlap within `written` or between `written` and `read`.
+    pub(crate) fn require_written_apart(written: &[Self], read: &[Self]) -> Result<(), EngError> {
+        for (i, claim) in written.iter().enumerate() {
+            for other in written[i + 1..].iter().chain(read) {
+                require_apart(claim, other)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `BadRequest` when the two claims share a byte of one allocation.

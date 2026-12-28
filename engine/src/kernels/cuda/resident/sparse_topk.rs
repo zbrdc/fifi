@@ -23,9 +23,7 @@
 use std::ffi::c_int;
 
 use crate::EngError;
-use crate::kernels::cuda::context::{
-    Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
-};
+use crate::kernels::cuda::context::{Claim, CudaContext, DeviceRange, DeviceStream, require_fit};
 use crate::kernels::cuda::native::resident::sparse_topk::{
     SparseBlockMassDataRaw, SparseBlockMassInts, SparseTopkDataRaw, SparseTopkInts,
     SparseTopkPackedDataRaw, SparseTopkPackedInts, SparseTopkWordsRaw, sparse_block_mass_launch,
@@ -313,15 +311,6 @@ fn check_packed_shape(shape: &SparseTopkPackedShape) -> Result<SparseTopkPackedI
     })
 }
 
-fn check_claims_apart(written: &[Claim<'_>], read: &[Claim<'_>]) -> Result<(), EngError> {
-    for (i, claim) in written.iter().enumerate() {
-        for other in written[i + 1..].iter().chain(read.iter()) {
-            require_apart(claim, other)?;
-        }
-    }
-    Ok(())
-}
-
 impl CudaContext {
     /// Queues the sparse-attention deterministic top-K of `data` on `stream`: one block of 512
     /// threads per KV head selects at cells `*pos + 1` of the scores plane. Returns when the
@@ -365,7 +354,7 @@ impl CudaContext {
             Claim::of("scores", &data.scores, scores),
             Claim::of("pos", &pos, 4),
         ];
-        check_claims_apart(&written, &read)?;
+        Claim::require_written_apart(&written, &read)?;
         let raw = SparseTopkDataRaw {
             scores: self.raw_range(&data.scores)?,
             indices: self.raw_range(&data.indices)?,
@@ -407,7 +396,7 @@ impl CudaContext {
             Claim::of("scores", &data.scores, scores),
             Claim::of("pos", &pos, 4),
         ];
-        check_claims_apart(&written, &read)?;
+        Claim::require_written_apart(&written, &read)?;
         let raw = SparseBlockMassDataRaw {
             scores: self.raw_range(&data.scores)?,
             block_sums: self.raw_range(&data.block_sums)?,
@@ -468,7 +457,7 @@ impl CudaContext {
             Claim::of("scores", &data.scores, scores),
             Claim::of("active_blocks", &active_blocks, 4),
         ];
-        check_claims_apart(&written, &read)?;
+        Claim::require_written_apart(&written, &read)?;
         let raw = SparseTopkPackedDataRaw {
             scores: self.raw_range(&data.scores)?,
             indices: self.raw_range(&data.indices)?,

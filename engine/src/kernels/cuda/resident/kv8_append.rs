@@ -272,12 +272,7 @@ fn check_apart(data: &Kv8Data<'_>, shape: &Kv8Shape) -> Result<(), EngError> {
         Claim::of("v_scales", &data.v_scales, scales),
     ];
     let read = [Claim::of("k", &data.k, rows), Claim::of("v", &data.v, rows)];
-    for (i, claim) in written.iter().enumerate() {
-        for other in written[i + 1..].iter().chain(read.iter()) {
-            require_apart(claim, other)?;
-        }
-    }
-    Ok(())
+    Claim::require_written_apart(&written, &read)
 }
 
 /// Only valid after [`check_shape`], [`check_fit`] and [`check_apart`].

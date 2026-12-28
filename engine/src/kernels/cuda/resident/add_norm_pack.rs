@@ -28,7 +28,7 @@
 use std::ffi::c_int;
 
 use crate::EngError;
-use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
+use crate::kernels::cuda::context::{Claim, require_fit};
 use crate::kernels::cuda::native::resident::add_norm_pack::{
     AddNormInts, AddNormRaw, add_norm_pack_launch,
 };
@@ -153,12 +153,7 @@ fn check_apart(call: &AddNormCall<'_>, need: &Sizes) -> Result<(), EngError> {
             .as_ref()
             .map(|delta| Claim::of("delta", delta, need.row)),
     );
-    for (i, claim) in written.iter().enumerate() {
-        for other in written[i + 1..].iter().chain(read.iter()) {
-            require_apart(claim, other)?;
-        }
-    }
-    Ok(())
+    Claim::require_written_apart(&written, &read)
 }
 
 impl CudaContext {
