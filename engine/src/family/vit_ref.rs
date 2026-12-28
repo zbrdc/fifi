@@ -670,6 +670,7 @@ pub(crate) fn spatial_merge_project(
 pub(crate) struct VitEncoderWeights<'a> {
     pub(crate) patch_embed: LinearRef<'a>,
     pub(crate) pos_embed: Option<&'a [f32]>,
+    pub(crate) pre_norm: Option<NormWeights<'a>>,
     pub(crate) blocks: &'a [VitBlockWeights<'a>],
     pub(crate) rope: Option<&'a Rotary2DTable>,
     pub(crate) merger: MergeProjectorWeights<'a>,
@@ -697,6 +698,9 @@ pub(crate) fn vit_encode_patches(
         for (h, &p) in hidden.iter_mut().zip(pos.iter()) {
             *h = (f64::from(*h) + f64::from(p)) as f32;
         }
+    }
+    if let Some(pre_norm) = &encoder.pre_norm {
+        hidden = apply_norm_rows(&hidden, tokens, vision_hidden, pre_norm)?;
     }
     for block in encoder.blocks {
         hidden = vit_block_forward(&hidden, tokens, vision_hidden, block, encoder.rope)?;
@@ -1021,6 +1025,7 @@ mod tests {
                 out_dim: 4,
             },
             pos_embed: Some(&pos),
+            pre_norm: None,
             blocks: &[siglip_block],
             rope: None,
             merger,
@@ -1097,6 +1102,7 @@ mod tests {
                 out_dim: 4,
             },
             pos_embed: None,
+            pre_norm: None,
             blocks: &qwen_blocks,
             rope: Some(&rope),
             merger,

@@ -10,17 +10,24 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::EngError;
-use crate::family::gguf_model::expect_architecture;
+use crate::family::media_input::{
+    FrameSource, ImageContainer, ImageFrameSequence, MediaLimits, MediaMime, PatchTensor,
+    PreprocessConfig, RgbImage, decode_image_bytes, preprocess_image, preprocess_video,
+    sniff_container,
+};
 use crate::family::mem::resource_ledger::{
     CommittedAllocation, PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerId,
+};
+use crate::family::mmproj::{EncodedMedia, MediaModality, MmprojEncoder, MmprojSpec};
+use crate::family::vit_ref::{
+    AttentionSpan, LinearRef, MergeProjectorWeights, MlpWeights, NormKind, NormWeights,
+    VitAttentionWeights, VitBlockWeights, VitEncoderWeights, build_rotary_2d_merge_order,
+    vit_encode_patches,
 };
 use crate::weights::{
     GgufHeader, GgufLimits, GgufTensor, GgufWeights, MetaValue, check_dequantizable, dequantize,
 };
 
-const CLIP_ARCH: &str = "clip";
-const VISION_PREFIX: &str = "clip.vision";
-const VISION_ATTN_PREFIX: &str = "clip.vision.attention";
 const LOADER_LIMITS: GgufLimits = GgufLimits {
     max_header_bytes: 64 << 20,
     max_tensor_bytes: 1 << 30,
@@ -29,108 +36,83 @@ const LOADER_LIMITS: GgufLimits = GgufLimits {
 /// Validated metadata extracted from a GGUF `clip` vision projector header.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct VitGgufMeta {
-    pub(crate) projector_type: String,
-    pub(crate) image_size: usize,
-    pub(crate) patch_size: usize,
-    pub(crate) vision_hidden: usize,
-    pub(crate) ffn_dim: usize,
-    pub(crate) block_count: usize,
-    pub(crate) head_count: usize,
-    pub(crate) text_hidden: usize,
-    pub(crate) layer_norm_epsilon: f64,
-    pub(crate) spatial_merge_size: usize,
-    pub(crate) temporal_patch_size: usize,
+    pub(crate) spec: MmprojSpec,
     pub(crate) rope_theta: Option<f64>,
     pub(crate) use_rms_norm: Option<bool>,
 }
 
 impl VitGgufMeta {
+    pub(crate) fn projector_type(&self) -> &str {
+        self.spec.projector.label()
+    }
+
+    pub(crate) fn image_size(&self) -> usize {
+        self.spec.geometry.image_size
+    }
+
+    pub(crate) fn patch_size(&self) -> usize {
+        self.spec.geometry.patch_size
+    }
+
+    pub(crate) fn vision_hidden(&self) -> usize {
+        self.spec.geometry.embedding_length
+    }
+
+    pub(crate) fn ffn_dim(&self) -> usize {
+        self.spec.geometry.feed_forward_length
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.spec.geometry.block_count
+    }
+
+    pub(crate) fn head_count(&self) -> usize {
+        self.spec.geometry.head_count
+    }
+
+    pub(crate) fn text_hidden(&self) -> usize {
+        self.spec.geometry.projection_dim
+    }
+
+    pub(crate) fn layer_norm_epsilon(&self) -> f64 {
+        f64::from(self.spec.geometry.layer_norm_epsilon)
+    }
+
+    pub(crate) fn spatial_merge_size(&self) -> usize {
+        self.spec.geometry.spatial_merge_size.unwrap_or(1)
+    }
+
+    pub(crate) fn temporal_patch_size(&self) -> usize {
+        self.spec.geometry.temporal_patch_size.unwrap_or(1)
+    }
+
     /// Returns the flattened input width `3 * temporal_patch_size * patch_size^2`.
     pub(crate) fn patch_dim(&self) -> Result<usize, EngError> {
-        let p2 = checked_mul(self.patch_size, self.patch_size, "patch area")?;
-        let tp2 = checked_mul(self.temporal_patch_size, p2, "temporal patch area")?;
+        let p2 = checked_mul(self.patch_size(), self.patch_size(), "patch area")?;
+        let tp2 = checked_mul(self.temporal_patch_size(), p2, "temporal patch area")?;
         checked_mul(3, tp2, "patch_dim")
     }
 
     /// Returns the merged input width `spatial_merge_size^2 * vision_hidden`.
     pub(crate) fn merged_dim(&self) -> Result<usize, EngError> {
-        let area = checked_mul(
-            self.spatial_merge_size,
-            self.spatial_merge_size,
-            "spatial merge area",
-        )?;
-        checked_mul(area, self.vision_hidden, "merged_dim")
+        let merge = self.spatial_merge_size();
+        let area = checked_mul(merge, merge, "spatial merge area")?;
+        checked_mul(area, self.vision_hidden(), "merged_dim")
     }
 
-    /// Parses and validates `clip` vision encoder metadata from `header`.
+    /// Parses and validates `clip` vision encoder metadata via [`MmprojSpec::from_header`].
     pub(crate) fn from_header(header: &GgufHeader) -> Result<Self, EngError> {
-        expect_architecture(header, CLIP_ARCH, EngError::Checkpoint)?;
-        if !matches!(
-            header.meta("clip.has_vision_encoder"),
-            Some(MetaValue::Bool(true))
-        ) {
-            return Err(EngError::Checkpoint(
-                "vit gguf: clip.has_vision_encoder must be true".to_owned(),
-            ));
-        }
-        let projector_type = read_nonempty_str(header, "clip.projector_type")?;
-        let image_size = header.meta_arch_nonzero_usize(VISION_PREFIX, "image_size")?;
-        let patch_size = header.meta_arch_nonzero_usize(VISION_PREFIX, "patch_size")?;
-        let vision_hidden = header.meta_arch_nonzero_usize(VISION_PREFIX, "embedding_length")?;
-        let ffn_dim = header.meta_arch_nonzero_usize(VISION_PREFIX, "feed_forward_length")?;
-        let block_count = header.meta_arch_nonzero_usize(VISION_PREFIX, "block_count")?;
-        let head_count = header.meta_arch_nonzero_usize(VISION_ATTN_PREFIX, "head_count")?;
-        let text_hidden = header.meta_arch_nonzero_usize(VISION_PREFIX, "projection_dim")?;
-        let layer_norm_epsilon =
-            f64::from(header.meta_arch_positive_f32(VISION_ATTN_PREFIX, "layer_norm_epsilon")?);
-        let spatial_merge_size =
-            read_opt_positive_u32(header, "clip.vision.spatial_merge_size")?.unwrap_or(1);
-        let temporal_patch_size =
-            read_opt_positive_u32(header, "clip.vision.temporal_patch_size")?.unwrap_or(1);
+        let spec = MmprojSpec::from_header(header)?;
         let rope_theta = read_opt_positive_f32(header, "clip.vision.attention.rope_theta")?;
         let use_rms_norm = read_opt_bool(header, "clip.vision.use_rms_norm")?;
         let meta = Self {
-            projector_type,
-            image_size,
-            patch_size,
-            vision_hidden,
-            ffn_dim,
-            block_count,
-            head_count,
-            text_hidden,
-            layer_norm_epsilon,
-            spatial_merge_size,
-            temporal_patch_size,
+            spec,
             rope_theta,
             use_rms_norm,
         };
-        meta.validate_geometry()?;
+        let _ = meta.patch_dim()?;
+        let _ = meta.merged_dim()?;
         Ok(meta)
-    }
-
-    fn validate_geometry(&self) -> Result<(), EngError> {
-        if !self.vision_hidden.is_multiple_of(self.head_count) {
-            return Err(EngError::Checkpoint(format!(
-                "vit gguf: embedding_length {} is not divisible by head_count {}",
-                self.vision_hidden, self.head_count
-            )));
-        }
-        if !self.image_size.is_multiple_of(self.patch_size) {
-            return Err(EngError::Checkpoint(format!(
-                "vit gguf: image_size {} is not divisible by patch_size {}",
-                self.image_size, self.patch_size
-            )));
-        }
-        let side = self.image_size / self.patch_size;
-        if !side.is_multiple_of(self.spatial_merge_size) {
-            return Err(EngError::Checkpoint(format!(
-                "vit gguf: patch grid side {side} is not divisible by spatial_merge_size {}",
-                self.spatial_merge_size
-            )));
-        }
-        let _ = self.patch_dim()?;
-        let _ = self.merged_dim()?;
-        Ok(())
     }
 }
 
@@ -265,28 +247,6 @@ pub(crate) fn load_vit_gguf(
 fn checked_mul(a: usize, b: usize, label: &str) -> Result<usize, EngError> {
     a.checked_mul(b)
         .ok_or_else(|| EngError::Checkpoint(format!("vit gguf: {label} overflows usize")))
-}
-
-fn read_nonempty_str(header: &GgufHeader, key: &str) -> Result<String, EngError> {
-    match header.meta(key) {
-        Some(MetaValue::String(s)) if !s.trim().is_empty() => Ok(s.trim().to_owned()),
-        Some(MetaValue::String(_)) => {
-            Err(EngError::Checkpoint(format!("vit gguf: {key} is empty")))
-        }
-        _ => Err(EngError::Checkpoint(format!(
-            "vit gguf: {key} is missing or not a string"
-        ))),
-    }
-}
-
-fn read_opt_positive_u32(header: &GgufHeader, key: &str) -> Result<Option<usize>, EngError> {
-    match header.meta(key) {
-        None => Ok(None),
-        Some(MetaValue::U32(v)) if *v > 0 => Ok(Some(*v as usize)),
-        Some(_) => Err(EngError::Checkpoint(format!(
-            "vit gguf: {key} is not a positive u32"
-        ))),
-    }
 }
 
 fn read_opt_positive_f32(header: &GgufHeader, key: &str) -> Result<Option<f64>, EngError> {
@@ -555,10 +515,10 @@ impl<'a> PlanBuilder<'a> {
                 "vit gguf: missing tensor v.patch_embd.weight".to_owned(),
             ));
         };
-        let p = meta.patch_size as u64;
-        let t = meta.temporal_patch_size as u64;
-        let h = meta.vision_hidden as u64;
-        let channels_t = checked_mul(3, meta.temporal_patch_size, "temporal channels")? as u64;
+        let p = meta.patch_size() as u64;
+        let t = meta.temporal_patch_size() as u64;
+        let h = meta.vision_hidden() as u64;
+        let channels_t = checked_mul(3, meta.temporal_patch_size(), "temporal channels")? as u64;
         let shape_ok = match tensor.dims() {
             [d0, d1] => *d0 == patch_dim as u64 && *d1 == h,
             [d0, d1, d2, d3] => *d0 == p && *d1 == p && *d2 == channels_t && *d3 == h,
@@ -570,14 +530,14 @@ impl<'a> PlanBuilder<'a> {
                 tensor.dims()
             )));
         }
-        let elems = checked_mul(patch_dim, meta.vision_hidden, weight_name)? as u64;
+        let elems = checked_mul(patch_dim, meta.vision_hidden(), weight_name)? as u64;
         self.record_tensor(tensor, elems)?;
-        let bias_name = self.plan_opt_bias("v.patch_embd", meta.vision_hidden)?;
+        let bias_name = self.plan_opt_bias("v.patch_embd", meta.vision_hidden())?;
         Ok(LinearPlan {
             weight_name: weight_name.to_owned(),
             bias_name,
             in_dim: patch_dim,
-            out_dim: meta.vision_hidden,
+            out_dim: meta.vision_hidden(),
         })
     }
 
@@ -677,12 +637,12 @@ impl<'a> PlanBuilder<'a> {
 
     fn plan_block(&mut self, idx: usize, meta: &VitGgufMeta) -> Result<BlockPlan, EngError> {
         let base = format!("v.blk.{idx}");
-        let dim = meta.vision_hidden;
+        let dim = meta.vision_hidden();
         let norm1 = self.plan_norm(&format!("{base}.ln1"), dim, meta.use_rms_norm)?;
         let qkv = self.plan_qkv(&base, dim)?;
         let attn_out = self.plan_linear(&format!("{base}.attn_out"), dim, dim)?;
         let norm2 = self.plan_norm(&format!("{base}.ln2"), dim, meta.use_rms_norm)?;
-        let mlp = self.plan_mlp(&base, dim, meta.ffn_dim)?;
+        let mlp = self.plan_mlp(&base, dim, meta.ffn_dim())?;
         Ok(BlockPlan {
             norm1,
             qkv,
@@ -693,8 +653,8 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn plan_merger(&mut self, meta: &VitGgufMeta) -> Result<MergerPlan, EngError> {
-        let post_ln = self.plan_opt_norm("v.post_ln", meta.vision_hidden, meta.use_rms_norm)?;
-        let mm_ln = self.plan_opt_norm("mm.ln", meta.vision_hidden, meta.use_rms_norm)?;
+        let post_ln = self.plan_opt_norm("v.post_ln", meta.vision_hidden(), meta.use_rms_norm)?;
+        let mm_ln = self.plan_opt_norm("mm.ln", meta.vision_hidden(), meta.use_rms_norm)?;
         if post_ln.is_some() && mm_ln.is_some() {
             return Err(EngError::Checkpoint(
                 "vit gguf: found both v.post_ln and mm.ln projector norm tensors".to_owned(),
@@ -718,45 +678,18 @@ impl<'a> PlanBuilder<'a> {
         let fc1_out = usize::try_from(*d1)
             .map_err(|_| EngError::Checkpoint("vit gguf: mm.0 fc1_out overflows usize".into()))?;
         let fc1 = self.plan_linear("mm.0", merged_dim, fc1_out)?;
-        let fc2 = self.plan_linear("mm.2", fc1_out, meta.text_hidden)?;
+        let fc2 = self.plan_linear("mm.2", fc1_out, meta.text_hidden())?;
         Ok(MergerPlan { pre_norm, fc1, fc2 })
     }
 }
 
-fn reject_out_of_range_blocks(header: &GgufHeader, block_count: usize) -> Result<(), EngError> {
-    for tensor in header.tensors() {
-        let name = tensor.name();
-        let Some(rest) = name.strip_prefix("v.blk.") else {
-            continue;
-        };
-        let Some((idx_str, _)) = rest.split_once('.') else {
-            continue;
-        };
-        if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let idx = idx_str.parse::<usize>().map_err(|_| {
-            EngError::Checkpoint(format!(
-                "vit gguf: block tensor {name} index overflows usize"
-            ))
-        })?;
-        if idx >= block_count {
-            return Err(EngError::Checkpoint(format!(
-                "vit gguf: block tensor {name} index {idx} exceeds block_count {block_count}"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn build_load_plan(header: &GgufHeader, meta: &VitGgufMeta) -> Result<VitLoadPlan, EngError> {
-    reject_out_of_range_blocks(header, meta.block_count)?;
     let mut builder = PlanBuilder::new(header);
     let patch_embed = builder.plan_patch_embed(meta)?;
-    let pos_embed_rows = builder.plan_pos_embed(meta.vision_hidden)?;
-    let pre_norm = builder.plan_opt_norm("v.pre_ln", meta.vision_hidden, meta.use_rms_norm)?;
-    let mut blocks = Vec::with_capacity(meta.block_count);
-    for idx in 0..meta.block_count {
+    let pos_embed_rows = builder.plan_pos_embed(meta.vision_hidden())?;
+    let pre_norm = builder.plan_opt_norm("v.pre_ln", meta.vision_hidden(), meta.use_rms_norm)?;
+    let mut blocks = Vec::with_capacity(meta.block_count());
+    for idx in 0..meta.block_count() {
         blocks.push(builder.plan_block(idx, meta)?);
     }
     let merger = builder.plan_merger(meta)?;
@@ -887,15 +820,15 @@ fn decode_planned_weights(
         None => None,
     };
     let pre_norm = match &plan.pre_norm {
-        Some(p) => Some(decode_norm(weights, p, meta.layer_norm_epsilon)?),
+        Some(p) => Some(decode_norm(weights, p, meta.layer_norm_epsilon())?),
         None => None,
     };
     let mut blocks = Vec::with_capacity(plan.blocks.len());
     for block_plan in &plan.blocks {
-        let norm1 = decode_norm(weights, &block_plan.norm1, meta.layer_norm_epsilon)?;
-        let (q, k, v) = decode_qkv(weights, &block_plan.qkv, meta.vision_hidden)?;
+        let norm1 = decode_norm(weights, &block_plan.norm1, meta.layer_norm_epsilon())?;
+        let (q, k, v) = decode_qkv(weights, &block_plan.qkv, meta.vision_hidden())?;
         let out = decode_linear(weights, &block_plan.attn_out)?;
-        let norm2 = decode_norm(weights, &block_plan.norm2, meta.layer_norm_epsilon)?;
+        let norm2 = decode_norm(weights, &block_plan.norm2, meta.layer_norm_epsilon())?;
         let mlp = decode_mlp(weights, &block_plan.mlp)?;
         blocks.push(OwnedVitBlock {
             norm1,
@@ -905,12 +838,12 @@ fn decode_planned_weights(
         });
     }
     let merger_pre_norm = match &plan.merger.pre_norm {
-        Some(p) => Some(decode_norm(weights, p, meta.layer_norm_epsilon)?),
+        Some(p) => Some(decode_norm(weights, p, meta.layer_norm_epsilon())?),
         None => None,
     };
     let fc1 = decode_linear(weights, &plan.merger.fc1)?;
     let fc2 = decode_linear(weights, &plan.merger.fc2)?;
-    let spatial_merge_size = meta.spatial_merge_size;
+    let spatial_merge_size = meta.spatial_merge_size();
     Ok(LoadedVitWeights {
         header_sha256: weights.header().header_sha256(),
         meta,
@@ -928,6 +861,243 @@ fn decode_planned_weights(
         host_f32_bytes,
         _allocation: None,
     })
+}
+
+fn as_linear_ref(layer: &OwnedLinear) -> LinearRef<'_> {
+    LinearRef {
+        weight: &layer.weight,
+        bias: layer.bias.as_deref(),
+        in_dim: layer.in_dim,
+        out_dim: layer.out_dim,
+    }
+}
+
+fn as_norm_weights(norm: &OwnedNorm) -> NormWeights<'_> {
+    let kind = match norm.kind {
+        OwnedNormKind::Layer => NormKind::Layer,
+        OwnedNormKind::Rms => NormKind::Rms,
+    };
+    NormWeights {
+        kind,
+        weight: &norm.weight,
+        bias: norm.bias.as_deref(),
+        eps: norm.eps,
+    }
+}
+
+fn as_block_weights(block: &OwnedVitBlock, heads: usize) -> VitBlockWeights<'_> {
+    let mlp = match &block.mlp {
+        OwnedMlp::Gelu { fc1, fc2 } => MlpWeights::Gelu {
+            fc1: as_linear_ref(fc1),
+            fc2: as_linear_ref(fc2),
+        },
+        OwnedMlp::SwiGlu { gate, up, down } => MlpWeights::SwiGlu {
+            gate: as_linear_ref(gate),
+            up: as_linear_ref(up),
+            down: as_linear_ref(down),
+        },
+    };
+    VitBlockWeights {
+        norm1: as_norm_weights(&block.norm1),
+        attn: VitAttentionWeights {
+            heads,
+            q: as_linear_ref(&block.attn.q),
+            k: as_linear_ref(&block.attn.k),
+            v: as_linear_ref(&block.attn.v),
+            out: as_linear_ref(&block.attn.out),
+        },
+        norm2: as_norm_weights(&block.norm2),
+        mlp,
+        span: AttentionSpan::Full,
+    }
+}
+
+fn container_mime(container: ImageContainer) -> MediaMime {
+    match container {
+        ImageContainer::PpmP6 => MediaMime::Ppm,
+        ImageContainer::Png => MediaMime::Png,
+        ImageContainer::Jpeg => MediaMime::Jpeg,
+        ImageContainer::Webp => MediaMime::Webp,
+    }
+}
+
+/// CPU reference multimodal encoder uniting `vit_gguf`, `media_input`, `vit_ref`, and `mmproj`.
+///
+/// Decodes supported images via `media_input`, runs `vit_encode_patches`, and returns verified
+/// [`EncodedMedia`] rows ready for [`crate::family::mmproj::PromptSpan`].
+pub(crate) struct GgufMmprojEncoder {
+    weights: LoadedVitWeights,
+    preprocess: PreprocessConfig,
+    limits: MediaLimits,
+}
+
+impl GgufMmprojEncoder {
+    /// Validates `preprocess` and `limits` against `weights` geometry before constructing.
+    pub(crate) fn new(
+        weights: LoadedVitWeights,
+        preprocess: PreprocessConfig,
+        limits: MediaLimits,
+    ) -> Result<Self, EngError> {
+        limits.validate()?;
+        preprocess.validate()?;
+        let expected_patch = u32::try_from(weights.meta.patch_size()).map_err(|_| {
+            EngError::BadRequest("mmproj: patch_size does not fit in u32".to_owned())
+        })?;
+        let expected_merge = u32::try_from(weights.meta.spatial_merge_size()).map_err(|_| {
+            EngError::BadRequest("mmproj: spatial_merge_size does not fit in u32".to_owned())
+        })?;
+        if preprocess.patch_size != expected_patch {
+            return Err(EngError::BadRequest(format!(
+                "mmproj: preprocess patch_size {} does not match weights patch_size {expected_patch}",
+                preprocess.patch_size
+            )));
+        }
+        if preprocess.spatial_merge_size != expected_merge {
+            return Err(EngError::BadRequest(format!(
+                "mmproj: preprocess spatial_merge_size {} does not match weights spatial_merge_size {expected_merge}",
+                preprocess.spatial_merge_size
+            )));
+        }
+        Ok(Self {
+            weights,
+            preprocess,
+            limits,
+        })
+    }
+
+    /// Returns the loaded weights and authoritative [`MmprojSpec`].
+    pub(crate) fn weights(&self) -> &LoadedVitWeights {
+        &self.weights
+    }
+
+    /// Encodes a pre-packed [`PatchTensor`] through the `f64`-accumulated ViT reference path.
+    pub(crate) fn encode_patches(&self, patches: &PatchTensor) -> Result<EncodedMedia, EngError> {
+        let meta = &self.weights.meta;
+        let expected_dim = meta.patch_dim()?;
+        if patches.patch_dim != expected_dim {
+            return Err(EngError::BadRequest(format!(
+                "mmproj: patch_dim {} does not match weights patch_dim {expected_dim}",
+                patches.patch_dim
+            )));
+        }
+        let grid_t = usize::try_from(patches.grid_t)
+            .map_err(|_| EngError::BadRequest("mmproj: grid_t overflows usize".to_owned()))?;
+        let grid_h = usize::try_from(patches.grid_h)
+            .map_err(|_| EngError::BadRequest("mmproj: grid_h overflows usize".to_owned()))?;
+        let grid_w = usize::try_from(patches.grid_w)
+            .map_err(|_| EngError::BadRequest("mmproj: grid_w overflows usize".to_owned()))?;
+        let merge = meta.spatial_merge_size();
+        if grid_t == 0 || grid_h == 0 || grid_w == 0 {
+            return Err(EngError::BadRequest(
+                "mmproj: patch grid dimensions must be positive".to_owned(),
+            ));
+        }
+        if !grid_h.is_multiple_of(merge) || !grid_w.is_multiple_of(merge) {
+            return Err(EngError::BadRequest(format!(
+                "mmproj: patch grid {grid_h}x{grid_w} is not divisible by merge size {merge}"
+            )));
+        }
+        let tokens = checked_mul(grid_t, checked_mul(grid_h, grid_w, "spatial")?, "tokens")?;
+        if let Some(pos_rows) = self.weights.pos_embed_rows
+            && pos_rows != tokens
+        {
+            return Err(EngError::BadRequest(format!(
+                "mmproj: pos_embed rows {pos_rows} do not match patch token count {tokens}"
+            )));
+        }
+        let rope = match meta.rope_theta {
+            Some(theta) => {
+                let head_dim = meta.vision_hidden() / meta.head_count();
+                Some(build_rotary_2d_merge_order(
+                    grid_t, grid_h, grid_w, merge, head_dim, theta,
+                )?)
+            }
+            None => None,
+        };
+        let blocks: Vec<VitBlockWeights<'_>> = self
+            .weights
+            .blocks
+            .iter()
+            .map(|b| as_block_weights(b, meta.head_count()))
+            .collect();
+        let encoder = VitEncoderWeights {
+            patch_embed: as_linear_ref(&self.weights.patch_embed),
+            pos_embed: self.weights.pos_embed.as_deref(),
+            pre_norm: self.weights.pre_norm.as_ref().map(as_norm_weights),
+            blocks: &blocks,
+            rope: rope.as_ref(),
+            merger: MergeProjectorWeights {
+                spatial_merge_size: self.weights.merger.spatial_merge_size,
+                pre_norm: self.weights.merger.pre_norm.as_ref().map(as_norm_weights),
+                fc1: as_linear_ref(&self.weights.merger.fc1),
+                fc2: as_linear_ref(&self.weights.merger.fc2),
+            },
+        };
+        let rows = vit_encode_patches(&patches.values, tokens, &encoder)?;
+        let merged_h = grid_h / merge;
+        let merged_w = grid_w / merge;
+        let merged_tokens = checked_mul(grid_t, merged_h * merged_w, "merged tokens")?;
+        EncodedMedia::new(
+            rows,
+            merged_tokens,
+            meta.text_hidden(),
+            (grid_t, merged_h, merged_w),
+            patches.content_digest,
+        )
+    }
+
+    /// Preprocesses and encodes one decoded `RgbImage`.
+    ///
+    /// Models with `temporal_patch_size > 1` pad the single frame via [`preprocess_video`],
+    /// which hashes the padded frame pair under the video patch domain tag.
+    pub(crate) fn encode_image(&self, img: &RgbImage) -> Result<EncodedMedia, EngError> {
+        self.limits
+            .validate_dimensions("image", img.width, img.height)?;
+        let temporal = self.weights.meta.temporal_patch_size();
+        let patches = if temporal == 1 {
+            preprocess_image(img, &self.preprocess)?
+        } else {
+            let seq = ImageFrameSequence::new(vec![img.clone()]);
+            preprocess_video(&seq, temporal, &self.limits, &self.preprocess)?
+        };
+        self.encode_patches(&patches)
+    }
+
+    /// Samples, preprocesses, and encodes decoded video frames from `source`.
+    pub(crate) fn encode_video_frames(
+        &self,
+        source: &dyn FrameSource,
+    ) -> Result<EncodedMedia, EngError> {
+        let temporal = self.weights.meta.temporal_patch_size();
+        let patches = preprocess_video(source, temporal, &self.limits, &self.preprocess)?;
+        self.encode_patches(&patches)
+    }
+}
+
+impl MmprojEncoder for GgufMmprojEncoder {
+    fn encode(
+        &self,
+        spec: &MmprojSpec,
+        modality: MediaModality,
+        payload: &[u8],
+    ) -> Result<EncodedMedia, EngError> {
+        if spec.header_sha256 != self.weights.header_sha256 {
+            return Err(EngError::BadRequest(
+                "mmproj: spec header_sha256 does not match loaded encoder weights".to_owned(),
+            ));
+        }
+        match modality {
+            MediaModality::Image => {
+                let container = sniff_container(payload)?;
+                let mime = container_mime(container);
+                let img = decode_image_bytes(mime, payload, &self.limits)?;
+                self.encode_image(&img)
+            }
+            MediaModality::Video => Err(EngError::BadRequest(
+                "mmproj: raw video byte decoding requires a FrameSource; call encode_video_frames (#174)".to_owned(),
+            )),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1068,7 +1238,7 @@ mod tests {
             device_bytes,
             0,
         ));
-        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "vit-gguf-test");
+        let owner = crate::family::mmproj::register_mmproj_owner(&ledger, "vit-gguf-test");
         (ledger, owner)
     }
 
@@ -1193,9 +1363,10 @@ mod tests {
         )
         .expect("load qwen/muse vit gguf");
 
-        assert_eq!(loaded.meta.projector_type, "qwen2.5vl_merger");
-        assert_eq!(loaded.meta.spatial_merge_size, 2);
-        assert_eq!(loaded.meta.temporal_patch_size, 2);
+        assert_eq!(loaded.meta.projector_type(), "qwen2.5vl_merger");
+        assert_eq!(loaded.meta.image_size(), 4);
+        assert_eq!(loaded.meta.spatial_merge_size(), 2);
+        assert_eq!(loaded.meta.temporal_patch_size(), 2);
         assert_eq!(loaded.patch_embed.in_dim, 24);
         assert_eq!(loaded.patch_embed.out_dim, 32);
         assert_eq!(loaded.blocks.len(), 1);
@@ -1257,9 +1428,9 @@ mod tests {
         let file = write_gguf(&kvs, &tensors);
         let loaded = load_vit_gguf(file.path(), None, None).expect("load siglip vit gguf");
 
-        assert_eq!(loaded.meta.projector_type, "siglip");
-        assert_eq!(loaded.meta.spatial_merge_size, 1);
-        assert_eq!(loaded.meta.temporal_patch_size, 1);
+        assert_eq!(loaded.meta.projector_type(), "siglip");
+        assert_eq!(loaded.meta.spatial_merge_size(), 1);
+        assert_eq!(loaded.meta.temporal_patch_size(), 1);
         assert_eq!(loaded.pos_embed_rows, Some(4));
         assert_eq!(loaded.pos_embed.as_deref(), Some(&[0.2_f32; 32][..]));
         assert_eq!(loaded.pre_norm.as_ref().unwrap().kind, OwnedNormKind::Layer);
@@ -1377,5 +1548,131 @@ mod tests {
         let snap_nan = ok_ledger.owner_snapshot(ok_owner).expect("owner snap");
         assert_eq!(snap_nan.reserved_credits_bytes, 0);
         assert_eq!(snap_nan.backed_bytes, 0);
+    }
+
+    fn make_ppm_p6(width: u32, height: u32, seed: u8) -> Vec<u8> {
+        let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+        let pixels = (width * height) as usize;
+        for i in 0..pixels {
+            out.push(seed.wrapping_add((i * 17) as u8));
+            out.push(seed.wrapping_add((i * 31) as u8));
+            out.push(seed.wrapping_add((i * 47) as u8));
+        }
+        out
+    }
+
+    #[test]
+    fn encodes_ppm_image_and_video_frames_through_mmproj_vit_ref_and_prompt_span() {
+        use crate::family::media_input::{CLIP_MEAN, CLIP_STD, SIGLIP_MEAN, SIGLIP_STD};
+        use crate::family::mmproj::{PromptSpan, prompt_span_cache_key_digest};
+
+        let (kvs, tensors) = qwen_muse_fixture();
+        let file = write_gguf(&kvs, &tensors);
+        let (ledger, owner) = make_ledger(64 * 1024 * 1024);
+        assert_eq!(
+            ledger.owner_snapshot(owner).expect("owner snap").kind,
+            Some(ResourceOwnerKind::VisionEncoder)
+        );
+        let loaded = load_vit_gguf(
+            file.path(),
+            None,
+            Some(VitLedgerBudget {
+                ledger: &ledger,
+                owner,
+                domain: PhysicalMemoryDomain::DiscreteDevice,
+            }),
+        )
+        .expect("load qwen/muse");
+        let spec = loaded.meta.spec.clone();
+        let cfg = PreprocessConfig {
+            patch_size: 2,
+            spatial_merge_size: 2,
+            min_pixels: 16,
+            max_pixels: 16,
+            mean: CLIP_MEAN,
+            std: CLIP_STD,
+        };
+        let bad_cfg = PreprocessConfig {
+            patch_size: 4,
+            ..cfg
+        };
+        assert!(
+            GgufMmprojEncoder::new(
+                load_vit_gguf(file.path(), None, None).unwrap(),
+                bad_cfg,
+                MediaLimits::default(),
+            )
+            .is_err()
+        );
+
+        let encoder = GgufMmprojEncoder::new(loaded, cfg, MediaLimits::default()).expect("encoder");
+        assert_eq!(encoder.weights().meta.spec, spec);
+        let ppm_a = make_ppm_p6(4, 4, 11);
+        let ppm_b = make_ppm_p6(4, 4, 83);
+        let enc_a1 = encoder
+            .encode(&spec, MediaModality::Image, &ppm_a)
+            .expect("encode ppm a1");
+        let enc_a2 = encoder
+            .encode(&spec, MediaModality::Image, &ppm_a)
+            .expect("encode ppm a2");
+        let enc_b = encoder
+            .encode(&spec, MediaModality::Image, &ppm_b)
+            .expect("encode ppm b");
+
+        assert_eq!(enc_a1.grid(), (1, 1, 1));
+        assert_eq!(enc_a1.n_rows(), 1);
+        assert_eq!(enc_a1.row_width(), 16);
+        assert_eq!(enc_a1, enc_a2);
+        assert_ne!(enc_a1.content_digest(), enc_b.content_digest());
+
+        let k_a = prompt_span_cache_key_digest(&[
+            PromptSpan::Tokens(&[1, 2]),
+            PromptSpan::from_encoded(&enc_a1),
+        ])
+        .expect("digest a");
+        let k_b = prompt_span_cache_key_digest(&[
+            PromptSpan::Tokens(&[1, 2]),
+            PromptSpan::from_encoded(&enc_b),
+        ])
+        .expect("digest b");
+        assert_ne!(k_a, k_b);
+
+        let img_a =
+            decode_image_bytes(MediaMime::Ppm, &ppm_a, &MediaLimits::default()).expect("decode a");
+        let vid_same = encoder
+            .encode_video_frames(&ImageFrameSequence::new(vec![img_a.clone(), img_a]))
+            .expect("encode 2-frame video");
+        assert_eq!(vid_same.grid(), (1, 1, 1));
+        assert_eq!(vid_same.rows(), enc_a1.rows());
+
+        assert!(encoder.encode(&spec, MediaModality::Video, &ppm_a).is_err());
+        let mut wrong_spec = spec.clone();
+        wrong_spec.header_sha256[0] ^= 0xff;
+        assert!(
+            encoder
+                .encode(&wrong_spec, MediaModality::Image, &ppm_a)
+                .is_err()
+        );
+
+        let (s_kvs, s_tensors) = siglip_fixture();
+        let s_file = write_gguf(&s_kvs, &s_tensors);
+        let s_loaded = load_vit_gguf(s_file.path(), None, None).expect("load siglip");
+        let s_spec = s_loaded.meta.spec.clone();
+        let s_cfg = PreprocessConfig {
+            patch_size: 2,
+            spatial_merge_size: 1,
+            min_pixels: 16,
+            max_pixels: 16,
+            mean: SIGLIP_MEAN,
+            std: SIGLIP_STD,
+        };
+        let s_encoder =
+            GgufMmprojEncoder::new(s_loaded, s_cfg, MediaLimits::default()).expect("siglip enc");
+        let s_enc = s_encoder
+            .encode(&s_spec, MediaModality::Image, &ppm_a)
+            .expect("encode siglip");
+        assert_eq!(s_enc.grid(), (1, 2, 2));
+        assert_eq!(s_enc.n_rows(), 4);
+        assert_eq!(s_enc.row_width(), 4);
     }
 }

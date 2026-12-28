@@ -180,13 +180,20 @@ fn parse_vision_geometry(header: &GgufHeader) -> Result<VisionGeometry, EngError
     })
 }
 
-fn parse_block_index(name: &str) -> Option<usize> {
-    let rest = name.strip_prefix("v.blk.")?;
-    let (idx_str, _) = rest.split_once('.')?;
+pub(crate) fn parse_block_index(name: &str) -> Result<Option<usize>, EngError> {
+    let Some(rest) = name.strip_prefix("v.blk.") else {
+        return Ok(None);
+    };
+    let Some((idx_str, _)) = rest.split_once('.') else {
+        return Ok(None);
+    };
     if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        return Ok(None);
     }
-    idx_str.parse::<usize>().ok()
+    let idx = idx_str.parse::<usize>().map_err(|_| {
+        EngError::Checkpoint(format!("clip: block tensor {name} index overflows usize"))
+    })?;
+    Ok(Some(idx))
 }
 
 fn inventory_mmproj_tensors(
@@ -231,7 +238,7 @@ fn inventory_mmproj_tensors(
             projector_tensors = projector_tensors.saturating_add(1);
             continue;
         }
-        if let Some(idx) = parse_block_index(name) {
+        if let Some(idx) = parse_block_index(name)? {
             let Some(slot) = seen_blocks.get_mut(idx) else {
                 return Err(EngError::Checkpoint(format!(
                     "clip: block tensor {name} index {idx} exceeds block_count {block_count}"

@@ -64,7 +64,12 @@ impl MediaLimits {
         Ok(())
     }
 
-    fn validate_dimensions(&self, label: &str, width: u32, height: u32) -> Result<u64, EngError> {
+    pub(crate) fn validate_dimensions(
+        &self,
+        label: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<u64, EngError> {
         self.validate()?;
         if width == 0 || height == 0 {
             return Err(EngError::BadRequest(format!(
