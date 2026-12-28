@@ -291,8 +291,9 @@ inline bool gemm_q_weight_evict_first_enabled() {
 
 /* Opt-in default-off switch for the 128x8 (WARPS_M=8, WARPS_N=1, MIN_BLOCKS=2) dense tile
  * when m <= 8. Scoped to verified winning formats Q4_K (40,192 B), Q5_K (48,384 B), and Q5_0
- * (47,360 B); Q6_K, Q8_0, NVFP4, and codebook types stay on 64x16. Matches
- * fifi_cuda_env::parse_default_off_named: only trimmed 1/true/on opts in. */
+ * with k % 256 == 0 (47,360 B); Q5_0 with k % 256 != 0 (31,232 B on 64x16), Q6_K, Q8_0, NVFP4,
+ * and codebook types stay on 64x16. Matches fifi_cuda_env::parse_default_off_named: only
+ * trimmed 1/true/on opts in. */
 constexpr bool gemm_q_bn8_selected(const char *raw) {
     if (raw == nullptr) return false;
     return fifi_cuda_env::eq_ascii_ci_trimmed(raw, "1") ||

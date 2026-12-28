@@ -1214,9 +1214,14 @@ fn gemm_q_dense_bn8_parity_and_bench() {
         let mut max_ref = 0.0f64;
         let mut err_sq = 0.0f64;
         let mut ref_sq = 0.0f64;
+        let scoped_bn8 = matches!(r.ty, GemmQType::Q4K | GemmQType::Q5K | GemmQType::Q50);
+        let mut bit_diffs = 0usize;
         for &want in &r.values {
             let got = f32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
             off += 4;
+            if !scoped_bn8 && got.to_bits() != want.to_bits() {
+                bit_diffs += 1;
+            }
             let wf = f64::from(want);
             let gf = f64::from(got);
             let d = (gf - wf).abs();
@@ -1225,19 +1230,16 @@ fn gemm_q_dense_bn8_parity_and_bench() {
             err_sq += d * d;
             ref_sq += wf * wf;
         }
+        assert_eq!(
+            bit_diffs, 0,
+            "non-scoped bn8 format {:?} k={k} n={n} m={m} changed {bit_diffs} element bits (max_abs={max_abs:.3e})",
+            r.ty
+        );
         let nmse = if ref_sq > 0.0 {
             err_sq / ref_sq
         } else {
             err_sq
         };
-        let scoped_bn8 = matches!(r.ty, GemmQType::Q4K | GemmQType::Q5K | GemmQType::Q50);
-        if !scoped_bn8 {
-            assert_eq!(
-                max_abs, 0.0,
-                "non-scoped bn8 format {:?} k={k} n={n} m={m} changed output: max_abs={max_abs:.3e}",
-                r.ty
-            );
-        }
         let tol = 1e-4 * max_ref.max(1.0);
         assert!(
             max_abs <= tol && nmse <= 1e-9,

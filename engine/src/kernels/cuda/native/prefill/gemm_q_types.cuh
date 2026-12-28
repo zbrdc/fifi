@@ -1831,7 +1831,7 @@ inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, i
     const int64_t nsm64 = static_cast<int64_t>(nsm);
     *out_bytes = 0u;
     if constexpr (WTYPE == WeightType::Q5_0) {
-        if (m <= 8 && gemm_q_bn8_enabled()) {
+        if (m <= 8 && (k & 255) == 0 && gemm_q_bn8_enabled()) {
             const int64_t ntiles = ceil_div_i64(rows, 128);
             const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
             *out_bytes = (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
@@ -1934,11 +1934,18 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
     const int64_t nsm64 = static_cast<int64_t>(nsm);
 
     if constexpr (WTYPE == WeightType::Q5_0) {
-        if (m <= 8 && gemm_q_bn8_enabled()) {
+        if (m <= 8 && (k & 255) == 0 && gemm_q_bn8_enabled()) {
             constexpr int BM = 128, BN = 8;
             const int64_t ntiles = ceil_div_i64(rows, BM);
             const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
-            return launch_typed_single_tile_dp<WTYPE, BM, BN, 8, 1, 2>(
+            /* Call launch_typed_dp_impl<..., SUB256_K=false> directly so k % 256 != 0
+             * (55,552 B SMEM) stays on 64x16 and never instantiates an unreachable MB=2 kernel. */
+            if (gemm_q_weight_evict_first_enabled()) {
+                return launch_typed_dp_impl<WTYPE, BM, BN, 8, 1, 2, true, false>(
+                    wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, sk, device,
+                    stream);
+            }
+            return launch_typed_dp_impl<WTYPE, BM, BN, 8, 1, 2, false, false>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, sk, device,
                 stream);
         }
