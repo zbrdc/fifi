@@ -45,6 +45,8 @@ use crate::family::kv_disk::{
     HONEYCOMB_SLAB_PREFIX, SharedDiskBudget, SharedDiskResource, SharedDiskTier,
 };
 use crate::family::kv_format::{KvFormat, KvRowShape};
+#[cfg(feature = "native-cuda")]
+use crate::family::mem::resource_cost::TransferFlightGuard;
 use crate::family::mem::resource_cost::{
     ContentionState, ResourceCostEstimator, SharedResourceCost, TransferChannel,
 };
@@ -11618,8 +11620,14 @@ impl SessionParkStore {
         } else {
             None
         };
-        let row_bytes = hkv * hd * 2;
-        let full_block_bytes = self.full_block_bytes;
+        let geom = LoopStepRestoreGeometry {
+            attend_slots,
+            block_tokens,
+            single_plane,
+            row_bytes: hkv * hd * 2,
+            full_block_bytes: self.full_block_bytes,
+            layout: layout.as_ref(),
+        };
         let Some(mut staging) = self.staging.take() else {
             return self.restore_loop_step_anchor_sync(
                 stream,
@@ -11630,22 +11638,6 @@ impl SessionParkStore {
             );
         };
         let mut allow_skip = self.telemetry.take_restore_skip_blocks().unwrap_or(0);
-
-        struct WavePlan {
-            start_b: usize,
-            w_blocks: usize,
-            ram_blocks: Vec<(usize, VerifiedBlockBytes)>,
-            ready_nvme: Vec<(usize, VerifiedBlockBytes)>,
-            disk_items: Vec<DiskReadItem>,
-        }
-        struct WavePayload {
-            start_b: usize,
-            w_blocks: usize,
-            ram_blocks: Vec<(usize, VerifiedBlockBytes)>,
-            ready_nvme: Vec<(usize, VerifiedBlockBytes)>,
-            summary: CoalescedSlabReadSummary,
-            io_ns: u64,
-        }
 
         let res: Result<usize, EngError> = loop {
             let plan_t0 = Instant::now();
@@ -11661,636 +11653,114 @@ impl SessionParkStore {
             if fed > capacity {
                 break Err(bad_request("anchor exceeds session capacity"));
             }
-            if anchor.tail_rows > 0 && anchor.tail_kv.len() != attend_slots {
-                break Err(EngError::Checkpoint(
-                    "LoopStep tail_kv slot count mismatch".into(),
-                ));
-            }
-            let mut layout_err: Option<EngError> = None;
-            for slot in 0..attend_slots {
-                match state.value_buffer(slot) {
-                    Ok(v_opt) => match (single_plane, v_opt) {
-                        (true, None) | (false, Some(_)) => {}
-                        (true, Some(_)) => {
-                            layout_err = Some(bad_request(
-                                "unexpected attention value plane on single-plane park store",
-                            ));
-                            break;
-                        }
-                        (false, None) => {
-                            layout_err = Some(bad_request("missing attention value plane"));
-                            break;
-                        }
-                    },
-                    Err(e) => {
-                        layout_err = Some(e);
-                        break;
-                    }
-                }
-            }
-            if let Some(e) = layout_err {
-                break Err(e);
-            }
-            if let Some((ring, record)) = state.delta_buffers_opt()
-                && (anchor.gdn.buffers.len() != 2
-                    || anchor.gdn.buffers[0].len() != ring.bytes()
-                    || anchor.gdn.buffers[1].len() != record.bytes())
-            {
-                break Err(EngError::Checkpoint(
-                    "LoopStep GDN snapshot buffer length mismatch".into(),
-                ));
-            }
-
-            let skip_blocks = allow_skip.min(anchor.full_blocks);
-            let mut waves: Vec<WavePlan> = Vec::new();
-            let mut restored_cids: Vec<ChunkId> = Vec::new();
-            let mut plan_failed = false;
-
-            let mut wave_start = skip_blocks;
-            while wave_start < anchor.full_blocks {
-                let wave_end = (wave_start + RESTORE_WAVE_BLOCKS).min(anchor.full_blocks);
-                let w_blocks = wave_end - wave_start;
-                let mut ram_blocks = Vec::new();
-                let mut nvme_reqs = Vec::new();
-
-                for b in wave_start..wave_end {
-                    let local_b = b - wave_start;
-                    for slot in 0..attend_slots {
-                        let global_idx = b * attend_slots + slot;
-                        let local_idx = local_b * attend_slots + slot;
-                        let cid = anchor.block_chunks[global_idx];
-                        let Some(tier) = self.block_tier.get(&cid).copied() else {
-                            plan_failed = true;
-                            break;
-                        };
-                        match tier {
-                            BlockTier::HostRam => {
-                                self.fill_lookup_key(&cid);
-                                let Some(payload) = self.ram.restore_exact(&self.lookup_key) else {
-                                    self.remove_block_tier(&cid);
-                                    plan_failed = true;
-                                    break;
-                                };
-                                ram_blocks.push((local_idx, VerifiedBlockBytes::Ram(payload)));
-                                restored_cids.push(cid);
-                            }
-                            BlockTier::Nvme => {
-                                nvme_reqs.push((local_idx, cid));
-                                restored_cids.push(cid);
-                            }
-                            BlockTier::Peer => {
-                                plan_failed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if plan_failed {
-                        break;
-                    }
-                }
-                if plan_failed {
-                    break;
-                }
-
-                let (ready_nvme, disk_items) = if nvme_reqs.is_empty() {
-                    (Vec::new(), Vec::new())
-                } else {
-                    let Some(nvme) = self.nvme.as_mut() else {
-                        for &(_, cid) in &nvme_reqs {
-                            self.remove_block_tier(&cid);
-                        }
-                        plan_failed = true;
-                        break;
-                    };
-                    match nvme.prepare_disk_read_items_with_shared(&nvme_reqs, |cid| {
-                        self.chunk_refcount.get(cid).copied().unwrap_or(0) >= 2
-                    }) {
-                        Ok(pair) => pair,
-                        Err((bad_cids, _)) => {
-                            for cid in &bad_cids {
-                                self.remove_block_tier(cid);
-                            }
-                            plan_failed = true;
-                            break;
-                        }
-                    }
-                };
-
-                waves.push(WavePlan {
-                    start_b: wave_start,
-                    w_blocks,
-                    ram_blocks,
-                    ready_nvme,
-                    disk_items,
-                });
-                wave_start = wave_end;
-            }
-
-            if plan_failed {
-                allow_skip = 0;
-                self.evict_anchor_at(idx);
-                self.sync_tier_gauges();
-                continue;
-            }
-            let plan_ns = u64::try_from(plan_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-
-            // Reset or rewind KV rows, then enqueue async GDN transfer immediately so GPU DMA
-            // overlaps with Wave 0 NVMe read + digest verification.
-            if skip_blocks == 0 {
-                if let Err(e) = state.reset(stream) {
-                    break Err(e);
-                }
-            } else if let Err(e) = zero_loop_step_kv_from_row(
-                stream,
+            if let Err(e) = validate_loop_step_anchor_buffers(
                 state,
-                layout.as_ref(),
-                single_plane,
-                row_bytes,
-                skip_blocks * block_tokens,
-                capacity,
+                &anchor,
+                attend_slots,
+                Some(single_plane),
+                "LoopStep tail_kv slot count mismatch",
+                "LoopStep GDN snapshot buffer length mismatch",
             ) {
                 break Err(e);
             }
 
-            let shared_cost = self.cost_shadow.shared_cost_arc();
-            let mut h2d_guard = None;
-
-            let gdn_t0 = Instant::now();
-            if let Some((ring, record)) = state.delta_buffers_opt() {
-                // GDN state is uploaded asynchronously BEFORE Wave 0 NVMe read so DMA overlaps
-                // with disk I/O; arm the shared H2D guard before the first actual H2D submission
-                // so concurrent transfers observe live PCIe contention during Wave 0.
-                if !anchor.gdn.buffers[0].is_empty() || !anchor.gdn.buffers[1].is_empty() {
-                    h2d_guard = shared_cost
-                        .as_deref()
-                        .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
-                }
-                if let Err(e) = staging
-                    .write_device_chunked_async(ctx, stream, ring, 0, &anchor.gdn.buffers[0])
-                    .and_then(|()| {
-                        staging.write_device_chunked_async(
-                            ctx,
-                            stream,
-                            record,
-                            0,
-                            &anchor.gdn.buffers[1],
-                        )
-                    })
-                {
-                    let _ = staging.drain_all(stream);
-                    drop(h2d_guard);
-                    let _ = state.reset(stream);
-                    break Err(e);
-                }
-            }
-            let gdn_h2d_ns = u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-
-            let num_waves = waves.len() as u64;
-            let mut timings: Vec<(BlockTier, u64, u64)> =
-                Vec::with_capacity(anchor.block_chunks.len());
-            let mut io_wait_ns = 0u64;
-            let mut total_wave_io_ns = 0u64;
-            let mut kv_h2d_ns = 0u64;
-            let mut total_nvme_bytes = 0u64;
-            let mut total_h2d_bytes = 0u64;
-            let mut wave_wall_ns = 0u64;
-            let mut total_coalesced = 0u64;
-            let mut total_blocks = 0u64;
-            let mut total_ram_bytes = 0u64;
-            let mut wave_metrics = SlabBatchMetrics::default();
-            let mut io_corruption: Option<Vec<ChunkId>> = None;
-            let mut gpu_err: Option<EngError> = None;
-            let direct_active = self
-                .nvme
-                .as_ref()
-                .is_some_and(|n| n.direct_io_report().active);
-            let mut promo = SharedPromotionStager::new(direct_active, &self.ram);
-
-            if !waves.is_empty() {
-                let wave_loop_t0 = Instant::now();
-                let nvme_ref = self.nvme.as_ref();
-                let pool_ref = nvme_ref
-                    .filter(|nv| !nv.read_pool_disabled.load(Ordering::Acquire))
-                    .map(|nv| nv.read_recycle_pool.as_ref());
-                std::thread::scope(|scope| {
-                    let (tx, rx) =
-                        mpsc::sync_channel::<Result<WavePayload, (Vec<ChunkId>, EngError)>>(1);
-                    let shared_for_io = shared_cost.as_ref().map(Arc::clone);
-                    #[cfg(test)]
-                    let on_nvme_hook = self.on_wave_nvme_read_for_test.clone();
-                    scope.spawn(move || {
-                        for wp in waves {
-                            let w_t0 = Instant::now();
-                            let summary = if wp.disk_items.is_empty() {
-                                CoalescedSlabReadSummary::default()
-                            } else {
-                                let _nvme_guard = shared_for_io
-                                    .as_deref()
-                                    .map(|s| s.begin_transfer(TransferChannel::NvmeRead));
-                                #[cfg(test)]
-                                if let Some(ref hook) = on_nvme_hook {
-                                    hook();
-                                }
-                                let Some(nv) = nvme_ref else {
-                                    let bad: Vec<ChunkId> =
-                                        wp.disk_items.iter().map(|d| d.chunk_id).collect();
-                                    let _ = tx.send(Err((
-                                        bad,
-                                        EngError::Checkpoint("session_park: NVMe absent".into()),
-                                    )));
-                                    return;
-                                };
-                                match nv.execute_disk_read_items_summary_with_pool(
-                                    &wp.disk_items,
-                                    pool_ref,
-                                ) {
-                                    Ok(ok) => ok,
-                                    Err(err_pair) => {
-                                        let _ = tx.send(Err(err_pair));
-                                        return;
-                                    }
-                                }
-                            };
-                            let io_ns =
-                                u64::try_from(w_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                            if tx
-                                .send(Ok(WavePayload {
-                                    start_b: wp.start_b,
-                                    w_blocks: wp.w_blocks,
-                                    ram_blocks: wp.ram_blocks,
-                                    ready_nvme: wp.ready_nvme,
-                                    summary,
-                                    io_ns,
-                                }))
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    });
-
-                    loop {
-                        let recv_t0 = Instant::now();
-                        let msg = rx.recv();
-                        io_wait_ns = io_wait_ns.saturating_add(
-                            u64::try_from(recv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                        );
-                        let Ok(wave_res) = msg else {
-                            break;
-                        };
-                        let wave = match wave_res {
-                            Ok(w) => w,
-                            Err((bad_cids, _)) => {
-                                io_corruption = Some(bad_cids);
-                                break;
-                            }
-                        };
-                        let batch_m = wave.summary.metrics();
-                        wave_metrics.add_assign(&batch_m);
-                        total_coalesced =
-                            total_coalesced.saturating_add(batch_m.coalesced_requests as u64);
-                        total_wave_io_ns = total_wave_io_ns.saturating_add(wave.io_ns);
-                        // Begin the PCIe H2D flight guard only once wave 0 arrives from NVMe/RAM
-                        // and actual H2D DMA submission starts (avoiding phantom PCIe contention
-                        // during pure NVMe read/verify), and keep it active through final drain.
-                        if h2d_guard.is_none() {
-                            h2d_guard = shared_cost
-                                .as_deref()
-                                .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
-                        }
-                        #[cfg(test)]
-                        if let Some(ref hook) = self.on_wave_h2d_active_for_test {
-                            hook();
-                        }
-
-                        let wave_chunks = wave.w_blocks * attend_slots;
-                        let mut slice_map: Vec<(&[u8], BlockTier)> =
-                            vec![(&[], BlockTier::Peer); wave_chunks];
-                        for (loc, bytes) in &wave.ram_blocks {
-                            slice_map[*loc] = (bytes.as_slice(), BlockTier::HostRam);
-                        }
-                        for (loc, bytes) in &wave.ready_nvme {
-                            slice_map[*loc] = (bytes.as_slice(), BlockTier::Nvme);
-                        }
-                        for run in &wave.summary.runs {
-                            for &(loc, off, len) in &run.items {
-                                slice_map[loc] = (&run.buf[off..off + len], BlockTier::Nvme);
-                            }
-                        }
-
-                        let h2d_t0 = Instant::now();
-                        let wave_h2d_res: Result<(), EngError> = (|| {
-                            let mut layer_slices: Vec<&[u8]> = Vec::with_capacity(wave.w_blocks);
-                            for slot in 0..attend_slots {
-                                let spec = state.visit_spec(slot)?;
-                                let k = state.key_buffer(slot)?;
-                                layer_slices.clear();
-                                for local_b in 0..wave.w_blocks {
-                                    let (bytes, _) = slice_map[local_b * attend_slots + slot];
-                                    layer_slices.push(bytes);
-                                }
-                                if single_plane {
-                                    if let Some(layout) = &layout {
-                                        write_q8_block_run_coalesced_async(
-                                            ctx,
-                                            stream,
-                                            &mut staging,
-                                            layout,
-                                            &[(k, 0), (k, spec.k_scales_offset)],
-                                            wave.start_b,
-                                            block_tokens,
-                                            &layer_slices,
-                                        )?;
-                                    } else {
-                                        let mut pos = 0usize;
-                                        while pos < layer_slices.len() {
-                                            if layer_slices[pos].is_empty() && full_block_bytes > 0
-                                            {
-                                                pos += 1;
-                                                continue;
-                                            }
-                                            let run_start = pos;
-                                            let mut run_end = pos + 1;
-                                            while run_end < layer_slices.len()
-                                                && !(layer_slices[run_end].is_empty()
-                                                    && full_block_bytes > 0)
-                                            {
-                                                run_end += 1;
-                                            }
-                                            staging.write_contiguous_blocks_async(
-                                                ctx,
-                                                stream,
-                                                k,
-                                                (wave.start_b + run_start)
-                                                    * block_tokens
-                                                    * row_bytes,
-                                                full_block_bytes,
-                                                &layer_slices[run_start..run_end],
-                                            )?;
-                                            pos = run_end;
-                                        }
-                                    }
-                                } else {
-                                    let v = state.value_buffer(slot)?.ok_or_else(|| {
-                                        bad_request("missing attention value plane")
-                                    })?;
-                                    if let Some(layout) = &layout {
-                                        write_q8_block_run_coalesced_async(
-                                            ctx,
-                                            stream,
-                                            &mut staging,
-                                            layout,
-                                            &[
-                                                (k, 0),
-                                                (k, spec.k_scales_offset),
-                                                (v, 0),
-                                                (v, spec.v_scales_offset),
-                                            ],
-                                            wave.start_b,
-                                            block_tokens,
-                                            &layer_slices,
-                                        )?;
-                                    } else {
-                                        write_f16_block_run_coalesced_async(
-                                            ctx,
-                                            stream,
-                                            &mut staging,
-                                            (k, 0),
-                                            (v, 0),
-                                            wave.start_b,
-                                            block_tokens,
-                                            row_bytes,
-                                            &layer_slices,
-                                        )?;
-                                    }
-                                }
-                            }
-                            Ok(())
-                        })();
-                        let h2d_ns = u64::try_from(h2d_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        kv_h2d_ns = kv_h2d_ns.saturating_add(h2d_ns);
-
-                        if let Err(e) = wave_h2d_res {
-                            gpu_err = Some(e);
-                            break;
-                        }
-
-                        let per_chunk_ns = (wave.io_ns.saturating_add(h2d_ns)
-                            / (wave_chunks.max(1) as u64))
-                            .max(1);
-                        for &(bytes, tier) in &slice_map {
-                            if bytes.is_empty() && full_block_bytes > 0 {
-                                continue;
-                            }
-                            let blen = bytes.len() as u64;
-                            if tier == BlockTier::Nvme {
-                                total_nvme_bytes = total_nvme_bytes.saturating_add(blen);
-                            } else if tier == BlockTier::HostRam {
-                                total_ram_bytes = total_ram_bytes.saturating_add(blen);
-                            }
-                            total_h2d_bytes = total_h2d_bytes.saturating_add(blen);
-                            total_blocks = total_blocks.saturating_add(1);
-                            timings.push((tier, blen, per_chunk_ns));
-                        }
-                        // Return pre-faulted run buffers to `nv.read_recycle_pool` (bounded by
-                        // `MAX_RECYCLED_READ_RUN_BUFS = 16` and `MAX_READ_RECYCLE_BYTES = 32 MiB`,
-                        // retained across restores to avoid cold mmap/zero-fill overhead).
-                        // Copy eligible shared NVMe blocks off the H2D enqueue critical path
-                        // before releasing `slice_map` and returning run buffers to the pool.
-                        drop(slice_map);
-                        if promo.has_budget() {
-                            for run in &wave.summary.runs {
-                                for &(loc, off, len) in &run.items {
-                                    let cid = anchor.block_chunks[(wave.start_b
-                                        + loc / attend_slots)
-                                        * attend_slots
-                                        + (loc % attend_slots)];
-                                    promo.maybe_stage(
-                                        &self.ram,
-                                        &self.chunk_refcount,
-                                        &mut self.lookup_key,
-                                        cid,
-                                        &run.buf[off..off + len],
-                                        |ev_cid| {
-                                            nvme_ref.is_some_and(|n| n.has_committed_slot(ev_cid))
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        if !wave.summary.runs.is_empty()
-                            && let Some(pool) = pool_ref
-                        {
-                            let mut dropped = Vec::new();
-                            {
-                                let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-                                for run in wave.summary.runs {
-                                    if let Some(rej) = push_read_recycle_buf(&mut guard, run.buf) {
-                                        dropped.push(rej);
-                                    }
-                                }
-                            }
-                            drop(dropped);
-                        }
-                    }
-                    drop(rx);
-                });
-                wave_wall_ns = u64::try_from(wave_loop_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            }
-
-            if let Some(bad_cids) = io_corruption {
-                let _ = staging.drain_all(stream);
-                let _ = stream.synchronize();
-                drop(h2d_guard);
-                let _ = state.reset(stream);
-                for cid in &bad_cids {
-                    if let Some(nvme) = self.nvme.as_mut() {
-                        nvme.remove(cid);
-                    }
-                    self.remove_block_tier(cid);
-                }
+            let skip_blocks = allow_skip.min(anchor.full_blocks);
+            let Some(prepared) = self.plan_loop_step_restore_waves(
+                &anchor,
+                skip_blocks,
+                attend_slots,
+                RESTORE_WAVE_BLOCKS,
+            ) else {
                 allow_skip = 0;
                 self.evict_anchor_at(idx);
                 self.sync_tier_gauges();
                 continue;
-            }
-            if let Some(e) = gpu_err {
-                let _ = staging.drain_all(stream);
-                let _ = stream.synchronize();
-                drop(h2d_guard);
-                let _ = state.reset(stream);
-                break Err(e);
-            }
+            };
+            let plan_ns = u64::try_from(plan_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
-            let drain_t0 = Instant::now();
-            if anchor.tail_rows > 0 && h2d_guard.is_none() {
-                h2d_guard = shared_cost
-                    .as_deref()
-                    .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
-            }
-            let tail_res: Result<(), EngError> = (|| {
-                if anchor.tail_rows > 0 {
-                    for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
-                        let spec = state.visit_spec(slot)?;
-                        let k = state.key_buffer(slot)?;
-                        if single_plane {
-                            if let Some(layout) = &layout {
-                                write_q8_slices_chunked_async(
-                                    ctx,
-                                    stream,
-                                    &mut staging,
-                                    layout,
-                                    &[(k, 0), (k, spec.k_scales_offset)],
-                                    anchor.full_blocks,
-                                    anchor.tail_rows,
-                                    tail_bytes,
-                                )?;
-                            } else {
-                                write_f16_single_span_chunked_async(
-                                    ctx,
-                                    stream,
-                                    &mut staging,
-                                    (k, 0),
-                                    anchor.full_blocks * block_tokens,
-                                    anchor.tail_rows,
-                                    row_bytes,
-                                    tail_bytes,
-                                )?;
-                            }
-                        } else {
-                            let v = state
-                                .value_buffer(slot)?
-                                .ok_or_else(|| bad_request("missing attention value plane"))?;
-                            if let Some(layout) = &layout {
-                                write_q8_slices_chunked_async(
-                                    ctx,
-                                    stream,
-                                    &mut staging,
-                                    layout,
-                                    &[
-                                        (k, 0),
-                                        (k, spec.k_scales_offset),
-                                        (v, 0),
-                                        (v, spec.v_scales_offset),
-                                    ],
-                                    anchor.full_blocks,
-                                    anchor.tail_rows,
-                                    tail_bytes,
-                                )?;
-                            } else {
-                                write_f16_span_chunked_async(
-                                    ctx,
-                                    stream,
-                                    &mut staging,
-                                    (k, 0),
-                                    (v, 0),
-                                    anchor.full_blocks * block_tokens,
-                                    anchor.tail_rows,
-                                    row_bytes,
-                                    tail_bytes,
-                                )?;
-                            }
+            let shared_cost = self.cost_shadow.shared_cost_arc();
+            let mut h2d_guard = None;
+            let gdn_h2d_ns = match reset_and_kickoff_loop_step_gdn(
+                ctx,
+                stream,
+                state,
+                &mut staging,
+                &geom,
+                &anchor.gdn.buffers,
+                skip_blocks,
+                capacity,
+                &shared_cost,
+                &mut h2d_guard,
+            ) {
+                Ok(ns) => ns,
+                Err(e) => break Err(e),
+            };
+
+            let num_waves = prepared.waves.len() as u64;
+            let stats = match self.run_loop_step_wave_loop(
+                ctx,
+                stream,
+                state,
+                &mut staging,
+                &geom,
+                &anchor,
+                prepared.waves,
+                &shared_cost,
+                &mut h2d_guard,
+            ) {
+                WaveLoopOutcome::Completed(stats) => stats,
+                WaveLoopOutcome::IoCorruption(bad_cids) => {
+                    let _ = staging.drain_all(stream);
+                    let _ = stream.synchronize();
+                    drop(h2d_guard);
+                    let _ = state.reset(stream);
+                    for cid in &bad_cids {
+                        if let Some(nvme) = self.nvme.as_mut() {
+                            nvme.remove(cid);
                         }
+                        self.remove_block_tier(cid);
                     }
+                    allow_skip = 0;
+                    self.evict_anchor_at(idx);
+                    self.sync_tier_gauges();
+                    continue;
                 }
-                staging.drain_all(stream)?;
-                stream.synchronize()?;
-                Ok(())
-            })();
-            if let Err(e) = tail_res {
-                let _ = staging.drain_all(stream);
-                let _ = stream.synchronize();
-                drop(h2d_guard);
-                let _ = state.reset(stream);
-                break Err(e);
-            }
-            // All wave + tail async H2D copies have drained and synchronized; release the PCIe
-            // flight guard BEFORE recording completion telemetry so solo restores are never
-            // counted as contending with themselves.
-            drop(h2d_guard);
-            let drain_ns = u64::try_from(drain_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                WaveLoopOutcome::GpuError(e) => {
+                    let _ = staging.drain_all(stream);
+                    let _ = stream.synchronize();
+                    drop(h2d_guard);
+                    let _ = state.reset(stream);
+                    break Err(e);
+                }
+            };
 
-            self.touch_blocks_batch(&restored_cids);
-            self.promote_shared_nvme_blocks_to_ram(promo.items);
-            if let Some(nvme) = self.nvme.as_mut() {
-                nvme.record_read_metrics(wave_metrics);
-            }
-            let total_ns = u64::try_from(total_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            self.telemetry
-                .set_last_restore_stages(RestoreStageBreakdown {
-                    plan_ns,
-                    io_verify_ns: io_wait_ns,
-                    storage_io_ns: wave_metrics.io_ns,
-                    sha256_verify_ns: wave_metrics.verify_ns,
-                    gdn_h2d_ns,
-                    kv_h2d_ns,
-                    drain_ns,
-                    total_ns,
-                    waves: num_waves,
-                    coalesced_reads: total_coalesced,
-                    blocks_restored: total_blocks,
-                    ram_bytes_restored: total_ram_bytes,
-                    direct_nvme_read_bytes: wave_metrics.direct_nvme_read_bytes,
-                    page_cache_read_bytes: wave_metrics.page_cache_read_bytes,
-                    read_amplification_bytes: wave_metrics.read_amplification_bytes,
-                });
-            if total_nvme_bytes > 0 || total_h2d_bytes > 0 {
-                let wave_chunk_bytes =
-                    (RESTORE_WAVE_BLOCKS.max(1) * attend_slots.max(1) * full_block_bytes) as u64;
-                self.cost_shadow.record_restore_shadow(
-                    total_nvme_bytes,
-                    (total_wave_io_ns as f64) / 1.0e6,
-                    total_h2d_bytes,
-                    (kv_h2d_ns as f64) / 1.0e6,
-                    (wave_wall_ns as f64) / 1.0e6,
-                    anchor.key.len(),
-                    num_waves,
-                    wave_chunk_bytes,
-                    self.throughput.rate_bps(BlockTier::Nvme),
-                );
-                self.cost_shadow.skip_next_commit_shadow = true;
-            }
-            self.commit_loaded_restore(idx, &anchor, timings);
+            let drain_ns = match drain_loop_step_tail_and_sync(
+                ctx,
+                stream,
+                state,
+                &mut staging,
+                &geom,
+                &anchor,
+                &shared_cost,
+                &mut h2d_guard,
+            ) {
+                Ok(ns) => ns,
+                Err(e) => break Err(e),
+            };
+
+            self.finalize_loop_step_restore(
+                idx,
+                &anchor,
+                &prepared.restored_cids,
+                &geom,
+                RESTORE_WAVE_BLOCKS,
+                num_waves,
+                plan_ns,
+                gdn_h2d_ns,
+                drain_ns,
+                total_t0,
+                stats,
+            );
             break Ok(anchor.key.len());
         };
         self.staging = Some(staging);
@@ -12301,6 +11771,303 @@ impl SessionParkStore {
                 self.restore_loop_step_anchor_sync(stream, state, prompt, limit, layout.as_ref())
             }
         }
+    }
+
+    fn plan_loop_step_restore_waves(
+        &mut self,
+        anchor: &SemanticGdnAnchor,
+        skip_blocks: usize,
+        attend_slots: usize,
+        wave_blocks: usize,
+    ) -> Option<PreparedWaveRestore> {
+        let mut waves = Vec::new();
+        let mut restored_cids = Vec::new();
+        let mut wave_start = skip_blocks;
+        while wave_start < anchor.full_blocks {
+            let wave_end = (wave_start + wave_blocks).min(anchor.full_blocks);
+            let wave = self.plan_single_restore_wave(
+                anchor,
+                wave_start,
+                wave_end,
+                attend_slots,
+                &mut restored_cids,
+            )?;
+            waves.push(wave);
+            wave_start = wave_end;
+        }
+        Some(PreparedWaveRestore {
+            waves,
+            restored_cids,
+        })
+    }
+
+    fn plan_single_restore_wave(
+        &mut self,
+        anchor: &SemanticGdnAnchor,
+        wave_start: usize,
+        wave_end: usize,
+        attend_slots: usize,
+        restored_cids: &mut Vec<ChunkId>,
+    ) -> Option<RestoreWavePlan> {
+        let w_blocks = wave_end - wave_start;
+        let mut ram_blocks = Vec::new();
+        let mut nvme_reqs = Vec::new();
+        for b in wave_start..wave_end {
+            let local_b = b - wave_start;
+            for slot in 0..attend_slots {
+                let global_idx = b * attend_slots + slot;
+                let local_idx = local_b * attend_slots + slot;
+                let cid = anchor.block_chunks[global_idx];
+                let tier = self.block_tier.get(&cid).copied()?;
+                match tier {
+                    BlockTier::HostRam => {
+                        self.fill_lookup_key(&cid);
+                        let Some(payload) = self.ram.restore_exact(&self.lookup_key) else {
+                            self.remove_block_tier(&cid);
+                            return None;
+                        };
+                        ram_blocks.push((local_idx, VerifiedBlockBytes::Ram(payload)));
+                        restored_cids.push(cid);
+                    }
+                    BlockTier::Nvme => {
+                        nvme_reqs.push((local_idx, cid));
+                        restored_cids.push(cid);
+                    }
+                    BlockTier::Peer => {
+                        return None;
+                    }
+                }
+            }
+        }
+        let (ready_nvme, disk_items) = if nvme_reqs.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let Some(nvme) = self.nvme.as_mut() else {
+                for &(_, cid) in &nvme_reqs {
+                    self.remove_block_tier(&cid);
+                }
+                return None;
+            };
+            match nvme.prepare_disk_read_items_with_shared(&nvme_reqs, |cid| {
+                self.chunk_refcount.get(cid).copied().unwrap_or(0) >= 2
+            }) {
+                Ok(pair) => pair,
+                Err((bad_cids, _)) => {
+                    for cid in &bad_cids {
+                        self.remove_block_tier(cid);
+                    }
+                    return None;
+                }
+            }
+        };
+        Some(RestoreWavePlan {
+            start_b: wave_start,
+            w_blocks,
+            ram_blocks,
+            ready_nvme,
+            disk_items,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_loop_step_wave_loop<'a>(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &State,
+        staging: &mut PingPongStaging,
+        geom: &LoopStepRestoreGeometry<'_>,
+        anchor: &SemanticGdnAnchor,
+        waves: Vec<RestoreWavePlan>,
+        shared_cost: &'a Option<Arc<SharedResourceCost>>,
+        h2d_guard: &mut Option<TransferFlightGuard<'a>>,
+    ) -> WaveLoopOutcome {
+        let mut stats = WaveRestoreStats {
+            timings: Vec::with_capacity(anchor.block_chunks.len()),
+            ..Default::default()
+        };
+        if waves.is_empty() {
+            return WaveLoopOutcome::Completed(stats);
+        }
+        let direct_active = self
+            .nvme
+            .as_ref()
+            .is_some_and(|n| n.direct_io_report().active);
+        let mut promo = SharedPromotionStager::new(direct_active, &self.ram);
+        let mut io_corruption: Option<Vec<ChunkId>> = None;
+        let mut gpu_err: Option<EngError> = None;
+
+        let wave_loop_t0 = Instant::now();
+        let nvme_ref = self.nvme.as_ref();
+        let pool_ref = nvme_ref
+            .filter(|nv| !nv.read_pool_disabled.load(Ordering::Acquire))
+            .map(|nv| nv.read_recycle_pool.as_ref());
+        std::thread::scope(|scope| {
+            let (tx, rx) =
+                mpsc::sync_channel::<Result<RestoreWavePayload, (Vec<ChunkId>, EngError)>>(1);
+            let shared_for_io = shared_cost.as_ref().map(Arc::clone);
+            #[cfg(test)]
+            let on_nvme_hook = self.on_wave_nvme_read_for_test.clone();
+            scope.spawn(move || {
+                run_wave_nvme_reader(
+                    waves,
+                    nvme_ref,
+                    pool_ref,
+                    shared_for_io,
+                    tx,
+                    #[cfg(test)]
+                    on_nvme_hook,
+                );
+            });
+
+            loop {
+                let recv_t0 = Instant::now();
+                let msg = rx.recv();
+                stats.io_wait_ns = stats.io_wait_ns.saturating_add(
+                    u64::try_from(recv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+                let Ok(wave_res) = msg else {
+                    break;
+                };
+                let wave = match wave_res {
+                    Ok(w) => w,
+                    Err((bad_cids, _)) => {
+                        io_corruption = Some(bad_cids);
+                        break;
+                    }
+                };
+                let batch_m = wave.summary.metrics();
+                stats.wave_metrics.add_assign(&batch_m);
+                stats.total_coalesced = stats
+                    .total_coalesced
+                    .saturating_add(batch_m.coalesced_requests as u64);
+                stats.total_wave_io_ns = stats.total_wave_io_ns.saturating_add(wave.io_ns);
+                // Begin the PCIe H2D flight guard only once wave 0 arrives from NVMe/RAM and
+                // actual H2D DMA submission starts (avoiding phantom PCIe contention during pure
+                // NVMe read/verify), and keep it active through final drain.
+                if h2d_guard.is_none() {
+                    *h2d_guard = shared_cost
+                        .as_deref()
+                        .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
+                }
+                #[cfg(test)]
+                if let Some(ref hook) = self.on_wave_h2d_active_for_test {
+                    hook();
+                }
+
+                let wave_chunks = wave.w_blocks * geom.attend_slots;
+                let slice_map = build_wave_slice_map(&wave, wave_chunks);
+                let h2d_t0 = Instant::now();
+                let wave_h2d_res = write_loop_step_wave_h2d(
+                    ctx,
+                    stream,
+                    state,
+                    staging,
+                    geom,
+                    wave.start_b,
+                    wave.w_blocks,
+                    &slice_map,
+                );
+                let h2d_ns = u64::try_from(h2d_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                stats.kv_h2d_ns = stats.kv_h2d_ns.saturating_add(h2d_ns);
+
+                if let Err(e) = wave_h2d_res {
+                    gpu_err = Some(e);
+                    break;
+                }
+                record_wave_slice_timings(
+                    &slice_map,
+                    wave_chunks,
+                    wave.io_ns,
+                    h2d_ns,
+                    geom.full_block_bytes,
+                    &mut stats,
+                );
+                // Copy eligible shared NVMe blocks off the H2D enqueue critical path before
+                // releasing `slice_map` and returning run buffers to the recycle pool.
+                drop(slice_map);
+                stage_promo_and_recycle_wave_runs(
+                    &mut promo,
+                    &self.ram,
+                    &self.chunk_refcount,
+                    &mut self.lookup_key,
+                    nvme_ref,
+                    pool_ref,
+                    &anchor.block_chunks,
+                    wave.start_b,
+                    geom.attend_slots,
+                    wave.summary.runs,
+                );
+            }
+            drop(rx);
+        });
+        stats.wave_wall_ns = u64::try_from(wave_loop_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if let Some(bad_cids) = io_corruption {
+            return WaveLoopOutcome::IoCorruption(bad_cids);
+        }
+        if let Some(e) = gpu_err {
+            return WaveLoopOutcome::GpuError(e);
+        }
+        stats.promo_items = promo.items;
+        WaveLoopOutcome::Completed(stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_loop_step_restore(
+        &mut self,
+        idx: usize,
+        anchor: &SemanticGdnAnchor,
+        restored_cids: &[ChunkId],
+        geom: &LoopStepRestoreGeometry<'_>,
+        wave_blocks: usize,
+        num_waves: u64,
+        plan_ns: u64,
+        gdn_h2d_ns: u64,
+        drain_ns: u64,
+        total_t0: Instant,
+        stats: WaveRestoreStats,
+    ) {
+        self.touch_blocks_batch(restored_cids);
+        self.promote_shared_nvme_blocks_to_ram(stats.promo_items);
+        if let Some(nvme) = self.nvme.as_mut() {
+            nvme.record_read_metrics(stats.wave_metrics);
+        }
+        let total_ns = u64::try_from(total_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.telemetry
+            .set_last_restore_stages(RestoreStageBreakdown {
+                plan_ns,
+                io_verify_ns: stats.io_wait_ns,
+                storage_io_ns: stats.wave_metrics.io_ns,
+                sha256_verify_ns: stats.wave_metrics.verify_ns,
+                gdn_h2d_ns,
+                kv_h2d_ns: stats.kv_h2d_ns,
+                drain_ns,
+                total_ns,
+                waves: num_waves,
+                coalesced_reads: stats.total_coalesced,
+                blocks_restored: stats.total_blocks,
+                ram_bytes_restored: stats.total_ram_bytes,
+                direct_nvme_read_bytes: stats.wave_metrics.direct_nvme_read_bytes,
+                page_cache_read_bytes: stats.wave_metrics.page_cache_read_bytes,
+                read_amplification_bytes: stats.wave_metrics.read_amplification_bytes,
+            });
+        if stats.total_nvme_bytes > 0 || stats.total_h2d_bytes > 0 {
+            let wave_chunk_bytes =
+                (wave_blocks.max(1) * geom.attend_slots.max(1) * geom.full_block_bytes) as u64;
+            self.cost_shadow.record_restore_shadow(
+                stats.total_nvme_bytes,
+                (stats.total_wave_io_ns as f64) / 1.0e6,
+                stats.total_h2d_bytes,
+                (stats.kv_h2d_ns as f64) / 1.0e6,
+                (stats.wave_wall_ns as f64) / 1.0e6,
+                anchor.key.len(),
+                num_waves,
+                wave_chunk_bytes,
+                self.throughput.rate_bps(BlockTier::Nvme),
+            );
+            self.cost_shadow.skip_next_commit_shadow = true;
+        }
+        self.commit_loaded_restore(idx, anchor, stats.timings);
     }
 
     /// Synchronous recovery path for `LoopStep` anchor restoration when async ping-pong pinned
@@ -12813,182 +12580,47 @@ impl SessionParkStore {
         }
         let attend_slots = self.attend_slots;
         let block_tokens = self.config.block_tokens;
-        if anchor.tail_rows > 0 && anchor.tail_kv.len() != attend_slots {
-            return Err(EngError::Checkpoint(
-                "LoopStep cow tail_kv slot count mismatch".into(),
-            ));
-        }
-        if let Some((ring, record)) = state.delta_buffers_opt()
-            && (anchor.gdn.buffers.len() != 2
-                || anchor.gdn.buffers[0].len() != ring.bytes()
-                || anchor.gdn.buffers[1].len() != record.bytes())
-        {
-            return Err(EngError::Checkpoint(
-                "LoopStep cow GDN buffer byte length mismatch".into(),
-            ));
-        }
-        if !cow_handle.host_blocks().is_empty() && *cow_handle.namespace() != active_ns {
-            cow_pool.release_handle_blocks(cow_handle)?;
-        }
-        if cow_handle.host_blocks().is_empty() {
-            cow_handle.set_namespace(active_ns)?;
-        }
-        let need_blocks = fed.div_ceil(block_tokens);
-        let max_pool_usable = cow_pool.max_blocks().saturating_sub(1);
-        if allow_cold_split && need_blocks > max_pool_usable {
-            let _ = cow_pool.try_ensure_available_blocks(max_pool_usable)?;
-        }
-        let mut other_in_use = cow_pool
-            .in_use_blocks()
-            .saturating_sub(cow_handle.hot_block_count());
-        let mut hot_cap = max_pool_usable.saturating_sub(other_in_use);
-        if allow_cold_split && need_blocks > hot_cap && hot_cap < max_pool_usable {
-            let _ = cow_pool.try_ensure_available_blocks(need_blocks.min(max_pool_usable))?;
-            other_in_use = cow_pool
-                .in_use_blocks()
-                .saturating_sub(cow_handle.hot_block_count());
-            hot_cap = max_pool_usable.saturating_sub(other_in_use);
-        }
-        let split_cold = allow_cold_split && need_blocks > hot_cap && hot_cap >= 2;
-        let gpu_matched = if split_cold {
-            let sink_keep = 2.min(anchor.full_blocks).min(hot_cap.saturating_sub(1));
-            let tail_keep = hot_cap.saturating_sub(sink_keep).max(1);
-            let hot_tail_start = need_blocks
-                .saturating_sub(tail_keep)
-                .clamp(sink_keep, anchor.full_blocks);
-            cow_pool.prepare_tiered_restore_handle(
-                stream,
-                cow_handle,
-                fed,
-                sink_keep..hot_tail_start,
-            )?;
-            0
-        } else {
-            cow_pool.attach_prefix_in_place(stream, cow_handle, prompt, fed)?
-        };
-        let gpu_matched_blocks = gpu_matched / block_tokens;
+        validate_loop_step_anchor_buffers(
+            state,
+            &anchor,
+            attend_slots,
+            None,
+            "LoopStep cow tail_kv slot count mismatch",
+            "LoopStep cow GDN buffer byte length mismatch",
+        )?;
+        let gpu_matched_blocks = prepare_cow_restore_handle(
+            stream,
+            cow_pool,
+            cow_handle,
+            active_ns,
+            prompt,
+            fed,
+            anchor.full_blocks,
+            block_tokens,
+            allow_cold_split,
+        )?;
 
         state.reset(stream)?;
         on_restored(&anchor.key[..fed], fed)?;
         let mut staging = self.staging.take();
-        let mut gdn_h2d_ns = 0u64;
-        let mut kv_h2d_ns = 0u64;
-        let mut drain_ns = 0u64;
-        let mut timings: Vec<(BlockTier, u64, u64)> = Vec::with_capacity(loaded.len());
-        let mut blocks_restored = 0u64;
         let mut drained = false;
-        let upload_res: Result<(), EngError> = (|| {
-            let gdn_t0 = Instant::now();
-            if let Some((ring, record)) = state.delta_buffers_opt() {
-                if let Some(s) = staging.as_mut() {
-                    s.write_device_chunked_async(ctx, stream, ring, 0, &anchor.gdn.buffers[0])?;
-                    s.write_device_chunked_async(ctx, stream, record, 0, &anchor.gdn.buffers[1])?;
-                } else {
-                    ring.write_at(stream, 0, &anchor.gdn.buffers[0])?;
-                    record.write_at(stream, 0, &anchor.gdn.buffers[1])?;
-                }
-            }
-            gdn_h2d_ns = u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-
-            let kv_t0 = Instant::now();
-            let slab_shape = cow_pool.shape();
-            let slab_layout = q8_block_layout_with_planes(
-                self.heads_kv,
-                self.head_dim,
-                slab_shape.cells(),
-                block_tokens,
-                false,
-            )?;
-            for (chunk_idx, (tier, bytes, ns)) in loaded.iter().enumerate() {
-                let b = chunk_idx / attend_slots;
-                let slot = chunk_idx % attend_slots;
-                if b < gpu_matched_blocks {
-                    continue;
-                }
-                if !bytes.is_empty() {
-                    let phys_u32 = *cow_handle
-                        .host_blocks()
-                        .get(b)
-                        .ok_or_else(|| bad_request("loop step cow restore block out of range"))?;
-                    if phys_u32 == crate::sched::paged_pool::NULL_BLOCK {
-                        park_cold_block(slot, b, block_tokens, bytes.as_slice())?;
-                    } else {
-                        let planes = cow_pool.layer_plane_buffers(slot)?;
-                        if let Some(s) = staging.as_mut() {
-                            write_q8_cow_slices_batched_async(
-                                ctx,
-                                stream,
-                                s,
-                                &slab_layout,
-                                slab_shape,
-                                planes,
-                                phys_u32 as usize,
-                                block_tokens,
-                                bytes,
-                            )?;
-                        } else {
-                            write_q8_cow_slices_sync(
-                                stream,
-                                &slab_layout,
-                                slab_shape,
-                                planes,
-                                phys_u32 as usize,
-                                block_tokens,
-                                bytes,
-                            )?;
-                        }
-                    }
-                    blocks_restored = blocks_restored.saturating_add(1);
-                    timings.push((*tier, bytes.len() as u64, *ns));
-                }
-            }
-            if anchor.tail_rows > 0 {
-                let phys = *cow_handle
-                    .host_blocks()
-                    .get(anchor.full_blocks)
-                    .ok_or_else(|| bad_request("loop step cow restore tail block out of range"))?
-                    as usize;
-                for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
-                    let planes = cow_pool.layer_plane_buffers(slot)?;
-                    if let Some(s) = staging.as_mut() {
-                        write_q8_cow_slices_batched_async(
-                            ctx,
-                            stream,
-                            s,
-                            &slab_layout,
-                            slab_shape,
-                            planes,
-                            phys,
-                            anchor.tail_rows,
-                            tail_bytes,
-                        )?;
-                    } else {
-                        write_q8_cow_slices_sync(
-                            stream,
-                            &slab_layout,
-                            slab_shape,
-                            planes,
-                            phys,
-                            anchor.tail_rows,
-                            tail_bytes,
-                        )?;
-                    }
-                }
-            }
-            kv_h2d_ns = u64::try_from(kv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            let drain_t0 = Instant::now();
-            let mut needs_sync = true;
-            if let Some(s) = staging.as_mut() {
-                needs_sync = !s.slots.iter().any(|slot| slot.pending_stream().is_some());
-                drained = true;
-                s.drain_all(stream)?;
-            }
-            if needs_sync {
-                stream.synchronize()?;
-            }
-            drain_ns = u64::try_from(drain_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            Ok(())
-        })();
+        let upload_res = upload_cow_restore_state(
+            ctx,
+            stream,
+            state,
+            cow_pool,
+            cow_handle,
+            staging.as_mut(),
+            &mut drained,
+            self.heads_kv,
+            self.head_dim,
+            attend_slots,
+            block_tokens,
+            gpu_matched_blocks,
+            &anchor,
+            &loaded,
+            &mut park_cold_block,
+        );
         if upload_res.is_err()
             && !drained
             && let Some(s) = staging.as_mut()
@@ -12996,7 +12628,7 @@ impl SessionParkStore {
             let _ = s.drain_all(stream);
         }
         self.staging = staging;
-        upload_res?;
+        let stats = upload_res?;
         if gpu_matched_blocks < anchor.full_blocks && anchor.full_blocks > 0 {
             let _ = cow_pool
                 .publish_full_blocks(cow_handle, &anchor.key[..anchor.full_blocks * block_tokens]);
@@ -13014,20 +12646,20 @@ impl SessionParkStore {
                 io_verify_ns: nv_m.wall_ns,
                 storage_io_ns: nv_m.io_ns,
                 sha256_verify_ns: nv_m.verify_ns,
-                gdn_h2d_ns,
-                kv_h2d_ns,
-                drain_ns,
+                gdn_h2d_ns: stats.gdn_h2d_ns,
+                kv_h2d_ns: stats.kv_h2d_ns,
+                drain_ns: stats.drain_ns,
                 total_ns,
                 waves: 0,
                 coalesced_reads: nv_m.coalesced_requests as u64,
-                blocks_restored,
+                blocks_restored: stats.blocks_restored,
                 ram_bytes_restored,
                 direct_nvme_read_bytes: nv_m.direct_nvme_read_bytes,
                 page_cache_read_bytes: nv_m.page_cache_read_bytes,
                 read_amplification_bytes: nv_m.read_amplification_bytes,
             });
         let restored_len = anchor.key.len();
-        self.commit_loaded_restore(idx, &anchor, timings);
+        self.commit_loaded_restore(idx, &anchor, stats.timings);
         Ok(restored_len)
     }
 
@@ -13400,6 +13032,740 @@ impl SessionParkStore {
         self.staging = Some(staging);
         apply_res
     }
+}
+
+#[cfg(feature = "native-cuda")]
+struct RestoreWavePlan {
+    start_b: usize,
+    w_blocks: usize,
+    ram_blocks: Vec<(usize, VerifiedBlockBytes)>,
+    ready_nvme: Vec<(usize, VerifiedBlockBytes)>,
+    disk_items: Vec<DiskReadItem>,
+}
+
+#[cfg(feature = "native-cuda")]
+struct RestoreWavePayload {
+    start_b: usize,
+    w_blocks: usize,
+    ram_blocks: Vec<(usize, VerifiedBlockBytes)>,
+    ready_nvme: Vec<(usize, VerifiedBlockBytes)>,
+    summary: CoalescedSlabReadSummary,
+    io_ns: u64,
+}
+
+#[cfg(feature = "native-cuda")]
+struct PreparedWaveRestore {
+    waves: Vec<RestoreWavePlan>,
+    restored_cids: Vec<ChunkId>,
+}
+
+#[cfg(feature = "native-cuda")]
+struct LoopStepRestoreGeometry<'a> {
+    attend_slots: usize,
+    block_tokens: usize,
+    single_plane: bool,
+    row_bytes: usize,
+    full_block_bytes: usize,
+    layout: Option<&'a BlockPlaneLayout>,
+}
+
+#[cfg(feature = "native-cuda")]
+#[derive(Default)]
+struct WaveRestoreStats {
+    timings: Vec<(BlockTier, u64, u64)>,
+    io_wait_ns: u64,
+    total_wave_io_ns: u64,
+    kv_h2d_ns: u64,
+    total_nvme_bytes: u64,
+    total_h2d_bytes: u64,
+    wave_wall_ns: u64,
+    total_coalesced: u64,
+    total_blocks: u64,
+    total_ram_bytes: u64,
+    wave_metrics: SlabBatchMetrics,
+    promo_items: Vec<(ChunkId, Vec<u8>)>,
+}
+
+#[cfg(feature = "native-cuda")]
+enum WaveLoopOutcome {
+    Completed(WaveRestoreStats),
+    IoCorruption(Vec<ChunkId>),
+    GpuError(EngError),
+}
+
+#[cfg(feature = "native-cuda")]
+struct CowRestoreUploadStats {
+    gdn_h2d_ns: u64,
+    kv_h2d_ns: u64,
+    drain_ns: u64,
+    timings: Vec<(BlockTier, u64, u64)>,
+    blocks_restored: u64,
+}
+
+#[cfg(feature = "native-cuda")]
+fn validate_loop_step_anchor_buffers(
+    state: &State,
+    anchor: &SemanticGdnAnchor,
+    attend_slots: usize,
+    single_plane: Option<bool>,
+    tail_err: &'static str,
+    gdn_err: &'static str,
+) -> Result<(), EngError> {
+    if anchor.tail_rows > 0 && anchor.tail_kv.len() != attend_slots {
+        return Err(EngError::Checkpoint(tail_err.into()));
+    }
+    if let Some(expect_single_plane) = single_plane {
+        for slot in 0..attend_slots {
+            match (expect_single_plane, state.value_buffer(slot)?) {
+                (true, None) | (false, Some(_)) => {}
+                (true, Some(_)) => {
+                    return Err(bad_request(
+                        "unexpected attention value plane on single-plane park store",
+                    ));
+                }
+                (false, None) => {
+                    return Err(bad_request("missing attention value plane"));
+                }
+            }
+        }
+    }
+    if let Some((ring, record)) = state.delta_buffers_opt()
+        && (anchor.gdn.buffers.len() != 2
+            || anchor.gdn.buffers[0].len() != ring.bytes()
+            || anchor.gdn.buffers[1].len() != record.bytes())
+    {
+        return Err(EngError::Checkpoint(gdn_err.into()));
+    }
+    Ok(())
+}
+
+/// Resets or rewinds KV rows and enqueues async GDN transfers before Wave 0 NVMe read.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn reset_and_kickoff_loop_step_gdn<'a>(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    state: &State,
+    staging: &mut PingPongStaging,
+    geom: &LoopStepRestoreGeometry<'_>,
+    gdn_buffers: &[Vec<u8>],
+    skip_blocks: usize,
+    capacity: usize,
+    shared_cost: &'a Option<Arc<SharedResourceCost>>,
+    h2d_guard: &mut Option<TransferFlightGuard<'a>>,
+) -> Result<u64, EngError> {
+    // Reset or rewind KV rows, then enqueue async GDN transfer immediately so GPU DMA overlaps
+    // with Wave 0 NVMe read + digest verification.
+    if skip_blocks == 0 {
+        state.reset(stream)?;
+    } else {
+        zero_loop_step_kv_from_row(
+            stream,
+            state,
+            geom.layout,
+            geom.single_plane,
+            geom.row_bytes,
+            skip_blocks * geom.block_tokens,
+            capacity,
+        )?;
+    }
+    let gdn_t0 = Instant::now();
+    if let Some((ring, record)) = state.delta_buffers_opt() {
+        // Arm the shared H2D guard before the first actual H2D submission so concurrent transfers
+        // observe live PCIe contention during Wave 0.
+        if !gdn_buffers[0].is_empty() || !gdn_buffers[1].is_empty() {
+            *h2d_guard = shared_cost
+                .as_deref()
+                .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
+        }
+        if let Err(e) = staging
+            .write_device_chunked_async(ctx, stream, ring, 0, &gdn_buffers[0])
+            .and_then(|()| {
+                staging.write_device_chunked_async(ctx, stream, record, 0, &gdn_buffers[1])
+            })
+        {
+            let _ = staging.drain_all(stream);
+            *h2d_guard = None;
+            let _ = state.reset(stream);
+            return Err(e);
+        }
+    }
+    Ok(u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
+}
+
+#[cfg(feature = "native-cuda")]
+fn run_wave_nvme_reader(
+    waves: Vec<RestoreWavePlan>,
+    nvme_ref: Option<&FreelistSpillStore>,
+    pool_ref: Option<&Mutex<Vec<Vec<u8>>>>,
+    shared_for_io: Option<Arc<SharedResourceCost>>,
+    tx: mpsc::SyncSender<Result<RestoreWavePayload, (Vec<ChunkId>, EngError)>>,
+    #[cfg(test)] on_nvme_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    for wp in waves {
+        let w_t0 = Instant::now();
+        let summary = if wp.disk_items.is_empty() {
+            CoalescedSlabReadSummary::default()
+        } else {
+            let _nvme_guard = shared_for_io
+                .as_deref()
+                .map(|s| s.begin_transfer(TransferChannel::NvmeRead));
+            #[cfg(test)]
+            if let Some(ref hook) = on_nvme_hook {
+                hook();
+            }
+            let Some(nv) = nvme_ref else {
+                let bad: Vec<ChunkId> = wp.disk_items.iter().map(|d| d.chunk_id).collect();
+                let _ = tx.send(Err((
+                    bad,
+                    EngError::Checkpoint("session_park: NVMe absent".into()),
+                )));
+                return;
+            };
+            match nv.execute_disk_read_items_summary_with_pool(&wp.disk_items, pool_ref) {
+                Ok(ok) => ok,
+                Err(err_pair) => {
+                    let _ = tx.send(Err(err_pair));
+                    return;
+                }
+            }
+        };
+        let io_ns = u64::try_from(w_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if tx
+            .send(Ok(RestoreWavePayload {
+                start_b: wp.start_b,
+                w_blocks: wp.w_blocks,
+                ram_blocks: wp.ram_blocks,
+                ready_nvme: wp.ready_nvme,
+                summary,
+                io_ns,
+            }))
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+fn build_wave_slice_map<'a>(
+    wave: &'a RestoreWavePayload,
+    wave_chunks: usize,
+) -> Vec<(&'a [u8], BlockTier)> {
+    let mut slice_map: Vec<(&'a [u8], BlockTier)> = vec![(&[], BlockTier::Peer); wave_chunks];
+    for (loc, bytes) in &wave.ram_blocks {
+        slice_map[*loc] = (bytes.as_slice(), BlockTier::HostRam);
+    }
+    for (loc, bytes) in &wave.ready_nvme {
+        slice_map[*loc] = (bytes.as_slice(), BlockTier::Nvme);
+    }
+    for run in &wave.summary.runs {
+        for &(loc, off, len) in &run.items {
+            slice_map[loc] = (&run.buf[off..off + len], BlockTier::Nvme);
+        }
+    }
+    slice_map
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn write_f16_single_plane_runs_async(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    k: &DeviceBuffer,
+    start_b: usize,
+    block_tokens: usize,
+    row_bytes: usize,
+    full_block_bytes: usize,
+    layer_slices: &[&[u8]],
+) -> Result<(), EngError> {
+    let mut pos = 0usize;
+    while pos < layer_slices.len() {
+        if layer_slices[pos].is_empty() && full_block_bytes > 0 {
+            pos += 1;
+            continue;
+        }
+        let run_start = pos;
+        let mut run_end = pos + 1;
+        while run_end < layer_slices.len()
+            && !(layer_slices[run_end].is_empty() && full_block_bytes > 0)
+        {
+            run_end += 1;
+        }
+        staging.write_contiguous_blocks_async(
+            ctx,
+            stream,
+            k,
+            (start_b + run_start) * block_tokens * row_bytes,
+            full_block_bytes,
+            &layer_slices[run_start..run_end],
+        )?;
+        pos = run_end;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn write_loop_step_wave_h2d(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    state: &State,
+    staging: &mut PingPongStaging,
+    geom: &LoopStepRestoreGeometry<'_>,
+    start_b: usize,
+    w_blocks: usize,
+    slice_map: &[(&[u8], BlockTier)],
+) -> Result<(), EngError> {
+    let mut layer_slices: Vec<&[u8]> = Vec::with_capacity(w_blocks);
+    for slot in 0..geom.attend_slots {
+        let spec = state.visit_spec(slot)?;
+        let k = state.key_buffer(slot)?;
+        layer_slices.clear();
+        for local_b in 0..w_blocks {
+            let (bytes, _) = slice_map[local_b * geom.attend_slots + slot];
+            layer_slices.push(bytes);
+        }
+        if geom.single_plane {
+            if let Some(layout) = geom.layout {
+                write_q8_block_run_coalesced_async(
+                    ctx,
+                    stream,
+                    staging,
+                    layout,
+                    &[(k, 0), (k, spec.k_scales_offset)],
+                    start_b,
+                    geom.block_tokens,
+                    &layer_slices,
+                )?;
+            } else {
+                write_f16_single_plane_runs_async(
+                    ctx,
+                    stream,
+                    staging,
+                    k,
+                    start_b,
+                    geom.block_tokens,
+                    geom.row_bytes,
+                    geom.full_block_bytes,
+                    &layer_slices,
+                )?;
+            }
+        } else {
+            let v = state
+                .value_buffer(slot)?
+                .ok_or_else(|| bad_request("missing attention value plane"))?;
+            if let Some(layout) = geom.layout {
+                write_q8_block_run_coalesced_async(
+                    ctx,
+                    stream,
+                    staging,
+                    layout,
+                    &[
+                        (k, 0),
+                        (k, spec.k_scales_offset),
+                        (v, 0),
+                        (v, spec.v_scales_offset),
+                    ],
+                    start_b,
+                    geom.block_tokens,
+                    &layer_slices,
+                )?;
+            } else {
+                write_f16_block_run_coalesced_async(
+                    ctx,
+                    stream,
+                    staging,
+                    (k, 0),
+                    (v, 0),
+                    start_b,
+                    geom.block_tokens,
+                    geom.row_bytes,
+                    &layer_slices,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+fn record_wave_slice_timings(
+    slice_map: &[(&[u8], BlockTier)],
+    wave_chunks: usize,
+    wave_io_ns: u64,
+    h2d_ns: u64,
+    full_block_bytes: usize,
+    stats: &mut WaveRestoreStats,
+) {
+    let per_chunk_ns = (wave_io_ns.saturating_add(h2d_ns) / (wave_chunks.max(1) as u64)).max(1);
+    for &(bytes, tier) in slice_map {
+        if bytes.is_empty() && full_block_bytes > 0 {
+            continue;
+        }
+        let blen = bytes.len() as u64;
+        if tier == BlockTier::Nvme {
+            stats.total_nvme_bytes = stats.total_nvme_bytes.saturating_add(blen);
+        } else if tier == BlockTier::HostRam {
+            stats.total_ram_bytes = stats.total_ram_bytes.saturating_add(blen);
+        }
+        stats.total_h2d_bytes = stats.total_h2d_bytes.saturating_add(blen);
+        stats.total_blocks = stats.total_blocks.saturating_add(1);
+        stats.timings.push((tier, blen, per_chunk_ns));
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn stage_promo_and_recycle_wave_runs(
+    promo: &mut SharedPromotionStager,
+    ram: &ParkStore,
+    chunk_refcount: &HashMap<ChunkId, usize>,
+    lookup_key: &mut ParkKey,
+    nvme_ref: Option<&FreelistSpillStore>,
+    pool_ref: Option<&Mutex<Vec<Vec<u8>>>>,
+    anchor_chunks: &[ChunkId],
+    start_b: usize,
+    attend_slots: usize,
+    runs: Vec<VerifiedDiskRun>,
+) {
+    if promo.has_budget() {
+        for run in &runs {
+            for &(loc, off, len) in &run.items {
+                let cid = anchor_chunks
+                    [(start_b + loc / attend_slots) * attend_slots + (loc % attend_slots)];
+                promo.maybe_stage(
+                    ram,
+                    chunk_refcount,
+                    lookup_key,
+                    cid,
+                    &run.buf[off..off + len],
+                    |ev_cid| nvme_ref.is_some_and(|n| n.has_committed_slot(ev_cid)),
+                );
+            }
+        }
+    }
+    // Return pre-faulted run buffers to `nv.read_recycle_pool` (bounded by
+    // `MAX_RECYCLED_READ_RUN_BUFS = 16` and `MAX_READ_RECYCLE_BYTES = 32 MiB`,
+    // retained across restores to avoid cold mmap/zero-fill overhead).
+    if !runs.is_empty()
+        && let Some(pool) = pool_ref
+    {
+        let mut dropped = Vec::new();
+        {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            for run in runs {
+                if let Some(rej) = push_read_recycle_buf(&mut guard, run.buf) {
+                    dropped.push(rej);
+                }
+            }
+        }
+        drop(dropped);
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+fn write_loop_step_tail_kv_async(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    state: &State,
+    staging: &mut PingPongStaging,
+    geom: &LoopStepRestoreGeometry<'_>,
+    anchor: &SemanticGdnAnchor,
+) -> Result<(), EngError> {
+    if anchor.tail_rows == 0 {
+        return Ok(());
+    }
+    for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
+        let spec = state.visit_spec(slot)?;
+        let k = state.key_buffer(slot)?;
+        if geom.single_plane {
+            if let Some(layout) = geom.layout {
+                write_q8_slices_chunked_async(
+                    ctx,
+                    stream,
+                    staging,
+                    layout,
+                    &[(k, 0), (k, spec.k_scales_offset)],
+                    anchor.full_blocks,
+                    anchor.tail_rows,
+                    tail_bytes,
+                )?;
+            } else {
+                write_f16_single_span_chunked_async(
+                    ctx,
+                    stream,
+                    staging,
+                    (k, 0),
+                    anchor.full_blocks * geom.block_tokens,
+                    anchor.tail_rows,
+                    geom.row_bytes,
+                    tail_bytes,
+                )?;
+            }
+        } else {
+            let v = state
+                .value_buffer(slot)?
+                .ok_or_else(|| bad_request("missing attention value plane"))?;
+            if let Some(layout) = geom.layout {
+                write_q8_slices_chunked_async(
+                    ctx,
+                    stream,
+                    staging,
+                    layout,
+                    &[
+                        (k, 0),
+                        (k, spec.k_scales_offset),
+                        (v, 0),
+                        (v, spec.v_scales_offset),
+                    ],
+                    anchor.full_blocks,
+                    anchor.tail_rows,
+                    tail_bytes,
+                )?;
+            } else {
+                write_f16_span_chunked_async(
+                    ctx,
+                    stream,
+                    staging,
+                    (k, 0),
+                    (v, 0),
+                    anchor.full_blocks * geom.block_tokens,
+                    anchor.tail_rows,
+                    geom.row_bytes,
+                    tail_bytes,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Uploads tail KV rows, drains staging, synchronizes the stream, and releases the H2D guard.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn drain_loop_step_tail_and_sync<'a>(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    state: &State,
+    staging: &mut PingPongStaging,
+    geom: &LoopStepRestoreGeometry<'_>,
+    anchor: &SemanticGdnAnchor,
+    shared_cost: &'a Option<Arc<SharedResourceCost>>,
+    h2d_guard: &mut Option<TransferFlightGuard<'a>>,
+) -> Result<u64, EngError> {
+    let drain_t0 = Instant::now();
+    if anchor.tail_rows > 0 && h2d_guard.is_none() {
+        *h2d_guard = shared_cost
+            .as_deref()
+            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
+    }
+    let tail_res = write_loop_step_tail_kv_async(ctx, stream, state, staging, geom, anchor)
+        .and_then(|()| staging.drain_all(stream))
+        .and_then(|()| stream.synchronize());
+    if let Err(e) = tail_res {
+        let _ = staging.drain_all(stream);
+        let _ = stream.synchronize();
+        *h2d_guard = None;
+        let _ = state.reset(stream);
+        return Err(e);
+    }
+    // All wave + tail async H2D copies have drained and synchronized. Release the PCIe flight
+    // guard before recording completion telemetry so solo restores are never counted as
+    // contending with themselves.
+    *h2d_guard = None;
+    Ok(u64::try_from(drain_t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn prepare_cow_restore_handle(
+    stream: &DeviceStream,
+    cow_pool: &mut crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool,
+    cow_handle: &mut crate::kernels::cuda::resident::gpu_kv_pool::GpuKvSequenceHandle,
+    active_ns: [u8; 32],
+    prompt: &[u32],
+    fed: usize,
+    full_blocks: usize,
+    block_tokens: usize,
+    allow_cold_split: bool,
+) -> Result<usize, EngError> {
+    if !cow_handle.host_blocks().is_empty() && *cow_handle.namespace() != active_ns {
+        cow_pool.release_handle_blocks(cow_handle)?;
+    }
+    if cow_handle.host_blocks().is_empty() {
+        cow_handle.set_namespace(active_ns)?;
+    }
+    let need_blocks = fed.div_ceil(block_tokens);
+    let max_pool_usable = cow_pool.max_blocks().saturating_sub(1);
+    if allow_cold_split && need_blocks > max_pool_usable {
+        let _ = cow_pool.try_ensure_available_blocks(max_pool_usable)?;
+    }
+    let mut other_in_use = cow_pool
+        .in_use_blocks()
+        .saturating_sub(cow_handle.hot_block_count());
+    let mut hot_cap = max_pool_usable.saturating_sub(other_in_use);
+    if allow_cold_split && need_blocks > hot_cap && hot_cap < max_pool_usable {
+        let _ = cow_pool.try_ensure_available_blocks(need_blocks.min(max_pool_usable))?;
+        other_in_use = cow_pool
+            .in_use_blocks()
+            .saturating_sub(cow_handle.hot_block_count());
+        hot_cap = max_pool_usable.saturating_sub(other_in_use);
+    }
+    let split_cold = allow_cold_split && need_blocks > hot_cap && hot_cap >= 2;
+    let gpu_matched = if split_cold {
+        let sink_keep = 2.min(full_blocks).min(hot_cap.saturating_sub(1));
+        let tail_keep = hot_cap.saturating_sub(sink_keep).max(1);
+        let hot_tail_start = need_blocks
+            .saturating_sub(tail_keep)
+            .clamp(sink_keep, full_blocks);
+        cow_pool.prepare_tiered_restore_handle(
+            stream,
+            cow_handle,
+            fed,
+            sink_keep..hot_tail_start,
+        )?;
+        0
+    } else {
+        cow_pool.attach_prefix_in_place(stream, cow_handle, prompt, fed)?
+    };
+    Ok(gpu_matched / block_tokens)
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn upload_cow_restore_state(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    state: &State,
+    cow_pool: &crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool,
+    cow_handle: &crate::kernels::cuda::resident::gpu_kv_pool::GpuKvSequenceHandle,
+    mut staging: Option<&mut PingPongStaging>,
+    drained: &mut bool,
+    heads_kv: usize,
+    head_dim: usize,
+    attend_slots: usize,
+    block_tokens: usize,
+    gpu_matched_blocks: usize,
+    anchor: &SemanticGdnAnchor,
+    loaded: &[LoadedBlock],
+    park_cold_block: &mut impl FnMut(usize, usize, usize, &[u8]) -> Result<(), EngError>,
+) -> Result<CowRestoreUploadStats, EngError> {
+    let mut timings: Vec<(BlockTier, u64, u64)> = Vec::with_capacity(loaded.len());
+    let mut blocks_restored = 0u64;
+
+    let gdn_t0 = Instant::now();
+    if let Some((ring, record)) = state.delta_buffers_opt() {
+        if let Some(s) = staging.as_deref_mut() {
+            s.write_device_chunked_async(ctx, stream, ring, 0, &anchor.gdn.buffers[0])?;
+            s.write_device_chunked_async(ctx, stream, record, 0, &anchor.gdn.buffers[1])?;
+        } else {
+            ring.write_at(stream, 0, &anchor.gdn.buffers[0])?;
+            record.write_at(stream, 0, &anchor.gdn.buffers[1])?;
+        }
+    }
+    let gdn_h2d_ns = u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+    let kv_t0 = Instant::now();
+    let slab_shape = cow_pool.shape();
+    let slab_layout =
+        q8_block_layout_with_planes(heads_kv, head_dim, slab_shape.cells(), block_tokens, false)?;
+    for (chunk_idx, (tier, bytes, ns)) in loaded.iter().enumerate() {
+        let b = chunk_idx / attend_slots;
+        let slot = chunk_idx % attend_slots;
+        if b < gpu_matched_blocks {
+            continue;
+        }
+        if !bytes.is_empty() {
+            let phys_u32 = *cow_handle
+                .host_blocks()
+                .get(b)
+                .ok_or_else(|| bad_request("loop step cow restore block out of range"))?;
+            if phys_u32 == crate::sched::paged_pool::NULL_BLOCK {
+                park_cold_block(slot, b, block_tokens, bytes.as_slice())?;
+            } else {
+                let planes = cow_pool.layer_plane_buffers(slot)?;
+                if let Some(s) = staging.as_deref_mut() {
+                    write_q8_cow_slices_batched_async(
+                        ctx,
+                        stream,
+                        s,
+                        &slab_layout,
+                        slab_shape,
+                        planes,
+                        phys_u32 as usize,
+                        block_tokens,
+                        bytes,
+                    )?;
+                } else {
+                    write_q8_cow_slices_sync(
+                        stream,
+                        &slab_layout,
+                        slab_shape,
+                        planes,
+                        phys_u32 as usize,
+                        block_tokens,
+                        bytes,
+                    )?;
+                }
+            }
+            blocks_restored = blocks_restored.saturating_add(1);
+            timings.push((*tier, bytes.len() as u64, *ns));
+        }
+    }
+    if anchor.tail_rows > 0 {
+        let phys = *cow_handle
+            .host_blocks()
+            .get(anchor.full_blocks)
+            .ok_or_else(|| bad_request("loop step cow restore tail block out of range"))?
+            as usize;
+        for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
+            let planes = cow_pool.layer_plane_buffers(slot)?;
+            if let Some(s) = staging.as_deref_mut() {
+                write_q8_cow_slices_batched_async(
+                    ctx,
+                    stream,
+                    s,
+                    &slab_layout,
+                    slab_shape,
+                    planes,
+                    phys,
+                    anchor.tail_rows,
+                    tail_bytes,
+                )?;
+            } else {
+                write_q8_cow_slices_sync(
+                    stream,
+                    &slab_layout,
+                    slab_shape,
+                    planes,
+                    phys,
+                    anchor.tail_rows,
+                    tail_bytes,
+                )?;
+            }
+        }
+    }
+    let kv_h2d_ns = u64::try_from(kv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let drain_t0 = Instant::now();
+    let mut needs_sync = true;
+    if let Some(s) = staging {
+        needs_sync = !s.slots.iter().any(|slot| slot.pending_stream().is_some());
+        *drained = true;
+        s.drain_all(stream)?;
+    }
+    if needs_sync {
+        stream.synchronize()?;
+    }
+    let drain_ns = u64::try_from(drain_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    Ok(CowRestoreUploadStats {
+        gdn_h2d_ns,
+        kv_h2d_ns,
+        drain_ns,
+        timings,
+        blocks_restored,
+    })
 }
 
 #[cfg(feature = "native-cuda")]
