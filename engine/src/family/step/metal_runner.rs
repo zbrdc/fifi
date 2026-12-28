@@ -299,6 +299,7 @@ pub(crate) struct GatedSparseModelSpec {
     pub(crate) gamma_one_plus_w_bf16: Vec<String>,
     pub(crate) gamma_one_plus_w_f32: Vec<String>,
     pub(crate) f16_cast_raw: Vec<String>,
+    pub(crate) raw_overrides: Vec<super::gated_cuda_load::RawStageEntry>,
 }
 
 struct GatedScratch {
@@ -376,6 +377,60 @@ fn stage_converted_weights(
         }
         let vals = dequantize(t.ggml_type(), map.tensor_bytes(name)?)?;
         out.push((name.clone(), ctx.upload(&encode_f16_le(&vals))?));
+    }
+    let mut override_seen: std::collections::HashSet<String> =
+        out.iter().map(|(existing, _)| existing.clone()).collect();
+    for entry in &spec.raw_overrides {
+        if !override_seen.insert(entry.name.clone()) {
+            return Err(EngError::BadRequest(format!(
+                "{}: duplicate raw override target {}",
+                spec.family, entry.name
+            )));
+        }
+        let src_name = entry.source_name();
+        let t = map.header().tensor(src_name).ok_or_else(|| {
+            EngError::Checkpoint(format!("{}: missing tensor {src_name}", spec.family))
+        })?;
+        let raw = map.tensor_bytes(src_name)?;
+        let src_slice = match entry.rows {
+            Some(slice) => {
+                let (offset, len) = super::gated_cuda_load::slice_row_bytes(
+                    &entry.name,
+                    t.ggml_type(),
+                    t.dims(),
+                    slice,
+                )?;
+                let start = usize::try_from(offset).map_err(|_| {
+                    EngError::MemoryPlan(format!(
+                        "{}: raw override {} offset overflows usize",
+                        spec.family, entry.name
+                    ))
+                })?;
+                let end = start.checked_add(len).ok_or_else(|| {
+                    EngError::MemoryPlan(format!(
+                        "{}: raw override {} range overflows usize",
+                        spec.family, entry.name
+                    ))
+                })?;
+                raw.get(start..end).ok_or_else(|| {
+                    EngError::Checkpoint(format!(
+                        "{}: raw override {} range [{start}..{end}) exceeds {src_name} length {}",
+                        spec.family,
+                        entry.name,
+                        raw.len()
+                    ))
+                })?
+            }
+            None => raw,
+        };
+        let (_, encoded) = super::gated_cuda_load::encode_raw_stage_bytes(
+            &entry.name,
+            t.ggml_type(),
+            src_slice,
+            entry.kind,
+            entry.target,
+        )?;
+        out.push((entry.name.clone(), ctx.upload(&encoded)?));
     }
     Ok(out)
 }
@@ -8801,6 +8856,7 @@ pub(super) mod tests {
                 gamma_one_plus_w_bf16,
                 gamma_one_plus_w_f32: gamma_f32,
                 f16_cast_raw: Vec::new(),
+                raw_overrides: Vec::new(),
             })
         })
         .expect("open_gguf_gated_sparse")
@@ -8847,6 +8903,108 @@ pub(super) mod tests {
                 "bf16 hyper pos {pos} decode max_abs={max_abs} > 1e-2"
             );
         }
+    }
+
+    #[test]
+    fn stage_converted_weights_splits_fused_q8_0_raw_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fused-hc.gguf");
+        // 2D Q8_0 matrix: k=32 (1 block per row), out_rows=3 (2 down + 1 inject).
+        let mut q8_data = Vec::new();
+        for row in 0..3u8 {
+            q8_data.extend_from_slice(&f16::from_f32(1.0).to_bits().to_le_bytes());
+            q8_data.extend_from_slice(&vec![(row + 1) as i8 as u8; 32]);
+        }
+        let mut header = b"GGUF".to_vec();
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(&1u64.to_le_bytes());
+        header.extend_from_slice(&0u64.to_le_bytes());
+        let name = "blk.0.hc_attn_down_inject.weight";
+        header.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        header.extend_from_slice(name.as_bytes());
+        header.extend_from_slice(&2u32.to_le_bytes());
+        header.extend_from_slice(&32u64.to_le_bytes());
+        header.extend_from_slice(&3u64.to_le_bytes());
+        header.extend_from_slice(&crate::weights::GgufType::Q80.id().to_le_bytes());
+        header.extend_from_slice(&0u64.to_le_bytes());
+        let data_start = (header.len() + 31) & !31;
+        header.resize(data_start, 0);
+        header.extend_from_slice(&q8_data);
+        std::fs::write(&path, &header).expect("write gguf");
+
+        let ctx = MetalContext::new().expect("metal ctx");
+        let map = WeightMap::open_excluding(&ctx, &path, 1 << 20, &[]).expect("open map");
+        let overrides = super::super::gated_cuda_load::plan_fused_down_inject_entries(
+            name,
+            crate::weights::GgufType::Q80,
+            2,
+            1,
+            "blk.0.hc_attn_down_inject.weight::down",
+            "blk.0.hc_attn_down_inject.weight::inject",
+        )
+        .expect("plan fused");
+        let make_spec = |raw_overrides| GatedSparseModelSpec {
+            family: "override-test",
+            layers: Vec::new(),
+            hidden: 32,
+            vocab: 32,
+            eps: 1e-6,
+            delta_dims: None,
+            delta_heads_form: delta::GdnHeadsForm::default(),
+            attn_dims: attend::Dims {
+                heads: 1,
+                kv_heads: 1,
+                head_dim: 32,
+                rot_dims: 0,
+                freq_base: 10_000.0,
+                eps: 1e-6,
+                scale: 1.0,
+                row_splits: 1,
+            },
+            moe_dims: None,
+            inv_freqs: Vec::new(),
+            position_encoding: PositionEncoding::None,
+            gated: GatedSiteSpec {
+                branches: 1,
+                rank: 2,
+                head_tensors: [String::new(), String::new(), String::new()],
+                head_dtype: HyperDtype::Q80AndF16,
+                half_dtypes: [HyperDtype::Q80AndF16, HyperDtype::Q80AndF16],
+            },
+            sparse: SparseIndexerSpec {
+                dims: attend::IndexerDims::new(1, 32, 1, 1, 0, 10_000.0, 1e-6).expect("idx"),
+                format: QsaIndexFormat::Int8G32,
+            },
+            ngram: None,
+            exclude_tensors: Vec::new(),
+            gamma_one_plus_w_f16: Vec::new(),
+            gamma_one_plus_w_bf16: Vec::new(),
+            gamma_one_plus_w_f32: Vec::new(),
+            f16_cast_raw: Vec::new(),
+            raw_overrides,
+        };
+        let staged =
+            stage_converted_weights(&ctx, &map, &make_spec(overrides.clone())).expect("stage");
+        assert_eq!(staged.len(), 2);
+        assert_eq!(staged[0].0, "blk.0.hc_attn_down_inject.weight::down");
+        assert_eq!(staged[0].1.read(0, 68).expect("read down"), q8_data[..68]);
+        assert_eq!(staged[1].0, "blk.0.hc_attn_down_inject.weight::inject");
+        let inj_raw = staged[1].1.read(0, 64).expect("read inject");
+        let inj_vals: Vec<f32> = inj_raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f16::from_le_bytes(*c).to_f32())
+            .collect();
+        assert_eq!(inj_vals, vec![3.0; 32]);
+
+        let mut dup = overrides;
+        dup.push(dup[0].clone());
+        let err = match stage_converted_weights(&ctx, &map, &make_spec(dup)) {
+            Err(e) => e,
+            Ok(_) => panic!("duplicate override target must fail closed"),
+        };
+        assert!(matches!(err, EngError::BadRequest(ref msg) if msg.contains("duplicate")));
     }
 
     #[test]

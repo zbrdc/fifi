@@ -420,6 +420,43 @@ pub(crate) fn plan_fused_down_inject_entries(
     }
 }
 
+/// Splits a fused `[k, rank + branches]` hyper-connection matrix into `::down` and `::inject`
+/// entries. Rewrites `half[1]` and `half[3]` in place. Drops the fused source name from
+/// `f16_cast` so fused `F32` tensors upload once.
+pub(crate) fn rewrite_fused_down_inject_half(
+    family: &str,
+    header: &crate::weights::GgufHeader,
+    half: &mut [String; 4],
+    rank: u64,
+    branches: u64,
+    f16_cast: Option<&mut Vec<String>>,
+) -> Result<(GgufType, Vec<RawStageEntry>), EngError> {
+    let want_rows = rank.checked_add(branches).ok_or_else(|| {
+        EngError::MemoryPlan(format!("{family}: hyper rank + branches overflows"))
+    })?;
+    let src = half[1].clone();
+    let tensor = header
+        .tensor(&src)
+        .ok_or_else(|| EngError::Checkpoint(format!("{family}: missing tensor {src}")))?;
+    let dims = tensor.dims();
+    if dims.len() != 2 || dims[1] != want_rows {
+        return Err(EngError::Checkpoint(format!(
+            "{family}: fused hyper tensor {src} must be 2D with {want_rows} rows, found {dims:?}"
+        )));
+    }
+    let src_ty = tensor.ggml_type();
+    let down_name = format!("{src}::down");
+    let inject_name = format!("{src}::inject");
+    let entries =
+        plan_fused_down_inject_entries(&src, src_ty, rank, branches, &down_name, &inject_name)?;
+    half[1] = down_name;
+    half[3] = inject_name;
+    if let Some(list) = f16_cast {
+        list.retain(|name| name != &src);
+    }
+    Ok((src_ty, entries))
+}
+
 /// Converts one raw override tensor's bytes using `kind` and `target`.
 ///
 /// Empty payloads and lengths misaligned to `src_ty.block_bytes()` fail closed. `GammaOnePlusWShift`
@@ -632,6 +669,62 @@ mod tests {
 
     fn raw_f32_bytes(values: &[f32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn rewrite_fused_down_inject_half_validates_and_drops_f32_cast() {
+        let header = |ty: GgufType, dims: &[u64]| -> crate::weights::GgufHeader {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("hc.gguf");
+            let mut buf = b"GGUF".to_vec();
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            let name = "blk.0.hc_attn_down_inject.weight";
+            buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            buf.extend_from_slice(name.as_bytes());
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&ty.id().to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            let data_start = (buf.len() + 31) & !31;
+            let elems: u64 = dims.iter().product();
+            let data_bytes = elems / ty.block_elems() * ty.block_bytes();
+            buf.resize(data_start + data_bytes as usize, 0);
+            std::fs::write(&path, &buf).expect("write");
+            let mut file = std::fs::File::open(&path).expect("open");
+            crate::weights::GgufHeader::parse(&mut file, buf.len() as u64, 1 << 20).expect("parse")
+        };
+        let mut half = [
+            "blk.0.hc_attn_norm.weight".to_owned(),
+            "blk.0.hc_attn_down_inject.weight".to_owned(),
+            "blk.0.hc_attn_up.weight".to_owned(),
+            "blk.0.hc_attn_down_inject.weight".to_owned(),
+        ];
+        let mut f16_cast = vec!["blk.0.hc_attn_down_inject.weight".to_owned()];
+        let h_f32 = header(GgufType::F32, &[32, 6]);
+        let (ty, entries) =
+            rewrite_fused_down_inject_half("test", &h_f32, &mut half, 4, 2, Some(&mut f16_cast))
+                .expect("rewrite f32");
+        assert_eq!(ty, GgufType::F32);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(half[1], "blk.0.hc_attn_down_inject.weight::down");
+        assert_eq!(half[3], "blk.0.hc_attn_down_inject.weight::inject");
+        assert!(
+            f16_cast.is_empty(),
+            "fused F32 must drop duplicate f16_cast"
+        );
+
+        let mut bad_half = [
+            "blk.0.hc_attn_norm.weight".to_owned(),
+            "blk.0.hc_attn_down_inject.weight".to_owned(),
+            "blk.0.hc_attn_up.weight".to_owned(),
+            "blk.0.hc_attn_down_inject.weight".to_owned(),
+        ];
+        let h_bad = header(GgufType::Q80, &[32, 5]);
+        assert!(rewrite_fused_down_inject_half("test", &h_bad, &mut bad_half, 4, 2, None).is_err());
     }
 
     #[test]

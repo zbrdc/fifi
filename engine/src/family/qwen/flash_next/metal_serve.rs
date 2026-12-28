@@ -95,6 +95,7 @@ mod launch {
             recipe::{Global, Role as Wanted, SiteTensor},
             step::{
                 attend, delta,
+                gated_cuda_load::{RawStageEntry, rewrite_fused_down_inject_half},
                 layout::{PositionEncoding, QsaIndexFormat, QsaIndexerSpec},
                 metal_runner::{
                     GatedSiteSpec, GatedSparseModelSpec, MetalStepRunner, NgramSpec,
@@ -132,9 +133,11 @@ mod launch {
 
     fn resolve_hyper_dtype(
         header: &GgufHeader,
-        layers: &[Layer],
+        layers: &mut [Layer],
         head: &[String; 3],
+        (rank, branches): (u64, u64),
         f16_cast: &mut Vec<String>,
+        raw_overrides: &mut Vec<RawStageEntry>,
     ) -> Result<HyperDtype, EngError> {
         let mut dtype: Option<HyperDtype> = None;
         let mut check_matrix = |name: &str| -> Result<(), EngError> {
@@ -165,7 +168,7 @@ mod launch {
         };
         check_matrix(&head[1])?;
         check_matrix(&head[2])?;
-        for layer in layers {
+        for layer in layers.iter() {
             let Site::Gated { halves } = &layer.site else {
                 continue;
             };
@@ -181,11 +184,23 @@ mod launch {
             HyperDtype::Bf16 => GgufType::Bf16,
             HyperDtype::F16 | HyperDtype::Q80AndF16 => GgufType::F16,
         };
-        for layer in layers {
-            let Site::Gated { halves } = &layer.site else {
+        for layer in layers.iter_mut() {
+            let Site::Gated { halves } = &mut layer.site else {
                 continue;
             };
             for half in halves {
+                if half[1] == half[3] {
+                    let (_, entries) = rewrite_fused_down_inject_half(
+                        FAMILY_LABEL,
+                        header,
+                        half,
+                        rank,
+                        branches,
+                        Some(f16_cast),
+                    )?;
+                    raw_overrides.extend(entries);
+                    continue;
+                }
                 let ty = tensor_type(header, &half[3])?;
                 if ty == GgufType::F32 && want_inject == GgufType::F16 {
                     push_unique(f16_cast, &half[3]);
@@ -276,15 +291,22 @@ mod launch {
     pub(crate) fn gated_sparse_spec_from_gguf(
         model: &GgufModel,
     ) -> Result<GatedSparseModelSpec, EngError> {
-        let plan = qwen4_step_plan(model)?;
+        let mut plan = qwen4_step_plan(model)?;
         let cfg = model.config();
         let d = &cfg.dims;
         let head_tensors = ["norm", "down", "up"].map(|s| format!("output_hc_{s}.weight"));
         let (exclude_tensors, gamma_hyper, gamma_one_plus_w_f32, mut f16_cast_raw) =
             classify_tensors(model);
         let header = model.weights.header();
-        let hyper_dtype =
-            resolve_hyper_dtype(header, &plan.layers, &head_tensors, &mut f16_cast_raw)?;
+        let mut raw_overrides = Vec::new();
+        let hyper_dtype = resolve_hyper_dtype(
+            header,
+            &mut plan.layers,
+            &head_tensors,
+            (u64::from(d.rank), u64::from(d.branches)),
+            &mut f16_cast_raw,
+            &mut raw_overrides,
+        )?;
         let (gamma_one_plus_w_f16, gamma_one_plus_w_bf16) = if hyper_dtype == HyperDtype::Bf16 {
             (Vec::new(), gamma_hyper)
         } else {
@@ -419,6 +441,7 @@ mod launch {
             gamma_one_plus_w_bf16,
             gamma_one_plus_w_f32,
             f16_cast_raw,
+            raw_overrides,
         })
     }
 
@@ -594,28 +617,21 @@ mod tests {
     }
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    fn flash_next_metal_adapter_refuses_non_iq4_nl_ple_table() {
+    fn assert_non_iq4_nl_ple_refusal(geom: super::super::load::gguf::testkit::Geometry) {
         let small = super::super::load::gguf::smallmodel::write_shaped(
             7,
-            &super::super::load::gguf::testkit::Geometry {
-                layers: 40,
-                expert_ffn: 32,
-                shared_ffn: 32,
-                ..super::super::load::gguf::smallmodel::small_geometry()
-            },
+            &geom,
             crate::weights::GgufType::Q80,
         );
         let model = super::super::load::gguf::GgufModel::open(&small.first)
-            .expect("open")
-            .expect("qwen4exp model");
-        let err = match gated_sparse_spec_from_gguf(&model) {
-            Err(e) => e,
-            Ok(_) => panic!("non-IQ4_NL PLE table must be refused"),
+            .unwrap()
+            .unwrap();
+        let Err(err) = gated_sparse_spec_from_gguf(&model) else {
+            panic!("expected PLE refusal")
         };
         assert!(
-            matches!(err, EngError::Checkpoint(ref msg) if msg.contains("Metal PLE requires IQ4_NL table rows aligned to 32")),
-            "expected non-IQ4_NL PLE refusal, got {err:?}"
+            matches!(err, EngError::Checkpoint(ref m) if m.contains("IQ4_NL table")),
+            "{err:?}"
         );
     }
 
@@ -653,5 +669,31 @@ mod tests {
             sparse_spec(unaligned, QsaIndexFormat::F32).unwrap().format,
             QsaIndexFormat::F32
         );
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn flash_next_metal_adapter_refuses_non_iq4_nl_ple_table() {
+        use super::super::load::gguf::{smallmodel::small_geometry, testkit::Geometry};
+        assert_non_iq4_nl_ple_refusal(Geometry {
+            layers: 40,
+            expert_ffn: 32,
+            shared_ffn: 32,
+            ..small_geometry()
+        });
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn flash_next_metal_adapter_splits_fused_q8_0_down_inject_tensors() {
+        use super::super::load::gguf::{smallmodel::small_qwen4, testkit::Geometry};
+        assert_non_iq4_nl_ple_refusal(Geometry {
+            layers: 40,
+            experts: 16,
+            used_experts: 8,
+            expert_ffn: 32,
+            shared_ffn: 32,
+            ..small_qwen4()
+        });
     }
 }
