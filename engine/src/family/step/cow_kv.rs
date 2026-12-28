@@ -64,7 +64,9 @@ impl CascadeAttnPolicy {
     ) -> bool {
         match self {
             Self::Disabled => false,
-            Self::ExplicitOptIn => n >= 2 && shared_prefix_tokens >= block_tokens,
+            Self::ExplicitOptIn => {
+                block_tokens > 0 && n >= 2 && shared_prefix_tokens >= block_tokens
+            }
             Self::QualifiedAuto => {
                 (n >= 4 && shared_prefix_tokens >= CASCADE_AUTO_MIN_PREFIX_B4)
                     || (n >= 2 && shared_prefix_tokens >= CASCADE_AUTO_MIN_PREFIX_B2)
@@ -265,6 +267,11 @@ pub(crate) fn pack_staged_layer_block_payload_for(
     head_dim: usize,
     block_tokens: usize,
 ) -> Result<Vec<u8>, crate::EngError> {
+    if block_tokens == 0 {
+        return Err(crate::EngError::BadRequest(
+            "active_host_kv_stage: block_tokens must be >= 1".into(),
+        ));
+    }
     let layer_bytes = staged_layer_snapshot_bytes(fed, n_kv_head, head_dim)?;
     if layer_snapshot.len() != layer_bytes {
         return Err(crate::EngError::BadRequest(format!(
@@ -866,7 +873,7 @@ mod cuda {
             .map_or(0, |a| a.sm_count as usize);
         if tc_enabled {
             eprintln!(
-                "{family} cuda: step cow cascade_tc = {} ({CASCADE_TC_VAR} source={tc_source}, supported={tc_supported}, sm={tc_sm_count}, hq={}, hkv={}, d={})",
+                "{family} cuda: step cow cascade_tc = {} ({CASCADE_TC_VAR} source={tc_source}, supported={tc_supported}, sm={tc_sm_count}, block_tokens={block_tokens}, hq={}, hkv={}, d={})",
                 if tc_supported {
                     "on"
                 } else {
@@ -4727,10 +4734,11 @@ mod tests {
             let bpb = geom.bytes_per_block_for(bt);
             assert_eq!(
                 bpb,
-                geom.block_repr_desc_for(bt)
-                    .unwrap()
-                    .numerical_bytes_per_block()
-                    .unwrap()
+                geom.attend_slots
+                    * geom.heads_kv
+                    * bt
+                    * 2
+                    * (geom.head_dim + (geom.head_dim / 32) * 2)
             );
             assert_eq!(
                 common_shared_prefix_blocks_from_tables_for(
@@ -4748,6 +4756,8 @@ mod tests {
             let packed = pack_staged_layer_block_payload_for(&snap, fed, 1, 2, 128, bt).unwrap();
             assert_eq!(packed.len(), bpb / geom.attend_slots);
         }
+        assert!(pack_staged_layer_block_payload_for(&[], 4, 0, 2, 128, 0).is_err());
+        assert!(!CascadeAttnPolicy::ExplicitOptIn.should_dispatch_for(2, 0, 0));
         assert_eq!(
             common_shared_prefix_blocks_from_tables_for(&[(&[1, 2], 64), (&[1, 2], 64)], 0),
             0

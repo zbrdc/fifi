@@ -819,10 +819,6 @@ impl GpuKvSequenceHandle {
         self.max_blocks
     }
 
-    pub(crate) fn block_tokens(&self) -> usize {
-        self.block_tokens
-    }
-
     pub(crate) fn token_len(&self) -> usize {
         self.token_len
     }
@@ -4594,10 +4590,10 @@ mod tests {
                 GpuKvSlabBackingMode::VmmBlockMajorSlab { scale_vmm: false },
                 GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { scale_vmm: true },
             ] {
-                let (plan, shape) = VmmSlabPlan::compute(mode, 2, 128, 2, 16, chunk, bt).unwrap();
+                let (plan, shape) = VmmSlabPlan::compute(mode, 2, 128, 4, 16, chunk, bt).unwrap();
                 assert_eq!(shape.block_tokens, bt);
-                assert_eq!(shape.code_bytes(), bt * 128);
-                assert_eq!(shape.scale_bytes(), bt * (128 / 32) * 2);
+                assert_eq!(shape.code_bytes(), 2 * 4 * bt * 128);
+                assert_eq!(shape.scale_bytes(), 2 * 4 * bt * (128 / 32) * 2);
                 assert_eq!(
                     plan.conventional_scale_bytes_per_plane(shape),
                     if mode.scale_vmm() {
@@ -4608,6 +4604,7 @@ mod tests {
                 );
                 let shrink = plan.aligned_shrink_boundary(shape, 2);
                 assert!((2..=shape.total_blocks).contains(&shrink));
+                assert!(plan.code_chunks_for_blocks(shape, 4) >= 1);
             }
             let max_bt = kv8_bt_max_blocks_for(bt);
             assert!(
