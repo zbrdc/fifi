@@ -6758,6 +6758,27 @@ pub(crate) fn pooled_sessions_refusal(
     None
 }
 
+/// Formats the operator notice for a DFlash-2 multi-session pooling refusal, or `None` for
+/// single-session starts and non-DFlash-2 refusals.
+pub(crate) fn format_pooled_sessions_refusal_notice(
+    max_seqs: Option<usize>,
+    refusal: PooledSessionsRefusal,
+) -> Option<String> {
+    let seqs = max_seqs.filter(|n| *n > 1)?;
+    if refusal != PooledSessionsRefusal::Dflash2Active {
+        return None;
+    }
+    let target = if seqs == usize::MAX {
+        "unbounded".to_owned()
+    } else {
+        seqs.to_string()
+    };
+    Some(format!(
+        "fifi: pooled multi-session serving disabled (requested max_seqs={target}, reason={}). Running single-session executor.",
+        refusal.reason(),
+    ))
+}
+
 /// Resolves the funded pooled session count for a card start and logs a notice on DFlash-2
 /// refusal.
 pub(crate) fn resolve_pooled_sessions_with_notice(
@@ -6766,14 +6787,8 @@ pub(crate) fn resolve_pooled_sessions_with_notice(
     dflash2: bool,
 ) -> Option<usize> {
     let refusal = pooled_sessions_refusal(max_seqs, pooled_env, dflash2);
-    if let Some(reason @ PooledSessionsRefusal::Dflash2Active) = refusal
-        && let Some(seqs) = max_seqs
-    {
-        eprintln!(
-            "fifi: pooled multi-session serving disabled (requested max_seqs={}, reason={}). Running single-session executor.",
-            seqs,
-            reason.reason(),
-        );
+    if let Some(msg) = refusal.and_then(|r| format_pooled_sessions_refusal_notice(max_seqs, r)) {
+        eprintln!("{msg}");
     }
     max_seqs.filter(|n| *n > 1 && refusal.is_none())
 }
@@ -14340,5 +14355,44 @@ mod tests {
             None
         );
         assert_eq!(resolve_pooled_sessions_with_notice(None, true, true), None);
+    }
+
+    #[test]
+    fn pooled_sessions_refusal_notice_formats_unbounded_and_explicit_targets() {
+        let unbounded = format_pooled_sessions_refusal_notice(
+            Some(usize::MAX),
+            PooledSessionsRefusal::Dflash2Active,
+        )
+        .expect("unbounded DFlash-2 refusal emits notice");
+        assert!(unbounded.contains("requested max_seqs=unbounded"));
+        assert!(unbounded.contains("dflash2"));
+
+        let explicit =
+            format_pooled_sessions_refusal_notice(Some(8), PooledSessionsRefusal::Dflash2Active)
+                .expect("explicit DFlash-2 refusal emits notice");
+        assert!(explicit.contains("requested max_seqs=8"));
+        assert!(explicit.contains("dflash2"));
+
+        for inactive in [Some(0), Some(1), None] {
+            assert_eq!(
+                format_pooled_sessions_refusal_notice(
+                    inactive,
+                    PooledSessionsRefusal::Dflash2Active
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            format_pooled_sessions_refusal_notice(Some(8), PooledSessionsRefusal::EnvDisabled),
+            None
+        );
+        assert_eq!(
+            resolve_pooled_sessions_with_notice(Some(0), true, false),
+            None
+        );
+        assert_eq!(
+            resolve_pooled_sessions_with_notice(Some(8), false, true),
+            None
+        );
     }
 }
