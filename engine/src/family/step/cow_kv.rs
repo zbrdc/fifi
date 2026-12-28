@@ -557,8 +557,8 @@ mod cuda {
         AttnPrepRowsCall, AttnPrepShape, RopeParams, SlotMode,
     };
     use crate::kernels::cuda::resident::gpu_kv_pool::{
-        ActiveHostKvStagePool, GpuKvBlockPool, GpuKvSequenceHandle, GpuKvShrinkReport,
-        GpuKvSlabBackingMode, GpuKvVmmConfig,
+        ActiveHostKvStagePool, GpuKvBlockPool, GpuKvPoolStats, GpuKvSequenceHandle,
+        GpuKvShrinkReport, GpuKvSlabBackingMode, GpuKvVmmConfig,
     };
     use crate::kernels::cuda::resident::kv8_append::Kv8CodeScale;
     use crate::kernels::cuda::resident::kv8_block_table::{
@@ -1061,7 +1061,33 @@ mod cuda {
                 open_active_host_stage(ctx, family, &pool, active_host_stage_wanted)?;
             let l2_persist_guard =
                 open_l2_persist_guard(ctx, family, pool.borrow().shape().code_span_bytes())?;
-            Ok(Some(Self {
+            let mut this = Self::from_pool_parts(
+                pool,
+                ns,
+                geom,
+                family,
+                max_blocks_per_seq,
+                dormant_backed,
+                l2_persist_guard,
+            );
+            this.cascade_policy = cascade.policy;
+            this.cascade_tc_enabled = cascade.tc_enabled;
+            this.cascade_tc_supported = cascade.tc_supported;
+            this.cascade_tc_sm_count = cascade.tc_sm_count;
+            this.active_host_stage = active_host_stage;
+            Ok(Some(this))
+        }
+
+        fn from_pool_parts(
+            pool: Rc<RefCell<GpuKvBlockPool>>,
+            ns: ScopedCausalNamespace,
+            geom: CowKvGeometry,
+            family: &'static str,
+            max_blocks_per_seq: usize,
+            dormant_backed: bool,
+            l2_persist_guard: Option<L2PersistGuard>,
+        ) -> Self {
+            Self {
                 pool,
                 ns: RefCell::new(ns),
                 geom,
@@ -1069,25 +1095,102 @@ mod cuda {
                 max_blocks_per_seq,
                 dormant_backed,
                 window_rows_buf: RefCell::new(None),
-                cascade_policy: cascade.policy,
-                cascade_tc_enabled: cascade.tc_enabled,
-                cascade_tc_supported: cascade.tc_supported,
-                cascade_tc_sm_count: cascade.tc_sm_count,
+                cascade_policy: CascadeAttnPolicy::Disabled,
+                cascade_tc_enabled: false,
+                cascade_tc_supported: false,
+                cascade_tc_sm_count: 0,
                 cascade_dispatches: Cell::new(0),
                 cascade_tc_dispatches: Cell::new(0),
                 cascade_shared_tokens_total: Cell::new(0),
                 cascade_hbm_bytes_saved_total: Cell::new(0),
                 cascade_prefix_part: RefCell::new(None),
-                active_host_stage,
+                active_host_stage: None,
                 stage_blocks_scratch: RefCell::new(Vec::new()),
                 l2_persist_guard,
                 l2_window_applied: Cell::new(None),
                 l2_window_sets: Cell::new(0),
-            }))
+            }
+        }
+
+        /// Opens a conventional `StepCowPool` with caller-supplied namespace terms.
+        /// Validates `geom.is_supported()` and acquires the optional persisting-L2 carveout.
+        pub(crate) fn open_with_namespace(
+            ctx: &CudaContext,
+            geom: CowKvGeometry,
+            family: &'static str,
+            total_blocks: usize,
+            max_blocks_per_seq: usize,
+            ns: ScopedCausalNamespace,
+        ) -> Result<Self, EngError> {
+            if !geom.is_supported() {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: {GPU_COW_VAR}=1 requires Int8G32 KV with G in {{4,8,16}} at D=128, \
+                     G in {{4,8}} at D=256, or G=4 at D=512, and transform NONE \
+                     (or FWHT_Q8_D256 at D=256) \
+                     (got q8={}, slots={}, hq={}, hkv={}, d={}, tx={})",
+                    geom.q8_kv,
+                    geom.attend_slots,
+                    geom.heads_q,
+                    geom.heads_kv,
+                    geom.head_dim,
+                    geom.kv_transform.tag()
+                )));
+            }
+            let gpu_pool = GpuKvBlockPool::new(
+                ctx,
+                geom.attend_slots,
+                geom.heads_kv,
+                geom.head_dim,
+                total_blocks,
+            )?;
+            let max_blocks_per_seq = max_blocks_per_seq
+                .min(gpu_pool.max_blocks().saturating_sub(1))
+                .max(1);
+            let l2_persist_guard =
+                open_l2_persist_guard(ctx, family, gpu_pool.shape().code_span_bytes())?;
+            Ok(Self::from_pool_parts(
+                Rc::new(RefCell::new(gpu_pool)),
+                ns,
+                geom,
+                family,
+                max_blocks_per_seq,
+                false,
+                l2_persist_guard,
+            ))
         }
 
         pub(crate) fn pool_rc(&self) -> Rc<RefCell<GpuKvBlockPool>> {
             Rc::clone(&self.pool)
+        }
+
+        pub(crate) fn stats(&self) -> GpuKvPoolStats {
+            self.pool.borrow().stats()
+        }
+
+        pub(crate) fn total_vram_bytes(&self) -> usize {
+            self.pool.borrow().total_vram_bytes()
+        }
+
+        pub(crate) fn with_leased_layer_slab<R>(
+            &self,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+            slot: usize,
+            f: impl FnOnce(Kv8BtSlab<'_>) -> Result<R, EngError>,
+        ) -> Result<R, EngError> {
+            self.pool
+                .borrow()
+                .with_leased_layer_slab(ctx, stream, slot, f)
+        }
+
+        pub(crate) fn with_layer_plane_buffers<R>(
+            &self,
+            slot: usize,
+            f: impl FnOnce([&DeviceBuffer; 4], usize) -> Result<R, EngError>,
+        ) -> Result<R, EngError> {
+            let pool = self.pool.borrow();
+            let planes = pool.layer_plane_buffers(slot)?;
+            f(planes, pool.shape().cells())
         }
 
         #[cfg(test)]
@@ -1339,6 +1442,10 @@ mod cuda {
         ) {
             let id = format!("{}:{hidden}:{vocab}:{}", self.family, h.tensors().len());
             self.bind_identity(&id, None, None, row_splits, dq, exact_chunks);
+        }
+
+        pub(crate) fn bind_text_identity(&self, text: &TokenizerIdentity) {
+            self.ns.borrow_mut().bind_text(text);
         }
 
         pub(crate) fn set_tenant_scope(&self, scope: Option<&str>) {
@@ -1704,10 +1811,9 @@ mod cuda {
 
     impl Drop for StepCowPart {
         fn drop(&mut self) {
-            let _ = self
-                .pool
-                .borrow_mut()
-                .release_handle_blocks(&mut self.handle);
+            if let Ok(mut pool) = self.pool.try_borrow_mut() {
+                let _ = pool.release_handle_blocks(&mut self.handle);
+            }
         }
     }
 
@@ -1733,6 +1839,86 @@ mod cuda {
 
         pub(crate) fn row_buf(&self) -> &DeviceBuffer {
             &self.row_buf
+        }
+
+        pub(crate) fn max_blocks(&self) -> usize {
+            self.handle.max_blocks()
+        }
+
+        pub(crate) fn device_table_range(&self) -> Result<DeviceRange<'_>, EngError> {
+            self.handle.device_table_range()
+        }
+
+        pub(crate) fn reachable_blocks(&self) -> usize {
+            self.pool.borrow().reachable_blocks_for(&self.handle)
+        }
+
+        pub(crate) fn publish_full_blocks_if_namespace(
+            &self,
+            active_ns: [u8; 32],
+            tokens: &[u32],
+        ) -> Result<usize, EngError> {
+            if *self.handle.namespace() != active_ns {
+                return Ok(0);
+            }
+            self.publish_full_blocks(tokens)
+        }
+
+        pub(crate) fn reserve_private_blocks_after_reset(
+            &mut self,
+            stream: &DeviceStream,
+            need_blocks: usize,
+        ) -> Result<(), EngError> {
+            let mut pool = self.pool.borrow_mut();
+            pool.reset_handle_in_place(stream, &mut self.handle)?;
+            pool.reserve_private_blocks(&mut self.handle, need_blocks)
+        }
+
+        pub(crate) fn attach_prefix_for_restore(
+            &mut self,
+            stream: &DeviceStream,
+            active_ns: [u8; 32],
+            prompt_probe: &[u32],
+            fed: usize,
+        ) -> Result<usize, EngError> {
+            let mut pool = self.pool.borrow_mut();
+            if !self.handle.host_blocks().is_empty() && *self.handle.namespace() != active_ns {
+                pool.release_handle_blocks(&mut self.handle)?;
+            }
+            if self.handle.host_blocks().is_empty() {
+                self.handle.set_namespace(active_ns)?;
+            }
+            pool.attach_prefix_in_place(stream, &mut self.handle, prompt_probe, fed)
+        }
+
+        pub(crate) fn read_layer_snapshot(
+            &self,
+            stream: &DeviceStream,
+            slot: usize,
+            fed: usize,
+            dst: &mut [u8],
+        ) -> Result<usize, EngError> {
+            self.pool
+                .borrow()
+                .read_layer_snapshot(stream, slot, &self.handle, fed, dst)
+        }
+
+        pub(crate) fn write_layer_snapshot(
+            &self,
+            stream: &DeviceStream,
+            slot: usize,
+            fed: usize,
+            gpu_matched: usize,
+            src: &[u8],
+        ) -> Result<usize, EngError> {
+            self.pool.borrow().write_layer_snapshot(
+                stream,
+                slot,
+                &self.handle,
+                fed,
+                gpu_matched,
+                src,
+            )
         }
 
         pub(crate) fn ensure_writable(
@@ -2038,17 +2224,12 @@ mod cuda {
                     "step cow restore snapshot shape mismatch".into(),
                 ));
             }
-            let gpu_matched = {
-                let mut pool = self.pool.borrow_mut();
-                if !self.handle.host_blocks().is_empty() && *self.handle.namespace() != active_ns {
-                    pool.release_handle_blocks(&mut self.handle)?;
-                }
-                if self.handle.host_blocks().is_empty() {
-                    self.handle.set_namespace(active_ns)?;
-                }
-                let probe = prompt_tokens.unwrap_or(&[]);
-                pool.attach_prefix_in_place(stream, &mut self.handle, probe, fed)?
-            };
+            let gpu_matched = self.attach_prefix_for_restore(
+                stream,
+                active_ns,
+                prompt_tokens.unwrap_or(&[]),
+                fed,
+            )?;
             let mut at = state.import_cuda_fixed_from(stream, snap.buffer())?;
             {
                 let pool = self.pool.borrow();
@@ -2117,17 +2298,12 @@ mod cuda {
             let stage_rc = self.host_stage.as_ref().cloned().ok_or_else(|| {
                 EngError::BadRequest("active_host_kv_stage: stager not armed".into())
             })?;
-            let gpu_matched = {
-                let mut pool = self.pool.borrow_mut();
-                if !self.handle.host_blocks().is_empty() && *self.handle.namespace() != active_ns {
-                    pool.release_handle_blocks(&mut self.handle)?;
-                }
-                if self.handle.host_blocks().is_empty() {
-                    self.handle.set_namespace(active_ns)?;
-                }
-                let probe = prompt_tokens.unwrap_or(&[]);
-                pool.attach_prefix_in_place(stream, &mut self.handle, probe, fed)?
-            };
+            let gpu_matched = self.attach_prefix_for_restore(
+                stream,
+                active_ns,
+                prompt_tokens.unwrap_or(&[]),
+                fed,
+            )?;
             let at = state.import_cuda_fixed_from(stream, snap.buffer())?;
             if fed > 0 {
                 let (num_layers, n_kv_head, head_dim) = {
@@ -4382,6 +4558,8 @@ mod cuda {
     }
 }
 
+#[cfg(feature = "native-cuda")]
+pub(crate) use crate::kernels::cuda::resident::gpu_kv_pool::GpuKvPoolStats;
 #[cfg(feature = "native-cuda")]
 pub(crate) use cuda::{
     StepCowAttend, StepCowPart, StepCowPool, StepWindowTables, StepWindowVmmLeases,
