@@ -997,7 +997,6 @@ pub(crate) struct SerialDecode<S> {
     eos: Vec<u32>,
     sampler_vocab: usize,
     context_limit: usize,
-    expert_placement: Option<super::expert_placement::ExpertPlacement>,
     reuse: Option<Reuse>,
     ledger: Arc<ResourceLedger>,
 }
@@ -1044,7 +1043,6 @@ impl<S: TokenStepper> SerialDecode<S> {
             eos,
             sampler_vocab,
             context_limit,
-            expert_placement: None,
             reuse: None,
             ledger,
         }
@@ -1065,15 +1063,6 @@ impl<S: TokenStepper> SerialDecode<S> {
             tier.attach_resource_ledger(&ledger);
         }
         self.ledger = ledger;
-        self
-    }
-
-    #[allow(dead_code, reason = "wired by specialist MoE executors")]
-    pub(crate) fn with_expert_placement(
-        mut self,
-        placement: super::expert_placement::ExpertPlacement,
-    ) -> Self {
-        self.expert_placement = Some(placement);
         self
     }
 
@@ -1917,10 +1906,6 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
 
     fn enforces_output_constraints(&self) -> bool {
         self.step.enforces_output_constraints()
-    }
-
-    fn expert_placement(&self) -> Option<&super::expert_placement::ExpertPlacement> {
-        self.expert_placement.as_ref()
     }
 
     fn residency_degradation(&self) -> Option<String> {
