@@ -280,6 +280,14 @@ pub(crate) fn can_batch_slices(shape: &LoopShape) -> bool {
     widths.into_iter().all(|w| w > 0 && w.is_multiple_of(4))
 }
 
+/// Returns authoritative device batching headroom clamped by live device free memory.
+pub(crate) fn batch_headroom_bytes(ledger: &ResourceLedger, device_free: usize) -> usize {
+    let avail = ledger.domain_headroom(ledger.canonical_device_domain());
+    usize::try_from(avail)
+        .unwrap_or(usize::MAX)
+        .min(device_free)
+}
+
 /// Computes the largest batch token count fitting `free_bytes` minus safety margin.
 pub(crate) fn max_batch_tokens_for_free(free_bytes: usize, shape: &LoopShape) -> usize {
     let budget = free_bytes.saturating_sub(WORK_FREE_MARGIN_BYTES);
@@ -742,7 +750,7 @@ impl DecisionDevice {
             check_tokens(len)?;
         }
         let max_tokens = if can_batch_slices(&self.shape) {
-            let free = self.ctx.memory_info()?.free;
+            let free = batch_headroom_bytes(&self.ledger, self.ctx.memory_info()?.free);
             max_batch_tokens_for_free(free, &self.shape)
         } else {
             0
@@ -1141,11 +1149,17 @@ impl DecisionDevice {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use crate::family::mem::resource_ledger::{
+        PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+    };
+
     use super::{
         ACTIVATION_HEADROOM_BYTES, EngError, LoopShape, MAX_BATCH_TOKENS, MAX_ROWS,
-        STAGED_WEIGHT_BYTES, WORK_FREE_MARGIN_BYTES, can_batch_slices, check_tokens,
-        fits_with_headroom, max_batch_tokens_for_free, partition_batches, qualified_default,
-        work_bytes,
+        STAGED_WEIGHT_BYTES, WORK_FREE_MARGIN_BYTES, batch_headroom_bytes, can_batch_slices,
+        check_tokens, fits_with_headroom, max_batch_tokens_for_free, partition_batches,
+        qualified_default, work_bytes,
     };
 
     fn decision_4b_shape() -> LoopShape {
@@ -1241,6 +1255,100 @@ mod tests {
         assert!(fits_with_headroom(
             STAGED_WEIGHT_BYTES + ACTIVATION_HEADROOM_BYTES
         ));
+    }
+
+    #[test]
+    fn batch_headroom_bytes_uses_discrete_ledger_headroom_to_split_batches() {
+        const GIB: usize = 1 << 30;
+        let shape = decision_4b_shape();
+        let ledger_headroom = work_bytes(500, &shape).unwrap() + WORK_FREE_MARGIN_BYTES;
+        let other_reserved = 4 * GIB;
+        let device_cap = (other_reserved + ledger_headroom) as u64;
+        let ledger = Arc::new(ResourceLedger::discrete(device_cap, 8 * GIB as u64));
+        let other = ledger.register_owner(ResourceOwnerKind::Engine, "other-owner");
+        let _other_alloc = ledger
+            .try_reserve(
+                other,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::DenseWeights,
+                other_reserved as u64,
+            )
+            .unwrap()
+            .commit();
+        let raw_device_free = 16 * GIB;
+        let effective_free = batch_headroom_bytes(&ledger, raw_device_free);
+        assert_eq!(effective_free, ledger_headroom);
+        let raw_max_tokens = max_batch_tokens_for_free(raw_device_free, &shape);
+        let max_tokens = max_batch_tokens_for_free(effective_free, &shape);
+        assert_eq!(max_tokens, 500);
+        assert!(max_tokens < raw_max_tokens);
+        let lengths = [240usize, 240, 255];
+        let batches = partition_batches(&lengths, max_tokens);
+        assert_eq!(batches, vec![0..2, 2..3]);
+        let batch_owner = ledger.register_owner(ResourceOwnerKind::Engine, "sensenova-batch");
+        for batch in batches {
+            let batch_tokens: usize = lengths[batch].iter().sum();
+            let bytes = work_bytes(batch_tokens, &shape).unwrap() as u64;
+            let reservation = ledger
+                .try_reserve(
+                    batch_owner,
+                    ledger.canonical_device_domain(),
+                    ResourceCategory::ExecutionWorkspace,
+                    bytes,
+                )
+                .unwrap();
+            drop(reservation);
+        }
+    }
+
+    #[test]
+    fn batch_headroom_bytes_uses_unified_ledger_headroom_and_clamps_to_device_free() {
+        const GIB: u64 = 1 << 30;
+        let ledger = Arc::new(ResourceLedger::unified(16 * GIB, Some(12 * GIB)));
+        assert_eq!(
+            ledger.canonical_device_domain(),
+            PhysicalMemoryDomain::UnifiedMemory
+        );
+        let host_owner = ledger.register_owner(ResourceOwnerKind::HostStepState, "host");
+        let dev_owner = ledger.register_owner(ResourceOwnerKind::Engine, "device");
+        let host_alloc = ledger
+            .try_reserve(
+                host_owner,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::DenseWeights,
+                5 * GIB,
+            )
+            .unwrap()
+            .commit();
+        let dev_alloc = ledger
+            .try_reserve(
+                dev_owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::DenseWeights,
+                7 * GIB,
+            )
+            .unwrap()
+            .commit();
+        let expected_headroom = (4 * GIB) as usize;
+        assert_eq!(
+            ledger.domain_headroom(ledger.canonical_device_domain()),
+            expected_headroom as u64
+        );
+        assert_eq!(
+            batch_headroom_bytes(&ledger, (10 * GIB) as usize),
+            expected_headroom
+        );
+        let dropped_device_free = GIB as usize;
+        assert_eq!(
+            batch_headroom_bytes(&ledger, dropped_device_free),
+            dropped_device_free
+        );
+        drop(dev_alloc);
+        drop(host_alloc);
+        assert_eq!(
+            batch_headroom_bytes(&ledger, (20 * GIB) as usize),
+            (16 * GIB) as usize
+        );
     }
 
     /// On a live CUDA host, `qualified_default` matches weights plus activation headroom.
