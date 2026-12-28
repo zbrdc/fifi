@@ -489,8 +489,8 @@ pub(crate) struct StepSpec {
     /// Parameter-free embedding RMSNorm epsilon (`NormedEmbedding`), `None` when the model
     /// embeds directly.
     pub(crate) embed_norm_eps: Option<f32>,
-    /// Optional Mamba-2 mixer geometry (drives `family::step::mamba::mix_cuda` and `LoopArena`
-    /// scratch sizing).
+    /// Optional Mamba-2 mixer geometry (drives `family::step::mamba::mix_cuda_checkpointed` and
+    /// `LoopArena` scratch sizing).
     pub(crate) mamba_dims: Option<mamba::MambaDims>,
     /// Optional sigmoid routing rule for `Forward::RoutedUngated` 2-matrix ReLU² MoE layers.
     pub(crate) ungated_moe_rule: Option<moe::SigmoidRule>,

@@ -25,9 +25,9 @@ use crate::family::step::spec_host::{
     verify_onehot_chain_from_spec, verify_rows_device_only_model, verify_rows_greedy_tapped_model,
     verify_rows_tapped_model,
 };
-use crate::family::step::state::{DeltaCheckpoints, State};
+use crate::family::step::state::{RunningCheckpoints, State};
 use crate::family::step::walk::{self, Half, Visits};
-use crate::family::step::{attend, delta, ffn, site};
+use crate::family::step::{attend, delta, ffn, mamba, site};
 use crate::kernels::cuda::resident::hyper::HyperDtype;
 use crate::weights::GgufHeader;
 
@@ -820,7 +820,8 @@ impl Model for LoopStep<'_> {
             nonfinite: self.params_word(OFFSET_STATUS)?,
             ssd_scratch: self.mamba_ssd.as_ref(),
         };
-        crate::family::step::mamba::mix_cuda(&io, &resolved, &rows, state, n)
+        let v = mamba::MambaVerify::new(slot, self.running_checkpoints(), self.verify_window(n));
+        mamba::mix_cuda_checkpointed(&io, &resolved, &rows, state, v, n)
     }
 
     fn routed_ungated(
@@ -875,7 +876,7 @@ impl Model for LoopStep<'_> {
         self.verify_window_active.get() && n <= crate::family::step::rows::VERIFY_WINDOW_ROWS
     }
 
-    fn delta_checkpoints(&self) -> Option<&DeltaCheckpoints> {
+    fn running_checkpoints(&self) -> Option<&RunningCheckpoints> {
         self.verify_window_active
             .get()
             .then(|| {

@@ -899,7 +899,7 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     }
     /// Optional on-device per-row recurrent checkpoints active during a multi-row verify walk.
     #[cfg(feature = "native-cuda")]
-    fn delta_checkpoints(&self) -> Option<&super::state::DeltaCheckpoints> {
+    fn running_checkpoints(&self) -> Option<&super::state::RunningCheckpoints> {
         None
     }
     /// Runs a Mamba-2 mixer visit (`slot`) over `n` rows starting at `p0`, writing `core.mix_out`.
@@ -1568,14 +1568,14 @@ impl<M: Model> Visits for Walk<'_, M> {
                     // A verify window's rows go one at a time by the one-row rule, so each keeps
                     // the bits of a one-row step, whether the walk keeps per-row checkpoints or
                     // not. A longer chunk is a prompt's: its rows take the chunk scan.
-                    if n > 1 && (m.delta_checkpoints().is_some() || m.verify_window(n)) {
+                    if n > 1 && (m.running_checkpoints().is_some() || m.verify_window(n)) {
                         delta::mix_checkpointed_with_form(
                             &io,
                             &resolved,
                             &rows,
                             state,
                             *slot,
-                            m.delta_checkpoints(),
+                            m.running_checkpoints(),
                             n,
                             p0,
                             m.delta_heads_form(),

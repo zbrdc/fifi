@@ -8,8 +8,8 @@
 //!
 //! - guards sliding-window attention rings via [`SwaRingSpec::allows_verify_window`] before
 //!   mutating backend state;
-//! - snapshots pre-window recurrent state via `keep` when `kept_bytes() > 0` and tracks transitions
-//!   in an optional 3-slot [`RecurrentRollbackRing`];
+//! - snapshots pre-window recurrent state via `keep` for `kept_bytes() > 0` without
+//!   `handles_window_rollback()`;
 //! - commits full accepts at zero rollback cost, and on partial or single-row accepts restores the
 //!   pre-window snapshot via `put_back` and replays only the accepted input prefix via `feed_rows`
 //!   so recurrent state matches sequential one-row execution bit-for-bit;
@@ -31,7 +31,7 @@ use crate::family::speculate::exact_sample::ChainVerdict;
 #[cfg(test)]
 use crate::family::speculate::planner::{DepthChoice, LaneOffer};
 use crate::family::speculate::planner::{VerifyCostModel, VerifyStepKind};
-use crate::family::speculate::rollback::{RecurrentRollbackRing, ReplayPlan, SwaRingSpec};
+use crate::family::speculate::rollback::SwaRingSpec;
 use crate::family::speculate::window::Commit;
 use crate::family::step::async_pipe::InFlightPipeline;
 #[cfg(test)]
@@ -199,7 +199,6 @@ struct ActiveWindow {
     window_greedy: Option<Vec<u32>>,
     window_device_only: bool,
     pre_window_kept: Option<Kept>,
-    ring_opened: bool,
 }
 
 enum WindowMode {
@@ -218,14 +217,12 @@ pub(crate) struct StepWindowModel<B> {
     generation: u64,
     failed: bool,
     active_window: Option<ActiveWindow>,
-    rollback_ring: Option<RecurrentRollbackRing>,
     pipeline: Option<InFlightPipeline<usize>>,
     cost_model: VerifyCostModel,
-    last_replay_plan: Option<ReplayPlan>,
 }
 
 impl<B> StepWindowModel<B> {
-    /// Wraps `backend` with default cost-model priors and no rollback ring or async pipeline.
+    /// Wraps `backend` with default cost-model priors and no async pipeline.
     pub(crate) fn over(backend: B) -> Self {
         Self {
             backend,
@@ -233,17 +230,9 @@ impl<B> StepWindowModel<B> {
             generation: 0,
             failed: false,
             active_window: None,
-            rollback_ring: None,
             pipeline: None,
             cost_model: VerifyCostModel::new(1.0, 0.0, 0.0),
-            last_replay_plan: None,
         }
-    }
-
-    /// Attaches a 3-slot [`RecurrentRollbackRing`] tracked across verify windows.
-    pub(crate) fn with_rollback_ring(mut self, ring: RecurrentRollbackRing) -> Self {
-        self.rollback_ring = Some(ring);
-        self
     }
 
     /// Attaches a bounded [`InFlightPipeline`] round tracker.
@@ -266,10 +255,6 @@ impl<B> StepWindowModel<B> {
         &mut self.backend
     }
 
-    pub(crate) fn rollback_ring(&self) -> Option<&RecurrentRollbackRing> {
-        self.rollback_ring.as_ref()
-    }
-
     pub(crate) fn pipeline(&self) -> Option<&InFlightPipeline<usize>> {
         self.pipeline.as_ref()
     }
@@ -284,10 +269,6 @@ impl<B> StepWindowModel<B> {
 
     pub(crate) fn cost_model_mut(&mut self) -> &mut VerifyCostModel {
         &mut self.cost_model
-    }
-
-    pub(crate) fn last_replay_plan(&self) -> Option<ReplayPlan> {
-        self.last_replay_plan
     }
 
     pub(crate) fn has_pending_window(&self) -> bool {
@@ -306,12 +287,7 @@ impl<B> StepWindowModel<B> {
 
     fn latch_failure(&mut self) {
         self.failed = true;
-        if let Some(active) = self.active_window.take()
-            && active.ring_opened
-            && let Some(ring) = &mut self.rollback_ring
-        {
-            ring.abort_verify();
-        }
+        self.active_window = None;
         if let Some(pipe) = &mut self.pipeline {
             pipe.abort_active();
         }
@@ -401,10 +377,6 @@ impl<B: StepVerifyBackend> TokenStepper for StepWindowModel<B> {
 
     fn reset(&mut self) -> Result<(), EngError> {
         self.active_window = None;
-        self.last_replay_plan = None;
-        if let Some(ring) = &mut self.rollback_ring {
-            ring.reset();
-        }
         if let Some(pipe) = &mut self.pipeline {
             let _ = pipe.flush_all();
             *pipe = InFlightPipeline::new(0);
@@ -434,12 +406,7 @@ impl<B: StepVerifyBackend> TokenStepper for StepWindowModel<B> {
     }
 
     fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
-        if let Some(active) = self.active_window.take()
-            && active.ring_opened
-            && let Some(ring) = &mut self.rollback_ring
-        {
-            ring.abort_verify();
-        }
+        self.active_window = None;
         let put = self.backend.put_back(kept);
         if !matches!(put, Err(EngError::MemoryPlan(_))) {
             self.checked(put)?;
@@ -471,13 +438,6 @@ struct WindowEval {
 }
 
 impl<B: StepVerifyBackend> StepWindowModel<B> {
-    fn abort_and_latch(&mut self, ring_opened: bool) {
-        if ring_opened && let Some(ring) = &mut self.rollback_ring {
-            ring.abort_verify();
-        }
-        self.latch_failure();
-    }
-
     fn validate_window_start(&self, inputs: &[u32]) -> Result<(), EngError> {
         if inputs.is_empty() {
             return Err(EngError::BadRequest(
@@ -593,18 +553,12 @@ impl<B: StepVerifyBackend> StepWindowModel<B> {
         self.validate_window_start(inputs)?;
         let pre_window_kept = self.snapshot_pre_window()?;
 
-        let mut ring_opened = false;
-        if let Some(ring) = &mut self.rollback_ring {
-            ring.begin_verify_rows(self.pos, inputs)?;
-            ring_opened = true;
-        }
-
         self.begin();
         let start = Instant::now();
         let eval = match self.eval_window_backend(inputs, mode) {
             Ok(eval) => eval,
             Err(err) => {
-                self.abort_and_latch(ring_opened);
+                self.latch_failure();
                 return Err(err);
             }
         };
@@ -622,7 +576,6 @@ impl<B: StepVerifyBackend> StepWindowModel<B> {
             window_greedy: eval.greedy,
             window_device_only: eval.device_only,
             pre_window_kept,
-            ring_opened,
         });
         Ok(())
     }
@@ -741,20 +694,6 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
         Ok(Some(logits[..sampler_vocab].to_vec()))
     }
 
-    fn apply_replay_plan(&mut self, plan: &ReplayPlan) -> Result<(), EngError> {
-        if let Some(active) = &self.active_window
-            && plan.replay_rows > active.pending_inputs.len()
-        {
-            return Err(EngError::BadRequest(format!(
-                "step verify adapter: replay plan requests {} rows but active window has {}",
-                plan.replay_rows,
-                active.pending_inputs.len()
-            )));
-        }
-        self.last_replay_plan = Some(*plan);
-        Ok(())
-    }
-
     fn last_verify_step_kind(&self) -> VerifyStepKind {
         self.backend.last_verify_step_kind()
     }
@@ -800,11 +739,6 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
             && commit.kept_rows.saturating_add(commit.discarded_rows) == total_rows
             && commit.committed_rows == active.base_pos.saturating_add(commit.kept_rows);
         if !valid_commit {
-            if active.ring_opened
-                && let Some(ring) = &mut self.rollback_ring
-            {
-                ring.abort_verify();
-            }
             return Err(EngError::BadRequest(format!(
                 "step verify adapter: commit {commit:?} does not match active window (base_pos={}, total_rows={total_rows})",
                 active.base_pos
@@ -816,11 +750,6 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
             && self.backend.kept_bytes() > 0
         {
             let Some(snapshot) = &active.pre_window_kept else {
-                if active.ring_opened
-                    && let Some(ring) = &mut self.rollback_ring
-                {
-                    ring.abort_verify();
-                }
                 self.latch_failure();
                 return Err(EngError::Backend {
                     operation: B::OPERATION,
@@ -829,11 +758,6 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
                 });
             };
             if let Err(err) = self.backend.put_back(snapshot) {
-                if active.ring_opened
-                    && let Some(ring) = &mut self.rollback_ring
-                {
-                    ring.abort_verify();
-                }
                 if !matches!(err, EngError::MemoryPlan(_)) {
                     self.latch_failure();
                 }
@@ -841,33 +765,17 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
             }
             let accepted_inputs = &active.pending_inputs[..commit.kept_rows];
             if let Err(err) = self.backend.feed_rows(accepted_inputs, active.base_pos) {
-                if active.ring_opened
-                    && let Some(ring) = &mut self.rollback_ring
-                {
-                    ring.abort_verify();
-                }
                 self.latch_failure();
                 return Err(err);
             }
         }
 
         if let Err(err) = self.backend.commit_rows(commit.committed_rows) {
-            if active.ring_opened
-                && let Some(ring) = &mut self.rollback_ring
-            {
-                ring.abort_verify();
-            }
             self.latch_failure();
             return Err(err);
         }
 
         self.pos = commit.committed_rows;
-        if active.ring_opened
-            && let Some(ring) = &mut self.rollback_ring
-        {
-            let plan = ring.commit(commit.kept_rows, total_rows)?;
-            self.last_replay_plan = Some(plan);
-        }
         Ok(())
     }
 }
@@ -1064,6 +972,7 @@ mod tests {
         dim: usize,
         head_weights: Vec<f32>,
         has_recurrent_state: bool,
+        handles_window_rollback: bool,
         recurrent: Vec<f32>,
         conv_ring: [u32; 4],
         kv_cache: Vec<Vec<f32>>,
@@ -1089,6 +998,7 @@ mod tests {
                 dim,
                 head_weights: make_head_weights(seed, vocab, dim),
                 has_recurrent_state: true,
+                handles_window_rollback: false,
                 recurrent: vec![0.0; dim],
                 conv_ring: [0; 4],
                 kv_cache: Vec::new(),
@@ -1285,6 +1195,10 @@ mod tests {
             self.committed_rows_seen.push(committed_rows);
             Ok(())
         }
+
+        fn handles_window_rollback(&self) -> bool {
+            self.handles_window_rollback
+        }
     }
 
     #[test]
@@ -1298,8 +1212,7 @@ mod tests {
         for trial in 0..100 {
             let seed = 0x1000 + trial as u64;
             let mut solo = StepWindowModel::over(FakeVerifyBackend::new(seed, VOCAB, DIM));
-            let mut spec = StepWindowModel::over(FakeVerifyBackend::new(seed, VOCAB, DIM))
-                .with_rollback_ring(RecurrentRollbackRing::new(8).unwrap());
+            let mut spec = StepWindowModel::over(FakeVerifyBackend::new(seed, VOCAB, DIM));
 
             let prompt_len = 2 + rng.gen_range(5);
             let prompt: Vec<u32> = (0..prompt_len)
@@ -1458,8 +1371,7 @@ mod tests {
         let seed = 0x51EC_7000;
         let prompt = [1u32, 4, 7, 2];
 
-        let mut model = StepWindowModel::over(FakeVerifyBackend::new(42, VOCAB, DIM))
-            .with_rollback_ring(RecurrentRollbackRing::new(8).unwrap());
+        let mut model = StepWindowModel::over(FakeVerifyBackend::new(42, VOCAB, DIM));
         model.feed_rows(&prompt[..3]).unwrap();
 
         let mut committed = Vec::new();
@@ -1551,8 +1463,7 @@ mod tests {
         assert!(!spec.allows_verify_window(4));
 
         let mut model =
-            StepWindowModel::over(FakeVerifyBackend::new(77, VOCAB, DIM).with_swa(spec))
-                .with_rollback_ring(RecurrentRollbackRing::new(8).unwrap());
+            StepWindowModel::over(FakeVerifyBackend::new(77, VOCAB, DIM).with_swa(spec));
         model.feed_rows(&[3, 5, 7]).unwrap();
 
         let pos_before = model.fed();
@@ -1572,7 +1483,6 @@ mod tests {
         assert_eq!(model.backend().recurrent, rec_before);
         assert_eq!(model.backend().conv_ring, conv_before);
         assert_eq!(model.backend().kv_cache, kv_before);
-        assert!(!model.rollback_ring().unwrap().has_in_flight());
 
         // 3 rows (1 pending + 2 drafts) fits slack=2 -> admitted and commits cleanly.
         let window = Window::new(pos_before, vec![2, 3], Vec::new());
@@ -1669,8 +1579,7 @@ mod tests {
 
     #[test]
     fn backend_failure_latches_and_forces_full_reset_with_generation_bump() {
-        let mut model = StepWindowModel::over(FakeVerifyBackend::new(99, VOCAB, DIM))
-            .with_rollback_ring(RecurrentRollbackRing::new(8).unwrap());
+        let mut model = StepWindowModel::over(FakeVerifyBackend::new(99, VOCAB, DIM));
         model.feed_rows(&[1, 2]).unwrap();
         let gen0 = model.kept_generation();
 
@@ -1691,7 +1600,6 @@ mod tests {
         assert!(model.run_window(&[3, 4]).is_err());
         assert!(model.is_failed());
         assert!(!model.has_pending_window());
-        assert!(!model.rollback_ring().unwrap().has_in_flight());
         model.backend_mut().fail_verify = false;
 
         model.reset().unwrap();
@@ -1725,7 +1633,6 @@ mod tests {
         assert!(model.commit_window(&partial_commit).is_err());
         assert!(model.is_failed());
         assert!(!model.has_pending_window());
-        assert!(!model.rollback_ring().unwrap().has_in_flight());
 
         model.reset().unwrap();
         assert_eq!(model.backend().full_resets, 2);
@@ -1886,7 +1793,6 @@ mod tests {
                 }),
             };
             StepWindowModel::over(backend)
-                .with_rollback_ring(RecurrentRollbackRing::new(3).expect("ring"))
         };
 
         // 1. Device-only path skips verify_rows_logits and forbids host row_logits reads.
@@ -1935,7 +1841,6 @@ mod tests {
         ));
         assert!(failing.is_failed());
         assert!(!failing.has_pending_window());
-        assert!(!failing.rollback_ring().unwrap().has_in_flight());
 
         // 4. Ok(None) from verify_rows_exact on a device-only window yields typed Err, no panic.
         let mut declined_exact = make(true, false);
@@ -1962,5 +1867,51 @@ mod tests {
             format!("{row_err:?}").contains("device-only exact"),
             "{row_err:?}"
         );
+    }
+
+    #[test]
+    fn step_window_model_partial_accept_falls_back_to_host_replay_when_backend_does_not_handle_rollback()
+     {
+        let mut model = StepWindowModel::over(FakeVerifyBackend::new(11, VOCAB, DIM));
+        model.feed_rows(&[1, 2]).unwrap();
+        let feeds_before = model.backend().feed_calls;
+        let put_backs_before = model.backend().put_back_calls;
+        model.run_window(&[3, 4, 5]).unwrap();
+        model
+            .commit_window(&Commit {
+                committed_rows: 4,
+                kept_rows: 2,
+                discarded_rows: 1,
+                state_slot: 1,
+            })
+            .unwrap();
+        assert_eq!(model.fed(), 4);
+        assert_eq!(model.backend().put_back_calls, put_backs_before + 1);
+        assert_eq!(model.backend().feed_calls, feeds_before + 1);
+        assert_eq!(model.backend().committed_rows_seen, vec![4]);
+    }
+
+    #[test]
+    fn step_window_model_partial_accept_uses_commit_rows_with_zero_replay_when_handles_window_rollback()
+     {
+        let mut backend = FakeVerifyBackend::new(11, VOCAB, DIM);
+        backend.handles_window_rollback = true;
+        let mut model = StepWindowModel::over(backend);
+        model.feed_rows(&[1, 2]).unwrap();
+        let feeds_before = model.backend().feed_calls;
+        let put_backs_before = model.backend().put_back_calls;
+        model.run_window(&[3, 4, 5]).unwrap();
+        model
+            .commit_window(&Commit {
+                committed_rows: 4,
+                kept_rows: 2,
+                discarded_rows: 1,
+                state_slot: 1,
+            })
+            .unwrap();
+        assert_eq!(model.fed(), 4);
+        assert_eq!(model.backend().put_back_calls, put_backs_before);
+        assert_eq!(model.backend().feed_calls, feeds_before);
+        assert_eq!(model.backend().committed_rows_seen, vec![4]);
     }
 }

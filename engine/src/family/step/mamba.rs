@@ -282,19 +282,42 @@ pub(crate) struct MambaState<'a> {
     pub(crate) ssm_state: DeviceRange<'a>,
 }
 
-/// Runs one Mamba-2 visit over `n` rows on CUDA using the zero-memset warp-coalesced fast kernels.
-///
-/// For `n == 1` (decode) this performs one `in_proj`, three fast Mamba kernels with fused SiLU
-/// gating (zero per-layer `cudaMemsetAsync`), and one `out_proj`. For `n > 1` (prefill) the
-/// projections batch across all `n` rows and dispatch to chunked TF32 Tensor Core SSD (`n >= 64`
-/// on `sm_80+` with `ssd_scratch` present and `FIFI_CUDA_MAMBA_SSD != 0`) or register-resident
-/// FP32 `mamba_ssm_prefill`.
+/// Verification-window checkpoint arguments for [`mix_cuda_checkpointed`].
 #[cfg(feature = "native-cuda")]
-pub(crate) fn mix_cuda(
+pub(crate) struct MambaVerify<'a> {
+    pub(crate) slot: usize,
+    pub(crate) checkpoints: Option<&'a super::state::RunningCheckpoints>,
+    pub(crate) active: bool,
+}
+
+#[cfg(feature = "native-cuda")]
+impl<'a> MambaVerify<'a> {
+    /// Creates verification-window checkpoint arguments for one session `slot`.
+    pub(crate) const fn new(
+        slot: usize,
+        checkpoints: Option<&'a super::state::RunningCheckpoints>,
+        active: bool,
+    ) -> Self {
+        Self {
+            slot,
+            checkpoints,
+            active,
+        }
+    }
+}
+
+/// Runs one Mamba-2 visit over `n` rows on CUDA.
+///
+/// With `verify.active` set or `verify.checkpoints` present, `n > 1` runs one row per step so
+/// recurrence output matches sequential single-row decode bit-for-bit. Projections also match
+/// with `io.exact` set. For `row + 1 < n`, it saves an on-device checkpoint.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn mix_cuda_checkpointed(
     io: &StepIo<'_, Cuda>,
     layer: &Mamba<'_>,
     rows: &MambaRows<'_>,
     state: MambaState<'_>,
+    verify: MambaVerify<'_>,
     n: usize,
 ) -> Result<(), EngError> {
     if n == 0 {
@@ -332,9 +355,11 @@ pub(crate) fn mix_cuda(
         },
     )?;
 
-    // 2. Recurrence: single-launch register-resident prefill when n > 1 and supported;
-    // otherwise zero-memset warp-coalesced fast decode step(s).
-    let can_prefill_reg = n > 1
+    // 2. Recurrence: single-launch register-resident prefill when n > 1, not a verify window,
+    // and supported; otherwise zero-memset warp-coalesced fast decode step(s).
+    let force_row_by_row = n > 1 && (verify.checkpoints.is_some() || verify.active);
+    let can_prefill_reg = !force_row_by_row
+        && n > 1
         && n <= 65535
         && (d.state_size == 128 || d.state_size == 256)
         && inner.is_multiple_of(4)
@@ -508,6 +533,20 @@ pub(crate) fn mix_cuda(
                 group_size,
                 d.eps,
             )?;
+            if row + 1 < n
+                && let Some(ckpts) = verify.checkpoints
+            {
+                let (ckpt_ring, ckpt_record) = ckpts.ranges_for(
+                    row,
+                    verify.slot,
+                    d.ring_floats() * F32,
+                    d.record_floats() * F32,
+                )?;
+                io.ctx
+                    .copy_device_pinned(io.stream, state.conv_state, ckpt_ring)?;
+                io.ctx
+                    .copy_device_pinned(io.stream, state.ssm_state, ckpt_record)?;
+            }
         }
     }
 
@@ -2828,5 +2867,236 @@ mod tests {
         drop(runner);
         assert_eq!(backed(&tight_w, ResourceCategory::ExecutionWorkspace), 0);
         ctx.ensure_usable().expect("CUDA context remains usable");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn mamba_mix_cuda_checkpointed_restores_exact_row_state_matching_sequential_decode() {
+        use crate::family::kv_format::{KvFormat, KvRowShape};
+        use crate::family::project::cuda::CudaWeights;
+        use crate::family::step::layout::{RecurrentKind, StepStateLayout};
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::state::{RunningCheckpoints, State};
+        use crate::kernels::cuda::resident::matvec_q::QuantType;
+
+        if !crate::kernels::cuda::device_present(
+            "mamba_mix_cuda_checkpointed_restores_exact_row_state_matching_sequential_decode",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let dims = MambaDims {
+            num_heads: 4,
+            head_dim: 8,
+            state_size: 4,
+            n_groups: 2,
+            conv_kernel: 4,
+            eps: 1e-5,
+            time_step_min: 0.001,
+        };
+        let hidden = dims.inner_size();
+        let proj_dim = dims.proj_dim();
+        let ty = QuantType::Q80;
+        let q80_matrix = |rows: usize, k: usize, seed: u8| {
+            let row_bytes = ty.weight_bytes(1, k).expect("row bytes");
+            let mut raw = vec![0u8; row_bytes * rows];
+            for (r, chunk) in raw.chunks_exact_mut(row_bytes).enumerate() {
+                chunk[..2].copy_from_slice(&0x3400u16.to_le_bytes()); // f16 scale 0.25
+                for (i, byte) in chunk[2..].iter_mut().enumerate() {
+                    *byte = ((r as u8)
+                        .wrapping_mul(7)
+                        .wrapping_add(i as u8)
+                        .wrapping_add(seed)
+                        % 5)
+                    .wrapping_sub(2);
+                }
+            }
+            NativeWeight::from_buffer(ctx.upload(&raw).expect("upload"), ty, k, rows, None)
+                .expect("native weight")
+        };
+        let upload_f32 = |vals: &[f32]| {
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            ctx.upload(&bytes).expect("upload f32")
+        };
+        let read_f32 = |buf: &DeviceBuffer, count: usize| {
+            let mut raw = vec![0u8; count * F32];
+            buf.read_at(&stream, 0, &mut raw).expect("read f32");
+            stream.synchronize().expect("sync");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect::<Vec<_>>()
+        };
+
+        let in_proj = q80_matrix(proj_dim, hidden, 1);
+        let out_proj = q80_matrix(hidden, hidden, 3);
+        let conv_w_buf = upload_f32(
+            &(0..dims.ring_floats())
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.05)
+                .collect::<Vec<_>>(),
+        );
+        let conv_b_buf = upload_f32(&vec![0.02f32; dims.conv_dim()]);
+        let dt_b_buf = upload_f32(&vec![0.1f32; dims.num_heads]);
+        let a_log_buf = upload_f32(&vec![-0.5f32; dims.num_heads]);
+        let d_buf = upload_f32(&vec![0.25f32; dims.num_heads]);
+        let norm_buf = upload_f32(&vec![1.0f32; hidden]);
+        let layer = Mamba {
+            in_proj: &in_proj,
+            out_proj: &out_proj,
+            conv_weight: conv_w_buf.range(0, conv_w_buf.bytes()).expect("cw"),
+            conv_bias: conv_b_buf.range(0, conv_b_buf.bytes()).expect("cb"),
+            dt_bias: dt_b_buf.range(0, dt_b_buf.bytes()).expect("dt"),
+            a_log: a_log_buf.range(0, a_log_buf.bytes()).expect("a"),
+            d: d_buf.range(0, d_buf.bytes()).expect("d"),
+            norm: norm_buf.range(0, norm_buf.bytes()).expect("norm"),
+            dims,
+        };
+
+        let n = 4usize;
+        let tokens_f32: Vec<f32> = (0..n * hidden)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+            .collect();
+        let zeroed = Zeroed(OnDevice(&ctx));
+        let layout = StepStateLayout::builder(16)
+            .recurrent_with_kind(
+                RecurrentKind::Mamba,
+                1,
+                dims.ring_floats(),
+                dims.record_floats(),
+            )
+            .attention_uniform(
+                1,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            )
+            .finalize()
+            .expect("layout");
+        let weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+        let dummy = ctx.allocate(n * hidden * 8).expect("dummy");
+        let proj = ctx.allocate(n * proj_dim * F32).expect("proj");
+        let conv_out = ctx.allocate(n * dims.conv_dim() * F32).expect("conv_out");
+        let scan = ctx.allocate(n * hidden * F32).expect("scan");
+        let normed = ctx.allocate(n * hidden * F32).expect("normed");
+        let out = ctx.allocate(n * hidden * F32).expect("out");
+        let nonfinite = upload_f32(&[0.0f32]);
+        let io = StepIo {
+            family: "mamba_ckpt_test",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &dummy,
+            fixup: &dummy,
+            exact: true,
+        };
+
+        // Reference: 4 sequential 1-row steps.
+        let ref_state = State::from_layout(&zeroed, &layout).expect("ref state");
+        let (ref_r, ref_s) = ref_state.delta_buffers_opt().expect("ref bufs");
+        let mut ref_outs = Vec::with_capacity(n);
+        for row in 0..n {
+            let row_in = upload_f32(&tokens_f32[row * hidden..(row + 1) * hidden]);
+            let rows = MambaRows {
+                input: Rows::both(&dummy, &row_in),
+                proj: &proj,
+                conv_out: &conv_out,
+                scan: &scan,
+                normed: Rows::both(&dummy, &normed),
+                out: &out,
+                nonfinite: nonfinite.range(0, F32).expect("nf"),
+                ssd_scratch: None,
+            };
+            let st = MambaState {
+                conv_state: ref_r.range(0, ref_r.bytes()).expect("r"),
+                ssm_state: ref_s.range(0, ref_s.bytes()).expect("s"),
+            };
+            mix_cuda_checkpointed(&io, &layer, &rows, st, MambaVerify::new(0, None, false), 1)
+                .expect("ref step");
+            ref_outs.push(read_f32(&out, hidden));
+        }
+        let ref_conv_end = read_f32(ref_r, dims.ring_floats());
+        let ref_ssm_end = read_f32(ref_s, dims.record_floats());
+
+        // Candidate: 4-row verify window with checkpoints, restore kept_rows = 2, then run rows 2 and 3.
+        let cand_state = State::from_layout(&zeroed, &layout).expect("cand state");
+        let ckpts = RunningCheckpoints::allocate(&ctx, &cand_state, n - 1)
+            .expect("alloc ckpts")
+            .expect("mamba allocates checkpoints");
+        let (cand_r, cand_s) = cand_state.delta_buffers_opt().expect("cand bufs");
+        let batch_in = upload_f32(&tokens_f32);
+        let batch_rows = MambaRows {
+            input: Rows::both(&dummy, &batch_in),
+            proj: &proj,
+            conv_out: &conv_out,
+            scan: &scan,
+            normed: Rows::both(&dummy, &normed),
+            out: &out,
+            nonfinite: nonfinite.range(0, F32).expect("nf"),
+            ssd_scratch: None,
+        };
+        let batch_st = MambaState {
+            conv_state: cand_r.range(0, cand_r.bytes()).expect("r"),
+            ssm_state: cand_s.range(0, cand_s.bytes()).expect("s"),
+        };
+        mix_cuda_checkpointed(
+            &io,
+            &layer,
+            &batch_rows,
+            batch_st,
+            MambaVerify::new(0, Some(&ckpts), true),
+            n,
+        )
+        .expect("checkpointed window");
+        ckpts
+            .restore(&ctx, &stream, &cand_state, 2)
+            .expect("restore after row 1");
+        for (idx, row) in (2..n).enumerate() {
+            let row_in = upload_f32(&tokens_f32[row * hidden..(row + 1) * hidden]);
+            let rows = MambaRows {
+                input: Rows::both(&dummy, &row_in),
+                proj: &proj,
+                conv_out: &conv_out,
+                scan: &scan,
+                normed: Rows::both(&dummy, &normed),
+                out: &out,
+                nonfinite: nonfinite.range(0, F32).expect("nf"),
+                ssd_scratch: None,
+            };
+            let st = MambaState {
+                conv_state: cand_r.range(0, cand_r.bytes()).expect("r"),
+                ssm_state: cand_s.range(0, cand_s.bytes()).expect("s"),
+            };
+            mix_cuda_checkpointed(&io, &layer, &rows, st, MambaVerify::new(0, None, false), 1)
+                .expect("follow-up step");
+            let got = read_f32(&out, hidden);
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_outs[2 + idx]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "row {row} output after restore must match sequential decode bit-for-bit"
+            );
+        }
+        assert_eq!(
+            read_f32(cand_r, dims.ring_floats())
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            ref_conv_end.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            read_f32(cand_s, dims.record_floats())
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            ref_ssm_end.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
     }
 }

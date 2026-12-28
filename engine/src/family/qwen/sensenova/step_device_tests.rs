@@ -8743,7 +8743,6 @@ use crate::family::speculate::d1_oracle::{D1Subject, Fault};
 use crate::family::speculate::driver::{TargetConditioning, WindowModel};
 use crate::family::speculate::exact_sample::ChainVerdict;
 use crate::family::speculate::planner::VerifyStepKind;
-use crate::family::speculate::rollback::ReplayPlan;
 use crate::family::speculate::taps::TapSnapshot;
 use crate::family::speculate::window::Commit;
 use crate::family::step::spec_host::TappedSpecBackend;
@@ -8899,9 +8898,6 @@ impl<E: TargetEmbedding> WindowModel for D1OnStep<E> {
         self.armed()?;
         self.model
             .verify_rows_exact(inputs, pos, sampler_vocab, seed, params, eos, limit)
-    }
-    fn apply_replay_plan(&mut self, plan: &ReplayPlan) -> D1Result<()> {
-        self.model.apply_replay_plan(plan)
     }
     fn last_verify_step_kind(&self) -> VerifyStepKind {
         self.model.last_verify_step_kind()

@@ -971,13 +971,19 @@ impl State<DefaultBuffer> {
         self.indexer_cache_for::<DefaultDevice>(slot)
     }
 
-    /// The ring and record buffers of delta-rule visits, if the model has any.
+    /// The ring and record buffers of delta-rule or Mamba-2 visits, if the model has any.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn delta_buffers_opt(&self) -> Option<(&DefaultBuffer, &DefaultBuffer)> {
         match (&self.ring, &self.record) {
             (Some(rings), Some(records)) => Some((rings, records)),
             _ => None,
         }
+    }
+
+    /// The raw indexer ring buffer of sparse-attention visits, if the layout carries one.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn raw_rings_opt(&self) -> Option<&DefaultBuffer> {
+        self.raw_rings.as_ref()
     }
 
     /// Recurrent mixer flavor carried by this state.
@@ -3518,36 +3524,41 @@ pub(crate) fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
 
 /// On-device per-row recurrent checkpoints for multi-row speculative verification.
 ///
-/// Stores `max_drafts` full copies of `State`'s delta-rule `ring` and `record` buffers in VRAM.
+/// Stores `max_drafts` full copies of `State`'s recurrent `ring` and `record` buffers in VRAM.
 /// During an `m`-row verify walk (`m <= max_drafts + 1`), slot `r` (`0 <= r < m - 1`) snapshots
-/// the recurrent state right after row `r`. On partial acceptance of `kept_rows < m`, restoring
-/// `kept_rows - 1` is two async device-to-device copies with zero host roundtrip and zero trunk
-/// replay.
+/// the recurrent state right after row `r` for DeltaNet and Mamba-2 layers. On partial
+/// acceptance of `kept_rows < m`, restoring `kept_rows - 1` is two async device-to-device copies
+/// with zero host roundtrip and zero trunk replay. States carrying QSA `raw_rings` or recurrent
+/// kinds without per-row checkpointing decline allocation so callers keep host snapshot replay.
 #[cfg(feature = "native-cuda")]
-pub(crate) struct DeltaCheckpoints {
+pub(crate) struct RunningCheckpoints {
     rings: Vec<crate::kernels::cuda::DeviceBuffer>,
     records: Vec<crate::kernels::cuda::DeviceBuffer>,
-    /// Contract 4: the backing generation of the state this set was sized for. Capacity growth
-    /// keeps the delta buffers' sizes, so a set stays valid across it; anything else that
-    /// changes them makes the set stale, and [`Self::restore`] refuses it.
+    /// Contract 4: the backing generation this set was sized for, exposed for lifecycle checks
+    /// and diagnostics; [`Self::restore`] enforces exact ring and record byte-size equality.
     backing: u64,
 }
 
 #[cfg(feature = "native-cuda")]
-impl DeltaCheckpoints {
-    /// Allocates `slots` device checkpoints sized to `state`'s delta-rule buffers. Returns `Ok(None)`
-    /// when `slots == 0` or `state` carries no delta-rule buffers.
+impl RunningCheckpoints {
+    /// Allocates `slots` device checkpoints sized to `state`'s recurrent buffers. Returns
+    /// `Ok(None)` for `slots == 0`, for states carrying QSA `raw_rings` (batched without per-row
+    /// checkpoints), and for recurrent kinds without per-row checkpointing.
     pub(crate) fn allocate(
         ctx: &crate::kernels::cuda::CudaContext,
         state: &State,
         slots: usize,
     ) -> Result<Option<Self>, EngError> {
+        if slots == 0 || state.raw_rings_opt().is_some() {
+            return Ok(None);
+        }
+        match state.recurrent_kind() {
+            Some(RecurrentKind::DeltaNet | RecurrentKind::Mamba) => {}
+            Some(RecurrentKind::DeltaProduct | RecurrentKind::Conv) | None => return Ok(None),
+        }
         let Some((ring_buf, record_buf)) = state.delta_buffers_opt() else {
             return Ok(None);
         };
-        if slots == 0 {
-            return Ok(None);
-        }
         let mut rings = Vec::with_capacity(slots);
         let mut records = Vec::with_capacity(slots);
         for _ in 0..slots {
@@ -3583,26 +3594,32 @@ impl DeltaCheckpoints {
         ),
         EngError,
     > {
+        let ring_off = slot.checked_mul(ring_bytes).ok_or_else(|| {
+            EngError::BadRequest("running checkpoint ring offset overflow".to_owned())
+        })?;
+        let record_off = slot.checked_mul(record_bytes).ok_or_else(|| {
+            EngError::BadRequest("running checkpoint record offset overflow".to_owned())
+        })?;
         let ring = self
             .rings
             .get(row)
             .ok_or_else(|| {
                 EngError::BadRequest(format!(
-                    "delta checkpoint row {row} exceeds capacity {}",
+                    "running checkpoint row {row} exceeds capacity {}",
                     self.rings.len()
                 ))
             })?
-            .range(slot * ring_bytes, ring_bytes)?;
+            .range(ring_off, ring_bytes)?;
         let record = self
             .records
             .get(row)
             .ok_or_else(|| {
                 EngError::BadRequest(format!(
-                    "delta checkpoint row {row} exceeds capacity {}",
+                    "running checkpoint row {row} exceeds capacity {}",
                     self.records.len()
                 ))
             })?
-            .range(slot * record_bytes, record_bytes)?;
+            .range(record_off, record_bytes)?;
         Ok((ring, record))
     }
 
@@ -3616,7 +3633,7 @@ impl DeltaCheckpoints {
     ) -> Result<(), EngError> {
         if kept_rows == 0 || kept_rows > self.rings.len() {
             return Err(EngError::BadRequest(format!(
-                "cannot restore delta checkpoint for {kept_rows} kept rows (slots={})",
+                "cannot restore running checkpoint for {kept_rows} kept rows (slots={})",
                 self.rings.len()
             )));
         }
@@ -3628,7 +3645,7 @@ impl DeltaCheckpoints {
         let src_record = &self.records[idx];
         if src_ring.bytes() != dst_ring.bytes() || src_record.bytes() != dst_record.bytes() {
             return Err(EngError::BadRequest(format!(
-                "delta checkpoints sized for ring {} / record {} bytes do not fit this state's ring {} / record {} bytes",
+                "running checkpoints sized for ring {} / record {} bytes do not fit this state's ring {} / record {} bytes",
                 src_ring.bytes(),
                 src_record.bytes(),
                 dst_ring.bytes(),
@@ -3656,7 +3673,7 @@ impl DeltaCheckpoints {
 pub(crate) enum StateTransition {
     /// Rows and running state go back to an earlier checkpoint (`step::keep::put_back`).
     Rewind = 1,
-    /// A verify window's discarded rows are rolled back from a delta checkpoint.
+    /// A verify window's discarded rows are rolled back from a running-state checkpoint.
     Rollback = 2,
     /// Content comes in from a snapshot (a parked session, a copy-on-write fixed import, a
     /// staged or an asynchronous restore).
@@ -6012,7 +6029,7 @@ mod tests {
             &small_layout(16),
         )
         .expect("state");
-        let checkpoints = DeltaCheckpoints::allocate(&ctx, &state, 8)
+        let checkpoints = RunningCheckpoints::allocate(&ctx, &state, 8)
             .expect("allocate")
             .expect("the layout carries delta buffers");
         assert!(
@@ -6043,7 +6060,7 @@ mod tests {
         let zeroed =
             crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx));
         let state = State::from_layout(&zeroed, &small_layout(16)).expect("state");
-        let checkpoints = DeltaCheckpoints::allocate(&ctx, &state, 8)
+        let checkpoints = RunningCheckpoints::allocate(&ctx, &state, 8)
             .expect("allocate")
             .expect("the layout carries delta buffers");
         assert_eq!(checkpoints.backing_generation(), state.backing_generation());
@@ -6087,6 +6104,213 @@ mod tests {
             (state.epoch() + 1, Some(StateTransition::Rollback))
         );
         stream.synchronize().expect("sync");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn running_checkpoints_allocate_and_restore_mamba_state() {
+        if !crate::kernels::cuda::device_present(
+            "running_checkpoints_allocate_and_restore_mamba_state",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let zeroed =
+            crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx));
+        let layout = StepStateLayout::builder(16)
+            .recurrent_with_kind(RecurrentKind::Mamba, 2, 16, 32)
+            .attention_uniform(
+                1,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            )
+            .finalize()
+            .expect("mamba layout");
+        let state = State::from_layout(&zeroed, &layout).expect("mamba state");
+        let ckpts = RunningCheckpoints::allocate(&ctx, &state, 4)
+            .expect("allocate")
+            .expect("mamba state allocates running checkpoints");
+        let (ring_buf, rec_buf) = state.delta_buffers_opt().expect("mamba buffers");
+        let ring_seed: Vec<u8> = (0..ring_buf.bytes())
+            .map(|i| (i as u8).wrapping_add(3))
+            .collect();
+        let rec_seed: Vec<u8> = (0..rec_buf.bytes())
+            .map(|i| (i as u8).wrapping_add(11))
+            .collect();
+        ring_buf
+            .write_at(&stream, 0, &ring_seed)
+            .expect("seed ring");
+        rec_buf.write_at(&stream, 0, &rec_seed).expect("seed rec");
+        let (ckpt_ring, ckpt_rec) = ckpts
+            .ranges_for(1, 0, ring_buf.bytes(), rec_buf.bytes())
+            .expect("ranges");
+        ctx.copy_device_pinned(
+            &stream,
+            ring_buf.range(0, ring_buf.bytes()).expect("src r"),
+            ckpt_ring,
+        )
+        .expect("copy ring");
+        ctx.copy_device_pinned(
+            &stream,
+            rec_buf.range(0, rec_buf.bytes()).expect("src s"),
+            ckpt_rec,
+        )
+        .expect("copy rec");
+        let ring_dirty = vec![0xAAu8; ring_buf.bytes()];
+        let rec_dirty = vec![0x55u8; rec_buf.bytes()];
+        ring_buf
+            .write_at(&stream, 0, &ring_dirty)
+            .expect("dirty ring");
+        rec_buf.write_at(&stream, 0, &rec_dirty).expect("dirty rec");
+        ckpts
+            .restore(&ctx, &stream, &state, 2)
+            .expect("restore slot 1");
+        let mut ring_out = vec![0u8; ring_buf.bytes()];
+        let mut rec_out = vec![0u8; rec_buf.bytes()];
+        ring_buf
+            .read_at(&stream, 0, &mut ring_out)
+            .expect("read ring");
+        rec_buf.read_at(&stream, 0, &mut rec_out).expect("read rec");
+        stream.synchronize().expect("sync");
+        assert_eq!(ring_out, ring_seed);
+        assert_eq!(rec_out, rec_seed);
+        assert_eq!(state.last_transition(), Some(StateTransition::Rollback));
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn running_checkpoints_returns_none_when_qsa_raw_rings_present() {
+        if !crate::kernels::cuda::device_present(
+            "running_checkpoints_returns_none_when_qsa_raw_rings_present",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let zeroed =
+            crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx));
+        let indexer = QsaIndexerSpec::new(4, 128).expect("indexer");
+        assert!(indexer.raw_ring_bytes().expect("raw ring bytes") > 0);
+        let layout = StepStateLayout::builder(64)
+            .recurrent_with_kind(RecurrentKind::DeltaNet, 2, 16, 32)
+            .push_attention(
+                AttentionSpec::uniform(
+                    KvFormat::F16,
+                    KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 64,
+                    },
+                    None,
+                )
+                .with_indexer(indexer),
+            )
+            .finalize()
+            .expect("qsa layout");
+        let state = State::from_layout(&zeroed, &layout).expect("qsa state");
+        assert!(state.raw_rings_opt().is_some());
+        assert!(
+            RunningCheckpoints::allocate(&ctx, &state, 4)
+                .expect("allocate")
+                .is_none(),
+            "states carrying QSA raw_rings must decline RunningCheckpoints fail-closed"
+        );
+        // Zero slots, Mamba + QSA raw_rings, pure attention, DeltaProduct, and Conv also decline.
+        let mamba_plain = State::from_layout(
+            &zeroed,
+            &StepStateLayout::builder(16)
+                .recurrent_with_kind(RecurrentKind::Mamba, 1, 16, 32)
+                .attention_uniform(
+                    1,
+                    KvFormat::F16,
+                    KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 64,
+                    },
+                    None,
+                )
+                .finalize()
+                .expect("mamba plain"),
+        )
+        .expect("mamba plain state");
+        assert!(
+            RunningCheckpoints::allocate(&ctx, &mamba_plain, 0)
+                .expect("slots=0")
+                .is_none()
+        );
+        let mamba_qsa = State::from_layout(
+            &zeroed,
+            &StepStateLayout::builder(64)
+                .recurrent_with_kind(RecurrentKind::Mamba, 2, 16, 32)
+                .push_attention(
+                    AttentionSpec::uniform(
+                        KvFormat::F16,
+                        KvRowShape {
+                            heads_kv: 2,
+                            head_dim: 64,
+                        },
+                        None,
+                    )
+                    .with_indexer(indexer),
+                )
+                .finalize()
+                .expect("mamba qsa"),
+        )
+        .expect("mamba qsa state");
+        assert!(
+            RunningCheckpoints::allocate(&ctx, &mamba_qsa, 4)
+                .expect("mamba qsa")
+                .is_none()
+        );
+        let pure_attn = State::from_layout(
+            &zeroed,
+            &StepStateLayout::builder(16)
+                .attention_uniform(
+                    1,
+                    KvFormat::F16,
+                    KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 64,
+                    },
+                    None,
+                )
+                .finalize()
+                .expect("pure attn"),
+        )
+        .expect("pure attn state");
+        assert!(
+            RunningCheckpoints::allocate(&ctx, &pure_attn, 4)
+                .expect("pure attn")
+                .is_none()
+        );
+        for unsupported in [RecurrentKind::DeltaProduct, RecurrentKind::Conv] {
+            let st = State::from_layout(
+                &zeroed,
+                &StepStateLayout::builder(16)
+                    .recurrent_with_kind(unsupported, 1, 16, 32)
+                    .attention_uniform(
+                        1,
+                        KvFormat::F16,
+                        KvRowShape {
+                            heads_kv: 2,
+                            head_dim: 64,
+                        },
+                        None,
+                    )
+                    .finalize()
+                    .expect("unsupported kind"),
+            )
+            .expect("unsupported state");
+            assert!(
+                RunningCheckpoints::allocate(&ctx, &st, 4)
+                    .expect("unsupported alloc")
+                    .is_none(),
+                "{unsupported:?} must decline RunningCheckpoints fail-closed"
+            );
+        }
     }
 
     #[cfg(feature = "native-cuda")]

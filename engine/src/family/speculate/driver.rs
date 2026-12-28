@@ -13,7 +13,7 @@ use super::{
     exact_sample::{ChainVerdict, DraftProb, probs_from_logits, verify_speculative_chain},
     planner::{LaneOffer, RowPlan, VerifyCostModel, VerifyStepKind},
     repeat::RepeatIndex,
-    rollback::{RecurrentRollbackRing, ReplayPlan, SwaRingSpec},
+    rollback::SwaRingSpec,
     stats::{SpecStats, StandDown},
     window::{Commit, Window, drafts_allowed},
 };
@@ -232,11 +232,6 @@ pub(crate) trait WindowModel: TokenStepper {
         Ok(None)
     }
 
-    /// Optional hook notified with the rollback ring's `ReplayPlan` after verification.
-    fn apply_replay_plan(&mut self, _plan: &ReplayPlan) -> Result<()> {
-        Ok(())
-    }
-
     /// Execution mode of the most recent decode or verify step, separating eager warmup and
     /// first-time graph capture from steady-state replay. Defaults to [`VerifyStepKind::Replay`].
     fn last_verify_step_kind(&self) -> VerifyStepKind {
@@ -417,7 +412,6 @@ pub(crate) struct Speculator<D> {
     full_accept_streak: u32,
     steps_since_upward_probe: u32,
     upward_probe_interval: u32,
-    rollback_ring: Option<RecurrentRollbackRing>,
     swa_spec: Option<SwaRingSpec>,
     exact_rejection: bool,
 }
@@ -447,7 +441,6 @@ impl<D: Drafter> Speculator<D> {
             full_accept_streak: 0,
             steps_since_upward_probe: 0,
             upward_probe_interval: ADAPTIVE_UPWARD_PROBE_MIN,
-            rollback_ring: None,
             swa_spec: None,
             exact_rejection: false,
         }
@@ -483,12 +476,6 @@ impl<D: Drafter> Speculator<D> {
         self
     }
 
-    /// Attaches a 3-slot recurrent rollback ring tracked across verification windows.
-    pub(crate) fn with_rollback_ring(mut self, ring: RecurrentRollbackRing) -> Self {
-        self.rollback_ring = Some(ring);
-        self
-    }
-
     /// Validates and attaches a sliding-window attention slack specification.
     pub(crate) fn with_swa_spec(mut self, spec: SwaRingSpec, ring_capacity: usize) -> Result<Self> {
         spec.validate_capacity(ring_capacity, self.max_drafts)?;
@@ -508,10 +495,6 @@ impl<D: Drafter> Speculator<D> {
 
     pub(crate) fn cost_model_mut(&mut self) -> Option<&mut VerifyCostModel> {
         self.cost_model.as_mut()
-    }
-
-    pub(crate) fn rollback_ring(&self) -> Option<&RecurrentRollbackRing> {
-        self.rollback_ring.as_ref()
     }
 
     pub(crate) fn swa_spec(&self) -> Option<SwaRingSpec> {
@@ -606,12 +589,6 @@ impl<D: Drafter> Speculator<D> {
         let window = Window::new(base_pos, proposal.tokens, proposal.scores);
         let inputs = window.input(pending);
         generation.sampler.checkpoint_state()?;
-        if let Some(ring) = &mut self.rollback_ring
-            && let Err(err) = ring.begin_verify_rows(base_pos, &inputs)
-        {
-            let _ = generation.sampler.rollback_state(1);
-            return Err(err);
-        }
         let verify_start = Instant::now();
         let greedy_fast = generation.sampler.allows_device_greedy() && !self.exact_rejection;
         let exact_fast = self.exact_rejection
@@ -643,10 +620,6 @@ impl<D: Drafter> Speculator<D> {
                 generation,
                 limits,
             )?;
-            if let Some(ring) = &mut self.rollback_ring {
-                let plan = ring.commit(accepted.rows_kept(), window.rows())?;
-                model.apply_replay_plan(&plan)?;
-            }
             model.commit_window(&window.commit(&accepted)?)?;
             Ok((step_kind, accepted))
         };
@@ -656,9 +629,6 @@ impl<D: Drafter> Speculator<D> {
                 outcome
             }
             Err(err) => {
-                if let Some(ring) = &mut self.rollback_ring {
-                    ring.abort_verify();
-                }
                 let _ = generation.sampler.rollback_state(1);
                 return Err(err);
             }
@@ -1033,7 +1003,6 @@ mod tests {
         shape: Shape,
         fed: Vec<u32>,
         window: Vec<u32>,
-        replays: Vec<ReplayPlan>,
         fail_draw_row: Option<usize>,
         fail_commit: bool,
         greedy_windows: usize,
@@ -1046,7 +1015,6 @@ mod tests {
                 shape,
                 fed: Vec::new(),
                 window: Vec::new(),
-                replays: Vec::new(),
                 fail_draw_row: None,
                 fail_commit: false,
                 greedy_windows: 0,
@@ -1132,11 +1100,6 @@ mod tests {
             let mut seq = self.fed.clone();
             seq.extend_from_slice(&self.window[..=row]);
             Ok(Some(self.row(&seq)[..vocab].to_vec()))
-        }
-
-        fn apply_replay_plan(&mut self, plan: &ReplayPlan) -> Result<()> {
-            self.replays.push(*plan);
-            Ok(())
         }
 
         fn commit_window(&mut self, commit: &Commit) -> Result<()> {
@@ -1453,7 +1416,7 @@ mod tests {
     }
 
     #[test]
-    fn cost_model_rollback_ring_and_swa_spec_wire_into_speculator() {
+    fn cost_model_and_swa_spec_wire_into_speculator() {
         let mut lm = Lm::new(Shape::Sharp);
         let mut session = DecodeSession::default();
         session.prefill(&mut lm, &PROMPT, CONTEXT).expect("prefill");
@@ -1464,11 +1427,9 @@ mod tests {
             context_limit: CONTEXT,
         };
         let model = VerifyCostModel::with_buckets([(1, 10.0), (4, 11.0), (8, 12.0)], 0.5, 0.1);
-        let ring = RecurrentRollbackRing::new(8).expect("ring");
         let swa = SwaRingSpec::new(64, 7).expect("swa");
         let mut speculator = Speculator::new(ScriptedDraft::new([7, 2, 7]), 7)
             .with_cost_model(model)
-            .with_rollback_ring(ring)
             .with_swa_spec(swa, 72)
             .expect("swa fits");
         assert_eq!(speculator.swa_spec(), Some(swa));
@@ -1497,17 +1458,6 @@ mod tests {
         }
         let reference = solo(Shape::Sharp, &[], (Sampler::greedy(), 24));
         assert_eq!(emitted, reference.tokens);
-        assert!(
-            lm.replays.iter().any(|p| p.replay_rows == 0),
-            "full accepts emit zero-copy swap"
-        );
-        assert!(
-            lm.replays.iter().any(|p| p.replay_rows > 0),
-            "partial accept emits bounded replay plan"
-        );
-        let ring_stats = speculator.rollback_ring().expect("ring").stats();
-        assert!(ring_stats.full_accepts >= 1);
-        assert!(ring_stats.partial_replays >= 1);
     }
 
     #[test]
@@ -2346,8 +2296,7 @@ mod tests {
             .prefill(&mut lm_many, &PROMPT, CONTEXT)
             .expect("prefill");
         let mut gen_many = generation(make_sampler(), 24);
-        let mut spec_many = Speculator::new(ScriptedDraft::new([5, 6]), 2)
-            .with_rollback_ring(RecurrentRollbackRing::new(8).expect("ring"));
+        let mut spec_many = Speculator::new(ScriptedDraft::new([5, 6]), 2);
         let mut emitted = Vec::new();
         for _ in 0..24 {
             let b = spec_many
@@ -2378,8 +2327,7 @@ mod tests {
             let pre_digest = gen_state.sampler.state_digest();
             let pre_grammar = gen_state.sampler.grammar_state_digest();
             let pre_phase = gen_state.sampler.grammar_phase().cloned();
-            let mut spec = Speculator::new(ScriptedDraft::new([4, 5]), 2)
-                .with_rollback_ring(RecurrentRollbackRing::new(8).expect("ring"));
+            let mut spec = Speculator::new(ScriptedDraft::new([4, 5]), 2);
             let err = spec
                 .decode(&mut session, &mut lm, &mut gen_state, &limits)
                 .expect_err("injected mid-window failure");
@@ -2389,14 +2337,6 @@ mod tests {
             assert_eq!(gen_state.sampler.grammar_state_digest(), pre_grammar);
             assert_eq!(gen_state.sampler.grammar_phase(), pre_phase.as_ref());
             assert!(gen_state.sampler.take_logprobs().is_empty());
-            assert!(
-                spec.rollback_ring
-                    .as_mut()
-                    .expect("ring")
-                    .begin_verify_rows(12, &[3, 4])
-                    .is_ok(),
-                "aborted verification must release active_verify_rows"
-            );
         }
     }
 
@@ -2473,8 +2413,7 @@ mod tests {
         );
         let pre_phase = gen_err.sampler.grammar_phase().cloned();
         let pre_grammar = gen_err.sampler.grammar_state_digest();
-        let mut spec_err = Speculator::new(ScriptedDraft::new([4, 5, 6]), 3)
-            .with_rollback_ring(RecurrentRollbackRing::new(8).expect("ring"));
+        let mut spec_err = Speculator::new(ScriptedDraft::new([4, 5, 6]), 3);
         let err = spec_err
             .decode(&mut sess_err, &mut lm_err, &mut gen_err, &limits)
             .expect_err("unusable EOS on empty mask must fail");

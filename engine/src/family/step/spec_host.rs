@@ -22,7 +22,7 @@ use crate::family::speculate::taps::{FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, 
 use crate::family::step::dormant_exec::{DormantParts, StepDormantExecutor};
 use crate::family::step::replay::ReplaySlot;
 use crate::family::step::rows::{Norm, StepIo, q8};
-use crate::family::step::state::{DeltaCheckpoints, State};
+use crate::family::step::state::{RunningCheckpoints, State};
 use crate::family::step::verify::{StepVerifyBackend, StepWindowModel};
 use crate::kernels::cuda::resident::argmax_rows::{
     ArgmaxRowsCall, MAX_ARGMAX_ROWS, VerifyOneHotCall, argmax_rows_part_bytes, window_result_bytes,
@@ -106,7 +106,7 @@ pub(crate) fn take_verify_graph_counts() -> (usize, usize) {
 /// - Multi-layout CUDA graph cache (`ReplaySlot<(usize, usize), usize>`) keyed by `(m, greedy_vocab)`
 ///   where `greedy_vocab == 0` denotes full-logits output; placed first so `GraphExec` handles drop
 ///   before any device buffers they reference.
-/// - On-device per-row recurrent checkpoints ([`DeltaCheckpoints`]).
+/// - On-device per-row recurrent checkpoints ([`RunningCheckpoints`]).
 /// - Contiguous device tap-staging buffer (`num_taps * max_rows * hidden * 4`) so tapped visits
 ///   enqueue async D2D copies with zero mid-walk host synchronization.
 /// - Multi-row logits buffer and `argmax_rows` scratch/result buffers so greedy verification
@@ -119,7 +119,7 @@ pub(crate) struct VerifySpecState {
     vocab: usize,
     graphs_enabled: bool,
     last_step_kind: Cell<VerifyStepKind>,
-    ckpts: Option<DeltaCheckpoints>,
+    ckpts: Option<RunningCheckpoints>,
     logits: DeviceBuffer,
     argmax_part: DeviceBuffer,
     argmax_res: DeviceBuffer,
@@ -139,7 +139,7 @@ impl VerifySpecState {
         vocab: usize,
     ) -> Result<Self, EngError> {
         let max_rows = max_drafts.saturating_add(1).clamp(2, MAX_ARGMAX_ROWS);
-        let ckpts = DeltaCheckpoints::allocate(ctx, state, max_rows - 1)?;
+        let ckpts = RunningCheckpoints::allocate(ctx, state, max_rows - 1)?;
         let logits = ctx.allocate(max_rows * vocab * F32)?;
         let argmax_part = ctx.allocate(argmax_rows_part_bytes(max_rows))?;
         let argmax_res = ctx.allocate(window_result_bytes(max_rows))?;
@@ -192,7 +192,7 @@ impl VerifySpecState {
         self.last_step_kind.set(kind);
     }
 
-    pub(crate) fn checkpoints(&self) -> Option<&DeltaCheckpoints> {
+    pub(crate) fn checkpoints(&self) -> Option<&RunningCheckpoints> {
         self.ckpts.as_ref()
     }
 

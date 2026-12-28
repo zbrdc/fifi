@@ -795,7 +795,7 @@ pub(crate) fn mix_checkpointed(
     rows: &DeltaRows<'_, super::rows::Cuda>,
     state: DeltaState<'_, super::rows::Cuda>,
     slot: usize,
-    checkpoints: Option<&super::state::DeltaCheckpoints>,
+    checkpoints: Option<&super::state::RunningCheckpoints>,
     n: usize,
     p0: usize,
 ) -> Result<(), EngError> {
@@ -821,7 +821,7 @@ pub(crate) fn mix_checkpointed_with_form(
     rows: &DeltaRows<'_, super::rows::Cuda>,
     state: DeltaState<'_, super::rows::Cuda>,
     slot: usize,
-    checkpoints: Option<&super::state::DeltaCheckpoints>,
+    checkpoints: Option<&super::state::RunningCheckpoints>,
     n: usize,
     p0: usize,
     form: GdnHeadsForm,
