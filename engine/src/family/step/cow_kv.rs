@@ -3,7 +3,7 @@
 //! Extends [`crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool`] beyond Gemma-4 Bolt
 //! onto `LoopStep` global attention layers (starting with Qwen3.6 `10` global layers:
 //! `n_head=16, n_kv_head=2, G=8, D=256, Int8G32`, SenseNova `G=4, D=256`, plus
-//! `G in {4,8,16}, D=128`),
+//! `G in {4,8,16}, D=128`, and `G=4, D=512`),
 //! preserving:
 //! - Independent opt-in selection (`FIFI_HONEYCOMB_GPU_COW=1`) separated from P1 compute
 //!   coalescing (`FIFI_HONEYCOMB_COALESCE`) and session parking (`FIFI_HONEYCOMB_SESSION_PARK`).
@@ -334,10 +334,10 @@ pub(crate) struct CowKvGeometry {
 }
 
 impl CowKvGeometry {
-    /// Returns `true` iff this geometry maps directly onto `kv8_block_table.cu`
-    /// (`G in {4, 8, 16}` at `D = 128`, `G in {4, 8}` at `D = 256`, `Int8G32`, `heads_kv in 1..=64`,
-    /// untransformed or `FWHT_Q8_D256` at `D = 256`). Kept locked to `kv8_bt_supports_attn_geom` by
-    /// contract test.
+    /// Returns `true` for geometries mapped directly to `kv8_block_table.cu`.
+    /// Supports `G in {4, 8, 16}` at `D = 128`, `G in {4, 8}` at `D = 256`, and `G = 4` at `D = 512`.
+    /// Requires `Int8G32`, `heads_kv in 1..=64`, and transform `NONE` (`FWHT_Q8_D256` at `D = 256`).
+    /// Locked to `kv8_bt_supports_attn_geom` by contract test.
     pub(crate) fn is_supported(&self) -> bool {
         let tx_ok = match self.kv_transform {
             KvTransformMeta::NONE => true,
@@ -352,7 +352,8 @@ impl CowKvGeometry {
                 || self.heads_q == 8 * self.heads_kv
                 || self.heads_q == 16 * self.heads_kv))
             || (self.head_dim == 256
-                && (self.heads_q == 4 * self.heads_kv || self.heads_q == 8 * self.heads_kv));
+                && (self.heads_q == 4 * self.heads_kv || self.heads_q == 8 * self.heads_kv))
+            || (self.head_dim == 512 && self.heads_q == 4 * self.heads_kv);
         self.q8_kv && self.attend_slots > 0 && geom_ok && tx_ok
     }
 
@@ -932,8 +933,9 @@ mod cuda {
             }
             if !geom.is_supported() {
                 return Err(EngError::BadRequest(format!(
-                    "{family}: {GPU_COW_VAR}=1 requires Int8G32 KV with G in {{4,8,16}} at D=128 \
-                     or G in {{4,8}} at D=256, and transform NONE (or FWHT_Q8_D256 at D=256) \
+                    "{family}: {GPU_COW_VAR}=1 requires Int8G32 KV with G in {{4,8,16}} at D=128, \
+                     G in {{4,8}} at D=256, or G=4 at D=512, and transform NONE \
+                     (or FWHT_Q8_D256 at D=256) \
                      (got q8={}, slots={}, hq={}, hkv={}, d={}, tx={})",
                     geom.q8_kv,
                     geom.attend_slots,
@@ -4521,6 +4523,31 @@ mod tests {
         };
         assert!(d128_g16.is_supported());
 
+        let d512_g4 = CowKvGeometry {
+            heads_q: 8,
+            heads_kv: 2,
+            head_dim: 512,
+            attend_slots: 4,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        assert!(d512_g4.is_supported());
+        assert_eq!(d512_g4.bytes_per_block(), 1_114_112);
+        assert!(
+            !CowKvGeometry {
+                kv_transform: KvTransformMeta::FWHT_Q8_D256,
+                ..d512_g4
+            }
+            .is_supported()
+        );
+        assert!(
+            !CowKvGeometry {
+                heads_q: 16,
+                ..d512_g4
+            }
+            .is_supported()
+        );
+
         // Exhaustive contract parity with kv8_bt_supports_attn_geom across (D, G, heads_kv bounds).
         #[cfg(feature = "native-cuda")]
         for hkv in [0usize, 1, 2, 64, 65, usize::MAX] {
@@ -4537,8 +4564,8 @@ mod tests {
                         attend_slots: 1,
                         kv_transform: KvTransformMeta::NONE,
                     };
-                    let want = (hd == 128 || hd == 256)
-                        && crate::kernels::cuda::resident::kv8_block_table::kv8_bt_supports_attn_geom(
+                    let want =
+                        crate::kernels::cuda::resident::kv8_block_table::kv8_bt_supports_attn_geom(
                             hq, hkv, hd,
                         );
                     assert_eq!(
