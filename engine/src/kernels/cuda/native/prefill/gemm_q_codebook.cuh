@@ -986,15 +986,9 @@ inline int cb_dense_split_k(int rows, int k, int m, int bm, int bn, int nsm, boo
     return sk;
 }
 
-template <class T>
-__host__ __device__ constexpr int cb_bn8_min_blocks() {
-    return (cb_smem_bytes<T, 128, 8, 2, 1>() <= 49168u) ? 2 : 1;
-}
-
 inline size_t cb_required_fixup_bytes(int rows, int k, int m, int nsm, bool is_k128) {
-    const bool use_bn8 = (m <= 8) && gemm_q_bn8_enabled();
-    const int bm = (use_bn8 || m > 64) ? 128 : 64;
-    const int bn = use_bn8 ? 8 : ((m <= 16) ? 16 : ((m <= 32) ? 32 : ((m <= 64) ? 64 : 128)));
+    const int bm = (m <= 64) ? 64 : 128;
+    const int bn = (m <= 16) ? 16 : ((m <= 32) ? 32 : ((m <= 64) ? 64 : 128));
     const int sk = cb_dense_split_k(rows, k, m, bm, bn, nsm, is_k128);
     return (sk > 1) ? static_cast<size_t>(sk) * static_cast<size_t>(m) *
                           static_cast<size_t>(rows) * sizeof(float)
@@ -1014,14 +1008,6 @@ inline cudaError_t launch_codebook_dense(
     constexpr bool k128 = cb_is_k128<T>();
     const uint8_t *wb = reinterpret_cast<const uint8_t *>(w);
     const bool ef = gemm_q_weight_evict_first_enabled();
-    if (m <= 8 && gemm_q_bn8_enabled()) {
-        const int sk = cb_dense_split_k(rows, k, m, 128, 8, nsm, k128);
-        return ef
-            ? launch_cb_dp<T, 128, 8, 8, 1, cb_bn8_min_blocks<T>(), true, 1>(
-                wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab, rows, k, m, ld, sk, device, stream)
-            : launch_cb_dp<T, 128, 8, 8, 1, cb_bn8_min_blocks<T>(), false, 1>(
-                wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab, rows, k, m, ld, sk, device, stream);
-    }
     if (m <= 16) {
         const int sk = cb_dense_split_k(rows, k, m, 64, 16, nsm, k128);
         return ef

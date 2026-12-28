@@ -1230,6 +1230,14 @@ fn gemm_q_dense_bn8_parity_and_bench() {
         } else {
             err_sq
         };
+        let scoped_bn8 = matches!(r.ty, GemmQType::Q4K | GemmQType::Q5K | GemmQType::Q50);
+        if !scoped_bn8 {
+            assert_eq!(
+                max_abs, 0.0,
+                "non-scoped bn8 format {:?} k={k} n={n} m={m} changed output: max_abs={max_abs:.3e}",
+                r.ty
+            );
+        }
         let tol = 1e-4 * max_ref.max(1.0);
         assert!(
             max_abs <= tol && nmse <= 1e-9,
