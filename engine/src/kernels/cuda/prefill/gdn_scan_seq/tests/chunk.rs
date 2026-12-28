@@ -293,6 +293,78 @@ fn gdn_scan_chunk_is_deterministic() -> Result<(), EngError> {
     Ok(())
 }
 
+/// Regression test for `#365`: a non-finite `conv` row inside a sub-chunk must not leak
+/// backward into earlier rows through `gdn_scan_chunk_k`'s full-window M2 contraction
+/// (`0.0 * NaN = NaN`), both in a ragged tail (`m = 130`, row `129` NaN) and inside a full
+/// sub-chunk (`m = 64`, row `33` NaN).
+#[test]
+fn chunk_scan_nonfinite_row_does_not_leak_backward() -> Result<(), EngError> {
+    if !testkit::device_present("chunk_scan_nonfinite_row_does_not_leak_backward") {
+        return Ok(());
+    }
+    let (nk, nv) = (2usize, 4usize);
+    let form = GdnForm::QWEN36_GGUF;
+    for (label, m, bad_row) in [
+        ("ragged tail", 130usize, 129usize),
+        ("full sub-chunk", 64, 33),
+    ] {
+        let mut inp = generate_scan(
+            nk,
+            nv,
+            m,
+            ScanLayout::of(nk, nv),
+            seed_of(nk, nv, m, 0x3650 + bad_row as u64),
+        );
+        assert_constraints(&inp, &[]);
+        // Poison one value element of `bad_row` in `conv` so stage P and M1 stay finite for all
+        // earlier rows while `U[c, bad_row - t0]` becomes NaN.
+        let v_col = 2 * nk * D;
+        inp.conv[bad_row * inp.lay.conv_ld + v_col] = f32::NAN;
+
+        let shape = inp.shape(m, 0, inp.m.max(1024));
+        let need = scan_bytes(shape)?;
+        let (chunk_out, seq_out) = {
+            let scan = ScanRig::new(Rig::new()?, &inp)?;
+            run_chunk_form(&scan, &inp, (m, 0, 0), form)?;
+            let chunk_out = scan.finish()?;
+            scan.reset_state(&inp)?;
+            scan.poison_out()?;
+            scan.rig.ctx.gdn_scan_seq_cols(
+                &scan.rig.stream,
+                scan.call(shape, &need, 0)?,
+                form,
+                None,
+            )?;
+            let seq_out = scan.finish()?;
+            (chunk_out, seq_out)
+        };
+        let row_elems = nv * D;
+        let prefix = bad_row * row_elems;
+        assert!(
+            chunk_out.out[..prefix].iter().all(|v| v.is_finite()),
+            "{label}: non-finite value leaked backward into rows 0..{bad_row}"
+        );
+        assert!(
+            seq_out.out[..prefix].iter().all(|v| v.is_finite()),
+            "{label}: sequential reference produced non-finite value before row {bad_row}"
+        );
+        let max_gap = chunk_out.out[..prefix]
+            .iter()
+            .zip(&seq_out.out[..prefix])
+            .map(|(a, b)| {
+                let (x, y) = (f64::from(*a), f64::from(*b));
+                (x - y).abs() / x.abs().max(y.abs()).max(1.0)
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_gap <= 2.0 * EC_S,
+            "{label}: rows 0..{bad_row} chunk vs sequential max gap {max_gap:.3e} above 2*EC_S {:.3e}",
+            2.0 * EC_S
+        );
+    }
+    Ok(())
+}
+
 /// The chunk entry refuses what the sequential entry refuses (the checks are shared); one
 /// shape refusal and one overlap refusal stand for the matrix the sequential suite walks.
 #[test]

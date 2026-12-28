@@ -910,36 +910,58 @@ __global__ void __launch_bounds__(kLanes * kChunkWarps, 1) gdn_scan_chunk_k(Scan
         // prefix products.
         for (int i = 0; i < kC / kChunkWarps; ++i) {
             const int j = w + i * kChunkWarps;
-            const int row = min(t0 + j, a.m - 1);  // the clamp keeps the loads coalesced
-            const float *rw = a.conv + (size_t)row * a.conv_ld;
-            float qv[4], kv[4];
+            if (j < len) {
+                const int row = t0 + j;
+                const float *rw = a.conv + (size_t)row * a.conv_ld;
+                float qv[4], kv[4];
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                qv[r] = rw[kh * D + r * kLanes + lane];
-                kv[r] = rw[(a.n_k_heads + kh) * D + r * kLanes + lane];
-            }
-            float sq = 0.f, ss = 0.f;
+                for (int r = 0; r < 4; ++r) {
+                    qv[r] = rw[kh * D + r * kLanes + lane];
+                    kv[r] = rw[(a.n_k_heads + kh) * D + r * kLanes + lane];
+                }
+                float sq = 0.f, ss = 0.f;
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                sq += qv[r] * qv[r];
-                ss += kv[r] * kv[r];
-            }
-            const float qmul =
-                rsqrtf(l2_den<kAddEps>(warp_sum(sq), a.eps)) * rsqrtf((float)D);
-            const float kmul = rsqrtf(l2_den<kAddEps>(warp_sum(ss), a.eps));
+                for (int r = 0; r < 4; ++r) {
+                    sq += qv[r] * qv[r];
+                    ss += kv[r] * kv[r];
+                }
+                const float qmul =
+                    rsqrtf(l2_den<kAddEps>(warp_sum(sq), a.eps)) * rsqrtf((float)D);
+                const float kmul = rsqrtf(l2_den<kAddEps>(warp_sum(ss), a.eps));
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const int wq = swr(j, r * kLanes + lane);
-                f2s(qv[r] * qmul, &q_h[wq], &q_l[wq]);
-                const int wk = swr(j, r * kLanes + lane);
-                f2s(kv[r] * kmul, &kh_h[wk], &kh_l[wk]);
-            }
+                for (int r = 0; r < 4; ++r) {
+                    const int wq = swr(j, r * kLanes + lane);
+                    f2s(qv[r] * qmul, &q_h[wq], &q_l[wq]);
+                    const int wk = swr(j, r * kLanes + lane);
+                    f2s(kv[r] * kmul, &kh_h[wk], &kh_l[wk]);
+                }
 #pragma unroll
-            for (int cv = 0; cv < (kCols + kLanes - 1) / kLanes; ++cv) {
-                if (cv * kLanes + lane < kCols) {
-                    f2s_at(
-                        rw[2 * a.n_k_heads * D + h * D + col0 + cv * kLanes + lane], U_h, U_l,
-                        (cv * kLanes + lane) * kCHpad + j);
+                for (int cv = 0; cv < (kCols + kLanes - 1) / kLanes; ++cv) {
+                    if (cv * kLanes + lane < kCols) {
+                        f2s_at(
+                            rw[2 * a.n_k_heads * D + h * D + col0 + cv * kLanes + lane], U_h, U_l,
+                            (cv * kLanes + lane) * kCHpad + j);
+                    }
+                }
+            } else {
+                // Zero dead tail slots instead of clamping to row a.m - 1, so a bad final
+                // token never populates inactive slots of the final ragged sub-chunk.
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int wq = swr(j, r * kLanes + lane);
+                    q_h[wq] = __half(0);
+                    q_l[wq] = __half(0);
+                    const int wk = swr(j, r * kLanes + lane);
+                    kh_h[wk] = __half(0);
+                    kh_l[wk] = __half(0);
+                }
+#pragma unroll
+                for (int cv = 0; cv < (kCols + kLanes - 1) / kLanes; ++cv) {
+                    if (cv * kLanes + lane < kCols) {
+                        const int idx = (cv * kLanes + lane) * kCHpad + j;
+                        U_h[idx] = __half(0);
+                        U_l[idx] = __half(0);
+                    }
                 }
             }
         }
@@ -1085,6 +1107,7 @@ __global__ void __launch_bounds__(kLanes * kChunkWarps, 1) gdn_scan_chunk_k(Scan
         // every read is the lane's own U/seen entry or a broadcast G coefficient, so the
         // kC-step chain carries no cross-lane traffic at all.
         const int cl = w * kLanes + lane;
+        bool u_nonfinite = false;
         if (cl < kCols) {
             const int c = cl;
             for (int t = 0; t < len; ++t) {
@@ -1104,39 +1127,62 @@ __global__ void __launch_bounds__(kLanes * kChunkWarps, 1) gdn_scan_chunk_k(Scan
                     tail += G_s[t * kCpad + s] * j2(U_h, U_l, c * kCHpad + s);
                 float b = back.x + back.y + back.z + back.w + tail;
                 const float u = b_s[t] * j2(U_h, U_l, c * kCHpad + t) - b;
-                f2s_at(u, U_h, U_l, c * kCHpad + t);
+                const int idx = c * kCHpad + t;
+                f2s_at(u, U_h, U_l, idx);
+                if (!isfinite(u) || !isfinite(__half2float(U_h[idx])) ||
+                    !isfinite(__half2float(U_l[idx]))) {
+                    u_nonfinite = true;
+                }
             }
         }
-        __syncthreads();  // the solved U rows are visible to M2 and the update
+        // Any non-finite active U entry disables the full-window tensor-core intra pass
+        // below, because IEEE 754 `0.0 * NaN = NaN` leaks across the zeroed upper triangle.
+        const bool any_u_nonfinite = __syncthreads_or(u_nonfinite);
         // M2, the outputs. sm_80+: both terms on the tensor cores in one warp tile — the
         // inter pass B_t·q̂ᵀS (M1's shape, Q̂ in the A slot) and the intra pass A·U over the
-        // full kC window (A's zeroed upper swallows the masked tail) — fused into one
-        // scatter, one global write per element. sm_72 keeps the joined SIMT walk.
+        // full kC window (A's zeroed upper swallows finite U entries in the tail; when any
+        // active U is non-finite, fall back to the strictly causal SIMT loop s <= t) —
+        // fused into one scatter, one global write per element. sm_72 keeps the joined SIMT walk.
 #if __CUDA_ARCH__ >= 800
         {
             const int t0w = 16 * (w >> 3), c0w = 8 * (w & 7);
+            const int r0 = lane >> 2, cc = 2 * (lane & 3);
             float di[4] = {0.f, 0.f, 0.f, 0.f}, da[4] = {0.f, 0.f, 0.f, 0.f};
-            for (int r0 = 0; r0 < D; r0 += 16) {
+            for (int r0k = 0; r0k < D; r0k += 16) {
                 unsigned aH[4], aL[4], bH[2], bL[2];
-                ldm_as<kHpad>(q_h, t0w, r0, aH);
-                ldm_as<kHpad>(q_l, t0w, r0, aL);
-                ldm_bs<kHpad>(S_h, c0w, r0, bH);
-                ldm_bs<kHpad>(S_l, c0w, r0, bL);
+                ldm_as<kHpad>(q_h, t0w, r0k, aH);
+                ldm_as<kHpad>(q_l, t0w, r0k, aL);
+                ldm_bs<kHpad>(S_h, c0w, r0k, bH);
+                ldm_bs<kHpad>(S_l, c0w, r0k, bL);
                 mma_16816(di, aH, bH[0], bH[1]);
                 mma_16816(di, aH, bL[0], bL[1]);
                 mma_16816(di, aL, bH[0], bH[1]);
             }
-            for (int s0 = 0; s0 < kC; s0 += 16) {
-                unsigned aH[4], aL[4], bH[2], bL[2];
-                ldm_a<kCHpad>(A_h, t0w, s0, aH);
-                ldm_a<kCHpad>(A_l, t0w, s0, aL);
-                ldm_b<kCHpad>(U_h, c0w, s0, bH);
-                ldm_b<kCHpad>(U_l, c0w, s0, bL);
-                mma_16816(da, aH, bH[0], bH[1]);
-                mma_16816(da, aH, bL[0], bL[1]);
-                mma_16816(da, aL, bH[0], bH[1]);
+            if (!any_u_nonfinite) {
+                for (int s0 = 0; s0 < kC; s0 += 16) {
+                    unsigned aH[4], aL[4], bH[2], bL[2];
+                    ldm_a<kCHpad>(A_h, t0w, s0, aH);
+                    ldm_a<kCHpad>(A_l, t0w, s0, aL);
+                    ldm_b<kCHpad>(U_h, c0w, s0, bH);
+                    ldm_b<kCHpad>(U_l, c0w, s0, bL);
+                    mma_16816(da, aH, bH[0], bH[1]);
+                    mma_16816(da, aH, bL[0], bL[1]);
+                    mma_16816(da, aL, bH[0], bH[1]);
+                }
+            } else {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int t = t0w + r0 + 8 * (e >> 1);
+                    const int c = c0w + cc + (e & 1);
+                    if (t < len) {
+                        float acc = 0.f;
+                        for (int s = 0; s <= t; ++s) {
+                            acc += j2(A_h, A_l, t * kCHpad + s) * j2(U_h, U_l, c * kCHpad + s);
+                        }
+                        da[e] = acc;
+                    }
+                }
             }
-            const int r0 = lane >> 2, cc = 2 * (lane & 3);
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int t = t0w + r0 + 8 * (e >> 1);
@@ -1147,6 +1193,7 @@ __global__ void __launch_bounds__(kLanes * kChunkWarps, 1) gdn_scan_chunk_k(Scan
             }
         }
 #else
+        (void)any_u_nonfinite;
         {
             const int c = tid % kCols, tg = tid / kCols;
             const int tgs = kLanes * kChunkWarps / kCols;
