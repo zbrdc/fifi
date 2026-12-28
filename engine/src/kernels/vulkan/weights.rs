@@ -134,10 +134,20 @@ pub struct VulkanWeights {
     raw: HashMap<String, (usize, u64, u64)>,
 }
 
-/// Aligns `offset` up to `WEIGHT_ALIGN`, failing on overflow.
-fn align_up(offset: u64) -> Result<u64, EngError> {
+/// Returns the required slab offset alignment for a device reporting `min_offset_align`.
+pub fn effective_weight_align(min_offset_align: u64) -> u64 {
+    WEIGHT_ALIGN.max(min_offset_align.max(1))
+}
+
+/// Aligns `offset` up to `align`, failing on zero alignment or overflow.
+fn align_up(offset: u64, align: u64) -> Result<u64, EngError> {
+    if align == 0 {
+        return Err(EngError::BadRequest(
+            "slab alignment must be above zero".to_owned(),
+        ));
+    }
     offset
-        .checked_next_multiple_of(WEIGHT_ALIGN)
+        .checked_next_multiple_of(align)
         .ok_or_else(|| EngError::BadRequest("slab offset alignment overflow".to_owned()))
 }
 
@@ -151,9 +161,29 @@ pub type SlabPlan = (Vec<(usize, u64)>, Vec<u64>);
 ///
 /// Returns [`EngError::BadRequest`] for a zero `slab_limit` or a tensor larger than `slab_limit`.
 pub fn plan_weight_slabs(sizes: &[(&str, u64)], slab_limit: u64) -> Result<SlabPlan, EngError> {
+    plan_weight_slabs_aligned(sizes, slab_limit, WEIGHT_ALIGN)
+}
+
+/// Computes `(placements, slab_sizes)` packing each tensor at `align` inside slabs no larger than
+/// `slab_limit`.
+///
+/// # Errors
+///
+/// Returns [`EngError::BadRequest`] for a zero `slab_limit`, zero `align`, or a tensor larger
+/// than `slab_limit`.
+pub fn plan_weight_slabs_aligned(
+    sizes: &[(&str, u64)],
+    slab_limit: u64,
+    align: u64,
+) -> Result<SlabPlan, EngError> {
     if slab_limit == 0 {
         return Err(EngError::BadRequest(
             "slab limit must be above zero".to_owned(),
+        ));
+    }
+    if align == 0 {
+        return Err(EngError::BadRequest(
+            "slab alignment must be above zero".to_owned(),
         ));
     }
     let mut placements = Vec::with_capacity(sizes.len());
@@ -170,7 +200,7 @@ pub fn plan_weight_slabs(sizes: &[(&str, u64)], slab_limit: u64) -> Result<SlabP
         }
         let place_new = match slabs.last_mut() {
             Some(used) => {
-                let start = align_up(*used)?;
+                let start = align_up(*used, align)?;
                 match start.checked_add(alloc_size) {
                     Some(end) if end <= slab_limit => {
                         *used = end;
@@ -313,11 +343,10 @@ impl VulkanWeights {
             }
             sizes.push((name, expected));
         }
-        let slab_limit = context
-            .capabilities()
-            .max_storage_buffer_range
-            .min(MAX_SLAB_BYTES);
-        let (placements, slab_sizes) = plan_weight_slabs(&sizes, slab_limit)?;
+        let caps = context.capabilities();
+        let slab_limit = caps.max_storage_buffer_range.min(MAX_SLAB_BYTES);
+        let align = effective_weight_align(caps.min_storage_buffer_offset_alignment);
+        let (placements, slab_sizes) = plan_weight_slabs_aligned(&sizes, slab_limit, align)?;
         let slabs = allocate_slabs(context, &slab_sizes)?;
         if slabs.is_empty() {
             return Ok(Self::empty());
@@ -447,11 +476,10 @@ impl VulkanWeights {
                 Entry::Raw(name) | Entry::Native(name, _, _, _) => (*name, byte_len),
             })
             .collect();
-        let slab_limit = context
-            .capabilities()
-            .max_storage_buffer_range
-            .min(MAX_SLAB_BYTES);
-        let (placements, slab_sizes) = plan_weight_slabs(&sizes, slab_limit)?;
+        let caps = context.capabilities();
+        let slab_limit = caps.max_storage_buffer_range.min(MAX_SLAB_BYTES);
+        let align = effective_weight_align(caps.min_storage_buffer_offset_alignment);
+        let (placements, slab_sizes) = plan_weight_slabs_aligned(&sizes, slab_limit, align)?;
         let slabs = allocate_slabs(context, &slab_sizes)?;
         if slabs.is_empty() {
             return Ok(Self::empty());
@@ -513,4 +541,33 @@ fn allocate_slabs(
         slabs.push(VulkanBuffer::device_local(context, size)?);
     }
     Ok(slabs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_weight_align_and_custom_slab_alignment() {
+        assert_eq!(effective_weight_align(0), WEIGHT_ALIGN);
+        assert_eq!(effective_weight_align(64), WEIGHT_ALIGN);
+        assert_eq!(effective_weight_align(256), 256);
+        assert_eq!(effective_weight_align(512), 512);
+        assert_eq!(effective_weight_align(1024), 1024);
+
+        let (places, slabs) =
+            plan_weight_slabs_aligned(&[("a", 100), ("b", 200)], 2048, 512).expect("512 align");
+        assert_eq!(places, vec![(0, 0), (0, 512)]);
+        assert_eq!(slabs, vec![712]);
+
+        let (places_1k, slabs_1k) =
+            plan_weight_slabs_aligned(&[("a", 100), ("b", 200)], 2048, 1024).expect("1024 align");
+        assert_eq!(places_1k, vec![(0, 0), (0, 1024)]);
+        assert_eq!(slabs_1k, vec![1224]);
+
+        assert!(matches!(
+            plan_weight_slabs_aligned(&[("a", 100)], 2048, 0),
+            Err(EngError::BadRequest(_))
+        ));
+    }
 }
