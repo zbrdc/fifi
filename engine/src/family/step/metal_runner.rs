@@ -719,6 +719,8 @@ pub(crate) struct MetalStepRunner {
     cache_rows: usize,
     family: &'static str,
     kv_format: KvFormat,
+    state_layout: StepStateLayout,
+    derived_ring_rows: Option<usize>,
     snapshot_shape: SnapshotShape,
     position_encoding: PositionEncoding,
     weights_hex: String,
@@ -1209,6 +1211,8 @@ impl MetalStepRunner {
             cache_rows,
             family: model.family,
             kv_format,
+            state_layout,
+            derived_ring_rows,
             snapshot_shape,
             position_encoding,
             weights_hex,
@@ -1623,6 +1627,8 @@ impl MetalStepRunner {
             cache_rows,
             family: spec.family,
             kv_format,
+            state_layout,
+            derived_ring_rows,
             snapshot_shape,
             position_encoding: spec.position_encoding,
             weights_hex,
@@ -2189,6 +2195,8 @@ impl MetalStepRunner {
             cache_rows,
             family: "mellum",
             kv_format,
+            state_layout,
+            derived_ring_rows,
             snapshot_shape,
             position_encoding,
             weights_hex,
@@ -2241,6 +2249,135 @@ impl MetalStepRunner {
 
     pub(crate) fn weights_hex(&self) -> &str {
         &self.weights_hex
+    }
+
+    pub(crate) fn is_derived_enabled(&self) -> bool {
+        self.derived_ring_rows.is_some()
+            || self.state.is_derived_ring()
+            || self.derived.is_enabled()
+    }
+
+    pub(crate) fn layout_for_cells(&self, cells: usize) -> Result<StepStateLayout, EngError> {
+        let mut builder = StepStateLayout::builder(cells);
+        if let Some(pe) = self.state_layout.position_encoding() {
+            builder = builder.position_encoding(pe.clone());
+        }
+        let rec = self.state_layout.recurrent();
+        if rec.slots > 0 {
+            builder = builder.recurrent_with_kind(
+                rec.kind,
+                rec.slots,
+                rec.ring_floats,
+                rec.record_floats,
+            );
+        }
+        let supported_fmt = |f: KvFormat| f == KvFormat::F16 || f == KV_INT8_G32;
+        for (slot, visit) in self.state_layout.attention().iter().enumerate() {
+            let Some(vf) = visit.v_format else {
+                return Err(EngError::BadRequest(format!(
+                    "{}: pooled Metal state requires K+V attention planes",
+                    self.family
+                )));
+            };
+            if visit.indexer.is_some()
+                || visit.transform != KvTransformMeta::NONE
+                || !supported_fmt(visit.k_format)
+                || !supported_fmt(vf)
+            {
+                return Err(EngError::BadRequest(format!(
+                    "{}: pooled Metal state visit {slot} uses unsupported format, transform, or indexer",
+                    self.family
+                )));
+            }
+            builder = builder.push_attention(AttentionSpec::asymmetric(
+                visit.k_format,
+                vf,
+                visit.row_shape,
+                visit.sliding,
+            ));
+        }
+        builder.finalize()
+    }
+
+    pub(crate) fn part_bytes_at(&self, cells: usize) -> u64 {
+        let Ok(layout) = self.layout_for_cells(cells) else {
+            return 0;
+        };
+        let kv = metal_kv_admit_bytes(&layout, self.derived_ring_rows) as u64;
+        kv.saturating_add(layout.recurrent_exact_bytes() as u64)
+    }
+
+    pub(crate) fn allocate_state_for_cells(
+        &self,
+        cells: usize,
+    ) -> Result<State<MetalBuffer>, EngError> {
+        if self.is_derived_enabled() {
+            return Err(EngError::BadRequest(format!(
+                "{}: pooled Metal sessions do not yet support FIFI_KVQ_DERIVED_STATE=1",
+                self.family
+            )));
+        }
+        let layout = self.layout_for_cells(cells)?;
+        let add_bytes = layout
+            .kv_slab_bytes()
+            .saturating_add(layout.recurrent_exact_bytes());
+        super::metal_serve::check_metal_working_set_admission(
+            self.family,
+            self.ctx.live_bytes(),
+            add_bytes,
+            0,
+            cells,
+            self.ctx.recommended_max_working_set_size()?,
+        )?;
+        let alloc = Zeroed(OnMetal(&self.ctx));
+        open_metal_state(&alloc, &layout, None, self.family)
+    }
+
+    pub(crate) fn grow_state_for_cells(
+        &mut self,
+        state: &State<MetalBuffer>,
+        cells: usize,
+        fed: usize,
+    ) -> Result<State<MetalBuffer>, EngError> {
+        if self.is_derived_enabled() {
+            return Err(EngError::BadRequest(format!(
+                "{}: pooled Metal sessions do not yet support FIFI_KVQ_DERIVED_STATE=1",
+                self.family
+            )));
+        }
+        let layout = self.layout_for_cells(cells)?;
+        let new_bytes = layout
+            .kv_slab_bytes()
+            .saturating_add(layout.recurrent_exact_bytes());
+        super::metal_serve::check_metal_working_set_admission(
+            self.family,
+            self.ctx.live_bytes(),
+            new_bytes,
+            0,
+            cells,
+            self.ctx.recommended_max_working_set_size()?,
+        )?;
+        state.grow_metal(&self.ctx, &mut self.frame, &layout, fed)
+    }
+
+    pub(crate) fn sync_for_reclaim(&self) -> Result<(), EngError> {
+        self.frame.drain().map(|_| ())
+    }
+
+    pub(crate) fn swap_state(
+        &mut self,
+        other_state: &mut State<MetalBuffer>,
+        other_restore: &mut Option<RowStreamingReassembler>,
+    ) -> Result<(), EngError> {
+        self.frame.drain()?;
+        self.attn_status.write(0, &0u32.to_le_bytes())?;
+        if let Some((_, scratch)) = &self.moe {
+            scratch.status.write(0, &0u32.to_le_bytes())?;
+        }
+        std::mem::swap(&mut self.state, other_state);
+        std::mem::swap(&mut self.streaming_restore, other_restore);
+        self.cache_rows = self.state.rows();
+        Ok(())
     }
 
     /// Reads `row_count` logical KV rows starting at `first_pos` from `buf` in logical order,
@@ -3537,6 +3674,33 @@ impl MetalTokenStepper {
         }
     }
 
+    pub(crate) fn runner(&self) -> &MetalStepRunner {
+        &self.runner
+    }
+
+    pub(crate) fn runner_mut(&mut self) -> &mut MetalStepRunner {
+        &mut self.runner
+    }
+
+    pub(crate) fn swap_part_state(
+        &mut self,
+        state: &mut State<MetalBuffer>,
+        restore: &mut Option<RowStreamingReassembler>,
+        fed: &mut usize,
+        generation: &mut u64,
+        failed: &mut bool,
+    ) -> Result<(), EngError> {
+        if let Err(err) = self.runner.swap_state(state, restore) {
+            self.failed = true;
+            *failed = true;
+            return Err(err);
+        }
+        std::mem::swap(&mut self.fed, fed);
+        std::mem::swap(&mut self.generation, generation);
+        std::mem::swap(&mut self.failed, failed);
+        Ok(())
+    }
+
     fn begin(&mut self) {
         if self.fed == 0 {
             self.generation += 1;
@@ -3971,7 +4135,7 @@ mod host_kv_format_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::kernels::metal::MetalQuantType;
     use half::f16;
@@ -5712,7 +5876,7 @@ mod tests {
         write_synthetic_muse_gguf_with_ctx(path, 64);
     }
 
-    fn write_synthetic_muse_gguf_with_ctx(path: &Path, ctx_len: u32) {
+    pub(crate) fn write_synthetic_muse_gguf_with_ctx(path: &Path, ctx_len: u32) {
         let hidden = 128usize;
         let ffn = 19_968usize;
         let vocab = 32usize;

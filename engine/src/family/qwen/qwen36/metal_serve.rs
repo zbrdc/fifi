@@ -234,6 +234,7 @@ pub(crate) fn start_qwen36_entry(
             gguf_path,
             context_limit,
             max_chunk,
+            max_seqs: options.and_then(|o| o.max_seqs).unwrap_or(1),
             chunk_source,
             bundle: &bundle,
             kv_cache,

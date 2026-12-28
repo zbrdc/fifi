@@ -330,6 +330,7 @@ pub(crate) struct MetalLaunchSpec<'a> {
     pub(crate) gguf_path: PathBuf,
     pub(crate) context_limit: u32,
     pub(crate) max_chunk: usize,
+    pub(crate) max_seqs: usize,
     pub(crate) chunk_source: &'static str,
     pub(crate) bundle: &'a crate::tokenizer::TokenizerBundle,
     pub(crate) kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
@@ -352,9 +353,13 @@ where
         + Send
         + 'static,
 {
-    use crate::family::engine_announce::spawn_planned_engine;
+    use crate::family::engine_announce::spawn_planned_either;
     use crate::family::executor::ExecutorOps;
     use crate::family::session::DecodeSession;
+    use crate::family::step::metal_pooled::{
+        METAL_POOLED_SESSIONS_ENV, MetalPartHost, open_metal_pooled_sessions,
+        parse_metal_pooled_sessions, resolve_metal_pooled_max_seqs,
+    };
 
     let MetalLaunchSpec {
         label,
@@ -365,6 +370,7 @@ where
         gguf_path,
         context_limit,
         max_chunk,
+        max_seqs,
         chunk_source,
         bundle,
         kv_cache,
@@ -373,19 +379,22 @@ where
         default_on,
         ready_note,
     } = spec;
+    let pooled_env = std::env::var(METAL_POOLED_SESSIONS_ENV).ok();
+    let pooled_opt_in = parse_metal_pooled_sessions(pooled_env.as_deref())?;
+    let pooled_max_seqs = resolve_metal_pooled_max_seqs(pooled_opt_in, max_seqs);
     let text_identity = *bundle.identity();
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".to_owned()))?;
     let cache_rows = (context_limit as usize).saturating_add(1);
-    spawn_planned_engine(max_chunk, ready_note, label, move |stages, announce| {
+    spawn_planned_either(max_chunk, ready_note, label, move |stages, announce| {
         stages.begin(open_stage);
         let t0 = std::time::Instant::now();
         let runner = open_runner(&gguf_path, cache_rows, max_chunk)?;
         stages.begin("warming Metal pipelines");
         let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
             runner,
-            eos,
+            eos.clone(),
             sampler_vocab,
             context_limit,
             max_chunk,
@@ -405,13 +414,32 @@ where
             Some(label) => label,
             None => "f16".to_owned(),
         };
+        if let Some(pooled_max_seqs) = pooled_max_seqs {
+            let ledger = exec.resource_ledger_arc().ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "{label}: pooled Metal executor requires an authoritative ResourceLedger"
+                ))
+            })?;
+            let host = MetalPartHost::new(exec, eos, sampler_vocab, cache_rows, ledger);
+            let (pooled, seed) = open_metal_pooled_sessions(host, pooled_max_seqs, true)?;
+            eprintln!(
+                "{label}: loaded {} in {load_s:.2}s ({selection_note}, kv={kv_tag}, pooled_max_seqs={pooled_max_seqs}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+                gguf_path.display(),
+                live_bytes as f64 / (1024.0 * 1024.0),
+            );
+            announce(context_limit);
+            return Ok(crate::sched::worker::BuiltExecutor::Second(pooled, seed));
+        }
         eprintln!(
             "{label}: loaded {} in {load_s:.2}s ({selection_note}, kv={kv_tag}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
             gguf_path.display(),
             live_bytes as f64 / (1024.0 * 1024.0),
         );
         announce(context_limit);
-        Ok((exec, DecodeSession::default()))
+        Ok(crate::sched::worker::BuiltExecutor::First(
+            exec,
+            DecodeSession::default(),
+        ))
     })
 }
 

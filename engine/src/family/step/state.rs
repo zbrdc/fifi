@@ -915,9 +915,164 @@ impl<B> State<B> {
     }
 }
 
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+impl State<crate::kernels::metal::DeviceBuffer> {
+    /// Reallocates carried state on Metal unified memory to `layout`. Keeps recurrent slots, full
+    /// sliding-window rings, and the first `fed` rows of each linear attention key and value plane
+    /// (`F16` or `Int8G32` row-major, with no transform or indexer). Leaves slack above `fed`
+    /// zeroed. Keeps the lifecycle epoch and advances the backing generation.
+    pub(crate) fn grow_metal(
+        &self,
+        ctx: &crate::kernels::metal::MetalContext,
+        frame: &mut crate::kernels::metal::MetalFrame,
+        layout: &StepStateLayout,
+        fed: usize,
+    ) -> Result<Self, EngError> {
+        let old_rows = self.rows;
+        let new_rows = layout.rows();
+        if fed > old_rows || fed > new_rows {
+            return Err(EngError::BadRequest(format!(
+                "metal step state grow: fed {fed} exceeds old {old_rows} or new {new_rows} rows"
+            )));
+        }
+        if self.derived_ring {
+            return Err(EngError::BadRequest(
+                "metal step state grow: derived_ring KV backing is unsupported".to_owned(),
+            ));
+        }
+        let target_visits = layout.attention();
+        if self.visit_meta.len() != target_visits.len() {
+            return Err(EngError::BadRequest(
+                "metal step state grow: target layout does not match source state structure"
+                    .to_owned(),
+            ));
+        }
+        let supported_fmt = |f: KvFormat| f == KvFormat::F16 || f == super::layout::KV_INT8_G32;
+        for (slot, (src_spec, dst_spec)) in self.visit_meta.iter().zip(target_visits).enumerate() {
+            if src_spec.row_shape != dst_spec.row_shape
+                || src_spec.k_format != dst_spec.k_format
+                || src_spec.v_format != dst_spec.v_format
+                || src_spec.sliding != dst_spec.sliding
+                || src_spec.indexer.is_some()
+                || dst_spec.indexer.is_some()
+                || src_spec.transform != KvTransformMeta::NONE
+                || dst_spec.transform != KvTransformMeta::NONE
+                || !supported_fmt(src_spec.k_format)
+                || src_spec.v_format.is_some_and(|vf| !supported_fmt(vf))
+            {
+                return Err(EngError::BadRequest(format!(
+                    "metal step state grow: attention visit {slot} geometry mismatch or unsupported format"
+                )));
+            }
+            if src_spec.sliding.is_none()
+                && (fed > src_spec.physical_rows || fed > dst_spec.physical_rows)
+            {
+                return Err(EngError::BadRequest(format!(
+                    "metal step state grow: visit {slot} fed {fed} exceeds physical rows ({} -> {})",
+                    src_spec.physical_rows, dst_spec.physical_rows
+                )));
+            }
+        }
+        let grown = Self::from_layout(
+            &super::scratch::Zeroed(super::scratch::OnMetal(ctx)),
+            layout,
+        )?;
+        if self.ring.as_ref().map(|b| b.bytes()) != grown.ring.as_ref().map(|b| b.bytes())
+            || self.record.as_ref().map(|b| b.bytes()) != grown.record.as_ref().map(|b| b.bytes())
+            || self.raw_rings.as_ref().map(|b| b.bytes())
+                != grown.raw_rings.as_ref().map(|b| b.bytes())
+            || self.visit_meta.len() != grown.visit_meta.len()
+        {
+            return Err(EngError::BadRequest(
+                "metal step state grow: target layout does not match source state structure"
+                    .to_owned(),
+            ));
+        }
+        let mut f = frame.borrow_mut();
+        let copy_all = |f: &mut crate::kernels::metal::Frame,
+                        src: &crate::kernels::metal::DeviceBuffer,
+                        dst: &crate::kernels::metal::DeviceBuffer|
+         -> Result<(), EngError> {
+            let len = src.bytes();
+            if dst.bytes() != len {
+                return Err(EngError::BadRequest(
+                    "metal step state grow: fixed allocation byte mismatch".to_owned(),
+                ));
+            }
+            if len == 0 {
+                return Ok(());
+            }
+            f.copy(&src.range(0, len)?, &dst.range(0, len)?)
+        };
+        if let (Some(src), Some(dst)) = (&self.ring, &grown.ring) {
+            copy_all(&mut f, src, dst)?;
+        }
+        if let (Some(src), Some(dst)) = (&self.record, &grown.record) {
+            copy_all(&mut f, src, dst)?;
+        }
+        grown
+            .epoch
+            .store(self.epoch(), std::sync::atomic::Ordering::Relaxed);
+        grown.last_transition.store(
+            self.last_transition
+                .load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        grown.backing.store(
+            self.backing_generation(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        grown.rebacked();
+        if fed > 0 {
+            if let (Some(src), Some(dst)) = (&self.raw_rings, &grown.raw_rings) {
+                copy_all(&mut f, src, dst)?;
+            }
+            for (slot, src_spec) in self.visit_meta.iter().enumerate() {
+                if src_spec.sliding.is_some() {
+                    copy_all(&mut f, &self.keys[slot], &grown.keys[slot])?;
+                    if let (Some(sv), Some(dv)) = (&self.values[slot], &grown.values[slot]) {
+                        copy_all(&mut f, sv, dv)?;
+                    }
+                    continue;
+                }
+                let k_row_bytes =
+                    usize::try_from(src_spec.k_format.plane_position_bytes(src_spec.row_shape)?)
+                        .map_err(|_| {
+                            EngError::MemoryPlan("metal grow k_row_bytes overflow".into())
+                        })?;
+                let k_len = fed
+                    .checked_mul(k_row_bytes)
+                    .ok_or_else(|| EngError::MemoryPlan("metal grow k_len overflow".into()))?;
+                if k_len > 0 {
+                    f.copy(
+                        &self.keys[slot].range(0, k_len)?,
+                        &grown.keys[slot].range(0, k_len)?,
+                    )?;
+                }
+                if let (Some(sv), Some(dv), Some(vf)) =
+                    (&self.values[slot], &grown.values[slot], src_spec.v_format)
+                {
+                    let v_row_bytes = usize::try_from(vf.plane_position_bytes(src_spec.row_shape)?)
+                        .map_err(|_| {
+                            EngError::MemoryPlan("metal grow v_row_bytes overflow".into())
+                        })?;
+                    let v_len = fed
+                        .checked_mul(v_row_bytes)
+                        .ok_or_else(|| EngError::MemoryPlan("metal grow v_len overflow".into()))?;
+                    if v_len > 0 {
+                        f.copy(&sv.range(0, v_len)?, &dv.range(0, v_len)?)?;
+                    }
+                }
+            }
+        }
+        f.drain()?;
+        Ok(grown)
+    }
+}
+
 impl State<DefaultBuffer> {
     /// Replaces the K/V plane buffers, physical row capacity, and scale offsets for attention
-    /// slot `slot`, verifying that the replacement buffers match the visit's declared KV formats.
+    /// slot `slot`. Requires replacement buffers to match the visit's declared KV formats.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn replace_attend_cache(
         &mut self,
@@ -7122,5 +7277,122 @@ mod tests {
                 .backed_bytes,
             0
         );
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn metal_grow_preserves_recurrent_sliding_and_linear_planes() {
+        use crate::family::kv_format::{KvFormat, KvRowShape};
+        use crate::family::step::layout::{
+            AttentionSpec, KV_INT8_G32, RecurrentKind, SlidingWindow, StepStateLayout,
+        };
+        use crate::family::step::scratch::{OnMetal, Zeroed};
+        use crate::kernels::metal::{MetalContext, MetalFrame};
+
+        let ctx = MetalContext::new().expect("MetalContext");
+        let mut frame = MetalFrame::new(ctx.frame());
+        let row_shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 64,
+        };
+        let sliding = SlidingWindow::new(8, 2, 10).expect("sliding");
+        let make_layout = |rows: usize, linear_fmt: KvFormat| {
+            StepStateLayout::builder(rows)
+                .recurrent_with_kind(RecurrentKind::DeltaNet, 2, 16, 32)
+                .push_attention(AttentionSpec::asymmetric(
+                    KvFormat::F16,
+                    KvFormat::F16,
+                    row_shape,
+                    Some(sliding),
+                ))
+                .push_attention(AttentionSpec::asymmetric(
+                    linear_fmt, linear_fmt, row_shape, None,
+                ))
+                .finalize()
+                .expect("layout")
+        };
+        let old_layout = make_layout(16, KV_INT8_G32);
+        let new_layout = make_layout(32, KV_INT8_G32);
+        let bad_layout = make_layout(32, KvFormat::F16);
+        let fed = 6usize;
+
+        let src = State::from_layout(&Zeroed(OnMetal(&ctx)), &old_layout).expect("src state");
+        let fill = |buf: &crate::kernels::metal::DeviceBuffer, seed: u8| {
+            let bytes: Vec<u8> = (0..buf.bytes())
+                .map(|i| seed.wrapping_add((i * 13 + 7) as u8))
+                .collect();
+            buf.write(0, &bytes).expect("write seed");
+            bytes
+        };
+        let ring_src = fill(src.ring.as_ref().expect("ring"), 11);
+        let record_src = fill(src.record.as_ref().expect("record"), 23);
+        let swa_k_src = fill(&src.keys[0], 37);
+        let swa_v_src = fill(src.values[0].as_ref().expect("swa v"), 41);
+        let lin_k_src = fill(&src.keys[1], 53);
+        let lin_v_src = fill(src.values[1].as_ref().expect("lin v"), 67);
+
+        let epoch_before = src.epoch();
+        let backing_before = src.backing_generation();
+        assert!(
+            src.grow_metal(&ctx, &mut frame, &bad_layout, fed).is_err(),
+            "mismatched format must fail before returning grown state"
+        );
+        let grown = src
+            .grow_metal(&ctx, &mut frame, &new_layout, fed)
+            .expect("grow_metal");
+
+        assert_eq!(grown.rows(), 32);
+        assert_eq!(grown.epoch(), epoch_before);
+        assert_eq!(grown.backing_generation(), backing_before + 1);
+        assert_eq!(
+            grown
+                .ring
+                .as_ref()
+                .expect("grown ring")
+                .read(0, ring_src.len())
+                .expect("read ring"),
+            ring_src
+        );
+        assert_eq!(
+            grown
+                .record
+                .as_ref()
+                .expect("grown record")
+                .read(0, record_src.len())
+                .expect("read record"),
+            record_src
+        );
+        assert_eq!(
+            grown.keys[0].read(0, swa_k_src.len()).expect("read swa k"),
+            swa_k_src
+        );
+        assert_eq!(
+            grown.values[0]
+                .as_ref()
+                .expect("grown swa v")
+                .read(0, swa_v_src.len())
+                .expect("read swa v"),
+            swa_v_src
+        );
+
+        let row_bytes = usize::try_from(
+            KV_INT8_G32
+                .plane_position_bytes(row_shape)
+                .expect("row bytes"),
+        )
+        .expect("usize");
+        let keep = fed * row_bytes;
+        let grown_k = grown.keys[1]
+            .read(0, grown.keys[1].bytes())
+            .expect("read grown lin k");
+        let grown_v = grown.values[1]
+            .as_ref()
+            .expect("grown lin v")
+            .read(0, grown.values[1].as_ref().expect("grown lin v").bytes())
+            .expect("read grown lin v");
+        assert_eq!(&grown_k[..keep], &lin_k_src[..keep]);
+        assert_eq!(&grown_v[..keep], &lin_v_src[..keep]);
+        assert!(grown_k[keep..].iter().all(|&b| b == 0));
+        assert!(grown_v[keep..].iter().all(|&b| b == 0));
     }
 }

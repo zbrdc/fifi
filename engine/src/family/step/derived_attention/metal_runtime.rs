@@ -1523,6 +1523,11 @@ impl MetalStepDerived {
         }
     }
 
+    /// Returns whether the shared Metal derived runtime is active.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.rt.is_some()
+    }
+
     /// Opens the shared Metal derived runtime when `FIFI_KVQ_DERIVED_STATE=1` and at least one
     /// non-sliding linear attention slot satisfies `eligible_geometry`.
     #[allow(clippy::too_many_arguments)]

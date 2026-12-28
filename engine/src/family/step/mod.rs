@@ -225,6 +225,12 @@ pub(crate) mod metal_ane;
     reason = "shared hybrid GDP/DSA/latent-MoE Metal runner used by nemochonk::metal_serve"
 )]
 pub(crate) mod metal_hybrid_step;
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[allow(
+    dead_code,
+    reason = "shared Metal PooledSessions adapter staged behind opt-in FIFI_METAL_POOLED_SESSIONS"
+)]
+pub(crate) mod metal_pooled;
 pub(crate) mod metal_profile;
 #[cfg(all(
     test,

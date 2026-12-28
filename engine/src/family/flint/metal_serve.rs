@@ -132,6 +132,7 @@ pub(crate) fn start_flint_entry(
             gguf_path,
             context_limit,
             max_chunk,
+            max_seqs: 1,
             chunk_source,
             bundle: &bundle,
             kv_cache,
