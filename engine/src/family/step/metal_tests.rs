@@ -2591,3 +2591,611 @@ fn metal_step_hybrid_deltanet_rotary_quantized_moe_decode_and_prefill_match_cpu(
         );
     }
 }
+
+struct LatentMixedMetalModel {
+    ctx: MetalContext,
+    frame: MetalFrame,
+    weights: MetalWeights,
+    layers: Vec<Layer>,
+    core: Core<MetalBuffer>,
+    state: State<MetalBuffer>,
+    delta_dims: delta::Dims,
+    latent_dims: attend::latent::Dims,
+    hidden: usize,
+    ff: usize,
+    eps: f32,
+    cells: usize,
+    // Mixed site scratch
+    hc_input: MetalBuffer,
+    hc_post: MetalBuffer,
+    hc_comb: MetalBuffer,
+    // Channel delta scratch
+    ch_low: MetalBuffer,
+    ch_decay_in: MetalBuffer,
+    ch_decay: MetalBuffer,
+    ch_gate_in: MetalBuffer,
+    ch_beta: MetalBuffer,
+    ch_delta: MetalBuffer,
+    ch_strengths: MetalBuffer,
+    // Latent attention scratch
+    la_q_low: MetalBuffer,
+    la_q_low_q8: MetalBuffer,
+    la_q: MetalBuffer,
+    la_kv: MetalBuffer,
+    la_absorbed: MetalBuffer,
+    la_part: MetalBuffer,
+    la_mixed: MetalBuffer,
+    la_attended: MetalBuffer,
+    la_gate: MetalBuffer,
+    la_gated: MetalBuffer,
+    la_gated_q8: MetalBuffer,
+    wk_b: MetalBuffer,
+    wv_b: MetalBuffer,
+    // Dense FFN (SiTU) scratch
+    ffn_gate: MetalBuffer,
+    ffn_up: MetalBuffer,
+    ffn_act: MetalBuffer,
+    ffn_act_q8: MetalBuffer,
+}
+
+impl Model<Metal> for LatentMixedMetalModel {
+    fn family(&self) -> &'static str {
+        "metal-latent-mixed-test"
+    }
+
+    fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    fn io(&self, exact: bool) -> StepIo<'_, Metal> {
+        StepIo {
+            family: self.family(),
+            ctx: &self.ctx,
+            stream: &self.frame,
+            weights: &self.weights,
+            derived: None,
+            product_q8: &self.core.product_q8,
+            fixup: &self.core.fixup,
+            exact,
+        }
+    }
+
+    fn core(&self) -> &Core<MetalBuffer> {
+        &self.core
+    }
+
+    fn state(&self) -> &State<MetalBuffer> {
+        &self.state
+    }
+
+    fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    fn eps(&self) -> f32 {
+        self.eps
+    }
+
+    fn delta(&self) -> Result<(delta::Dims, Option<delta::ChannelRows<'_, Metal>>), EngError> {
+        Ok((
+            self.delta_dims,
+            Some(delta::ChannelRows {
+                low: &self.ch_low,
+                decay_in: &self.ch_decay_in,
+                decay: &self.ch_decay,
+                gate_in: &self.ch_gate_in,
+                beta: &self.ch_beta,
+                delta: &self.ch_delta,
+                strengths: &self.ch_strengths,
+            }),
+        ))
+    }
+
+    fn mixed_site(&self) -> Result<super::site::Mixed<'_, Metal>, EngError> {
+        Ok(super::site::Mixed {
+            hidden: self.hidden,
+            eps: self.eps,
+            magnitude: 2.0,
+            input: &self.hc_input,
+            post: &self.hc_post,
+            comb: &self.hc_comb,
+        })
+    }
+
+    fn latent(
+        &self,
+        slot: usize,
+        _n: usize,
+    ) -> Result<(attend::latent::Dims, attend::latent::LatentRows<'_, Metal>), EngError> {
+        let row = self.latent_dims.rank + self.latent_dims.rot_dims;
+        let cache = self
+            .state
+            .key_buffer(slot)?
+            .range(0, self.cells * row * 2)?;
+        Ok((
+            self.latent_dims,
+            attend::latent::LatentRows {
+                input: self.core.normed_rows(),
+                query_low: &self.la_q_low,
+                query_low_q8: &self.la_q_low_q8,
+                query: &self.la_q,
+                latent: &self.la_kv,
+                absorbed: &self.la_absorbed,
+                part: &self.la_part,
+                mixed: &self.la_mixed,
+                attended: &self.la_attended,
+                gate: &self.la_gate,
+                gated: Rows::both(&self.la_gated_q8, &self.la_gated),
+                out: &self.core.mix_out,
+                key_factor: self.wk_b.range(0, self.wk_b.bytes())?,
+                value_factor: self.wv_b.range(0, self.wv_b.bytes())?,
+                cache,
+                cells: self.cells,
+                step_pos: None,
+            },
+        ))
+    }
+
+    fn dense(&self, n: usize) -> Result<(Join, ffn::Scratch<'_, Metal>), EngError> {
+        Ok((
+            Join::Situ {
+                beta: 2.0,
+                linear_beta: 0.0,
+            },
+            ffn::Scratch::packed(
+                &self.ffn_gate,
+                &self.ffn_up,
+                (n, self.ff),
+                Rows::both(&self.ffn_act_q8, &self.ffn_act),
+            )?,
+        ))
+    }
+}
+
+fn f16_bytes_gen(len: usize, seed: u32, scale: f32) -> Vec<u8> {
+    let mut state = seed;
+    let mut bytes = Vec::with_capacity(len * 2);
+    for _ in 0..len {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let val = ((state >> 16) as f32 / 65535.0 - 0.5) * scale;
+        bytes.extend_from_slice(&f16::from_f32(val).to_bits().to_le_bytes());
+    }
+    bytes
+}
+
+fn f32_vec_gen(len: usize, seed: u32, scale: f32) -> Vec<f32> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 16) as f32 / 65535.0 - 0.5) * scale
+        })
+        .collect()
+}
+
+#[test]
+fn metal_walk_mixed_site_channel_delta_and_latent_matches_decode() {
+    let ctx = MetalContext::new().expect("Metal device");
+    let frame = MetalFrame::new(ctx.frame());
+    let max_n = 2usize;
+    let cells = 8usize;
+    let hidden = 64usize;
+    let ff = 64usize;
+    let eps = 1.0e-5_f32;
+    let norm_eps = 1.0e-5_f32;
+    let time_rank = 16usize;
+
+    let delta_dims = delta::Dims {
+        key_heads: 1,
+        key_dim: 128,
+        value_heads: 1,
+        value_dim: 128,
+        conv_kernel: 4,
+        conv_dim: 384,
+    };
+    let latent_dims = attend::latent::Dims {
+        heads: 8,
+        head_dim: 128,
+        key_dim: 128,
+        rank: 512,
+        rot_dims: 64,
+        query_rank: 64,
+        scale: (192.0f64).sqrt().recip() as f32,
+        eps,
+    };
+    let row = latent_dims.rank + latent_dims.rot_dims;
+    let q_row = latent_dims.key_dim + latent_dims.rot_dims;
+    let attn_w = latent_dims.heads * latent_dims.head_dim;
+
+    let mut weights = MetalWeights::default();
+    for layer in 0..2 {
+        let n = |s: &str| format!("blk.{layer}.{s}");
+        weights.insert_raw(
+            n("attn_norm.weight"),
+            ctx.upload(&f32_bytes(&vec![1.0f32; hidden])).unwrap(),
+        );
+        weights.insert_raw(
+            n("ffn_norm.weight"),
+            ctx.upload(&f32_bytes(&vec![1.0f32; hidden])).unwrap(),
+        );
+        for (idx, half_name) in ["attn", "ffn"].iter().enumerate() {
+            let seed = 1000 + (layer as u32) * 100 + (idx as u32) * 10;
+            weights.insert_raw(
+                n(&format!("hc_{half_name}_fn.weight")),
+                ctx.upload(&f16_bytes_gen(17 * 4 * hidden, seed, 0.2))
+                    .unwrap(),
+            );
+            weights.insert_raw(
+                n(&format!("hc_{half_name}_base.weight")),
+                ctx.upload(&f32_bytes(&f32_vec_gen(17, seed + 1, 0.2)))
+                    .unwrap(),
+            );
+            weights.insert_raw(
+                n(&format!("hc_{half_name}_scale.weight")),
+                ctx.upload(&f32_bytes(&[0.1f32, 0.1, 0.1, 0.0])).unwrap(),
+            );
+        }
+        for (idx, part) in ["gate", "up", "down"].iter().enumerate() {
+            let (rows, cols) = if *part == "down" {
+                (hidden, ff)
+            } else {
+                (ff, hidden)
+            };
+            weights.insert_dense(
+                n(&format!("ffn_{part}.weight")),
+                rows,
+                cols,
+                DenseDtype::F16,
+                ctx.upload(&f16_bytes_gen(
+                    rows * cols,
+                    2000 + layer as u32 * 50 + idx as u32,
+                    0.25,
+                ))
+                .unwrap(),
+            );
+        }
+    }
+
+    // Layer 0: RuleNames::Channels delta rule.
+    for (idx, part) in ["attn_q", "attn_k", "attn_v", "ssm_g"].iter().enumerate() {
+        weights.insert_dense(
+            format!("blk.0.{part}.weight"),
+            128,
+            hidden,
+            DenseDtype::F16,
+            ctx.upload(&f16_bytes_gen(128 * hidden, 3000 + idx as u32, 0.25))
+                .unwrap(),
+        );
+    }
+    weights.insert_dense(
+        "blk.0.attn_output.weight",
+        hidden,
+        128,
+        DenseDtype::F16,
+        ctx.upload(&f16_bytes_gen(hidden * 128, 3010, 0.25))
+            .unwrap(),
+    );
+    weights.insert_raw(
+        "blk.0.ssm_f_a.weight",
+        ctx.upload(&f16_bytes_gen(time_rank * hidden, 3020, 0.25))
+            .unwrap(),
+    );
+    weights.insert_raw(
+        "blk.0.ssm_f_b.weight",
+        ctx.upload(&f16_bytes_gen(128 * time_rank, 3021, 0.25))
+            .unwrap(),
+    );
+    weights.insert_raw(
+        "blk.0.ssm_beta.weight",
+        ctx.upload(&f16_bytes_gen(hidden, 3022, 0.25)).unwrap(),
+    );
+    weights.insert_raw(
+        "blk.0.ssm_rda.weight",
+        ctx.upload(&f16_bytes_gen(hidden, 3023, 0.25)).unwrap(),
+    );
+    weights.insert_raw(
+        "blk.0.ssm_conv1d.weight",
+        ctx.upload(&f32_bytes(&f32_vec_gen(384 * 4, 3024, 0.3)))
+            .unwrap(),
+    );
+    weights.insert_raw("blk.0.ssm_a", ctx.upload(&f32_bytes(&[-0.5f32])).unwrap());
+    weights.insert_raw(
+        "blk.0.ssm_dt.bias",
+        ctx.upload(&f32_bytes(&f32_vec_gen(128, 3025, 0.2)))
+            .unwrap(),
+    );
+    weights.insert_raw(
+        "blk.0.ssm_norm.weight",
+        ctx.upload(&f32_bytes(&vec![1.0f32; 128])).unwrap(),
+    );
+
+    // Layer 1: Scoring::Latent absorbed MLA.
+    weights.insert_dense(
+        "blk.1.attn_q_a.weight",
+        latent_dims.query_rank,
+        hidden,
+        DenseDtype::F16,
+        ctx.upload(&f16_bytes_gen(latent_dims.query_rank * hidden, 4000, 0.25))
+            .unwrap(),
+    );
+    weights.insert_raw(
+        "blk.1.attn_q_a_norm.weight",
+        ctx.upload(&f32_bytes(&vec![1.0f32; latent_dims.query_rank]))
+            .unwrap(),
+    );
+    weights.insert_dense(
+        "blk.1.attn_q_b.weight",
+        latent_dims.heads * q_row,
+        latent_dims.query_rank,
+        DenseDtype::F16,
+        ctx.upload(&f16_bytes_gen(
+            latent_dims.heads * q_row * latent_dims.query_rank,
+            4001,
+            0.2,
+        ))
+        .unwrap(),
+    );
+    weights.insert_dense(
+        "blk.1.attn_kv_a_mqa.weight",
+        row,
+        hidden,
+        DenseDtype::F16,
+        ctx.upload(&f16_bytes_gen(row * hidden, 4002, 0.2)).unwrap(),
+    );
+    weights.insert_raw(
+        "blk.1.attn_kv_a_norm.weight",
+        ctx.upload(&f32_bytes(&vec![1.0f32; latent_dims.rank]))
+            .unwrap(),
+    );
+    weights.insert_dense(
+        "blk.1.attn_gate.weight",
+        attn_w,
+        hidden,
+        DenseDtype::F16,
+        ctx.upload(&f16_bytes_gen(attn_w * hidden, 4003, 0.2))
+            .unwrap(),
+    );
+    weights.insert_dense(
+        "blk.1.attn_output.weight",
+        hidden,
+        attn_w,
+        DenseDtype::F16,
+        ctx.upload(&f16_bytes_gen(hidden * attn_w, 4004, 0.2))
+            .unwrap(),
+    );
+
+    let site_for = |layer: usize| Site::Mixed {
+        halves: ["attn", "ffn"]
+            .map(|h| ["fn", "base", "scale"].map(|t| format!("blk.{layer}.hc_{h}_{t}.weight"))),
+    };
+    let dense_for = |layer: usize| {
+        Forward::Dense(["gate", "up", "down"].map(|t| format!("blk.{layer}.ffn_{t}.weight")))
+    };
+    let layers = vec![
+        Layer {
+            norms: [
+                Some("blk.0.attn_norm.weight".into()),
+                Some("blk.0.ffn_norm.weight".into()),
+            ],
+            site: site_for(0),
+            mixer: Mixer::Delta {
+                slot: 0,
+                names: Box::new(DeltaNames {
+                    rule: delta::RuleNames::Channels {
+                        inputs: ["attn_q", "attn_k", "attn_v", "ssm_g"]
+                            .map(|t| format!("blk.0.{t}.weight")),
+                        decay_a: "blk.0.ssm_f_a.weight".into(),
+                        decay_b: "blk.0.ssm_f_b.weight".into(),
+                        rank: time_rank,
+                        beta: "blk.0.ssm_beta.weight".into(),
+                        delta: "blk.0.ssm_rda.weight".into(),
+                        lower_bound: -4.0,
+                        norm_eps,
+                    },
+                    out: "blk.0.attn_output.weight".into(),
+                    conv: "blk.0.ssm_conv1d.weight".into(),
+                    a: "blk.0.ssm_a".into(),
+                    dt_bias: "blk.0.ssm_dt.bias".into(),
+                    norm: "blk.0.ssm_norm.weight".into(),
+                }),
+            },
+            forward: dense_for(0),
+        },
+        Layer {
+            norms: [
+                Some("blk.1.attn_norm.weight".into()),
+                Some("blk.1.ffn_norm.weight".into()),
+            ],
+            site: site_for(1),
+            mixer: Mixer::Attend {
+                slot: 0,
+                scoring: Scoring::Latent(Box::new(attend::latent::Names {
+                    query_low: "blk.1.attn_q_a.weight".into(),
+                    query_norm: "blk.1.attn_q_a_norm.weight".into(),
+                    query: "blk.1.attn_q_b.weight".into(),
+                    latent: "blk.1.attn_kv_a_mqa.weight".into(),
+                    latent_norm: "blk.1.attn_kv_a_norm.weight".into(),
+                    gate: "blk.1.attn_gate.weight".into(),
+                    out: "blk.1.attn_output.weight".into(),
+                })),
+            },
+            forward: dense_for(1),
+        },
+    ];
+
+    let core = Core::new(
+        &OnMetal(&ctx),
+        Widths {
+            rows: max_n,
+            hidden,
+            streams: 4,
+            proj: delta_dims.conv_dim,
+            conv: delta_dims.conv_dim,
+            read: 128,
+            product: 0,
+            vocab: 32,
+            fixup: 4,
+        },
+    )
+    .expect("Core");
+    let state_layout = StepStateLayout::builder(cells)
+        .recurrent_with_kind(
+            RecurrentKind::DeltaNet,
+            1,
+            delta_dims.conv_dim * (delta_dims.conv_kernel - 1),
+            delta_dims.value_heads * delta_dims.key_dim * delta_dims.value_dim,
+        )
+        .push_attention(super::layout::AttentionSpec::single_plane(
+            KvFormat::F16,
+            KvRowShape {
+                heads_kv: 1,
+                head_dim: row as u64,
+            },
+            None,
+        ))
+        .finalize()
+        .expect("state layout");
+    let state = State::from_layout(&OnMetal(&ctx), &state_layout).expect("State");
+
+    let model = LatentMixedMetalModel {
+        wk_b: ctx
+            .upload(&f32_bytes(&f32_vec_gen(
+                latent_dims.heads * latent_dims.rank * latent_dims.key_dim,
+                5000,
+                0.08,
+            )))
+            .unwrap(),
+        wv_b: ctx
+            .upload(&f32_bytes(&f32_vec_gen(
+                latent_dims.heads * latent_dims.head_dim * latent_dims.rank,
+                5001,
+                0.08,
+            )))
+            .unwrap(),
+        hc_input: ctx.allocate(max_n * hidden * 4).unwrap(),
+        hc_post: ctx.allocate(max_n * 4 * 4).unwrap(),
+        hc_comb: ctx.allocate(max_n * 16 * 4).unwrap(),
+        ch_low: ctx.allocate(max_n * time_rank * 4).unwrap(),
+        ch_decay_in: ctx.allocate(max_n * 128 * 4).unwrap(),
+        ch_decay: ctx.allocate(max_n * 128 * 4).unwrap(),
+        ch_gate_in: ctx.allocate(max_n * 128 * 4).unwrap(),
+        ch_beta: ctx.allocate(max_n * 4).unwrap(),
+        ch_delta: ctx.allocate(max_n * 4).unwrap(),
+        ch_strengths: ctx.allocate(max_n * (128 + 1) * 4).unwrap(),
+        la_q_low: ctx.allocate(max_n * latent_dims.query_rank * 4).unwrap(),
+        la_q_low_q8: ctx
+            .allocate(super::rows::q8(latent_dims.query_rank, max_n))
+            .unwrap(),
+        la_q: ctx.allocate(max_n * latent_dims.heads * q_row * 4).unwrap(),
+        la_kv: ctx.allocate(max_n * row * 4).unwrap(),
+        la_absorbed: ctx.allocate(max_n * latent_dims.heads * row * 4).unwrap(),
+        la_part: ctx
+            .allocate(attend::latent::PART_ROWS * 8 * (latent_dims.rank + 4) * 4)
+            .unwrap(),
+        la_mixed: ctx
+            .allocate(max_n * latent_dims.heads * latent_dims.rank * 4)
+            .unwrap(),
+        la_attended: ctx.allocate(max_n * attn_w * 4).unwrap(),
+        la_gate: ctx.allocate(max_n * attn_w * 4).unwrap(),
+        la_gated: ctx.allocate(max_n * attn_w * 4).unwrap(),
+        la_gated_q8: ctx.allocate(super::rows::q8(attn_w, max_n)).unwrap(),
+        ffn_gate: ctx.allocate(max_n * ff * 4).unwrap(),
+        ffn_up: ctx.allocate(max_n * ff * 4).unwrap(),
+        ffn_act: ctx.allocate(max_n * ff * 4).unwrap(),
+        ffn_act_q8: ctx.allocate(super::rows::q8(ff, max_n)).unwrap(),
+        ctx,
+        frame,
+        weights,
+        layers,
+        core,
+        state,
+        delta_dims,
+        latent_dims,
+        hidden,
+        ff,
+        eps,
+        cells,
+    };
+
+    let io = model.io(false);
+    let map = io.map();
+    for layer in &model.layers {
+        layer
+            .check_with(&map, Some(model.delta_dims), None)
+            .expect("layer check_with");
+    }
+
+    let tok0 = f32_vec_gen(hidden, 6000, 0.8);
+    let tok1 = f32_vec_gen(hidden, 6001, 0.8);
+    let broadcast = |tok: &[f32]| -> Vec<f32> {
+        let mut out = Vec::with_capacity(4 * hidden);
+        for _ in 0..4 {
+            out.extend_from_slice(tok);
+        }
+        out
+    };
+    let mean_out = model.ctx.allocate(hidden * 4).unwrap();
+
+    // 1. Run prefill(2, 0).
+    model.state.reset(&model.frame).expect("reset prefill");
+    model.frame.drain().expect("drain reset prefill");
+    let mut prefill_in = broadcast(&tok0);
+    prefill_in.extend(broadcast(&tok1));
+    model.core.cur.set(0);
+    model.core.resid[0]
+        .write(0, &f32_bytes(&prefill_in))
+        .unwrap();
+    walk::visits(&mut Walk(&model), 2, 0, |_, _| Ok(())).expect("prefill(2, 0)");
+    super::site::hc_mean_row(
+        &model.io(false),
+        1,
+        hidden,
+        &model.core.resid[model.core.cur.get()],
+        &mean_out,
+    )
+    .expect("hc_mean_row prefill");
+    model.frame.drain().expect("drain prefill");
+    let prefill_row1 = read_f32(&mean_out, hidden);
+
+    // 2. Run decode(1, 0) then decode(1, 1).
+    model.state.reset(&model.frame).expect("reset decode");
+    model.frame.drain().expect("drain reset decode");
+    model.core.cur.set(0);
+    model.core.resid[0]
+        .write(0, &f32_bytes(&broadcast(&tok0)))
+        .unwrap();
+    walk::visits(&mut Walk(&model), 1, 0, |_, _| Ok(())).expect("decode(1, 0)");
+    model.frame.drain().expect("drain decode 0");
+    model.core.cur.set(0);
+    model.core.resid[0]
+        .write(0, &f32_bytes(&broadcast(&tok1)))
+        .unwrap();
+    walk::visits(&mut Walk(&model), 1, 1, |_, _| Ok(())).expect("decode(1, 1)");
+    super::site::hc_mean_row(
+        &model.io(false),
+        0,
+        hidden,
+        &model.core.resid[model.core.cur.get()],
+        &mean_out,
+    )
+    .expect("hc_mean_row decode");
+    model.frame.drain().expect("drain decode");
+    let decode_row1 = read_f32(&mean_out, hidden);
+
+    let mut max_change = 0.0f32;
+    for (i, ((&p, &d), &orig)) in prefill_row1.iter().zip(&decode_row1).zip(&tok1).enumerate() {
+        assert!(
+            p.is_finite() && d.is_finite(),
+            "non-finite at {i}: p={p} d={d}"
+        );
+        assert!(
+            (p - d).abs() <= 1.0e-4 * d.abs().max(1.0),
+            "prefill(2) vs decode(1)+decode(1) mismatch idx={i}: prefill={p} decode={d}"
+        );
+        max_change = max_change.max((d - orig).abs());
+    }
+    assert!(
+        max_change > 1.0e-3,
+        "output unexpectedly identical to input embedding (max_change={max_change})"
+    );
+}

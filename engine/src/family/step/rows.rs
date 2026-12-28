@@ -89,6 +89,10 @@ use crate::kernels::cuda::resident::gdn_delta::{
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::gelu_ffn::{GeluFfnCall, GeluFfnQ8Call};
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::hyper::{
+    HyperMixApplyCall as CudaHyperMixApplyCall, HyperShape as CudaHyperShape,
+};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::kv_packed_attn::{
     AttnPackedDecodeCall, AttnPackedPrefillCall, HADAMARD_SKIP_SEED, KvPackedPackCall,
     KvPackedPlane, KvPackedPlaneMode, attn_packed_part_bytes_for, sink_sidecar_plane_bytes,
@@ -157,14 +161,22 @@ use crate::kernels::metal::{
     DepthStates as MetalDepthStates, DepthStreamShape as MetalDepthStreamShape,
     DeviceBuffer as MetalBuffer, DeviceRange as MetalRange,
     ExpertMatvecCall as MetalExpertMatvecCall, GDN_EPS as METAL_GDN_EPS,
-    GDN_HEAD_DIM as METAL_GDN_HEAD_DIM, GEMM_MAX_M, GdnConvCall as MetalGdnConvCall,
-    GdnConvShape as MetalGdnConvShape, GdnDeltaCall as MetalGdnDeltaCall,
-    GdnDeltaGate as MetalGdnDeltaGate, GdnDeltaShape as MetalGdnDeltaShape,
+    GDN_HEAD_DIM as METAL_GDN_HEAD_DIM, GEMM_MAX_M, GatedMulCall as MetalGatedMulCall,
+    GdnConvCall as MetalGdnConvCall, GdnConvShape as MetalGdnConvShape,
+    GdnDeltaCall as MetalGdnDeltaCall, GdnDeltaChannelCall as MetalGdnDeltaChannelCall,
+    GdnDeltaChannelShape as MetalGdnDeltaChannelShape, GdnDeltaGate as MetalGdnDeltaGate,
+    GdnDeltaL2 as MetalGdnDeltaL2, GdnDeltaShape as MetalGdnDeltaShape,
     GdnDeltaWeights as MetalGdnDeltaWeights, GgufExpertMatvecCall as MetalGgufExpertMatvecCall,
     GgufExpertSwigluCall as MetalGgufExpertSwigluCall,
     GgufGroupedExpertCall as MetalGgufGroupedExpertCall, GgufMatvecCall as MetalGgufMatvecCall,
-    GgufMoeGroupCall as MetalGgufMoeGroupCall, MetalContext, MetalFrame, MetalWeight,
-    MetalWeightEncoding, MetalWeights, RelativeAttentionCall as MetalRelativeAttentionCall,
+    GgufMoeGroupCall as MetalGgufMoeGroupCall, HcMeanRowsCall as MetalHcMeanRowsCall,
+    HcReadCall as MetalHcReadCall, HyperMixApplyCall as MetalHyperMixApplyCall,
+    HyperShape as MetalHyperShape, MLA_GROUP as METAL_MLA_GROUP, MLA_TILE as METAL_MLA_TILE,
+    MetalContext, MetalFrame, MetalWeight, MetalWeightEncoding, MetalWeights,
+    MlaAttnCall as MetalMlaAttnCall, MlaKvPrepCall as MetalMlaKvPrepCall,
+    MlaProjectCall as MetalMlaProjectCall, MlaQAbsorbCall as MetalMlaQAbsorbCall,
+    MlaReduceCall as MetalMlaReduceCall, RdaPackCall as MetalRdaPackCall,
+    RelativeAttentionCall as MetalRelativeAttentionCall,
     RelativeAttentionShape as MetalRelativeAttentionShape,
     RelativeKvFormat as MetalRelativeKvFormat, RelativePrepCall as MetalRelativePrepCall,
     RelativePrepMath as MetalRelativePrepMath, RelativePrepShape as MetalRelativePrepShape,
@@ -177,7 +189,7 @@ use crate::kernels::metal::{
     SlotMode as MetalSlotMode, SoftcapCall as MetalSoftcapCall,
     SwigluRowsCall as MetalSwigluRowsCall, SwigluRowsShape as MetalSwigluRowsShape,
     attn_decode_part_bytes as metal_attn_decode_part_bytes, dense_gemm_mma_enabled,
-    moe_bounds_u32_len as metal_moe_bounds_u32_len,
+    mla_part_bytes as metal_mla_part_bytes, moe_bounds_u32_len as metal_moe_bounds_u32_len,
 };
 
 /// The default device backend for step types on this build target.
@@ -883,6 +895,105 @@ pub(crate) trait Device: Copy + 'static {
         _q8_out: &Self::Buffer,
     ) -> Result<(), EngError> {
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_read(
+        io: &StepIo<'_, Self>,
+        _n: usize,
+        _hidden: usize,
+        _eps: f32,
+        _magnitude: f32,
+        _resid: Self::Range<'_>,
+        _mix: Self::Range<'_>,
+        _base: Self::Range<'_>,
+        _scale: Self::Range<'_>,
+        _input: Self::Range<'_>,
+        _post: Self::Range<'_>,
+        _comb: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement mixed hyper-connection read",
+            io.family
+        )))
+    }
+
+    fn hc_mean_row(
+        io: &StepIo<'_, Self>,
+        _row: usize,
+        _hidden: usize,
+        _resid: &Self::Buffer,
+        _out: &Self::Buffer,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement hyper-connection mean collapse",
+            io.family
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hyper_mix_apply(
+        io: &StepIo<'_, Self>,
+        _n: usize,
+        _branches: usize,
+        _hidden: usize,
+        _x: Self::Range<'_>,
+        _out: Self::Range<'_>,
+        _mix: Self::Range<'_>,
+        _gate: Self::Range<'_>,
+        _block: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement stream-mixing residual apply",
+            io.family
+        )))
+    }
+
+    fn gated_mul_rows(
+        io: &StepIo<'_, Self>,
+        _n: usize,
+        _width: usize,
+        _x: &Self::Buffer,
+        _gate: &Self::Buffer,
+        _out: Rows<'_, Self>,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement gated row multiplication",
+            io.family
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mla_kv_prep(
+        io: &StepIo<'_, Self>,
+        _n: usize,
+        _rank: usize,
+        _rope: usize,
+        _pos0: usize,
+        _cells: usize,
+        _eps: f32,
+        _kv: Self::Range<'_>,
+        _norm_w: Self::Range<'_>,
+        _cache: Self::Range<'_>,
+        _step_pos: Option<Self::Range<'_>>,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement latent KV prep",
+            io.family
+        )))
+    }
+
+    fn mla_attend(
+        io: &StepIo<'_, Self>,
+        _d: attend::latent::Dims,
+        _rows: &attend::latent::LatentRows<'_, Self>,
+        _n: usize,
+        _p0: usize,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement absorbed latent attention",
+            io.family
+        )))
     }
 }
 
@@ -4815,6 +4926,128 @@ impl Device for Cuda {
     ) -> Result<(), EngError> {
         io.quantize(n, width, x, None, Rows::q8(q8_out))
     }
+
+    fn hc_read(
+        io: &StepIo<'_, Cuda>,
+        n: usize,
+        hidden: usize,
+        eps: f32,
+        magnitude: f32,
+        resid: DeviceRange<'_>,
+        mix: DeviceRange<'_>,
+        base: DeviceRange<'_>,
+        scale: DeviceRange<'_>,
+        input: DeviceRange<'_>,
+        post: DeviceRange<'_>,
+        comb: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        io.run(BlockOp::hc_read(
+            n, hidden, eps, magnitude, resid, mix, base, scale, input, post, comb,
+        )?)
+    }
+
+    fn hc_mean_row(
+        io: &StepIo<'_, Cuda>,
+        row: usize,
+        hidden: usize,
+        resid: &DeviceBuffer,
+        out: &DeviceBuffer,
+    ) -> Result<(), EngError> {
+        let resid_need = row
+            .checked_add(1)
+            .and_then(|r| r.checked_mul(4))
+            .and_then(|r| r.checked_mul(hidden))
+            .and_then(|r| r.checked_mul(4))
+            .ok_or_else(|| {
+                EngError::BadRequest(format!("{}: hc_mean resid size overflows", io.family))
+            })?;
+        io.run(BlockOp::hc_mean(
+            row,
+            hidden,
+            resid.range(0, resid_need)?,
+            out.range(0, hidden * 4)?,
+        )?)
+    }
+
+    fn hyper_mix_apply(
+        io: &StepIo<'_, Cuda>,
+        n: usize,
+        branches: usize,
+        hidden: usize,
+        x: DeviceRange<'_>,
+        out: DeviceRange<'_>,
+        mix: DeviceRange<'_>,
+        gate: DeviceRange<'_>,
+        block: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        io.ctx.hyper_mix_apply(
+            io.stream,
+            CudaHyperMixApplyCall {
+                shape: CudaHyperShape {
+                    m: n,
+                    branches,
+                    hidden,
+                    rank: 1,
+                },
+                x,
+                out,
+                mix,
+                gate,
+                block,
+            },
+        )
+    }
+
+    fn gated_mul_rows(
+        io: &StepIo<'_, Cuda>,
+        n: usize,
+        width: usize,
+        x: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        out: Rows<'_, Cuda>,
+    ) -> Result<(), EngError> {
+        io.quantize(n, width, x, Some(gate), out)
+    }
+
+    fn mla_kv_prep(
+        io: &StepIo<'_, Cuda>,
+        n: usize,
+        rank: usize,
+        rope: usize,
+        pos0: usize,
+        cells: usize,
+        eps: f32,
+        kv: DeviceRange<'_>,
+        norm_w: DeviceRange<'_>,
+        cache: DeviceRange<'_>,
+        step_pos: Option<DeviceRange<'_>>,
+    ) -> Result<(), EngError> {
+        if let Some(pos_word) = step_pos {
+            if n != 1 || io.exact {
+                return Err(EngError::BadRequest(format!(
+                    "{}: step_pos requires a single non-exact row",
+                    io.family
+                )));
+            }
+            io.run(BlockOp::mla_kv_prep_step(
+                rank, rope, cells, eps, kv, norm_w, cache, pos_word,
+            )?)
+        } else {
+            io.run(BlockOp::mla_kv_prep(
+                n, rank, rope, pos0, cells, eps, kv, norm_w, cache,
+            )?)
+        }
+    }
+
+    fn mla_attend(
+        io: &StepIo<'_, Cuda>,
+        d: attend::latent::Dims,
+        rows: &attend::latent::LatentRows<'_, Cuda>,
+        n: usize,
+        p0: usize,
+    ) -> Result<(), EngError> {
+        attend::latent::attend(io, d, rows, n, p0)
+    }
 }
 
 #[cfg(feature = "native-cuda")]
@@ -6183,6 +6416,361 @@ impl Device for Metal {
             }
         }
     }
+
+    fn gdn_delta_channels(
+        io: &StepIo<'_, Metal>,
+        layer: &delta::Delta<'_, Metal>,
+        c: delta::Channels<'_, Metal>,
+        input: Rows<'_, Metal>,
+        x_f32: &MetalBuffer,
+        r: delta::ChannelRows<'_, Metal>,
+        conv: MetalRange<'_>,
+        a: MetalRange<'_>,
+        norm_w: MetalRange<'_>,
+        record: MetalRange<'_>,
+        _context: usize,
+        read: MetalRange<'_>,
+        n: usize,
+        _p0: usize,
+    ) -> Result<(), EngError> {
+        let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
+        if vd != METAL_GDN_HEAD_DIM {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal gdn_delta_channels requires value_dim == {METAL_GDN_HEAD_DIM}, got {vd}",
+                io.family
+            )));
+        }
+        let (width, in_dim) = (vh * vd, c.q.k());
+        if conv_dim != 3 * width {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal gdn_delta_channels requires conv_dim == 3 * width ({}), got {conv_dim}",
+                io.family,
+                3 * width
+            )));
+        }
+        io.project(c.gate, input, r.gate_in, n)?;
+        let f16_proj = |w: MetalRange<'_>,
+                        x: &MetalBuffer,
+                        y: &MetalBuffer,
+                        rows: usize,
+                        cols: usize|
+         -> Result<(), EngError> {
+            io.stream.borrow_mut().dense_gemv(MetalDenseGemvCall {
+                shape: MetalDenseGemvShape::packed(n, rows, cols),
+                dtype: MetalDenseDtype::F16,
+                w,
+                x: x.range(0, n * cols * 4)?,
+                y: y.range(0, n * rows * 4)?,
+            })
+        };
+        f16_proj(c.decay_a, x_f32, r.low, c.rank, in_dim)?;
+        f16_proj(c.decay_b, r.low, r.decay_in, width, c.rank)?;
+        f16_proj(c.beta, x_f32, r.beta, vh, in_dim)?;
+        f16_proj(c.delta, x_f32, r.delta, vh, in_dim)?;
+        let decay = r.decay.range(0, n * width * 4)?;
+        let strengths = r.strengths.range(0, n * (width + vh) * 4)?;
+        let mut frame = io.stream.borrow_mut();
+        frame.rda_pack_rows(MetalRdaPackCall {
+            rows: n,
+            heads: vh,
+            head_dim: vd,
+            lower_bound: c.lower_bound,
+            g1: r.decay_in.range(0, n * width * 4)?,
+            dt_bias: layer.dt_bias.slice(0, width * 4)?,
+            a,
+            beta: r.beta.range(0, n * vh * 4)?,
+            delta: r.delta.range(0, n * vh * 4)?,
+            g2: r.gate_in.range(0, n * width * 4)?,
+            qkv: conv,
+            decay,
+            proj: strengths,
+        })?;
+        frame.gdn_delta_channels(MetalGdnDeltaChannelCall {
+            shape: MetalGdnDeltaChannelShape {
+                m: n,
+                n_k_heads: layer.key_heads,
+                n_v_heads: vh,
+                conv_ld: conv_dim,
+                ld: width + vh,
+                z_off: 0,
+                beta_off: width,
+                grouped_key_heads: false,
+                l2: MetalGdnDeltaL2::Ggml,
+                gate: MetalGdnDeltaGate::Sigmoid,
+            },
+            eps: METAL_GDN_EPS,
+            norm_eps: c.norm_eps,
+            conv,
+            proj: strengths,
+            decay,
+            norm_w,
+            state: record,
+            out: read,
+        })
+    }
+
+    fn hc_read(
+        io: &StepIo<'_, Metal>,
+        n: usize,
+        hidden: usize,
+        eps: f32,
+        magnitude: f32,
+        resid: MetalRange<'_>,
+        mix: MetalRange<'_>,
+        base: MetalRange<'_>,
+        scale: MetalRange<'_>,
+        input: MetalRange<'_>,
+        post: MetalRange<'_>,
+        comb: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        io.stream.borrow_mut().hc_read_rows(MetalHcReadCall {
+            rows: n,
+            dim: hidden,
+            eps,
+            magnitude,
+            resid,
+            fn_weights: mix,
+            base,
+            scale,
+            branch: input,
+            post,
+            comb,
+        })
+    }
+
+    fn hc_mean_row(
+        io: &StepIo<'_, Metal>,
+        row: usize,
+        hidden: usize,
+        resid: &MetalBuffer,
+        out: &MetalBuffer,
+    ) -> Result<(), EngError> {
+        let row_bytes = 4usize
+            .checked_mul(hidden)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| {
+                EngError::BadRequest(format!("{}: hc_mean_row size overflows", io.family))
+            })?;
+        let offset = row.checked_mul(row_bytes).ok_or_else(|| {
+            EngError::BadRequest(format!("{}: hc_mean_row offset overflows", io.family))
+        })?;
+        io.stream.borrow_mut().hc_mean_rows(MetalHcMeanRowsCall {
+            rows: 1,
+            streams: 4,
+            dim: hidden,
+            resid: resid.range(offset, row_bytes)?,
+            out: out.range(0, hidden * 4)?,
+        })
+    }
+
+    fn hyper_mix_apply(
+        io: &StepIo<'_, Metal>,
+        n: usize,
+        branches: usize,
+        hidden: usize,
+        x: MetalRange<'_>,
+        out: MetalRange<'_>,
+        mix: MetalRange<'_>,
+        gate: MetalRange<'_>,
+        block: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        io.stream
+            .borrow_mut()
+            .hyper_mix_apply(MetalHyperMixApplyCall {
+                shape: MetalHyperShape {
+                    m: n,
+                    branches,
+                    hidden,
+                    rank: 1,
+                },
+                x,
+                out,
+                mix,
+                gate,
+                block,
+            })
+    }
+
+    fn gated_mul_rows(
+        io: &StepIo<'_, Metal>,
+        n: usize,
+        width: usize,
+        x: &MetalBuffer,
+        gate: &MetalBuffer,
+        out: Rows<'_, Metal>,
+    ) -> Result<(), EngError> {
+        let out_f32 = out.f32.ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "{}: Metal gated_mul requires f32 output rows",
+                io.family
+            ))
+        })?;
+        let count = n.checked_mul(width).ok_or_else(|| {
+            EngError::BadRequest(format!("{}: Metal gated_mul count overflows", io.family))
+        })?;
+        let bytes = count.checked_mul(4).ok_or_else(|| {
+            EngError::BadRequest(format!("{}: Metal gated_mul bytes overflow", io.family))
+        })?;
+        io.stream.borrow_mut().gated_mul(MetalGatedMulCall {
+            count,
+            x: x.range(0, bytes)?,
+            g: gate.range(0, bytes)?,
+            out: out_f32.range(0, bytes)?,
+        })
+    }
+
+    fn mla_kv_prep(
+        io: &StepIo<'_, Metal>,
+        n: usize,
+        rank: usize,
+        rope: usize,
+        pos0: usize,
+        cells: usize,
+        eps: f32,
+        kv: MetalRange<'_>,
+        norm_w: MetalRange<'_>,
+        cache: MetalRange<'_>,
+        step_pos: Option<MetalRange<'_>>,
+    ) -> Result<(), EngError> {
+        if step_pos.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal mla_kv_prep does not accept device step_pos",
+                io.family
+            )));
+        }
+        io.stream.borrow_mut().mla_kv_prep(MetalMlaKvPrepCall {
+            n,
+            rank,
+            rope,
+            pos0,
+            cells,
+            eps,
+            kv,
+            w: norm_w,
+            cache,
+        })
+    }
+
+    fn mla_attend(
+        io: &StepIo<'_, Metal>,
+        d: attend::latent::Dims,
+        rows: &attend::latent::LatentRows<'_, Metal>,
+        n: usize,
+        p0: usize,
+    ) -> Result<(), EngError> {
+        metal_mla_attend(io, d, rows, n, p0)
+    }
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+fn metal_mla_attend(
+    io: &StepIo<'_, Metal>,
+    d: attend::latent::Dims,
+    rows: &attend::latent::LatentRows<'_, Metal>,
+    n: usize,
+    p0: usize,
+) -> Result<(), EngError> {
+    if rows.step_pos.is_some() {
+        return Err(EngError::BadRequest(format!(
+            "{}: Metal mla_attend does not accept device step_pos",
+            io.family
+        )));
+    }
+    if d.heads == 0
+        || d.heads > 256
+        || !d.heads.is_multiple_of(METAL_MLA_GROUP)
+        || d.rank != 512
+        || d.rot_dims != 64
+        || !(1..=512).contains(&d.key_dim)
+        || !(1..=1024).contains(&d.head_dim)
+    {
+        return Err(EngError::BadRequest(format!(
+            "{}: Metal mla_attend requires non-zero heads<=256 multiple of {METAL_MLA_GROUP}, rank=512, rope=64, key_dim in 1..=512, head_dim in 1..=1024",
+            io.family
+        )));
+    }
+    let max_rows = attend::latent::absorbed_row_cap(
+        d,
+        rows.absorbed.bytes(),
+        rows.mixed.bytes(),
+        rows.part.bytes(),
+    );
+    if max_rows == 0 {
+        return Err(EngError::BadRequest(format!(
+            "{}: absorbed latent scratch cannot hold one row",
+            io.family
+        )));
+    }
+    let (row, query_row, width) = (
+        d.rank + d.rot_dims,
+        d.key_dim + d.rot_dims,
+        d.heads * d.head_dim,
+    );
+    let q_row_bytes = d.heads * query_row * 4;
+    let out_row_bytes = width * 4;
+    let mut done = 0;
+    while done < n {
+        let piece = (n - done).min(max_rows);
+        let keys = p0 + done + piece;
+        let single_part = metal_mla_part_bytes(piece, d.heads, 1)?;
+        let cap = (rows.part.bytes() / single_part).clamp(1, 128);
+        let splits = if piece == 1 {
+            keys.div_ceil(METAL_MLA_TILE).clamp(1, cap)
+        } else {
+            keys.div_ceil(1024).clamp(1, 32).min(cap).max(1)
+        };
+        let keys_per_split = keys.div_ceil(splits).div_ceil(METAL_MLA_TILE) * METAL_MLA_TILE;
+        let absorbed_range = rows.absorbed.range(0, piece * d.heads * row * 4)?;
+        let mixed_range = rows.mixed.range(0, piece * d.heads * d.rank * 4)?;
+        let part_range = rows
+            .part
+            .range(0, metal_mla_part_bytes(piece, d.heads, splits)?)?;
+        let mut frame = io.stream.borrow_mut();
+        frame.mla_q_absorb(MetalMlaQAbsorbCall {
+            n: piece,
+            heads: d.heads,
+            nope: d.key_dim,
+            rope: d.rot_dims,
+            rank: d.rank,
+            qb: rows.query.range(done * q_row_bytes, piece * q_row_bytes)?,
+            wk_b: rows.key_factor,
+            qeff: absorbed_range,
+        })?;
+        frame.mla_attn(MetalMlaAttnCall {
+            n: piece,
+            heads: d.heads,
+            rank: d.rank,
+            rope: d.rot_dims,
+            pos0: p0 + done,
+            splits,
+            keys_per_split,
+            scale: d.scale,
+            qeff: absorbed_range,
+            cache: rows.cache.slice(0, keys * row * 2)?,
+            part: part_range,
+        })?;
+        frame.mla_reduce(MetalMlaReduceCall {
+            n: piece,
+            heads: d.heads,
+            rank: d.rank,
+            splits,
+            part: part_range,
+            mix: mixed_range,
+        })?;
+        frame.mla_project(MetalMlaProjectCall {
+            n: piece,
+            heads: d.heads,
+            rank: d.rank,
+            v: d.head_dim,
+            mix: mixed_range,
+            wv_b: rows.value_factor,
+            out: rows
+                .attended
+                .range(done * out_row_bytes, piece * out_row_bytes)?,
+        })?;
+        done += piece;
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "native-cuda"))]

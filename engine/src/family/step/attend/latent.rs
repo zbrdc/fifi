@@ -17,25 +17,38 @@
 //! 192 score + 128 value dims, skipping absorb/reduce/project; non-standard geometries fall back
 //! to the absorbed tf32/f16 tensor-core chunk path.
 
-use super::super::rows::{FEW_ROWS, Rows, StepIo};
+#[cfg(any(test, feature = "native-cuda"))]
+use super::super::rows::FEW_ROWS;
+use super::super::rows::{DefaultDevice, Device, Map, Rows, StepIo};
 use crate::EngError;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::block_ops::{BlockOp, MLA_GROUP, MlaShape};
-use crate::kernels::cuda::{DeviceBuffer, DeviceRange};
+
+#[cfg(not(feature = "native-cuda"))]
+const MLA_GROUP: usize = 8;
 
 /// The partial rows a visit may launch at most; the scratch is sized for them (`1024 = 128`
 /// splits × 8 head groups, covering up to 64-head × 128-split decode in `16.125 MiB`).
 pub(crate) const PART_ROWS: usize = 1024;
 /// Maximum keys expanded per tile in unabsorbed chunk attention.
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(dead_code, reason = "used by CUDA unabsorbed chunk path and tests")
+)]
 pub(crate) const UNABSORBED_TILE_KEYS: usize = 4096;
 
 /// Token rows of one query tile of the chunk score.
+#[cfg(any(test, feature = "native-cuda"))]
 const TILE_ROWS: usize = 8;
 /// The fewest keys a split of a score holds.
+#[cfg(any(test, feature = "native-cuda"))]
 const SPLIT_KEYS: usize = 1024;
 /// The blocks a chunk score launches at least when its keys allow: a short chunk at depth
 /// splits its keys so that every multiprocessor of a large card has a block.
+#[cfg(any(test, feature = "native-cuda"))]
 const SCORE_BLOCKS: usize = 160;
 /// The most key splits a score takes.
+#[cfg(any(test, feature = "native-cuda"))]
 const MAX_SPLITS: usize = 128;
 
 /// The tensors of one layer.
@@ -76,8 +89,8 @@ impl Names {
         ]
     }
 
-    /// Resolves every tensor, so a missing one stops a load and not a step.
-    pub(crate) fn check(&self, map: &super::super::rows::Map<'_>) -> Result<(), EngError> {
+    /// Resolves every tensor against `map` on device `D`.
+    pub(crate) fn check_on<D: Device>(&self, map: &Map<'_, D>) -> Result<(), EngError> {
         for name in [&self.query_norm, &self.latent_norm] {
             map.raw(name)?;
         }
@@ -91,6 +104,12 @@ impl Names {
             map.native(name)?;
         }
         Ok(())
+    }
+
+    /// Resolves every tensor, so a missing one stops a load and not a step.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn check(&self, map: &Map<'_>) -> Result<(), EngError> {
+        self.check_on::<DefaultDevice>(map)
     }
 }
 
@@ -111,45 +130,51 @@ pub(crate) struct Dims {
 }
 
 /// The rows a visit works in, the layer's two factors and its cache.
-pub(crate) struct LatentRows<'a> {
+pub(crate) struct LatentRows<'a, D: Device = DefaultDevice> {
     /// The normed input rows.
-    pub(crate) input: Rows<'a>,
-    pub(crate) query_low: &'a DeviceBuffer,
+    pub(crate) input: Rows<'a, D>,
+    pub(crate) query_low: &'a D::Buffer,
     /// The q8_1 rows of the normed low query; its f32 rows go to [`Self::out`], which the
     /// visit writes last.
-    pub(crate) query_low_q8: &'a DeviceBuffer,
-    pub(crate) query: &'a DeviceBuffer,
-    pub(crate) latent: &'a DeviceBuffer,
+    pub(crate) query_low_q8: &'a D::Buffer,
+    pub(crate) query: &'a D::Buffer,
+    pub(crate) latent: &'a D::Buffer,
     /// The queries carried into the latent space.
-    pub(crate) absorbed: &'a DeviceBuffer,
-    pub(crate) part: &'a DeviceBuffer,
-    pub(crate) mixed: &'a DeviceBuffer,
+    pub(crate) absorbed: &'a D::Buffer,
+    pub(crate) part: &'a D::Buffer,
+    pub(crate) mixed: &'a D::Buffer,
     /// The attended rows at the head width, their gate, and the gated rows.
-    pub(crate) attended: &'a DeviceBuffer,
-    pub(crate) gate: &'a DeviceBuffer,
-    pub(crate) gated: Rows<'a>,
+    pub(crate) attended: &'a D::Buffer,
+    pub(crate) gate: &'a D::Buffer,
+    pub(crate) gated: Rows<'a, D>,
     /// The mixer output rows, hidden wide.
-    pub(crate) out: &'a DeviceBuffer,
+    pub(crate) out: &'a D::Buffer,
     /// The factors that carry a query into the latent space and a latent to the head width.
-    pub(crate) key_factor: DeviceRange<'a>,
-    pub(crate) value_factor: DeviceRange<'a>,
+    pub(crate) key_factor: D::Range<'a>,
+    pub(crate) value_factor: D::Range<'a>,
     /// The layer's cache and the positions it holds.
-    pub(crate) cache: DeviceRange<'a>,
+    pub(crate) cache: D::Range<'a>,
     pub(crate) cells: usize,
     /// Optional device `i32` position word (`StepParams.pos`) for graph-captured 1-row decode.
-    pub(crate) step_pos: Option<DeviceRange<'a>>,
+    pub(crate) step_pos: Option<D::Range<'a>>,
 }
 
 /// One low-rank attention visit over `n` rows whose first row sits at `p0`.
-pub(crate) fn mix(
-    io: &StepIo<'_>,
+pub(crate) fn mix<D: Device>(
+    io: &StepIo<'_, D>,
     names: &Names,
     d: Dims,
-    rows: &LatentRows<'_>,
+    rows: &LatentRows<'_, D>,
     n: usize,
     p0: usize,
 ) -> Result<(), EngError> {
     let (row, width) = (d.rank + d.rot_dims, d.heads * d.head_dim);
+    if rows.step_pos.is_some() && (n != 1 || io.exact || !(MLA_GROUP..=256).contains(&d.heads)) {
+        return Err(EngError::BadRequest(format!(
+            "{}: step_pos requires a single non-exact row with 8..=256 heads",
+            io.family
+        )));
+    }
     io.mv_role("attn_q", &names.query_low, rows.input, rows.query_low, n)?;
     io.norm_rows(
         n,
@@ -168,43 +193,27 @@ pub(crate) fn mix(
         n,
     )?;
     io.mv_role("attn_k", &names.latent, rows.input, rows.latent, n)?;
-    if let Some(pos_word) = rows.step_pos {
-        if n != 1 || io.exact || !(MLA_GROUP..=256).contains(&d.heads) {
-            return Err(EngError::BadRequest(format!(
-                "{}: step_pos requires a single non-exact row with 8..=256 heads",
-                io.family
-            )));
-        }
-        io.run(BlockOp::mla_kv_prep_step(
-            d.rank,
-            d.rot_dims,
-            rows.cells,
-            d.eps,
-            rows.latent.range(0, row * 4)?,
-            io.raw(&names.latent_norm)?,
-            rows.cache,
-            pos_word,
-        )?)?;
-    } else {
-        io.run(BlockOp::mla_kv_prep(
-            n,
-            d.rank,
-            d.rot_dims,
-            p0,
-            rows.cells,
-            d.eps,
-            rows.latent.range(0, n * row * 4)?,
-            io.raw(&names.latent_norm)?,
-            rows.cache,
-        )?)?;
-    }
-    attend(io, d, rows, n, p0)?;
+    D::mla_kv_prep(
+        io,
+        n,
+        d.rank,
+        d.rot_dims,
+        p0,
+        rows.cells,
+        d.eps,
+        D::buffer_range(rows.latent, 0, n * row * 4)?,
+        io.raw(&names.latent_norm)?,
+        rows.cache,
+        rows.step_pos,
+    )?;
+    D::mla_attend(io, d, rows, n, p0)?;
     io.mv_role("attn_gate", &names.gate, rows.input, rows.gate, n)?;
-    io.quantize(n, width, rows.attended, Some(rows.gate), rows.gated)?;
+    D::gated_mul_rows(io, n, width, rows.attended, rows.gate, rows.gated)?;
     io.mv_role("attn_output", &names.out, rows.gated, rows.out, n)
 }
 
 /// Keys per tile for unabsorbed chunk attention, or 0 when the geometry or scratch declines it.
+#[cfg(any(test, feature = "native-cuda"))]
 fn unabsorbed_tile_keys(
     d: Dims,
     n: usize,
@@ -234,7 +243,7 @@ fn unabsorbed_tile_keys(
 
 /// Maximum token rows that fit in the absorbed scratch buffers (`absorbed`, `mixed`, `part`) for
 /// one absorbed or exact attention sub-tile.
-fn absorbed_row_cap(
+pub(crate) fn absorbed_row_cap(
     d: Dims,
     absorbed_bytes: usize,
     mixed_bytes: usize,
@@ -254,6 +263,7 @@ fn absorbed_row_cap(
 
 /// Runs latent attention over `n` rows at `p0..` from `rows.query` and `rows.cache` into
 /// `rows.attended` (unabsorbed tiled path when eligible, otherwise sub-tiled absorbed path).
+#[cfg(feature = "native-cuda")]
 pub(crate) fn attend(
     io: &StepIo<'_>,
     d: Dims,
@@ -401,11 +411,12 @@ pub(crate) fn attend(
 }
 
 /// Bytes of the partials of `n` rows over `splits` key splits.
-fn part_bytes(d: Dims, n: usize, splits: usize) -> usize {
+pub(crate) fn part_bytes(d: Dims, n: usize, splits: usize) -> usize {
     n * (d.heads / MLA_GROUP) * splits * MLA_GROUP * (d.rank + 4) * 4
 }
 
 /// Key splits for the absorbed score of `n` rows over `keys` visible keys.
+#[cfg(any(test, feature = "native-cuda"))]
 fn absorbed_splits(d: Dims, n: usize, keys: usize, tiled: bool, part_buf_bytes: usize) -> usize {
     let groups = d.heads / MLA_GROUP;
     let cap = part_buf_bytes / part_bytes(d, n, 1);
@@ -428,6 +439,7 @@ fn absorbed_splits(d: Dims, n: usize, keys: usize, tiled: bool, part_buf_bytes: 
 
 /// Scores the absorbed queries of `n` rows at `p0..` against the cached rows and leaves one
 /// partial softmax per row, head and key split in [`LatentRows::part`]. Returns the splits.
+#[cfg(feature = "native-cuda")]
 fn score(
     io: &StepIo<'_>,
     d: Dims,

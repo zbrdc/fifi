@@ -50,8 +50,9 @@ pub(crate) use resident::attn_prep::{
     AttnPrepShape, RopeParams, SlotMode,
 };
 pub(crate) use resident::block_ops::{
-    ClampedRelu2Call, HcBroadcastCall, HcStaticReadCall, LayerNormCall, RmsPlainCall,
-    SigmoidBiasRouteCall, SituRowsCall, VecAddCall, WeightedSumRowsCall,
+    ClampedRelu2Call, GatedMulCall, HcBroadcastCall, HcMeanRowsCall, HcReadCall, HcStaticReadCall,
+    LayerNormCall, RdaPackCall, RmsPlainCall, SigmoidBiasRouteCall, SituRowsCall, VecAddCall,
+    WeightedSumRowsCall,
 };
 pub(crate) use resident::dense_gemm::{GEMM_MAX_M, dense_gemm_mma_enabled};
 pub(crate) use resident::dense_gemv::{
@@ -80,6 +81,7 @@ pub(crate) use resident::gguf_matvec::{
     GgufExpertMatvecCall, GgufExpertSwigluCall, GgufGroupedExpertCall, GgufMatvecCall,
     GgufMoeGroupCall, MetalQuantType, moe_bounds_u32_len,
 };
+pub(crate) use resident::hyper::{HyperMixApplyCall, HyperShape};
 pub(crate) use resident::matvec_expert::ExpertMatvecCall;
 pub(crate) use resident::mla::{
     MLA_GROUP, MLA_PART_STRIDE, MLA_RANK, MLA_ROPE, MLA_TILE, MlaAttnCall, MlaKvPrepCall,

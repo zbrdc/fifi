@@ -19,7 +19,8 @@ use super::rows::{DefaultDevice, Device, Map, Norm, Rows, StepIo, q8};
 use super::scratch::Core;
 use super::site;
 #[cfg(feature = "native-cuda")]
-use super::site::{GatedWeights, MixWeights};
+use super::site::GatedWeights;
+use super::site::MixWeights;
 use super::state::State;
 use super::walk::{Half, Visits};
 use crate::EngError;
@@ -55,7 +56,6 @@ pub(crate) enum Site {
     },
     /// Four streams mixed by learned weights. `halves` names the mix, base and scale tensors of
     /// each half.
-    #[cfg(feature = "native-cuda")]
     Mixed { halves: [[String; 3]; 2] },
     /// A gated residual of streams. Each half norms the streams in groups and reads their mean
     /// under learned mixes into its branch input; its branch reaches each stream under a gate
@@ -244,7 +244,6 @@ pub(crate) enum Scoring {
         sinks: Option<String>,
     },
     /// Low-rank latent attention: one cached latent row per position.
-    #[cfg(feature = "native-cuda")]
     Latent(Box<attend::latent::Names>),
     /// Indexer-scored DeepSeek-style sparse attention without RoPE and with a dual LayerNorm indexer.
     #[allow(
@@ -299,7 +298,6 @@ impl Scoring {
                 .chain(gate.iter().cloned())
                 .chain(sinks.iter().cloned())
                 .collect(),
-            #[cfg(feature = "native-cuda")]
             Self::Latent(latent) => latent.tensors().into_iter().map(str::to_owned).collect(),
             Self::Dsa(dsa) => dsa.tensors().into_iter().map(str::to_owned).collect(),
             Self::Relative => Vec::new(),
@@ -331,7 +329,6 @@ impl Scoring {
             Self::Rotary { stem, gate, .. } => attend::dense_tensors(stem)
                 .chain(gate.iter().cloned())
                 .collect(),
-            #[cfg(feature = "native-cuda")]
             Self::Latent(latent) => latent
                 .dense_tensors()
                 .into_iter()
@@ -527,7 +524,6 @@ impl Layer {
         match &self.site {
             #[cfg(feature = "native-cuda")]
             Site::Routed { routers, .. } => names.extend(routers.iter().flatten().cloned()),
-            #[cfg(feature = "native-cuda")]
             Site::Mixed { halves } => names.extend(halves.iter().flatten().cloned()),
             Site::Gated { halves } => names.extend(halves.iter().flatten().cloned()),
             #[cfg(feature = "native-cuda")]
@@ -651,7 +647,6 @@ impl Layer {
             Site::Plain => Vec::new(),
             #[cfg(feature = "native-cuda")]
             Site::Routed { routers, .. } => routers.iter().flatten().collect(),
-            #[cfg(feature = "native-cuda")]
             Site::Mixed { halves } => halves.iter().flatten().collect(),
             #[cfg(feature = "native-cuda")]
             Site::StaticHyper { halves } => {
@@ -958,12 +953,11 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     }
     /// The widths and the rows of a low-rank attention visit over `n` rows, with the cache and
     /// the factors of slot `slot`.
-    #[cfg(feature = "native-cuda")]
     fn latent(
         &self,
         _slot: usize,
         _n: usize,
-    ) -> Result<(attend::latent::Dims, attend::latent::LatentRows<'_>), EngError> {
+    ) -> Result<(attend::latent::Dims, attend::latent::LatentRows<'_, D>), EngError> {
         unsupported(self.family(), "a low-rank attention layer")
     }
     /// The relative-attention mixer of visit `visit` (slot `slot`) over `n` rows at `p0`,
@@ -1053,8 +1047,7 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn routed_site(&self) -> Result<site::Routed<'_>, EngError> {
         unsupported(self.family(), "a routed residual site")
     }
-    #[cfg(feature = "native-cuda")]
-    fn mixed_site(&self) -> Result<site::Mixed<'_>, EngError> {
+    fn mixed_site(&self) -> Result<site::Mixed<'_, D>, EngError> {
         unsupported(self.family(), "a mixed residual site")
     }
     /// The gated site: how many streams a row holds, the low rank of their mix, and the buffers a
@@ -1266,7 +1259,6 @@ fn read_static_hyper_site<M: Model>(
 #[cfg(any(feature = "native-cuda", test))]
 fn begin_row_width(site: Option<&Site>, hidden: usize, branches: usize) -> Result<usize, EngError> {
     let streams = match site {
-        #[cfg(feature = "native-cuda")]
         Some(Site::Mixed { .. }) => site::MIXED,
         Some(Site::Gated { .. }) => branches,
         #[cfg(feature = "native-cuda")]
@@ -1838,6 +1830,17 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 };
                 (D::buffer_range(cur, 0, n * h * 4)?, branch)
             }
+            Site::Mixed { halves } => {
+                let mixed = m.mixed_site()?;
+                let [mix, base, scale] = &halves[half as usize];
+                let weights = MixWeights {
+                    mix: io.raw(mix)?,
+                    base: io.raw(base)?,
+                    scale: io.raw(scale)?,
+                };
+                mixed.read(&io, weights, cur, n)?;
+                (D::buffer_range(mixed.input, 0, n * h * 4)?, None)
+            }
             Site::Gated { .. } => {
                 return unsupported(m.family(), "a gated residual site on this device");
             }
@@ -1930,6 +1933,10 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                             cache.window = Some(window);
                         }
                         attend::mix(&io, &resolved, &rows, cache, n, at)?;
+                    }
+                    attend::Scoring::Latent(names) => {
+                        let (dims, rows) = m.latent(*slot, n)?;
+                        attend::latent::mix(&io, names, dims, &rows, n, p0)?;
                     }
                     attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
                     attend::Scoring::Dsa(names) => m.dsa(visit, names, *slot, n, p0)?,
@@ -2026,6 +2033,11 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 let x = D::buffer_range(&core.resid[cur], 0, len * 4)?;
                 let out = D::buffer_range(&core.resid[next], 0, len * 4)?;
                 site::add(&io, out, x, normed, len)?;
+                core.cur.set(next);
+            }
+            Site::Mixed { .. } => {
+                let mixed = m.mixed_site()?;
+                mixed.apply(&io, &core.resid[cur], &core.resid[next], branch, n)?;
                 core.cur.set(next);
             }
             Site::Gated { .. } => {

@@ -18,7 +18,6 @@ use crate::kernels::cuda::resident::attn_decode::attn_part_bytes;
 use crate::kernels::cuda::resident::attn_decode_loop::attn_loop_part_bytes;
 
 pub(crate) mod dsa;
-#[cfg(feature = "native-cuda")]
 pub(crate) mod latent;
 pub(crate) mod relative;
 
@@ -75,8 +74,7 @@ impl Scoring {
                     None => Ok(()),
                 }
             }
-            #[cfg(feature = "native-cuda")]
-            (Self::Latent(names), _) => names.check(map),
+            (Self::Latent(names), _) => names.check_on(map),
             (Self::Relative, _) => Ok(()),
             (Self::Dsa(names), _) => names.check_on(map),
             (Self::Sparse { attend, indexer }, dims) => {
@@ -142,6 +140,7 @@ impl Scoring {
                 "{}: an attention layer needs the attention widths",
                 map.family
             ))),
+            (Self::Latent(names), _) => names.check_on(map),
             (Self::Relative, _) => Ok(()),
             (Self::Dsa(names), _) => names.check_on(map),
             (Self::Sparse { attend, indexer }, dims) => {

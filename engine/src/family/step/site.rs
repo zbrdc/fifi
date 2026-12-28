@@ -9,12 +9,10 @@
 //! ([`Mixed::read`]) and the apply mixes the streams and adds the branch output to each
 //! ([`Mixed::apply`]). Every call takes the row count of the chunk; one row is a decode step.
 
-use super::rows::{Device, StepIo};
+use super::rows::{DefaultDevice, Device, StepIo};
 #[cfg(feature = "native-cuda")]
 use super::rows::{Norm, q8};
 use crate::EngError;
-#[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::block_ops::BlockOp;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::hyper::{
     HyperApplyCall, HyperDtype, HyperMixApplyCall, HyperReadCall, HyperScratch, HyperShape,
@@ -31,7 +29,6 @@ use crate::kernels::cuda::resident::router::{RouterLogitsCall, RouterShape};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{DeviceBuffer, DeviceRange};
 
-#[cfg(feature = "native-cuda")]
 const F32: usize = size_of::<f32>();
 
 /// Rows of one `pack_rows` launch.
@@ -47,7 +44,6 @@ const ROUTER_LOGITS: usize = 8;
 const ROUTE_CELL: usize = 6;
 
 /// Streams of one mixed-site row.
-#[cfg(feature = "native-cuda")]
 pub(crate) const MIXED: usize = 4;
 
 #[cfg(feature = "native-cuda")]
@@ -228,77 +224,81 @@ impl Routed<'_> {
 
 /// The mixed site of a model: its constants and the rows a read leaves for the branch and for
 /// the matching apply.
-#[cfg(feature = "native-cuda")]
-pub(crate) struct Mixed<'a> {
+pub(crate) struct Mixed<'a, D: Device = DefaultDevice> {
     pub(crate) hidden: usize,
     pub(crate) eps: f32,
     pub(crate) magnitude: f32,
     /// The branch input rows a read writes.
-    pub(crate) input: &'a DeviceBuffer,
+    pub(crate) input: &'a D::Buffer,
     /// The post weights and the stream-mixing matrix of every row.
-    pub(crate) post: &'a DeviceBuffer,
-    pub(crate) comb: &'a DeviceBuffer,
+    pub(crate) post: &'a D::Buffer,
+    pub(crate) comb: &'a D::Buffer,
 }
 
 /// The raw tensors of one mixed site.
-#[cfg(feature = "native-cuda")]
-pub(crate) struct MixWeights<'a> {
-    pub(crate) mix: DeviceRange<'a>,
-    pub(crate) base: DeviceRange<'a>,
-    pub(crate) scale: DeviceRange<'a>,
+pub(crate) struct MixWeights<'a, D: Device = DefaultDevice> {
+    pub(crate) mix: D::Range<'a>,
+    pub(crate) base: D::Range<'a>,
+    pub(crate) scale: D::Range<'a>,
 }
 
-#[cfg(feature = "native-cuda")]
-impl Mixed<'_> {
+impl<D: Device> Mixed<'_, D> {
     /// The read of `n` rows of the four-stream residual `resid`.
     pub(crate) fn read(
         &self,
-        io: &StepIo<'_>,
-        weights: MixWeights<'_>,
-        resid: &DeviceBuffer,
+        io: &StepIo<'_, D>,
+        weights: MixWeights<'_, D>,
+        resid: &D::Buffer,
         n: usize,
     ) -> Result<(), EngError> {
-        io.run(BlockOp::hc_read(
+        D::hc_read(
+            io,
             n,
             self.hidden,
             self.eps,
             self.magnitude,
-            floats(resid, 0, n * MIXED * self.hidden)?,
+            D::buffer_range(resid, 0, n * MIXED * self.hidden * F32)?,
             weights.mix,
             weights.base,
             weights.scale,
-            floats(self.input, 0, n * self.hidden)?,
-            floats(self.post, 0, n * MIXED)?,
-            floats(self.comb, 0, n * MIXED * MIXED)?,
-        )?)
+            D::buffer_range(self.input, 0, n * self.hidden * F32)?,
+            D::buffer_range(self.post, 0, n * MIXED * F32)?,
+            D::buffer_range(self.comb, 0, n * MIXED * MIXED * F32)?,
+        )
     }
 
     /// The stream update after the branch: `out = comb * resid + post * branch`.
     pub(crate) fn apply(
         &self,
-        io: &StepIo<'_>,
-        resid: &DeviceBuffer,
-        out: &DeviceBuffer,
-        branch: &DeviceBuffer,
+        io: &StepIo<'_, D>,
+        resid: &D::Buffer,
+        out: &D::Buffer,
+        branch: &D::Buffer,
         n: usize,
     ) -> Result<(), EngError> {
-        io.ctx.hyper_mix_apply(
-            io.stream,
-            HyperMixApplyCall {
-                shape: HyperShape {
-                    m: n,
-                    branches: MIXED,
-                    hidden: self.hidden,
-                    rank: 1,
-                },
-                x: floats(resid, 0, n * MIXED * self.hidden)?,
-                out: floats(out, 0, n * MIXED * self.hidden)?,
-                mix: floats(self.comb, 0, n * MIXED * MIXED)?,
-                gate: floats(self.post, 0, n * MIXED)?,
-                block: floats(branch, 0, n * self.hidden)?,
-            },
+        D::hyper_mix_apply(
+            io,
+            n,
+            MIXED,
+            self.hidden,
+            D::buffer_range(resid, 0, n * MIXED * self.hidden * F32)?,
+            D::buffer_range(out, 0, n * MIXED * self.hidden * F32)?,
+            D::buffer_range(self.comb, 0, n * MIXED * MIXED * F32)?,
+            D::buffer_range(self.post, 0, n * MIXED * F32)?,
+            D::buffer_range(branch, 0, n * self.hidden * F32)?,
         )
     }
+}
+
+/// Collapses the four streams of residual row `row` into their mean row in `out`.
+pub(crate) fn hc_mean_row<D: Device>(
+    io: &StepIo<'_, D>,
+    row: usize,
+    hidden: usize,
+    resid: &D::Buffer,
+    out: &D::Buffer,
+) -> Result<(), EngError> {
+    D::hc_mean_row(io, row, hidden, resid, out)
 }
 
 /// Quantizes `n` `h`-wide `f32` site-input rows into `q8_out` with checked byte math.
