@@ -6723,6 +6723,61 @@ impl<E: PartHost> WindowRows for PooledSessions<E> {
     }
 }
 
+/// Reason a card start declines [`PooledSessions`] for a multi-session target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PooledSessionsRefusal {
+    Dflash2Active,
+    EnvDisabled,
+}
+
+impl PooledSessionsRefusal {
+    pub(crate) const fn reason(self) -> &'static str {
+        match self {
+            Self::Dflash2Active => "dflash2 speculation is active",
+            Self::EnvDisabled => "FIFI_STEP_POOLED_SESSIONS is disabled",
+        }
+    }
+}
+
+/// Returns why a card start of `max_seqs` declines [`PooledSessions`], or `None` for pooling or a
+/// single session.
+pub(crate) fn pooled_sessions_refusal(
+    max_seqs: Option<usize>,
+    pooled_env: bool,
+    dflash2: bool,
+) -> Option<PooledSessionsRefusal> {
+    if !max_seqs.is_some_and(|n| n > 1) {
+        return None;
+    }
+    if dflash2 {
+        return Some(PooledSessionsRefusal::Dflash2Active);
+    }
+    if !pooled_env {
+        return Some(PooledSessionsRefusal::EnvDisabled);
+    }
+    None
+}
+
+/// Resolves the funded pooled session count for a card start and logs a notice on DFlash-2
+/// refusal.
+pub(crate) fn resolve_pooled_sessions_with_notice(
+    max_seqs: Option<usize>,
+    pooled_env: bool,
+    dflash2: bool,
+) -> Option<usize> {
+    let refusal = pooled_sessions_refusal(max_seqs, pooled_env, dflash2);
+    if let Some(reason @ PooledSessionsRefusal::Dflash2Active) = refusal
+        && let Some(seqs) = max_seqs
+    {
+        eprintln!(
+            "fifi: pooled multi-session serving disabled (requested max_seqs={}, reason={}). Running single-session executor.",
+            seqs,
+            reason.reason(),
+        );
+    }
+    max_seqs.filter(|n| *n > 1 && refusal.is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14239,5 +14294,51 @@ mod tests {
         eng.step.prefix_store_active_override = Some(true);
         assert!(eng.prefix_store_active());
         assert_eq!(RowStep(&mut eng.step).stepper_prefill_piece(), Some(1024));
+    }
+
+    #[test]
+    fn pooled_sessions_refusal_reports_dflash2_and_env_disable_reasons() {
+        assert_eq!(
+            pooled_sessions_refusal(Some(8), true, true),
+            Some(PooledSessionsRefusal::Dflash2Active)
+        );
+        assert_eq!(
+            pooled_sessions_refusal(Some(8), false, true),
+            Some(PooledSessionsRefusal::Dflash2Active)
+        );
+        assert_eq!(
+            pooled_sessions_refusal(Some(8), false, false),
+            Some(PooledSessionsRefusal::EnvDisabled)
+        );
+        assert_eq!(pooled_sessions_refusal(Some(8), true, false), None);
+        assert_eq!(pooled_sessions_refusal(Some(1), false, true), None);
+        assert_eq!(pooled_sessions_refusal(None, false, true), None);
+        assert!(
+            PooledSessionsRefusal::Dflash2Active
+                .reason()
+                .contains("dflash2")
+        );
+        assert!(
+            PooledSessionsRefusal::EnvDisabled
+                .reason()
+                .contains("FIFI_STEP_POOLED_SESSIONS")
+        );
+        assert_eq!(
+            resolve_pooled_sessions_with_notice(Some(8), true, false),
+            Some(8)
+        );
+        assert_eq!(
+            resolve_pooled_sessions_with_notice(Some(8), true, true),
+            None
+        );
+        assert_eq!(
+            resolve_pooled_sessions_with_notice(Some(8), false, false),
+            None
+        );
+        assert_eq!(
+            resolve_pooled_sessions_with_notice(Some(1), true, false),
+            None
+        );
+        assert_eq!(resolve_pooled_sessions_with_notice(None, true, true), None);
     }
 }

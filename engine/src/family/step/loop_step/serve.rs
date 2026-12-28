@@ -21,6 +21,7 @@ use crate::family::{
     engine_announce::{bounded_context, spawn_planned_either, spawn_planned_engine},
     executor::{EitherExecutor, SerialDecode},
     mem::moe_evict::{MoeEvictQualificationEnvelope, MoeEvictStructuralProfile},
+    pooled_sessions::{pooled_sessions_refusal, resolve_pooled_sessions_with_notice},
     project::cuda::{CudaWeights, served_admission},
     session::{DecodeSession, StoreLimits},
     session_park::SingleEngineGuard,
@@ -288,10 +289,8 @@ pub(crate) fn start(
 /// session, `FIFI_STEP_POOLED_SESSIONS` not off, and no DFlash2 speculation, which runs the
 /// single-session executor.
 pub(crate) fn pools_sessions(max_seqs: Option<usize>, dflash2: bool) -> bool {
-    if !dflash2 && super::step::step_pooled_sessions_from_env() && max_seqs.is_some_and(|n| n > 1) {
-        return true;
-    }
-    false
+    let env = super::step::step_pooled_sessions_from_env();
+    pooled_sessions_refusal(max_seqs, env, dflash2).is_none() && max_seqs.is_some_and(|n| n > 1)
 }
 
 /// Like [`start`], optionally hosting up to `max_seqs` concurrent sessions through
@@ -330,7 +329,8 @@ pub(crate) fn start_with_sessions(
     let dflash2 = crate::family::step::spec_host::Dflash2ServeOptions::from_env()?;
     let mut guard = acquire_card_guard()?;
     let requested = context_limit.map(|limit| limit as usize);
-    let pooled_seqs = max_seqs.filter(|_| pools_sessions(max_seqs, dflash2.is_some()));
+    let env = super::step::step_pooled_sessions_from_env();
+    let pooled_seqs = resolve_pooled_sessions_with_notice(max_seqs, env, dflash2.is_some());
     let piece = geometry.piece_rows;
     if let Some(seqs) = pooled_seqs {
         return spawn_planned_engine(piece, ready_note, "the card", move |stages, announce| {
@@ -589,12 +589,11 @@ pub(crate) fn start_pure_attn_card(
     let requested = context_limit.map(|v| v as usize);
     let piece = geometry.piece_rows;
     let slack = piece.max(16);
-    let pooled_requested = super::step::step_pooled_sessions_from_env() && desc.dflash2.is_none();
-    let sessions_target = if pooled_requested {
-        crate::family::seq_plan::GLOBAL_SESSION_TARGET
-    } else {
-        1
-    };
+    let target = Some(crate::family::seq_plan::GLOBAL_SESSION_TARGET);
+    let env = super::step::step_pooled_sessions_from_env();
+    let sessions_target =
+        resolve_pooled_sessions_with_notice(target, env, desc.dflash2.is_some()).unwrap_or(1);
+    let pooled_requested = sessions_target > 1;
     let exact_sessions = !pooled_requested;
 
     spawn_planned_either(piece, ready_note, "the card", move |stages, announce| {
