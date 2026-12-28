@@ -386,10 +386,10 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
         const int pos0 = first + base;
         const int lb0 = pos0 >> a.block_shift;
         const int off0 = pos0 & a.block_mask;
-        bool single_block = true;
-        size_t phys0 = 0, phys1 = 0;
-        int split_j = nvalid;
-        int n_blk = 1;
+        [[maybe_unused]] bool single_block = true;
+        [[maybe_unused]] size_t phys0 = 0, phys1 = 0;
+        [[maybe_unused]] int split_j = nvalid;
+        [[maybe_unused]] int n_blk = 1;
         if constexpr (kMultiBlock) {
             n_blk = (off0 + nvalid + a.block_mask) >> a.block_shift;
             if (tid == 0) {
@@ -738,9 +738,9 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
         const int nvalid = min(kTile, k_end - base);
         const int lb0 = base >> a.base.block_shift;
         const int off0 = base & a.base.block_mask;
-        bool single_block = true;
-        size_t phys0 = 0, phys1 = 0;
-        int split_j = nvalid;
+        [[maybe_unused]] bool single_block = true;
+        [[maybe_unused]] size_t phys0 = 0, phys1 = 0;
+        [[maybe_unused]] int split_j = nvalid;
         if constexpr (kMultiBlock) {
             const int n_blk = (off0 + nvalid + a.base.block_mask) >> a.base.block_shift;
             if (tid == 0) {
@@ -1054,10 +1054,10 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
         const int pos0 = first + base;
         const int lb0 = pos0 >> a.base.block_shift;
         const int off0 = pos0 & a.base.block_mask;
-        bool single_block = true;
-        size_t phys0 = 0, phys1 = 0;
-        int split_j = nvalid;
-        int n_blk = 1;
+        [[maybe_unused]] bool single_block = true;
+        [[maybe_unused]] size_t phys0 = 0, phys1 = 0;
+        [[maybe_unused]] int split_j = nvalid;
+        [[maybe_unused]] int n_blk = 1;
         if constexpr (kMultiBlock) {
             n_blk = (off0 + nvalid + a.base.block_mask) >> a.base.block_shift;
             if (tid == 0) {
@@ -1501,10 +1501,10 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
         const int pos_b = first + base;
         const int lb0 = pos_b >> a.block_shift;
         const int off0 = pos_b & a.block_mask;
-        bool single_block = true;
-        size_t phys0 = 0, phys1 = 0;
-        int split_j = nvalid;
-        int n_blk = 1;
+        [[maybe_unused]] bool single_block = true;
+        [[maybe_unused]] size_t phys0 = 0, phys1 = 0;
+        [[maybe_unused]] int split_j = nvalid;
+        [[maybe_unused]] int n_blk = 1;
         if constexpr (kMultiBlock) {
             n_blk = (off0 + nvalid + a.block_mask) >> a.block_shift;
             if (tid == 0) {

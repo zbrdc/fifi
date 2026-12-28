@@ -39,9 +39,9 @@ pub(in crate::kernels::cuda) const MAX_ROWS: usize = 256;
 pub(in crate::kernels::cuda) const BT_ROW_BYTES: usize = 24;
 /// Bytes per `StepParams` block.
 pub(in crate::kernels::cuda) const STEP_BYTES: usize = 32;
-/// Head-major slab layout (`[n_kv_head][stride_blocks * 128][elem]`, `INFERENCE_CUDA_KV8_BT_LAYOUT_HEAD_MAJOR`).
+/// Head-major slab layout (`[n_kv_head][stride_blocks * block_tokens][elem]`, `INFERENCE_CUDA_KV8_BT_LAYOUT_HEAD_MAJOR`).
 pub(in crate::kernels::cuda) const LAYOUT_HEAD_MAJOR: u32 = 0;
-/// Block-major slab layout (`[total_blocks][n_kv_head][128][elem]`, `INFERENCE_CUDA_KV8_BT_LAYOUT_BLOCK_MAJOR`).
+/// Block-major slab layout (`[total_blocks][n_kv_head][block_tokens][elem]`, `INFERENCE_CUDA_KV8_BT_LAYOUT_BLOCK_MAJOR`).
 pub(in crate::kernels::cuda) const LAYOUT_BLOCK_MAJOR: u32 = 1;
 
 /// Mirror of `inference_cuda_kv8_bt_row`.
@@ -289,7 +289,12 @@ fn slab_bytes(
     }
     match layout_mode {
         LAYOUT_HEAD_MAJOR => {
-            if code_stride_blocks < total_blocks || scale_stride_blocks < total_blocks {
+            let max_blocks = max_blocks_for(block_tokens);
+            if code_stride_blocks < total_blocks
+                || code_stride_blocks > max_blocks
+                || scale_stride_blocks < total_blocks
+                || scale_stride_blocks > max_blocks
+            {
                 return Err(invalid_argument());
             }
             let code_span_blocks = (n_kv_head - 1)

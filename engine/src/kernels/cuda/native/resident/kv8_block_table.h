@@ -5,8 +5,8 @@
  * contiguous kernels keep their exact register allocation and ABI untouched.
  *
  * Physical KV8 slab layout (shared across all sequences for one layer):
- *   k_codes, v_codes     int8 [n_kv_head][total_blocks * 128][head_dim]
- *   k_scales, v_scales   fp16 [n_kv_head][total_blocks * 128][head_dim / 32]
+ *   k_codes, v_codes     int8 [n_kv_head][total_blocks * block_tokens][head_dim]
+ *   k_scales, v_scales   fp16 [n_kv_head][total_blocks * block_tokens][head_dim / 32]
  *
  * Block size defaults to INFERENCE_CUDA_KV8_BT_BLOCK_TOKENS = 128 (aligned with
  * SessionParkStore::BLOCK_TOKENS and an exact multiple of the 64-key decode tile).
@@ -51,8 +51,8 @@ typedef struct inference_cuda_kv8_bt_row {
 typedef struct inference_cuda_kv8_bt_chunk_args {
     const void *k;           /* f32 [t][n_kv_head][head_dim] */
     const void *v;           /* f32 [t][n_kv_head][head_dim] */
-    void *k_codes;           /* int8 [n_kv_head][total_blocks * 128][head_dim] */
-    void *k_scales;          /* fp16 [n_kv_head][total_blocks * 128][head_dim / 32] */
+    void *k_codes;           /* int8 [n_kv_head][total_blocks * block_tokens][head_dim] */
+    void *k_scales;          /* fp16 [n_kv_head][total_blocks * block_tokens][head_dim / 32] */
     void *v_codes;
     void *v_scales;
     const void *block_table; /* device uint32_t[max_blocks], 4-aligned */

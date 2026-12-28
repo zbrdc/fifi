@@ -71,9 +71,9 @@ fn rule(tag: &str, detail: &str) -> EngError {
 /// Physical memory axis order of a shared KV8 layer slab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kv8BtSlabLayout {
-    /// Head-major `[n_kv_head][stride_blocks * 128][elem]` (conventional or VMM fixed-VA stride).
+    /// Head-major `[n_kv_head][stride_blocks * block_tokens][elem]` (conventional or VMM fixed-VA stride).
     HeadMajor,
-    /// Block-major `[total_blocks][n_kv_head][128][elem]` (single contiguous VA tail for VMM).
+    /// Block-major `[total_blocks][n_kv_head][block_tokens][elem]` (single contiguous VA tail for VMM).
     BlockMajor,
 }
 
@@ -792,7 +792,7 @@ impl CudaContext {
 
     /// Queues two-stage shared-prefix cascade decode attention over a shared physical block pool.
     /// Caller proves that all `call.rows.len() >= 2` sequences share physical blocks
-    /// `0..(shared_prefix_tokens / 128)` and each has `kv_len > shared_prefix_tokens`.
+    /// `0..(shared_prefix_tokens / block_tokens)` and each has `kv_len > shared_prefix_tokens`.
     pub(crate) fn kv8_bt_cascade_decode_multi(
         &self,
         stream: &DeviceStream,
@@ -910,7 +910,7 @@ impl CudaContext {
         })
     }
 
-    /// Queues a single-launch D2D block copy (`src_block -> dst_block`, `valid_tokens` in `1..=128`)
+    /// Queues a single-launch D2D block copy (`src_block -> dst_block`, `valid_tokens` in `1..=block_tokens`)
     /// across all KV heads and all four KV8 planes for CoW partial-tail sequence forks.
     pub(crate) fn kv8_bt_copy_block(
         &self,
