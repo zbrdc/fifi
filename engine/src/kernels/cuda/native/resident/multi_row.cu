@@ -363,7 +363,7 @@ __global__ void kv16_append_multi_k(const float *k, const float *v, const infere
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const char *step = (const char *)rows[t].step;
     const long long pos = *(const int *)(step + INFERENCE_CUDA_STEP_POS_OFFSET);
-    if (pos < 0 || (ring == 0 && pos >= rows[t].cells)) {
+    if (pos < 0 || pos >= (ring > 0 ? (long long)kMaxCells : (long long)rows[t].cells)) {
         if (h == 0 && d == 0) atomicOr((int *)(step + INFERENCE_CUDA_STEP_STATUS_OFFSET), kStatusInvalidStepState);
         return;
     }

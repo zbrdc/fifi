@@ -184,9 +184,10 @@ int inference_cuda_attn_decode_multi_launch(const inference_cuda_attn_decode_mul
                                             void *stream, int *out_stage);
 
 /* The fp16 append for n rows of n sequences: row r writes its k and v rows (f32 [n][n_kv_head]
- * [head_dim], rounded to nearest even) to cell *pos of rows[r].k_codes and rows[r].v_codes, the
- * fp16 planes [cells][n_kv_head][head_dim], where pos is the position word of rows[r].step. A row
- * whose position is outside [0, cells) writes nothing and ORs mask 4 into its own status word. */
+ * [head_dim], rounded to nearest even) to cell *pos (ring == 0) or *pos % ring (ring > 0) of
+ * rows[r].k_codes and rows[r].v_codes, the fp16 planes [cells][n_kv_head][head_dim], where pos is
+ * the position word of rows[r].step. A row whose position is outside [0, cells) (ring == 0) or
+ * [0, kMaxCells) (ring > 0) writes nothing and ORs mask 4 into its own status word. */
 typedef struct inference_cuda_kv16_append_multi_args {
     const void *k;        /* f32 [n][n_kv_head][head_dim] */
     const void *v;

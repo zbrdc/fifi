@@ -2419,10 +2419,13 @@ fn plane16(rng: &mut Rng) -> Vec<u8> {
 }
 
 fn row16(rng: &mut Rng, pos: i32, kv_len: i32) -> Row16Bytes {
-    let mut step = StepParams::new(1, pos.max(0))
-        .expect("step")
-        .to_bytes()
-        .to_vec();
+    let mut step = StepParams::new(
+        1,
+        pos.clamp(0, crate::kernels::cuda::resident::step_params::POS_MAX),
+    )
+    .expect("step")
+    .to_bytes()
+    .to_vec();
     step[4..8].copy_from_slice(&pos.to_le_bytes());
     step[8..12].copy_from_slice(&kv_len.to_le_bytes());
     Row16Bytes {
@@ -2521,6 +2524,75 @@ fn the_fp16_append_writes_each_rows_rounded_cell_and_refuses_a_bad_row_alone() {
             "status word, row {r}"
         );
     }
+}
+
+#[test]
+fn the_fp16_append_ring_enforces_kmaxcells_cap_and_refuses_bad_rows_alone() {
+    if !testkit::device_present("kv16_append_multi ring kMaxCells cap") {
+        return;
+    }
+    const RING: usize = 64;
+    // Mirrors native kMaxCells ((1 << 30) - 1).
+    const K_MAX_CELLS: i32 = crate::kernels::cuda::resident::step_params::WORD_MAX;
+    let rig = Rig::new();
+    let positions = [
+        0,
+        RING as i32,
+        K_MAX_CELLS - 1,
+        -1,
+        K_MAX_CELLS,
+        K_MAX_CELLS + 7,
+    ];
+    let n = positions.len();
+    let mut rng = Rng::new(0x6d52_0402);
+    let rows: Vec<Row16Bytes> = positions
+        .iter()
+        .map(|&p| row16(&mut rng, p, p.saturating_add(1)))
+        .collect();
+    let row_floats = N_KV * D;
+    let k = normal(&mut rng, n * row_floats, 1.0);
+    let v = normal(&mut rng, n * row_floats, 1.0);
+    let (k_b, v_b) = (rig.up(&k), rig.up(&v));
+    let bufs: Vec<Row16Buffers> = rows.iter().map(|r| upload_row16(&rig, r)).collect();
+    let table = rig
+        .ctx
+        .kv_rows(&bufs.iter().map(kv_row16).collect::<Vec<_>>())
+        .expect("table");
+    rig.ctx
+        .kv16_append_multi(
+            &rig.stream,
+            Append16MultiCall {
+                n_kv_head: N_KV,
+                head_dim: D,
+                k: k_b.range(0, n * row_floats * 4).unwrap(),
+                v: v_b.range(0, n * row_floats * 4).unwrap(),
+                rows: &table,
+                ring: RING,
+            },
+        )
+        .expect("append");
+    for (r, (&pos, row)) in positions.iter().zip(&rows).enumerate() {
+        let (mut k_want, mut v_want) = (row.k.clone(), row.v.clone());
+        let mut status = 0i32;
+        if (0..K_MAX_CELLS).contains(&pos) {
+            let cell = (pos as usize) % RING;
+            let at = cell * row_floats * 2;
+            let src = r * row_floats..(r + 1) * row_floats;
+            k_want[at..at + row_floats * 2].copy_from_slice(&halves(&k[src.clone()]));
+            v_want[at..at + row_floats * 2].copy_from_slice(&halves(&v[src]));
+        } else {
+            status = 4;
+        }
+        assert_eq!(rig.read(&bufs[r].k, PLANE16), k_want, "k plane, row {r}");
+        assert_eq!(rig.read(&bufs[r].v, PLANE16), v_want, "v plane, row {r}");
+        let step = rig.read(&bufs[r].step, STEP_BYTES);
+        assert_eq!(
+            i32::from_le_bytes(step[16..20].try_into().unwrap()),
+            status,
+            "status word, row {r}"
+        );
+    }
+    rig.ctx.ensure_usable().expect("context stays usable");
 }
 
 fn attn16_shape(m: usize) -> AttnShape {
