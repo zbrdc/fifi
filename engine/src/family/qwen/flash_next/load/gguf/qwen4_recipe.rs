@@ -82,7 +82,10 @@ mod step {
     }
 }
 
-#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 pub(in crate::family::qwen::flash_next) use self::step::qwen4_step_plan;
 
 #[cfg(test)]

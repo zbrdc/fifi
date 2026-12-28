@@ -5219,3 +5219,81 @@ fn raw_bf16_opt_in_plans_and_uploads_while_unmarked_bf16_matrix_stays_rejected()
         ),
     }
 }
+
+#[test]
+fn merge_raw_funded_commits_and_releases_ledger_on_drop() {
+    use crate::family::mem::resource_ledger::{
+        IssuedWorkerGrantGuard, PhysicalMemoryDomain, ResourceOwnerKind, StageDemand, WorkerDevice,
+    };
+    let ctx = std::rc::Rc::new(CudaContext::new().expect("create the CUDA context"));
+    let buf = ctx.upload(&[0u8; 64]).expect("upload raw");
+    let raw = CudaWeight::Raw {
+        name: "funded_raw".to_owned(),
+        ty: GgufType::F32,
+        buffer: buf,
+    };
+    let bytes = raw.physical_device_bytes() as u64;
+    assert_eq!(bytes, 64);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key = "cuda:test:merge_raw_funded";
+    let parent = std::sync::Arc::new(ResourceLedger::discrete(1 << 20, 1 << 20));
+    parent
+        .attach_host_ledger(dir.path().to_path_buf(), Some(key.to_owned()), None)
+        .expect("attach parent host ledger");
+    let owner = parent.register_owner(ResourceOwnerKind::Engine, "merge_raw_funded test");
+    let demand = StageDemand {
+        ledger: std::sync::Arc::clone(&parent),
+        owner,
+        key: key.to_owned(),
+        bytes: 4096,
+        free_floor: 0,
+    };
+    let grants = ResourceLedger::try_reserve_worker_set(&[demand], 0, 0, 0).expect("reserve set");
+    grants[0]
+        .bind_worker_set(1, || Ok(std::process::id()))
+        .expect("bind worker");
+    let specs: Vec<_> = grants
+        .iter()
+        .map(IssuedWorkerGrantGuard::worker_grant_spec)
+        .collect();
+    let payload = serde_json::to_string(&specs).expect("serialize grant");
+    let (children, _) =
+        ResourceLedger::claim_worker_set(&payload, &[key.to_owned()], 1 << 20, |_| {
+            Ok(WorkerDevice {
+                total: 1 << 20,
+                free: 1 << 20,
+            })
+        })
+        .expect("claim worker");
+    let ledger = std::sync::Arc::clone(&children[0]);
+
+    let mut set = CudaWeights::from_weights(Vec::new()).expect("empty set");
+    set.merge_raw_funded(vec![raw], &ledger, ResourceCategory::DenseWeights)
+        .expect("merge_raw_funded");
+    assert!(set.get("funded_raw").is_some());
+    assert_eq!(
+        ledger
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::DenseWeights
+            )
+            .backed_bytes,
+        bytes
+    );
+
+    drop(set);
+    assert_eq!(
+        ledger
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::DenseWeights
+            )
+            .backed_bytes,
+        0
+    );
+    drop(children);
+    drop(grants);
+}

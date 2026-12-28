@@ -96,6 +96,41 @@ pub(crate) fn start_engine_resolved(
         }
         let _ = selection;
     }
+    let loop_step_env = super::cuda_loop_step::read_loop_step_env()?;
+    if loop_step_env
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        let wants_on = loop_step_env.as_deref().map(str::trim) == Some("1");
+        let model = if wants_on && cfg!(all(feature = "native-cuda", target_os = "linux")) {
+            super::load::gguf::GgufModel::open(model_dir)?
+        } else {
+            None
+        };
+        let enabled = super::cuda_loop_step::resolve_loop_step_selection(
+            loop_step_env.as_deref(),
+            model.is_some(),
+        )?;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if enabled {
+            let model = model.ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "engine config: {}=1 requires a qwen4exp GGUF checkpoint",
+                    super::cuda_loop_step::LOOP_STEP_ENV
+                ))
+            })?;
+            let started = super::cuda_loop_step::start_qwen4_loop_step(
+                model,
+                tokenizer_dir,
+                options,
+                prefix_reuse,
+                kv_cache,
+                ready_note,
+            )?;
+            return Ok((started, None));
+        }
+        let _ = enabled;
+    }
     // A directory that starts from a pack keeps the pack's start, whatever GGUF lies beside it,
     // unless `INFERENCE_FLASH_NEXT_GGUF_SERVE` is on: the staged start pins its tokenizer through
     // the same manifest lookup and cannot run without one, so with the switch on a GGUF

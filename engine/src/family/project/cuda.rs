@@ -359,6 +359,12 @@ impl CudaWeights {
                     weight.name()
                 )));
             }
+            if weight.host_mapped_bytes() != 0 {
+                return Err(EngError::BadRequest(format!(
+                    "merge_raw refuses host-mapped CudaWeight::Raw for {}",
+                    weight.name()
+                )));
+            }
             if self.index.contains_key(weight.name()) || !seen.insert(weight.name()) {
                 return Err(EngError::Checkpoint(format!(
                     "duplicate weight {} in merge_raw",

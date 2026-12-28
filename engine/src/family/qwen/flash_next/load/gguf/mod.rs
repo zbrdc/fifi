@@ -48,7 +48,10 @@ pub(crate) mod plan;
 mod ple_weights;
 pub(super) mod projector;
 mod qwen4_recipe;
-#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 pub(in crate::family::qwen::flash_next) use self::qwen4_recipe::qwen4_step_plan;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod route_classifier_probe;

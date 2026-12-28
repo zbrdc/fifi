@@ -5,6 +5,7 @@
 
 mod artifact;
 mod cuda;
+pub(crate) mod cuda_loop_step;
 mod deltanet;
 pub(crate) mod factory;
 pub(crate) mod metal_serve;
