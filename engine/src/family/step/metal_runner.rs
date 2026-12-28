@@ -1153,9 +1153,7 @@ impl MetalStepRunner {
         let header = map.header();
         let arch = "mellum";
         let reject = |what: String| EngError::Checkpoint(format!("{arch}: {what}"));
-        if header.meta("general.architecture") != Some(&MetaValue::String(arch.to_owned())) {
-            return Err(reject("general.architecture is not mellum".to_owned()));
-        }
+        crate::family::gguf_model::expect_architecture(header, arch, reject)?;
         let count = |key: &str| header.meta_arch_nonzero_usize(arch, key);
         let real = |key: &str| header.meta_arch_positive_f32(arch, key);
         let opt_real = |key: &str, default: f32| {
@@ -3567,6 +3565,10 @@ mod tests {
     }
 
     fn write_synthetic_mellum_gguf(path: &Path) {
+        write_synthetic_mellum_gguf_with_arch(path, Some("mellum"));
+    }
+
+    fn write_synthetic_mellum_gguf_with_arch(path: &Path, arch: Option<&str>) {
         let hidden = 256usize;
         let ff = 256usize;
         let vocab = 64usize;
@@ -3705,7 +3707,11 @@ mod tests {
 
         let tokens: Vec<String> = (0..vocab).map(|i| format!("tok_{i}")).collect();
         let mut kv = Vec::new();
-        write_kv_str(&mut kv, "general.architecture", "mellum");
+        let mut total_kv = 20u64;
+        if let Some(arch) = arch {
+            write_kv_str(&mut kv, "general.architecture", arch);
+            total_kv += 1;
+        }
         write_kv_u32(&mut kv, "general.alignment", 32);
         write_kv_u32(&mut kv, "mellum.block_count", 2);
         write_kv_u32(&mut kv, "mellum.context_length", 1024);
@@ -3731,7 +3737,6 @@ mod tests {
         write_kv_f32(&mut kv, "mellum.rope.freq_base", 500_000.0);
         write_kv_f32(&mut kv, "mellum.rope.freq_base_swa", 500_000.0);
         write_kv_str_array(&mut kv, "tokenizer.ggml.tokens", &tokens);
-        let total_kv = 21u64;
 
         let mut header = Vec::new();
         header.extend_from_slice(b"GGUF");
@@ -3805,6 +3810,44 @@ mod tests {
         assert!(
             max_diff <= 5e-4,
             "mellum prefill+decode vs sequential decode max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn open_gguf_mellum_rejects_wrong_and_missing_architecture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let wrong_path = dir.path().join("wrong-arch.gguf");
+        write_synthetic_mellum_gguf_with_arch(&wrong_path, Some("llama"));
+        let err = match MetalStepRunner::open_gguf_mellum(&wrong_path, 16, 4) {
+            Ok(_) => panic!("expected wrong architecture to be rejected"),
+            Err(err) => err,
+        };
+        let EngError::Checkpoint(msg) = err else {
+            panic!("expected EngError::Checkpoint, got {err:?}");
+        };
+        assert!(
+            msg.contains("mellum:")
+                && msg.contains("general.architecture")
+                && msg.contains("\"llama\"")
+                && msg.contains("\"mellum\""),
+            "unexpected error message: {msg}"
+        );
+
+        let missing_path = dir.path().join("missing-arch.gguf");
+        write_synthetic_mellum_gguf_with_arch(&missing_path, None);
+        let err = match MetalStepRunner::open_gguf_mellum(&missing_path, 16, 4) {
+            Ok(_) => panic!("expected missing architecture to be rejected"),
+            Err(err) => err,
+        };
+        let EngError::Checkpoint(msg) = err else {
+            panic!("expected EngError::Checkpoint, got {err:?}");
+        };
+        assert!(
+            msg.contains("mellum:")
+                && msg.contains("general.architecture")
+                && msg.contains("missing"),
+            "unexpected error message: {msg}"
         );
     }
 
