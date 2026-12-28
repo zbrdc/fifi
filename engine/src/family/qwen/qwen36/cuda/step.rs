@@ -2715,6 +2715,7 @@ impl<'a> QwenResidentStep<'a> {
             && !self.tiered_mode
             && self.res.paged.is_none()
             && self.res.sparse.is_none()
+            && self.state.kv_transform().is_none()
             && !self.head_is_tiled()
             && !self.moe_is_tiled()
             && self.shortlist_on
@@ -2756,6 +2757,10 @@ impl<'a> QwenResidentStep<'a> {
             return Err(EngError::BadRequest(
                 "window decode requires an admitted prefill arena".to_owned(),
             ));
+        }
+        let tx = !self.state.kv_transform().is_none();
+        if tx || parts.iter().any(|p| !p.state.kv_transform().is_none()) {
+            return Err(EngError::BadRequest("window decode: transformed KV".into()));
         }
         // Pre-validate every part and ensure WindowScratch once across the whole window before
         // launching chunk 0, so a late-chunk validation or OOM failure never leaves an earlier

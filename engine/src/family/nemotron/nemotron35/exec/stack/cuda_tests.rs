@@ -471,8 +471,13 @@ fn host_shared_parts_batch_matches_solo_stacks() {
     solo_c.prefill(&[0]).unwrap();
 
     let before_a = part_a.attention_keys(1).map(<[f32]>::to_vec);
-    let err = NemotronStack::step_parts(&mut [&mut part_a, &mut part_b], &[0, 99], &[false, false])
-        .unwrap_err();
+    let err = NemotronStack::step_parts_deferred(
+        &mut [&mut part_a, &mut part_b],
+        &[0, 99],
+        &[false, false],
+        &[false; 2],
+    )
+    .unwrap_err();
     assert!(
         matches!(err, EngError::BadRequest(_) | EngError::Checkpoint(_)),
         "{err:?}"
@@ -487,8 +492,13 @@ fn host_shared_parts_batch_matches_solo_stacks() {
             part_c.last_prediction().unwrap(),
         ];
         let need = [round == 0, true, false];
-        NemotronStack::step_parts(&mut [&mut part_a, &mut part_b, &mut part_c], &tokens, &need)
-            .unwrap();
+        NemotronStack::step_parts_deferred(
+            &mut [&mut part_a, &mut part_b, &mut part_c],
+            &tokens,
+            &need,
+            &[false; 3],
+        )
+        .unwrap();
         let want_a = solo_a.step_for_decode(tokens[0], need[0]).unwrap();
         let want_b = solo_b.step_for_decode(tokens[1], need[1]).unwrap();
         let want_c = solo_c.step_for_decode(tokens[2], need[2]).unwrap();
@@ -512,7 +522,9 @@ fn host_shared_parts_batch_matches_solo_stacks() {
     assert_ne!(part_a.attention_keys(1), part_b.attention_keys(1));
     let mut too_many: Vec<_> = (0..9).map(|_| base.new_part().unwrap()).collect();
     let mut too_many_refs: Vec<_> = too_many.iter_mut().collect();
-    let over = NemotronStack::step_parts(&mut too_many_refs, &[0; 9], &[false; 9]).unwrap_err();
+    let over =
+        NemotronStack::step_parts_deferred(&mut too_many_refs, &[0; 9], &[false; 9], &[false; 9])
+            .unwrap_err();
     assert!(
         matches!(over, EngError::BadRequest(_) | EngError::Checkpoint(_)),
         "{over:?}"
@@ -557,8 +569,13 @@ fn cuda_shared_parts_batch_matches_solo_stacks() {
             1 => [false, true, false],
             _ => [false, false, false],
         };
-        NemotronStack::step_parts(&mut [&mut part_a, &mut part_b, &mut part_c], &tokens, &need)
-            .unwrap();
+        NemotronStack::step_parts_deferred(
+            &mut [&mut part_a, &mut part_b, &mut part_c],
+            &tokens,
+            &need,
+            &[false; 3],
+        )
+        .unwrap();
         let want_a = cpu_a.step_for_decode(tokens[0], need[0]).unwrap();
         let want_b = cpu_b.step_for_decode(tokens[1], need[1]).unwrap();
         let want_c = cpu_c.step_for_decode(tokens[2], need[2]).unwrap();
@@ -1419,7 +1436,13 @@ fn cuda_mamba_device_chain_matches_cpu_across_prefill_decode_and_parts() {
     part_b.prefill(&[2, 0]).unwrap();
     cpu_b.prefill(&[2, 0]).unwrap();
     let before = cuda.device_mamba_count();
-    NemotronStack::step_parts(&mut [&mut part_a, &mut part_b], &[1, 0], &[false, false]).unwrap();
+    NemotronStack::step_parts_deferred(
+        &mut [&mut part_a, &mut part_b],
+        &[1, 0],
+        &[false, false],
+        &[false; 2],
+    )
+    .unwrap();
     cpu_a.step_for_decode(1, false).unwrap();
     cpu_b.step_for_decode(0, false).unwrap();
     assert_eq!(cuda.device_mamba_count(), before + 2);

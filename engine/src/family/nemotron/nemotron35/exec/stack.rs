@@ -874,20 +874,6 @@ impl<S: WeightSource> NemotronStack<S> {
         Ok(())
     }
 
-    /// Steps one exact row per part through the shared weights in one layer-major pass.
-    ///
-    /// Mamba and attention stay per-row over each part's own recurrent and key/value state; routed MoE
-    /// runs its existing batched row path. Attention key and value writes are logged so a failed pass leaves
-    /// every part untouched and the caller can retry the already-sampled rows sequentially.
-    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-    pub(crate) fn step_parts(
-        parts: &mut [&mut Self],
-        tokens: &[u32],
-        need_logits: &[bool],
-    ) -> Result<(), EngError> {
-        Self::step_parts_inner(parts, tokens, need_logits, None)
-    }
-
     /// Batched step that skips LM head projection for rows where `defer_head[i]` is true.
     pub(crate) fn step_parts_deferred(
         parts: &mut [&mut Self],
