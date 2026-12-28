@@ -577,6 +577,11 @@ pub(crate) fn planned_loop_passes() -> Result<usize, EngError> {
 
 #[cfg(feature = "native-cuda")]
 pub(crate) mod cuda;
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) mod recipe;
 pub mod reference;
 pub(crate) mod serve;
 

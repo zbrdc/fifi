@@ -2123,9 +2123,14 @@ fn start_raon1(
         prefix_reuse,
         ready_note,
     )?;
+    let (backend, backend_origin) = if raon1::serve::raon_metal_active() {
+        ("metal", crate::capability::effective::Origin::Environment)
+    } else {
+        ("cuda", crate::capability::effective::Origin::Derived)
+    };
     let effective = shared_served_effective(
-        "cuda",
-        crate::capability::effective::Origin::Derived,
+        backend,
+        backend_origin,
         "gguf",
         file,
         started.context_limit,

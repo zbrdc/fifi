@@ -54,9 +54,37 @@ fn raon_pool_preference_from_env() -> Result<crate::family::session_park::PoolPr
     )
 }
 
+/// Switch for opt-in native Metal serving of Raon-1 (`MetalStepRunner` + `open_gguf_mixed_latent`).
+///
+/// Unset, empty, or `0` keeps Raon-1 Metal disabled. Real GGUF parity and performance
+/// qualification on Apple Silicon remain pending. Serving requires `--features native-metal` on
+/// macOS aarch64 and explicit `FIFI_RAON_METAL=1`.
+pub(crate) const RAON_METAL_ENV: &str = "FIFI_RAON_METAL";
+
+/// Reports whether the caller opts in with `FIFI_RAON_METAL=1`.
+pub(crate) fn raon_metal_enabled() -> Result<bool, EngError> {
+    crate::family::step::metal_serve::parse_opt_in_flag(
+        RAON_METAL_ENV,
+        std::env::var(RAON_METAL_ENV).ok().as_deref(),
+    )
+}
+
+/// Reports true only on macOS aarch64 `native-metal` builds with `FIFI_RAON_METAL=1`.
+pub(crate) fn raon_metal_active() -> bool {
+    cfg!(all(
+        not(feature = "native-cuda"),
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )) && raon_metal_enabled().unwrap_or(false)
+}
+
 /// Starts the engine thread for the GGUF at `model_path` (the file, or a directory with one Raon-1
 /// GGUF). `context_limit` is the configured limit. `None` derives it from device memory.
-#[cfg(not(feature = "native-cuda"))]
+#[cfg(not(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+)))]
 pub(crate) fn start_raon1_engine(
     model_path: &Path,
     context_limit: Option<u32>,
@@ -74,7 +102,7 @@ pub(crate) fn start_raon1_engine(
         ready_note,
     );
     Err(EngError::BadRequest(
-        "engine config: Raon-1 serves on CUDA; build with --features native-cuda on Linux".into(),
+        "engine config: Raon-1 serves on CUDA (--features native-cuda) or opt-in Apple Silicon Metal (--features native-metal with FIFI_RAON_METAL=1)".into(),
     ))
 }
 
@@ -82,6 +110,215 @@ pub(crate) fn start_raon1_engine(
 pub(crate) use device::start_raon1_engine;
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) use device::{RaonStep, start_raon1_pooled_engine};
+#[cfg(all(
+    not(feature = "native-cuda"),
+    feature = "native-metal",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+pub(crate) use metal_device::start_raon1_engine;
+
+#[cfg(all(
+    not(feature = "native-cuda"),
+    feature = "native-metal",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+mod metal_device {
+    use super::*;
+    use crate::family::executor::KEPT_LIMITS;
+    use crate::family::raon::raon1::recipe::{CONV, CONVS, TIME_RANK, build_loop_layers};
+    use crate::family::raon::raon1::{open_raon_1_mini_preview, planned_loop_passes, reference};
+    use crate::family::step::layout::PositionEncoding;
+    use crate::family::step::metal_runner::{MetalStepRunner, MixedLatentMetalSpec};
+    use crate::family::step::metal_serve::{
+        MetalLaunchSpec, resolve_metal_prefill_chunk_from_env, spawn_metal_step_engine,
+    };
+    use crate::family::step::{attend::latent, delta, ffn, moe};
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    const DEFAULT_METAL_CONTEXT: u32 = 8_192;
+    const MAX_METAL_CONTEXT: u32 = 262_144;
+
+    pub(crate) fn start_raon1_engine(
+        model_path: &Path,
+        context_limit: Option<u32>,
+        bundle: TokenizerBundle,
+        kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
+        prefix_reuse: bool,
+        ready_note: ReadyNote,
+    ) -> Result<StartedEngine, EngError> {
+        if !raon_metal_enabled()? {
+            return Err(EngError::BadRequest(
+                "engine config: Raon-1 native Metal serving requires explicit FIFI_RAON_METAL=1 (opt-in pending real GGUF qualification on Apple Silicon)".into(),
+            ));
+        }
+        let (_, files) = crate::family::gguf_select::candidates(model_path)?;
+        let path = files
+            .first()
+            .map(|file| file.path.clone())
+            .ok_or_else(|| EngError::Checkpoint("raon1 metal: no GGUF file found".into()))?;
+        let context_limit = context_limit.unwrap_or(DEFAULT_METAL_CONTEXT);
+        if !(2..=MAX_METAL_CONTEXT).contains(&context_limit) {
+            return Err(EngError::BadRequest(format!(
+                "engine config: raon1 Metal context_limit must be between 2 and {MAX_METAL_CONTEXT}, found {context_limit}"
+            )));
+        }
+        let (max_chunk, chunk_source) = resolve_metal_prefill_chunk_from_env(None, context_limit)?;
+        let (engine, context_limit) = spawn_metal_step_engine(
+            MetalLaunchSpec {
+                label: "raon1 metal",
+                open_stage: "opening Raon-1 Metal GGUF",
+                family_dir: "raon1",
+                adapter: "step.raon1.metal",
+                selection_note: format!("selection=opt_in({RAON_METAL_ENV}=1)"),
+                gguf_path: path,
+                context_limit,
+                max_chunk,
+                chunk_source,
+                bundle: &bundle,
+                kv_cache,
+                reuse_limits: prefix_reuse.then_some(KEPT_LIMITS),
+                numeric_path: format!("raon1-metal-f16-mla;prefill={max_chunk}"),
+                default_on: false,
+                ready_note,
+            },
+            |path, cache_rows, max_chunk| {
+                MetalStepRunner::open_gguf_mixed_latent(
+                    path,
+                    cache_rows,
+                    max_chunk,
+                    build_raon1_metal_spec,
+                )
+            },
+        )?;
+        Ok(StartedEngine {
+            engine,
+            bundle,
+            context_limit,
+        })
+    }
+
+    fn build_raon1_metal_spec(
+        path: &Path,
+        ctx: &crate::kernels::metal::MetalContext,
+        weights: &mut crate::kernels::metal::MetalWeights,
+        _cache_rows: usize,
+        _max_chunk: usize,
+    ) -> Result<MixedLatentMetalSpec, EngError> {
+        let model = open_raon_1_mini_preview(path, None)?;
+        let spec = model.spec();
+        let hy = reference::hyper(&model, spec)?;
+        if !hy.weights_norm {
+            return Err(EngError::Checkpoint(
+                "raon1 metal: expert_weights_norm must be true for the shared sigmoid router"
+                    .into(),
+            ));
+        }
+        let passes = planned_loop_passes()?;
+        let (layers, mla_of_slot) = build_loop_layers(spec, &hy, passes)?;
+        let heads = spec.heads as usize;
+        let head_dim = spec.head_dim as usize;
+        let width = heads * head_dim;
+        let rank = spec.kv_latent as usize;
+        let rope = (spec.kv_a_width - spec.kv_latent) as usize;
+        let conv_kernel = spec.conv_kernel as usize;
+
+        for layer in (0..spec.layers).filter(|l| !spec.mla_layers.contains(l)) {
+            let mut taps = Vec::with_capacity(3 * width * conv_kernel);
+            for name in CONVS {
+                taps.extend(model.read_f32(&format!("blk.{layer}.{name}.weight"))?);
+            }
+            weights.insert_raw(
+                format!("blk.{layer}.{CONV}"),
+                ctx.upload(&f32_bytes(&taps))?,
+            );
+        }
+
+        let mut factors = Vec::with_capacity(spec.mla_layers.len());
+        let mut slot_to_factor = Vec::with_capacity(mla_of_slot.len());
+        for &layer in spec.mla_layers {
+            let wk_b = ctx.upload(&f32_bytes(
+                &model.read_f32(&format!("blk.{layer}.attn_k_b.weight"))?,
+            ))?;
+            let wv_b = ctx.upload(&f32_bytes(
+                &model.read_f32(&format!("blk.{layer}.attn_v_b.weight"))?,
+            ))?;
+            factors.push((wk_b, wv_b));
+        }
+        for physical in mla_of_slot {
+            let idx = spec
+                .mla_layers
+                .iter()
+                .position(|&l| l == physical)
+                .ok_or_else(|| {
+                    EngError::Checkpoint(format!(
+                        "raon1 metal: attention slot references non-MLA layer {physical}"
+                    ))
+                })?;
+            slot_to_factor.push(idx);
+        }
+
+        let dense_inter = spec.dense_inter as usize;
+        let moe_inter = spec.moe_inter as usize;
+        Ok(MixedLatentMetalSpec {
+            family: FAMILY,
+            hidden: spec.hidden as usize,
+            vocab: spec.vocab as usize,
+            context: MAX_METAL_CONTEXT as usize,
+            eps: hy.norm_eps,
+            ffn_join: ffn::Join::Situ {
+                beta: hy.situ_beta,
+                linear_beta: hy.situ_linear_beta,
+            },
+            layers,
+            delta_dims: delta::Dims {
+                key_heads: heads,
+                key_dim: head_dim,
+                value_heads: heads,
+                value_dim: head_dim,
+                conv_kernel,
+                conv_dim: 3 * width,
+            },
+            channel_time_rank: TIME_RANK,
+            latent_dims: latent::Dims {
+                heads,
+                head_dim: spec.v_head as usize,
+                key_dim: spec.k_head as usize,
+                rank,
+                rot_dims: rope,
+                query_rank: spec.q_lora as usize,
+                scale: 1.0 / ((spec.k_head as usize + rope) as f32).sqrt(),
+                eps: hy.latent_eps,
+            },
+            slot_to_factor,
+            factors,
+            hc_eps: hy.hc_eps,
+            hc_magnitude: hy.hc_magnitude,
+            moe: Some(moe::Dims {
+                hidden: spec.hidden as usize,
+                inner: moe_inter,
+                experts: spec.experts as usize,
+                used: hy.used_experts,
+                gated_shared: false,
+            }),
+            dense_ff: Some(dense_inter),
+            shared_ff: Some(moe_inter),
+            max_ff: dense_inter.max(moe_inter),
+            position_encoding: PositionEncoding::rotary(
+                hy.rope_dim,
+                10_000.0,
+                1.0,
+                0,
+                [0, 0, 0],
+                None,
+            ),
+        })
+    }
+}
 
 #[cfg(feature = "native-cuda")]
 mod device {
@@ -609,5 +846,18 @@ mod tests {
         };
         assert_eq!(parse(None), PoolPreference::Auto(DEFAULT_POOLED_MAX_SEQS));
         assert_eq!(parse(Some("0")), PoolPreference::ForceSerial);
+    }
+
+    #[test]
+    fn raon_metal_opt_in_flag_defaults_off_and_checks_values() {
+        use crate::family::step::metal_serve::parse_opt_in_flag;
+        assert!(!parse_opt_in_flag(RAON_METAL_ENV, None).unwrap());
+        assert!(!parse_opt_in_flag(RAON_METAL_ENV, Some("")).unwrap());
+        assert!(!parse_opt_in_flag(RAON_METAL_ENV, Some("0")).unwrap());
+        assert!(parse_opt_in_flag(RAON_METAL_ENV, Some("1")).unwrap());
+        assert!(matches!(
+            parse_opt_in_flag(RAON_METAL_ENV, Some("yes")),
+            Err(EngError::BadRequest(_))
+        ));
     }
 }

@@ -19,6 +19,7 @@ use super::moe;
 use super::recipe::{Forward, Layer, Mixer, Model, Scoring, Site, Walk, gate_fuses};
 use super::rows::{Metal, Out, Rows, StepIo, q8};
 use super::scratch::{Core, OnMetal, Widths, Zeroed};
+use super::site;
 use super::snapshot::SnapshotShape;
 use super::state::State;
 use super::state_disk::{RowStreamingReassembler, SparseSlotParts, export_sparse_snapshot_slot};
@@ -31,7 +32,8 @@ use crate::family::session::{Kept, TokenStepper, sample_logits};
 use crate::family::yarn_policy::{self, RopeScaleOverride, YarnPolicy};
 use crate::kernels::metal::resident::tail_reduce::{SHORTLIST_K, TailScratch};
 use crate::kernels::metal::{
-    DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalWeights, WeightMap,
+    DeviceBuffer as MetalBuffer, HcBroadcastCall, HcMeanRowsCall, MetalContext, MetalFrame,
+    MetalWeights, WeightMap,
 };
 use crate::weights::{GgufHeader, MetaValue};
 
@@ -99,6 +101,124 @@ fn read_u32_word(buffer: &MetalBuffer) -> Result<u32, EngError> {
     })?))
 }
 
+/// Model-agnostic geometry passed by a mixed-stream channel-delta + latent-attention family into
+/// [`MetalStepRunner::open_gguf_mixed_latent`].
+pub(crate) struct MixedLatentMetalSpec {
+    pub(crate) family: &'static str,
+    pub(crate) hidden: usize,
+    pub(crate) vocab: usize,
+    pub(crate) context: usize,
+    pub(crate) eps: f32,
+    pub(crate) ffn_join: Join,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) delta_dims: delta::Dims,
+    pub(crate) channel_time_rank: usize,
+    pub(crate) latent_dims: attend::latent::Dims,
+    pub(crate) slot_to_factor: Vec<usize>,
+    pub(crate) factors: Vec<(MetalBuffer, MetalBuffer)>,
+    pub(crate) hc_eps: f32,
+    pub(crate) hc_magnitude: f32,
+    pub(crate) moe: Option<moe::Dims>,
+    pub(crate) dense_ff: Option<usize>,
+    pub(crate) shared_ff: Option<usize>,
+    pub(crate) max_ff: usize,
+    pub(crate) position_encoding: PositionEncoding,
+}
+
+struct MetalMixedSiteScratch {
+    eps: f32,
+    magnitude: f32,
+    branch: MetalBuffer,
+    post: MetalBuffer,
+    comb: MetalBuffer,
+    head: MetalBuffer,
+}
+
+struct MetalChannelDeltaScratch {
+    low: MetalBuffer,
+    decay_in: MetalBuffer,
+    decay: MetalBuffer,
+    gate_in: MetalBuffer,
+    beta: MetalBuffer,
+    delta: MetalBuffer,
+    strengths: MetalBuffer,
+}
+
+struct MetalLatentScratch {
+    dims: attend::latent::Dims,
+    factors: Vec<(MetalBuffer, MetalBuffer)>,
+    slot_to_factor: Vec<usize>,
+    query_low: MetalBuffer,
+    query_low_q8: MetalBuffer,
+    query: MetalBuffer,
+    latent: MetalBuffer,
+    absorbed: MetalBuffer,
+    part: MetalBuffer,
+    mixed: MetalBuffer,
+    attended: MetalBuffer,
+    gate: MetalBuffer,
+    gated: MetalBuffer,
+    gated_q8: MetalBuffer,
+}
+
+fn alloc_mixed_latent_scratch(
+    ctx: &MetalContext,
+    max_chunk: usize,
+    spec: &MixedLatentMetalSpec,
+) -> Result<
+    (
+        MetalMixedSiteScratch,
+        MetalChannelDeltaScratch,
+        MetalLatentScratch,
+    ),
+    EngError,
+> {
+    let streams = site::MIXED;
+    let hidden = spec.hidden;
+    let vh = spec.delta_dims.value_heads;
+    let vd = spec.delta_dims.value_dim;
+    let delta_width = vh * vd;
+    let mixed = MetalMixedSiteScratch {
+        eps: spec.hc_eps,
+        magnitude: spec.hc_magnitude,
+        branch: ctx.allocate(max_chunk * hidden * 4)?,
+        post: ctx.allocate(max_chunk * streams * 4)?,
+        comb: ctx.allocate(max_chunk * streams * streams * 4)?,
+        head: ctx.allocate(hidden * 4)?,
+    };
+    let channel = MetalChannelDeltaScratch {
+        low: ctx.allocate(max_chunk * spec.channel_time_rank * 4)?,
+        decay_in: ctx.allocate(max_chunk * delta_width * 4)?,
+        decay: ctx.allocate(max_chunk * delta_width * 4)?,
+        gate_in: ctx.allocate(max_chunk * delta_width * 4)?,
+        beta: ctx.allocate(max_chunk * vh * 4)?,
+        delta: ctx.allocate(max_chunk * vh * 4)?,
+        strengths: ctx.allocate(max_chunk * (delta_width + vh) * 4)?,
+    };
+    let d = spec.latent_dims;
+    let row = d.rank + d.rot_dims;
+    let q_row = d.key_dim + d.rot_dims;
+    let attn_w = d.heads * d.head_dim;
+    let sub_rows = max_chunk.clamp(1, 128);
+    let latent = MetalLatentScratch {
+        dims: d,
+        factors: Vec::new(),
+        slot_to_factor: spec.slot_to_factor.clone(),
+        query_low: ctx.allocate(max_chunk * d.query_rank * 4)?,
+        query_low_q8: ctx.allocate(q8(d.query_rank, max_chunk))?,
+        query: ctx.allocate(max_chunk * d.heads * q_row * 4)?,
+        latent: ctx.allocate(max_chunk * row * 4)?,
+        absorbed: ctx.allocate(sub_rows * d.heads * row * 4)?,
+        part: ctx.allocate(attend::latent::PART_ROWS * 8 * (d.rank + 4) * 4)?,
+        mixed: ctx.allocate(sub_rows * d.heads * d.rank * 4)?,
+        attended: ctx.allocate(max_chunk * attn_w * 4)?,
+        gate: ctx.allocate(max_chunk * attn_w * 4)?,
+        gated: ctx.allocate(max_chunk * attn_w * 4)?,
+        gated_q8: ctx.allocate(q8(attn_w, max_chunk))?,
+    };
+    Ok((mixed, channel, latent))
+}
+
 /// Shared resident Metal runner executing any [`Layer`] recipe over mapped GGUF weights.
 pub(crate) struct MetalStepRunner {
     ctx: MetalContext,
@@ -115,6 +235,10 @@ pub(crate) struct MetalStepRunner {
     dense_ff: Option<usize>,
     shared_ff: Option<usize>,
     ffn_scratch: Option<(MetalBuffer, MetalBuffer, MetalBuffer)>,
+    ffn_join: Join,
+    mixed_site: Option<MetalMixedSiteScratch>,
+    channel_delta: Option<MetalChannelDeltaScratch>,
+    latent: Option<MetalLatentScratch>,
     core: Core<MetalBuffer>,
     state: State<MetalBuffer>,
     attn_query: MetalBuffer,
@@ -518,6 +642,10 @@ impl MetalStepRunner {
             dense_ff: None,
             shared_ff,
             ffn_scratch,
+            ffn_join: Join::Swiglu,
+            mixed_site: None,
+            channel_delta: None,
+            latent: None,
             core,
             state,
             attn_query,
@@ -742,6 +870,10 @@ impl MetalStepRunner {
             dense_ff: spec.dense_ff,
             shared_ff: spec.shared_ff,
             ffn_scratch,
+            ffn_join: Join::Swiglu,
+            mixed_site: None,
+            channel_delta: None,
+            latent: None,
             core,
             state,
             attn_query,
@@ -766,6 +898,211 @@ impl MetalStepRunner {
             derived: super::derived_attention::metal_runtime::MetalStepDerived::disabled(),
         };
 
+        runner.finish_open()
+    }
+
+    /// Opens a mixed-stream, channel-delta, and absorbed latent-attention GGUF zero-copy on
+    /// Metal from a caller-supplied [`MixedLatentMetalSpec`].
+    pub(crate) fn open_gguf_mixed_latent(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+        build_spec: impl FnOnce(
+            &Path,
+            &MetalContext,
+            &mut MetalWeights,
+            usize,
+            usize,
+        ) -> Result<MixedLatentMetalSpec, EngError>,
+    ) -> Result<Self, EngError> {
+        if cache_rows == 0 || max_chunk == 0 {
+            return Err(EngError::BadRequest(format!(
+                "MetalStepRunner requires positive cache_rows ({cache_rows}) and max_chunk ({max_chunk})"
+            )));
+        }
+        let ctx = MetalContext::new()?;
+        let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
+        let weights_bytes = ctx.live_bytes();
+        let weights_hex = crate::weights::sha256_hex(
+            &crate::weights::gguf_identity_digest(map.header(), path, None)
+                .map_err(|error| EngError::Checkpoint(format!("metal prefix identity: {error}")))?,
+        );
+        let mut weights = MetalWeights::from_map(map);
+        let mut spec = build_spec(path, &ctx, &mut weights, cache_rows, max_chunk)?;
+        if cache_rows > spec.context.saturating_add(1) {
+            return Err(EngError::BadRequest(format!(
+                "{}: requested cache_rows {cache_rows} exceeds model context {} + 1",
+                spec.family, spec.context
+            )));
+        }
+        if spec.layers.is_empty()
+            || !spec.hc_eps.is_finite()
+            || spec.hc_eps <= 0.0
+            || !spec.hc_magnitude.is_finite()
+            || spec.hc_magnitude <= 0.0
+            || spec.channel_time_rank == 0
+        {
+            return Err(EngError::BadRequest(format!(
+                "{}: invalid mixed-latent Metal spec",
+                spec.family
+            )));
+        }
+        let delta_slots = spec
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, Mixer::Delta { .. }))
+            .count();
+        if delta_slots > 0 && spec.delta_dims.conv_kernel < 2 {
+            return Err(EngError::BadRequest(format!(
+                "{}: delta conv_kernel must be >= 2, found {}",
+                spec.family, spec.delta_dims.conv_kernel
+            )));
+        }
+        let mut latent_slots = 0usize;
+        for layer in &spec.layers {
+            match &layer.mixer {
+                Mixer::Attend {
+                    scoring: Scoring::Latent(_),
+                    ..
+                } => latent_slots += 1,
+                Mixer::Attend { .. } => {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: open_gguf_mixed_latent accepts only Scoring::Latent attention layers",
+                        spec.family
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if spec.factors.is_empty()
+            || spec.slot_to_factor.len() != latent_slots
+            || spec.slot_to_factor.iter().any(|&i| i >= spec.factors.len())
+        {
+            return Err(EngError::BadRequest(format!(
+                "{}: invalid latent factor mapping ({} slots, {} map entries, {} factors)",
+                spec.family,
+                latent_slots,
+                spec.slot_to_factor.len(),
+                spec.factors.len()
+            )));
+        }
+        let alloc = Zeroed(OnMetal(&ctx));
+        let delta_width = spec.delta_dims.value_heads * spec.delta_dims.value_dim;
+        let latent_width = spec.latent_dims.heads * spec.latent_dims.head_dim;
+        let core = Core::new(
+            &alloc,
+            Widths {
+                rows: max_chunk,
+                hidden: spec.hidden,
+                streams: site::MIXED,
+                proj: spec.delta_dims.conv_dim,
+                conv: spec.delta_dims.conv_dim,
+                read: delta_width.max(latent_width),
+                product: 0,
+                vocab: spec.vocab,
+                fixup: 4,
+            },
+        )?;
+        let moe = spec
+            .moe
+            .map(|dims| Ok::<_, EngError>((dims, moe::Scratch::new(&alloc, dims, max_chunk)?)))
+            .transpose()?;
+        let ffn_scratch = if spec.max_ff > 0 {
+            Some((
+                ctx.allocate(max_chunk * 2 * spec.max_ff * 4)?,
+                ctx.allocate(max_chunk * spec.max_ff * 4)?,
+                ctx.allocate(q8(spec.max_ff, max_chunk))?,
+            ))
+        } else {
+            None
+        };
+        let (mixed, channel, mut latent) = alloc_mixed_latent_scratch(&ctx, max_chunk, &spec)?;
+        latent.factors = std::mem::take(&mut spec.factors);
+        let attn_query = ctx.allocate(16)?;
+        let attn_part = ctx.allocate(16)?;
+        let inv_freq = ctx.allocate(16)?;
+        let pos_buf = ctx.upload(&0i32.to_le_bytes())?;
+        let kv_len_buf = ctx.upload(&1i32.to_le_bytes())?;
+        let attn_status = ctx.upload(&0i32.to_le_bytes())?;
+
+        let scratch_bytes = ctx.live_bytes().saturating_sub(weights_bytes);
+        let mut layout_builder =
+            StepStateLayout::builder(cache_rows).position_encoding(spec.position_encoding.clone());
+        if delta_slots > 0 {
+            layout_builder = layout_builder.recurrent_with_kind(
+                RecurrentKind::DeltaNet,
+                delta_slots,
+                spec.delta_dims.conv_dim * (spec.delta_dims.conv_kernel - 1),
+                spec.delta_dims.value_heads * spec.delta_dims.key_dim * spec.delta_dims.value_dim,
+            );
+        }
+        let mla_row = (spec.latent_dims.rank + spec.latent_dims.rot_dims) as u64;
+        for _ in 0..latent_slots {
+            layout_builder = layout_builder.push_attention(AttentionSpec::single_plane(
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 1,
+                    head_dim: mla_row,
+                },
+                None,
+            ));
+        }
+        let state_layout = layout_builder.finalize()?;
+        let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
+        let kv_bytes = metal_kv_admit_bytes(&state_layout, None);
+        super::metal_serve::check_metal_working_set_admission(
+            spec.family,
+            weights_bytes,
+            kv_bytes,
+            scratch_bytes,
+            cache_rows,
+            ctx.recommended_max_working_set_size()?,
+        )?;
+        let state = open_metal_state(&alloc, &state_layout, None, spec.family)?;
+        let frame = MetalFrame::new(ctx.frame());
+        let tail = TailScratch::new(&ctx)?;
+        let runner = Self {
+            ctx,
+            frame,
+            tail,
+            weights,
+            layers: spec.layers,
+            delta_dims: Some(spec.delta_dims),
+            attn_dims: None,
+            attn_slot_dims: Vec::new(),
+            attn_slot_window: Vec::new(),
+            attn_slot_swa: Vec::new(),
+            moe,
+            dense_ff: spec.dense_ff,
+            shared_ff: spec.shared_ff,
+            ffn_scratch,
+            ffn_join: spec.ffn_join,
+            mixed_site: Some(mixed),
+            channel_delta: Some(channel),
+            latent: Some(latent),
+            core,
+            state,
+            attn_query,
+            attn_part,
+            inv_freq,
+            inv_freq_swa: None,
+            pos_buf,
+            kv_len_buf,
+            attn_status,
+            hidden: spec.hidden,
+            vocab: spec.vocab,
+            eps: spec.eps,
+            embed_norm_eps: None,
+            final_softcap: None,
+            max_chunk,
+            cache_rows,
+            family: spec.family,
+            snapshot_shape,
+            position_encoding: spec.position_encoding,
+            weights_hex,
+            streaming_restore: None,
+            derived: super::derived_attention::metal_runtime::MetalStepDerived::disabled(),
+        };
         runner.finish_open()
     }
 
@@ -1074,6 +1411,10 @@ impl MetalStepRunner {
             dense_ff: None,
             shared_ff: None,
             ffn_scratch: None,
+            ffn_join: Join::Swiglu,
+            mixed_site: None,
+            channel_delta: None,
+            latent: None,
             core,
             state,
             attn_query,
@@ -1652,6 +1993,22 @@ impl MetalStepRunner {
         Ok(())
     }
 
+    fn write_input_rows(&self, host_rows: &[f32], n: usize) -> Result<(), EngError> {
+        self.core.cur.set(0);
+        if let Some(ms) = &self.mixed_site {
+            ms.branch.write(0, &f32_bytes(host_rows))?;
+            self.frame.borrow_mut().hc_broadcast(HcBroadcastCall {
+                rows: n,
+                streams: site::MIXED,
+                dim: self.hidden,
+                src: ms.branch.range(0, n * self.hidden * 4)?,
+                dst: self.core.resid[0].range(0, n * site::MIXED * self.hidden * 4)?,
+            })
+        } else {
+            self.core.resid[0].write(0, &f32_bytes(host_rows))
+        }
+    }
+
     /// Feeds `tokens` starting at `p0` through the trunk in chunks of at most `max_chunk`,
     /// advancing recurrent and KV cache state without running the output head.
     ///
@@ -1689,7 +2046,7 @@ impl MetalStepRunner {
                 self.kv_len_buf
                     .write(0, &((pos + 1) as i32).to_le_bytes())?;
             }
-            self.core.resid[0].write(0, &f32_bytes(&host_rows))?;
+            self.write_input_rows(&host_rows, n)?;
             let _drv = self.derived.scope();
             walk::visits(&mut Walk(self), n, pos, |_, _| Ok(()))?;
             drop(_drv);
@@ -1720,13 +2077,18 @@ impl MetalStepRunner {
         self.pos_buf.write(0, &(pos as i32).to_le_bytes())?;
         self.kv_len_buf
             .write(0, &((pos + 1) as i32).to_le_bytes())?;
-        self.core.resid[0].write(0, &f32_bytes(&row))?;
+        self.write_input_rows(&row, 1)?;
         let _drv = self.derived.scope();
         walk::visits(&mut Walk(self), 1, pos, |_, _| Ok(()))?;
         drop(_drv);
         let io = self.io(false);
         let cur = self.core.cur.get();
-        let x = self.core.resid[cur].range(0, self.hidden * 4)?;
+        let x = if let Some(ms) = &self.mixed_site {
+            site::hc_mean_row(&io, 0, self.hidden, &self.core.resid[cur], &ms.head)?;
+            ms.head.range(0, self.hidden * 4)?
+        } else {
+            self.core.resid[cur].range(0, self.hidden * 4)?
+        };
         let head = Head {
             norm: Some(io.raw("output_norm.weight")?),
             eps: self.eps,
@@ -1880,8 +2242,21 @@ impl MetalStepRunner {
                     .tail
                     .batch_logits()
                     .expect("allocated batch logits scratch");
-                let x = self.core.resid[cur]
-                    .range(offset * self.hidden * 4, tile_n * self.hidden * 4)?;
+                let x = if let Some(ms) = &self.mixed_site {
+                    let row_stride = site::MIXED * self.hidden * 4;
+                    self.frame.borrow_mut().hc_mean_rows(HcMeanRowsCall {
+                        rows: tile_n,
+                        streams: site::MIXED,
+                        dim: self.hidden,
+                        resid: self.core.resid[cur]
+                            .range(offset * row_stride, tile_n * row_stride)?,
+                        out: ms.branch.range(0, tile_n * self.hidden * 4)?,
+                    })?;
+                    ms.branch.range(0, tile_n * self.hidden * 4)?
+                } else {
+                    self.core.resid[cur]
+                        .range(offset * self.hidden * 4, tile_n * self.hidden * 4)?
+                };
                 let normed_f32 = self.core.normed.range(0, tile_n * self.hidden * 4)?;
                 let normed_q8 = self.core.normed_q8.range(0, q8(self.hidden, tile_n))?;
                 {
@@ -2003,7 +2378,83 @@ impl Model<Metal> for MetalStepRunner {
         let dims = self.delta_dims.ok_or_else(|| {
             EngError::BadRequest(format!("{}: no delta dims configured", self.family))
         })?;
-        Ok((dims, None))
+        let channel = self.channel_delta.as_ref().map(|c| delta::ChannelRows {
+            low: &c.low,
+            decay_in: &c.decay_in,
+            decay: &c.decay,
+            gate_in: &c.gate_in,
+            beta: &c.beta,
+            delta: &c.delta,
+            strengths: &c.strengths,
+        });
+        Ok((dims, channel))
+    }
+
+    fn mixed_site(&self) -> Result<site::Mixed<'_, Metal>, EngError> {
+        let Some(ms) = &self.mixed_site else {
+            return Err(EngError::BadRequest(format!(
+                "{}: no mixed residual site configured",
+                self.family
+            )));
+        };
+        Ok(site::Mixed {
+            hidden: self.hidden,
+            eps: ms.eps,
+            magnitude: ms.magnitude,
+            input: &ms.branch,
+            post: &ms.post,
+            comb: &ms.comb,
+        })
+    }
+
+    fn latent(
+        &self,
+        slot: usize,
+        _n: usize,
+    ) -> Result<(attend::latent::Dims, attend::latent::LatentRows<'_, Metal>), EngError> {
+        let Some(lat) = &self.latent else {
+            return Err(EngError::BadRequest(format!(
+                "{}: no latent attention scratch configured",
+                self.family
+            )));
+        };
+        let (wk_b, wv_b) = lat
+            .slot_to_factor
+            .get(slot)
+            .and_then(|&idx| lat.factors.get(idx))
+            .ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "{}: no latent factors for slot {slot}",
+                    self.family
+                ))
+            })?;
+        let d = lat.dims;
+        let row = d.rank + d.rot_dims;
+        Ok((
+            d,
+            attend::latent::LatentRows {
+                input: self.core.normed_rows(),
+                query_low: &lat.query_low,
+                query_low_q8: &lat.query_low_q8,
+                query: &lat.query,
+                latent: &lat.latent,
+                absorbed: &lat.absorbed,
+                part: &lat.part,
+                mixed: &lat.mixed,
+                attended: &lat.attended,
+                gate: &lat.gate,
+                gated: Rows::both(&lat.gated_q8, &lat.gated),
+                out: &self.core.mix_out,
+                key_factor: wk_b.range(0, wk_b.bytes())?,
+                value_factor: wv_b.range(0, wv_b.bytes())?,
+                cache: self
+                    .state
+                    .key_buffer(slot)?
+                    .range(0, self.cache_rows * row * 2)?,
+                cells: self.cache_rows,
+                step_pos: None,
+            },
+        ))
     }
 
     fn attend(
@@ -2068,7 +2519,7 @@ impl Model<Metal> for MetalStepRunner {
                 self.family
             )));
         };
-        Ok((Join::Swiglu, self.make_ffn_scratch(inner, n, "dense FFN")?))
+        Ok((self.ffn_join, self.make_ffn_scratch(inner, n, "dense FFN")?))
     }
 
     fn routed_opt(
@@ -2092,7 +2543,7 @@ impl Model<Metal> for MetalStepRunner {
             .shared_ff
             .map(|inner| self.make_ffn_scratch(inner, n, "shared MoE FFN"))
             .transpose()?;
-        Ok(((*dims, Join::Swiglu), scratch, shared))
+        Ok(((*dims, self.ffn_join), scratch, shared))
     }
 }
 
@@ -4662,5 +5113,570 @@ mod tests {
                 stats.rings_used
             );
         }
+    }
+
+    fn write_synthetic_mixed_latent_gguf(path: &Path) {
+        let hidden = 64usize;
+        let ff = 64usize;
+        let moe_ff = 64usize;
+        let vocab = 32usize;
+        let experts = 4usize;
+        let time_rank = 16usize;
+        let heads = 8usize;
+        let head_dim = 128usize;
+        let delta_heads = 1usize;
+        let delta_w = delta_heads * head_dim;
+        let rank = 512usize;
+        let rope = 64usize;
+        let row = rank + rope;
+        let q_lora = 64usize;
+        let q_row = head_dim + rope;
+        let attn_w = heads * head_dim;
+        let conv_k = 4usize;
+
+        struct TSpec {
+            name: String,
+            dims: Vec<u64>,
+            ggml_type: u32,
+            data: Vec<u8>,
+        }
+        let mut tensors: Vec<TSpec> = Vec::new();
+        let gen_f32 = |len: usize, seed: u64, scale: f32| -> Vec<f32> {
+            let mut s = seed;
+            (0..len)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    (((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * scale
+                })
+                .collect()
+        };
+        let add_f32 = |ts: &mut Vec<TSpec>, name: String, dims: Vec<u64>, vals: &[f32]| {
+            ts.push(TSpec {
+                name,
+                dims,
+                ggml_type: 0,
+                data: f32_bytes(vals),
+            });
+        };
+        let add_f16 = |ts: &mut Vec<TSpec>, name: String, dims: Vec<u64>, seed: u64, scale: f32| {
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            let mut bytes = Vec::with_capacity(n * 2);
+            for v in gen_f32(n, seed, scale) {
+                bytes.extend_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
+            }
+            ts.push(TSpec {
+                name,
+                dims,
+                ggml_type: 1,
+                data: bytes,
+            });
+        };
+        let add_q = |ts: &mut Vec<TSpec>,
+                     name: String,
+                     dims: Vec<u64>,
+                     q: MetalQuantType,
+                     gtype: u32,
+                     seed: u64| {
+            let cols = dims[0] as usize;
+            let rows: usize = dims[1..].iter().map(|&d| d as usize).product();
+            ts.push(TSpec {
+                name,
+                dims,
+                ggml_type: gtype,
+                data: make_quant_bytes(q, rows, cols, seed),
+            });
+        };
+
+        add_q(
+            &mut tensors,
+            "token_embd.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            MetalQuantType::Q80,
+            8,
+            10,
+        );
+        add_q(
+            &mut tensors,
+            "output.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            MetalQuantType::Q80,
+            8,
+            11,
+        );
+        add_f32(
+            &mut tensors,
+            "output_norm.weight".into(),
+            vec![hidden as u64],
+            &vec![1.0f32; hidden],
+        );
+
+        for layer in 0..2usize {
+            let base = 100 + layer as u64 * 40;
+            add_f32(
+                &mut tensors,
+                format!("blk.{layer}.attn_norm.weight"),
+                vec![hidden as u64],
+                &vec![1.0f32; hidden],
+            );
+            add_f32(
+                &mut tensors,
+                format!("blk.{layer}.ffn_norm.weight"),
+                vec![hidden as u64],
+                &vec![1.0f32; hidden],
+            );
+            for (idx, hname) in ["attn", "ffn"].iter().enumerate() {
+                add_f16(
+                    &mut tensors,
+                    format!("blk.{layer}.hc_{hname}_fn.weight"),
+                    vec![hidden as u64, 4, 17],
+                    base + idx as u64,
+                    0.08,
+                );
+                add_f32(
+                    &mut tensors,
+                    format!("blk.{layer}.hc_{hname}_base.weight"),
+                    vec![17],
+                    &gen_f32(17, base + 5 + idx as u64, 0.1),
+                );
+                add_f32(
+                    &mut tensors,
+                    format!("blk.{layer}.hc_{hname}_scale.weight"),
+                    vec![4],
+                    &[0.1, 0.1, 0.1, 0.0],
+                );
+            }
+        }
+
+        // Layer 0: channel-decay DeltaNet + dense SiTU FFN.
+        for (i, t) in ["attn_q", "attn_k", "attn_v", "ssm_g"].iter().enumerate() {
+            add_f16(
+                &mut tensors,
+                format!("blk.0.{t}.weight"),
+                vec![hidden as u64, delta_w as u64],
+                200 + i as u64,
+                0.1,
+            );
+        }
+        add_f16(
+            &mut tensors,
+            "blk.0.attn_output.weight".into(),
+            vec![delta_w as u64, hidden as u64],
+            210,
+            0.1,
+        );
+        add_f16(
+            &mut tensors,
+            "blk.0.ssm_f_a.weight".into(),
+            vec![hidden as u64, time_rank as u64],
+            211,
+            0.1,
+        );
+        add_f16(
+            &mut tensors,
+            "blk.0.ssm_f_b.weight".into(),
+            vec![time_rank as u64, delta_w as u64],
+            212,
+            0.1,
+        );
+        add_f16(
+            &mut tensors,
+            "blk.0.ssm_beta.weight".into(),
+            vec![hidden as u64, delta_heads as u64],
+            213,
+            0.1,
+        );
+        add_f16(
+            &mut tensors,
+            "blk.0.ssm_rda.weight".into(),
+            vec![hidden as u64, delta_heads as u64],
+            214,
+            0.1,
+        );
+        add_f32(
+            &mut tensors,
+            "blk.0.ssm_conv1d.weight".into(),
+            vec![conv_k as u64, (3 * delta_w) as u64],
+            &gen_f32(3 * delta_w * conv_k, 215, 0.15),
+        );
+        add_f32(
+            &mut tensors,
+            "blk.0.ssm_a".into(),
+            vec![delta_heads as u64],
+            &[-0.5],
+        );
+        add_f32(
+            &mut tensors,
+            "blk.0.ssm_dt.bias".into(),
+            vec![delta_w as u64],
+            &gen_f32(delta_w, 216, 0.1),
+        );
+        add_f32(
+            &mut tensors,
+            "blk.0.ssm_norm.weight".into(),
+            vec![head_dim as u64],
+            &vec![1.0f32; head_dim],
+        );
+        for (i, t) in ["gate", "up", "down"].iter().enumerate() {
+            let dims = if *t == "down" {
+                vec![ff as u64, hidden as u64]
+            } else {
+                vec![hidden as u64, ff as u64]
+            };
+            add_f16(
+                &mut tensors,
+                format!("blk.0.ffn_{t}.weight"),
+                dims,
+                220 + i as u64,
+                0.1,
+            );
+        }
+
+        // Layer 1: absorbed MLA + routed MoE (Sigmoid/Device + Q5_0 down experts) + shared SiTU.
+        add_f16(
+            &mut tensors,
+            "blk.1.attn_q_a.weight".into(),
+            vec![hidden as u64, q_lora as u64],
+            300,
+            0.1,
+        );
+        add_f32(
+            &mut tensors,
+            "blk.1.attn_q_a_norm.weight".into(),
+            vec![q_lora as u64],
+            &vec![1.0f32; q_lora],
+        );
+        add_f16(
+            &mut tensors,
+            "blk.1.attn_q_b.weight".into(),
+            vec![q_lora as u64, (heads * q_row) as u64],
+            301,
+            0.08,
+        );
+        add_f16(
+            &mut tensors,
+            "blk.1.attn_kv_a_mqa.weight".into(),
+            vec![hidden as u64, row as u64],
+            302,
+            0.08,
+        );
+        add_f32(
+            &mut tensors,
+            "blk.1.attn_kv_a_norm.weight".into(),
+            vec![rank as u64],
+            &vec![1.0f32; rank],
+        );
+        add_f16(
+            &mut tensors,
+            "blk.1.attn_gate.weight".into(),
+            vec![hidden as u64, attn_w as u64],
+            303,
+            0.08,
+        );
+        add_f16(
+            &mut tensors,
+            "blk.1.attn_output.weight".into(),
+            vec![attn_w as u64, hidden as u64],
+            304,
+            0.08,
+        );
+        add_f32(
+            &mut tensors,
+            "blk.1.ffn_gate_inp.weight".into(),
+            vec![hidden as u64, experts as u64],
+            &gen_f32(experts * hidden, 310, 0.1),
+        );
+        add_f32(
+            &mut tensors,
+            "blk.1.exp_probs_b.bias".into(),
+            vec![experts as u64],
+            &[0.1, -0.05, 0.02, -0.01],
+        );
+        add_q(
+            &mut tensors,
+            "blk.1.ffn_gate_exps.weight".into(),
+            vec![hidden as u64, moe_ff as u64, experts as u64],
+            MetalQuantType::Q80,
+            8,
+            311,
+        );
+        add_q(
+            &mut tensors,
+            "blk.1.ffn_up_exps.weight".into(),
+            vec![hidden as u64, moe_ff as u64, experts as u64],
+            MetalQuantType::Q80,
+            8,
+            312,
+        );
+        add_q(
+            &mut tensors,
+            "blk.1.ffn_down_exps.weight".into(),
+            vec![moe_ff as u64, hidden as u64, experts as u64],
+            MetalQuantType::Q50,
+            6,
+            313,
+        );
+        for (i, t) in ["gate", "up", "down"].iter().enumerate() {
+            let dims = if *t == "down" {
+                vec![moe_ff as u64, hidden as u64]
+            } else {
+                vec![hidden as u64, moe_ff as u64]
+            };
+            add_f16(
+                &mut tensors,
+                format!("blk.1.ffn_{t}_shexp.weight"),
+                dims,
+                320 + i as u64,
+                0.1,
+            );
+        }
+
+        let tokens: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+        let mut kv = Vec::new();
+        write_kv_str(&mut kv, "general.architecture", "mixed_latent_test");
+        write_kv_u32(&mut kv, "general.alignment", 32);
+        write_kv_str_array(&mut kv, "tokenizer.ggml.tokens", &tokens);
+
+        let mut header = Vec::new();
+        header.extend_from_slice(b"GGUF");
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        header.extend_from_slice(&3u64.to_le_bytes());
+        header.extend_from_slice(&kv);
+        let mut data_off = 0u64;
+        for t in &tensors {
+            write_gguf_str(&mut header, &t.name);
+            header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+            for &d in &t.dims {
+                header.extend_from_slice(&d.to_le_bytes());
+            }
+            header.extend_from_slice(&t.ggml_type.to_le_bytes());
+            header.extend_from_slice(&data_off.to_le_bytes());
+            data_off += (t.data.len() as u64).next_multiple_of(32);
+        }
+        header.resize(header.len().next_multiple_of(32), 0);
+        let mut file = std::fs::File::create(path).expect("create synthetic mixed-latent gguf");
+        file.write_all(&header).expect("write header");
+        for t in &tensors {
+            file.write_all(&t.data).expect("write tensor");
+            let pad = t.data.len().next_multiple_of(32) - t.data.len();
+            if pad > 0 {
+                file.write_all(&vec![0u8; pad]).expect("write pad");
+            }
+        }
+        file.flush().expect("flush synthetic mixed-latent gguf");
+    }
+
+    #[test]
+    fn metal_runner_opens_synthetic_mixed_latent_gguf_and_matches_decode_prefill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-mixed-latent.gguf");
+        write_synthetic_mixed_latent_gguf(&path);
+
+        let build = |_p: &Path, ctx: &MetalContext, _w: &mut MetalWeights, _c: usize, _m: usize| {
+            let gen_vec = |len: usize, seed: u64, scale: f32| -> Vec<f32> {
+                let mut s = seed;
+                (0..len)
+                    .map(|_| {
+                        s = s
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        (((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * scale
+                    })
+                    .collect()
+            };
+            let site_for = |layer: usize| Site::Mixed {
+                halves: ["attn", "ffn"].map(|h| {
+                    ["fn", "base", "scale"].map(|t| format!("blk.{layer}.hc_{h}_{t}.weight"))
+                }),
+            };
+            let layers = vec![
+                Layer {
+                    norms: [
+                        Some("blk.0.attn_norm.weight".into()),
+                        Some("blk.0.ffn_norm.weight".into()),
+                    ],
+                    site: site_for(0),
+                    mixer: Mixer::Delta {
+                        slot: 0,
+                        names: Box::new(delta::DeltaNames {
+                            rule: delta::RuleNames::Channels {
+                                inputs: ["attn_q", "attn_k", "attn_v", "ssm_g"]
+                                    .map(|t| format!("blk.0.{t}.weight")),
+                                decay_a: "blk.0.ssm_f_a.weight".into(),
+                                decay_b: "blk.0.ssm_f_b.weight".into(),
+                                rank: 16,
+                                beta: "blk.0.ssm_beta.weight".into(),
+                                delta: "blk.0.ssm_rda.weight".into(),
+                                lower_bound: -4.0,
+                                norm_eps: 1e-5,
+                            },
+                            out: "blk.0.attn_output.weight".into(),
+                            conv: "blk.0.ssm_conv1d.weight".into(),
+                            a: "blk.0.ssm_a".into(),
+                            dt_bias: "blk.0.ssm_dt.bias".into(),
+                            norm: "blk.0.ssm_norm.weight".into(),
+                        }),
+                    },
+                    forward: Forward::Dense(
+                        ["gate", "up", "down"].map(|t| format!("blk.0.ffn_{t}.weight")),
+                    ),
+                },
+                Layer {
+                    norms: [
+                        Some("blk.1.attn_norm.weight".into()),
+                        Some("blk.1.ffn_norm.weight".into()),
+                    ],
+                    site: site_for(1),
+                    mixer: Mixer::Attend {
+                        slot: 0,
+                        scoring: Scoring::Latent(Box::new(attend::latent::Names {
+                            query_low: "blk.1.attn_q_a.weight".into(),
+                            query_norm: "blk.1.attn_q_a_norm.weight".into(),
+                            query: "blk.1.attn_q_b.weight".into(),
+                            latent: "blk.1.attn_kv_a_mqa.weight".into(),
+                            latent_norm: "blk.1.attn_kv_a_norm.weight".into(),
+                            gate: "blk.1.attn_gate.weight".into(),
+                            out: "blk.1.attn_output.weight".into(),
+                        })),
+                    },
+                    forward: Forward::Routed(moe::Names {
+                        router: "blk.1.ffn_gate_inp.weight".into(),
+                        rule: moe::Router::Sigmoid {
+                            bias: Some("blk.1.exp_probs_b.bias".into()),
+                            rule: moe::SigmoidRule::Device,
+                        },
+                        stacks: ["gate", "up", "down"]
+                            .map(|t| format!("blk.1.ffn_{t}_exps.weight")),
+                        shared: ["gate", "up", "down"]
+                            .map(|t| format!("blk.1.ffn_{t}_shexp.weight")),
+                    }),
+                },
+            ];
+            let wk_b = ctx.upload(&f32_bytes(&gen_vec(8 * 512 * 128, 500, 0.05)))?;
+            let wv_b = ctx.upload(&f32_bytes(&gen_vec(8 * 128 * 512, 501, 0.05)))?;
+            Ok(MixedLatentMetalSpec {
+                family: "mixed_latent_test",
+                hidden: 64,
+                vocab: 32,
+                context: 32,
+                eps: 1e-5,
+                ffn_join: Join::Situ {
+                    beta: 4.0,
+                    linear_beta: 25.0,
+                },
+                layers,
+                delta_dims: delta::Dims {
+                    key_heads: 1,
+                    key_dim: 128,
+                    value_heads: 1,
+                    value_dim: 128,
+                    conv_kernel: 4,
+                    conv_dim: 384,
+                },
+                channel_time_rank: 16,
+                latent_dims: attend::latent::Dims {
+                    heads: 8,
+                    head_dim: 128,
+                    key_dim: 128,
+                    rank: 512,
+                    rot_dims: 64,
+                    query_rank: 64,
+                    scale: (192.0f64).sqrt().recip() as f32,
+                    eps: 1e-5,
+                },
+                slot_to_factor: vec![0],
+                factors: vec![(wk_b, wv_b)],
+                hc_eps: 1e-5,
+                hc_magnitude: 2.0,
+                moe: Some(moe::Dims {
+                    hidden: 64,
+                    inner: 64,
+                    experts: 4,
+                    used: 2,
+                    gated_shared: false,
+                }),
+                dense_ff: Some(64),
+                shared_ff: Some(64),
+                max_ff: 64,
+                position_encoding: PositionEncoding::rotary(64, 10_000.0, 1.0, 0, [0, 0, 0], None),
+            })
+        };
+
+        let mut runner = MetalStepRunner::open_gguf_mixed_latent(&path, 16, 4, build)
+            .expect("open_gguf_mixed_latent");
+        let vocab = runner.vocab();
+        let prompt = [3u32, 11, 7];
+
+        let dec0 = runner.decode_logits(prompt[0], 0).expect("seq dec0");
+        let dec1 = runner.decode_logits(prompt[1], 1).expect("seq dec1");
+        let dec2 = runner.decode_logits(prompt[2], 2).expect("seq dec2");
+        let argmax = |v: &[f32]| -> u32 {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(i, _)| i as u32)
+                .unwrap()
+        };
+
+        // 1. feed_tokens([t0, t1]) + decode_logits(t2) matches sequential decode.
+        runner.reset().expect("reset prefill");
+        runner.feed_tokens(&prompt[..2], 0).expect("feed_tokens");
+        let kept = runner.keep(2).expect("keep at 2");
+        let pre2 = runner
+            .decode_logits(prompt[2], 2)
+            .expect("decode after feed");
+        let max_diff = pre2
+            .iter()
+            .zip(&dec2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 1e-3,
+            "mixed-latent prefill+decode vs seq max_diff={max_diff}"
+        );
+        assert_eq!(argmax(&pre2), argmax(&dec2));
+
+        // 2. Greedy device argmax matches host argmax.
+        runner.reset().expect("reset greedy");
+        runner.feed_tokens(&prompt[..2], 0).expect("feed greedy");
+        let greedy_id = runner
+            .decode_greedy_id(prompt[2], 2, vocab)
+            .expect("decode_greedy_id");
+        assert_eq!(greedy_id, argmax(&dec2));
+
+        // 3. Compact multi-row batch scoring (`hc_mean_rows` + batched head) matches sequential.
+        runner.reset().expect("reset compact");
+        let selected = [1u32, 2u32];
+        let compact = runner
+            .run_compact_batch_chunk(&prompt[..2], &selected, 0, vocab)
+            .expect("compact batch");
+        assert_eq!(compact.len(), 2);
+        for (i, (c, d)) in compact.iter().zip([&dec0, &dec1]).enumerate() {
+            let max_d = d.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let log_z = max_d + d.iter().map(|&v| (v - max_d).exp()).sum::<f32>().ln();
+            let exp_lp = f64::from(d[selected[i] as usize] - log_z);
+            assert!(
+                (c.selected_logprob - exp_lp).abs() <= 1e-3,
+                "compact row {i}: {} vs {exp_lp}",
+                c.selected_logprob
+            );
+            assert_eq!(c.argmax, argmax(d));
+        }
+
+        // 4. keep/put_back running-state rewind preserves exact output.
+        runner.reset_running().expect("reset_running");
+        runner.put_back(&kept).expect("put_back at 2");
+        let restored2 = runner.decode_logits(prompt[2], 2).expect("decode restored");
+        let restore_diff = restored2
+            .iter()
+            .zip(&pre2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            restore_diff <= 1e-5,
+            "mixed-latent put_back restore_diff={restore_diff}"
+        );
     }
 }

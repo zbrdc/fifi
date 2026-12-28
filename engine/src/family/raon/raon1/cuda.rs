@@ -41,8 +41,8 @@ use crate::family::step::layout::{
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
 use crate::family::step::progressive_kv::{self as prog_kv, StepProgressiveKvCoordinator};
 use crate::family::step::recipe::{
-    Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk, attention_slots,
-    layer_visit_report, looped_visits, number_slots,
+    Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk, layer_visit_report,
+    looped_visits, number_slots,
 };
 use crate::family::step::replay::{Replay, StepGraphCache, TrunkGraphSet};
 use crate::family::step::rows::{Map, Rows, StepIo};
@@ -86,7 +86,6 @@ const EXPERTS: usize = SPEC.experts as usize;
 const USED: usize = SPEC.experts_used as usize;
 const MOE_INTER: usize = SPEC.moe_inter as usize;
 const DENSE_INTER: usize = SPEC.dense_inter as usize;
-const TIME_RANK: usize = SPEC.time_step_rank as usize;
 const CONV_TAPS: usize = SPEC.conv_kernel as usize - 1;
 // The row operations fix these widths: a spec outside them does not build.
 const _: () = assert!(
@@ -117,10 +116,7 @@ const MOE: moe::Dims = moe::Dims {
     gated_shared: false,
 };
 
-/// The three convolutions of a delta-rule layer in the order of their columns, and the name
-/// their joined taps take in the derived tensors.
-const CONVS: [&str; 3] = ["ssm_conv1d_q", "ssm_conv1d_k", "ssm_conv1d_v"];
-const CONV: &str = "ssm_conv1d.weight";
+use super::recipe::{CONV, CONVS, TIME_RANK, build_loop_layers, layer_recipe};
 /// Bytes of KV cache per position: seven attention layers of 576 f16 values.
 /// Token-dependent attention state of one position: every attention visit holds one F16 MLA
 /// latent row, and a looped core holds one per pass.
@@ -164,75 +160,6 @@ fn planned_max_context() -> Result<usize, EngError> {
 }
 
 use super::{LOOP_CORE, planned_loop_passes};
-
-/// The recipe entry of layer `layer`.
-fn layer_recipe(spec: Raon1Spec, hy: &Hyper, layer: usize) -> Layer {
-    let latent = spec.mla_layers.contains(&layer);
-    let ordinal = (0..layer)
-        .filter(|l| spec.mla_layers.contains(l) == latent)
-        .count();
-    let n = |suffix: &str| format!("blk.{layer}.{suffix}");
-    let three =
-        |stem: &str, tail: &str| ["gate", "up", "down"].map(|t| n(&format!("{stem}{t}{tail}")));
-    let site = |name: &str| ["fn", "base", "scale"].map(|t| n(&format!("hc_{name}_{t}.weight")));
-    let mixer = if latent {
-        Mixer::Attend {
-            slot: ordinal,
-            scoring: Scoring::Latent(Box::new(latent::Names {
-                query_low: n("attn_q_a.weight"),
-                query_norm: n("attn_q_a_norm.weight"),
-                query: n("attn_q_b.weight"),
-                latent: n("attn_kv_a_mqa.weight"),
-                latent_norm: n("attn_kv_a_norm.weight"),
-                gate: n("attn_gate.weight"),
-                out: n("attn_output.weight"),
-            })),
-        }
-    } else {
-        Mixer::Delta {
-            slot: ordinal,
-            names: Box::new(delta::DeltaNames {
-                rule: delta::RuleNames::Channels {
-                    inputs: ["attn_q", "attn_k", "attn_v", "ssm_g"]
-                        .map(|t| n(&format!("{t}.weight"))),
-                    decay_a: n("ssm_f_a.weight"),
-                    decay_b: n("ssm_f_b.weight"),
-                    rank: TIME_RANK,
-                    beta: n("ssm_beta.weight"),
-                    delta: n("ssm_rda.weight"),
-                    lower_bound: hy.gate_lower_bound,
-                    norm_eps: hy.norm_eps,
-                },
-                out: n("attn_output.weight"),
-                conv: n(CONV),
-                a: n("ssm_a"),
-                dt_bias: n("ssm_dt.bias"),
-                norm: n("ssm_norm.weight"),
-            }),
-        }
-    };
-    let forward = if layer >= spec.leading_dense {
-        Forward::Routed(moe::Names {
-            router: n("ffn_gate_inp.weight"),
-            rule: moe::Router::Sigmoid {
-                bias: Some(n("exp_probs_b.bias")),
-                rule: moe::SigmoidRule::Device,
-            },
-            stacks: three("ffn_", "_exps.weight"),
-            shared: three("ffn_", "_shexp.weight"),
-        })
-    } else {
-        Forward::Dense(three("ffn_", ".weight"))
-    };
-    Layer {
-        norms: [n("attn_norm.weight"), n("ffn_norm.weight")].map(Some),
-        site: Site::Mixed {
-            halves: [site("attn"), site("ffn")],
-        },
-        mixer,
-        forward,
-    }
-}
 
 /// The per-layer f32 factors of the absorbed attention, dequantized once at load.
 struct MlaFactors {
@@ -474,13 +401,7 @@ impl Raon1Device {
         fixup_bytes: usize,
     ) -> Result<(usize, Vec<Layer>, Vec<usize>, [u64; 3]), EngError> {
         let passes = planned_loop_passes()?;
-        let visits = looped_visits(spec.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)?;
-        let mla_of_slot = attention_slots(&visits, spec.mla_layers);
-        let mut layers: Vec<Layer> = visits
-            .into_iter()
-            .map(|v| layer_recipe(spec, hy, v.layer))
-            .collect();
-        number_slots(&mut layers);
+        let (layers, mla_of_slot) = build_loop_layers(spec, &hy, passes)?;
         let kv = kv_bytes_per_position(&layers);
         let mla = (spec.mla_layers.len() * 2 * HEADS * RANK * HEAD_DIM * 4) as u64;
         let scratch_bytes = scratch::plan(|a| scratch(a, spec.vocab as usize, fixup_bytes))?;

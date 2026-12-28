@@ -395,11 +395,22 @@ fn dispatch_family_preflight(
             )
         }
         PreflightKind::Raon1CudaOnly => {
-            if !ctx.facts.backends.cuda {
+            let metal_opt_in = if ctx.facts.backends.cuda {
+                false
+            } else {
+                match crate::family::raon::raon1::serve::raon_metal_enabled() {
+                    Ok(_) => crate::family::raon::raon1::serve::raon_metal_active(),
+                    Err(error) => {
+                        checks.push(Check::new("backend", CheckStatus::Fail, error.describe()));
+                        true
+                    }
+                }
+            };
+            if !ctx.facts.backends.cuda && !metal_opt_in {
                 checks.push(Check::new(
                     "backend",
                     CheckStatus::Fail,
-                    "this family serves on CUDA only and this build has no CUDA backend"
+                    "this family serves on CUDA, or on Apple Silicon native Metal with FIFI_RAON_METAL=1"
                         .to_string(),
                 ));
             }
