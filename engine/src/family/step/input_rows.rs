@@ -256,13 +256,136 @@ pub(crate) fn ring_len(width: usize, conv_kernel: usize, ngram: usize) -> Result
 }
 
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape};
+use crate::kernels::cuda::resident::dense_gemv::{
+    DenseDtype, DenseGemvCall, DenseGemvShape, dense_gemv_bytes,
+};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::ple_block::{PleConvCall, PleGateCall, PleRowsCall};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::row_add::{MAX_ROW_ADD_ELEMS, RowAddCall};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+
+/// Kernel-domain bounds mirrored from `kernels::cuda::resident::ple_block` so invalid n-gram
+/// specs are refused at open time and covered by backend-independent unit tests.
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_IQ4_BLOCK_VALUES: usize = 32;
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_IQ4_BLOCK_BYTES: usize = 18;
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_MAX_BRANCHES: usize = 64;
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_MAX_HIDDEN: usize = 1 << 20;
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_MAX_WIDTH: usize = 1 << 22;
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_MIN_ROW_DIM: usize = 32;
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_MAX_ROW_DIM: usize = 8192;
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_MIN_ROWS: usize = 1;
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_MAX_ROWS: usize = 65_536;
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_MIN_CONV_KERNEL: usize = 2;
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_MAX_CONV_KERNEL: usize = 16;
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_MIN_NGRAM: usize = 1;
+#[cfg(any(test, feature = "native-cuda"))]
+const PLE_MAX_NGRAM: usize = 16;
+
+#[cfg(any(test, feature = "native-cuda"))]
+#[derive(Clone, Copy)]
+struct NgramDomain {
+    branches: usize,
+    hidden: usize,
+    embed: usize,
+    rows_per_token: usize,
+    row_dim: usize,
+    row_bytes: usize,
+    conv_kernel: usize,
+    ngram: usize,
+    scale: f32,
+    source_row_dim: usize,
+    source_row_bytes: usize,
+}
+
+#[cfg(any(test, feature = "native-cuda"))]
+fn validate_ngram_domain(family: &str, d: NgramDomain) -> Result<usize, EngError> {
+    if !(1..=PLE_MAX_BRANCHES).contains(&d.branches) {
+        return Err(EngError::BadRequest(format!(
+            "{family}: n-gram branches {} must be in 1..={PLE_MAX_BRANCHES}",
+            d.branches
+        )));
+    }
+    if !(1..=PLE_MAX_HIDDEN).contains(&d.hidden) {
+        return Err(EngError::BadRequest(format!(
+            "{family}: n-gram hidden {} must be in 1..={PLE_MAX_HIDDEN}",
+            d.hidden
+        )));
+    }
+    let width = d
+        .branches
+        .checked_mul(d.hidden)
+        .ok_or_else(|| EngError::BadRequest("the n-gram width overflows".to_owned()))?;
+    if width == 0 || width > PLE_MAX_WIDTH || !width.is_multiple_of(PLE_IQ4_BLOCK_VALUES) {
+        return Err(EngError::BadRequest(format!(
+            "{family}: n-gram width {width} must be a positive multiple of {PLE_IQ4_BLOCK_VALUES} up to {PLE_MAX_WIDTH}"
+        )));
+    }
+    if !(PLE_MIN_ROW_DIM..=PLE_MAX_ROW_DIM).contains(&d.row_dim)
+        || !d.row_dim.is_multiple_of(PLE_IQ4_BLOCK_VALUES)
+    {
+        return Err(EngError::BadRequest(format!(
+            "{family}: n-gram row_dim {} must be in {PLE_MIN_ROW_DIM}..={PLE_MAX_ROW_DIM} and a multiple of {PLE_IQ4_BLOCK_VALUES}",
+            d.row_dim
+        )));
+    }
+    if !(PLE_MIN_ROWS..=PLE_MAX_ROWS).contains(&d.rows_per_token) {
+        return Err(EngError::BadRequest(format!(
+            "{family}: n-gram rows_per_token {} must be in {PLE_MIN_ROWS}..={PLE_MAX_ROWS}",
+            d.rows_per_token
+        )));
+    }
+    if d.rows_per_token.checked_mul(d.row_dim) != Some(d.embed) {
+        return Err(EngError::BadRequest(format!(
+            "{family}: n-gram rows_per_token * row_dim must equal embed ({})",
+            d.embed
+        )));
+    }
+    let expected_row_bytes = (d.row_dim / PLE_IQ4_BLOCK_VALUES) * PLE_IQ4_BLOCK_BYTES;
+    if d.row_bytes != expected_row_bytes {
+        return Err(EngError::BadRequest(format!(
+            "{family}: n-gram row_bytes {} does not match IQ4_NL size {expected_row_bytes} for row_dim {}",
+            d.row_bytes, d.row_dim
+        )));
+    }
+    if !(PLE_MIN_CONV_KERNEL..=PLE_MAX_CONV_KERNEL).contains(&d.conv_kernel) {
+        return Err(EngError::BadRequest(format!(
+            "{family}: n-gram conv_kernel {} must be in {PLE_MIN_CONV_KERNEL}..={PLE_MAX_CONV_KERNEL}",
+            d.conv_kernel
+        )));
+    }
+    if !(PLE_MIN_NGRAM..=PLE_MAX_NGRAM).contains(&d.ngram) {
+        return Err(EngError::BadRequest(format!(
+            "{family}: n-gram order {} must be in {PLE_MIN_NGRAM}..={PLE_MAX_NGRAM}",
+            d.ngram
+        )));
+    }
+    if !d.scale.is_finite() {
+        return Err(EngError::BadRequest(format!(
+            "{family}: n-gram scale {} must be finite",
+            d.scale
+        )));
+    }
+    if d.source_row_dim != d.row_dim || d.source_row_bytes != d.row_bytes {
+        return Err(EngError::BadRequest(format!(
+            "{family}: n-gram row source geometry does not match spec"
+        )));
+    }
+    Ok(width)
+}
 
 /// Specification for a shared-step CUDA n-gram PLE input-row block.
 #[cfg(feature = "native-cuda")]
@@ -300,6 +423,7 @@ impl LoopStepNgramRuntime {
     /// Validates `spec`, verifies all six raw tensors in `map`, and allocates the zeroed ring.
     pub(crate) fn open(
         ctx: &CudaContext,
+        stream: &DeviceStream,
         spec: LoopStepNgramSpec,
         layer_count: usize,
         map: &super::rows::Map<'_>,
@@ -310,48 +434,59 @@ impl LoopStepNgramRuntime {
                 map.family, spec.layer
             )));
         }
-        let width = spec
-            .branches
-            .checked_mul(spec.hidden)
-            .ok_or_else(|| EngError::BadRequest("the n-gram width overflows".to_owned()))?;
-        if width == 0 || !width.is_multiple_of(32) {
-            return Err(EngError::BadRequest(format!(
-                "{}: n-gram width {width} must be a positive multiple of 32",
-                map.family
-            )));
-        }
-        if spec.rows_per_token == 0
-            || spec.embed == 0
-            || spec.row_dim == 0
-            || spec.row_bytes == 0
-            || spec.conv_kernel < 2
-            || !spec.scale.is_finite()
-        {
-            return Err(EngError::BadRequest(format!(
-                "{}: invalid n-gram block geometry",
-                map.family
-            )));
-        }
-        if spec.rows_per_token.checked_mul(spec.row_dim) != Some(spec.embed) {
-            return Err(EngError::BadRequest(format!(
-                "{}: n-gram rows_per_token * row_dim must equal embed ({})",
-                map.family, spec.embed
-            )));
-        }
-        if spec.source.row_dim() != spec.row_dim || spec.source.row_bytes() != spec.row_bytes {
-            return Err(EngError::BadRequest(format!(
-                "{}: n-gram row source geometry does not match spec",
-                map.family
-            )));
-        }
-        for name in &spec.names {
-            map.raw(name)?;
+        let width = validate_ngram_domain(
+            map.family,
+            NgramDomain {
+                branches: spec.branches,
+                hidden: spec.hidden,
+                embed: spec.embed,
+                rows_per_token: spec.rows_per_token,
+                row_dim: spec.row_dim,
+                row_bytes: spec.row_bytes,
+                conv_kernel: spec.conv_kernel,
+                ngram: spec.ngram,
+                scale: spec.scale,
+                source_row_dim: spec.source.row_dim(),
+                source_row_bytes: spec.source.row_bytes(),
+            },
+        )?;
+        let key_bytes =
+            dense_gemv_bytes(DenseGemvShape::packed(1, width, spec.embed), spec.dtype)?.w;
+        let value_bytes = dense_gemv_bytes(
+            DenseGemvShape::packed(1, spec.hidden, spec.embed),
+            spec.dtype,
+        )?
+        .w;
+        let norm_bytes = width
+            .checked_mul(F32)
+            .ok_or_else(|| EngError::MemoryPlan("the n-gram norm bytes overflow".to_owned()))?;
+        let conv_bytes = width
+            .checked_mul(spec.conv_kernel)
+            .and_then(|v| v.checked_mul(F32))
+            .ok_or_else(|| EngError::MemoryPlan("the n-gram conv bytes overflow".to_owned()))?;
+        let expected_bytes = [
+            key_bytes,
+            value_bytes,
+            norm_bytes,
+            norm_bytes,
+            norm_bytes,
+            conv_bytes,
+        ];
+        for (name, need) in spec.names.iter().zip(expected_bytes) {
+            let got = map.raw(name)?.bytes();
+            if got < need {
+                return Err(EngError::BadRequest(format!(
+                    "{}: n-gram tensor {name} has {got} bytes, need at least {need}",
+                    map.family
+                )));
+            }
         }
         let ring_elems = ring_len(width, spec.conv_kernel, spec.ngram)?;
         let ring_bytes = ring_elems
             .checked_mul(F32)
             .ok_or_else(|| EngError::MemoryPlan("the n-gram ring bytes overflow".to_owned()))?;
-        let ring = ctx.upload(&vec![0u8; ring_bytes])?;
+        let ring = ctx.allocate(ring_bytes)?;
+        ring.zero_at(stream, 0, ring_bytes)?;
         Ok(Self {
             spec,
             ring,
@@ -483,6 +618,7 @@ pub(crate) type HeadAndNgram<'a> = (
 #[cfg(feature = "native-cuda")]
 pub(crate) fn open_head_and_ngram<'a>(
     ctx: &CudaContext,
+    stream: &DeviceStream,
     weights: &'a crate::family::project::cuda::CudaWeights,
     map: &super::rows::Map<'_>,
     (hidden, layer_count): (usize, usize),
@@ -523,7 +659,7 @@ pub(crate) fn open_head_and_ngram<'a>(
                 rows_per_token: spec.rows_per_token,
                 row_bytes: spec.row_bytes,
             };
-            let rt = LoopStepNgramRuntime::open(ctx, spec, layer_count, map)?;
+            let rt = LoopStepNgramRuntime::open(ctx, stream, spec, layer_count, map)?;
             (Some(rt), Some(dims))
         }
         None => (None, None),
@@ -1044,5 +1180,119 @@ mod tests {
             row_add_strips(8_388_608, 4_194_304),
             vec![(0, 4_194_304), (4_194_304, 4_194_304)]
         );
+    }
+
+    #[test]
+    fn ngram_domain_accepts_valid_and_rejects_every_kernel_limit() {
+        let base = NgramDomain {
+            branches: 4,
+            hidden: 256,
+            embed: 64,
+            rows_per_token: 2,
+            row_dim: 32,
+            row_bytes: 18,
+            conv_kernel: 4,
+            ngram: 2,
+            scale: 0.25,
+            source_row_dim: 32,
+            source_row_bytes: 18,
+        };
+        assert_eq!(validate_ngram_domain("qwen4", base).unwrap(), 1024);
+
+        let bad_cases = [
+            NgramDomain {
+                branches: 0,
+                ..base
+            },
+            NgramDomain {
+                branches: 65,
+                ..base
+            },
+            NgramDomain { hidden: 0, ..base },
+            NgramDomain {
+                hidden: (1 << 20) + 1,
+                ..base
+            },
+            NgramDomain {
+                branches: 8,
+                hidden: 1 << 20,
+                ..base
+            },
+            NgramDomain {
+                branches: 1,
+                hidden: 30,
+                ..base
+            },
+            NgramDomain {
+                row_dim: 16,
+                embed: 32,
+                source_row_dim: 16,
+                ..base
+            },
+            NgramDomain {
+                row_dim: 33,
+                embed: 66,
+                source_row_dim: 33,
+                ..base
+            },
+            NgramDomain {
+                row_dim: 8224,
+                embed: 16448,
+                source_row_dim: 8224,
+                ..base
+            },
+            NgramDomain {
+                rows_per_token: 0,
+                embed: 0,
+                ..base
+            },
+            NgramDomain {
+                rows_per_token: 65_537,
+                embed: 65_537 * 32,
+                ..base
+            },
+            NgramDomain { embed: 65, ..base },
+            NgramDomain {
+                row_bytes: 17,
+                source_row_bytes: 17,
+                ..base
+            },
+            NgramDomain {
+                conv_kernel: 1,
+                ..base
+            },
+            NgramDomain {
+                conv_kernel: 17,
+                ..base
+            },
+            NgramDomain { ngram: 0, ..base },
+            NgramDomain { ngram: 17, ..base },
+            NgramDomain {
+                scale: f32::NAN,
+                ..base
+            },
+            NgramDomain {
+                scale: f32::INFINITY,
+                ..base
+            },
+            NgramDomain {
+                scale: f32::NEG_INFINITY,
+                ..base
+            },
+            NgramDomain {
+                source_row_dim: 64,
+                ..base
+            },
+            NgramDomain {
+                source_row_bytes: 36,
+                ..base
+            },
+        ];
+        for (idx, case) in bad_cases.into_iter().enumerate() {
+            assert!(
+                validate_ngram_domain("qwen4", case).is_err(),
+                "expected bad case {idx} to be rejected"
+            );
+        }
     }
 }

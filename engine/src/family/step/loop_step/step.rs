@@ -47,7 +47,7 @@ use crate::family::step::stepper::{
     validate_whole_stack_host_mapped_bytes, whole_stack_routed_expert_residency,
 };
 use crate::family::step::tail::Tail;
-use crate::family::step::{attend, delta, keep, mamba};
+use crate::family::step::{attend, delta, input_rows, keep, mamba};
 use crate::kernels::cuda::resident::embed::EmbedTable;
 #[cfg(test)]
 use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
@@ -1807,15 +1807,15 @@ impl<'a> LoopStep<'a> {
         // Take `expert_store` ONLY after every fallible allocation above succeeded so callers
         // (such as `serve.rs`'s `table > 0` fallback retry) retain it across `MemoryPlan` retries.
         let head = native(weights, family, "output.weight")?;
-        let (output_norm, ngram_rt, gated_dims, ngram_dims) =
-            crate::family::step::input_rows::open_head_and_ngram(
-                &ctx,
-                weights,
-                &map,
-                (h, layers.len()),
-                extensions.gated_site.as_ref(),
-                extensions.ngram.clone(),
-            )?;
+        let (output_norm, ngram_rt, gated_dims, ngram_dims) = input_rows::open_head_and_ngram(
+            &ctx,
+            &stream,
+            weights,
+            &map,
+            (h, layers.len()),
+            extensions.gated_site.as_ref(),
+            extensions.ngram.clone(),
+        )?;
         let ones_router = ctx.upload(&le_f32(&vec![1.0; 2 * h]))?;
         let inv_freq = ctx.upload(&le_f32(&inv_freq_host))?;
         let (rows, moe) = prefill::open_rows_and_moe(
@@ -2242,11 +2242,7 @@ impl<'a> LoopStep<'a> {
                 embed_row.len()
             )));
         }
-        crate::family::step::input_rows::stage_decode_ngram(
-            self.family,
-            self.ngram.as_ref(),
-            ngram_token,
-        )?;
+        input_rows::stage_decode_ngram(self.family, self.ngram.as_ref(), ngram_token)?;
         ensure_rows(pos, 1, self.cache_rows).inspect_err(|_| self.clear_ngram())?;
         self.ensure_cow_writable(pos, pos + 1)
             .inspect_err(|_| self.clear_ngram())?;
