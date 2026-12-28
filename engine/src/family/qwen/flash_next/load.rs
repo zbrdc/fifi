@@ -1252,6 +1252,7 @@ mod tests {
         HardwareFacts {
             backends: CompiledBackends {
                 cuda: true,
+                metal: false,
                 mlx: false,
                 vulkan: false,
             },

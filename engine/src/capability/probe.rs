@@ -16,6 +16,7 @@ use serde::Serialize;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CompiledBackends {
     pub cuda: bool,
+    pub metal: bool,
     pub mlx: bool,
     /// The Vulkan kernel tree. No family selects it yet, so it serves nothing on its own.
     pub vulkan: bool,
@@ -25,6 +26,11 @@ impl CompiledBackends {
     pub fn of_this_build() -> Self {
         Self {
             cuda: cfg!(all(feature = "native-cuda", target_os = "linux")),
+            metal: cfg!(all(
+                feature = "native-metal",
+                target_os = "macos",
+                target_arch = "aarch64"
+            )),
             mlx: cfg!(all(
                 feature = "native-mlx",
                 target_os = "macos",
@@ -34,11 +40,26 @@ impl CompiledBackends {
         }
     }
 
+    /// Names the compiled family backends in canonical order.
+    pub fn compiled_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.cuda {
+            names.push("cuda");
+        }
+        if self.metal {
+            names.push("metal");
+        }
+        if self.mlx {
+            names.push("mlx");
+        }
+        names
+    }
+
     /// True with no family backend compiled in: this binary can serve only the
     /// `fake` family, whatever the machine holds. The Vulkan tree is not a
     /// family backend.
     pub fn none(&self) -> bool {
-        !self.cuda && !self.mlx
+        !self.cuda && !self.metal && !self.mlx
     }
 }
 
@@ -476,6 +497,14 @@ mod tests {
             cfg!(all(feature = "native-cuda", target_os = "linux"))
         );
         assert_eq!(
+            backends.metal,
+            cfg!(all(
+                feature = "native-metal",
+                target_os = "macos",
+                target_arch = "aarch64"
+            ))
+        );
+        assert_eq!(
             backends.mlx,
             cfg!(all(
                 feature = "native-mlx",
@@ -484,7 +513,40 @@ mod tests {
             ))
         );
         assert_eq!(backends.vulkan, cfg!(feature = "native-vulkan"));
-        assert_eq!(backends.none(), !backends.cuda && !backends.mlx);
+        assert_eq!(
+            backends.none(),
+            !backends.cuda && !backends.metal && !backends.mlx
+        );
+    }
+
+    #[test]
+    fn compiled_backends_names_and_none_cover_metal() {
+        let none = CompiledBackends {
+            cuda: false,
+            metal: false,
+            mlx: false,
+            vulkan: true,
+        };
+        assert!(none.none());
+        assert!(none.compiled_names().is_empty());
+
+        let metal_only = CompiledBackends {
+            cuda: false,
+            metal: true,
+            mlx: false,
+            vulkan: false,
+        };
+        assert!(!metal_only.none());
+        assert_eq!(metal_only.compiled_names(), vec!["metal"]);
+
+        let all = CompiledBackends {
+            cuda: true,
+            metal: true,
+            mlx: true,
+            vulkan: true,
+        };
+        assert!(!all.none());
+        assert_eq!(all.compiled_names(), vec!["cuda", "metal", "mlx"]);
     }
 
     #[test]

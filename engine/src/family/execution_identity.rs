@@ -48,13 +48,7 @@ pub(crate) struct BuildIdentity {
 impl BuildIdentity {
     pub(crate) fn of_this_build() -> Self {
         let backends = crate::capability::probe::CompiledBackends::of_this_build();
-        let mut compiled = Vec::new();
-        if backends.cuda {
-            compiled.push("cuda");
-        }
-        if backends.mlx {
-            compiled.push("mlx");
-        }
+        let compiled = backends.compiled_names();
         Self {
             version: env!("CARGO_PKG_VERSION"),
             commit: option_env!("FIFI_BUILD_COMMIT")

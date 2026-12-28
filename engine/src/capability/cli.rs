@@ -605,6 +605,7 @@ pub fn render_doctor(facts: &HardwareFacts) -> String {
     out.push_str(&format!("fifisrv {}\n", env!("CARGO_PKG_VERSION")));
     let backends: Vec<&str> = [
         (facts.backends.cuda, "CUDA"),
+        (facts.backends.metal, "Metal (Apple Silicon)"),
         (facts.backends.mlx, "MLX (Apple Silicon)"),
         (facts.backends.vulkan, "Vulkan (kernel tree only)"),
     ]
@@ -811,6 +812,7 @@ mod tests {
         HardwareFacts {
             backends: CompiledBackends {
                 cuda: false,
+                metal: false,
                 mlx: false,
                 vulkan: false,
             },
@@ -1068,5 +1070,16 @@ mod tests {
         );
         assert!(parse(&args(&["config", "validate"])).expect("a").is_err());
         assert!(parse(&args(&["config", "print"])).expect("a").is_err());
+    }
+
+    #[test]
+    fn render_doctor_names_compiled_metal_backend() {
+        let mut facts = no_backend_facts();
+        facts.backends.metal = true;
+        let out = render_doctor(&facts);
+        assert!(
+            out.contains("backends compiled in: Metal (Apple Silicon)\n"),
+            "{out}"
+        );
     }
 }

@@ -417,13 +417,7 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     use crate::capability::Probe;
     let host = crate::capability::probe::probe_host();
     let backends = crate::capability::probe::CompiledBackends::of_this_build();
-    let mut compiled = Vec::new();
-    if backends.cuda {
-        compiled.push("cuda");
-    }
-    if backends.mlx {
-        compiled.push("mlx");
-    }
+    let compiled = backends.compiled_names();
     let probe_json = |probe: &Probe<u64>| match probe {
         Probe::Measured(bytes) => serde_json::json!(bytes),
         Probe::Unavailable(reason) => serde_json::json!({"unavailable": reason}),
@@ -900,15 +894,9 @@ mod tests {
             &body,
         );
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-        // The compiled-in backends this build carries: none on the plain CPU test build,
-        // "mlx" on a native-mlx build, "cuda" on a native-cuda build.
-        if cfg!(feature = "native-mlx") {
-            assert_eq!(body["backends_compiled"], serde_json::json!(["mlx"]));
-        } else if cfg!(all(feature = "native-cuda", target_os = "linux")) {
-            assert_eq!(body["backends_compiled"], serde_json::json!(["cuda"]));
-        } else {
-            assert_eq!(body["backends_compiled"], serde_json::json!([]));
-        }
+        // The compiled-in backends this build carries (matching `CompiledBackends::compiled_names`).
+        let expected = crate::capability::probe::CompiledBackends::of_this_build().compiled_names();
+        assert_eq!(body["backends_compiled"], serde_json::json!(expected));
         assert!(body["host"]["cpu_threads"].as_u64().is_some_and(|n| n >= 1));
         // The rate inputs: present everywhere, populated on Linux.
         assert!(matches!(

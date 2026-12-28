@@ -82,6 +82,7 @@ fn hardware_json(facts: &HardwareFacts) -> Value {
     json!({
         "backends": {
             "cuda_compiled": facts.backends.cuda,
+            "metal_compiled": facts.backends.metal,
             "mlx_compiled": facts.backends.mlx,
             "vulkan_compiled": facts.backends.vulkan,
             "none_compiled": facts.backends.none(),
@@ -242,6 +243,9 @@ fn summary_of(bundle: &Value) -> String {
                 let mut names = Vec::new();
                 if hardware["backends"]["cuda_compiled"].as_bool() == Some(true) {
                     names.push("cuda");
+                }
+                if hardware["backends"]["metal_compiled"].as_bool() == Some(true) {
+                    names.push("metal");
                 }
                 if hardware["backends"]["mlx_compiled"].as_bool() == Some(true) {
                     names.push("mlx");
@@ -607,6 +611,7 @@ mod tests {
         HardwareFacts {
             backends: CompiledBackends {
                 cuda: false,
+                metal: false,
                 mlx: false,
                 vulkan: false,
             },
@@ -1179,5 +1184,22 @@ mod tests {
         );
         let json_rows = json!(rows);
         assert!(!json_rows.to_string().contains("canary"));
+    }
+
+    #[test]
+    fn hardware_json_and_summary_report_metal_compiled() {
+        let mut bi = inputs(Vec::new());
+        bi.facts.backends.metal = true;
+        let bundle = super::build(&bi);
+        assert_eq!(
+            bundle["hardware"]["backends"]["metal_compiled"],
+            json!(true)
+        );
+        assert_eq!(
+            bundle["hardware"]["backends"]["none_compiled"],
+            json!(false)
+        );
+        let summary = super::summary_of(&bundle);
+        assert!(summary.contains("backends compiled: metal\n"), "{summary}");
     }
 }

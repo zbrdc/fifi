@@ -464,7 +464,6 @@ fn dispatch_family_preflight(
                 ctx.inspection,
                 ctx.candidate,
                 ctx.facts,
-                flint_cuda_backend(),
                 checks,
             )
         }
@@ -578,19 +577,6 @@ fn inkling2_gguf_preflight(
         "Inkling 2 Mini GGUF text plan",
         "experimental Apple Silicon GGUF expert projections on Metal with pinned publisher tokenizer sidecar",
     )
-}
-
-/// Whether this build can serve Flint GGUF on a native backend (CUDA on Linux,
-/// Metal on Apple Silicon). Tests inject `true`/`false` directly into `flint_preflight`.
-fn flint_cuda_backend() -> bool {
-    cfg!(any(
-        all(feature = "native-cuda", target_os = "linux"),
-        all(
-            feature = "native-metal",
-            target_os = "macos",
-            target_arch = "aarch64"
-        ),
-    ))
 }
 
 // Facts in, rows out: one function per family behind the dispatch, so the
@@ -1836,19 +1822,29 @@ fn q36_preflight(
 
 fn muse_glimmer_preflight(ctx: PreflightCtx<'_>, mut checks: Vec<Check>) -> PreflightReport {
     gguf_tokenizer_check(ctx.inspection, &mut checks);
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    let backend_check = match crate::family::muse_glimmer::metal_serve::check_muse_metal_backend(
-        ctx.candidate.context_limit,
-    ) {
-        Ok(()) => Check::new(
-            "backend",
-            CheckStatus::Pass,
-            "Muse Glimmer native Metal backend is enabled for this build; load-time admission checks unified memory".to_string(),
-        ),
-        Err(error) => Check::new("backend", CheckStatus::Fail, error.describe()),
-    };
-    #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
-    let backend_check = if ctx.facts.backends.cuda {
+    let backend_check = if ctx.facts.backends.metal {
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        {
+            match crate::family::muse_glimmer::metal_serve::check_muse_metal_backend(
+                ctx.candidate.context_limit,
+            ) {
+                Ok(()) => Check::new(
+                    "backend",
+                    CheckStatus::Pass,
+                    "Muse Glimmer native Metal backend is enabled for this build; load-time admission checks unified memory".to_string(),
+                ),
+                Err(error) => Check::new("backend", CheckStatus::Fail, error.describe()),
+            }
+        }
+        #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
+        {
+            Check::new(
+                "backend",
+                CheckStatus::Pass,
+                "Muse Glimmer native Metal backend is enabled for this build; load-time admission checks unified memory".to_string(),
+            )
+        }
+    } else if ctx.facts.backends.cuda {
         Check::new(
             "backend",
             CheckStatus::Pass,
@@ -1936,12 +1932,31 @@ fn flint_preflight(
     model_dir: &Path,
     tokenizer_dir: &Path,
     inspection: &ModelInspection,
-    _candidate: &Candidate,
-    _facts: &HardwareFacts,
-    native_gguf_backend: bool,
+    candidate: &Candidate,
+    facts: &HardwareFacts,
     mut checks: Vec<Check>,
 ) -> PreflightReport {
+    let native_gguf_backend = facts.backends.cuda || facts.backends.metal;
     if native_gguf_backend && !inspection.gguf_files.is_empty() {
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if facts.backends.metal
+            && let Err(error) =
+                crate::family::flint::metal_serve::check_flint_backend(candidate.context_limit)
+        {
+            checks.push(Check::new("backend", CheckStatus::Fail, error.describe()));
+            return finish_report(
+                model_dir,
+                tokenizer_dir,
+                Some(crate::family::flint::FAMILY.to_string()),
+                checks,
+                None,
+                None,
+                Vec::new(),
+                Qualification::Unverified,
+            );
+        }
+        #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
+        let _ = candidate;
         checks.push(Check::new(
             "backend",
             CheckStatus::Pass,
@@ -2943,6 +2958,7 @@ mod tests {
         HardwareFacts {
             backends: CompiledBackends {
                 cuda: true,
+                metal: false,
                 mlx: false,
                 vulkan: false,
             },
@@ -2960,6 +2976,21 @@ mod tests {
                 cpu_threads: 1,
             },
         }
+    }
+
+    fn no_backend_facts() -> super::super::probe::HardwareFacts {
+        let mut facts = cuda_facts(0);
+        facts.backends.cuda = false;
+        facts.backends.metal = false;
+        facts.backends.mlx = false;
+        facts.backends.vulkan = false;
+        facts
+    }
+
+    fn metal_facts() -> super::super::probe::HardwareFacts {
+        let mut facts = no_backend_facts();
+        facts.backends.metal = true;
+        facts
     }
 
     fn check_named<'a>(report: &'a super::PreflightReport, name: &str) -> &'a super::Check {
@@ -3215,8 +3246,7 @@ mod tests {
             &dir,
             &inspection,
             &super::Candidate::default(),
-            &cuda_facts(24 << 30),
-            false,
+            &no_backend_facts(),
             Vec::new(),
         );
         assert_eq!(report.verdict, Verdict::Unsupported);
@@ -3241,13 +3271,12 @@ mod tests {
             &inspection,
             &super::Candidate::default(),
             &cuda_facts(24 << 30),
-            true,
             Vec::new(),
         );
         assert_ne!(
             report.verdict,
             Verdict::Unsupported,
-            "Flint GGUF on a native CUDA/Metal build must pass preflight backend check"
+            "Flint GGUF on a native CUDA build must pass preflight backend check"
         );
         assert!(
             report
@@ -3255,6 +3284,24 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "backend" && c.status == CheckStatus::Pass)
         );
+
+        let metal_report = super::flint_preflight(
+            &gguf,
+            dir.path(),
+            &inspection,
+            &super::Candidate::default(),
+            &metal_facts(),
+            Vec::new(),
+        );
+        #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
+        assert!(
+            metal_report
+                .checks
+                .iter()
+                .any(|c| c.name == "backend" && c.status == CheckStatus::Pass)
+        );
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        assert!(metal_report.checks.iter().any(|c| c.name == "backend"));
     }
 
     #[test]
@@ -3729,5 +3776,35 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "Muse Glimmer checkpoint" && c.status == CheckStatus::Fail)
         );
+
+        let no_backend = super::preflight(
+            root,
+            root,
+            &super::Candidate::default(),
+            &no_backend_facts(),
+        )
+        .unwrap();
+        assert_eq!(no_backend.verdict, Verdict::Unsupported);
+        assert!(
+            no_backend
+                .checks
+                .iter()
+                .any(|c| c.name == "backend" && c.status == CheckStatus::Fail)
+        );
+
+        let metal =
+            super::preflight(root, root, &super::Candidate::default(), &metal_facts()).unwrap();
+        #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
+        {
+            assert_eq!(metal.verdict, Verdict::Experimental);
+            assert!(
+                metal
+                    .checks
+                    .iter()
+                    .any(|c| c.name == "backend" && c.status == CheckStatus::Pass)
+            );
+        }
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        assert!(metal.checks.iter().any(|c| c.name == "backend"));
     }
 }
