@@ -1007,7 +1007,7 @@ fn matrix(
     let tensor = header
         .tensor(name)
         .ok_or_else(|| reject(format!("tensor {name} is missing")))?;
-    if !(tensor.ggml_type().is_plain_float() || tensor.ggml_type().is_tiled_block_quant()) {
+    if !(tensor.ggml_type().is_plain_float() || tensor.ggml_type().has_native_kernel()) {
         return Err(reject(format!(
             "tensor {name} has unsupported matrix type {}",
             tensor.ggml_type().name()
@@ -1074,4 +1074,66 @@ fn logical_dims(dims: &[u64]) -> &[u64] {
 
 fn reject(message: impl Into<String>) -> EngError {
     EngError::Checkpoint(format!("nemochonk: {}", message.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LIMITS, matrix};
+    use crate::weights::{GgufHeader, GgufType};
+
+    fn header_with_matrix(name: &str, rows: u64, cols: u64, ty: GgufType) -> GgufHeader {
+        let mut buf = b"GGUF".to_vec();
+        buf.extend(3_u32.to_le_bytes());
+        buf.extend(1_u64.to_le_bytes());
+        buf.extend(0_u64.to_le_bytes());
+        buf.extend((name.len() as u64).to_le_bytes());
+        buf.extend(name.as_bytes());
+        buf.extend(2_u32.to_le_bytes());
+        buf.extend(cols.to_le_bytes());
+        buf.extend(rows.to_le_bytes());
+        buf.extend(ty.id().to_le_bytes());
+        buf.extend(0_u64.to_le_bytes());
+        buf.resize(buf.len().next_multiple_of(32), 0);
+        let elems = rows.checked_mul(cols).expect("element count");
+        let block_elems = ty.block_elems();
+        assert_eq!(elems % block_elems, 0, "{} block alignment", ty.name());
+        let data_bytes = (elems / block_elems)
+            .checked_mul(ty.block_bytes())
+            .expect("tensor byte length");
+        let file_len = (buf.len() as u64)
+            .checked_add(data_bytes)
+            .expect("file length");
+        GgufHeader::parse(
+            &mut std::io::Cursor::new(&buf),
+            file_len,
+            LIMITS.max_header_bytes,
+        )
+        .expect("parse synthetic GGUF header")
+    }
+
+    #[test]
+    fn matrix_accepts_plain_float_and_native_quants_and_rejects_unsupported() {
+        let name = "blk.0.attn_q.weight";
+        let (rows, cols) = (2, 256);
+        let supported: Vec<_> = GgufType::PLAIN_FLOATS
+            .into_iter()
+            .chain(GgufType::native_types())
+            .collect();
+        for ty in supported {
+            let header = header_with_matrix(name, rows as u64, cols as u64, ty);
+            matrix(&header, name, rows, cols)
+                .unwrap_or_else(|err| panic!("matrix rejected {}: {err}", ty.name()));
+        }
+        for ty in [GgufType::Q41, GgufType::Nvfp4] {
+            let header = header_with_matrix(name, rows as u64, cols as u64, ty);
+            let err = matrix(&header, name, rows, cols)
+                .expect_err("matrix must reject unsupported type")
+                .to_string();
+            assert!(
+                err.contains("has unsupported matrix type"),
+                "unexpected error for {}: {err}",
+                ty.name()
+            );
+        }
+    }
 }
