@@ -1668,6 +1668,7 @@ mod cuda_tests {
             return;
         }
         let spec = MuseGlimmerGgufSpec {
+            first_block: 0,
             block_count: 2,
             hidden: 512,
             ffn: 1024,
