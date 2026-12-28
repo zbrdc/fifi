@@ -64,12 +64,12 @@ A chat request follows eight steps:
 
 ## Admission
 
-`engine/src/sched/admission.rs:81` defines `AdmissionPolicy`. `AdmitVerdict` at `engine/src/sched/admission.rs:66` is the result of one decision. `engine/src/server/admission.rs:382` computes the memory demand of a load.
+`engine/src/sched/admission.rs:81` defines `AdmissionPolicy`. `AdmitVerdict` at `engine/src/sched/admission.rs:66` is the result of one decision. `engine/src/family/admission.rs:390` computes the memory demand of a load.
 
 | Plan result | Engine action |
 |---|---|
 | The plan fits | The engine loads the model. The scheduler admits the request. |
-| The plan does not fit | `refuse_plan()` at `engine/src/server/admission.rs:271` returns the refusal. The refusal names the engine, the family, and the failed part. |
+| The plan does not fit | `refuse_plan()` at `engine/src/family/admission.rs:279` returns the refusal. The refusal names the engine, the family, and the failed part. |
 
 Table 3. Load-plan result and engine action.
 
