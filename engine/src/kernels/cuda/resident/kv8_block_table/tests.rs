@@ -6200,3 +6200,181 @@ fn kv8_bt_variable_block_tokens_parity_and_guards() {
         }
     }
 }
+
+#[test]
+fn gpu_kv_pool_variable_block_tokens_lifecycle_and_snapshot_parity() {
+    if !testkit::device_present("gpu_kv_pool_variable_block_tokens_lifecycle_and_snapshot_parity") {
+        return;
+    }
+    let rig = Rig::new();
+    let num_layers = 2usize;
+    let n_kv_head = 2usize;
+    let head_dim = 128usize;
+    let scale_unit = (head_dim / 32) * 2;
+    let total_blocks = 32usize;
+    let max_blocks = 24usize;
+    let status_buf = rig.up_u32(&[0]);
+
+    assert!(
+        GpuKvBlockPool::new_with_block_tokens(
+            &rig.ctx,
+            num_layers,
+            n_kv_head,
+            head_dim,
+            total_blocks,
+            48,
+        )
+        .is_err()
+    );
+
+    for &bt in &[16usize, 32, 64, 256] {
+        let fed = 2 * bt + 5;
+        let ns = [bt as u8; 32];
+        let mut pool = GpuKvBlockPool::new_with_block_tokens(
+            &rig.ctx,
+            num_layers,
+            n_kv_head,
+            head_dim,
+            total_blocks,
+            bt,
+        )
+        .unwrap();
+        let expected_bpb = num_layers * n_kv_head * bt * 2 * (head_dim + scale_unit);
+        assert_eq!(pool.block_tokens(), bt);
+        assert_eq!(pool.bytes_per_block(), expected_bpb);
+        let repr = pool
+            .repr_desc(crate::family::kv_format::KvTransformMeta::NONE)
+            .unwrap();
+        assert_eq!(repr.allocated_bytes_per_block().unwrap(), expected_bpb);
+        let bounds = pool.capacity_bounds(fed);
+        assert_eq!(bounds.logical_capacity_tokens, (total_blocks - 1) * bt);
+        assert_eq!(bounds.mapped_rows, (total_blocks - 1) * bt);
+        assert_eq!(bounds.live_tokens, fed);
+
+        let mut seq_a = pool
+            .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+            .unwrap();
+        pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut seq_a, 0, fed)
+            .unwrap();
+        assert_eq!(seq_a.host_blocks().len(), 3);
+        assert!(seq_a.set_token_len(3 * bt + 1).is_err());
+        seq_a.set_token_len(fed).unwrap();
+
+        let mut rng = Rng::new(0x301B_3B00 ^ bt as u64);
+        for layer in 0..num_layers {
+            let k_vals = rand_f32(&mut rng, fed * n_kv_head * head_dim, 0.5);
+            let v_vals = rand_f32(&mut rng, fed * n_kv_head * head_dim, 0.5);
+            let k_dev = rig.up_f32(&k_vals);
+            let v_dev = rig.up_f32(&v_vals);
+            let slab = pool.layer_slab(layer).unwrap();
+            rig.ctx
+                .kv8_bt_chunk(
+                    &rig.stream,
+                    Kv8BtChunkCall {
+                        slab,
+                        k: k_dev.range(0, k_vals.len() * 4).unwrap(),
+                        v: v_dev.range(0, v_vals.len() * 4).unwrap(),
+                        block_table: seq_a.device_table_range().unwrap(),
+                        status: status_buf.range(0, 4).unwrap(),
+                        pos0: 0,
+                        rows: fed,
+                        max_blocks,
+                        code_scale: Kv8CodeScale::StoredHalf,
+                    },
+                )
+                .unwrap();
+        }
+        rig.stream.synchronize().unwrap();
+        assert_eq!(rig.read_i32_word(&status_buf, 0), 0);
+
+        let prompt_tokens: Vec<u32> = (0..fed as u32).map(|i| 100 + i).collect();
+        let mut probe_tokens = prompt_tokens.clone();
+        probe_tokens.push(9999);
+        assert_eq!(pool.publish_full_blocks(&seq_a, &prompt_tokens).unwrap(), 2);
+
+        let mut seq_b = pool
+            .new_empty_handle(&rig.ctx, &rig.stream, ns, max_blocks)
+            .unwrap();
+        let matched = pool
+            .attach_prefix_in_place(&rig.stream, &mut seq_b, &probe_tokens, fed)
+            .unwrap();
+        assert_eq!(matched, 2 * bt);
+        assert_eq!(&seq_b.host_blocks()[..2], &seq_a.host_blocks()[..2]);
+        assert_ne!(seq_b.host_blocks()[2], seq_a.host_blocks()[2]);
+
+        let mut fork = pool
+            .fork_sequence(&rig.ctx, &rig.stream, &seq_a, max_blocks)
+            .unwrap();
+        rig.stream.synchronize().unwrap();
+        if let Some(tok) = fork.deferred_unpin.take() {
+            assert_eq!(
+                pool.complete_fork_unpin(fork.copy_done.as_ref(), tok)
+                    .unwrap(),
+                1
+            );
+        }
+        assert_eq!(fork.shared_full_blocks, 2);
+        assert_eq!(&fork.child.host_blocks()[..2], &seq_a.host_blocks()[..2]);
+        assert_ne!(fork.child.host_blocks()[2], seq_a.host_blocks()[2]);
+
+        let layer_snap_bytes = n_kv_head * fed * 2 * (head_dim + scale_unit);
+        let mut snaps_a = Vec::with_capacity(num_layers);
+        for layer in 0..num_layers {
+            let mut snap_a = vec![0u8; layer_snap_bytes];
+            let mut snap_child = vec![0u8; layer_snap_bytes];
+            assert_eq!(
+                pool.read_layer_snapshot(&rig.stream, layer, &seq_a, fed, &mut snap_a)
+                    .unwrap(),
+                layer_snap_bytes
+            );
+            assert_eq!(
+                pool.read_layer_snapshot(&rig.stream, layer, &fork.child, fed, &mut snap_child)
+                    .unwrap(),
+                layer_snap_bytes
+            );
+            assert_eq!(snap_a, snap_child, "bt={bt} layer={layer} fork snap parity");
+            assert!(
+                pool.write_layer_snapshot(&rig.stream, layer, &seq_b, fed, bt + 1, &snap_a)
+                    .is_err()
+            );
+            assert_eq!(
+                pool.write_layer_snapshot(&rig.stream, layer, &seq_b, fed, 2 * bt, &snap_a)
+                    .unwrap(),
+                layer_snap_bytes
+            );
+            let mut snap_b = vec![0u8; layer_snap_bytes];
+            assert_eq!(
+                pool.read_layer_snapshot(&rig.stream, layer, &seq_b, fed, &mut snap_b)
+                    .unwrap(),
+                layer_snap_bytes
+            );
+            assert_eq!(snap_a, snap_b, "bt={bt} layer={layer} seq_b snap parity");
+            snaps_a.push(snap_a);
+        }
+        assert_eq!(snaps_a.len(), num_layers);
+
+        let block_bytes = expected_bpb / num_layers;
+        let mut blk_src = vec![0u8; block_bytes];
+        let mut blk_dst = vec![0u8; block_bytes];
+        assert_eq!(
+            pool.read_phys_block_packed(&rig.stream, 0, seq_a.host_blocks()[0], &mut blk_src)
+                .unwrap(),
+            block_bytes
+        );
+        assert_eq!(
+            pool.write_phys_block_packed(&rig.stream, 0, seq_b.host_blocks()[2], &blk_src)
+                .unwrap(),
+            block_bytes
+        );
+        assert_eq!(
+            pool.read_phys_block_packed(&rig.stream, 0, seq_b.host_blocks()[2], &mut blk_dst)
+                .unwrap(),
+            block_bytes
+        );
+        assert_eq!(blk_src, blk_dst, "bt={bt} packed block round-trip");
+
+        pool.release_handle_blocks(&mut seq_a).unwrap();
+        pool.release_handle_blocks(&mut seq_b).unwrap();
+        pool.release_handle_blocks(&mut fork.child).unwrap();
+    }
+}
