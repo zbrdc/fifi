@@ -6385,6 +6385,7 @@ pub(crate) struct PingPongStaging {
     next: usize,
 }
 
+// (slice_off, block_bytes, start_blk, count, pin_off)
 #[cfg(feature = "native-cuda")]
 type PendingSpanChunk = (usize, usize, usize, usize, usize);
 #[cfg(feature = "native-cuda")]
@@ -6828,6 +6829,7 @@ impl PingPongStaging {
         let mut pin_off = 0usize;
         let mut entries = Vec::new();
         let mut leases = Vec::new();
+        let mut slot_err: Option<EngError> = None;
         while *span_idx < spans.len() {
             let span = &spans[*span_idx];
             if span.block_bytes == 0 {
@@ -6846,14 +6848,29 @@ impl PingPongStaging {
             let byte_len = batch_count * span.block_bytes;
             let dev_off = span.start_offset + *blk_idx * span.block_bytes;
             let lease = if let Some(vmm) = span.buf.vmm() {
-                Some(vmm.acquire_lease(dev_off..dev_off + byte_len, vmm.backing_generation())?)
+                match vmm.acquire_lease(dev_off..dev_off + byte_len, vmm.backing_generation()) {
+                    Ok(l) => Some(l),
+                    Err(e) => {
+                        slot_err = Some(e);
+                        break;
+                    }
+                }
             } else {
                 None
             };
-            let range = span
-                .buf
-                .range_or_leased(lease.as_ref(), dev_off, byte_len)?;
-            ctx.copy_to_pinned(stream, range, &mut self.slots[slot_idx], pin_off)?;
+            let range = match span.buf.range_or_leased(lease.as_ref(), dev_off, byte_len) {
+                Ok(r) => r,
+                Err(e) => {
+                    drop(lease);
+                    slot_err = Some(e);
+                    break;
+                }
+            };
+            if let Err(e) = ctx.copy_to_pinned(stream, range, &mut self.slots[slot_idx], pin_off) {
+                drop(lease);
+                slot_err = Some(e);
+                break;
+            }
             if let Some(l) = lease {
                 leases.push(l);
             }
@@ -6871,11 +6888,21 @@ impl PingPongStaging {
                 *blk_idx = 0;
             }
         }
-        if entries.is_empty() {
-            return Ok(None);
+        if slot_err.is_none() && !entries.is_empty() {
+            if let Err(e) = stream.record(&self.events[slot_idx]) {
+                slot_err = Some(e);
+            } else {
+                return Ok(Some((entries, leases)));
+            }
         }
-        stream.record(&self.events[slot_idx])?;
-        Ok(Some((entries, leases)))
+        if let Some(e) = slot_err {
+            // Drain before dropping already-submitted VMM leases so backing stays mapped
+            // throughout in-flight D2H transfers.
+            let _ = self.drain_all(stream);
+            drop(leases);
+            return Err(e);
+        }
+        Ok(None)
     }
 
     /// Reads multiple contiguous multi-block device spans into
@@ -6960,7 +6987,8 @@ impl PingPongStaging {
                 Ok(Some(slot)) => pending[slot_idx] = Some(slot),
                 Ok(None) => {}
                 Err(e) => {
-                    let _ = self.drain_all(stream);
+                    // `fill_contiguous_span_slot` already drained the stream before dropping
+                    // its local VMM leases; drop `pending` after drain as well.
                     drop(pending);
                     return Err(e);
                 }
@@ -8320,17 +8348,17 @@ impl SessionParkStore {
         nvme: &mut FreelistSpillStore,
         chunk_refcount: &HashMap<ChunkId, usize>,
         ev_cid: ChunkId,
-        ev_payload: Arc<ParkedPayload>,
+        ev_payload: &Arc<ParkedPayload>,
         nvme_dropped: &mut Vec<ChunkId>,
     ) -> Result<(), EngError> {
-        match nvme.enqueue_spill_parked(ev_cid, Arc::clone(&ev_payload)) {
+        match nvme.enqueue_spill_parked(ev_cid, Arc::clone(ev_payload)) {
             Err(EngError::MemoryPlan(_)) => {
                 while let Some(dropped_nvme) =
                     nvme.pop_lru_unpinned(|id| chunk_refcount.get(id).copied().unwrap_or(0) > 0)
                 {
                     nvme_dropped.push(dropped_nvme);
                     if nvme
-                        .enqueue_spill_parked(ev_cid, Arc::clone(&ev_payload))
+                        .enqueue_spill_parked(ev_cid, Arc::clone(ev_payload))
                         .is_ok()
                     {
                         break;
@@ -8339,7 +8367,7 @@ impl SessionParkStore {
                     // slot was deferred until the writer clears `writer_active_slots`.
                     nvme.flush();
                     if nvme
-                        .enqueue_spill_parked(ev_cid, Arc::clone(&ev_payload))
+                        .enqueue_spill_parked(ev_cid, Arc::clone(ev_payload))
                         .is_ok()
                     {
                         break;
@@ -8416,7 +8444,7 @@ impl SessionParkStore {
                     nvme,
                     &self.chunk_refcount,
                     ev_cid,
-                    Arc::clone(&ev_payload),
+                    &ev_payload,
                     &mut nvme_dropped,
                 );
                 if let Err(err) = res {
