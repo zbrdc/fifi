@@ -20,9 +20,7 @@ use crate::{
             ResourceOwnerId, ResourceOwnerKind, available_memory_bytes,
         },
         project::{Projector, gguf::GgufMatrix},
-        qwen::sensenova::decision::{
-            ACTIVATION_HEADROOM_BYTES, DecisionWeights, STAGED_WEIGHT_BYTES,
-        },
+        qwen::sensenova::decision::{ACTIVATION_HEADROOM_BYTES, DecisionWeights},
         step::loop_shape::LoopShape,
     },
     kernels::metal::{
@@ -269,25 +267,33 @@ pub(crate) fn partition_batches(
     batches
 }
 
-fn live_free_bytes(ctx: &MetalContext) -> Result<usize, EngError> {
-    let working_set = ctx.recommended_max_working_set_size()?;
-    let live = available_memory_bytes()
+pub(crate) use super::decision::fits_with_headroom;
+
+fn live_free_bytes_from(working_set: usize, available: Option<u64>) -> usize {
+    let live = available
         .map(|b| usize::try_from(b).unwrap_or(usize::MAX))
         .unwrap_or(working_set);
-    Ok(live.min(working_set))
+    live.min(working_set)
 }
 
-/// Returns true for a device with staged weight capacity plus activation headroom.
-pub(crate) fn fits_with_headroom(free_bytes: usize) -> bool {
-    free_bytes >= STAGED_WEIGHT_BYTES.saturating_add(ACTIVATION_HEADROOM_BYTES)
+fn auto_live_free_bytes_from(working_set: usize, available: Option<u64>) -> Option<usize> {
+    let b = available?;
+    Some(usize::try_from(b).unwrap_or(usize::MAX).min(working_set))
+}
+
+fn live_free_bytes(ctx: &MetalContext) -> Result<usize, EngError> {
+    let working_set = ctx.recommended_max_working_set_size()?;
+    Ok(live_free_bytes_from(working_set, available_memory_bytes()))
 }
 
 /// Returns true on Apple Silicon Metal with enough live free memory for weights and headroom.
-/// Returns false for a missing device, a failed memory query, or insufficient free memory.
+/// Returns false for a missing device, an unavailable memory query, or insufficient free memory.
 pub(crate) fn qualified_default() -> bool {
     MetalContext::new()
-        .and_then(|ctx| live_free_bytes(&ctx))
-        .is_ok_and(fits_with_headroom)
+        .and_then(|ctx| ctx.recommended_max_working_set_size())
+        .ok()
+        .and_then(|working_set| auto_live_free_bytes_from(working_set, available_memory_bytes()))
+        .is_some_and(fits_with_headroom)
 }
 
 struct Weight {
@@ -1680,22 +1686,31 @@ mod tests {
     }
 
     #[test]
-    fn fits_with_headroom_checks_weights_plus_activation_margin() {
-        let required = STAGED_WEIGHT_BYTES + ACTIVATION_HEADROOM_BYTES;
-        assert!(!fits_with_headroom(STAGED_WEIGHT_BYTES));
-        assert!(!fits_with_headroom(required - 1));
-        assert!(fits_with_headroom(required));
-        assert!(fits_with_headroom(usize::MAX));
+    fn auto_live_free_bytes_fails_closed_when_vm_stat_is_unavailable() {
+        let ws = super::super::decision::STAGED_WEIGHT_BYTES + ACTIVATION_HEADROOM_BYTES;
+        assert_eq!(live_free_bytes_from(ws, None), ws);
+        assert_eq!(auto_live_free_bytes_from(ws, None), None);
+        assert_eq!(
+            auto_live_free_bytes_from(ws, Some((ws - 1) as u64)),
+            Some(ws - 1)
+        );
+        assert_eq!(
+            auto_live_free_bytes_from(ws, Some((ws + 1024) as u64)),
+            Some(ws)
+        );
+        assert_eq!(auto_live_free_bytes_from(ws, Some(u64::MAX)), Some(ws));
     }
 
     /// On a live Apple Silicon host, `qualified_default` matches weights plus activation headroom.
     #[test]
     #[ignore = "needs a Metal device"]
     fn qualified_default_matches_metal_live_free_memory() {
-        let live_free = {
+        let working_set = {
             let ctx = MetalContext::new().unwrap();
-            live_free_bytes(&ctx).unwrap()
+            ctx.recommended_max_working_set_size().unwrap()
         };
-        assert_eq!(qualified_default(), fits_with_headroom(live_free));
+        let expected = auto_live_free_bytes_from(working_set, available_memory_bytes())
+            .is_some_and(fits_with_headroom);
+        assert_eq!(qualified_default(), expected);
     }
 }

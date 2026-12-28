@@ -47,13 +47,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-pub(crate) use super::decision::{ACTIVATION_HEADROOM_BYTES, STAGED_WEIGHT_BYTES};
+pub(crate) use super::decision::{ACTIVATION_HEADROOM_BYTES, fits_with_headroom};
 use super::weights::{Layer, Mixer};
-
-/// Returns true for a device with staged weight capacity plus activation headroom.
-pub(crate) fn fits_with_headroom(free_bytes: usize) -> bool {
-    free_bytes >= STAGED_WEIGHT_BYTES.saturating_add(ACTIVATION_HEADROOM_BYTES)
-}
 
 /// Sums the byte footprint of every tensor and vector staged on the device.
 pub(crate) fn staged_weight_bytes(weights: &DecisionWeights) -> Result<usize, EngError> {
@@ -1155,11 +1150,12 @@ mod tests {
         PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
     };
 
+    use super::super::decision::STAGED_WEIGHT_BYTES;
     use super::{
         ACTIVATION_HEADROOM_BYTES, EngError, LoopShape, MAX_BATCH_TOKENS, MAX_ROWS,
-        STAGED_WEIGHT_BYTES, WORK_FREE_MARGIN_BYTES, batch_headroom_bytes, can_batch_slices,
-        check_tokens, fits_with_headroom, max_batch_tokens_for_free, partition_batches,
-        qualified_default, work_bytes,
+        WORK_FREE_MARGIN_BYTES, batch_headroom_bytes, can_batch_slices, check_tokens,
+        fits_with_headroom, max_batch_tokens_for_free, partition_batches, qualified_default,
+        work_bytes,
     };
 
     fn decision_4b_shape() -> LoopShape {

@@ -2044,6 +2044,10 @@ fn start_sensenova_decision(
 ) -> Result<StartedEngine, EngError> {
     let (started, backend, env_explicit) =
         sensenova::decision::start_engine(&config.model_dir, ready_note)?;
+    eprintln!(
+        "sensenova-decision: serving {} on backend {backend}",
+        config.model_dir.display()
+    );
     let backend_origin = if env_explicit {
         crate::capability::effective::Origin::Environment
     } else {

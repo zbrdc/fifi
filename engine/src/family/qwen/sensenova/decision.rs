@@ -67,6 +67,19 @@ pub(crate) const STAGED_WEIGHT_BYTES: usize = 7_142_027_264;
 /// Minimum free device memory kept above staged weights for activation buffers.
 pub(crate) const ACTIVATION_HEADROOM_BYTES: usize = 256 * 1024 * 1024;
 
+/// Returns true for a device with staged weight capacity plus activation headroom.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn fits_with_headroom(free_bytes: usize) -> bool {
+    free_bytes >= STAGED_WEIGHT_BYTES.saturating_add(ACTIVATION_HEADROOM_BYTES)
+}
+
 pub(crate) const LIMITS: GgufLimits = GgufLimits {
     max_header_bytes: 32 << 20,
     max_tensor_bytes: 8 << 30,
@@ -660,7 +673,7 @@ pub(crate) struct DecisionEngine {
     /// The trunk on a CUDA device. `None` runs the trunk on the host.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     device: Option<super::decision_device::DecisionDevice>,
-    /// The trunk on an Apple Silicon Metal device (opt-in via `FIFI_SENSENOVA_DECISION_METAL=1`).
+    /// The trunk on an Apple Silicon Metal device. `None` runs the trunk on the host.
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     metal_device: Option<super::decision_metal::DecisionMetal>,
 }
@@ -897,13 +910,19 @@ pub(crate) fn start_engine(
     let file = select_gguf(model_dir)?;
     let bundle = bundle_from_lone_gguf_for(&file, QWEN_PROTOCOL)?;
     let workers = std::thread::available_parallelism().map_or(1, |count| count.get());
-    let env_explicit = switch_setting(switch_raw().as_deref())?.is_some();
-    #[cfg(all(
-        not(all(feature = "native-cuda", target_os = "linux")),
-        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-    ))]
-    let env_explicit =
-        env_explicit | metal_switch_setting(metal_switch_raw().as_deref())?.is_some();
+    let cuda_explicit = switch_setting(switch_raw().as_deref())?.is_some();
+    let metal_explicit = metal_switch_setting(metal_switch_raw().as_deref())?.is_some();
+    let env_explicit = if cfg!(all(feature = "native-cuda", target_os = "linux")) {
+        cuda_explicit
+    } else if cfg!(all(
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )) {
+        metal_explicit
+    } else {
+        cuda_explicit || metal_explicit
+    };
     let backend_code = Arc::new(AtomicU8::new(0));
     let backend_flag = Arc::clone(&backend_code);
     let (engine, context_limit) = spawn_planned_engine::<DecisionAdapter<DecisionExecutor>, _>(
@@ -1039,7 +1058,7 @@ fn parse_device_choice(raw: Option<&str>) -> Result<DeviceChoice, EngError> {
 pub(super) const ENV_SWITCH: &str = "FIFI_SENSENOVA_DECISION_CUDA";
 
 /// The raw value of the environment switch. The result is `None` for an unset switch.
-fn switch_raw() -> Option<String> {
+pub(crate) fn switch_raw() -> Option<String> {
     std::env::var(ENV_SWITCH).ok()
 }
 
@@ -1068,6 +1087,11 @@ fn resolve_device_choice(
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn with_device_for_serve(mut engine: DecisionEngine) -> Result<DecisionEngine, EngError> {
     use super::decision_device::{DecisionDevice, qualified_default};
+    if metal_switch_setting(metal_switch_raw().as_deref())? == Some(true) {
+        return Err(bad(&format!(
+            "--device metal and {METAL_ENV_SWITCH}=1 need a build with the native Metal feature on Apple silicon"
+        )));
+    }
     let explicit = switch_setting(switch_raw().as_deref())?;
     match explicit {
         Some(false) => Ok(engine),
@@ -1099,12 +1123,49 @@ fn with_device_for_serve(mut engine: DecisionEngine) -> Result<DecisionEngine, E
 
 const METAL_ENV_SWITCH: &str = "FIFI_SENSENOVA_DECISION_METAL";
 
-fn metal_switch_raw() -> Option<String> {
+pub(crate) fn metal_switch_raw() -> Option<String> {
     std::env::var(METAL_ENV_SWITCH).ok()
 }
 
-fn metal_switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
+pub(crate) fn metal_switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
     parse_tri_state_bool(METAL_ENV_SWITCH, raw, false).map_err(|message| bad(&message))
+}
+
+fn resolve_planned_serve_backend(
+    cuda_compiled: bool,
+    metal_compiled: bool,
+    cuda_raw: Option<&str>,
+    metal_raw: Option<&str>,
+) -> &'static str {
+    if cuda_compiled {
+        if matches!(switch_setting(cuda_raw), Ok(Some(false))) {
+            "cpu"
+        } else {
+            "cuda"
+        }
+    } else if metal_compiled {
+        if matches!(metal_switch_setting(metal_raw), Ok(Some(false))) {
+            "cpu"
+        } else {
+            "metal"
+        }
+    } else {
+        "cpu"
+    }
+}
+
+/// Returns the planned startup banner backend derived from compiled features and explicit CPU rollback.
+pub(crate) fn planned_serve_backend() -> &'static str {
+    resolve_planned_serve_backend(
+        cfg!(all(feature = "native-cuda", target_os = "linux")),
+        cfg!(all(
+            feature = "native-metal",
+            target_os = "macos",
+            target_arch = "aarch64"
+        )),
+        switch_raw().as_deref(),
+        metal_switch_raw().as_deref(),
+    )
 }
 
 /// Resolves the Metal device choice from the CLI flag, the environment switch, and the default.
@@ -1281,6 +1342,51 @@ fn model_error(message: &str) -> EngError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fits_with_headroom_checks_weights_plus_activation_margin() {
+        let required = STAGED_WEIGHT_BYTES + ACTIVATION_HEADROOM_BYTES;
+        assert!(!fits_with_headroom(STAGED_WEIGHT_BYTES));
+        assert!(!fits_with_headroom(required - 1));
+        assert!(fits_with_headroom(required));
+        assert!(fits_with_headroom(usize::MAX));
+    }
+
+    #[test]
+    fn planned_serve_backend_honors_explicit_cpu_rollback() {
+        assert_eq!(
+            resolve_planned_serve_backend(true, false, None, None),
+            "cuda"
+        );
+        assert_eq!(
+            resolve_planned_serve_backend(true, false, Some("0"), None),
+            "cpu"
+        );
+        assert_eq!(
+            resolve_planned_serve_backend(true, false, Some("1"), None),
+            "cuda"
+        );
+        assert_eq!(
+            resolve_planned_serve_backend(true, false, Some("maybe"), None),
+            "cuda"
+        );
+        assert_eq!(
+            resolve_planned_serve_backend(false, true, None, None),
+            "metal"
+        );
+        assert_eq!(
+            resolve_planned_serve_backend(false, true, None, Some("off")),
+            "cpu"
+        );
+        assert_eq!(
+            resolve_planned_serve_backend(false, true, None, Some("1")),
+            "metal"
+        );
+        assert_eq!(
+            resolve_planned_serve_backend(false, false, None, None),
+            "cpu"
+        );
+    }
 
     /// The environment switch of the device trunk: on words and off words set it, an unset or
     /// blank switch leaves it open, and an unknown word is a refusal.

@@ -2381,17 +2381,66 @@ fn plan_sensenova_demand_with(
     })
 }
 
-fn resolve_decision_cuda_mode(
-    raw: Option<&str>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecisionAdmissionBackend {
+    Cpu,
+    Cuda,
+    Metal,
+}
+
+fn resolve_decision_backend(
+    cuda_raw: Option<&str>,
+    metal_raw: Option<&str>,
     cuda_compiled: bool,
+    metal_compiled: bool,
     free_device_bytes: Option<u64>,
     required_bytes: u64,
-) -> Result<bool, EngError> {
-    let explicit = sensenova::decision::switch_setting(raw)?;
-    Ok(match explicit {
-        Some(on) => on,
-        None => cuda_compiled && free_device_bytes.is_none_or(|free| free >= required_bytes),
-    })
+) -> Result<DecisionAdmissionBackend, EngError> {
+    let cuda_explicit = sensenova::decision::switch_setting(cuda_raw)?;
+    let metal_explicit = sensenova::decision::metal_switch_setting(metal_raw)?;
+    if cuda_compiled {
+        if metal_explicit == Some(true) {
+            return Err(EngError::BadRequest(
+                "--device metal and FIFI_SENSENOVA_DECISION_METAL=1 need a build with the native Metal feature on Apple silicon".to_string(),
+            ));
+        }
+        let use_cuda = match cuda_explicit {
+            Some(on) => on,
+            None => free_device_bytes.is_none_or(|free| free >= required_bytes),
+        };
+        return Ok(if use_cuda {
+            DecisionAdmissionBackend::Cuda
+        } else {
+            DecisionAdmissionBackend::Cpu
+        });
+    }
+    if metal_compiled {
+        if cuda_explicit == Some(true) {
+            return Err(EngError::BadRequest(
+                "--device cuda and FIFI_SENSENOVA_DECISION_CUDA=1 need a build with the native CUDA feature on Linux".to_string(),
+            ));
+        }
+        let use_metal = match metal_explicit {
+            Some(on) => on,
+            None => free_device_bytes.is_none_or(|free| free >= required_bytes),
+        };
+        return Ok(if use_metal {
+            DecisionAdmissionBackend::Metal
+        } else {
+            DecisionAdmissionBackend::Cpu
+        });
+    }
+    if cuda_explicit == Some(true) {
+        return Err(EngError::BadRequest(
+            "--device cuda and FIFI_SENSENOVA_DECISION_CUDA=1 need a build with the native CUDA feature on Linux".to_string(),
+        ));
+    }
+    if metal_explicit == Some(true) {
+        return Err(EngError::BadRequest(
+            "--device metal and FIFI_SENSENOVA_DECISION_METAL=1 need a build with the native Metal feature on Apple silicon".to_string(),
+        ));
+    }
+    Ok(DecisionAdmissionBackend::Cpu)
 }
 
 fn plan_sensenova_decision_demand(
@@ -2409,24 +2458,32 @@ fn plan_sensenova_decision_demand(
             .map_err(|e| map_eng_err(engine, e))?;
     let staged_bytes = sensenova::decision::STAGED_WEIGHT_BYTES as u64;
     let headroom = sensenova::decision::ACTIVATION_HEADROOM_BYTES as u64;
-    let raw = std::env::var("FIFI_SENSENOVA_DECISION_CUDA").ok();
-    let use_cuda = resolve_decision_cuda_mode(
-        raw.as_deref(),
+    let cuda_raw = sensenova::decision::switch_raw();
+    let metal_raw = sensenova::decision::metal_switch_raw();
+    let backend = resolve_decision_backend(
+        cuda_raw.as_deref(),
+        metal_raw.as_deref(),
         cfg!(all(feature = "native-cuda", target_os = "linux")),
+        cfg!(all(
+            feature = "native-metal",
+            target_os = "macos",
+            target_arch = "aarch64"
+        )),
         budget.free_device_bytes,
         staged_bytes.saturating_add(headroom),
     )
     .map_err(|e| map_eng_err(engine, e))?;
+    let on_device = backend != DecisionAdmissionBackend::Cpu;
     let host_embd_bytes = weights
         .header()
         .tensor("token_embd.weight")
         .map_or(0, |info| info.byte_len());
-    let host_demand = if use_cuda {
+    let host_demand = if on_device {
         host_embd_bytes
     } else {
         total_weight_bytes.saturating_add(expansion)
     };
-    if !use_cuda
+    if !on_device
         && let Some(host_avail) = budget.host_available_bytes
         && host_avail < host_demand
     {
@@ -2442,32 +2499,86 @@ fn plan_sensenova_decision_demand(
         referenced_files: files.unique_files.clone(),
         unique_file_bytes: files.unique_bytes,
         deduplicated_links: files.deduplicated_links,
-        weights_device_bytes: if use_cuda { staged_bytes } else { 0 },
+        weights_device_bytes: if on_device { staged_bytes } else { 0 },
         expansion_and_repack_bytes: 0,
         inference_state_bytes: 0,
         workspace_and_peak_bytes: 0,
         persistent_and_staging_bytes: 0,
         host_pinned_and_staging_bytes: 0,
         host_persistent_bytes: host_demand,
-        headroom_bytes: if use_cuda { headroom } else { 0 },
+        headroom_bytes: if on_device { headroom } else { 0 },
     })
 }
 
 #[cfg(test)]
 mod decision_admission_tests {
-    use super::resolve_decision_cuda_mode;
+    use super::{DecisionAdmissionBackend, resolve_decision_backend};
 
     #[test]
-    fn decision_cuda_mode_honors_tri_state_and_vram_fallback() {
+    fn decision_backend_honors_cuda_metal_and_cpu_tri_state_rules() {
         let req = 7_410_462_720u64;
         for word in ["0", "false", "off"] {
-            assert!(!resolve_decision_cuda_mode(Some(word), true, Some(req * 2), req).unwrap());
+            assert_eq!(
+                resolve_decision_backend(Some(word), None, true, false, Some(req * 2), req)
+                    .unwrap(),
+                DecisionAdmissionBackend::Cpu
+            );
+            assert_eq!(
+                resolve_decision_backend(None, Some(word), false, true, Some(req * 2), req)
+                    .unwrap(),
+                DecisionAdmissionBackend::Cpu
+            );
         }
-        assert!(resolve_decision_cuda_mode(Some("1"), true, Some(1024), req).unwrap());
-        assert!(!resolve_decision_cuda_mode(None, true, Some(req - 1), req).unwrap());
-        assert!(resolve_decision_cuda_mode(None, true, Some(req), req).unwrap());
-        assert!(!resolve_decision_cuda_mode(None, false, Some(req * 2), req).unwrap());
-        assert!(resolve_decision_cuda_mode(Some("maybe"), true, Some(req), req).is_err());
+        assert_eq!(
+            resolve_decision_backend(Some("1"), None, true, false, Some(1024), req).unwrap(),
+            DecisionAdmissionBackend::Cuda
+        );
+        assert_eq!(
+            resolve_decision_backend(None, None, true, false, Some(req - 1), req).unwrap(),
+            DecisionAdmissionBackend::Cpu
+        );
+        assert_eq!(
+            resolve_decision_backend(None, None, true, false, Some(req), req).unwrap(),
+            DecisionAdmissionBackend::Cuda
+        );
+        assert_eq!(
+            resolve_decision_backend(None, Some("1"), false, true, Some(1024), req).unwrap(),
+            DecisionAdmissionBackend::Metal
+        );
+        assert_eq!(
+            resolve_decision_backend(None, None, false, true, Some(req - 1), req).unwrap(),
+            DecisionAdmissionBackend::Cpu
+        );
+        assert_eq!(
+            resolve_decision_backend(None, None, false, true, Some(req), req).unwrap(),
+            DecisionAdmissionBackend::Metal
+        );
+        assert_eq!(
+            resolve_decision_backend(None, None, false, false, Some(req * 2), req).unwrap(),
+            DecisionAdmissionBackend::Cpu
+        );
+        assert!(resolve_decision_backend(None, Some("1"), true, false, Some(req), req).is_err());
+        assert!(resolve_decision_backend(Some("1"), None, false, true, Some(req), req).is_err());
+        assert!(resolve_decision_backend(Some("1"), None, false, false, Some(req), req).is_err());
+        assert!(resolve_decision_backend(None, Some("1"), false, false, Some(req), req).is_err());
+        assert!(
+            resolve_decision_backend(Some("maybe"), None, true, false, Some(req), req).is_err()
+        );
+        assert!(
+            resolve_decision_backend(None, Some("maybe"), false, true, Some(req), req).is_err()
+        );
+        assert_eq!(
+            resolve_decision_backend(None, None, true, false, None, req).unwrap(),
+            DecisionAdmissionBackend::Cuda
+        );
+        assert_eq!(
+            resolve_decision_backend(None, None, false, true, None, req).unwrap(),
+            DecisionAdmissionBackend::Metal
+        );
+        assert_eq!(
+            resolve_decision_backend(None, None, false, false, None, req).unwrap(),
+            DecisionAdmissionBackend::Cpu
+        );
     }
 }
 
