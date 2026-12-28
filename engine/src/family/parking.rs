@@ -2072,6 +2072,45 @@ mod tests {
         assert!(growing.free.is_empty());
         assert_eq!(growing.len(), 1);
         assert_eq!(growing.used_bytes(), 200);
+
+        // Overwriting an existing pinned entry credits its own pinned bytes (kills 1085:52 - -> +).
+        // With budget=600 and k1,k2 pinned (200 each), mutating `-` to `+` yields
+        // pinned_other_bytes=600 and fails even without overflow-check panics.
+        let mut pinned_replace = ParkStore::new(600);
+        assert!(pinned_replace.park(k1.clone(), payload(0, 95)));
+        assert!(pinned_replace.park(k2.clone(), payload(0, 95)));
+        assert!(pinned_replace.set_pinned(&k1, true));
+        assert!(pinned_replace.set_pinned(&k2, true));
+        assert_eq!(pinned_replace.pinned_bytes, 400);
+        assert!(
+            pinned_replace
+                .park_with_evictions_shadow_arc_logged(k1.clone(), payload(0, 95), false, None)
+                .is_ok()
+        );
+        assert_eq!(pinned_replace.len(), 2);
+        assert_eq!(pinned_replace.used_bytes(), 400);
+        assert_eq!(pinned_replace.pinned_bytes, 200);
+
+        // Reject overwriting an unpinned entry before mutating state or undo when other pinned
+        // entries leave insufficient budget (kills 1086:24 - -> +).
+        let mut reject_store = ParkStore::new(400);
+        assert!(reject_store.park(k1.clone(), payload(0, 95)));
+        assert!(reject_store.park(k2.clone(), payload(0, 95)));
+        assert!(reject_store.set_pinned(&k2, true));
+        assert_eq!(reject_store.pinned_bytes, 200);
+        assert_eq!(reject_store.used_bytes(), 400);
+        let mut reject_undo = ParkUndoLog::new();
+        let rej = reject_store.park_with_evictions_shadow_arc_logged(
+            k1.clone(),
+            payload(0, 145),
+            false,
+            Some(&mut reject_undo),
+        );
+        assert!(rej.is_err());
+        assert_eq!(reject_store.len(), 2);
+        assert!(reject_store.peek_exact(&k1).is_some());
+        assert_eq!(reject_store.used_bytes(), 400);
+        assert!(reject_undo.ops.is_empty());
     }
 
     #[test]
