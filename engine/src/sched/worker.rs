@@ -497,6 +497,10 @@ enum Message {
         on_invalidate: Option<Box<dyn FnOnce() + Send>>,
         reply: oneshot::Sender<crate::family::step::cassette::CassetteApplyOutcome>,
     },
+    /// On-demand per-`(layer, expert)` routing-heat snapshot drained between steps.
+    MoeHeatSnapshot {
+        reply: oneshot::Sender<Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot>>,
+    },
     /// Ends the loop after the jobs ahead of it. `shutdown` sends it so that the thread stops
     /// while other handles are still alive.
     Stop,
@@ -779,6 +783,27 @@ impl EngineHandle {
                 reply: tx,
             },
         )?;
+        Ok(rx)
+    }
+
+    /// Requests an on-demand per-`(layer, expert)` routing-heat snapshot from the engine thread.
+    pub(crate) fn moe_heat_snapshot(
+        &self,
+    ) -> Result<
+        oneshot::Receiver<Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot>>,
+        SubmitError,
+    > {
+        if self.shared.stop.load(Ordering::SeqCst) {
+            return Err(SubmitError::Unavailable);
+        }
+        match self.state() {
+            EngineState::NativeFailed => return Err(SubmitError::NativeFailed),
+            EngineState::Error => return Err(SubmitError::LoadFailed),
+            EngineState::Loading | EngineState::Stopped => return Err(SubmitError::Unavailable),
+            EngineState::Ready | EngineState::Busy => {}
+        }
+        let (tx, rx) = oneshot::channel();
+        publish_job(&self.queue, Message::MoeHeatSnapshot { reply: tx })?;
         Ok(rx)
     }
 
@@ -1246,6 +1271,9 @@ fn drain_inner(
                     generation_after: 0,
                 });
             }
+            Message::MoeHeatSnapshot { reply } => {
+                let _ = reply.send(None);
+            }
             Message::ReconcileSlo | Message::Stop => {}
         }
     }
@@ -1545,6 +1573,10 @@ fn work_loaded<E: ExecutorOps>(
                     on_invalidate,
                     reply,
                 );
+                continue;
+            }
+            Message::MoeHeatSnapshot { reply } => {
+                let _ = reply.send(executor.moe_heat_counts());
                 continue;
             }
             Message::Stop => break,

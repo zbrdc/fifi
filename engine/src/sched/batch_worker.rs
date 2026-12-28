@@ -3187,6 +3187,10 @@ fn poll_idle_or_next_message<E: ExecutorOps>(
             *queues.pending_cassette = Some(pending);
             return DequeueOutcome::Break;
         }
+        Message::MoeHeatSnapshot { reply } => {
+            let _ = reply.send(executor.moe_heat_counts());
+            return DequeueOutcome::Continue;
+        }
         Message::Stop => {
             shared.stop.store(true, Ordering::SeqCst);
             return DequeueOutcome::Break;

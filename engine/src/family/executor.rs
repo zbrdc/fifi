@@ -783,6 +783,10 @@ pub(crate) trait ExecutorOps {
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         None
     }
+    /// Returns per-`(layer, expert)` cumulative hit counts (`None` for inactive telemetry).
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        None
+    }
     /// Opt-in physical routed-MoE expert eviction controller snapshot (`None` when off).
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         None
@@ -2348,6 +2352,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         self.step.moe_heat_report()
     }
 
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.step.moe_heat_counts()
+    }
+
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.step.moe_evict_report()
     }
@@ -2836,6 +2844,10 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         self.model.moe_heat_report()
     }
 
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.model.moe_heat_counts()
+    }
+
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.model.moe_evict_report()
     }
@@ -3202,6 +3214,13 @@ where
         match self {
             Self::Plain(a) => a.moe_heat_report(),
             Self::Spec(b) => b.moe_heat_report(),
+        }
+    }
+
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        match self {
+            Self::Plain(a) => a.moe_heat_counts(),
+            Self::Spec(b) => b.moe_heat_counts(),
         }
     }
 

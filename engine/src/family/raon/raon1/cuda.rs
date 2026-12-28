@@ -872,6 +872,17 @@ impl Raon1Device {
         self.moe_heat.as_ref().map(StepMoeHeat::report)
     }
 
+    pub(crate) fn moe_heat_counts(
+        &self,
+    ) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        crate::family::step::moe_heat_gpu::moe_heat_counts_from_layers(
+            self.moe_heat.as_ref(),
+            &self.ctx,
+            &self.stream,
+            &self.layers,
+        )
+    }
+
     pub(crate) fn moe_evict_report(&self) -> Option<MoeEvictReport> {
         self.expert_store.as_ref().map(CompactedExpertStore::report)
     }

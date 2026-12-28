@@ -86,7 +86,7 @@ pub(crate) fn valid_cassette_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn err_response(status: StatusCode, message: impl Into<String>) -> Response {
+pub(super) fn err_response(status: StatusCode, message: impl Into<String>) -> Response {
     let code = match status {
         StatusCode::BAD_REQUEST => "bad_request",
         StatusCode::FORBIDDEN => "forbidden",
@@ -102,7 +102,7 @@ fn err_response(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
-fn require_operator(tenant: Option<&TenantId>) -> Result<(), Box<Response>> {
+pub(super) fn require_operator(tenant: Option<&TenantId>) -> Result<(), Box<Response>> {
     if tenant.is_some_and(|t| t.as_str() == TenantId::DEFAULT_NAME) {
         Ok(())
     } else {
@@ -124,7 +124,10 @@ fn require_enabled(state: &AppState) -> Result<(), Box<Response>> {
     }
 }
 
-fn find_local_engine(state: &AppState, id: &str) -> Result<Arc<EngineEntry>, Box<Response>> {
+pub(super) fn find_local_engine(
+    state: &AppState,
+    id: &str,
+) -> Result<Arc<EngineEntry>, Box<Response>> {
     if !valid_engine_id(id) {
         return Err(Box::new(err_response(
             StatusCode::BAD_REQUEST,

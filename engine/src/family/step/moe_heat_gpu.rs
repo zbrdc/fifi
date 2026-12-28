@@ -19,8 +19,8 @@ use std::time::Instant;
 
 use crate::EngError;
 use crate::family::mem::moe_heat::{
-    MoeHeatConfig, MoeHeatEpochTracker, MoeHeatGeometry, MoeHeatGpuStats, MoeHeatMode,
-    MoeHeatReport, MoeHeatTracker, MonotonicCounterDiffer,
+    MoeHeatConfig, MoeHeatCountsSnapshot, MoeHeatEpochTracker, MoeHeatGeometry, MoeHeatGpuStats,
+    MoeHeatMode, MoeHeatReport, MoeHeatTracker, MonotonicCounterDiffer,
 };
 use crate::family::step::expert_store::routed_visit_entries;
 use crate::family::step::recipe::Layer;
@@ -334,16 +334,22 @@ impl GpuMoeHeatObserver {
         self.epoch_tracker.report(Some(stats))
     }
 
-    /// Forces a synchronous flush and harvest of the current device counters (tests only).
-    #[cfg(test)]
-    pub(crate) fn flush_and_sync_for_test(
+    /// Synchronizes all streams, harvests ready epochs, and flushes pending device counters so
+    /// trailing steps appear in cumulative counts. Call outside CUDA Graph capture.
+    pub(crate) fn flush_and_harvest(
         &mut self,
         ctx: &CudaContext,
         stream: &DeviceStream,
-    ) -> Result<MoeHeatReport, EngError> {
+    ) -> Result<(), EngError> {
+        self.wait_other_streams(stream)?;
         stream.synchronize()?;
         let _ = self.harvest_ready()?;
         let idx = self.next_slot;
+        if self.slots[idx].in_flight_seq.is_some() {
+            return Err(EngError::BadRequest(
+                "moe_heat_gpu: snapshot slot still in flight after sync".into(),
+            ));
+        }
         let src = self.dev_counters.range(0, self.total_bytes)?;
         ctx.copy_to_pinned(stream, src, &mut self.slots[idx].pinned, 0)?;
         stream.record(&self.slots[idx].event)?;
@@ -354,13 +360,63 @@ impl GpuMoeHeatObserver {
             .host_prefill_snap
             .copy_from_slice(&self.host_prefill_total);
         self.slots[idx].in_flight_seq = Some(self.next_seq);
-        self.next_seq += 1;
+        self.slots[idx].stream_id = stream.id();
+        self.next_seq = self.next_seq.saturating_add(1);
         self.next_slot ^= 1;
         self.epochs_enqueued += 1;
         stream.synchronize()?;
         let _ = self.harvest_ready()?;
+        Ok(())
+    }
+
+    /// Forces a synchronous flush and harvest of the current device counters (tests only).
+    #[cfg(test)]
+    pub(crate) fn flush_and_sync_for_test(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+    ) -> Result<MoeHeatReport, EngError> {
+        self.flush_and_harvest(ctx, stream)?;
         Ok(self.report())
     }
+}
+
+fn parse_blk_layer(stack_name: &str) -> Option<usize> {
+    let rest = stack_name.strip_prefix("blk.")?;
+    let digits = rest.split('.').next()?;
+    digits.parse::<usize>().ok()
+}
+
+/// Maps dense routed-layer indices to physical GGUF block indices parsed from stack names.
+pub(crate) fn routed_layer_map(layers: &[Layer]) -> Vec<usize> {
+    let (_, entries) = routed_visit_entries(layers);
+    entries
+        .iter()
+        .enumerate()
+        .map(|(dense_idx, stacks)| parse_blk_layer(&stacks[0]).unwrap_or(dense_idx))
+        .collect()
+}
+
+/// Returns cumulative per-`(layer, expert)` counts using a precomputed `layer_map`.
+pub(crate) fn moe_heat_counts_from_map(
+    heat: Option<&StepMoeHeat>,
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    layer_map: &[usize],
+) -> Option<MoeHeatCountsSnapshot> {
+    heat.and_then(|h| h.counts_snapshot(ctx, stream, layer_map))
+}
+
+/// Returns cumulative per-`(layer, expert)` counts deriving `layer_map` from `layers`.
+pub(crate) fn moe_heat_counts_from_layers(
+    heat: Option<&StepMoeHeat>,
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    layers: &[Layer],
+) -> Option<MoeHeatCountsSnapshot> {
+    let heat = heat?;
+    let layer_map = routed_layer_map(layers);
+    heat.counts_snapshot(ctx, stream, &layer_map)
 }
 
 /// Maps trunk visit indices to dense routed-layer entries `[0..routed_count)` — visits that read
@@ -653,6 +709,43 @@ impl StepMoeHeat {
         }
     }
 
+    /// Flushes pending counters outside CUDA Graph capture and returns cumulative hit histograms.
+    pub(crate) fn counts_snapshot(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        layer_map: &[usize],
+    ) -> Option<MoeHeatCountsSnapshot> {
+        match self {
+            Self::Host(host_cell) => {
+                let host = host_cell.borrow();
+                let t = &host.tracker;
+                MoeHeatCountsSnapshot::from_slices(
+                    layer_map.to_vec(),
+                    t.experts_per_layer(),
+                    t.decode_counts(),
+                    t.prefill_counts(),
+                )
+                .ok()
+            }
+            Self::Gpu(obs) => {
+                let mut guard = obs.borrow_mut();
+                if let Err(err) = guard.flush_and_harvest(ctx, stream) {
+                    eprintln!("moe_heat_gpu: failed to flush counters for snapshot: {err:?}");
+                    return None;
+                }
+                let t = &guard.epoch_tracker;
+                MoeHeatCountsSnapshot::from_slices(
+                    layer_map.to_vec(),
+                    t.geometry().experts_per_layer,
+                    t.decode_counts(),
+                    t.prefill_counts(),
+                )
+                .ok()
+            }
+        }
+    }
+
     /// Drains any completed non-blocking epoch snapshots (or flushes pending counters if `sync_stream`
     /// is provided) and invokes `f` with the live [`MoeHeatEpochTracker`] for eviction planning.
     pub(crate) fn with_epoch_tracker<R>(
@@ -763,5 +856,13 @@ mod tests {
         assert_eq!(rep.prefill_lookups, 4);
         assert_eq!(rep.decode_tokens, 10);
         assert_eq!(rep.prefill_tokens, 1);
+    }
+
+    #[test]
+    fn parse_blk_layer_extracts_physical_indices_with_fallback() {
+        assert_eq!(parse_blk_layer("blk.1.ffn_gate_exps.weight"), Some(1));
+        assert_eq!(parse_blk_layer("blk.51.ffn_gate_exps.weight"), Some(51));
+        assert_eq!(parse_blk_layer("blk.bad.ffn_gate_exps.weight"), None);
+        assert_eq!(parse_blk_layer("custom.layer"), None);
     }
 }

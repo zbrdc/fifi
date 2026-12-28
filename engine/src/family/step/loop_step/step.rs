@@ -241,6 +241,8 @@ pub(crate) struct LoopStep<'a> {
     expert_store: Option<CompactedExpertStore>,
     /// Maps trunk visit index -> dense routed-layer index `[0..routed_layers)` for `moe_heat`.
     visit_to_routed: Vec<Option<usize>>,
+    /// Maps dense routed-layer index -> physical GGUF block index for `moe_heat_counts`.
+    routed_layer_map: Vec<usize>,
     /// True while inside single-sequence or batched-window decode so `moe_heat` separates decode
     /// from prefill heat cleanly.
     moe_heat_is_decode: Cell<bool>,
@@ -1938,6 +1940,7 @@ impl<'a> LoopStep<'a> {
         let state_backing_generation = state.backing_generation();
         let (dormant, active_dormant_session) =
             StepDormantExecutor::bind_dormant_init(dormant, vmm_ledger.as_ref());
+        let routed_layer_map = crate::family::step::moe_heat_gpu::routed_layer_map(&layers);
         let experts_per_layer = moe_dims.map_or(1, |d| d.experts);
         let (visit_to_routed, routed_count, expert_bytes) = if external_routed {
             let (map_v, entries) = expert_store::routed_visit_entries(&layers);
@@ -2131,6 +2134,7 @@ impl<'a> LoopStep<'a> {
             moe_heat,
             expert_store: expert_store.take(),
             visit_to_routed,
+            routed_layer_map,
             moe_heat_is_decode: Cell::new(false),
             dq: decode_dq(),
             exact_chunks: prefill::exact_gemm(),
@@ -2866,6 +2870,17 @@ impl<'a> LoopStep<'a> {
 
     pub(crate) fn moe_heat_report(&self) -> Option<MoeHeatReport> {
         self.moe_heat.as_ref().map(StepMoeHeat::report)
+    }
+
+    pub(crate) fn moe_heat_counts(
+        &self,
+    ) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        crate::family::step::moe_heat_gpu::moe_heat_counts_from_map(
+            self.moe_heat.as_ref(),
+            &self.ctx,
+            &self.stream,
+            &self.routed_layer_map,
+        )
     }
 
     pub(crate) fn moe_evict_report(&self) -> Option<MoeEvictReport> {

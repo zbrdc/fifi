@@ -6176,6 +6176,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::moe_heat_report(&self.step)
     }
 
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        ExecutorOps::moe_heat_counts(&self.step)
+    }
+
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         ExecutorOps::moe_evict_report(&self.step)
     }

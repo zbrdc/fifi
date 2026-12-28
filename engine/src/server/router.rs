@@ -130,6 +130,13 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route("/v1/engines/{id}/stage", post(super::engines::stage))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .route_layer(middleware::from_fn(super::slo_api::ensure_no_store));
+    let moe_heat_routes = Router::new()
+        .route(
+            "/v1/engines/{id}/moe-heat",
+            get(super::moe_heat::snapshot_engine),
+        )
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .route_layer(middleware::from_fn(super::slo_api::ensure_no_store));
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
@@ -137,6 +144,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .merge(slo_routes)
         .merge(cassette_routes)
         .merge(residency_routes)
+        .merge(moe_heat_routes)
         .merge(messages_routes);
     if state.web_dir().is_some() {
         // The frontend shell, like `/health`, is public: it is static

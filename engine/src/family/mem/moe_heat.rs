@@ -329,6 +329,47 @@ pub(crate) struct MoeEpochComparisonTier {
     pub(crate) extra_prefill_pcie_bytes: i64,
 }
 
+/// Per-`(layer, expert)` cumulative hit histogram snapshot for operator JSON export.
+///
+/// `layer_map[routed_idx]` maps dense routed-layer indices onto physical GGUF block indices.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct MoeHeatCountsSnapshot {
+    pub(crate) layers: usize,
+    pub(crate) experts_per_layer: usize,
+    pub(crate) layer_map: Vec<usize>,
+    pub(crate) decode_counts: Vec<u64>,
+    pub(crate) prefill_counts: Vec<u64>,
+}
+
+impl MoeHeatCountsSnapshot {
+    /// Builds a validated snapshot from flattened `[layer * experts_per_layer + expert]` slices.
+    pub(crate) fn from_slices(
+        layer_map: Vec<usize>,
+        experts_per_layer: usize,
+        decode_counts: &[u64],
+        prefill_counts: &[u64],
+    ) -> Result<Self, EngError> {
+        let layers = layer_map.len();
+        let expected = layers
+            .checked_mul(experts_per_layer)
+            .ok_or_else(|| EngError::BadRequest("moe_heat: histogram size overflow".into()))?;
+        if decode_counts.len() != expected || prefill_counts.len() != expected {
+            return Err(EngError::BadRequest(format!(
+                "moe_heat: expected {expected} counts ({layers}x{experts_per_layer}), got decode={} prefill={}",
+                decode_counts.len(),
+                prefill_counts.len()
+            )));
+        }
+        Ok(Self {
+            layers,
+            experts_per_layer,
+            layer_map,
+            decode_counts: decode_counts.to_vec(),
+            prefill_counts: prefill_counts.to_vec(),
+        })
+    }
+}
+
 /// Portable telemetry snapshot of routed-MoE working-set utilization and shadow eviction curves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MoeHeatReport {
@@ -925,6 +966,18 @@ impl MoeHeatTracker {
             unique_in_batch: Vec::with_capacity(geom.experts_per_layer),
             compare,
         })
+    }
+
+    pub(crate) fn experts_per_layer(&self) -> usize {
+        self.geom.experts_per_layer
+    }
+
+    pub(crate) fn decode_counts(&self) -> &[u64] {
+        &self.decode_counts
+    }
+
+    pub(crate) fn prefill_counts(&self) -> &[u64] {
+        &self.prefill_counts
     }
 
     /// Signals completion of one forward step (decode or prefill) so `compare` mode flushes
@@ -1600,5 +1653,33 @@ mod tests {
         assert!((0.0..=1.0).contains(&heat.empirical_prefill_chunk_prob(0)));
         assert_eq!(heat.prefill_last_epoch()[0], 3);
         assert_eq!(heat.prefill_last_epoch()[1], 1);
+    }
+
+    #[test]
+    fn tracker_getters_and_counts_snapshot_validate_geometry() {
+        let geom = MoeHeatGeometry::with_default_granule(2, 4, 2, 1 << 20, 1024);
+        let cfg = MoeHeatConfig::default();
+        let mut tracker = MoeHeatTracker::new(geom, cfg).expect("tracker");
+        tracker.observe_layer(0, false, 1, &[1, 3]);
+        tracker.observe_layer(1, true, 1, &[0, 2]);
+        assert_eq!(tracker.experts_per_layer(), 4);
+        assert_eq!(tracker.decode_counts(), &[0, 1, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(tracker.prefill_counts(), &[0, 0, 0, 0, 1, 0, 1, 0]);
+
+        let snap = MoeHeatCountsSnapshot::from_slices(
+            vec![1, 3],
+            4,
+            tracker.decode_counts(),
+            tracker.prefill_counts(),
+        )
+        .expect("valid snapshot");
+        assert_eq!(snap.layers, 2);
+        assert_eq!(snap.experts_per_layer, 4);
+        assert_eq!(snap.layer_map, vec![1, 3]);
+        assert_eq!(snap.decode_counts[1], 1);
+        assert_eq!(snap.prefill_counts[6], 1);
+
+        let err = MoeHeatCountsSnapshot::from_slices(vec![1], 4, &[0; 8], &[0; 8]);
+        assert!(err.is_err());
     }
 }

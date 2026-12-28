@@ -195,6 +195,8 @@ pub(crate) struct FakeExecutor {
     accounting: Option<crate::family::mem::accounting_report::AccountingSlot>,
     /// Optional shared byte buffer backing runtime MoE cassette tests.
     cassette_mem: Option<Arc<Mutex<Vec<u8>>>>,
+    /// Optional per-`(layer, expert)` routing-heat snapshot for route tests.
+    moe_heat_counts: Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot>,
 }
 
 impl FakeExecutor {
@@ -230,7 +232,17 @@ impl FakeExecutor {
             degradation: None,
             accounting: None,
             cassette_mem: None,
+            moe_heat_counts: None,
         }
+    }
+
+    /// Attaches a routing-heat snapshot so `/v1/engines/{id}/moe-heat` route tests run through the
+    /// worker thread.
+    pub(crate) fn with_moe_heat_counts(
+        &mut self,
+        snapshot: crate::family::mem::moe_heat::MoeHeatCountsSnapshot,
+    ) {
+        self.moe_heat_counts = Some(snapshot);
     }
 
     /// Attaches a host byte buffer so cassette switch route tests run through the worker thread.
@@ -440,6 +452,10 @@ impl ExecutorOps for FakeExecutor {
             lock_store(&self.prefix).clear();
         }
         outcome
+    }
+
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.moe_heat_counts.clone()
     }
 
     type Session = FakeSession;

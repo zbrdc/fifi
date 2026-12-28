@@ -1839,6 +1839,11 @@ pub(crate) trait DeviceStep {
         None
     }
 
+    /// Returns per-`(layer, expert)` cumulative hit counts (`None` for inactive telemetry).
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        None
+    }
+
     /// Opt-in physical routed-MoE expert eviction controller snapshot (`None` when inactive).
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         None
@@ -2730,6 +2735,10 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         self.device.moe_heat_report()
+    }
+
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.device.moe_heat_counts()
     }
 
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {

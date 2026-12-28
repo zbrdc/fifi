@@ -33,6 +33,7 @@ mod loopback_key;
 mod messages;
 mod metrics;
 mod model_serve;
+mod moe_heat;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod physical_worker_set;
 mod pieces;
