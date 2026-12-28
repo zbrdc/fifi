@@ -4778,7 +4778,7 @@ impl ToolCallEngine {
         }
         // If we had matched partial prefix of close_tag and diverged, reset close_matched via KMP!
         let next_close = kmp_advance_byte(close_tag, *close_matched, b);
-        if next_close == close_tag.len() {
+        if next_close == close_tag.len() && utf8.is_ready() {
             out.push(ToolCallThread::XmlFuncBodyWs {
                 tool_idx,
                 seen_props,
@@ -8570,5 +8570,95 @@ mod tests {
             AllowedTokenSet::new(vec![], vec![]),
         );
         assert_eq!(ctrl.eos_token_id(), 17);
+    }
+
+    #[test]
+    fn step_xml_func_param_raw_waits_for_utf8_ready_before_closing() {
+        let pieces = VocabPieces::from_test_pieces(&[b"a"], &[(1, b"<|eos|>")]);
+        let tools = vec![ToolSpec(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "echo",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "text": { "type": "string" } },
+                    "required": ["text"],
+                    "additionalProperties": false
+                }
+            }
+        }))];
+        let mut matcher = ToolCallConstraintMatcher::new(
+            &tools,
+            None,
+            CallGrammar::XmlFunction,
+            Arc::clone(&pieces),
+            1,
+            HashSet::from([1]),
+            ReasoningPreamble::default(),
+        )
+        .unwrap();
+        let make_mode = |utf8| TagValueMode::RawString {
+            exact: None,
+            matched: 0,
+            utf8,
+            close_tag: b">",
+            close_matched: 0,
+            raw_utf8_len: 0,
+            need_leading_nl_check: false,
+        };
+
+        let mut out = Vec::new();
+        matcher.engine.step_xml_func_param_raw(
+            0,
+            vec![false],
+            BTreeSet::new(),
+            make_mode(Utf8Step::Ready),
+            0xC3,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        let ToolCallThread::XmlFuncParamValue { mode, .. } = out.pop().unwrap() else {
+            panic!("expected XmlFuncParamValue after UTF-8 lead byte");
+        };
+
+        // Incomplete UTF-8 followed by 1-byte close_tag must be rejected, not close the param.
+        matcher.engine.step_xml_func_param_raw(
+            0,
+            vec![false],
+            BTreeSet::new(),
+            mode.clone(),
+            b'>',
+            &mut out,
+        );
+        assert!(
+            out.is_empty(),
+            "incomplete UTF-8 followed by close_tag must not transition to XmlFuncBodyWs"
+        );
+
+        // Valid continuation byte (U+00E9 'é' = 0xC3 0xA9) restores Ready, then '>' closes cleanly.
+        matcher.engine.step_xml_func_param_raw(
+            0,
+            vec![false],
+            BTreeSet::new(),
+            mode,
+            0xA9,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        let ToolCallThread::XmlFuncParamValue { mode, .. } = out.pop().unwrap() else {
+            panic!("expected XmlFuncParamValue after UTF-8 continuation byte");
+        };
+        matcher.engine.step_xml_func_param_raw(
+            0,
+            vec![false],
+            BTreeSet::new(),
+            mode,
+            b'>',
+            &mut out,
+        );
+        assert!(matches!(
+            out.as_slice(),
+            [ToolCallThread::XmlFuncBodyWs { .. }]
+        ));
     }
 }
