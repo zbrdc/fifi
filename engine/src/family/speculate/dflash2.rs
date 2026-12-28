@@ -25,7 +25,7 @@ mod block;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod cuda;
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 pub(crate) use block::Dflash2Accelerator;
 

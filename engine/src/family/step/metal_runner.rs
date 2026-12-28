@@ -7,6 +7,7 @@
 //! the shared [`crate::family::executor::SerialDecode`] without a per-family executor.
 
 use std::path::Path;
+use std::rc::Rc;
 
 use super::attend::{self, At, AttendRows};
 use super::delta;
@@ -748,7 +749,8 @@ pub(crate) struct MetalStepRunner {
     ctx: MetalContext,
     frame: MetalFrame,
     tail: TailScratch,
-    weights: MetalWeights,
+    weights: Rc<MetalWeights>,
+    tap_scratch: Option<MetalBuffer>,
     layers: Vec<Layer>,
     delta_dims: Option<delta::Dims>,
     delta_heads_form: delta::GdnHeadsForm,
@@ -1240,7 +1242,8 @@ impl MetalStepRunner {
             ctx,
             frame,
             tail,
-            weights,
+            weights: Rc::new(weights),
+            tap_scratch: None,
             layers,
             delta_dims: Some(delta_dims),
             delta_heads_form: delta::GdnHeadsForm::GgmlSilu,
@@ -1448,7 +1451,8 @@ impl MetalStepRunner {
             ctx,
             frame,
             tail,
-            weights,
+            weights: Rc::new(weights),
+            tap_scratch: None,
             layers: spec.layers,
             delta_dims: spec.delta_dims,
             delta_heads_form: spec.delta_heads_form,
@@ -1658,7 +1662,8 @@ impl MetalStepRunner {
             ctx,
             frame,
             tail,
-            weights,
+            weights: Rc::new(weights),
+            tap_scratch: None,
             layers: spec.layers,
             delta_dims: None,
             delta_heads_form: delta::GdnHeadsForm::GgmlSilu,
@@ -1872,7 +1877,8 @@ impl MetalStepRunner {
             ctx,
             frame,
             tail,
-            weights,
+            weights: Rc::new(weights),
+            tap_scratch: None,
             layers: spec.layers,
             delta_dims: Some(spec.delta_dims),
             delta_heads_form: delta::GdnHeadsForm::GgmlSilu,
@@ -2228,7 +2234,8 @@ impl MetalStepRunner {
             ctx,
             frame,
             tail,
-            weights,
+            weights: Rc::new(weights),
+            tap_scratch: None,
             layers,
             delta_dims: None,
             delta_heads_form: delta::GdnHeadsForm::GgmlSilu,
@@ -2292,6 +2299,54 @@ impl MetalStepRunner {
 
     pub(crate) fn hidden(&self) -> usize {
         self.hidden
+    }
+
+    pub(crate) fn trunk_visits(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub(crate) fn embed_norm_eps(&self) -> Option<f32> {
+        self.embed_norm_eps
+    }
+
+    /// Returns the tightest active sliding-window attention ring spec across all attention slots.
+    pub(crate) fn swa_ring_spec(&self) -> Option<crate::family::speculate::rollback::SwaRingSpec> {
+        use crate::family::speculate::rollback::SwaRingSpec;
+        let mut tightest: Option<SwaRingSpec> = None;
+        for (slot, maybe_window) in self.attn_slot_window.iter().enumerate() {
+            let Some(window) = *maybe_window else {
+                continue;
+            };
+            let physical_rows = self
+                .state
+                .visit_spec(slot)
+                .map_or(self.cache_rows, |spec| spec.physical_rows);
+            let spec = SwaRingSpec {
+                window,
+                slack: physical_rows.saturating_sub(window),
+            };
+            tightest = Some(match tightest {
+                Some(prev) if prev.slack <= spec.slack => prev,
+                _ => spec,
+            });
+        }
+        tightest
+    }
+
+    /// Builds a draft-head adapter sharing this runner's context and mapped weights.
+    pub(crate) fn metal_head_output(
+        &self,
+        max_m: usize,
+    ) -> Result<super::metal_dflash2::MetalHeadOutput, EngError> {
+        super::metal_dflash2::MetalHeadOutput::new(
+            self.ctx.clone(),
+            Rc::clone(&self.weights),
+            self.family,
+            self.vocab,
+            self.hidden,
+            max_m,
+            self.embed_norm_eps,
+        )
     }
 
     pub(crate) fn cache_rows(&self) -> usize {
@@ -3300,6 +3355,356 @@ impl MetalStepRunner {
         Ok(())
     }
 
+    /// Feeds precomputed `[m, hidden]` embedding rows starting at `p0` in chunks up to `max_chunk`.
+    #[allow(dead_code, reason = "shared trunk entrypoint for #173 S3 and #174 S3C")]
+    pub(crate) fn feed_embed_rows(
+        &mut self,
+        embed_rows: &[f32],
+        p0: usize,
+    ) -> Result<(), EngError> {
+        if embed_rows.is_empty() {
+            return Ok(());
+        }
+        if !embed_rows.len().is_multiple_of(self.hidden) {
+            return Err(EngError::BadRequest(format!(
+                "{}: embed_rows length {} is not a multiple of hidden {}",
+                self.family,
+                embed_rows.len(),
+                self.hidden
+            )));
+        }
+        let total = embed_rows.len() / self.hidden;
+        let end = p0.checked_add(total).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "{}: position overflow in feed_embed_rows",
+                self.family
+            ))
+        })?;
+        if end > self.cache_rows {
+            return Err(EngError::BadRequest(format!(
+                "{}: feed range {p0}..{end} exceeds cache_rows {}",
+                self.family, self.cache_rows
+            )));
+        }
+        self.derived.truncate_to_committed(p0);
+        let chunk_elems = self.max_chunk * self.hidden;
+        let mut pos = p0;
+        for chunk in embed_rows.chunks(chunk_elems) {
+            let n = chunk.len() / self.hidden;
+            self.run_embed_chunk_tapped(chunk, n, pos, None)?;
+            pos += n;
+        }
+        Ok(())
+    }
+
+    fn ensure_tap_scratch(&mut self, slots: usize) -> Result<(), EngError> {
+        let required = slots
+            .checked_mul(self.max_chunk)
+            .and_then(|v| v.checked_mul(self.hidden))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngError::BadRequest("metal tap scratch size overflow".to_owned()))?;
+        let needs_alloc = self
+            .tap_scratch
+            .as_ref()
+            .is_none_or(|buf| buf.bytes() < required);
+        if needs_alloc {
+            self.tap_scratch = Some(self.ctx.allocate(required)?);
+        }
+        Ok(())
+    }
+
+    fn encode_tap_slot(&self, dst_slot: usize, n: usize, final_norm: bool) -> Result<(), EngError> {
+        let scratch = self
+            .tap_scratch
+            .as_ref()
+            .expect("tap scratch allocated before encoding");
+        let slot_stride = self.max_chunk * self.hidden * 4;
+        let copy_bytes = n * self.hidden * 4;
+        let dst = scratch.range(dst_slot * slot_stride, copy_bytes)?;
+        let cur = self.core.cur.get();
+        let src = if final_norm {
+            self.core.normed.range(0, copy_bytes)?
+        } else if let Some(ms) = &self.mixed_site {
+            let row_stride = site::MIXED * self.hidden * 4;
+            self.frame.borrow_mut().hc_mean_rows(HcMeanRowsCall {
+                rows: n,
+                streams: site::MIXED,
+                dim: self.hidden,
+                resid: self.core.resid[cur].range(0, n * row_stride)?,
+                out: ms.branch.range(0, copy_bytes)?,
+            })?;
+            ms.branch.range(0, copy_bytes)?
+        } else {
+            self.core.resid[cur].range(0, copy_bytes)?
+        };
+        self.frame.borrow_mut().copy(&src, &dst)
+    }
+
+    fn encode_final_norm_rows(&self, n: usize) -> Result<(), EngError> {
+        let copy_bytes = n * self.hidden * 4;
+        let cur = self.core.cur.get();
+        let x = if let Some(ms) = &self.mixed_site {
+            let row_stride = site::MIXED * self.hidden * 4;
+            self.frame.borrow_mut().hc_mean_rows(HcMeanRowsCall {
+                rows: n,
+                streams: site::MIXED,
+                dim: self.hidden,
+                resid: self.core.resid[cur].range(0, n * row_stride)?,
+                out: ms.branch.range(0, copy_bytes)?,
+            })?;
+            ms.branch.range(0, copy_bytes)?
+        } else {
+            self.core.resid[cur].range(0, copy_bytes)?
+        };
+        let io = self.io(false);
+        let norm_weight = io.raw("output_norm.weight")?;
+        io.norm(
+            n,
+            crate::family::step::rows::Norm {
+                d: self.hidden,
+                eps: self.eps,
+                x,
+                delta: None,
+                weight: <Metal as crate::family::step::rows::Device>::range_slice(
+                    norm_weight,
+                    0,
+                    self.hidden * 4,
+                )?,
+            },
+            self.core.normed.range(0, copy_bytes)?,
+            self.core.normed_q8.range(0, q8(self.hidden, n))?,
+        )
+    }
+
+    fn run_embed_chunk_tapped(
+        &mut self,
+        embed_rows: &[f32],
+        n: usize,
+        pos: usize,
+        taps: Option<&mut crate::family::speculate::taps::FeatureTapBuffer>,
+    ) -> Result<(), EngError> {
+        use crate::family::speculate::taps::FINAL_NORM_TAP_SENTINEL;
+        use crate::family::step::walk::Visits as _;
+
+        if n == 0 || n > self.max_chunk || embed_rows.len() != n * self.hidden {
+            return Err(EngError::BadRequest(format!(
+                "{}: invalid embed chunk n={n} max_chunk={} elems={} hidden={}",
+                self.family,
+                self.max_chunk,
+                embed_rows.len(),
+                self.hidden
+            )));
+        }
+        let end = pos
+            .checked_add(n)
+            .ok_or_else(|| EngError::BadRequest(format!("{}: position overflow", self.family)))?;
+        if end > self.cache_rows {
+            return Err(EngError::BadRequest(format!(
+                "{}: chunk range {pos}..{end} exceeds cache_rows {}",
+                self.family, self.cache_rows
+            )));
+        }
+        let spec = taps.as_ref().map(|t| t.spec().clone());
+        if let Some(ref s) = spec {
+            if s.per_tap_width != self.hidden {
+                return Err(EngError::BadRequest(format!(
+                    "{}: tap width {} does not match hidden {}",
+                    self.family, s.per_tap_width, self.hidden
+                )));
+            }
+            self.ensure_tap_scratch(s.visits.len())?;
+        }
+        if n == 1 {
+            self.pos_buf.write(0, &(pos as i32).to_le_bytes())?;
+            self.kv_len_buf
+                .write(0, &((pos + 1) as i32).to_le_bytes())?;
+        }
+        self.write_input_rows(embed_rows, n)?;
+        let _drv = self.derived.scope();
+        if let Some(ref s) = spec {
+            Walk(self).begin(n)?;
+            let total = self.layers.len();
+            for visit in 0..total {
+                walk::visits_in(&mut Walk(self), visit..visit + 1, n, pos, |_, _| Ok(()))?;
+                for (slot, &wanted) in s.visits.iter().enumerate() {
+                    if wanted == visit {
+                        self.encode_tap_slot(slot, n, false)?;
+                    }
+                }
+            }
+        } else {
+            walk::visits(&mut Walk(self), n, pos, |_, _| Ok(()))?;
+        }
+        drop(_drv);
+        if let Some(ref s) = spec
+            && s.wants_final_norm()
+        {
+            self.encode_final_norm_rows(n)?;
+            for (slot, &wanted) in s.visits.iter().enumerate() {
+                if wanted == FINAL_NORM_TAP_SENTINEL {
+                    self.encode_tap_slot(slot, n, true)?;
+                }
+            }
+        }
+        self.drain_and_check()?;
+        self.derived.capture_sinks_if_needed(&self.state, pos, n)?;
+        self.derived.fold_captured_q_grams()?;
+        self.derived
+            .seal_available(&self.ctx, &self.state, pos + n)?;
+        if let (Some(taps), Some(s)) = (taps, spec) {
+            let scratch = self
+                .tap_scratch
+                .as_ref()
+                .expect("tap scratch allocated before readback");
+            let slot_stride = self.max_chunk * self.hidden * 4;
+            let count = n * self.hidden;
+            for (slot, &wanted) in s.visits.iter().enumerate() {
+                if s.visits[..slot].contains(&wanted) {
+                    continue;
+                }
+                let raw = scratch.read(slot * slot_stride, count * 4)?;
+                let flat: Vec<f32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                taps.record_tap(wanted, &flat)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_resid_tile_logits(&mut self, offset: usize, tile_n: usize) -> Result<(), EngError> {
+        let logits_buf = self
+            .tail
+            .batch_logits()
+            .expect("allocated batch logits scratch");
+        let cur = self.core.cur.get();
+        let x = if let Some(ms) = &self.mixed_site {
+            let row_stride = site::MIXED * self.hidden * 4;
+            self.frame.borrow_mut().hc_mean_rows(HcMeanRowsCall {
+                rows: tile_n,
+                streams: site::MIXED,
+                dim: self.hidden,
+                resid: self.core.resid[cur].range(offset * row_stride, tile_n * row_stride)?,
+                out: ms.branch.range(0, tile_n * self.hidden * 4)?,
+            })?;
+            ms.branch.range(0, tile_n * self.hidden * 4)?
+        } else {
+            self.core.resid[cur].range(offset * self.hidden * 4, tile_n * self.hidden * 4)?
+        };
+        let normed_f32 = self.core.normed.range(0, tile_n * self.hidden * 4)?;
+        let normed_q8 = self.core.normed_q8.range(0, q8(self.hidden, tile_n))?;
+        let io = StepIo {
+            family: self.family,
+            ctx: &self.ctx,
+            stream: &self.frame,
+            weights: &self.weights,
+            derived: None,
+            product_q8: &self.core.product_q8,
+            fixup: &self.core.fixup,
+            exact: false,
+        };
+        let norm_weight = io.raw("output_norm.weight")?;
+        let head_weight = io.native("output.weight")?;
+        io.norm(
+            tile_n,
+            crate::family::step::rows::Norm {
+                d: self.hidden,
+                eps: self.eps,
+                x,
+                delta: None,
+                weight: <Metal as crate::family::step::rows::Device>::range_slice(
+                    norm_weight,
+                    0,
+                    self.hidden * 4,
+                )?,
+            },
+            normed_f32,
+            normed_q8,
+        )?;
+        io.project(head_weight, self.core.normed_rows(), logits_buf, tile_n)?;
+        if let Some(cap) = self.final_softcap {
+            let range = logits_buf.range(0, tile_n * self.vocab * 4)?;
+            <Metal as crate::family::step::rows::Device>::softcap_in_place(
+                &io,
+                range,
+                tile_n * self.vocab,
+                cap,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn project_resid_rows_logits(&mut self, n: usize) -> Result<Vec<Vec<f32>>, EngError> {
+        let tile_cap = self.tail.ensure_row_score_batch(&self.ctx, self.vocab, n)?;
+        let mut out = Vec::with_capacity(n);
+        for offset in (0..n).step_by(tile_cap) {
+            let tile_n = (n - offset).min(tile_cap);
+            if let Err(err) = self.encode_resid_tile_logits(offset, tile_n) {
+                let _ = self.frame.drain();
+                return Err(err);
+            }
+            self.drain_and_check()?;
+            let logits_buf = self
+                .tail
+                .batch_logits()
+                .expect("allocated batch logits scratch");
+            let flat = read_f32(logits_buf, tile_n * self.vocab)?;
+            for (r, row) in flat.chunks_exact(self.vocab).enumerate() {
+                if let Some((idx, &val)) = row.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+                    return Err(EngError::Backend {
+                        operation: "metal verify logits",
+                        message: format!(
+                            "{}: non-finite logit {val} at row {} id {idx}",
+                            self.family,
+                            offset + r
+                        ),
+                    });
+                }
+                out.push(row.to_vec());
+            }
+        }
+        Ok(out)
+    }
+
+    fn project_resid_rows_greedy(
+        &mut self,
+        n: usize,
+        sampler_vocab: usize,
+    ) -> Result<Vec<u32>, EngError> {
+        if sampler_vocab == 0 || sampler_vocab > self.vocab {
+            return Err(EngError::BadRequest(format!(
+                "{}: greedy vocabulary {sampler_vocab} is outside 1..={}",
+                self.family, self.vocab
+            )));
+        }
+        let tile_cap = self.tail.ensure_row_score_batch(&self.ctx, self.vocab, n)?;
+        let mut out = Vec::with_capacity(n);
+        for offset in (0..n).step_by(tile_cap) {
+            let tile_n = (n - offset).min(tile_cap);
+            if let Err(err) = self.encode_resid_tile_logits(offset, tile_n) {
+                let _ = self.frame.drain();
+                return Err(err);
+            }
+            self.drain_and_check()?;
+            for r in 0..tile_n {
+                let logits_buf = self
+                    .tail
+                    .batch_logits()
+                    .expect("allocated batch logits scratch");
+                let row = logits_buf.range(r * self.vocab * 4, sampler_vocab * 4)?;
+                let mut frame = self.frame.borrow_mut();
+                self.tail.encode_argmax(&mut frame, row, sampler_vocab)?;
+                drop(frame);
+                self.drain_and_check()?;
+                out.push(self.tail.read_argmax(sampler_vocab)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Enqueues one token at `pos` through the trunk and output head into `self.frame`,
     /// leaving the resulting row in `self.core.logits` without draining the command buffer.
     fn enqueue_decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
@@ -3608,6 +4013,160 @@ impl MetalStepRunner {
         self.run_tail_device(token, pos, vocab, |ctx, tail, frame, logits| {
             tail.encode_shortlist_masked(ctx, frame, logits, words, vocab, with_mass, inv_temp)
         })
+    }
+}
+
+impl super::tapped_spec::TappedStep for MetalStepRunner {
+    const OPERATION: &'static str = "metal_spec_logits";
+
+    fn target_embed_norm_eps(&self) -> Option<f32> {
+        self.embed_norm_eps
+    }
+
+    fn swa_ring(&self) -> Option<crate::family::speculate::rollback::SwaRingSpec> {
+        self.swa_ring_spec()
+    }
+
+    fn feed_tapped(
+        &mut self,
+        embed_rows: &[f32],
+        pos: usize,
+        taps: &mut crate::family::speculate::taps::FeatureTapBuffer,
+    ) -> Result<(), EngError> {
+        if embed_rows.is_empty() {
+            return Ok(());
+        }
+        if !embed_rows.len().is_multiple_of(self.hidden) {
+            return Err(EngError::BadRequest(format!(
+                "{}: feed_tapped length {} is not a multiple of hidden {}",
+                self.family,
+                embed_rows.len(),
+                self.hidden
+            )));
+        }
+        self.derived.truncate_to_committed(pos);
+        let chunk_elems = self.max_chunk * self.hidden;
+        let mut cursor = pos;
+        for chunk in embed_rows.chunks(chunk_elems) {
+            let n = chunk.len() / self.hidden;
+            taps.begin_chunk(n);
+            self.run_embed_chunk_tapped(chunk, n, cursor, Some(taps))?;
+            taps.finish_chunk(n)?;
+            cursor += n;
+        }
+        Ok(())
+    }
+
+    fn decode_tapped(
+        &mut self,
+        embed_row: &[f32],
+        pos: usize,
+        taps: &mut crate::family::speculate::taps::FeatureTapBuffer,
+    ) -> Result<Vec<f32>, EngError> {
+        taps.begin_chunk(1);
+        self.run_embed_chunk_tapped(embed_row, 1, pos, Some(taps))?;
+        let mut rows = self.project_resid_rows_logits(1)?;
+        taps.finish_chunk(1)?;
+        Ok(rows.pop().unwrap_or_default())
+    }
+
+    fn decode_greedy_tapped(
+        &mut self,
+        embed_row: &[f32],
+        pos: usize,
+        taps: &mut crate::family::speculate::taps::FeatureTapBuffer,
+        sampler_vocab: usize,
+    ) -> Result<Option<u32>, EngError> {
+        taps.begin_chunk(1);
+        self.run_embed_chunk_tapped(embed_row, 1, pos, Some(taps))?;
+        let picked = self.project_resid_rows_greedy(1, sampler_vocab)?;
+        taps.finish_chunk(1)?;
+        Ok(picked.into_iter().next())
+    }
+
+    fn verify_rows_tapped(
+        &mut self,
+        embed_rows: &[f32],
+        pos: usize,
+        taps: &mut crate::family::speculate::taps::FeatureTapBuffer,
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        if embed_rows.is_empty() || !embed_rows.len().is_multiple_of(self.hidden) {
+            return Err(EngError::BadRequest(format!(
+                "{}: invalid verify_rows_tapped len {} for hidden {}",
+                self.family,
+                embed_rows.len(),
+                self.hidden
+            )));
+        }
+        let m = embed_rows.len() / self.hidden;
+        if m > self.max_chunk {
+            return Err(EngError::BadRequest(format!(
+                "{}: verify window {m} exceeds max_chunk {}",
+                self.family, self.max_chunk
+            )));
+        }
+        taps.begin_chunk(m);
+        self.run_embed_chunk_tapped(embed_rows, m, pos, Some(taps))?;
+        self.project_resid_rows_logits(m)
+    }
+
+    fn verify_rows_greedy_tapped(
+        &mut self,
+        embed_rows: &[f32],
+        pos: usize,
+        taps: &mut crate::family::speculate::taps::FeatureTapBuffer,
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<u32>>, EngError> {
+        if embed_rows.is_empty() || !embed_rows.len().is_multiple_of(self.hidden) {
+            return Err(EngError::BadRequest(format!(
+                "{}: invalid verify_rows_greedy_tapped len {} for hidden {}",
+                self.family,
+                embed_rows.len(),
+                self.hidden
+            )));
+        }
+        let m = embed_rows.len() / self.hidden;
+        if m > self.max_chunk {
+            return Err(EngError::BadRequest(format!(
+                "{}: verify window {m} exceeds max_chunk {}",
+                self.family, self.max_chunk
+            )));
+        }
+        taps.begin_chunk(m);
+        self.run_embed_chunk_tapped(embed_rows, m, pos, Some(taps))?;
+        self.project_resid_rows_greedy(m, sampler_vocab).map(Some)
+    }
+
+    fn has_verify_checkpoints(&self) -> bool {
+        false
+    }
+
+    fn kv_dtype_label(&self) -> Option<String> {
+        Some(self.kv_format_tag().to_owned())
+    }
+
+    fn restore_verify_checkpoint(&mut self, _kept_rows: usize) -> Result<(), EngError> {
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), EngError> {
+        MetalStepRunner::reset(self)
+    }
+
+    fn reset_running(&mut self) -> Result<(), EngError> {
+        MetalStepRunner::reset_running(self)
+    }
+
+    fn kept_bytes(&self) -> u64 {
+        MetalStepRunner::kept_bytes(self)
+    }
+
+    fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+        MetalStepRunner::keep(self, rows)
+    }
+
+    fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        MetalStepRunner::put_back(self, kept)
     }
 }
 

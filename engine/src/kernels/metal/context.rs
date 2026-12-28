@@ -53,6 +53,7 @@ const PAGE_TOUCH_KERNEL: &str = "page_touch";
 const PAGE_READ_STRIDE: usize = 4096;
 const PAGE_TOUCH_THREADGROUP: usize = 256;
 
+#[derive(Clone)]
 pub(crate) struct MetalContext {
     pub(super) shared: Rc<Shared>,
     lease: Rc<Lease>,

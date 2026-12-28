@@ -124,18 +124,20 @@ pub(in crate::family::speculate) fn synthetic_dflash2_gguf(target_key: &str) -> 
     synthetic_dflash2_gguf_with(target_key, Some(30.0), None)
 }
 
-fn synthetic_dflash2_gguf_with(
+pub(crate) fn synthetic_dflash2_gguf_for(
     target_key: &str,
+    target_visits: &[i32],
+    target_hidden: usize,
+    vocab: usize,
     softcap: Option<f32>,
-    target_hidden_size: Option<usize>,
 ) -> Vec<u8> {
     let mut b = GgufBuilder::new();
-    let (hid, ffn, hq, hkv, hd, rank, vocab, ck, cg) = (16usize, 32, 4, 2, 4, 8, 32, 2, 4);
-    let target_hid = target_hidden_size.unwrap_or(hid);
+    let (hid, ffn, hq, hkv, hd, rank, ck, cg) = (16usize, 32, 4, 2, 4, 8, 2, 4);
+    let target_hid = target_hidden;
     let q = hq * hd;
     let kv = hkv * hd;
     let cp = 2 * ck * (hid / cg);
-    let tap = 2 * target_hid;
+    let tap = target_visits.len() * target_hid;
 
     b.kv_str("general.architecture", "dflash");
     if softcap.is_some() {
@@ -143,8 +145,8 @@ fn synthetic_dflash2_gguf_with(
     }
     b.kv_u32("dflash.block_count", 1);
     b.kv_u32("dflash.embedding_length", hid as u32);
-    if let Some(th) = target_hidden_size {
-        b.kv_u32("dflash.target_hidden_size", th as u32);
+    if target_hidden != hid {
+        b.kv_u32("dflash.target_hidden_size", target_hidden as u32);
     }
     b.kv_u32("dflash.feed_forward_length", ffn as u32);
     b.kv_u32("dflash.attention.head_count", hq as u32);
@@ -152,7 +154,7 @@ fn synthetic_dflash2_gguf_with(
     b.kv_u32("dflash.attention.key_length", hd as u32);
     b.kv_u32("dflash.attention.value_length", hd as u32);
     b.kv_u32("dflash.attention.sliding_window", 16);
-    b.kv_u32("tokenizer.ggml.mask_token_id", 30);
+    b.kv_u32("tokenizer.ggml.mask_token_id", (vocab - 2) as u32);
     b.kv_u32("dflash.block_size", 4);
     b.kv_u32("dflash.selector_top_k", 8);
     b.kv_u32("dflash.selector_rank", rank as u32);
@@ -165,7 +167,7 @@ fn synthetic_dflash2_gguf_with(
     b.kv_f32("dflash.attention.layer_norm_rms_epsilon", 1e-6);
     b.kv_bool("dflash.attention.causal", false);
     b.kv_bool_array("dflash.attention.sliding_window_pattern", &[true]);
-    b.kv_i32_array(target_key, &[1, 3]);
+    b.kv_i32_array(target_key, target_visits);
 
     let fill = |n: usize, seed: f32| -> Vec<f32> {
         (0..n)
@@ -224,6 +226,20 @@ fn synthetic_dflash2_gguf_with(
         b.tensor_f32(name, &[hid as u64, ck as u64, 2], &vec![0.5; hid * ck * 2]);
     }
     b.finish()
+}
+
+pub(crate) fn synthetic_dflash2_gguf_with(
+    target_key: &str,
+    softcap: Option<f32>,
+    target_hidden_size: Option<usize>,
+) -> Vec<u8> {
+    synthetic_dflash2_gguf_for(
+        target_key,
+        &[1, 3],
+        target_hidden_size.unwrap_or(16),
+        32,
+        softcap,
+    )
 }
 
 struct MockOutput {

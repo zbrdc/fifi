@@ -203,6 +203,82 @@ fn metal_numeric_path_with_kv(base: &str, kv_tag: &str) -> String {
 /// prefix reuse and framed streaming NVMe persistence using [`metal_prefix_reuse_budget`] and
 /// [`admit_metal_kept`].
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+fn warm_metal_runner(
+    runner: &mut super::metal_runner::MetalStepRunner,
+    max_chunk: usize,
+) -> Result<(), EngError> {
+    let warm_n = max_chunk.min(8);
+    if warm_n > 1 {
+        runner.feed_tokens(&vec![0u32; warm_n], 0)?;
+        runner.reset()?;
+    }
+    let _ = runner.decode_greedy(0, 0)?;
+    runner.reset()
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+fn open_metal_disk_tier(
+    runner: &super::metal_runner::MetalStepRunner,
+    context_limit: u32,
+    max_chunk: usize,
+    reuse_limits: Option<crate::family::session::StoreLimits>,
+    disk_spec: &MetalDiskTierSpec<'_>,
+) -> Result<(Option<super::state_disk::StepDiskTier>, String), EngError> {
+    use super::state_disk::{framed_layout_rows, open_serial_disk_tier_framed_row_major};
+
+    if reuse_limits.is_none() {
+        return Ok((None, String::new()));
+    }
+    let kv_tag = runner.kv_format_tag();
+    let frame_rows = framed_layout_rows(runner.snapshot_shape(), context_limit as usize)?;
+    let numeric_path = metal_numeric_path_with_kv(&disk_spec.numeric_path, kv_tag);
+    let opened = open_serial_disk_tier_framed_row_major(
+        disk_spec.label,
+        disk_spec.family_dir,
+        disk_spec.adapter,
+        "metal.apple-silicon",
+        disk_spec.kv_cache,
+        true,
+        runner.weights_hex().to_owned(),
+        disk_spec.text_identity,
+        runner.snapshot_shape(),
+        context_limit as usize,
+        runner.position_encoding(),
+        max_chunk,
+        numeric_path,
+        frame_rows,
+        disk_spec.default_on,
+    )?;
+    let note = if opened.is_some() {
+        let mode = if disk_spec.default_on && disk_spec.kv_cache.is_none() {
+            ", auto"
+        } else {
+            ""
+        };
+        format!(", disk_tier=on (frame_rows={frame_rows}{mode})")
+    } else {
+        String::new()
+    };
+    Ok((opened, note))
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+fn build_metal_ledger(
+    working_set: usize,
+    live_bytes: usize,
+    kept_bytes: u64,
+) -> crate::family::mem::resource_ledger::ResourceLedger {
+    crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
+        (working_set > 0).then_some(working_set as u64),
+        (live_bytes as u64).saturating_sub(kept_bytes),
+        None,
+        false,
+        kept_bytes,
+        0,
+    )
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn warm_and_build_metal_step_executor(
     mut runner: super::metal_runner::MetalStepRunner,
     eos: Vec<u32>,
@@ -220,64 +296,17 @@ pub(crate) fn warm_and_build_metal_step_executor(
     EngError,
 > {
     use super::metal_runner::MetalTokenStepper;
-    use super::state_disk::{framed_layout_rows, open_serial_disk_tier_framed_row_major};
     use crate::family::executor::SerialDecode;
 
-    let warm_n = max_chunk.min(8);
-    if warm_n > 1 {
-        runner.feed_tokens(&vec![0u32; warm_n], 0)?;
-        runner.reset()?;
-    }
-    let _ = runner.decode_greedy(0, 0)?;
-    runner.reset()?;
-
-    let kv_tag = runner.kv_format_tag();
-    let mut disk_tier_note = String::new();
-    let disk_tier = if reuse_limits.is_some() {
-        let frame_rows = framed_layout_rows(runner.snapshot_shape(), context_limit as usize)?;
-        let numeric_path = metal_numeric_path_with_kv(&disk_spec.numeric_path, kv_tag);
-        let opened = open_serial_disk_tier_framed_row_major(
-            disk_spec.label,
-            disk_spec.family_dir,
-            disk_spec.adapter,
-            "metal.apple-silicon",
-            disk_spec.kv_cache,
-            true,
-            runner.weights_hex().to_owned(),
-            disk_spec.text_identity,
-            runner.snapshot_shape(),
-            context_limit as usize,
-            runner.position_encoding(),
-            max_chunk,
-            numeric_path,
-            frame_rows,
-            disk_spec.default_on,
-        )?;
-        if opened.is_some() {
-            let mode = if disk_spec.default_on && disk_spec.kv_cache.is_none() {
-                ", auto"
-            } else {
-                ""
-            };
-            disk_tier_note = format!(", disk_tier=on (frame_rows={frame_rows}{mode})");
-        }
-        opened
-    } else {
-        None
-    };
+    warm_metal_runner(&mut runner, max_chunk)?;
+    let (disk_tier, disk_tier_note) =
+        open_metal_disk_tier(&runner, context_limit, max_chunk, reuse_limits, &disk_spec)?;
 
     let live_bytes = runner.live_bytes();
     let working_set = runner.recommended_max_working_set_size().unwrap_or(0);
     let kept_bytes = runner.kept_bytes();
     let kept_mib = kept_bytes as f64 / (1024.0 * 1024.0);
-    let ledger = crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
-        (working_set > 0).then_some(working_set as u64),
-        (live_bytes as u64).saturating_sub(kept_bytes),
-        None,
-        false,
-        kept_bytes,
-        0,
-    );
+    let ledger = build_metal_ledger(working_set, live_bytes, kept_bytes);
     let mut exec = SerialDecode::new(
         MetalTokenStepper::new(runner),
         eos,
@@ -382,11 +411,91 @@ where
     } = spec;
     let pooled_cap = metal_pooled_sessions_from_env()?;
     let pooled_max_seqs = resolve_metal_pooled_max_seqs(pooled_cap, max_seqs);
+    let dflash2 = super::tapped_spec::Dflash2ServeOptions::from_env()?;
+    if dflash2.is_some() && pooled_cap.is_some() {
+        return Err(EngError::BadRequest(format!(
+            "{label}: {METAL_POOLED_SESSIONS_ENV} cannot be combined with FIFI_DFLASH2_GGUF"
+        )));
+    }
     let text_identity = *bundle.identity();
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".to_owned()))?;
     let cache_rows = (context_limit as usize).saturating_add(1);
+    if let Some(dflash2_opts) = dflash2 {
+        return crate::family::engine_announce::spawn_planned_engine(
+            max_chunk,
+            ready_note,
+            label,
+            move |stages, announce| {
+                stages.begin(open_stage);
+                let t0 = std::time::Instant::now();
+                let mut runner = open_runner(&gguf_path, cache_rows, max_chunk)?;
+                stages.begin("warming Metal pipelines");
+                warm_metal_runner(&mut runner, max_chunk)?;
+                let (disk_tier, disk_tier_note) = open_metal_disk_tier(
+                    &runner,
+                    context_limit,
+                    max_chunk,
+                    reuse_limits,
+                    &MetalDiskTierSpec {
+                        label,
+                        family_dir,
+                        adapter,
+                        kv_cache: kv_cache.as_ref(),
+                        text_identity: &text_identity,
+                        numeric_path,
+                        default_on,
+                    },
+                )?;
+                let live_bytes = runner.live_bytes();
+                let working_set = runner.recommended_max_working_set_size().unwrap_or(0);
+                let kept_bytes = runner.kept_bytes();
+                let kv_tag = runner.kv_format_tag().to_owned();
+                let trunk_visits = runner.trunk_visits();
+                let (mut exec, active_k) = super::tapped_spec::open_tapped_dflash2_executor(
+                    runner,
+                    None,
+                    trunk_visits,
+                    eos,
+                    sampler_vocab,
+                    context_limit as usize,
+                    &dflash2_opts,
+                    |_| Ok(()),
+                    |step, _drafter, max_drafts| step.metal_head_output(max_drafts),
+                )?;
+                let prefix_note = match reuse_limits {
+                    Some(mut limits) => {
+                        let budget = metal_prefix_reuse_budget(working_set, live_bytes);
+                        let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
+                        let kept_mib = kept_bytes as f64 / (1024.0 * 1024.0);
+                        if disk_tier.is_some() {
+                            limits.entries = limits.entries.max(34);
+                        }
+                        exec = exec.with_reuse_limits(max_chunk, budget, admit_metal_kept, limits);
+                        if let Some(tier) = disk_tier {
+                            exec = exec.with_disk_tier(tier);
+                        }
+                        format!(
+                            ", prefix_reuse=true (entries={}, kept_mib={kept_mib:.1}, budget_mib={budget_mib:.1}{disk_tier_note})",
+                            limits.entries
+                        )
+                    }
+                    None => ", prefix_reuse=false".to_owned(),
+                };
+                let load_s = t0.elapsed().as_secs_f64();
+                eprintln!(
+                    "{label}: loaded {} in {load_s:.2}s ({selection_note}, kv={kv_tag}, DFlash2 opt-in k={active_k} adaptive={} tap={:?}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+                    gguf_path.display(),
+                    dflash2_opts.adaptive,
+                    dflash2_opts.tap_mode,
+                    live_bytes as f64 / (1024.0 * 1024.0),
+                );
+                announce(context_limit);
+                Ok((exec, DecodeSession::default()))
+            },
+        );
+    }
     spawn_planned_either(max_chunk, ready_note, label, move |stages, announce| {
         stages.begin(open_stage);
         let t0 = std::time::Instant::now();
