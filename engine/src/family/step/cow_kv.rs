@@ -857,16 +857,16 @@ mod cuda {
             && block_tokens == KV8_BT_BLOCK_TOKENS
             && is_cascade_tc_geom([geom.heads_q, geom.heads_kv, geom.head_dim])
         {
-                if geom.head_dim == 256 {
-                    ctx.attn_prefill_q8_d256_fa2_paged_supported()
-                        .unwrap_or(false)
-                } else {
-                    ctx.attn_prefill_d128_paged_supported(geom.heads_q / geom.heads_kv, true)
-                        .unwrap_or(false)
-                }
+            if geom.head_dim == 256 {
+                ctx.attn_prefill_q8_d256_fa2_paged_supported()
+                    .unwrap_or(false)
             } else {
-                false
-            };
+                ctx.attn_prefill_d128_paged_supported(geom.heads_q / geom.heads_kv, true)
+                    .unwrap_or(false)
+            }
+        } else {
+            false
+        };
         let tc_sm_count = ctx
             .device_attributes_cached()
             .ok()
