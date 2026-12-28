@@ -2301,8 +2301,8 @@ impl SharedResourceCost {
         }
     }
 
-    /// Marks the start of a physical transfer on `channel`, returning a drop guard that clears
-    /// the in-flight counter unconditionally. When another transfer is already active on the
+    /// Registers a physical transfer on `channel` and returns a drop guard that clears the
+    /// in-flight counter unconditionally. With another transfer already active on the
     /// same physical transport domain (PCIe or NVMe), increments the corresponding contention
     /// event counter and classifies the observed [`ContentionState`].
     pub(crate) fn begin_transfer(&self, channel: TransferChannel) -> TransferFlightGuard<'_> {

@@ -2889,7 +2889,7 @@ impl MoeEvictController {
         self.shared_cost.as_ref().map(Arc::clone)
     }
 
-    /// True when either local or shared F3d/NVMe calibration marks backing storage degraded.
+    /// True for backing storage that local or shared F3d/NVMe calibration marks degraded.
     pub(crate) fn is_storage_degraded(&self) -> bool {
         self.cost_estimator.is_storage_degraded()
             || self
@@ -3136,9 +3136,9 @@ impl MoeEvictController {
         &mut self.cost_estimator
     }
 
-    /// Evaluates expert cold-reload cost using the device-wide shared calibrated estimator when
-    /// attached (so F3d NVMe and Honeycomb PCIe measurements inform MoE decisions), falling back
-    /// to the local controller estimator when detached.
+    /// Evaluates expert cold-reload cost with the attached device-wide shared calibrated
+    /// estimator. F3d NVMe and Honeycomb PCIe measurements inform that estimate.
+    /// Without an attached handle the local controller estimator takes over.
     pub(crate) fn estimate_cold_reload(
         &self,
         req: ColdReloadRequest,
@@ -3152,8 +3152,8 @@ impl MoeEvictController {
         }
     }
 
-    /// Evaluates expert replacement economics using the device-wide shared calibrated estimator
-    /// when attached, falling back to the local controller estimator when detached.
+    /// Evaluates expert replacement economics with the attached device-wide shared calibrated
+    /// estimator. Without an attached handle the local controller estimator takes over.
     pub(crate) fn estimate_replacement(
         &self,
         req: ExpertReplacementRequest,

@@ -3237,7 +3237,8 @@ pub(crate) struct AsyncStageOwner {
 
 #[cfg(feature = "native-cuda")]
 /// Opt-out switch for bounded double-buffered pinned host staging on shared snapshot
-/// export/import (enabled by default; set `FIFI_STEP_PINNED_STAGE=0` for pageable A/B).
+/// export/import. Pinned staging is enabled by default. Set `FIFI_STEP_PINNED_STAGE=0` for
+/// pageable A/B.
 pub(crate) const STEP_PINNED_STAGE_VAR: &str = "FIFI_STEP_PINNED_STAGE";
 
 #[cfg(feature = "native-cuda")]

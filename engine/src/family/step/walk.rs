@@ -166,13 +166,13 @@ pub(crate) enum VisitGraphMode {
     /// plus `input_rows` in a post-forward graph.
     PreForwardWithPost,
     /// Capture/replay pre-forward, run `Forward::branch` eagerly, and run `Forward::apply` plus
-    /// `input_rows` eagerly (e.g., when deferred delta emits zero device launches).
+    /// `input_rows` eagerly (e.g., for a deferred delta that emits zero device launches).
     PreForwardOnly,
 }
 
-/// Lifecycle callback events emitted by graphed walk runners to keep model-local host state
-/// synchronized when capture refuses and retries or when a captured graph replays without body
-/// execution.
+/// Lifecycle callback events from graphed walk runners keep model-local host state synchronized.
+/// A runner emits them on a capture refusal with a retry, and on a captured-graph replay that
+/// skips the body.
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "consumed by CUDA trunk-graphed walk paths")
@@ -216,11 +216,11 @@ pub(crate) trait Visits {
     }
     /// Restores walk-local host cursor state after replaying or running a graphed visit phase.
     fn set_graph_state(&self, _state: WalkGraphState) {}
-    /// Selects per-visit CUDA Graph segmentation when per-layer trunk graphs are active.
+    /// Selects per-visit CUDA Graph segmentation for active per-layer trunk graphs.
     fn graph_mode(&self, _visit: usize) -> VisitGraphMode {
         VisitGraphMode::PreForwardOnly
     }
-    /// Notifies the walk owner when a graphed phase either retries after refusal or replays.
+    /// Notifies the walk owner of a graphed phase that retries after refusal or replays.
     fn on_graph_phase(&self, _visit: usize, _is_post: bool, _event: GraphPhaseEvent) {}
 }
 
@@ -289,9 +289,9 @@ pub(crate) fn visits_in_pre_forward_graphed<V: Visits + ?Sized>(
     Ok(())
 }
 
-/// Runs each visit in `range`, segmenting whole dense visits, pre-forward trunks, and optional
-/// post-forward applies across per-layer graph phases while keeping dynamic `Forward::branch`
-/// execution eager and preserving [`WalkGraphState`] across replayed phases.
+/// Runs each visit in `range` across per-layer graph phases. The segmentation covers whole dense
+/// visits, pre-forward trunks, and optional post-forward applies. Dynamic `Forward::branch`
+/// execution stays eager, and [`WalkGraphState`] survives the replayed phases.
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "consumed by CUDA trunk-graphed walk paths")

@@ -122,7 +122,7 @@ pub(crate) trait RowsStep {
     fn check_status(&self) -> Result<(), EngError> {
         Ok(())
     }
-    /// Must return the same [`CudaContext`] across calls; `AsyncStageOwner` caches one
+    /// Must return the same [`CudaContext`] across calls. `AsyncStageOwner` caches one
     /// `SnapshotStage` allocated against the first context seen.
     fn ctx(&self) -> &Rc<CudaContext>;
     fn stream(&self) -> &DeviceStream;
