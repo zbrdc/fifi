@@ -645,7 +645,7 @@ pub(crate) fn validate_metadata(gguf: &GgufWeights) -> Result<Geometry, EngError
     Ok(geometry)
 }
 
-fn geometry_from_header(weights: &GgufWeights) -> Result<Geometry, EngError> {
+pub(super) fn geometry_from_header(weights: &GgufWeights) -> Result<Geometry, EngError> {
     let header = weights.header();
     let block_count = u32_of(header, "nemochonk.block_count")?;
     if block_count == 0 || block_count > 512 {
