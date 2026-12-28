@@ -300,7 +300,7 @@ mod tests {
             ring,
             SwaRingSpec {
                 window: 8,
-                slack: 64 - 8,
+                slack: 16,
             }
         );
         assert!(ring.allows_verify_window(4));
