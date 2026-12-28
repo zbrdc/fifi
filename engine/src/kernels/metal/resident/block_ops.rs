@@ -27,6 +27,17 @@ const KERNEL_LAYER_NORM: &str = "layer_norm_rows";
 const KERNEL_VEC_ADD: &str = "vec_add";
 const KERNEL_WEIGHTED_SUM_ROWS: &str = "weighted_sum_rows";
 const KERNEL_HC_BROADCAST: &str = "hc_broadcast";
+const KERNEL_HC_MEAN_ROWS: &str = "hc_mean_rows";
+const KERNEL_HC_READ_ROWS: &str = "hc_read_rows";
+const KERNEL_SITU_ROWS: &str = "situ_rows";
+const KERNEL_GATED_MUL: &str = "gated_mul";
+const KERNEL_RDA_PACK_ROWS: &str = "rda_pack_rows";
+
+const HC_STREAMS: usize = 4;
+const HC_MIXES: usize = 17;
+const MAX_RDA_HEADS: usize = 256;
+const MAX_RDA_HEAD_DIM: usize = 256;
+const HALF_BYTES: usize = 2;
 
 const WIDE_THREADS: usize = 256;
 const ROUTE_THREADS: usize = 128;
@@ -129,6 +140,103 @@ pub(crate) struct HcBroadcastCall<'b> {
     pub(crate) dst: DeviceRange<'b>,
 }
 
+/// Arguments for per-row mean collapse of `[rows, streams, dim]` into `[rows, dim]`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+    )
+)]
+#[derive(Clone, Copy)]
+pub(crate) struct HcMeanRowsCall<'b> {
+    pub(crate) rows: usize,
+    pub(crate) streams: usize,
+    pub(crate) dim: usize,
+    pub(crate) resid: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+}
+
+/// Arguments for 4-stream mixed hyper-connection read with Helmert 4x3 chart solve.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+    )
+)]
+#[derive(Clone, Copy)]
+pub(crate) struct HcReadCall<'b> {
+    pub(crate) rows: usize,
+    pub(crate) dim: usize,
+    pub(crate) eps: f32,
+    pub(crate) magnitude: f32,
+    pub(crate) resid: DeviceRange<'b>,
+    pub(crate) fn_weights: DeviceRange<'b>,
+    pub(crate) base: DeviceRange<'b>,
+    pub(crate) scale: DeviceRange<'b>,
+    pub(crate) branch: DeviceRange<'b>,
+    pub(crate) post: DeviceRange<'b>,
+    pub(crate) comb: DeviceRange<'b>,
+}
+
+/// Arguments for SiTU gated FFN activation with optional tanh-clamped linear branch.
+#[derive(Clone, Copy)]
+pub(crate) struct SituRowsCall<'b> {
+    pub(crate) rows: usize,
+    pub(crate) width: usize,
+    pub(crate) ld_gate: usize,
+    pub(crate) ld_up: usize,
+    pub(crate) gate_off: usize,
+    pub(crate) up_off: usize,
+    pub(crate) beta: f32,
+    pub(crate) linear_beta: f32,
+    pub(crate) gate: DeviceRange<'b>,
+    pub(crate) up: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+}
+
+/// Arguments for elementwise gated multiplication `out[i] = x[i] * sigmoid(g[i])`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+    )
+)]
+#[derive(Clone, Copy)]
+pub(crate) struct GatedMulCall<'b> {
+    pub(crate) count: usize,
+    pub(crate) x: DeviceRange<'b>,
+    pub(crate) g: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+}
+
+/// Arguments for channel-decay RDA scan input packing.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+    )
+)]
+#[derive(Clone, Copy)]
+pub(crate) struct RdaPackCall<'b> {
+    pub(crate) rows: usize,
+    pub(crate) heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) lower_bound: f32,
+    pub(crate) g1: DeviceRange<'b>,
+    pub(crate) dt_bias: DeviceRange<'b>,
+    pub(crate) a: DeviceRange<'b>,
+    pub(crate) beta: DeviceRange<'b>,
+    pub(crate) delta: DeviceRange<'b>,
+    pub(crate) g2: DeviceRange<'b>,
+    pub(crate) qkv: DeviceRange<'b>,
+    pub(crate) decay: DeviceRange<'b>,
+    pub(crate) proj: DeviceRange<'b>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct HcStaticReadParams {
@@ -209,6 +317,61 @@ struct HcBroadcastParams {
 
 const _: () = assert!(std::mem::size_of::<HcBroadcastParams>() == 12);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HcMeanRowsParams {
+    rows: u32,
+    streams: u32,
+    dim: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<HcMeanRowsParams>() == 12);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HcReadParams {
+    rows: u32,
+    dim: u32,
+    eps: f32,
+    magnitude: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<HcReadParams>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SituRowsParams {
+    rows: u32,
+    width: u32,
+    ld_gate: u32,
+    ld_up: u32,
+    gate_off: u32,
+    up_off: u32,
+    beta: f32,
+    linear_beta: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<SituRowsParams>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GatedMulParams {
+    count: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GatedMulParams>() == 4);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RdaPackParams {
+    rows: u32,
+    heads: u32,
+    head_dim: u32,
+    lower_bound: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<RdaPackParams>() == 16);
+
 fn byte_len(factors: &[usize]) -> Result<usize, EngError> {
     checked_byte_len("block_ops", factors)
 }
@@ -285,6 +448,77 @@ impl HcBroadcastParams {
     fn bytes(self) -> [u8; 12] {
         write_words(&[self.rows, self.streams, self.dim])
     }
+}
+
+impl HcMeanRowsParams {
+    fn bytes(self) -> [u8; 12] {
+        write_words(&[self.rows, self.streams, self.dim])
+    }
+}
+
+impl HcReadParams {
+    fn bytes(self) -> [u8; 16] {
+        write_words(&[
+            self.rows,
+            self.dim,
+            self.eps.to_bits(),
+            self.magnitude.to_bits(),
+        ])
+    }
+}
+
+impl SituRowsParams {
+    fn bytes(self) -> [u8; 32] {
+        write_words(&[
+            self.rows,
+            self.width,
+            self.ld_gate,
+            self.ld_up,
+            self.gate_off,
+            self.up_off,
+            self.beta.to_bits(),
+            self.linear_beta.to_bits(),
+        ])
+    }
+}
+
+impl GatedMulParams {
+    fn bytes(self) -> [u8; 4] {
+        write_words(&[self.count])
+    }
+}
+
+impl RdaPackParams {
+    fn bytes(self) -> [u8; 16] {
+        write_words(&[
+            self.rows,
+            self.heads,
+            self.head_dim,
+            self.lower_bound.to_bits(),
+        ])
+    }
+}
+
+fn strided_row_bytes(rows: usize, ld: usize, off: usize, width: usize) -> Result<usize, EngError> {
+    if width == 0 {
+        return Err(EngError::BadRequest("width must be positive".into()));
+    }
+    let end = off
+        .checked_add(width)
+        .ok_or_else(|| EngError::BadRequest("Metal block_ops row offset overflows".into()))?;
+    if end > ld {
+        return Err(EngError::BadRequest(format!(
+            "Metal block_ops row slice [{off}..{end}) exceeds stride {ld}"
+        )));
+    }
+    let prefix = rows
+        .checked_sub(1)
+        .and_then(|r| r.checked_mul(ld))
+        .ok_or_else(|| EngError::BadRequest("Metal block_ops strided rows overflow".into()))?;
+    let elems = prefix
+        .checked_add(end)
+        .ok_or_else(|| EngError::BadRequest("Metal block_ops strided length overflows".into()))?;
+    byte_len(&[elems, VALUE_BYTES])
 }
 
 fn plan_hc_static_read(
@@ -563,6 +797,272 @@ fn plan_hc_broadcast(
     Ok(([call.src.binding(), call.dst.binding()], params.bytes()))
 }
 
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+    )
+)]
+fn plan_hc_mean_rows(
+    shared: &Shared,
+    call: &HcMeanRowsCall<'_>,
+) -> Result<([Binding; 2], [u8; 12]), EngError> {
+    if !(1..=MAX_ROWS).contains(&call.rows)
+        || !(1..=MAX_HYPER).contains(&call.streams)
+        || !(1..=MAX_DIM).contains(&call.dim)
+    {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal hc_mean_rows geometry: rows={}, streams={}, dim={}",
+            call.rows, call.streams, call.dim
+        )));
+    }
+    let resid_need = byte_len(&[call.rows, call.streams, call.dim, VALUE_BYTES])?;
+    let out_need = byte_len(&[call.rows, call.dim, VALUE_BYTES])?;
+    require_range(shared, "resid", &call.resid, resid_need, RANGE_ALIGN)?;
+    require_range(shared, "out", &call.out, out_need, RANGE_ALIGN)?;
+    check_disjoint("out", &call.out, "resid", &call.resid)?;
+    let params = HcMeanRowsParams {
+        rows: call.rows as u32,
+        streams: call.streams as u32,
+        dim: call.dim as u32,
+    };
+    Ok(([call.resid.binding(), call.out.binding()], params.bytes()))
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+    )
+)]
+fn plan_hc_read(
+    shared: &Shared,
+    call: &HcReadCall<'_>,
+) -> Result<([Binding; 7], [u8; 16]), EngError> {
+    if !(1..=MAX_ROWS).contains(&call.rows)
+        || !(1..=MAX_BROADCAST_DIM).contains(&call.dim)
+        || !call.eps.is_finite()
+        || call.eps <= 0.0
+        || !call.magnitude.is_finite()
+        || call.magnitude <= 0.0
+    {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal hc_read geometry: rows={}, dim={}, eps={}, magnitude={}",
+            call.rows, call.dim, call.eps, call.magnitude
+        )));
+    }
+    let resid_need = byte_len(&[call.rows, HC_STREAMS, call.dim, VALUE_BYTES])?;
+    let fn_need = byte_len(&[HC_MIXES, HC_STREAMS, call.dim, HALF_BYTES])?;
+    let base_need = byte_len(&[HC_MIXES, VALUE_BYTES])?;
+    let scale_need = byte_len(&[HC_STREAMS, VALUE_BYTES])?;
+    let branch_need = byte_len(&[call.rows, call.dim, VALUE_BYTES])?;
+    let post_need = byte_len(&[call.rows, HC_STREAMS, VALUE_BYTES])?;
+    let comb_need = byte_len(&[call.rows, HC_STREAMS, HC_STREAMS, VALUE_BYTES])?;
+    require_range(shared, "resid", &call.resid, resid_need, RANGE_ALIGN)?;
+    require_range(shared, "fn_weights", &call.fn_weights, fn_need, RANGE_ALIGN)?;
+    require_range(shared, "base", &call.base, base_need, RANGE_ALIGN)?;
+    require_range(shared, "scale", &call.scale, scale_need, RANGE_ALIGN)?;
+    require_range(shared, "branch", &call.branch, branch_need, RANGE_ALIGN)?;
+    require_range(shared, "post", &call.post, post_need, RANGE_ALIGN)?;
+    require_range(shared, "comb", &call.comb, comb_need, RANGE_ALIGN)?;
+    let outs = [
+        ("branch", &call.branch),
+        ("post", &call.post),
+        ("comb", &call.comb),
+    ];
+    let ins = [
+        ("resid", &call.resid),
+        ("fn_weights", &call.fn_weights),
+        ("base", &call.base),
+        ("scale", &call.scale),
+    ];
+    for (on, ob) in outs {
+        for (in_name, ib) in ins {
+            check_disjoint(on, ob, in_name, ib)?;
+        }
+    }
+    check_disjoint("branch", &call.branch, "post", &call.post)?;
+    check_disjoint("branch", &call.branch, "comb", &call.comb)?;
+    check_disjoint("post", &call.post, "comb", &call.comb)?;
+    let params = HcReadParams {
+        rows: call.rows as u32,
+        dim: call.dim as u32,
+        eps: call.eps,
+        magnitude: call.magnitude,
+    };
+    Ok((
+        [
+            call.resid.binding(),
+            call.fn_weights.binding(),
+            call.base.binding(),
+            call.scale.binding(),
+            call.branch.binding(),
+            call.post.binding(),
+            call.comb.binding(),
+        ],
+        params.bytes(),
+    ))
+}
+
+fn plan_situ_rows(
+    shared: &Shared,
+    call: &SituRowsCall<'_>,
+) -> Result<([Binding; 3], [u8; 32]), EngError> {
+    if !(1..=MAX_ROWS).contains(&call.rows)
+        || !(1..=MAX_DIM).contains(&call.width)
+        || !call.beta.is_finite()
+        || call.beta <= 0.0
+        || !call.linear_beta.is_finite()
+    {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal situ_rows parameters: rows={}, width={}, beta={}, linear_beta={}",
+            call.rows, call.width, call.beta, call.linear_beta
+        )));
+    }
+    let gate_need = strided_row_bytes(call.rows, call.ld_gate, call.gate_off, call.width)?;
+    let up_need = strided_row_bytes(call.rows, call.ld_up, call.up_off, call.width)?;
+    let out_need = byte_len(&[call.rows, call.width, VALUE_BYTES])?;
+    require_range(shared, "gate", &call.gate, gate_need, RANGE_ALIGN)?;
+    require_range(shared, "up", &call.up, up_need, RANGE_ALIGN)?;
+    require_range(shared, "out", &call.out, out_need, RANGE_ALIGN)?;
+    check_disjoint("out", &call.out, "gate", &call.gate)?;
+    check_disjoint("out", &call.out, "up", &call.up)?;
+    let params = SituRowsParams {
+        rows: call.rows as u32,
+        width: call.width as u32,
+        ld_gate: call.ld_gate as u32,
+        ld_up: call.ld_up as u32,
+        gate_off: call.gate_off as u32,
+        up_off: call.up_off as u32,
+        beta: call.beta,
+        linear_beta: call.linear_beta,
+    };
+    Ok((
+        [call.gate.binding(), call.up.binding(), call.out.binding()],
+        params.bytes(),
+    ))
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+    )
+)]
+fn plan_gated_mul(
+    shared: &Shared,
+    call: &GatedMulCall<'_>,
+) -> Result<([Binding; 3], [u8; 4]), EngError> {
+    if !(1..=MAX_COUNT).contains(&call.count) {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal gated_mul count: {}",
+            call.count
+        )));
+    }
+    let need = byte_len(&[call.count, VALUE_BYTES])?;
+    require_range(shared, "x", &call.x, need, RANGE_ALIGN)?;
+    require_range(shared, "g", &call.g, need, RANGE_ALIGN)?;
+    require_range(shared, "out", &call.out, need, RANGE_ALIGN)?;
+    check_disjoint("out", &call.out, "x", &call.x)?;
+    check_disjoint("out", &call.out, "g", &call.g)?;
+    let params = GatedMulParams {
+        count: call.count as u32,
+    };
+    Ok((
+        [call.x.binding(), call.g.binding(), call.out.binding()],
+        params.bytes(),
+    ))
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+    )
+)]
+fn plan_rda_pack_rows(
+    shared: &Shared,
+    call: &RdaPackCall<'_>,
+) -> Result<([Binding; 9], [u8; 16]), EngError> {
+    if !(1..=MAX_ROWS).contains(&call.rows)
+        || !(1..=MAX_RDA_HEADS).contains(&call.heads)
+        || !(1..=MAX_RDA_HEAD_DIM).contains(&call.head_dim)
+        || !call.lower_bound.is_finite()
+    {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal rda_pack_rows geometry: rows={}, heads={}, head_dim={}, lower_bound={}",
+            call.rows, call.heads, call.head_dim, call.lower_bound
+        )));
+    }
+    let width = call
+        .heads
+        .checked_mul(call.head_dim)
+        .ok_or_else(|| EngError::BadRequest("Metal rda_pack_rows width overflows".into()))?;
+    let proj_w = width
+        .checked_add(call.heads)
+        .ok_or_else(|| EngError::BadRequest("Metal rda_pack_rows proj width overflows".into()))?;
+    let w_need = byte_len(&[call.rows, width, VALUE_BYTES])?;
+    let dt_need = byte_len(&[width, VALUE_BYTES])?;
+    let a_need = byte_len(&[call.heads, VALUE_BYTES])?;
+    let hd_need = byte_len(&[call.rows, call.heads, VALUE_BYTES])?;
+    let qkv_need = byte_len(&[call.rows, 3, width, VALUE_BYTES])?;
+    let proj_need = byte_len(&[call.rows, proj_w, VALUE_BYTES])?;
+    require_range(shared, "g1", &call.g1, w_need, RANGE_ALIGN)?;
+    require_range(shared, "dt_bias", &call.dt_bias, dt_need, RANGE_ALIGN)?;
+    require_range(shared, "a", &call.a, a_need, RANGE_ALIGN)?;
+    require_range(shared, "beta", &call.beta, hd_need, RANGE_ALIGN)?;
+    require_range(shared, "delta", &call.delta, hd_need, RANGE_ALIGN)?;
+    require_range(shared, "g2", &call.g2, w_need, RANGE_ALIGN)?;
+    require_range(shared, "qkv", &call.qkv, qkv_need, RANGE_ALIGN)?;
+    require_range(shared, "decay", &call.decay, w_need, RANGE_ALIGN)?;
+    require_range(shared, "proj", &call.proj, proj_need, RANGE_ALIGN)?;
+    let outs = [
+        ("qkv", &call.qkv),
+        ("decay", &call.decay),
+        ("proj", &call.proj),
+    ];
+    let ins = [
+        ("g1", &call.g1),
+        ("dt_bias", &call.dt_bias),
+        ("a", &call.a),
+        ("beta", &call.beta),
+        ("delta", &call.delta),
+        ("g2", &call.g2),
+    ];
+    for (on, ob) in outs {
+        for (in_name, ib) in ins {
+            check_disjoint(on, ob, in_name, ib)?;
+        }
+    }
+    check_disjoint("qkv", &call.qkv, "decay", &call.decay)?;
+    check_disjoint("qkv", &call.qkv, "proj", &call.proj)?;
+    check_disjoint("decay", &call.decay, "proj", &call.proj)?;
+    let params = RdaPackParams {
+        rows: call.rows as u32,
+        heads: call.heads as u32,
+        head_dim: call.head_dim as u32,
+        lower_bound: call.lower_bound,
+    };
+    Ok((
+        [
+            call.g1.binding(),
+            call.dt_bias.binding(),
+            call.a.binding(),
+            call.beta.binding(),
+            call.delta.binding(),
+            call.g2.binding(),
+            call.qkv.binding(),
+            call.decay.binding(),
+            call.proj.binding(),
+        ],
+        params.bytes(),
+    ))
+}
+
 impl MetalContext {
     /// Runs one batched static hyper-connection read and waits for completion.
     pub(crate) fn hc_static_read_rows(&self, call: HcStaticReadCall<'_>) -> Result<(), EngError> {
@@ -620,6 +1120,73 @@ impl MetalContext {
     pub(crate) fn hc_broadcast(&self, call: HcBroadcastCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
         frame.hc_broadcast(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs one per-row mean collapse dispatch and waits for completion.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+        )
+    )]
+    pub(crate) fn hc_mean_rows(&self, call: HcMeanRowsCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.hc_mean_rows(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs one 4-stream mixed hyper-connection read dispatch and waits for completion.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+        )
+    )]
+    pub(crate) fn hc_read_rows(&self, call: HcReadCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.hc_read_rows(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs one SiTU gated activation dispatch and waits for completion.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "test helper matching Frame::situ_rows")
+    )]
+    pub(crate) fn situ_rows(&self, call: SituRowsCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.situ_rows(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs one elementwise gated multiplication dispatch and waits for completion.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+        )
+    )]
+    pub(crate) fn gated_mul(&self, call: GatedMulCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.gated_mul(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs one channel-decay RDA pack dispatch and waits for completion.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+        )
+    )]
+    pub(crate) fn rda_pack_rows(&self, call: RdaPackCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.rda_pack_rows(call)?;
         frame.drain().map(|_| ())
     }
 }
@@ -703,6 +1270,79 @@ impl Frame {
         let (bindings, params) = plan_hc_broadcast(shared, &call)?;
         let kernel = shared.kernel(KERNEL_HC_BROADCAST, SOURCE)?;
         let grid: Grid = [WIDE_THREADS, call.rows, call.streams];
+        self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
+    }
+
+    /// Encodes one per-row mean collapse dispatch into the frame.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+        )
+    )]
+    pub(crate) fn hc_mean_rows(&mut self, call: HcMeanRowsCall<'_>) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, params) = plan_hc_mean_rows(shared, &call)?;
+        let kernel = shared.kernel(KERNEL_HC_MEAN_ROWS, SOURCE)?;
+        let grid: Grid = [WIDE_THREADS, call.rows, 1];
+        self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
+    }
+
+    /// Encodes one 4-stream mixed hyper-connection read dispatch into the frame.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+        )
+    )]
+    pub(crate) fn hc_read_rows(&mut self, call: HcReadCall<'_>) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, params) = plan_hc_read(shared, &call)?;
+        let kernel = shared.kernel(KERNEL_HC_READ_ROWS, SOURCE)?;
+        let grid: Grid = [WIDE_THREADS, call.rows, 1];
+        self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
+    }
+
+    /// Encodes one SiTU gated activation dispatch into the frame.
+    pub(crate) fn situ_rows(&mut self, call: SituRowsCall<'_>) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, params) = plan_situ_rows(shared, &call)?;
+        let kernel = shared.kernel(KERNEL_SITU_ROWS, SOURCE)?;
+        let grid: Grid = [WIDE_THREADS, call.rows, 1];
+        self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
+    }
+
+    /// Encodes one elementwise gated multiplication dispatch into the frame.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+        )
+    )]
+    pub(crate) fn gated_mul(&mut self, call: GatedMulCall<'_>) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, params) = plan_gated_mul(shared, &call)?;
+        let kernel = shared.kernel(KERNEL_GATED_MUL, SOURCE)?;
+        let grid: Grid = [call.count.div_ceil(WIDE_THREADS) * WIDE_THREADS, 1, 1];
+        self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
+    }
+
+    /// Encodes one channel-decay RDA pack dispatch into the frame.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "consumed by Raon-1 Metal step wiring in #164 Phase 3"
+        )
+    )]
+    pub(crate) fn rda_pack_rows(&mut self, call: RdaPackCall<'_>) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, params) = plan_rda_pack_rows(shared, &call)?;
+        let kernel = shared.kernel(KERNEL_RDA_PACK_ROWS, SOURCE)?;
+        let grid: Grid = [WIDE_THREADS, call.rows, 1];
         self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
     }
 }

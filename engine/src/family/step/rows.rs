@@ -173,9 +173,9 @@ use crate::kernels::metal::{
     RouterShape as MetalRouterShape, RouterSigmoidBias as MetalRouterSigmoidBias,
     RouterSigmoidCall as MetalRouterSigmoidCall, RouterWeights as MetalRouterWeights,
     RowAddCall as MetalRowAddCall, SharedTerm as MetalSharedTerm,
-    ShortConvCall as MetalShortConvCall, SlotMode as MetalSlotMode,
-    SoftcapCall as MetalSoftcapCall, SwigluRowsCall as MetalSwigluRowsCall,
-    SwigluRowsShape as MetalSwigluRowsShape,
+    ShortConvCall as MetalShortConvCall, SituRowsCall as MetalSituRowsCall,
+    SlotMode as MetalSlotMode, SoftcapCall as MetalSoftcapCall,
+    SwigluRowsCall as MetalSwigluRowsCall, SwigluRowsShape as MetalSwigluRowsShape,
     attn_decode_part_bytes as metal_attn_decode_part_bytes, dense_gemm_mma_enabled,
     moe_bounds_u32_len as metal_moe_bounds_u32_len,
 };
@@ -5206,16 +5206,35 @@ impl Device for Metal {
 
     fn situ_join(
         io: &StepIo<'_, Metal>,
-        _n: usize,
-        _width: usize,
-        _beta: f32,
-        _linear_beta: f32,
-        _scratch: ffn::Scratch<'_, Metal>,
+        n: usize,
+        width: usize,
+        beta: f32,
+        linear_beta: f32,
+        scratch: ffn::Scratch<'_, Metal>,
     ) -> Result<(), EngError> {
-        Err(EngError::BadRequest(format!(
-            "{}: the Metal step backend does not implement SiTU join",
-            io.family
-        )))
+        let act_f32 = scratch.act.f32.ok_or_else(|| {
+            EngError::BadRequest(format!("{}: the SiTU rows need f32 scratch", io.family))
+        })?;
+        let (gate, up) = (scratch.gate, scratch.up);
+        let out_bytes = n
+            .checked_mul(width)
+            .and_then(|e| e.checked_mul(4))
+            .ok_or_else(|| {
+                EngError::BadRequest(format!("{}: SiTU output size overflows", io.family))
+            })?;
+        io.stream.borrow_mut().situ_rows(MetalSituRowsCall {
+            rows: n,
+            width,
+            ld_gate: gate.ld,
+            ld_up: up.ld,
+            gate_off: gate.col_off,
+            up_off: up.col_off,
+            beta,
+            linear_beta,
+            gate: gate.dst,
+            up: up.dst,
+            out: act_f32.range(0, out_bytes)?,
+        })
     }
 
     fn dense_head(

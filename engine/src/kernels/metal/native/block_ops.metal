@@ -1,6 +1,11 @@
 // Shared resident block operations on Metal mirroring CUDA's `resident/block_ops.cu`:
 //   - `hc_static_read_rows`: static hyper-connection stream collapse with optional RMSNorm.
 //   - `hc_broadcast`: bit-exact broadcast of `[rows, dim]` into `[rows, streams, dim]`.
+//   - `hc_mean_rows`: per-row mean collapse of `[rows, streams, dim]` into `[rows, dim]`.
+//   - `hc_read_rows`: 4-stream mixed hyper-connection read with Helmert 4x3 chart solve.
+//   - `situ_rows`: SiTU gated activation with optional tanh-clamped linear branch.
+//   - `gated_mul`: elementwise `x * sigmoid(g)`.
+//   - `rda_pack_rows`: channel-decay RDA scan input packer.
 //   - `clamped_relu2`: tanh-clamped squared ReLU with NaN propagation (`clamp <= 0` unclamped).
 //   - `layer_norm_rows`: arbitrary-dim affine LayerNorm at 4-byte alignment.
 //   - `sigmoid_bias_route_rows`: radix-key sigmoid-bias top-k routing matching MistralLarge5.
@@ -63,6 +68,44 @@ struct HcBroadcastParams {
   uint dim;
 };
 
+struct HcMeanRowsParams {
+  uint rows;
+  uint streams;
+  uint dim;
+};
+
+struct HcReadParams {
+  uint rows;
+  uint dim;
+  float eps;
+  float magnitude;
+};
+
+struct SituRowsParams {
+  uint rows;
+  uint width;
+  uint ld_gate;
+  uint ld_up;
+  uint gate_off;
+  uint up_off;
+  float beta;
+  float linear_beta;
+};
+
+struct GatedMulParams {
+  uint count;
+};
+
+struct RdaPackParams {
+  uint rows;
+  uint heads;
+  uint head_dim;
+  float lower_bound;
+};
+
+constant constexpr uint kHcStreams = 4u;
+constant constexpr uint kHcMixes = 17u;
+
 constant constexpr uint kWideThreads = 256u;
 constant constexpr uint kWideWarps = kWideThreads / 32u;
 constant constexpr uint kRouteThreads = 128u;
@@ -77,6 +120,10 @@ static inline float lane_sum(float v) {
 
 static inline float sigmoid_f(float x) {
   return precise::divide(1.0f, 1.0f + precise::exp(-x));
+}
+
+static inline float softplus_f(float x) {
+  return (x > 20.0f) ? x : precise::log(1.0f + precise::exp(x));
 }
 
 // Saturates |z| >= 10.0f so `tanh` stays free of `inf/inf` NaN (2 / (exp(20) + 1) < 2^-24).
@@ -349,5 +396,219 @@ kernel void hc_broadcast(device const uint *src [[buffer(0)]],
   device uint *out_row = dst + (size_t(row) * size_t(p.streams) + size_t(stream)) * size_t(p.dim);
   for (uint k = tid; k < p.dim; k += kWideThreads) {
     out_row[k] = in_row[k];
+  }
+}
+
+kernel void hc_mean_rows(device const float *resid [[buffer(0)]],
+                         device float *out [[buffer(1)]],
+                         constant HcMeanRowsParams &p [[buffer(2)]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint2 gid [[threadgroup_position_in_grid]]) {
+  const uint row = gid.y;
+  if (row >= p.rows) return;
+  device const float *inp = resid + size_t(row) * size_t(p.streams) * size_t(p.dim);
+  device float *dst = out + size_t(row) * size_t(p.dim);
+  const float inv = precise::divide(1.0f, float(p.streams));
+  for (uint k = tid; k < p.dim; k += kWideThreads) {
+    float acc = 0.0f;
+    for (uint s = 0u; s < p.streams; ++s) {
+      acc += inp[size_t(s) * size_t(p.dim) + size_t(k)];
+    }
+    dst[k] = acc * inv;
+  }
+}
+
+static inline void hc_read_solve(thread const float *tot,
+                                 device const float *base,
+                                 device const float *scale,
+                                 uint width,
+                                 float eps,
+                                 float magnitude,
+                                 threadgroup float *s_pre,
+                                 device float *post_row,
+                                 device float *comb_row) {
+  const float rms = precise::sqrt(precise::divide(tot[kHcMixes], float(width)) + eps);
+  float mixes[kHcMixes];
+  for (uint m = 0u; m < kHcMixes; ++m) {
+    mixes[m] = precise::divide(tot[m], rms);
+  }
+  for (uint s = 0u; s < kHcStreams; ++s) {
+    s_pre[s] = sigmoid_f(mixes[s] * scale[0] + base[s]);
+    post_row[s] = magnitude * sigmoid_f(mixes[kHcStreams + s] * scale[1] + base[kHcStreams + s]);
+  }
+  float z[3][3];
+  for (uint j = 0u; j < 3u; ++j) {
+    for (uint q = 0u; q < 3u; ++q) {
+      z[j][q] = mixes[2u * kHcStreams + j * 3u + q] * scale[2] +
+                base[2u * kHcStreams + j * 3u + q];
+    }
+  }
+  float helmert[kHcStreams][3];
+  for (uint i = 0u; i < kHcStreams; ++i) {
+    for (uint j = 0u; j < 3u; ++j) {
+      const float v = (i <= j) ? 1.0f : ((i == j + 1u) ? -float(j + 1u) : 0.0f);
+      helmert[i][j] = precise::divide(v, precise::sqrt(float((j + 1u) * (j + 2u))));
+    }
+  }
+  float e[kHcStreams][kHcStreams];
+  float rho = 0.0f;
+  for (uint i = 0u; i < kHcStreams; ++i) {
+    for (uint x = 0u; x < kHcStreams; ++x) {
+      float acc = 0.0f;
+      for (uint j = 0u; j < 3u; ++j) {
+        for (uint q = 0u; q < 3u; ++q) {
+          acc += helmert[x][q] * z[j][q] * helmert[i][j];
+        }
+      }
+      e[i][x] = acc;
+      const float chart = 0.5f * ((i == x) ? 1.0f : 0.0f) + 0.5f / float(kHcStreams);
+      rho = fmax(rho, precise::divide(-acc, chart));
+    }
+  }
+  rho = 1.0f + fmax(rho, 0.0f);
+  const float gamma = sigmoid_f(scale[3]);
+  for (uint i = 0u; i < kHcStreams; ++i) {
+    for (uint x = 0u; x < kHcStreams; ++x) {
+      const float ident = (i == x) ? 1.0f : 0.0f;
+      const float phi = precise::divide(e[i][x], rho) + 0.5f * ident + 0.5f / float(kHcStreams);
+      comb_row[i + x * kHcStreams] = ident + gamma * (phi - ident);
+    }
+  }
+}
+
+kernel void hc_read_rows(device const float *resid [[buffer(0)]],
+                         device const half *fn [[buffer(1)]],
+                         device const float *base [[buffer(2)]],
+                         device const float *scale [[buffer(3)]],
+                         device float *branch [[buffer(4)]],
+                         device float *post_out [[buffer(5)]],
+                         device float *comb_out [[buffer(6)]],
+                         constant HcReadParams &p [[buffer(7)]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint2 gid [[threadgroup_position_in_grid]]) {
+  const uint t = gid.y;
+  if (t >= p.rows) return;
+  const uint width = kHcStreams * p.dim;
+  device const float *inp = resid + size_t(t) * size_t(width);
+  threadgroup float red[kHcMixes + 1u][kWideWarps];
+  threadgroup float s_pre[kHcStreams];
+  float dots[kHcMixes];
+  for (uint m = 0u; m < kHcMixes; ++m) {
+    dots[m] = 0.0f;
+  }
+  float ss = 0.0f;
+  for (uint r = tid; r < width; r += kWideThreads) {
+    const float v = inp[r];
+    ss += v * v;
+    for (uint m = 0u; m < kHcMixes; ++m) {
+      dots[m] += float(fn[size_t(m) * size_t(width) + size_t(r)]) * v;
+    }
+  }
+  const uint lane = tid & 31u;
+  const uint warp = tid >> 5u;
+  ss = lane_sum(ss);
+  for (uint m = 0u; m < kHcMixes; ++m) {
+    dots[m] = lane_sum(dots[m]);
+  }
+  if (lane == 0u) {
+    red[kHcMixes][warp] = ss;
+    for (uint m = 0u; m < kHcMixes; ++m) {
+      red[m][warp] = dots[m];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float tot[kHcMixes + 1u];
+    for (uint m = 0u; m <= kHcMixes; ++m) {
+      float sum = 0.0f;
+      for (uint w = 0u; w < kWideWarps; ++w) {
+        sum += red[m][w];
+      }
+      tot[m] = sum;
+    }
+    hc_read_solve(tot,
+                  base,
+                  scale,
+                  width,
+                  p.eps,
+                  p.magnitude,
+                  s_pre,
+                  post_out + size_t(t) * size_t(kHcStreams),
+                  comb_out + size_t(t) * 16u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint k = tid; k < p.dim; k += kWideThreads) {
+    float acc = 0.0f;
+    for (uint s = 0u; s < kHcStreams; ++s) {
+      acc += inp[size_t(s) * size_t(p.dim) + size_t(k)] * s_pre[s];
+    }
+    branch[size_t(t) * size_t(p.dim) + size_t(k)] = acc;
+  }
+}
+
+kernel void situ_rows(device const float *gate [[buffer(0)]],
+                      device const float *up [[buffer(1)]],
+                      device float *out [[buffer(2)]],
+                      constant SituRowsParams &p [[buffer(3)]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint2 gid [[threadgroup_position_in_grid]]) {
+  const uint t = gid.y;
+  if (t >= p.rows) return;
+  device const float *g_row = gate + size_t(t) * size_t(p.ld_gate) + size_t(p.gate_off);
+  device const float *u_row = up + size_t(t) * size_t(p.ld_up) + size_t(p.up_off);
+  device float *y_row = out + size_t(t) * size_t(p.width);
+  for (uint i = tid; i < p.width; i += kWideThreads) {
+    const float g = g_row[i];
+    const float u = u_row[i];
+    const float act = safe_tanh(precise::divide(g, p.beta)) * p.beta * sigmoid_f(g);
+    const float upq =
+        (p.linear_beta > 0.0f)
+            ? (safe_tanh(precise::divide(u, p.linear_beta)) * p.linear_beta)
+            : u;
+    y_row[i] = act * upq;
+  }
+}
+
+kernel void gated_mul(device const float *x [[buffer(0)]],
+                      device const float *g [[buffer(1)]],
+                      device float *out [[buffer(2)]],
+                      constant GatedMulParams &p [[buffer(3)]],
+                      uint i [[thread_position_in_grid]]) {
+  if (i >= p.count) return;
+  out[i] = x[i] * sigmoid_f(g[i]);
+}
+
+kernel void rda_pack_rows(device const float *g1 [[buffer(0)]],
+                          device const float *dt_bias [[buffer(1)]],
+                          device const float *a [[buffer(2)]],
+                          device const float *beta [[buffer(3)]],
+                          device const float *delta [[buffer(4)]],
+                          device const float *g2 [[buffer(5)]],
+                          device float *qkv [[buffer(6)]],
+                          device float *decay [[buffer(7)]],
+                          device float *proj [[buffer(8)]],
+                          constant RdaPackParams &p [[buffer(9)]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint2 gid [[threadgroup_position_in_grid]]) {
+  const uint t = gid.y;
+  if (t >= p.rows) return;
+  const uint w = p.heads * p.head_dim;
+  const size_t row = size_t(t) * size_t(w);
+  const size_t proj_row = size_t(t) * size_t(w + p.heads);
+  threadgroup float fold[256];
+  if (tid < p.heads) {
+    const float bi = beta[size_t(t) * size_t(p.heads) + size_t(tid)];
+    const float de = bi + delta[size_t(t) * size_t(p.heads) + size_t(tid)];
+    fold[tid] = precise::exp(softplus_f(-bi) - softplus_f(-de));
+    proj[proj_row + size_t(w) + size_t(tid)] = bi;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device float *v = qkv + size_t(t) * 3u * size_t(w) + 2u * size_t(w);
+  for (uint i = tid; i < w; i += kWideThreads) {
+    const uint h = i / p.head_dim;
+    v[i] = v[i] * fold[h];
+    const float raw = (g1[row + size_t(i)] + dt_bias[i]) * a[h];
+    decay[row + size_t(i)] = precise::exp(p.lower_bound * sigmoid_f(-raw));
+    proj[proj_row + size_t(i)] = g2[row + size_t(i)];
   }
 }

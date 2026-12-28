@@ -51,7 +51,7 @@ pub(crate) use resident::attn_prep::{
 };
 pub(crate) use resident::block_ops::{
     ClampedRelu2Call, HcBroadcastCall, HcStaticReadCall, LayerNormCall, RmsPlainCall,
-    SigmoidBiasRouteCall, VecAddCall, WeightedSumRowsCall,
+    SigmoidBiasRouteCall, SituRowsCall, VecAddCall, WeightedSumRowsCall,
 };
 pub(crate) use resident::dense_gemm::{GEMM_MAX_M, dense_gemm_mma_enabled};
 pub(crate) use resident::dense_gemv::{
