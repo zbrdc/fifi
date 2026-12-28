@@ -200,8 +200,10 @@ pub(crate) fn compact_row_from_device(
     )
 }
 
+#[cfg(all(test, feature = "native-cuda"))]
+use crate::family::scoring::check_compact_batch_tokens;
 #[cfg(feature = "native-cuda")]
-pub(crate) use crate::family::scoring::{check_compact_batch_tokens, check_compact_vocab};
+pub(crate) use crate::family::scoring::check_compact_vocab;
 
 /// Validates a multi-row compact scoring batch (`inputs == selected`, `sampler_vocab` in bounds)
 /// and reports whether `inputs` falls in the batched window `2..=limit`.

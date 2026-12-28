@@ -158,8 +158,6 @@ macro_rules! alloc_phased {
         })()
     }};
 }
-#[cfg(feature = "native-cuda")]
-pub(crate) use alloc_phased;
 
 /// Records declared scratch buffers and their `[first..=last]` lifetime phases, then computes
 /// the exact packed arena layout via [`plan_arena`]. Zero-byte declarations (such as cardless

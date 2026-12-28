@@ -3544,8 +3544,10 @@ impl<'a> LoopStep<'a> {
         let start = std::time::Instant::now();
         for _ in 0..rounds {
             for slot in 0..slots {
-                let (dims, rows) = Model::latent(self, slot, n)?;
-                attend::latent::attend(&self.io(self.exact(n)), dims, &rows, n, p0)?;
+                let (dims, rows) =
+                    <Self as crate::family::step::recipe::Model>::latent(self, slot, n)?;
+                let exact = <Self as crate::family::step::recipe::Model>::exact(self, n);
+                attend::latent::attend(&self.io(exact), dims, &rows, n, p0)?;
             }
         }
         self.stream.synchronize()?;

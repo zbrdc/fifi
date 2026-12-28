@@ -474,6 +474,7 @@ fn load_raon1_parts(
     } else {
         ceiling
     };
+    drop(_binding);
     Ok(PreparedRaon1Load {
         ctx,
         model,
@@ -503,7 +504,8 @@ fn build_raon1_card(
     weights_ref: &'static CudaWeights,
 ) -> Result<(CardDevice, Raon1Model, PositionEncoding, bool, bool, f64), EngError> {
     let t_step = std::time::Instant::now();
-    let _binding = crate::family::mem::alloc_sampler::bind_context(&parts.ctx);
+    let ctx_for_binding = Rc::clone(&parts.ctx);
+    let _binding = crate::family::mem::alloc_sampler::bind_context(&ctx_for_binding);
     let vocab = parts.spec.vocab as usize;
     let plan_spec = raon_plan_spec(&parts.layers, &parts.hy)?;
     let tier_plan = plan_device_kv_tier_for_store(
@@ -594,6 +596,7 @@ fn build_raon1_card(
         plan_spec,
     };
     let mut expert_store = parts.expert_store;
+    let has_expert_store = expert_store.is_some();
     let mut step = LoopStep::open_spec_with_dormant_plan(
         parts.ctx,
         weights_ref,
@@ -603,7 +606,7 @@ fn build_raon1_card(
         None,
         (None, Some(tier_plan)),
         &mut expert_store,
-        expert_store.is_some(),
+        has_expert_store,
         parts.trained_ceiling,
         CHUNK,
         None,
@@ -615,7 +618,7 @@ fn build_raon1_card(
         parts.auto_park_qualified,
         DEVICE.raon_headroom,
     );
-    let card = CardDevice::new_for_shape(step, parts.model.weights_arc(), vocab, HIDDEN, 0)?;
+    let card = CardDevice::new_for_shape(step, &parts.model.weights_arc(), vocab, HIDDEN, 0)?;
     let total_ms = parts.t_start.elapsed().as_secs_f64() * 1e3;
     if parts.profile_on {
         let r = |v: f64| (v * 10.0).round() / 10.0;
@@ -658,7 +661,6 @@ pub(crate) fn open_raon1_card(
     let (ceiling, trained_ceiling) = (parts.ceiling, parts.trained_ceiling);
     let weights_ref: &'static CudaWeights = Box::leak(Box::new(parts.weights));
     // Re-wrap parts without the moved `weights` field by passing a clean tuple helper.
-    guard.commit();
     let (card, model, pos_enc, pooled, _auto_park, device_load_ms) = build_raon1_card_with_leaked(
         parts.ctx,
         parts.model,
@@ -681,6 +683,7 @@ pub(crate) fn open_raon1_card(
         parts.timings_ms,
         weights_ref,
     )?;
+    guard.commit();
     Ok(OpenedRaon1Card {
         card,
         header: model.weights().header().clone(),
@@ -990,6 +993,35 @@ mod test_harness {
         pub(crate) fn step_decode(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
             self.card_mut().decode_to_logits(token, pos)
         }
+        pub(crate) fn takes_tokens(&self) -> bool {
+            <Self as DeviceStep>::takes_tokens(self)
+        }
+        pub(crate) fn decode_token(
+            &mut self,
+            token: u32,
+            pos: usize,
+            sampler_vocab: usize,
+        ) -> Result<u32, EngError> {
+            <Self as DeviceStep>::decode_token(self, token, pos, sampler_vocab)
+        }
+        pub(crate) fn reset(&mut self) -> Result<(), EngError> {
+            <Self as DeviceStep>::reset(self)
+        }
+        pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
+            <Self as DeviceStep>::reset_running(self)
+        }
+        pub(crate) fn kept_bytes(&self) -> u64 {
+            <Self as DeviceStep>::kept_bytes(self)
+        }
+        pub(crate) fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+            <Self as DeviceStep>::keep(self, rows)
+        }
+        pub(crate) fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+            <Self as DeviceStep>::put_back(self, kept)
+        }
+        pub(crate) fn part_bytes_at(&self, cells: usize) -> u64 {
+            <Self as PooledDeviceStep>::part_bytes_at(self, cells)
+        }
         pub(crate) fn feed(
             &mut self,
             tokens: &[u32],
@@ -1134,6 +1166,9 @@ mod test_harness {
         }
         fn moe_heat_report(&self) -> Option<MoeHeatReport> {
             self.card().moe_heat_report()
+        }
+        fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+            self.card().moe_heat_counts()
         }
         fn moe_evict_report(&self) -> Option<MoeEvictReport> {
             self.card().moe_evict_report()
