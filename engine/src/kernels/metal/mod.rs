@@ -71,9 +71,9 @@ pub(crate) use resident::fp_quant_matvec::{
     FpQuantMoeRoutedCall, FpQuantMoeSlot, FpQuantMoeTokenSlot,
 };
 pub(crate) use resident::gdn_conv::{GdnConvCall, GdnConvShape};
-pub(crate) use resident::gdn_delta::GdnDeltaGate;
 pub(crate) use resident::gdn_delta::{
-    GDN_EPS, GDN_HEAD_DIM, GdnDeltaCall, GdnDeltaShape, GdnDeltaWeights,
+    GDN_EPS, GDN_HEAD_DIM, GdnDeltaCall, GdnDeltaChannelCall, GdnDeltaChannelShape, GdnDeltaGate,
+    GdnDeltaL2, GdnDeltaShape, GdnDeltaWeights,
 };
 pub(crate) use resident::gdp_dsa::{DsaAppendScoreCall, DsaGqaCall, GdpStepCall};
 pub(crate) use resident::gguf_matvec::{
@@ -81,6 +81,10 @@ pub(crate) use resident::gguf_matvec::{
     GgufMoeGroupCall, MetalQuantType, moe_bounds_u32_len,
 };
 pub(crate) use resident::matvec_expert::ExpertMatvecCall;
+pub(crate) use resident::mla::{
+    MLA_GROUP, MLA_PART_STRIDE, MLA_RANK, MLA_ROPE, MLA_TILE, MlaAttnCall, MlaKvPrepCall,
+    MlaProjectCall, MlaQAbsorbCall, MlaReduceCall, mla_part_bytes,
+};
 pub(crate) use resident::moe_combine::{
     CombineCall, CombineOut, CombineShape, SharedTerm, combine_down_bytes, combine_row_bytes,
 };

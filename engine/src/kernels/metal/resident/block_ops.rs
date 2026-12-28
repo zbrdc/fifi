@@ -1,9 +1,10 @@
 //! Shared resident block operations on Metal.
 //!
-//! This module mirrors eight CUDA `resident/block_ops.rs` dispatches.
+//! This module mirrors thirteen CUDA `resident/block_ops.rs` dispatches.
 //! It covers static hyper-connection read, multi-stream broadcast, clamped squared ReLU,
 //! and LayerNorm. It also covers sigmoid-bias top-k routing, weighted row reduction,
-//! vector addition, and arbitrary-width RMSNorm.
+//! vector addition, and arbitrary-width RMSNorm. It also covers `hc_mean_rows`,
+//! `hc_read_rows`, `situ_rows`, `gated_mul`, and `rda_pack_rows`.
 //! RMSNorm and LayerNorm accumulate reductions in `f32` because Metal lacks `fp64`.
 //! Every validation check returns `BadRequest` before any native call.
 
@@ -501,7 +502,9 @@ impl RdaPackParams {
 
 fn strided_row_bytes(rows: usize, ld: usize, off: usize, width: usize) -> Result<usize, EngError> {
     if width == 0 {
-        return Err(EngError::BadRequest("width must be positive".into()));
+        return Err(EngError::BadRequest(
+            "Metal block_ops width must be positive".into(),
+        ));
     }
     let end = off
         .checked_add(width)
@@ -929,13 +932,18 @@ fn plan_situ_rows(
     require_range(shared, "out", &call.out, out_need, RANGE_ALIGN)?;
     check_disjoint("out", &call.out, "gate", &call.gate)?;
     check_disjoint("out", &call.out, "up", &call.up)?;
+    let to_u32 = |name: &str, v: usize| -> Result<u32, EngError> {
+        u32::try_from(v).map_err(|_| {
+            EngError::BadRequest(format!("Metal situ_rows {name}={v} exceeds u32::MAX"))
+        })
+    };
     let params = SituRowsParams {
-        rows: call.rows as u32,
-        width: call.width as u32,
-        ld_gate: call.ld_gate as u32,
-        ld_up: call.ld_up as u32,
-        gate_off: call.gate_off as u32,
-        up_off: call.up_off as u32,
+        rows: to_u32("rows", call.rows)?,
+        width: to_u32("width", call.width)?,
+        ld_gate: to_u32("ld_gate", call.ld_gate)?,
+        ld_up: to_u32("ld_up", call.ld_up)?,
+        gate_off: to_u32("gate_off", call.gate_off)?,
+        up_off: to_u32("up_off", call.up_off)?,
         beta: call.beta,
         linear_beta: call.linear_beta,
     };

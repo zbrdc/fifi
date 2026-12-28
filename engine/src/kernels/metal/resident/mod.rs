@@ -25,6 +25,7 @@ pub(crate) mod gdp_dsa;
 pub(crate) mod gguf_matvec;
 pub(crate) mod hyper;
 pub(crate) mod matvec_expert;
+pub(crate) mod mla;
 pub(crate) mod moe_combine;
 pub(crate) mod ple_block;
 pub(crate) mod qsa_attn;
