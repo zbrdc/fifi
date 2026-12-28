@@ -34,6 +34,7 @@ use crate::expert_tier::{
     plan_in_place_tail_evacuation, raw_stage_pool_from_env,
 };
 use crate::family::expert_bank::HeterogeneousBankGeometry;
+use crate::family::expert_bank::pinned_region::{PinnedHostExpertCache, pinned_host_cache_enabled};
 use crate::family::mapped_file::MappedFile;
 use crate::family::mem::HostFacts;
 use crate::family::mem::moe_evict::{
@@ -60,6 +61,7 @@ use crate::family::step::moe::{
     self, CombineDims, ExpertInput, ExpertResidency, ExpertStep, MoeDispatchQuery, Names,
     RoutingSpread, Scratch, cuda_stack_profile, grouped_policy, product_q8_bytes, run_router_cuda,
     run_shared_cuda, run_stacks_cuda, run_stacks_cuda_observed, run_stacks_down_cuda_with_decision,
+    run_stacks_down_cuda_with_decision_out_slots,
 };
 use crate::family::step::moe_heat_gpu::StepMoeHeat;
 use crate::family::step::recipe::{Forward, Layer};
@@ -85,9 +87,18 @@ use crate::weights::{ExpertTensorNames, GgufType, GgufWeights};
 mod virtual_expert_pool;
 pub(crate) use virtual_expert_pool::CompactedStoreOptions;
 use virtual_expert_pool::{
-    RawStagePool, StageBackend, fused_swiglu_serves_staged, matvec_staged, matvec_staged_swiglu,
-    routed_gemm_staged,
+    RawStagePool, StageBackend, fused_swiglu_serves_staged, matvec_staged, matvec_staged_routed,
+    matvec_staged_swiglu_routed, routed_gemm_staged,
 };
+
+/// Opt-in switch for GPU bank-hit scatter and early batch-0 H2D overlap.
+pub(crate) const ENV_COMPACTED_OVERLAP: &str = "FIFI_STEP_COMPACTED_OVERLAP";
+
+/// Resolves whether [`ENV_COMPACTED_OVERLAP`] is enabled (`false` when unset or invalid).
+pub(crate) fn compacted_overlap_enabled() -> bool {
+    let raw = std::env::var_os(ENV_COMPACTED_OVERLAP);
+    crate::env_switch::eval_scoped_switch(ENV_COMPACTED_OVERLAP, raw.as_deref(), false)
+}
 
 /// Maximum slots in a single reusable cold staging bank.
 const MAX_COLD_STAGE_SLOTS: usize = 32;
@@ -444,6 +455,7 @@ struct ColdStageBank {
     ring: Vec<RingSlot>,
     ring_cursor: usize,
     calib: [CalibTiming; 2],
+    bank_flights: [Option<OwnedTransferFlightGuard>; 2],
 }
 
 impl ColdStageBank {
@@ -498,6 +510,7 @@ impl ColdStageBank {
             ring,
             ring_cursor: 0,
             calib: [CalibTiming::new(ctx)?, CalibTiming::new(ctx)?],
+            bank_flights: [None, None],
         })
     }
 
@@ -513,6 +526,11 @@ impl ColdStageBank {
     fn harvest_completed_timings(&mut self) -> Result<Vec<(u64, u64)>, EngError> {
         for slot in &mut self.ring {
             let _ = slot.retire_if_complete()?;
+        }
+        for i in 0..2 {
+            if self.bank_flights[i].is_some() && self.ready[i].query()? {
+                self.bank_flights[i] = None;
+            }
         }
         let mut out = Vec::new();
         for c in &mut self.calib {
@@ -530,6 +548,7 @@ impl ColdStageBank {
         for slot in &mut self.ring {
             slot.drain_complete(copy_stream);
         }
+        self.bank_flights = [None, None];
         let mut harvested = Vec::new();
         for c in &mut self.calib {
             if sync_ok && let Ok(Some(sample)) = c.try_harvest() {
@@ -585,25 +604,22 @@ impl ColdStageBank {
         )
     }
 
-    /// Asynchronously stages `experts` (at most `self.cap`) into `self.banks[bank_idx]` channels
-    /// `0..experts.len()` for the requested stack indices (`0` = gate, `1` = up, `2` = down) on
-    /// `copy_stream` and records `self.ready[bank_idx]`.
-    ///
-    /// When `sync_drain` is `true` (`FIFI_MOE_EVICT_ASYNC_STAGE=0` same-binary E2-disabled
-    /// control), drains the pinned ring slots on the caller's stream before returning so staging
-    /// stays strictly serialized with compute. Returns `(bytes_enqueued, harvested_timing_samples)`.
+    /// Asynchronously stages `experts` (at most `self.cap`) into `self.banks[bank_idx]`.
+    /// Consults optional shared [`PinnedHostExpertCache`] slabs before ring streaming.
     #[allow(clippy::too_many_arguments)]
     fn stage_into(
         &mut self,
         ctx: &CudaContext,
         copy_stream: &DeviceStream,
         bank_idx: usize,
+        routed_idx: usize,
         layer: &LayerEntry,
         experts: &[u16],
         stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
         shared_cost: Option<&Arc<SharedResourceCost>>,
+        host_cache: Option<&mut PinnedHostExpertCache>,
         sync_drain: bool,
     ) -> Result<StagedBatch, EngError> {
         if experts.is_empty() || stacks.is_empty() {
@@ -624,115 +640,32 @@ impl ColdStageBank {
             )));
         }
         let harvested = self.harvest_completed_timings()?;
-        let res = (|| -> Result<(u64, u64), EngError> {
-            // GPU-only WAR fence: ensure compute stream finished reading `banks[bank_idx]`.
-            if self.bank_live[bank_idx] {
-                copy_stream.wait(&self.consumed[bank_idx])?;
-            }
-            let record_calib = !self.calib[bank_idx].active;
-            let mut total_bytes = 0u64;
-            let mut host_read_dur = Duration::ZERO;
-            let mut started_timing = false;
-            for &which in stacks {
-                let slice_bytes = layer.slice_bytes[which];
-                let dst_buf = match which {
-                    0 => self.banks[bank_idx].gate().buffer(),
-                    1 => self.banks[bank_idx].up().buffer(),
-                    2 => self.banks[bank_idx].down().buffer(),
-                    _ => {
-                        return Err(EngError::BadRequest(format!(
-                            "expert_store: invalid stack index {which}"
-                        )));
-                    }
-                };
-                for (batch_idx, batch) in experts.chunks(RING_BATCH).enumerate() {
-                    let first_channel = batch_idx * RING_BATCH;
-                    let slot_idx = self.ring_cursor % self.ring.len();
-                    self.ring_cursor = self.ring_cursor.wrapping_add(1);
-                    let slot = &mut self.ring[slot_idx];
-                    slot.wait_and_retire()?;
-                    let host_read_started = Instant::now();
-                    let batch_bytes = batch.len() * slice_bytes;
-                    {
-                        let _nvme_guard =
-                            shared_cost.map(|s| s.begin_transfer(TransferChannel::NvmeRead));
-                        if !gguf.has_host_backing()
-                            && region.is_some()
-                            && layer.file_abs_offsets[which].is_some()
-                        {
-                            let mut step = 0usize;
-                            while step < batch.len() {
-                                let start_id = usize::from(batch[step]);
-                                let mut run = 1usize;
-                                while step + run < batch.len()
-                                    && usize::from(batch[step + run]) == start_id + run
-                                {
-                                    run += 1;
-                                }
-                                let offset = (start_id as u64)
-                                    .checked_mul(slice_bytes as u64)
-                                    .ok_or_else(|| {
-                                        EngError::BadRequest(
-                                            "expert_store: slice offset overflows".into(),
-                                        )
-                                    })?;
-                                let run_bytes = run.checked_mul(slice_bytes).ok_or_else(|| {
-                                    EngError::BadRequest("expert_store: run bytes overflow".into())
-                                })?;
-                                let slice = layer
-                                    .mapped_slice(gguf, region, which, offset, run_bytes)?
-                                    .ok_or_else(|| {
-                                        EngError::Checkpoint(
-                                            "expert_store: mapped region vanished mid-batch".into(),
-                                        )
-                                    })?;
-                                slot.buf.write(step * slice_bytes, slice)?;
-                                step += run;
-                            }
-                        } else {
-                            slot.buf.fill_range(0, batch_bytes, |dst| {
-                                gguf.read_tensor_runs(&layer.names[which], slice_bytes, batch, dst)
-                            })?;
-                        }
-                    }
-                    host_read_dur = host_read_dur.saturating_add(host_read_started.elapsed());
-                    let dst = dst_buf.range(first_channel * slice_bytes, batch_bytes)?;
-                    if record_calib && !started_timing {
-                        copy_stream.record_timing(&self.calib[bank_idx].t_start)?;
-                        started_timing = true;
-                    }
-                    // Keep the H2D flight guard owned inside the ring slot until hardware DMA
-                    // completion (`wait_and_retire`, `retire_if_complete`, `drain`, or `Drop`).
-                    slot.arm_pcie_flight(shared_cost);
-                    if let Err(err) = ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst) {
-                        slot.pcie_flight = None;
-                        return Err(err);
-                    }
-                    slot.pending = true;
-                    copy_stream.record(&slot.event)?;
-                    total_bytes = total_bytes.saturating_add(batch_bytes as u64);
-                }
-            }
-            if started_timing {
-                copy_stream.record_timing(&self.calib[bank_idx].t_end)?;
-                copy_stream.record(&self.calib[bank_idx].done)?;
-                self.calib[bank_idx].bytes = total_bytes;
-                self.calib[bank_idx].active = true;
-            }
-            if sync_drain {
-                for slot in &mut self.ring {
-                    slot.wait_and_retire()?;
-                }
-                if started_timing {
-                    self.calib[bank_idx].done.synchronize()?;
-                }
-            } else {
-                copy_stream.record(&self.ready[bank_idx])?;
-            }
-            let host_read_us = host_read_dur.as_micros().min(u128::from(u64::MAX)) as u64;
-            Ok((total_bytes, host_read_us))
-        })();
-        match res {
+        let dsts = [
+            (self.banks[bank_idx].gate().buffer(), 0usize),
+            (self.banks[bank_idx].up().buffer(), 0usize),
+            (self.banks[bank_idx].down().buffer(), 0usize),
+        ];
+        match stage_stacks_common(
+            ctx,
+            copy_stream,
+            &self.ready[bank_idx],
+            &self.consumed[bank_idx],
+            self.bank_live[bank_idx],
+            &mut self.calib[bank_idx],
+            &mut self.bank_flights[bank_idx],
+            &mut self.ring,
+            &mut self.ring_cursor,
+            dsts,
+            routed_idx,
+            layer,
+            experts,
+            stacks,
+            gguf,
+            region,
+            shared_cost,
+            host_cache,
+            sync_drain,
+        ) {
             Ok((total_bytes, host_read_us)) => {
                 let mut harvested = harvested;
                 if sync_drain {
@@ -750,6 +683,291 @@ impl ColdStageBank {
             }
         }
     }
+}
+
+struct StageTimingState<'a> {
+    calib: &'a mut CalibTiming,
+    bank_flight: &'a mut Option<OwnedTransferFlightGuard>,
+    record_calib: bool,
+    started_timing: bool,
+    used_host_cache_dma: bool,
+    total_bytes: u64,
+    host_read_dur: Duration,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_from_host_cache(
+    ctx: &CudaContext,
+    copy_stream: &DeviceStream,
+    cache: &mut PinnedHostExpertCache,
+    dsts: [(&DeviceBuffer, usize); 3],
+    routed_idx: usize,
+    layer: &LayerEntry,
+    experts: &[u16],
+    stacks: &[usize],
+    gguf: &GgufWeights,
+    region: Option<&Arc<dyn MappedRegion>>,
+    shared_cost: Option<&Arc<SharedResourceCost>>,
+    st: &mut StageTimingState<'_>,
+    fallback: &mut Vec<(usize, u16)>,
+) -> Result<(), EngError> {
+    let part_offs = [
+        0usize,
+        layer.slice_bytes[0],
+        layer.slice_bytes[0] + layer.slice_bytes[1],
+    ];
+    for (chan, &expert) in experts.iter().enumerate() {
+        let served = cache.fetch_or_load(
+            ctx,
+            copy_stream,
+            routed_idx,
+            u32::from(expert),
+            |buf| {
+                let _nvme_guard = shared_cost.map(|s| s.begin_transfer(TransferChannel::NvmeRead));
+                let read_started = Instant::now();
+                let res = layer.read_full_record_into(expert, gguf, region, buf);
+                st.host_read_dur = st.host_read_dur.saturating_add(read_started.elapsed());
+                res
+            },
+            |slab, rec_off| {
+                if st.record_calib && !st.started_timing {
+                    copy_stream.record_timing(&st.calib.t_start)?;
+                    st.started_timing = true;
+                }
+                if st.bank_flight.is_none() {
+                    *st.bank_flight = shared_cost
+                        .map(|s| s.begin_transfer_owned(TransferChannel::HostToDevicePcie));
+                }
+                for &which in stacks {
+                    let slice_bytes = layer.slice_bytes[which];
+                    let (dst_buf, dst_base) = dsts[which];
+                    let dst = dst_buf.range(dst_base + chan * slice_bytes, slice_bytes)?;
+                    ctx.copy_from_pinned(copy_stream, slab, rec_off + part_offs[which], dst)?;
+                    st.total_bytes = st.total_bytes.saturating_add(slice_bytes as u64);
+                }
+                st.used_host_cache_dma = true;
+                Ok(())
+            },
+        )?;
+        if !served {
+            fallback.push((chan, expert));
+        }
+    }
+    Ok(())
+}
+
+fn fill_mapped_runs(
+    slot: &mut RingSlot,
+    layer: &LayerEntry,
+    which: usize,
+    slice_bytes: usize,
+    ids: &[u16],
+    gguf: &GgufWeights,
+    region: Option<&Arc<dyn MappedRegion>>,
+) -> Result<(), EngError> {
+    let mut step = 0usize;
+    while step < ids.len() {
+        let start_id = usize::from(ids[step]);
+        let mut run = 1usize;
+        while step + run < ids.len() && usize::from(ids[step + run]) == start_id + run {
+            run += 1;
+        }
+        let offset = (start_id as u64)
+            .checked_mul(slice_bytes as u64)
+            .ok_or_else(|| EngError::BadRequest("expert_store: slice offset overflows".into()))?;
+        let run_bytes = run
+            .checked_mul(slice_bytes)
+            .ok_or_else(|| EngError::BadRequest("expert_store: run bytes overflow".into()))?;
+        let slice = layer
+            .mapped_slice(gguf, region, which, offset, run_bytes)?
+            .ok_or_else(|| {
+                EngError::Checkpoint("expert_store: mapped region vanished mid-batch".into())
+            })?;
+        slot.buf.write(step * slice_bytes, slice)?;
+        step += run;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_fallback_runs(
+    ctx: &CudaContext,
+    copy_stream: &DeviceStream,
+    ring: &mut [RingSlot],
+    ring_cursor: &mut usize,
+    dsts: [(&DeviceBuffer, usize); 3],
+    layer: &LayerEntry,
+    fallback: &[(usize, u16)],
+    stacks: &[usize],
+    gguf: &GgufWeights,
+    region: Option<&Arc<dyn MappedRegion>>,
+    shared_cost: Option<&Arc<SharedResourceCost>>,
+    st: &mut StageTimingState<'_>,
+) -> Result<(), EngError> {
+    let mut run_start = 0usize;
+    while run_start < fallback.len() {
+        let mut run_end = run_start + 1;
+        while run_end < fallback.len() && fallback[run_end].0 == fallback[run_end - 1].0 + 1 {
+            run_end += 1;
+        }
+        let base_chan = fallback[run_start].0;
+        for &which in stacks {
+            let slice_bytes = layer.slice_bytes[which];
+            let (dst_buf, dst_base) = dsts[which];
+            let use_mapped = !gguf.has_host_backing()
+                && region.is_some()
+                && layer.file_abs_offsets[which].is_some();
+            for (b_idx, chunk) in fallback[run_start..run_end].chunks(RING_BATCH).enumerate() {
+                let first_chan = base_chan + b_idx * RING_BATCH;
+                let slot_idx = *ring_cursor % ring.len();
+                *ring_cursor = ring_cursor.wrapping_add(1);
+                let slot = &mut ring[slot_idx];
+                slot.wait_and_retire()?;
+                let mut ids_stack = [0u16; RING_BATCH];
+                for (i, &(_, expert)) in chunk.iter().enumerate() {
+                    ids_stack[i] = expert;
+                }
+                let batch_ids = &ids_stack[..chunk.len()];
+                let batch_bytes = chunk.len() * slice_bytes;
+                let host_read_started = Instant::now();
+                {
+                    let _nvme_guard =
+                        shared_cost.map(|s| s.begin_transfer(TransferChannel::NvmeRead));
+                    if use_mapped {
+                        fill_mapped_runs(slot, layer, which, slice_bytes, batch_ids, gguf, region)?;
+                    } else {
+                        slot.buf.fill_range(0, batch_bytes, |dst| {
+                            gguf.read_tensor_runs(&layer.names[which], slice_bytes, batch_ids, dst)
+                        })?;
+                    }
+                }
+                st.host_read_dur = st.host_read_dur.saturating_add(host_read_started.elapsed());
+                let dst = dst_buf.range(dst_base + first_chan * slice_bytes, batch_bytes)?;
+                if st.record_calib && !st.started_timing {
+                    copy_stream.record_timing(&st.calib.t_start)?;
+                    st.started_timing = true;
+                }
+                // Keep the H2D flight guard owned inside the ring slot until hardware DMA completion.
+                slot.arm_pcie_flight(shared_cost);
+                if let Err(err) = ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst) {
+                    slot.pcie_flight = None;
+                    return Err(err);
+                }
+                slot.pending = true;
+                copy_stream.record(&slot.event)?;
+                st.total_bytes = st.total_bytes.saturating_add(batch_bytes as u64);
+            }
+        }
+        run_start = run_end;
+    }
+    Ok(())
+}
+
+/// Shared staging pipeline for [`ColdStageBank`] and [`RawStagePool`].
+/// Uses [`PinnedHostExpertCache`] slabs when admitted and falls back to [`RingSlot`] streaming.
+#[allow(clippy::too_many_arguments)]
+fn stage_stacks_common(
+    ctx: &CudaContext,
+    copy_stream: &DeviceStream,
+    ready: &DeviceEvent,
+    consumed: &DeviceEvent,
+    bank_live: bool,
+    calib: &mut CalibTiming,
+    bank_flight: &mut Option<OwnedTransferFlightGuard>,
+    ring: &mut [RingSlot],
+    ring_cursor: &mut usize,
+    dsts: [(&DeviceBuffer, usize); 3],
+    routed_idx: usize,
+    layer: &LayerEntry,
+    experts: &[u16],
+    stacks: &[usize],
+    gguf: &GgufWeights,
+    region: Option<&Arc<dyn MappedRegion>>,
+    shared_cost: Option<&Arc<SharedResourceCost>>,
+    mut host_cache: Option<&mut PinnedHostExpertCache>,
+    sync_drain: bool,
+) -> Result<(u64, u64), EngError> {
+    for &which in stacks {
+        if which >= 3 {
+            return Err(EngError::BadRequest(format!(
+                "expert_store: invalid stack index {which}"
+            )));
+        }
+    }
+    // GPU-only WAR fence: ensure compute stream finished reading `banks[bank_idx]`.
+    if bank_live {
+        copy_stream.wait(consumed)?;
+    }
+    let record_calib = !calib.active;
+    let mut st = StageTimingState {
+        calib,
+        bank_flight,
+        record_calib,
+        started_timing: false,
+        used_host_cache_dma: false,
+        total_bytes: 0,
+        host_read_dur: Duration::ZERO,
+    };
+    let mut fallback: Vec<(usize, u16)> = Vec::new();
+    if let Some(cache) = host_cache.as_deref_mut() {
+        stage_from_host_cache(
+            ctx,
+            copy_stream,
+            cache,
+            dsts,
+            routed_idx,
+            layer,
+            experts,
+            stacks,
+            gguf,
+            region,
+            shared_cost,
+            &mut st,
+            &mut fallback,
+        )?;
+    } else {
+        fallback.extend(experts.iter().copied().enumerate());
+    }
+    if !fallback.is_empty() {
+        stage_fallback_runs(
+            ctx,
+            copy_stream,
+            ring,
+            ring_cursor,
+            dsts,
+            layer,
+            &fallback,
+            stacks,
+            gguf,
+            region,
+            shared_cost,
+            &mut st,
+        )?;
+    }
+    if st.started_timing {
+        copy_stream.record_timing(&st.calib.t_end)?;
+        copy_stream.record(&st.calib.done)?;
+        st.calib.bytes = st.total_bytes;
+        st.calib.active = true;
+    }
+    if sync_drain {
+        for slot in ring.iter_mut() {
+            slot.wait_and_retire()?;
+        }
+        if st.started_timing {
+            st.calib.done.synchronize()?;
+        } else if st.used_host_cache_dma {
+            copy_stream.synchronize()?;
+        }
+        if let Some(cache) = host_cache {
+            cache.complete_all(copy_stream)?;
+        }
+        *st.bank_flight = None;
+    } else {
+        copy_stream.record(ready)?;
+    }
+    let host_read_us = st.host_read_dur.as_micros().min(u128::from(u64::MAX)) as u64;
+    Ok((st.total_bytes, host_read_us))
 }
 
 /// Maximum coalesced D2D/H2D transfer chunk size when migrating compacted expert banks.
@@ -935,6 +1153,61 @@ impl LayerEntry {
         }
     }
 
+    fn read_slice_into(
+        &self,
+        which: usize,
+        expert: u16,
+        gguf: &GgufWeights,
+        region: Option<&Arc<dyn MappedRegion>>,
+        dst: &mut [u8],
+    ) -> Result<(), EngError> {
+        let slice_bytes = self.slice_bytes[which];
+        let offset = (u64::from(expert))
+            .checked_mul(slice_bytes as u64)
+            .ok_or_else(|| EngError::BadRequest("expert_store: slice offset overflows".into()))?;
+        if dst.len() < slice_bytes {
+            return Err(EngError::BadRequest(
+                "expert_store: host slice buffer too short".into(),
+            ));
+        }
+        if !gguf.has_host_backing() && region.is_some() && self.file_abs_offsets[which].is_some() {
+            let slice = self
+                .mapped_slice(gguf, region, which, offset, slice_bytes)?
+                .ok_or_else(|| {
+                    EngError::Checkpoint("expert_store: mapped region vanished mid-read".into())
+                })?;
+            dst[..slice_bytes].copy_from_slice(slice);
+        } else {
+            let read_threads = crate::family::project::cuda::load_read_threads();
+            gguf.read_range_parallel(
+                &self.names[which],
+                offset,
+                &mut dst[..slice_bytes],
+                read_threads,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn read_full_record_into(
+        &self,
+        expert: u16,
+        gguf: &GgufWeights,
+        region: Option<&Arc<dyn MappedRegion>>,
+        dst: &mut [u8],
+    ) -> Result<(), EngError> {
+        let [s0, s1, s2] = self.slice_bytes;
+        let total = s0 + s1 + s2;
+        if dst.len() < total {
+            return Err(EngError::BadRequest(
+                "expert_store: host record buffer too short".into(),
+            ));
+        }
+        self.read_slice_into(0, expert, gguf, region, &mut dst[..s0])?;
+        self.read_slice_into(1, expert, gguf, region, &mut dst[s0..s0 + s1])?;
+        self.read_slice_into(2, expert, gguf, region, &mut dst[s0 + s1..total])
+    }
+
     fn current_vram_bytes(&self) -> u64 {
         if let Some(vmm) = self.vmm_geometry() {
             return vmm.current_mapped_bank_bytes;
@@ -1001,6 +1274,7 @@ fn unique_resident_slots(slot_ids: &[i32], bank_slots: usize) -> usize {
 /// cold accumulation. Allocated once at store open (~few hundred KiB).
 struct EvictScratch {
     slot_ids: DeviceBuffer,
+    out_slots: DeviceBuffer,
     weights: DeviceBuffer,
     log_out: DeviceBuffer,
     ctrl: DeviceBuffer,
@@ -1013,6 +1287,7 @@ struct EvictScratch {
     bounds: DeviceBuffer,
     /// Tiny per-token scratch for small-`n` (`n < GROUPED_FROM`) cold expert passes.
     cold_ids: DeviceBuffer,
+    cold_out_slots: DeviceBuffer,
     cold_act: DeviceBuffer,
     cold_act_q8: DeviceBuffer,
     cold_down: DeviceBuffer,
@@ -1043,6 +1318,7 @@ impl EvictScratch {
         ctrl_init[24..32].copy_from_slice(&(dims.experts as u64).to_le_bytes());
         Ok(Self {
             slot_ids: ctx.upload(&vec![0u8; ids_bytes])?,
+            out_slots: ctx.upload(&vec![0u8; ids_bytes])?,
             weights: ctx.upload(&vec![0u8; weights_bytes])?,
             log_out: ctx.upload(&vec![0u8; dims.used * LOG_BYTES_PER_PICK])?,
             ctrl: ctx.upload(&ctrl_init)?,
@@ -1051,6 +1327,7 @@ impl EvictScratch {
             dummy_mbox_row: ctx.upload(&vec![0u8; dims.hidden * size_of::<f32>()])?,
             bounds: ctx.upload(&vec![0u8; bounds_ints * size_of::<i32>()])?,
             cold_ids: ctx.upload(&vec![0u8; dims.used * size_of::<i32>()])?,
+            cold_out_slots: ctx.upload(&vec![0u8; dims.used * size_of::<i32>()])?,
             cold_act: ctx.upload(&vec![0u8; dims.used * dims.inner * size_of::<f32>()])?,
             cold_act_q8: ctx.upload(&vec![0u8; q8(dims.inner, dims.used)])?,
             cold_down: ctx.upload(&vec![0u8; dims.used * dims.hidden * size_of::<f32>()])?,
@@ -1085,6 +1362,9 @@ pub(crate) struct CompactedExpertStore {
     max_rows: usize,
     scratch: EvictScratch,
     raw_stage_pool: bool,
+    compacted_overlap: bool,
+    pinned_host_cache: RefCell<Option<PinnedHostExpertCache>>,
+    pinned_host_expert_bytes_cached: Cell<u64>,
     coalescer: RefCell<RouteCoalescer>,
     stage_telemetry: Cell<StagePoolTelemetry>,
     controller: RefCell<MoeEvictController>,
@@ -2082,6 +2362,8 @@ impl CompactedExpertStore {
         cfg: MoeEvictConfig,
     ) -> Result<Self, EngError> {
         let raw_stage_pool = raw_stage_pool_from_env()?;
+        let compacted_overlap = compacted_overlap_enabled();
+        let pinned_host_cache = pinned_host_cache_enabled();
         let vmm = VmmSwitchConfig::from_env()?;
         Self::from_gguf_with_options(
             ctx,
@@ -2095,6 +2377,8 @@ impl CompactedExpertStore {
             cfg,
             CompactedStoreOptions {
                 raw_stage_pool,
+                compacted_overlap,
+                pinned_host_cache,
                 vmm,
                 vmm_ledger: None,
             },
@@ -2300,7 +2584,19 @@ impl CompactedExpertStore {
             mean_expert_bytes,
             kv_bytes_per_cell.max(1),
         );
+        let layer_record_bytes: Vec<usize> = layer_expert_bytes
+            .iter()
+            .map(|&b| usize::try_from(b).unwrap_or(0))
+            .collect();
         let controller = MoeEvictController::with_cuda_context(ctx, geom, cfg, layer_expert_bytes)?;
+        let pinned_host_cache = if opts.pinned_host_cache {
+            Some(PinnedHostExpertCache::from_host_facts(
+                &layer_record_bytes,
+                dims.experts,
+            ))
+        } else {
+            None
+        };
 
         // Size cold staging cap so the sum of all distinct-quant double-buffered staging bank
         // pairs stays inside `staging_reserve_bytes` while staying >= top_k.
@@ -2349,6 +2645,9 @@ impl CompactedExpertStore {
             max_rows,
             scratch,
             raw_stage_pool: opts.raw_stage_pool,
+            compacted_overlap: opts.compacted_overlap,
+            pinned_host_cache: RefCell::new(pinned_host_cache),
+            pinned_host_expert_bytes_cached: Cell::new(0),
             coalescer: RefCell::new(RouteCoalescer::default()),
             stage_telemetry: Cell::new(StagePoolTelemetry::default()),
             controller: RefCell::new(controller),
@@ -2653,6 +2952,11 @@ impl CompactedExpertStore {
             samples.extend(pool.drain(copy_stream));
             pool.bank_live = [false, false];
         }
+        if let Ok(mut hc_opt) = self.pinned_host_cache.try_borrow_mut()
+            && let Some(hc) = hc_opt.as_mut()
+        {
+            let _ = hc.complete_all(copy_stream);
+        }
         let swap_sample = self.swap_calib.try_borrow_mut().ok().and_then(|mut opt| {
             opt.as_mut().and_then(|c| {
                 let res = c.try_harvest().ok().flatten();
@@ -2919,11 +3223,26 @@ impl CompactedExpertStore {
             occupancy: snap,
             device_staging_bytes: 0,
             device_staging_reclaimable_bytes: 0,
-            host_pinned_expert_bytes: 0,
+            host_pinned_expert_bytes: self.pinned_host_expert_bytes_cached.get(),
             host_pinned_staging_bytes: self.pinned_host_bytes(),
             host_pageable_staging_bytes,
             transient_migration_bytes: 0,
             adopt_preallocated,
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "host pinned expert byte telemetry")
+    )]
+    pub(crate) fn pinned_host_expert_bytes(&self) -> u64 {
+        self.pinned_host_expert_bytes_cached.get()
+    }
+
+    fn sync_pinned_host_expert_bytes_to(&self, new_bytes: u64) {
+        if self.pinned_host_expert_bytes_cached.get() != new_bytes {
+            self.pinned_host_expert_bytes_cached.set(new_bytes);
+            self.sync_resource_ledger(false);
         }
     }
 
@@ -6682,8 +7001,10 @@ impl CompactedExpertStore {
                     let table = block_table.borrow();
                     self.forward_compacted_staged(
                         io,
+                        routed_idx,
                         layer,
                         bank,
+                        slot_row_dev,
                         &table,
                         names,
                         (d, join),
@@ -6704,14 +7025,463 @@ impl CompactedExpertStore {
         }
     }
 
+    fn plan_spec_decode_decision(
+        &self,
+        io: &StepIo<'_>,
+        layer: &LayerEntry,
+        bank: &ExpertBank,
+        (d, join): (moe::Dims, ffn::Join),
+        n: usize,
+    ) -> Result<Option<crate::family::step::moe::MoeDispatchDecision>, EngError> {
+        let bank_slots = bank.slots_of();
+        if !(self.compacted_overlap
+            && n == 1
+            && !io.exact
+            && bank_slots >= d.used
+            && d.used <= MAX_COLD_STAGE_SLOTS)
+        {
+            return Ok(None);
+        }
+        let decision = grouped_policy()?.decide(&MoeDispatchQuery {
+            exact: false,
+            m: 1,
+            hidden: d.hidden,
+            inner: d.inner,
+            n_experts: layer.n_experts,
+            used: d.used,
+            fused_swiglu_join: matches!(join, ffn::Join::Swiglu),
+            gate: cuda_stack_profile(io.ctx, bank.gate()),
+            up: cuda_stack_profile(io.ctx, bank.up()),
+            down: cuda_stack_profile(io.ctx, bank.down()),
+            spread: RoutingSpread::ExpectedUniform,
+            residency: ExpertResidency::CompactedStaged {
+                resident_slots: bank_slots,
+                cold_unique: 0,
+                cold_hits: 0,
+                max_staged_per_batch: self.staging_cap_for_layer(layer),
+            },
+            workspace_preallocated: true,
+        });
+        Ok((!decision.gate_up && !decision.down).then_some(decision))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_and_wait_ids_with_spec(
+        &self,
+        io: &StepIo<'_>,
+        layer: &LayerEntry,
+        bank: &ExpertBank,
+        slot_row_dev: &DeviceBuffer,
+        names: &Names,
+        (d, join): (moe::Dims, ffn::Join),
+        sc: &Scratch,
+        shared: Option<ffn::Scratch<'_>>,
+        x: Rows<'_>,
+        n: usize,
+        pick_bytes: usize,
+        total_picks: usize,
+        spec_decision: Option<crate::family::step::moe::MoeDispatchDecision>,
+    ) -> Result<(), EngError> {
+        // Enqueue pinned D2H of `sc.ids`, overlap with shared expert and optional decode bank hits.
+        {
+            let mut ids_pin = self.scratch.ids_pinned.borrow_mut();
+            if let Err(err) =
+                io.ctx
+                    .copy_to_pinned(io.stream, sc.ids.range(0, pick_bytes)?, &mut ids_pin, 0)
+            {
+                let _ = ids_pin.synchronize(io.stream);
+                return Err(err);
+            }
+            if let Err(err) = io.stream.record(&self.scratch.read_event) {
+                let _ = ids_pin.synchronize(io.stream);
+                return Err(err);
+            }
+        }
+        let bank_slots = bank.slots_of();
+        let resolve_res = if spec_decision.is_some() {
+            CudaDev::resolve_bank_hits(
+                io,
+                sc.ids.range(0, pick_bytes)?,
+                slot_row_dev.range(0, layer.n_experts * 4)?,
+                self.scratch.slot_ids.range(0, pick_bytes)?,
+                self.scratch.out_slots.range(0, pick_bytes)?,
+                layer.n_experts,
+                d.used,
+                bank_slots,
+            )
+        } else {
+            Ok(())
+        };
+        let shared_res = if resolve_res.is_ok() {
+            run_shared_cuda(io, names, join, sc, shared, x, n)
+        } else {
+            Ok(())
+        };
+        let resident_res =
+            if let (Ok(()), Ok(()), Some(spec_dec)) = (&resolve_res, &shared_res, spec_decision) {
+                run_stacks_down_cuda_with_decision_out_slots(
+                    io,
+                    [bank.gate(), bank.up(), bank.down()],
+                    bank_slots,
+                    (d, join),
+                    sc,
+                    &self.scratch.slot_ids,
+                    None,
+                    x,
+                    n,
+                    spec_dec,
+                    Some((&self.scratch.out_slots, d.used)),
+                )
+            } else {
+                Ok(())
+            };
+        let mut host_ids = self.scratch.host_ids_i32.borrow_mut();
+        let mut ids_pin = self.scratch.ids_pinned.borrow_mut();
+        let wait_res = PinnedBuf::wait_all(&mut [&mut ids_pin], &self.scratch.read_event);
+        resolve_res?;
+        shared_res?;
+        resident_res?;
+        wait_res?;
+        let mut ib = self.scratch.host_ids_bytes.borrow_mut();
+        // Restore len after prior `encode_*_into` calls that cleared `ib` (capacity stays >= pick_bytes).
+        ib.resize(pick_bytes, 0);
+        ids_pin.read(0, &mut ib[..pick_bytes])?;
+        for (dst, chunk) in host_ids[..total_picks]
+            .iter_mut()
+            .zip(ib[..pick_bytes].as_chunks::<4>().0)
+        {
+            *dst = i32::from_le_bytes(*chunk);
+        }
+        Ok(())
+    }
+
+    fn zero_fault_down_slots(
+        &self,
+        io: &StepIo<'_>,
+        layer: &LayerEntry,
+        sc: &Scratch,
+        d: moe::Dims,
+        total_picks: usize,
+        fault_picks: usize,
+    ) -> Result<(), EngError> {
+        if fault_picks == 0 {
+            return Ok(());
+        }
+        let host_ids = self.scratch.host_ids_i32.borrow();
+        for (idx, &id) in host_ids[..total_picks].iter().enumerate() {
+            if id < 0 || (id as usize) >= layer.n_experts {
+                sc.down
+                    .zero_at(io.stream, idx * d.hidden * 4, d.hidden * 4)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_resident_bank_staged(
+        &self,
+        io: &StepIo<'_>,
+        bank: &ExpertBank,
+        (d, join): (moe::Dims, ffn::Join),
+        sc: &Scratch,
+        x: Rows<'_>,
+        n: usize,
+        slot_ids: &[i32],
+        has_any_hit: bool,
+        fault_picks: usize,
+        decision: crate::family::step::moe::MoeDispatchDecision,
+    ) -> Result<(), EngError> {
+        let bank_slots = bank.slots_of();
+        if !((has_any_hit || fault_picks > 0) && bank_slots > 0) {
+            return Ok(());
+        }
+        let use_out_slots = self.compacted_overlap
+            && !io.exact
+            && bank_slots >= d.used
+            && d.used <= MAX_COLD_STAGE_SLOTS
+            && fault_picks == 0
+            && !decision.gate_up
+            && !decision.down;
+        if use_out_slots {
+            let mut hit_slot_bytes = self.scratch.host_ids_bytes.borrow_mut();
+            let mut hit_out_bytes = self.scratch.host_weights_bytes.borrow_mut();
+            hit_slot_bytes.clear();
+            hit_out_bytes.clear();
+            for (idx, &slot) in slot_ids.iter().enumerate() {
+                if slot >= 0 {
+                    hit_slot_bytes.extend_from_slice(&slot.to_le_bytes());
+                    hit_out_bytes.extend_from_slice(&((idx % d.used) as i32).to_le_bytes());
+                } else {
+                    hit_slot_bytes.extend_from_slice(&0i32.to_le_bytes());
+                    hit_out_bytes.extend_from_slice(&(-1i32).to_le_bytes());
+                }
+            }
+            self.scratch
+                .slot_ids
+                .write_at_enqueue(io.stream, 0, &hit_slot_bytes)?;
+            self.scratch
+                .out_slots
+                .write_at_enqueue(io.stream, 0, &hit_out_bytes)?;
+            drop(hit_slot_bytes);
+            drop(hit_out_bytes);
+            run_stacks_down_cuda_with_decision_out_slots(
+                io,
+                [bank.gate(), bank.up(), bank.down()],
+                bank_slots,
+                (d, join),
+                sc,
+                &self.scratch.slot_ids,
+                None,
+                x,
+                n,
+                decision,
+                Some((&self.scratch.out_slots, d.used)),
+            )
+        } else {
+            let mut hit_slot_bytes = self.scratch.host_ids_bytes.borrow_mut();
+            let mut hit_weight_bytes = self.scratch.host_weights_bytes.borrow_mut();
+            encode_masked_slots_into(slot_ids, &mut hit_slot_bytes, &mut hit_weight_bytes);
+            self.scratch
+                .slot_ids
+                .write_at_enqueue(io.stream, 0, &hit_slot_bytes)?;
+            self.scratch
+                .weights
+                .write_at_enqueue(io.stream, 0, &hit_weight_bytes)?;
+            drop(hit_slot_bytes);
+            drop(hit_weight_bytes);
+            run_stacks_down_cuda_with_decision(
+                io,
+                [bank.gate(), bank.up(), bank.down()],
+                bank_slots,
+                (d, join),
+                sc,
+                &self.scratch.slot_ids,
+                Some(&self.scratch.weights),
+                x,
+                n,
+                decision,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_cold_batch_token(
+        &self,
+        io: &StepIo<'_>,
+        sb: virtual_expert_pool::StagedBank<'_>,
+        (d, join): (moe::Dims, ffn::Join),
+        sc: &Scratch,
+        x: Rows<'_>,
+        x_f32: &DeviceBuffer,
+        t: usize,
+        stage_cap: usize,
+        b0: usize,
+        b1: usize,
+        cold_idx_of_pick: &[i32],
+        fused: bool,
+    ) -> Result<(), EngError> {
+        let (hidden, inner, used) = (d.hidden, d.inner, d.used);
+        let x_stride = q8(hidden, 1);
+        let mut t_ids_bytes = self.scratch.cold_t_ids_bytes.borrow_mut();
+        let mut t_orig_k = self.scratch.cold_t_orig_k.borrow_mut();
+        t_ids_bytes.clear();
+        t_orig_k.clear();
+        for k in 0..used {
+            let c = cold_idx_of_pick[t * used + k];
+            if c >= 0 && (c as usize) >= b0 && (c as usize) < b1 {
+                t_ids_bytes.extend_from_slice(&((c as usize - b0) as i32).to_le_bytes());
+                t_orig_k.push(k);
+            }
+        }
+        if t_orig_k.is_empty() {
+            return Ok(());
+        }
+        let c_used = t_orig_k.len();
+        self.scratch
+            .cold_ids
+            .write_at_enqueue(io.stream, 0, &t_ids_bytes)?;
+        let c_ids_range = self.scratch.cold_ids.range(0, c_used * 4)?;
+        let scatter_out = self.compacted_overlap && c_used > 1 && used <= MAX_COLD_STAGE_SLOTS;
+        let out_slots_y_total = if scatter_out {
+            let max_k = t_orig_k.iter().copied().max().expect("c_used > 1") + 1;
+            t_ids_bytes.clear();
+            for &k in t_orig_k.iter() {
+                t_ids_bytes.extend_from_slice(&(k as i32).to_le_bytes());
+            }
+            self.scratch
+                .cold_out_slots
+                .write_at_enqueue(io.stream, 0, &t_ids_bytes)?;
+            max_k
+        } else {
+            c_used
+        };
+        drop(t_ids_bytes);
+        let make_c_out_slots = || -> Result<Option<DeviceRange<'_>>, EngError> {
+            if scatter_out {
+                Ok(Some(self.scratch.cold_out_slots.range(0, c_used * 4)?))
+            } else {
+                Ok(None)
+            }
+        };
+        let c_act_bytes = out_slots_y_total * inner * 4;
+        if fused {
+            matvec_staged_swiglu_routed(
+                io,
+                sb.gate,
+                sb.up,
+                x.q8.range(t * x_stride, x_stride)?,
+                c_ids_range,
+                self.scratch.cold_act.range(0, c_act_bytes)?,
+                ExpertStep {
+                    x_per_slot: false,
+                    y_slot_stride: inner,
+                    rows: inner,
+                    k: hidden,
+                    n_expert: stage_cap,
+                    n_used: c_used,
+                },
+                make_c_out_slots()?,
+                if scatter_out { out_slots_y_total } else { 0 },
+            )?;
+            // Sparse gaps inside `0..out_slots_y_total` (when `scatter_out` is active with
+            // `c_used < out_slots_y_total`) are safe: downstream `down` only reads slots in
+            // `cold_out_slots` (`t_orig_k`).
+            CudaDev::quantize_rows(
+                io,
+                self.scratch.cold_act.range(0, c_act_bytes)?,
+                self.scratch
+                    .cold_act_q8
+                    .range(0, q8(inner, out_slots_y_total))?,
+                inner,
+                out_slots_y_total,
+            )?;
+        } else {
+            let stride = 2 * inner;
+            let gu_span = ((out_slots_y_total - 1) * stride + inner) * 4;
+            let row = if io.exact {
+                ExpertInput::F32(x_f32.range(t * hidden * 4, hidden * 4)?)
+            } else {
+                ExpertInput::Q8(x.q8.range(t * x_stride, x_stride)?)
+            };
+            for (w, offset) in [(sb.gate, 0), (sb.up, inner * 4)] {
+                matvec_staged_routed(
+                    io,
+                    w,
+                    row,
+                    c_ids_range,
+                    sc.gate_up.range(offset, gu_span)?,
+                    ExpertStep {
+                        x_per_slot: false,
+                        y_slot_stride: stride,
+                        rows: inner,
+                        k: hidden,
+                        n_expert: stage_cap,
+                        n_used: c_used,
+                    },
+                    make_c_out_slots()?,
+                    if scatter_out { out_slots_y_total } else { 0 },
+                )?;
+            }
+            let gu = sc.gate_up.range(0, out_slots_y_total * stride * 4)?;
+            let join_sc = ffn::Scratch {
+                gate: Out {
+                    dst: gu,
+                    ld: stride,
+                    col_off: 0,
+                },
+                up: Out {
+                    dst: gu,
+                    ld: stride,
+                    col_off: inner,
+                },
+                act: Rows::both(&self.scratch.cold_act_q8, &self.scratch.cold_act),
+            };
+            // Sparse gaps in `0..out_slots_y_total` are ignored by `down` via `cold_out_slots`.
+            ffn::joined(io, join, (out_slots_y_total, inner), join_sc, !io.exact)?;
+        }
+        let down_in = if io.exact {
+            ExpertInput::F32(self.scratch.cold_act.range(0, c_act_bytes)?)
+        } else {
+            ExpertInput::Q8(
+                self.scratch
+                    .cold_act_q8
+                    .range(0, q8(inner, out_slots_y_total))?,
+            )
+        };
+        if c_used == 1 {
+            let dst_off = (t * used + t_orig_k[0]) * hidden * 4;
+            matvec_staged(
+                io,
+                sb.down,
+                down_in,
+                c_ids_range,
+                sc.down.range(dst_off, hidden * 4)?,
+                ExpertStep {
+                    x_per_slot: true,
+                    y_slot_stride: hidden,
+                    rows: hidden,
+                    k: inner,
+                    n_expert: stage_cap,
+                    n_used: 1,
+                },
+            )?;
+        } else if scatter_out {
+            matvec_staged_routed(
+                io,
+                sb.down,
+                down_in,
+                c_ids_range,
+                sc.down
+                    .range(t * used * hidden * 4, out_slots_y_total * hidden * 4)?,
+                ExpertStep {
+                    x_per_slot: true,
+                    y_slot_stride: hidden,
+                    rows: hidden,
+                    k: inner,
+                    n_expert: stage_cap,
+                    n_used: c_used,
+                },
+                make_c_out_slots()?,
+                out_slots_y_total,
+            )?;
+        } else {
+            matvec_staged(
+                io,
+                sb.down,
+                down_in,
+                c_ids_range,
+                self.scratch.cold_down.range(0, c_used * hidden * 4)?,
+                ExpertStep {
+                    x_per_slot: true,
+                    y_slot_stride: hidden,
+                    rows: hidden,
+                    k: inner,
+                    n_expert: stage_cap,
+                    n_used: c_used,
+                },
+            )?;
+            for (j, &orig_k) in t_orig_k.iter().enumerate() {
+                let dst_off = (t * used + orig_k) * hidden * 4;
+                io.ctx.copy_device(
+                    io.stream,
+                    self.scratch.cold_down.range(j * hidden * 4, hidden * 4)?,
+                    sc.down.range(dst_off, hidden * 4)?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Host-classified GPU-exact execution for a compacted layer on `n >= 1` rows (prefill,
     /// batched multi-user decode windows, or non-graphed single-token fallback).
     #[allow(clippy::too_many_arguments)]
     fn forward_compacted_staged(
         &self,
         io: &StepIo<'_>,
+        routed_idx: usize,
         layer: &LayerEntry,
         bank: &ExpertBank,
+        slot_row_dev: &DeviceBuffer,
         table: &LayerBlockTable,
         names: &Names,
         (d, join): (moe::Dims, ffn::Join),
@@ -6731,57 +7501,34 @@ impl CompactedExpertStore {
                 self.scratch.slot_ids.bytes()
             )));
         }
-
-        // Enqueue pinned D2H of `sc.ids`, overlap with shared expert on GPU!
-        // `sc.weights` stays untouched on device and is consumed directly by the single `moe_combine`.
-        {
-            let mut ids_pin = self.scratch.ids_pinned.borrow_mut();
-            if let Err(err) =
-                io.ctx
-                    .copy_to_pinned(io.stream, sc.ids.range(0, pick_bytes)?, &mut ids_pin, 0)
-            {
-                let _ = ids_pin.synchronize(io.stream);
-                return Err(err);
-            }
-            if let Err(err) = io.stream.record(&self.scratch.read_event) {
-                let _ = ids_pin.synchronize(io.stream);
-                return Err(err);
-            }
-        }
-        let shared_res = run_shared_cuda(io, names, join, sc, shared, x, n);
-
-        // Wait on route readback event (even if `run_shared_cuda` failed, so `ids_pin` is never
-        // left in-flight) and decode picked expert IDs into preallocated host scratch.
-        let mut host_ids = self.scratch.host_ids_i32.borrow_mut();
-        {
-            let mut ids_pin = self.scratch.ids_pinned.borrow_mut();
-            let wait_res = PinnedBuf::wait_all(&mut [&mut ids_pin], &self.scratch.read_event);
-            shared_res?;
-            wait_res?;
-            let mut ib = self.scratch.host_ids_bytes.borrow_mut();
-            // Restore len after prior `encode_*_into` calls that cleared `ib` (capacity stays >= pick_bytes).
-            ib.resize(pick_bytes, 0);
-            ids_pin.read(0, &mut ib[..pick_bytes])?;
-            for (dst, chunk) in host_ids[..total_picks]
-                .iter_mut()
-                .zip(ib[..pick_bytes].as_chunks::<4>().0)
-            {
-                *dst = i32::from_le_bytes(*chunk);
-            }
-        }
-
-        // Classify picks directly against `LayerBlockTable` into bank slots vs deduplicated
-        // absent experts via `RouteCoalescer` (zero per-layer `BTreeMap` heap churn).
+        let spec_decision = self.plan_spec_decode_decision(io, layer, bank, (d, join), n)?;
+        self.enqueue_and_wait_ids_with_spec(
+            io,
+            layer,
+            bank,
+            slot_row_dev,
+            names,
+            (d, join),
+            sc,
+            shared,
+            x,
+            n,
+            pick_bytes,
+            total_picks,
+            spec_decision,
+        )?;
         let mut coalescer = self.coalescer.borrow_mut();
         let host_backed = self.region.is_some() || self.gguf.has_host_backing();
-        let stats = coalescer.coalesce_from_table(
-            n,
-            d.used,
-            table,
-            &host_ids[..total_picks],
-            host_backed,
-        )?;
-        drop(host_ids);
+        let stats = {
+            let host_ids = self.scratch.host_ids_i32.borrow();
+            coalescer.coalesce_from_table(
+                n,
+                d.used,
+                table,
+                &host_ids[..total_picks],
+                host_backed,
+            )?
+        };
         if stats.unique_absent_experts > 0 {
             let mut tel = self.stage_telemetry.get();
             tel.record_coalesced_window(
@@ -6790,13 +7537,34 @@ impl CompactedExpertStore {
             );
             self.stage_telemetry.set(tel);
         }
-
         let bank_slots = bank.slots_of();
         let unique_resident = unique_resident_slots(&coalescer.slot_ids, bank_slots);
         let unique_experts = unique_resident + coalescer.cold_unique.len();
 
-        // Fast path: ZERO cold misses in this chunk/window -> 100% bit-exact bank launch!
+        // Fast path: zero cold misses in this chunk/window.
         if coalescer.cold_unique.is_empty() {
+            if spec_decision.is_some() {
+                drop(coalescer);
+                self.zero_fault_down_slots(io, layer, sc, d, total_picks, stats.fault_picks)?;
+                let shared_rows = sc.shared.range(0, n * d.hidden * 4)?;
+                return CudaDev::moe_combine(
+                    io,
+                    CombineDims {
+                        m: n,
+                        n: d.hidden,
+                        top_k: d.used,
+                        ld_down: d.hidden,
+                    },
+                    match gated {
+                        Some((_, zero)) => zero,
+                        None => shared_rows,
+                    },
+                    sc.down.range(0, n * d.used * d.hidden * 4)?,
+                    sc.weights.range(0, n * d.used * 4)?,
+                    gated.map(|(gate, _)| (gate, shared_rows)),
+                    out.range(0, n * d.hidden * 4)?,
+                );
+            }
             let mut slot_bytes = self.scratch.host_ids_bytes.borrow_mut();
             encode_i32s_into(&coalescer.slot_ids, &mut slot_bytes);
             drop(coalescer);
@@ -6820,10 +7588,6 @@ impl CompactedExpertStore {
             );
         }
 
-        // Grouped GPU-exact path (default `n >= GROUPED_FROM`, e.g., prefill or large batched
-        // windows, or adaptive/overridden via `FIFI_MOE_GROUPED_*`):
-        // single permutation `ids_dst` + `expert_bounds` covering `[bank | cold_batch_0 | ...]`,
-        // zero dummy columns, single `moe_combine` with unmodified `sc.weights` -> 100% bit-exact!
         let stage_cap = self.staging_cap_for_layer(layer);
         let decision = grouped_policy()?.decide(&MoeDispatchQuery {
             exact: io.exact,
@@ -6845,23 +7609,11 @@ impl CompactedExpertStore {
             },
             workspace_preallocated: true,
         });
-        tracing::trace!(
-            operation = "moe_grouped_compacted_dispatch",
-            resource = "moe_ffn",
-            mode = if decision.all_grouped() {
-                "grouped"
-            } else {
-                "loop"
-            },
-            reason = decision.reason.as_str(),
-            rows = n,
-            slots = bank_slots,
-            "resolved compacted MoE chunk dispatch"
-        );
-        let can_grouped = bank_slots >= d.used && decision.all_grouped();
-        if can_grouped {
+        // `spec_decision` already queued non-grouped resident work into `sc.down` via `out_slots`.
+        if spec_decision.is_none() && bank_slots >= d.used && decision.all_grouped() {
             return self.forward_compacted_grouped(
                 io,
+                routed_idx,
                 layer,
                 bank,
                 &mut coalescer,
@@ -6874,50 +7626,6 @@ impl CompactedExpertStore {
             );
         }
 
-        // Small-`n` path (`1 <= n < GROUPED_FROM` or `io.exact`, e.g. decode `n = 1` or batched
-        // window `n = 2..=8`):
-        // 1. Run resident bank projections ONLY into `sc.down` (no premature `moe_combine`).
-        //    Skip if every pick across all `n` tokens was a cold miss (or `bank_slots == 0`).
-        let has_any_hit = stats.resident_hits > 0;
-        let has_any_fault = stats.fault_picks > 0;
-        if (has_any_hit || has_any_fault) && bank_slots > 0 {
-            let mut hit_slot_bytes = self.scratch.host_ids_bytes.borrow_mut();
-            let mut hit_weight_bytes = self.scratch.host_weights_bytes.borrow_mut();
-            encode_masked_slots_into(
-                &coalescer.slot_ids,
-                &mut hit_slot_bytes,
-                &mut hit_weight_bytes,
-            );
-            self.scratch
-                .slot_ids
-                .write_at_enqueue(io.stream, 0, &hit_slot_bytes)?;
-            self.scratch
-                .weights
-                .write_at_enqueue(io.stream, 0, &hit_weight_bytes)?;
-            drop(hit_slot_bytes);
-            drop(hit_weight_bytes);
-            // Honor the resolved `CompactedStaged` decision: grouped-capable sides filter the
-            // zero-weight absent slots cleanly, while loop sides and `bank_slots < d.used` run
-            // per-slot matvec and cold staging overwrites every missed slot before `moe_combine`.
-            run_stacks_down_cuda_with_decision(
-                io,
-                [bank.gate(), bank.up(), bank.down()],
-                bank_slots,
-                (d, join),
-                sc,
-                &self.scratch.slot_ids,
-                Some(&self.scratch.weights),
-                x,
-                n,
-                decision,
-            )?;
-        }
-
-        // 2. Asynchronously stage cold experts in double-buffered batches of `stage_cap` on
-        //    `copy_stream` (overlapping batch 0 with resident bank compute and batch k+1 with
-        //    batch k compute), run exact GPU matvec on ONLY the missed picks of tokens that hit
-        //    each batch, and write each missed expert's down projection directly into its original
-        //    `(t, k)` slot of `sc.down`.
         let (hidden, inner, used) = (d.hidden, d.inner, d.used);
         let copy_guard = self.copy_stream.borrow();
         let copy_stream = copy_guard.as_ref().ok_or_else(|| EngError::Backend {
@@ -6927,12 +7635,11 @@ impl CompactedExpertStore {
         let mut stages = self.cold_stages.borrow_mut();
         let mut raw_opt = self.raw_pool.borrow_mut();
         let mut stage = StageBackend::select(&mut stages, raw_opt.as_mut(), layer.geometry.quant)?;
+        let mut host_cache_guard = self.pinned_host_cache.borrow_mut();
         let is_raw = stage.is_raw();
-        let x_stride = q8(hidden, 1);
         let stage_cap = stage.cap_for_layer(layer)?;
         let base_bank = stage.base_bank();
         let batches: Vec<&[u16]> = coalescer.cold_unique.chunks(stage_cap).collect();
-        let cold_idx_of_pick = &coalescer.cold_idx_of_pick;
         let record_reload = |staged: StagedBatch| {
             if is_raw {
                 let mut tel = self.stage_telemetry.get();
@@ -6949,27 +7656,65 @@ impl CompactedExpertStore {
                 ctrl.record_pcie_timing_sample(hb, hus);
             }
         };
-
         let shared_cost = self.shared_cost_arc();
         let async_stage = self.async_cold_staging;
         let xfer_stream = if async_stage { copy_stream } else { io.stream };
+        let run_resident = || -> Result<(), EngError> {
+            if spec_decision.is_some() {
+                self.zero_fault_down_slots(io, layer, sc, d, total_picks, stats.fault_picks)
+            } else {
+                self.run_resident_bank_staged(
+                    io,
+                    bank,
+                    (d, join),
+                    sc,
+                    x,
+                    n,
+                    &coalescer.slot_ids,
+                    stats.resident_hits > 0,
+                    stats.fault_picks,
+                    decision,
+                )
+            }
+        };
         let staged_res = (|| -> Result<(), EngError> {
-            if async_stage {
+            if self.compacted_overlap && async_stage {
                 let staged = stage.stage_into(
                     io.ctx,
                     xfer_stream,
                     base_bank,
+                    routed_idx,
                     layer,
                     batches[0],
                     &[0, 1, 2],
                     &self.gguf,
                     self.region.as_ref(),
                     shared_cost.as_ref(),
+                    host_cache_guard.as_mut(),
                     false,
                 )?;
                 record_reload(staged);
+                run_resident()?;
+            } else {
+                run_resident()?;
+                if async_stage {
+                    let staged = stage.stage_into(
+                        io.ctx,
+                        xfer_stream,
+                        base_bank,
+                        routed_idx,
+                        layer,
+                        batches[0],
+                        &[0, 1, 2],
+                        &self.gguf,
+                        self.region.as_ref(),
+                        shared_cost.as_ref(),
+                        host_cache_guard.as_mut(),
+                        false,
+                    )?;
+                    record_reload(staged);
+                }
             }
-
             for (batch_idx, batch) in batches.iter().enumerate() {
                 let cur = if async_stage {
                     (base_bank + batch_idx) & 1
@@ -6986,17 +7731,18 @@ impl CompactedExpertStore {
                         io.ctx,
                         xfer_stream,
                         0,
+                        routed_idx,
                         layer,
                         batch,
                         &[0, 1, 2],
                         &self.gguf,
                         self.region.as_ref(),
                         shared_cost.as_ref(),
+                        host_cache_guard.as_mut(),
                         true,
                     )?;
                     record_reload(staged);
                 }
-
                 let sb = stage.staged_bank(layer, cur)?;
                 let fused = !io.exact
                     && matches!(join, ffn::Join::Swiglu)
@@ -7005,155 +7751,36 @@ impl CompactedExpertStore {
                     && inner.is_multiple_of(32)
                     && fused_swiglu_serves_staged(sb.gate, sb.up);
                 for t in 0..n {
-                    let mut t_ids_bytes = self.scratch.cold_t_ids_bytes.borrow_mut();
-                    let mut t_orig_k = self.scratch.cold_t_orig_k.borrow_mut();
-                    t_ids_bytes.clear();
-                    t_orig_k.clear();
-                    for k in 0..used {
-                        let c = cold_idx_of_pick[t * used + k];
-                        if c >= 0 && (c as usize) >= b0 && (c as usize) < b1 {
-                            t_ids_bytes
-                                .extend_from_slice(&((c as usize - b0) as i32).to_le_bytes());
-                            t_orig_k.push(k);
-                        }
-                    }
-                    if t_orig_k.is_empty() {
-                        continue;
-                    }
-                    let c_used = t_orig_k.len();
-                    self.scratch
-                        .cold_ids
-                        .write_at_enqueue(io.stream, 0, &t_ids_bytes)?;
-                    drop(t_ids_bytes);
-                    let c_ids_range = self.scratch.cold_ids.range(0, c_used * 4)?;
-                    let c_act_bytes = c_used * inner * 4;
-                    if fused {
-                        matvec_staged_swiglu(
-                            io,
-                            sb.gate,
-                            sb.up,
-                            x.q8.range(t * x_stride, x_stride)?,
-                            c_ids_range,
-                            self.scratch.cold_act.range(0, c_act_bytes)?,
-                            ExpertStep {
-                                x_per_slot: false,
-                                y_slot_stride: inner,
-                                rows: inner,
-                                k: hidden,
-                                n_expert: stage_cap,
-                                n_used: c_used,
-                            },
-                        )?;
-                        CudaDev::quantize_rows(
-                            io,
-                            self.scratch.cold_act.range(0, c_act_bytes)?,
-                            self.scratch.cold_act_q8.range(0, q8(inner, c_used))?,
-                            inner,
-                            c_used,
-                        )?;
-                    } else {
-                        let stride = 2 * inner;
-                        let gu_span = ((c_used - 1) * stride + inner) * 4;
-                        let row = if io.exact {
-                            ExpertInput::F32(x_f32.range(t * hidden * 4, hidden * 4)?)
-                        } else {
-                            ExpertInput::Q8(x.q8.range(t * x_stride, x_stride)?)
-                        };
-                        for (w, offset) in [(sb.gate, 0), (sb.up, inner * 4)] {
-                            matvec_staged(
-                                io,
-                                w,
-                                row,
-                                c_ids_range,
-                                sc.gate_up.range(offset, gu_span)?,
-                                ExpertStep {
-                                    x_per_slot: false,
-                                    y_slot_stride: stride,
-                                    rows: inner,
-                                    k: hidden,
-                                    n_expert: stage_cap,
-                                    n_used: c_used,
-                                },
-                            )?;
-                        }
-                        let gu = sc.gate_up.range(0, c_used * stride * 4)?;
-                        let join_sc = ffn::Scratch {
-                            gate: Out {
-                                dst: gu,
-                                ld: stride,
-                                col_off: 0,
-                            },
-                            up: Out {
-                                dst: gu,
-                                ld: stride,
-                                col_off: inner,
-                            },
-                            act: Rows::both(&self.scratch.cold_act_q8, &self.scratch.cold_act),
-                        };
-                        ffn::joined(io, join, (c_used, inner), join_sc, !io.exact)?;
-                    }
-                    let down_in = if io.exact {
-                        ExpertInput::F32(self.scratch.cold_act.range(0, c_act_bytes)?)
-                    } else {
-                        ExpertInput::Q8(self.scratch.cold_act_q8.range(0, q8(inner, c_used))?)
-                    };
-                    if c_used == 1 {
-                        let dst_off = (t * used + t_orig_k[0]) * hidden * 4;
-                        matvec_staged(
-                            io,
-                            sb.down,
-                            down_in,
-                            c_ids_range,
-                            sc.down.range(dst_off, hidden * 4)?,
-                            ExpertStep {
-                                x_per_slot: true,
-                                y_slot_stride: hidden,
-                                rows: hidden,
-                                k: inner,
-                                n_expert: stage_cap,
-                                n_used: 1,
-                            },
-                        )?;
-                    } else {
-                        matvec_staged(
-                            io,
-                            sb.down,
-                            down_in,
-                            c_ids_range,
-                            self.scratch.cold_down.range(0, c_used * hidden * 4)?,
-                            ExpertStep {
-                                x_per_slot: true,
-                                y_slot_stride: hidden,
-                                rows: hidden,
-                                k: inner,
-                                n_expert: stage_cap,
-                                n_used: c_used,
-                            },
-                        )?;
-                        for (j, &orig_k) in t_orig_k.iter().enumerate() {
-                            let dst_off = (t * used + orig_k) * hidden * 4;
-                            io.ctx.copy_device(
-                                io.stream,
-                                self.scratch.cold_down.range(j * hidden * 4, hidden * 4)?,
-                                sc.down.range(dst_off, hidden * 4)?,
-                            )?;
-                        }
-                    }
+                    self.run_cold_batch_token(
+                        io,
+                        sb,
+                        (d, join),
+                        sc,
+                        x,
+                        x_f32,
+                        t,
+                        stage_cap,
+                        b0,
+                        b1,
+                        &coalescer.cold_idx_of_pick,
+                        fused,
+                    )?;
                 }
                 if async_stage {
                     stage.mark_consumed(io.stream, cur)?;
-
                     if batch_idx + 1 < batches.len() {
                         let staged = stage.stage_into(
                             io.ctx,
                             xfer_stream,
                             next,
+                            routed_idx,
                             layer,
                             batches[batch_idx + 1],
                             &[0, 1, 2],
                             &self.gguf,
                             self.region.as_ref(),
                             shared_cost.as_ref(),
+                            host_cache_guard.as_mut(),
                             false,
                         )?;
                         record_reload(staged);
@@ -7165,13 +7792,27 @@ impl CompactedExpertStore {
             }
             Ok(())
         })();
+        let new_host_expert_bytes = host_cache_guard
+            .as_ref()
+            .map_or(0, PinnedHostExpertCache::pinned_bytes);
         if let Err(err) = staged_res {
             stage.abort_and_drain(xfer_stream, io.stream);
+            if let Some(hc) = host_cache_guard.as_mut() {
+                let _ = hc.complete_all(xfer_stream);
+            }
+            drop(raw_opt);
+            drop(stages);
+            drop(host_cache_guard);
+            drop(copy_guard);
+            self.sync_pinned_host_expert_bytes_to(new_host_expert_bytes);
             return Err(err);
         }
+        drop(raw_opt);
+        drop(stages);
+        drop(host_cache_guard);
+        drop(copy_guard);
+        self.sync_pinned_host_expert_bytes_to(new_host_expert_bytes);
 
-        // 3. Single `moe_combine` over `sc.down` with unmodified `sc.weights` and `shared` in
-        //    exact original pick order `0..used` -> 0-ULP bit-exact with `LayerResidency::Full`!
         let shared_rows = sc.shared.range(0, n * hidden * 4)?;
         CudaDev::moe_combine(
             io,
@@ -7201,6 +7842,7 @@ impl CompactedExpertStore {
     fn forward_compacted_grouped(
         &self,
         io: &StepIo<'_>,
+        routed_idx: usize,
         layer: &LayerEntry,
         bank: &ExpertBank,
         coalescer: &mut RouteCoalescer,
@@ -7225,6 +7867,7 @@ impl CompactedExpertStore {
         let mut stages = self.cold_stages.borrow_mut();
         let mut raw_opt = self.raw_pool.borrow_mut();
         let mut stage = StageBackend::select(&mut stages, raw_opt.as_mut(), layer.geometry.quant)?;
+        let mut host_cache_guard = self.pinned_host_cache.borrow_mut();
         let is_raw = stage.is_raw();
         let stage_cap = stage.cap_for_layer(layer)?;
         let base_bank = stage.base_bank();
@@ -7374,12 +8017,14 @@ impl CompactedExpertStore {
                     io.ctx,
                     xfer_stream,
                     base_bank,
+                    routed_idx,
                     layer,
                     batches[0],
                     phase1_stacks,
                     &self.gguf,
                     self.region.as_ref(),
                     shared_cost.as_ref(),
+                    host_cache_guard.as_mut(),
                     false,
                 )?;
                 record_reload(staged);
@@ -7401,12 +8046,14 @@ impl CompactedExpertStore {
                         io.ctx,
                         xfer_stream,
                         0,
+                        routed_idx,
                         layer,
                         batch,
                         phase1_stacks,
                         &self.gguf,
                         self.region.as_ref(),
                         shared_cost.as_ref(),
+                        host_cache_guard.as_mut(),
                         true,
                     )?;
                     record_reload(staged);
@@ -7427,12 +8074,14 @@ impl CompactedExpertStore {
                             io.ctx,
                             xfer_stream,
                             next,
+                            routed_idx,
                             layer,
                             batches[batch_idx + 1],
                             phase1_stacks,
                             &self.gguf,
                             self.region.as_ref(),
                             shared_cost.as_ref(),
+                            host_cache_guard.as_mut(),
                             false,
                         )?;
                         record_reload(staged);
@@ -7521,12 +8170,14 @@ impl CompactedExpertStore {
                         io.ctx,
                         xfer_stream,
                         p2_base,
+                        routed_idx,
                         layer,
                         batches[0],
                         &[2],
                         &self.gguf,
                         self.region.as_ref(),
                         shared_cost.as_ref(),
+                        host_cache_guard.as_mut(),
                         false,
                     )?;
                     record_reload(staged);
@@ -7547,12 +8198,14 @@ impl CompactedExpertStore {
                             io.ctx,
                             xfer_stream,
                             0,
+                            routed_idx,
                             layer,
                             batch,
                             &[2],
                             &self.gguf,
                             self.region.as_ref(),
                             shared_cost.as_ref(),
+                            host_cache_guard.as_mut(),
                             true,
                         )?;
                         record_reload(staged);
@@ -7574,12 +8227,14 @@ impl CompactedExpertStore {
                                 io.ctx,
                                 xfer_stream,
                                 next,
+                                routed_idx,
                                 layer,
                                 batches[batch_idx + 1],
                                 &[2],
                                 &self.gguf,
                                 self.region.as_ref(),
                                 shared_cost.as_ref(),
+                                host_cache_guard.as_mut(),
                                 false,
                             )?;
                             record_reload(staged);
@@ -7592,10 +8247,26 @@ impl CompactedExpertStore {
             }
             Ok(())
         })();
+        let new_host_expert_bytes = host_cache_guard
+            .as_ref()
+            .map_or(0, PinnedHostExpertCache::pinned_bytes);
         if let Err(err) = grouped_res {
             stage.abort_and_drain(xfer_stream, io.stream);
+            if let Some(hc) = host_cache_guard.as_mut() {
+                let _ = hc.complete_all(xfer_stream);
+            }
+            drop(raw_opt);
+            drop(stages);
+            drop(host_cache_guard);
+            drop(copy_guard);
+            self.sync_pinned_host_expert_bytes_to(new_host_expert_bytes);
             return Err(err);
         }
+        drop(raw_opt);
+        drop(stages);
+        drop(host_cache_guard);
+        drop(copy_guard);
+        self.sync_pinned_host_expert_bytes_to(new_host_expert_bytes);
 
         // Single combine with unmodified router weights -> bit-exact with full resident!
         let shared_rows = sc.shared.range(0, n * hidden * 4)?;
@@ -7826,6 +8497,8 @@ mod tests {
                 MoeEvictConfig::default(),
                 CompactedStoreOptions {
                     raw_stage_pool: false,
+                    compacted_overlap: false,
+                    pinned_host_cache: false,
                     vmm: VmmSwitchConfig::explicit_disabled(),
                     vmm_ledger: None,
                 },
@@ -12926,6 +13599,8 @@ mod tests {
             cfg,
             CompactedStoreOptions {
                 raw_stage_pool: false,
+                compacted_overlap: false,
+                pinned_host_cache: false,
                 vmm: VmmSwitchConfig::explicit_disabled(),
                 vmm_ledger: None,
             },
@@ -12946,6 +13621,8 @@ mod tests {
             cfg,
             CompactedStoreOptions {
                 raw_stage_pool: false,
+                compacted_overlap: false,
+                pinned_host_cache: false,
                 vmm: VmmSwitchConfig::explicit_enabled(),
                 vmm_ledger: Some(Arc::clone(&ledger)),
             },
@@ -13673,6 +14350,8 @@ mod tests {
             cfg,
             CompactedStoreOptions {
                 raw_stage_pool: false,
+                compacted_overlap: false,
+                pinned_host_cache: false,
                 vmm: VmmSwitchConfig::explicit_enabled(),
                 vmm_ledger: Some(Arc::clone(&ledger)),
             },
@@ -14730,12 +15409,14 @@ mod tests {
                     &ctx,
                     &copy_stream,
                     0,
+                    0,
                     &store.layers[0],
                     &[0, 1],
                     &[0, 1, 2],
                     &store.gguf,
                     store.region.as_ref(),
                     Some(&shared),
+                    None,
                     false,
                 )
                 .expect("async cold stage_into");
@@ -14765,12 +15446,14 @@ mod tests {
                     &ctx,
                     &copy_stream,
                     1,
+                    0,
                     &store.layers[0],
                     &[2, 3],
                     &[0, 1, 2],
                     &store.gguf,
                     store.region.as_ref(),
                     Some(&shared),
+                    None,
                     false,
                 )
                 .expect("second async cold stage_into");
@@ -14794,12 +15477,14 @@ mod tests {
                     &ctx,
                     &copy_stream,
                     0,
+                    0,
                     &store.layers[0],
                     &[0, 1],
                     &[0, 1, 2],
                     &store.gguf,
                     store.region.as_ref(),
                     Some(&shared),
+                    None,
                     false,
                 )
                 .expect("async raw stage_into");
@@ -14829,12 +15514,14 @@ mod tests {
                     &ctx,
                     &copy_stream,
                     1,
+                    0,
                     &store.layers[0],
                     &[2, 3],
                     &[0, 1, 2],
                     &store.gguf,
                     store.region.as_ref(),
                     Some(&shared),
+                    None,
                     false,
                 )
                 .expect("second async raw stage_into");
@@ -14851,6 +15538,527 @@ mod tests {
         let final_snap = shared.snapshot_telemetry();
         assert_eq!(final_snap.in_flight_pcie_h2d, 0);
         assert_eq!(final_snap.in_flight_nvme_read, 0);
+        let _ = std::fs::remove_file(&tmp);
+        crate::kernels::cuda::record_device_test_passed(test_name);
+    }
+
+    #[test]
+    fn compacted_overlap_switch_defaults_off_and_honors_tri_state_rollback() {
+        use std::ffi::OsStr;
+        assert!(!crate::env_switch::eval_scoped_switch(
+            ENV_COMPACTED_OVERLAP,
+            None,
+            false
+        ));
+        for on in ["1", "true", "ON", " True "] {
+            assert!(crate::env_switch::eval_scoped_switch(
+                ENV_COMPACTED_OVERLAP,
+                Some(OsStr::new(on)),
+                false
+            ));
+        }
+        for off in ["0", "false", "off", "no", "maybe", ""] {
+            assert!(!crate::env_switch::eval_scoped_switch(
+                ENV_COMPACTED_OVERLAP,
+                Some(OsStr::new(off)),
+                false
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
+    fn compacted_overlap_and_pinned_host_cache_preserve_parity_ledger_and_fallback() {
+        use crate::family::project::cuda::BorrowedLoader;
+        use crate::family::step::scratch::{Alloc, OnDevice};
+        use std::rc::Rc;
+
+        let test_name =
+            "compacted_overlap_and_pinned_host_cache_preserve_parity_ledger_and_fallback";
+        if !device_present(test_name) {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "fifi_b_compacted_overlap_test_{}.gguf",
+            std::process::id()
+        ));
+        let (n_layers, n_experts, hidden, inter, top_k) =
+            (1usize, 32usize, 512usize, 512usize, 4usize);
+        let mut seed = 0x5BE4_0001u64;
+        let mut entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        let g = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let u = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let d = random_q4k_weight(n_experts * hidden, inter, &mut seed);
+        entries.push((
+            "blk.0.ffn_gate_exps.weight".into(),
+            vec![hidden as u64, inter as u64, n_experts as u64],
+            12,
+            g,
+        ));
+        entries.push((
+            "blk.0.ffn_up_exps.weight".into(),
+            vec![hidden as u64, inter as u64, n_experts as u64],
+            12,
+            u,
+        ));
+        entries.push((
+            "blk.0.ffn_down_exps.weight".into(),
+            vec![inter as u64, hidden as u64, n_experts as u64],
+            12,
+            d,
+        ));
+        // Bias router strongly toward 2 hot experts (0, 1) and 2 cold experts (24, 25) so every
+        // forward pass exercises resident hits AND `c_used = 2` cold misses (`b_out_slots`).
+        let mut router_f32 = vec![0.0f32; n_experts * hidden];
+        for (e, bias) in [(0usize, 3.0f32), (1, 2.5), (24, 2.8), (25, 2.2)] {
+            for j in 0..hidden {
+                router_f32[e * hidden + j] = bias / (hidden as f32).sqrt();
+            }
+        }
+        entries.push((
+            "blk.0.ffn_gate_inp.weight".into(),
+            vec![hidden as u64, n_experts as u64],
+            0,
+            encode_f32s(&router_f32),
+        ));
+        let sg = random_q4k_weight(inter, hidden, &mut seed);
+        let su = random_q4k_weight(inter, hidden, &mut seed);
+        let sd = random_q4k_weight(hidden, inter, &mut seed);
+        entries.push((
+            "blk.0.ffn_gate_shexp.weight".into(),
+            vec![hidden as u64, inter as u64],
+            12,
+            sg,
+        ));
+        entries.push((
+            "blk.0.ffn_up_shexp.weight".into(),
+            vec![hidden as u64, inter as u64],
+            12,
+            su,
+        ));
+        entries.push((
+            "blk.0.ffn_down_shexp.weight".into(),
+            vec![inter as u64, hidden as u64],
+            12,
+            sd,
+        ));
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut cursor = 0u64;
+        for (_, _, _, payload) in &entries {
+            offsets.push(cursor);
+            cursor = (cursor + payload.len() as u64).div_ceil(32) * 32;
+        }
+        let mut raw_gguf = Vec::new();
+        raw_gguf.extend_from_slice(b"GGUF");
+        raw_gguf.extend_from_slice(&3u32.to_le_bytes());
+        raw_gguf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        raw_gguf.extend_from_slice(&0u64.to_le_bytes());
+        for ((name, dm, ty, _), &off) in entries.iter().zip(&offsets) {
+            raw_gguf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            raw_gguf.extend_from_slice(name.as_bytes());
+            raw_gguf.extend_from_slice(&(dm.len() as u32).to_le_bytes());
+            for &dim in dm {
+                raw_gguf.extend_from_slice(&dim.to_le_bytes());
+            }
+            raw_gguf.extend_from_slice(&ty.to_le_bytes());
+            raw_gguf.extend_from_slice(&off.to_le_bytes());
+        }
+        while raw_gguf.len() % 32 != 0 {
+            raw_gguf.push(0);
+        }
+        let data_start = raw_gguf.len();
+        for ((_, _, _, payload), &off) in entries.iter().zip(&offsets) {
+            let at = data_start + off as usize;
+            if raw_gguf.len() < at + payload.len() {
+                raw_gguf.resize(at + payload.len(), 0);
+            }
+            raw_gguf[at..at + payload.len()].copy_from_slice(payload);
+        }
+        std::fs::write(&tmp, raw_gguf).expect("write parity gguf");
+
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let stream = ctx.stream().expect("stream");
+        let non_routed_names = vec![
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            "blk.0.ffn_gate_shexp.weight".to_string(),
+            "blk.0.ffn_up_shexp.weight".to_string(),
+            "blk.0.ffn_down_shexp.weight".to_string(),
+        ];
+        let dense_names = vec![
+            "blk.0.ffn_gate_shexp.weight".to_string(),
+            "blk.0.ffn_up_shexp.weight".to_string(),
+            "blk.0.ffn_down_shexp.weight".to_string(),
+        ];
+        let weights =
+            BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &dense_names, &[])
+                .expect("load non-routed");
+        let dims = moe::Dims {
+            hidden,
+            inner: inter,
+            experts: n_experts,
+            used: top_k,
+            gated_shared: false,
+        };
+        let max_rows = 12usize;
+        let alloc = OnDevice(&ctx);
+        let sc = moe::Scratch::new(&alloc, dims, max_rows).expect("moe scratch");
+        let product_q8 = alloc
+            .zeroed(product_q8_bytes(hidden.max(inter), max_rows * top_k).expect("pq8"))
+            .expect("product_q8");
+        let fixup = alloc
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes"))
+            .expect("fixup");
+        let shared_gu = alloc.floats(max_rows * 2 * inter).expect("shared_gu");
+        let shared_act = alloc.floats(max_rows * inter).expect("shared_act");
+        let shared_act_q8 = alloc.zeroed(q8(inter, max_rows)).expect("shared_act_q8");
+        let io = StepIo {
+            family: "compacted_overlap_test",
+            ctx: ctx.as_ref(),
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+        let make_names = || Names {
+            router: "blk.0.ffn_gate_inp.weight".into(),
+            rule: moe::Router::SoftmaxOnly,
+            stacks: [
+                "blk.0.ffn_gate_exps.weight".into(),
+                "blk.0.ffn_up_exps.weight".into(),
+                "blk.0.ffn_down_exps.weight".into(),
+            ],
+            shared: [
+                "blk.0.ffn_gate_shexp.weight".into(),
+                "blk.0.ffn_up_shexp.weight".into(),
+                "blk.0.ffn_down_shexp.weight".into(),
+            ],
+        };
+        let names = make_names();
+        let model_layers = vec![Layer {
+            norms: [None, None],
+            site: crate::family::step::recipe::Site::Plain,
+            mixer: crate::family::step::recipe::Mixer::Attend {
+                scoring: crate::family::step::attend::Scoring::Rotary {
+                    norms: true,
+                    stem: "blk.0".into(),
+                    gate: None,
+                    sinks: None,
+                },
+                slot: 0,
+            },
+            forward: Forward::Routed(make_names()),
+        }];
+        let evict_cfg = MoeEvictConfig {
+            enabled: true,
+            use_mailbox: false,
+            decode_reload_budget_us_per_token: 2000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
+            max_evict_pct: 50,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 0,
+            min_resident_dwell_epochs: 0,
+            staging_reserve_bytes: 2 << 20,
+            ..MoeEvictConfig::default()
+        };
+
+        for (join_tag, join) in [
+            ("swiglu", ffn::Join::Swiglu),
+            (
+                "situ",
+                ffn::Join::Situ {
+                    beta: 4.0,
+                    linear_beta: 25.0,
+                },
+            ),
+        ] {
+            for raw_stage_pool in [false, true] {
+                let mut baseline = CompactedExpertStore::from_gguf_with_options(
+                    &ctx,
+                    Arc::clone(&gguf),
+                    Some(&tmp),
+                    &model_layers,
+                    dims,
+                    join,
+                    max_rows,
+                    10_880,
+                    evict_cfg,
+                    CompactedStoreOptions {
+                        raw_stage_pool,
+                        compacted_overlap: false,
+                        pinned_host_cache: false,
+                        vmm: VmmSwitchConfig::explicit_disabled(),
+                        vmm_ledger: None,
+                    },
+                )
+                .expect("baseline store");
+                let mut overlap_store = CompactedExpertStore::from_gguf_with_options(
+                    &ctx,
+                    Arc::clone(&gguf),
+                    Some(&tmp),
+                    &model_layers,
+                    dims,
+                    join,
+                    max_rows,
+                    10_880,
+                    evict_cfg,
+                    CompactedStoreOptions {
+                        raw_stage_pool,
+                        compacted_overlap: true,
+                        pinned_host_cache: true,
+                        vmm: VmmSwitchConfig::explicit_disabled(),
+                        vmm_ledger: None,
+                    },
+                )
+                .expect("overlap store");
+                let ledger = Arc::new(ResourceLedger::discrete(24 << 30, 64 << 30));
+                overlap_store.bind_resource_ledger(&ledger, true);
+                let host_dom = ledger.canonical_host_domain();
+
+                let geom = MoeHeatGeometry::with_default_granule(
+                    n_layers,
+                    n_experts,
+                    top_k,
+                    baseline.layers[0].expert_bytes(),
+                    10_880,
+                );
+                let mut heat = MoeHeatEpochTracker::new(
+                    geom,
+                    MoeHeatConfig {
+                        mode: MoeHeatMode::Gpu,
+                        staging_reserve_bytes: 0,
+                        ..MoeHeatConfig::default()
+                    },
+                )
+                .expect("heat");
+                let mut dec = vec![0u32; n_layers * n_experts];
+                dec[..16].fill(200);
+                heat.ingest_epoch_deltas(&dec, &[0u32; 32]);
+                let p_evict = baseline.plan(
+                    &heat,
+                    MemoryPressureDemand {
+                        deficit_bytes: 4 << 20,
+                        ..Default::default()
+                    },
+                );
+                assert!(!p_evict.to_evict.is_empty());
+                let (mig0, e0) = baseline
+                    .apply_plan(&ctx, &stream, &heat, &p_evict)
+                    .expect("baseline compact");
+                assert!(e0.is_none() && mig0.evicted_delta >= 8 && baseline.any_compacted());
+                let p_evict_2 = overlap_store.plan(
+                    &heat,
+                    MemoryPressureDemand {
+                        deficit_bytes: 4 << 20,
+                        ..Default::default()
+                    },
+                );
+                let (mig1, e1) = overlap_store
+                    .apply_plan(&ctx, &stream, &heat, &p_evict_2)
+                    .expect("overlap compact");
+                assert!(e1.is_none() && mig1.evicted_delta >= 8 && overlap_store.any_compacted());
+                assert_eq!(overlap_store.pinned_host_expert_bytes(), 0);
+
+                let run = |store: &CompactedExpertStore, n: usize, seed_in: u64, exact: bool| {
+                    let mut x_host = vec![0.0f32; n * hidden];
+                    for (i, slot) in x_host.iter_mut().enumerate().take(n * hidden) {
+                        *slot = 0.05 + 0.002 * ((i as u64 * 17 + seed_in) % 29) as f32;
+                    }
+                    let x_f32_buf = ctx.upload(&encode_f32s(&x_host)).expect("upload x");
+                    let x_q8_buf = alloc.zeroed(q8(hidden, n)).expect("q8 buf");
+                    CudaDev::quantize_q8_1_rows(
+                        &io,
+                        x_f32_buf.range(0, n * hidden * 4).expect("xf32"),
+                        &x_q8_buf,
+                        hidden,
+                        n,
+                    )
+                    .expect("quantize x");
+                    let out_buf = alloc.floats(n * hidden).expect("out buf");
+                    let shared_sc = ffn::Scratch {
+                        gate: Out {
+                            dst: shared_gu.range(0, n * 2 * inter * 4).expect("s_gu_g"),
+                            ld: 2 * inter,
+                            col_off: 0,
+                        },
+                        up: Out {
+                            dst: shared_gu.range(0, n * 2 * inter * 4).expect("s_gu_u"),
+                            ld: 2 * inter,
+                            col_off: inter,
+                        },
+                        act: Rows::both(&shared_act_q8, &shared_act),
+                    };
+                    let step_io = StepIo { exact, ..io };
+                    store
+                        .forward_routed(
+                            &step_io,
+                            0,
+                            &names,
+                            (dims, join),
+                            &sc,
+                            Some(shared_sc),
+                            Rows::both(&x_q8_buf, &x_f32_buf),
+                            n,
+                            &out_buf,
+                            false,
+                        )
+                        .expect("forward_routed");
+                    stream.synchronize().expect("sync forward");
+                    let mut raw_out = vec![0u8; n * hidden * 4];
+                    out_buf.read_at(&stream, 0, &mut raw_out).expect("read out");
+                    raw_out
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect::<Vec<f32>>()
+                };
+
+                for (n, seed_in, exact) in [
+                    (1usize, 101u64, false),
+                    (1, 202, false),
+                    (3, 303, false),
+                    (10, 404, false),
+                    (1, 505, true),
+                ] {
+                    let ref_y = run(&baseline, n, seed_in, exact);
+                    let opt_y = run(&overlap_store, n, seed_in, exact);
+                    crate::test_parity::assert_bits_eq_finite(
+                        &format!(
+                            "overlap+host_cache join={join_tag} raw={raw_stage_pool} n={n} exact={exact}"
+                        ),
+                        &opt_y,
+                        &ref_y,
+                    );
+                }
+
+                // Repeat n=3 pass must record live cache hits and matching ResourceLedger bytes.
+                let host_exp = overlap_store.pinned_host_expert_bytes();
+                assert!(
+                    host_exp > 0,
+                    "PinnedHostExpertCache must lazily populate host slabs on cold misses"
+                );
+                assert_eq!(
+                    ledger
+                        .snapshot()
+                        .category(host_dom, ResourceCategory::ExpertWeights)
+                        .pinned_bytes,
+                    host_exp
+                );
+                let rep_ref = run(&baseline, 3, 303, false);
+                let rep_opt = run(&overlap_store, 3, 303, false);
+                crate::test_parity::assert_bits_eq_finite(
+                    "repeat pass with host cache hits must match baseline 0-ULP",
+                    &rep_opt,
+                    &rep_ref,
+                );
+                let (hits, misses, alloc_b) = overlap_store
+                    .pinned_host_cache
+                    .borrow()
+                    .as_ref()
+                    .expect("host cache")
+                    .stats();
+                assert!(hits >= 2 && misses >= 2 && alloc_b == host_exp);
+
+                // Tight budget forces fallback to RingSlot and drops host_pinned_expert_bytes to 0.
+                let rec_bytes: Vec<usize> = overlap_store
+                    .layers
+                    .iter()
+                    .map(|l| l.expert_bytes() as usize)
+                    .collect();
+                *overlap_store.pinned_host_cache.borrow_mut() =
+                    Some(PinnedHostExpertCache::new(&rec_bytes, n_experts, 1));
+                let tightened_ref = run(&baseline, 3, 606, false);
+                let tightened_opt = run(&overlap_store, 3, 606, false);
+                crate::test_parity::assert_bits_eq_finite(
+                    "tight host_cache fallback must match baseline 0-ULP",
+                    &tightened_opt,
+                    &tightened_ref,
+                );
+                assert_eq!(overlap_store.pinned_host_expert_bytes(), 0);
+                assert_eq!(
+                    ledger
+                        .snapshot()
+                        .category(host_dom, ResourceCategory::ExpertWeights)
+                        .pinned_bytes,
+                    0
+                );
+                if !raw_stage_pool
+                    && join_tag == "swiglu"
+                    && let LayerResidency::Compacted { bank, .. } =
+                        &overlap_store.layers[0].residency
+                {
+                    let bank_slots = bank.slots_of();
+                    let x_guard_f32 = alloc.floats(hidden).expect("guard f32");
+                    let x_guard_q8 = alloc.zeroed(q8(hidden, 1)).expect("guard q8");
+                    let guard_step = StepIo { exact: false, ..io };
+                    let mixed_err =
+                        crate::family::step::moe::run_stacks_down_cuda_with_decision_out_slots(
+                            &guard_step,
+                            [bank.gate(), bank.up(), bank.down()],
+                            bank_slots,
+                            (dims, join),
+                            &sc,
+                            &overlap_store.scratch.slot_ids,
+                            None,
+                            Rows::both(&x_guard_q8, &x_guard_f32),
+                            1,
+                            crate::family::step::moe::MoeDispatchDecision {
+                                gate_up: true,
+                                down: false,
+                                reason:
+                                    crate::family::step::moe::MoeDispatchReason::AdaptiveCostModel,
+                                effective_unique_experts: 0.0,
+                                cost_loop_us: 0.0,
+                                cost_grouped_us: 0.0,
+                                gate_up_pad_efficiency: 1.0,
+                                down_pad_efficiency: 1.0,
+                                uses_fused_swiglu_in_loop: false,
+                            },
+                            Some((&overlap_store.scratch.out_slots, top_k)),
+                        );
+                    assert!(
+                        matches!(mixed_err, Err(EngError::BadRequest(_))),
+                        "out_slots must fail closed on mixed grouped dispatch: {mixed_err:?}"
+                    );
+                    let total_err =
+                        crate::family::step::moe::run_stacks_down_cuda_with_decision_out_slots(
+                            &guard_step,
+                            [bank.gate(), bank.up(), bank.down()],
+                            bank_slots,
+                            (dims, join),
+                            &sc,
+                            &overlap_store.scratch.slot_ids,
+                            None,
+                            Rows::both(&x_guard_q8, &x_guard_f32),
+                            1,
+                            crate::family::step::moe::MoeDispatchDecision {
+                                gate_up: false,
+                                down: false,
+                                reason: crate::family::step::moe::MoeDispatchReason::ForcedLoop,
+                                effective_unique_experts: 0.0,
+                                cost_loop_us: 0.0,
+                                cost_grouped_us: 0.0,
+                                gate_up_pad_efficiency: 1.0,
+                                down_pad_efficiency: 1.0,
+                                uses_fused_swiglu_in_loop: true,
+                            },
+                            Some((&overlap_store.scratch.out_slots, top_k + 1)),
+                        );
+                    assert!(
+                        matches!(total_err, Err(EngError::BadRequest(_))),
+                        "out_slots must fail closed when total != used: {total_err:?}"
+                    );
+                }
+                drop(overlap_store);
+            }
+        }
         let _ = std::fs::remove_file(&tmp);
         crate::kernels::cuda::record_device_test_passed(test_name);
     }

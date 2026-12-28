@@ -2194,6 +2194,36 @@ pub(super) fn run_stacks_down_cuda_with_decision(
     n: usize,
     decision: MoeDispatchDecision,
 ) -> Result<(), EngError> {
+    run_stacks_down_cuda_with_decision_out_slots(
+        io,
+        stacks,
+        n_expert,
+        (d, join),
+        sc,
+        ids_buf,
+        weights_buf,
+        x,
+        n,
+        decision,
+        None,
+    )
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_stacks_down_cuda_with_decision_out_slots(
+    io: &StepIo<'_>,
+    stacks: [&crate::kernels::cuda::NativeWeight; 3],
+    n_expert: usize,
+    (d, join): (Dims, ffn::Join),
+    sc: &Scratch,
+    ids_buf: &crate::kernels::cuda::DeviceBuffer,
+    weights_buf: Option<&crate::kernels::cuda::DeviceBuffer>,
+    x: Rows<'_>,
+    n: usize,
+    decision: MoeDispatchDecision,
+    out_slots: Option<(&crate::kernels::cuda::DeviceBuffer, usize)>,
+) -> Result<(), EngError> {
     run_stacks_down_cuda_with_decision_mode(
         io,
         stacks,
@@ -2206,7 +2236,45 @@ pub(super) fn run_stacks_down_cuda_with_decision(
         n,
         decision,
         true,
+        out_slots,
     )
+}
+
+#[cfg(feature = "native-cuda")]
+fn validate_out_slots(
+    io: &StepIo<'_>,
+    used: usize,
+    gate_up: bool,
+    down_grouped: bool,
+    decision: MoeDispatchDecision,
+    out_slots: Option<(&crate::kernels::cuda::DeviceBuffer, usize)>,
+) -> Result<(), EngError> {
+    if let Some((_, total)) = out_slots {
+        if total != used {
+            return Err(EngError::BadRequest(format!(
+                "{}: out_slots total {total} != used {used}",
+                io.family
+            )));
+        }
+        if gate_up || down_grouped || (!io.exact && (decision.gate_up || decision.down)) {
+            return Err(EngError::BadRequest(format!(
+                "{}: out_slots is unsupported when grouped MoE dispatch is selected",
+                io.family
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+fn slot_scatter_range<'a>(
+    out_slots: Option<(&'a crate::kernels::cuda::DeviceBuffer, usize)>,
+    t: usize,
+    used: usize,
+) -> Result<Option<DeviceRange<'a>>, EngError> {
+    out_slots
+        .map(|(buf, _)| buf.range(t * used * 4, used * 4))
+        .transpose()
 }
 
 #[cfg(feature = "native-cuda")]
@@ -2217,6 +2285,7 @@ struct StackRun<'a> {
     sc: &'a Scratch,
     ids_buf: &'a crate::kernels::cuda::DeviceBuffer,
     n: usize,
+    out_slots: Option<(&'a crate::kernels::cuda::DeviceBuffer, usize)>,
 }
 
 #[cfg(feature = "native-cuda")]
@@ -2233,11 +2302,12 @@ fn run_stacks_fused_swiglu(
     let (n, n_expert, sc, ids_buf) = (run.n, run.n_expert, run.sc, run.ids_buf);
     let act_row = used * inner * 4;
     let x_stride = q8(hidden, 1);
+    let y_slots_total = run.out_slots.map_or(0, |(_, total)| total);
     for t in 0..n {
         let slot_ids = ids_buf.range(t * used * 4, used * 4)?;
         let x_row = x_q8.range(t * x_stride, x_stride)?;
         let act_out = sc.act.range(t * act_row, act_row)?;
-        CudaDev::matvec_expert_swiglu(
+        CudaDev::matvec_expert_swiglu_routed(
             io,
             gate,
             up,
@@ -2252,6 +2322,8 @@ fn run_stacks_fused_swiglu(
                 n_expert,
                 n_used: used,
             },
+            slot_scatter_range(run.out_slots, t, used)?,
+            y_slots_total,
         )?;
     }
     CudaDev::quantize_rows(
@@ -2340,6 +2412,7 @@ fn run_stacks_gate_up_loop(
     let stride = 2 * inner;
     let gu_span = ((used - 1) * stride + inner) * 4;
     let x_stride = q8(hidden, 1);
+    let y_slots_total = run.out_slots.map_or(0, |(_, total)| total);
     for t in 0..n {
         let slot_ids = ids_buf.range(t * used * 4, used * 4)?;
         let row = if expert_f32 {
@@ -2349,7 +2422,7 @@ fn run_stacks_gate_up_loop(
         };
         for (w, offset) in [(gate, 0), (up, inner * 4)] {
             let y = sc.gate_up.range(t * gu_row + offset, gu_span)?;
-            CudaDev::matvec_expert(
+            CudaDev::matvec_expert_routed(
                 io,
                 w,
                 row,
@@ -2363,6 +2436,8 @@ fn run_stacks_gate_up_loop(
                     n_expert,
                     n_used: used,
                 },
+                slot_scatter_range(run.out_slots, t, used)?,
+                y_slots_total,
             )?;
         }
     }
@@ -2419,13 +2494,14 @@ fn run_stacks_down_loop(
     let (n, n_expert, sc, ids_buf) = (run.n, run.n_expert, run.sc, run.ids_buf);
     let expert_f32 = io.exact;
     let e_stride = q8(inner, 1);
+    let y_slots_total = run.out_slots.map_or(0, |(_, total)| total);
     for t in 0..n {
         let input = if expert_f32 {
             ExpertInput::F32(sc.act.range(t * used * inner * 4, used * inner * 4)?)
         } else {
             ExpertInput::Q8(sc.act_q8.range(t * used * e_stride, used * e_stride)?)
         };
-        CudaDev::matvec_expert(
+        CudaDev::matvec_expert_routed(
             io,
             down,
             input,
@@ -2439,6 +2515,8 @@ fn run_stacks_down_loop(
                 n_expert,
                 n_used: used,
             },
+            slot_scatter_range(run.out_slots, t, used)?,
+            y_slots_total,
         )?;
     }
     Ok(())
@@ -2458,6 +2536,7 @@ fn run_stacks_down_cuda_with_decision_mode(
     n: usize,
     decision: MoeDispatchDecision,
     allow_fused_swiglu: bool,
+    out_slots: Option<(&crate::kernels::cuda::DeviceBuffer, usize)>,
 ) -> Result<(), EngError> {
     let (_, inner, used) = (d.hidden, d.inner, d.used);
     let Some(x_f32) = x.f32 else {
@@ -2472,6 +2551,7 @@ fn run_stacks_down_cuda_with_decision_mode(
     let grouped_shape_ok = !io.exact && n_expert >= used;
     let gate_up = grouped_shape_ok && decision.gate_up;
     let down_grouped = grouped_shape_ok && decision.down;
+    validate_out_slots(io, used, gate_up, down_grouped, decision, out_slots)?;
     #[cfg(test)]
     note_dispatch(n, gate_up, down_grouped, decision.reason);
     tracing::trace!(
@@ -2510,6 +2590,7 @@ fn run_stacks_down_cuda_with_decision_mode(
         sc,
         ids_buf,
         n,
+        out_slots,
     };
     let expert_f32 = io.exact;
     let fused_swiglu = allow_fused_swiglu
@@ -4636,6 +4717,7 @@ mod cuda_tests {
                         m,
                         decision,
                         fused,
+                        None,
                     )
                     .expect("run down");
                     CudaDev::moe_combine(

@@ -10,13 +10,13 @@
 //! [`DeviceEvent`] synchronization and reporting exact VRAM + pinned host bytes to `ResourceLedger`.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use crate::EngError;
 use crate::expert_tier::cpu_pool::MappedRegion;
 use crate::expert_tier::{RawStageBankLayout, RawStagePoolPlan};
+use crate::family::expert_bank::pinned_region::PinnedHostExpertCache;
 use crate::family::mem::HostFacts;
-use crate::family::mem::resource_cost::{SharedResourceCost, TransferChannel};
+use crate::family::mem::resource_cost::{OwnedTransferFlightGuard, SharedResourceCost};
 use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::step::moe::{ExpertInput, ExpertStep};
 use crate::family::step::rows::StepIo;
@@ -28,19 +28,26 @@ use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall;
 use crate::kernels::cuda::resident::matvec_gguf_f32::ExpertF32Call;
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::{
-    CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, ExpertBank, PinnedBuf,
+    CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, ExpertBank,
 };
 use crate::kernels::vmm_core::VmmSwitchConfig;
 use crate::weights::{GgufType, GgufWeights};
 
 use super::{
-    CalibTiming, ColdStageBank, LayerEntry, RING_BATCH, RING_DEPTH, RingSlot, StagedBatch,
+    CalibTiming, ColdStageBank, LayerEntry, RING_DEPTH, RingSlot, StagedBatch, stage_stacks_common,
 };
 
-/// Options controlling [`super::CompactedExpertStore`] cold-staging and VMM backing behavior.
+/// Options controlling [`super::CompactedExpertStore`] cold-staging, overlap, host cache, and
+/// VMM backing behavior.
 #[derive(Clone, Debug)]
 pub(crate) struct CompactedStoreOptions {
     pub(crate) raw_stage_pool: bool,
+    /// Opt-in GPU hit-scatter (`resolve_bank_hits` + `out_slots`) and early batch-0 PCIe overlap
+    /// (`FIFI_STEP_COMPACTED_OVERLAP=1`, default off).
+    pub(crate) compacted_overlap: bool,
+    /// Opt-in lazy page-locked host-RAM cold-expert cache (`FIFI_CUDA_EXPERT_PINNED_HOST_CACHE=1`,
+    /// default off).
+    pub(crate) pinned_host_cache: bool,
     /// Resolved `FIFI_CUDA_VMM` switch policy (strictly default-off experimental until promoted).
     pub(crate) vmm: VmmSwitchConfig,
     /// Optional pre-existing shared [`ResourceLedger`] so VMM expert stacks share one authoritative
@@ -52,6 +59,8 @@ impl Default for CompactedStoreOptions {
     fn default() -> Self {
         Self {
             raw_stage_pool: false,
+            compacted_overlap: false,
+            pinned_host_cache: false,
             vmm: VmmSwitchConfig::disabled(),
             vmm_ledger: None,
         }
@@ -169,6 +178,7 @@ pub(super) struct RawStagePool {
     ring: Vec<RingSlot>,
     ring_cursor: usize,
     calib: [CalibTiming; 2],
+    bank_flights: [Option<OwnedTransferFlightGuard>; 2],
 }
 
 impl RawStagePool {
@@ -202,6 +212,7 @@ impl RawStagePool {
             ring,
             ring_cursor: 0,
             calib: [CalibTiming::new(ctx)?, CalibTiming::new(ctx)?],
+            bank_flights: [None, None],
         })
     }
 
@@ -232,6 +243,11 @@ impl RawStagePool {
         for slot in &mut self.ring {
             let _ = slot.retire_if_complete()?;
         }
+        for i in 0..2 {
+            if self.bank_flights[i].is_some() && self.ready[i].query()? {
+                self.bank_flights[i] = None;
+            }
+        }
         let mut out = Vec::new();
         for c in &mut self.calib {
             if let Some(sample) = c.try_harvest()? {
@@ -246,6 +262,7 @@ impl RawStagePool {
         for slot in &mut self.ring {
             slot.drain_complete(copy_stream);
         }
+        self.bank_flights = [None, None];
         let mut harvested = Vec::new();
         for c in &mut self.calib {
             if sync_ok && let Ok(Some(sample)) = c.try_harvest() {
@@ -257,66 +274,78 @@ impl RawStagePool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn stage_stack_batches(
+    pub(super) fn stage_into(
         &mut self,
         ctx: &CudaContext,
         copy_stream: &DeviceStream,
         bank_idx: usize,
-        layout: RawStageBankLayout,
+        routed_idx: usize,
         layer: &LayerEntry,
         experts: &[u16],
-        which: usize,
+        stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
         shared_cost: Option<&Arc<SharedResourceCost>>,
-        record_calib: bool,
-        started_timing: &mut bool,
-        scratch_read: &mut Vec<u8>,
-    ) -> Result<(u64, u64), EngError> {
-        let slice_bytes = layer.slice_bytes[which];
-        let base_off = layout.offsets[which];
-        let mut stack_bytes = 0u64;
-        let mut host_read_dur = Duration::ZERO;
-        for (batch_idx, batch) in experts.chunks(RING_BATCH).enumerate() {
-            let first_channel = batch_idx * RING_BATCH;
-            let slot_idx = self.ring_cursor % self.ring.len();
-            self.ring_cursor = self.ring_cursor.wrapping_add(1);
-            let slot = &mut self.ring[slot_idx];
-            slot.wait_and_retire()?;
-            let read_started = Instant::now();
-            {
-                let _nvme_guard = shared_cost.map(|s| s.begin_transfer(TransferChannel::NvmeRead));
-                fill_ring_slot_batch(
-                    &mut slot.buf,
-                    layer,
-                    which,
-                    slice_bytes,
-                    batch,
-                    gguf,
-                    region,
-                    scratch_read,
-                )?;
-            }
-            host_read_dur = host_read_dur.saturating_add(read_started.elapsed());
-            let batch_bytes = batch.len() * slice_bytes;
-            let dst_off = base_off + first_channel * slice_bytes;
-            let dst = self.banks[bank_idx].buf.range(dst_off, batch_bytes)?;
-            if record_calib && !*started_timing {
-                copy_stream.record_timing(&self.calib[bank_idx].t_start)?;
-                *started_timing = true;
-            }
-            // Keep the H2D flight guard owned inside the ring slot until hardware DMA completion.
-            slot.arm_pcie_flight(shared_cost);
-            if let Err(err) = ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst) {
-                slot.pcie_flight = None;
-                return Err(err);
-            }
-            slot.pending = true;
-            copy_stream.record(&slot.event)?;
-            stack_bytes = stack_bytes.saturating_add(batch_bytes as u64);
+        host_cache: Option<&mut PinnedHostExpertCache>,
+        sync_drain: bool,
+    ) -> Result<StagedBatch, EngError> {
+        if experts.is_empty() || stacks.is_empty() || bank_idx >= self.banks.len() {
+            return Err(EngError::BadRequest(
+                "raw stage pool: invalid stage_into arguments".into(),
+            ));
         }
-        let host_read_us = host_read_dur.as_micros().min(u128::from(u64::MAX)) as u64;
-        Ok((stack_bytes, host_read_us))
+        let layout = self.layout_for_layer(layer)?;
+        if experts.len() > layout.slots {
+            return Err(EngError::BadRequest(format!(
+                "raw stage pool: {} cold experts exceed bank capacity {}",
+                experts.len(),
+                layout.slots
+            )));
+        }
+        let harvested = self.harvest_completed_timings()?;
+        self.banks[bank_idx].active = Some(layout);
+        let dsts = [
+            (&self.banks[bank_idx].buf, layout.offsets[0]),
+            (&self.banks[bank_idx].buf, layout.offsets[1]),
+            (&self.banks[bank_idx].buf, layout.offsets[2]),
+        ];
+        match stage_stacks_common(
+            ctx,
+            copy_stream,
+            &self.ready[bank_idx],
+            &self.consumed[bank_idx],
+            self.bank_live[bank_idx],
+            &mut self.calib[bank_idx],
+            &mut self.bank_flights[bank_idx],
+            &mut self.ring,
+            &mut self.ring_cursor,
+            dsts,
+            routed_idx,
+            layer,
+            experts,
+            stacks,
+            gguf,
+            region,
+            shared_cost,
+            host_cache,
+            sync_drain,
+        ) {
+            Ok((bytes, host_read_us)) => {
+                let mut harvested = harvested;
+                if sync_drain {
+                    harvested.extend(self.harvest_completed_timings()?);
+                }
+                Ok(StagedBatch {
+                    bytes,
+                    host_read_us,
+                    harvested,
+                })
+            }
+            Err(err) => {
+                let _ = self.drain(copy_stream);
+                Err(err)
+            }
+        }
     }
 
     pub(super) fn ring_slot_bytes(&self) -> usize {
@@ -363,161 +392,6 @@ impl RawStagePool {
             shared_cost,
         )
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn enqueue_stage_stacks(
-        &mut self,
-        ctx: &CudaContext,
-        copy_stream: &DeviceStream,
-        bank_idx: usize,
-        layout: RawStageBankLayout,
-        layer: &LayerEntry,
-        experts: &[u16],
-        stacks: &[usize],
-        gguf: &GgufWeights,
-        region: Option<&Arc<dyn MappedRegion>>,
-        shared_cost: Option<&Arc<SharedResourceCost>>,
-        sync_drain: bool,
-    ) -> Result<(u64, u64), EngError> {
-        if self.bank_live[bank_idx] {
-            copy_stream.wait(&self.consumed[bank_idx])?;
-        }
-        self.banks[bank_idx].active = Some(layout);
-        let record_calib = !self.calib[bank_idx].active;
-        let mut total_bytes = 0u64;
-        let mut host_read_us = 0u64;
-        let mut started_timing = false;
-        let mut scratch_read = Vec::new();
-        for &which in stacks {
-            if which >= 3 {
-                return Err(EngError::BadRequest(format!(
-                    "raw stage pool: invalid stack index {which}"
-                )));
-            }
-            let (added, read_us) = self.stage_stack_batches(
-                ctx,
-                copy_stream,
-                bank_idx,
-                layout,
-                layer,
-                experts,
-                which,
-                gguf,
-                region,
-                shared_cost,
-                record_calib,
-                &mut started_timing,
-                &mut scratch_read,
-            )?;
-            total_bytes = total_bytes.saturating_add(added);
-            host_read_us = host_read_us.saturating_add(read_us);
-        }
-        if started_timing {
-            copy_stream.record_timing(&self.calib[bank_idx].t_end)?;
-            copy_stream.record(&self.calib[bank_idx].done)?;
-            self.calib[bank_idx].bytes = total_bytes;
-            self.calib[bank_idx].active = true;
-        }
-        if sync_drain {
-            for slot in &mut self.ring {
-                slot.wait_and_retire()?;
-            }
-            if started_timing {
-                self.calib[bank_idx].done.synchronize()?;
-            }
-        } else {
-            copy_stream.record(&self.ready[bank_idx])?;
-        }
-        Ok((total_bytes, host_read_us))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn stage_into(
-        &mut self,
-        ctx: &CudaContext,
-        copy_stream: &DeviceStream,
-        bank_idx: usize,
-        layer: &LayerEntry,
-        experts: &[u16],
-        stacks: &[usize],
-        gguf: &GgufWeights,
-        region: Option<&Arc<dyn MappedRegion>>,
-        shared_cost: Option<&Arc<SharedResourceCost>>,
-        sync_drain: bool,
-    ) -> Result<StagedBatch, EngError> {
-        if experts.is_empty() || stacks.is_empty() || bank_idx >= self.banks.len() {
-            return Err(EngError::BadRequest(
-                "raw stage pool: invalid stage_into arguments".into(),
-            ));
-        }
-        let layout = self.layout_for_layer(layer)?;
-        if experts.len() > layout.slots {
-            return Err(EngError::BadRequest(format!(
-                "raw stage pool: {} cold experts exceed bank capacity {}",
-                experts.len(),
-                layout.slots
-            )));
-        }
-        let harvested = self.harvest_completed_timings()?;
-        match self.enqueue_stage_stacks(
-            ctx,
-            copy_stream,
-            bank_idx,
-            layout,
-            layer,
-            experts,
-            stacks,
-            gguf,
-            region,
-            shared_cost,
-            sync_drain,
-        ) {
-            Ok((bytes, host_read_us)) => {
-                let mut harvested = harvested;
-                if sync_drain {
-                    harvested.extend(self.harvest_completed_timings()?);
-                }
-                Ok(StagedBatch {
-                    bytes,
-                    host_read_us,
-                    harvested,
-                })
-            }
-            Err(err) => {
-                let _ = self.drain(copy_stream);
-                Err(err)
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fill_ring_slot_batch(
-    pinned: &mut PinnedBuf,
-    layer: &LayerEntry,
-    which: usize,
-    slice_bytes: usize,
-    batch: &[u16],
-    gguf: &GgufWeights,
-    region: Option<&Arc<dyn MappedRegion>>,
-    scratch_read: &mut Vec<u8>,
-) -> Result<(), EngError> {
-    let read_threads = crate::family::project::cuda::load_read_threads();
-    for (step, &expert) in batch.iter().enumerate() {
-        let offset = (u64::from(expert))
-            .checked_mul(slice_bytes as u64)
-            .ok_or_else(|| EngError::BadRequest("expert_store: slice offset overflows".into()))?;
-        if let Some(slice) = layer.mapped_slice(gguf, region, which, offset, slice_bytes)? {
-            pinned.write(step * slice_bytes, slice)?;
-        } else {
-            if scratch_read.len() != slice_bytes {
-                scratch_read.resize(slice_bytes, 0);
-            }
-            gguf.read_range_parallel(&layer.names[which], offset, scratch_read, read_threads)?;
-            pinned.write(step * slice_bytes, scratch_read)?;
-        }
-    }
-    Ok(())
 }
 
 /// Active cold-staging session abstracting either a per-triple [`ColdStageBank`] or the shared
@@ -630,12 +504,14 @@ impl<'a> StageBackend<'a> {
         ctx: &CudaContext,
         copy_stream: &DeviceStream,
         bank_idx: usize,
+        routed_idx: usize,
         layer: &LayerEntry,
         experts: &[u16],
         stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
         shared_cost: Option<&Arc<SharedResourceCost>>,
+        host_cache: Option<&mut PinnedHostExpertCache>,
         sync_drain: bool,
     ) -> Result<StagedBatch, EngError> {
         match self {
@@ -643,24 +519,28 @@ impl<'a> StageBackend<'a> {
                 ctx,
                 copy_stream,
                 bank_idx,
+                routed_idx,
                 layer,
                 experts,
                 stacks,
                 gguf,
                 region,
                 shared_cost,
+                host_cache,
                 sync_drain,
             ),
             Self::Raw(pool) => pool.stage_into(
                 ctx,
                 copy_stream,
                 bank_idx,
+                routed_idx,
                 layer,
                 experts,
                 stacks,
                 gguf,
                 region,
                 shared_cost,
+                host_cache,
                 sync_drain,
             ),
         }
@@ -744,8 +624,10 @@ pub(super) fn fused_swiglu_serves_staged(
     crate::family::step::moe::fused_moe_swiglu_enabled() && fused_swiglu_staged_match(gate, up)
 }
 
-/// Launches fused `gate + up + SwiGLU` over `StagedProjection` sub-ranges.
-pub(super) fn matvec_staged_swiglu(
+/// Launches fused `gate + up + SwiGLU` over `StagedProjection` sub-ranges with optional
+/// `out_slots` rank scatter across `[0, y_slots_total)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn matvec_staged_swiglu_routed(
     io: &StepIo<'_>,
     gate: StagedProjection<'_>,
     up: StagedProjection<'_>,
@@ -753,24 +635,29 @@ pub(super) fn matvec_staged_swiglu(
     ids: DeviceRange<'_>,
     act: DeviceRange<'_>,
     step: ExpertStep,
+    out_slots: Option<DeviceRange<'_>>,
+    y_slots_total: usize,
 ) -> Result<(), EngError> {
-    io.ctx.matvec_expert_chunks(
-        io.stream,
-        ExpertMatvecCall {
-            ty: up.quant,
-            w_stack: up.range,
-            ids,
-            x_q8,
-            x_per_slot: step.x_per_slot,
-            y: act,
-            y_slot_stride: step.y_slot_stride,
-            k: step.k,
-            rows: step.rows,
-            n_expert: step.n_expert,
-            n_used: step.n_used,
-            glu_gate: Some(gate.range),
-        },
-    )
+    let call = ExpertMatvecCall {
+        ty: up.quant,
+        w_stack: up.range,
+        ids,
+        x_q8,
+        x_per_slot: step.x_per_slot,
+        y: act,
+        y_slot_stride: step.y_slot_stride,
+        k: step.k,
+        rows: step.rows,
+        n_expert: step.n_expert,
+        n_used: step.n_used,
+        glu_gate: Some(gate.range),
+    };
+    if out_slots.is_none() && y_slots_total == 0 {
+        io.ctx.matvec_expert_chunks(io.stream, call)
+    } else {
+        io.ctx
+            .matvec_expert_routed(io.stream, call, out_slots, y_slots_total)
+    }
 }
 
 /// Launches single-projection expert matvec (`F32` exact or `Q8_1`) over a `StagedProjection`.
@@ -782,8 +669,24 @@ pub(super) fn matvec_staged(
     y: DeviceRange<'_>,
     step: ExpertStep,
 ) -> Result<(), EngError> {
+    matvec_staged_routed(io, weight, x, ids, y, step, None, 0)
+}
+
+/// Launches single-projection expert matvec (`F32` exact or `Q8_1`) over a `StagedProjection`
+/// with optional `out_slots` rank scatter across `[0, y_slots_total)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn matvec_staged_routed(
+    io: &StepIo<'_>,
+    weight: StagedProjection<'_>,
+    x: ExpertInput<'_>,
+    ids: DeviceRange<'_>,
+    y: DeviceRange<'_>,
+    step: ExpertStep,
+    out_slots: Option<DeviceRange<'_>>,
+    y_slots_total: usize,
+) -> Result<(), EngError> {
     match x {
-        ExpertInput::F32(x_f32) => io.ctx.matvec_gguf_f32_expert(
+        ExpertInput::F32(x_f32) => io.ctx.matvec_gguf_f32_expert_routed(
             io.stream,
             ExpertF32Call {
                 ty: weight.quant,
@@ -799,8 +702,10 @@ pub(super) fn matvec_staged(
                 n_used: step.n_used,
                 glu_gate: None,
             },
+            out_slots,
+            y_slots_total,
         ),
-        ExpertInput::Q8(x_q8) => io.ctx.matvec_expert(
+        ExpertInput::Q8(x_q8) => io.ctx.matvec_expert_routed(
             io.stream,
             ExpertMatvecCall {
                 ty: weight.quant,
@@ -816,6 +721,8 @@ pub(super) fn matvec_staged(
                 n_used: step.n_used,
                 glu_gate: None,
             },
+            out_slots,
+            y_slots_total,
         ),
     }
 }
@@ -873,6 +780,7 @@ pub(super) fn routed_gemm_staged(
 mod tests {
     use super::*;
     use crate::expert_tier::RAW_STAGE_ALIGNMENT;
+    use crate::family::step::expert_store::RING_BATCH;
     use crate::kernels::cuda::ExpertBankGeometry;
 
     #[test]

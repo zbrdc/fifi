@@ -385,13 +385,6 @@ impl CudaContext {
 
     /// Resolves router `picks` against a device-resident expert bank `slot_row` on `stream`
     /// without host synchronization: resident hits write `(slot, rank)` and misses write `(0, -1)`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "shared device hit resolver for CompactedExpertStore hit-scatter overlap"
-        )
-    )]
     pub(crate) fn resolve_bank_hits(
         &self,
         stream: &DeviceStream,
@@ -436,13 +429,6 @@ impl CudaContext {
 }
 
 /// Device-side expert bank hit resolution arguments for [`CudaContext::resolve_bank_hits`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "shared device hit resolver args for CompactedExpertStore overlap"
-    )
-)]
 pub(crate) struct ResolveBankHitsCall<'a> {
     pub(crate) picks: DeviceRange<'a>,
     pub(crate) slot_row: DeviceRange<'a>,

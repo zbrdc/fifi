@@ -1055,6 +1055,19 @@ impl PinnedHostExpertCache {
         self.allocated_bytes
     }
 
+    /// Completes any pending asynchronous DMA copies across cached host slabs on `stream`.
+    pub(crate) fn complete_all(
+        &mut self,
+        stream: &crate::kernels::cuda::DeviceStream,
+    ) -> Result<(), EngError> {
+        for layer in &mut self.layers {
+            for slab in &mut layer.slabs {
+                slab.complete(stream)?;
+            }
+        }
+        Ok(())
+    }
+
     #[cfg_attr(not(test), allow(dead_code, reason = "pinned host cache counters"))]
     pub(crate) fn stats(&self) -> (u64, u64, u64) {
         (self.hits, self.misses, self.allocated_bytes)

@@ -99,7 +99,7 @@ use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape
 use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall as CudaExpertMatvecCall;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_gguf_f32::{
-    DenseF32Call, DenseF32GluCall, ExpertF32Call as CudaExpertF32Call,
+    DenseF32Call, DenseF32GluCall, ExpertF32Call as CudaExpertF32Call, ResolveBankHitsCall,
 };
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_q::QuantType;
@@ -508,6 +508,43 @@ pub(crate) trait Device: Copy + 'static {
         step: ExpertStep,
     ) -> Result<(), EngError>;
 
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_expert_routed(
+        io: &StepIo<'_, Self>,
+        weight: &Self::Weight,
+        x: ExpertInput<'_, Self>,
+        ids: Self::Range<'_>,
+        y: Self::Range<'_>,
+        step: ExpertStep,
+        out_slots: Option<Self::Range<'_>>,
+        y_slots_total: usize,
+    ) -> Result<(), EngError> {
+        if out_slots.is_some() || y_slots_total != 0 {
+            return Err(EngError::BadRequest(format!(
+                "{}: this backend does not implement out_slots routed expert scatter",
+                io.family
+            )));
+        }
+        Self::matvec_expert(io, weight, x, ids, y, step)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_bank_hits(
+        io: &StepIo<'_, Self>,
+        _picks: Self::Range<'_>,
+        _slot_row: Self::Range<'_>,
+        _hit_slots: Self::Range<'_>,
+        _hit_out_slots: Self::Range<'_>,
+        _n_expert: usize,
+        _top_k: usize,
+        _n_slots: usize,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement device-side bank hit resolution",
+            io.family
+        )))
+    }
+
     fn moe_combine(
         io: &StepIo<'_, Self>,
         shape: CombineDims,
@@ -548,12 +585,27 @@ pub(crate) trait Device: Copy + 'static {
     #[allow(clippy::too_many_arguments)]
     fn matvec_expert_swiglu(
         io: &StepIo<'_, Self>,
+        gate: &Self::Weight,
+        up: &Self::Weight,
+        x: Self::Range<'_>,
+        ids: Self::Range<'_>,
+        act: Self::Range<'_>,
+        step: moe::ExpertStep,
+    ) -> Result<(), EngError> {
+        Self::matvec_expert_swiglu_routed(io, gate, up, x, ids, act, step, None, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_expert_swiglu_routed(
+        io: &StepIo<'_, Self>,
         _gate: &Self::Weight,
         _up: &Self::Weight,
         _x: Self::Range<'_>,
         _ids: Self::Range<'_>,
         _act: Self::Range<'_>,
         _step: moe::ExpertStep,
+        _out_slots: Option<Self::Range<'_>>,
+        _y_slots_total: usize,
     ) -> Result<(), EngError> {
         Err(EngError::BadRequest(format!(
             "{}: this backend does not implement fused expert gate+up+SwiGLU",
@@ -2765,11 +2817,24 @@ impl Device for Cuda {
         y: DeviceRange<'_>,
         step: ExpertStep,
     ) -> Result<(), EngError> {
+        Self::matvec_expert_routed(io, weight, x, ids, y, step, None, 0)
+    }
+
+    fn matvec_expert_routed(
+        io: &StepIo<'_, Cuda>,
+        weight: &NativeWeight,
+        x: ExpertInput<'_, Cuda>,
+        ids: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        step: ExpertStep,
+        out_slots: Option<DeviceRange<'_>>,
+        y_slots_total: usize,
+    ) -> Result<(), EngError> {
         let lease = weight.acquire_active_vmm_lease()?;
         let run_res = (|| -> Result<(), EngError> {
             let w_stack = weight.active_range(lease.as_ref())?;
             match x {
-                ExpertInput::F32(x) => io.ctx.matvec_gguf_f32_expert(
+                ExpertInput::F32(x) => io.ctx.matvec_gguf_f32_expert_routed(
                     io.stream,
                     CudaExpertF32Call {
                         ty: weight.quant(),
@@ -2785,8 +2850,10 @@ impl Device for Cuda {
                         n_used: step.n_used,
                         glu_gate: None,
                     },
+                    out_slots,
+                    y_slots_total,
                 ),
-                ExpertInput::Q8(x_q8) => io.ctx.matvec_expert(
+                ExpertInput::Q8(x_q8) => io.ctx.matvec_expert_routed(
                     io.stream,
                     CudaExpertMatvecCall {
                         ty: weight.quant(),
@@ -2802,12 +2869,38 @@ impl Device for Cuda {
                         n_used: step.n_used,
                         glu_gate: None,
                     },
+                    out_slots,
+                    y_slots_total,
                 ),
             }
         })();
         let fence = weight.finish_vmm_lease(io.ctx, io.stream, lease);
         run_res?;
         fence
+    }
+
+    fn resolve_bank_hits(
+        io: &StepIo<'_, Cuda>,
+        picks: DeviceRange<'_>,
+        slot_row: DeviceRange<'_>,
+        hit_slots: DeviceRange<'_>,
+        hit_out_slots: DeviceRange<'_>,
+        n_expert: usize,
+        top_k: usize,
+        n_slots: usize,
+    ) -> Result<(), EngError> {
+        io.ctx.resolve_bank_hits(
+            io.stream,
+            ResolveBankHitsCall {
+                picks,
+                slot_row,
+                hit_slots,
+                hit_out_slots,
+                n_expert,
+                top_k,
+                n_slots,
+            },
+        )
     }
 
     fn moe_fused_swiglu_serves(io: &StepIo<'_, Cuda>, gate: &str, up: &str) -> bool {
@@ -2817,7 +2910,7 @@ impl Device for Cuda {
         moe::fused_swiglu_serves_weights(g, u)
     }
 
-    fn matvec_expert_swiglu(
+    fn matvec_expert_swiglu_routed(
         io: &StepIo<'_, Cuda>,
         gate: &NativeWeight,
         up: &NativeWeight,
@@ -2825,27 +2918,32 @@ impl Device for Cuda {
         ids: DeviceRange<'_>,
         act: DeviceRange<'_>,
         step: moe::ExpertStep,
+        out_slots: Option<DeviceRange<'_>>,
+        y_slots_total: usize,
     ) -> Result<(), EngError> {
         let up_lease = up.acquire_active_vmm_lease()?;
         let gate_lease = gate.acquire_active_vmm_lease()?;
         let run_res = (|| -> Result<(), EngError> {
-            io.ctx.matvec_expert_chunks(
-                io.stream,
-                CudaExpertMatvecCall {
-                    ty: up.quant(),
-                    w_stack: up.active_range(up_lease.as_ref())?,
-                    ids,
-                    x_q8: x,
-                    x_per_slot: step.x_per_slot,
-                    y: act,
-                    y_slot_stride: step.y_slot_stride,
-                    k: step.k,
-                    rows: step.rows,
-                    n_expert: step.n_expert,
-                    n_used: step.n_used,
-                    glu_gate: Some(gate.active_range(gate_lease.as_ref())?),
-                },
-            )
+            let call = CudaExpertMatvecCall {
+                ty: up.quant(),
+                w_stack: up.active_range(up_lease.as_ref())?,
+                ids,
+                x_q8: x,
+                x_per_slot: step.x_per_slot,
+                y: act,
+                y_slot_stride: step.y_slot_stride,
+                k: step.k,
+                rows: step.rows,
+                n_expert: step.n_expert,
+                n_used: step.n_used,
+                glu_gate: Some(gate.active_range(gate_lease.as_ref())?),
+            };
+            if out_slots.is_none() && y_slots_total == 0 {
+                io.ctx.matvec_expert_chunks(io.stream, call)
+            } else {
+                io.ctx
+                    .matvec_expert_routed(io.stream, call, out_slots, y_slots_total)
+            }
         })();
         let gate_fence = gate.finish_vmm_lease(io.ctx, io.stream, gate_lease);
         let up_fence = up.finish_vmm_lease(io.ctx, io.stream, up_lease);
