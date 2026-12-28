@@ -1172,6 +1172,10 @@ impl Model for LoopStep<'_> {
         site::gated_dtype_opt(self.gated_site.as_ref(), self.family, half)
     }
 
+    fn gated_dtype_at(&self, visit: usize, half: Half) -> Result<HyperDtype, EngError> {
+        site::gated_dtype_at_opt(self.gated_site.as_ref(), self.family, visit, half)
+    }
+
     #[cfg(test)]
     fn tap(
         &self,

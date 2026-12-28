@@ -345,6 +345,49 @@ impl CudaWeights {
         self.map_raw_f32(ctx, name, |_i, v| Ok(v * scale))
     }
 
+    #[allow(
+        dead_code,
+        reason = "adopted by Slice 4B-2C gated/sparse/PLE CUDA LoopStep serving"
+    )]
+    fn validate_raw_entries(&self, raw: &[CudaWeight]) -> Result<u64, EngError> {
+        let mut seen = HashSet::with_capacity(raw.len());
+        let mut total_bytes = 0u64;
+        for weight in raw {
+            if !matches!(weight, CudaWeight::Raw { .. }) {
+                return Err(EngError::BadRequest(format!(
+                    "merge_raw expects CudaWeight::Raw for {}",
+                    weight.name()
+                )));
+            }
+            if self.index.contains_key(weight.name()) || !seen.insert(weight.name()) {
+                return Err(EngError::Checkpoint(format!(
+                    "duplicate weight {} in merge_raw",
+                    weight.name()
+                )));
+            }
+            total_bytes = total_bytes
+                .checked_add(weight.physical_device_bytes() as u64)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("merge_raw device byte total overflows".into())
+                })?;
+        }
+        Ok(total_bytes)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "adopted by Slice 4B-2C gated/sparse/PLE CUDA LoopStep serving"
+    )]
+    fn push_raw_entries(&mut self, raw: Vec<CudaWeight>) {
+        self.weights.reserve(raw.len());
+        self.index.reserve(raw.len());
+        for weight in raw {
+            let slot = self.weights.len();
+            self.index.insert(weight.name().to_owned(), slot);
+            self.weights.push(weight);
+        }
+    }
+
     /// Appends explicitly staged [`CudaWeight::Raw`] override tensors, refusing non-raw entries
     /// or duplicate tensor names without mutating existing weights on error.
     #[allow(
@@ -358,28 +401,31 @@ impl CudaWeights {
                     .into(),
             ));
         }
-        let mut seen = std::collections::HashSet::with_capacity(raw.len());
-        for weight in &raw {
-            if !matches!(weight, CudaWeight::Raw { .. }) {
-                return Err(EngError::BadRequest(format!(
-                    "merge_raw expects CudaWeight::Raw for {}",
-                    weight.name()
-                )));
-            }
-            if self.index.contains_key(weight.name()) || !seen.insert(weight.name()) {
-                return Err(EngError::Checkpoint(format!(
-                    "duplicate weight {} in merge_raw",
-                    weight.name()
-                )));
-            }
+        self.validate_raw_entries(&raw)?;
+        self.push_raw_entries(raw);
+        Ok(())
+    }
+
+    /// Appends explicitly staged [`CudaWeight::Raw`] override tensors while charging
+    /// `ledger` under `category` via a committed [`WorkerBacking`]. Validation finishes
+    /// before reserving or mutating `self`.
+    #[allow(
+        dead_code,
+        reason = "adopted by Slice 4B-2C gated/sparse/PLE CUDA LoopStep serving"
+    )]
+    pub(crate) fn merge_raw_funded(
+        &mut self,
+        raw: Vec<CudaWeight>,
+        ledger: &std::sync::Arc<ResourceLedger>,
+        category: ResourceCategory,
+    ) -> Result<(), EngError> {
+        let total_bytes = self.validate_raw_entries(&raw)?;
+        if total_bytes != 0 {
+            let mut backing = WorkerBacking::device(ledger, category, total_bytes)?;
+            backing.commit(total_bytes)?;
+            self.funding.push(backing);
         }
-        self.weights.reserve(raw.len());
-        self.index.reserve(raw.len());
-        for weight in raw {
-            let slot = self.weights.len();
-            self.index.insert(weight.name().to_owned(), slot);
-            self.weights.push(weight);
-        }
+        self.push_raw_entries(raw);
         Ok(())
     }
 

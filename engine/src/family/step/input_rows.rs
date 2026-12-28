@@ -403,10 +403,41 @@ pub(crate) struct LoopStepNgramSpec {
     pub(crate) conv_kernel: usize,
     pub(crate) ngram: usize,
     pub(crate) scale: f32,
-    pub(crate) dtype: DenseDtype,
+    pub(crate) key_dtype: DenseDtype,
+    pub(crate) value_dtype: DenseDtype,
     /// `[key, value, norm_key, norm_query, norm_conv, conv]` raw tensor names in `CudaWeights`.
     pub(crate) names: [String; 6],
     pub(crate) source: std::sync::Arc<dyn NgramRowSource>,
+}
+
+/// Computes expected byte sizes for `[key, value, norm_key, norm_query, norm_conv, conv]`
+/// using independent `key_dtype` and `value_dtype` encodings.
+#[cfg(feature = "native-cuda")]
+fn ngram_expected_bytes(
+    width: usize,
+    hidden: usize,
+    embed: usize,
+    conv_kernel: usize,
+    key_dtype: DenseDtype,
+    value_dtype: DenseDtype,
+) -> Result<[usize; 6], EngError> {
+    let key_bytes = dense_gemv_bytes(DenseGemvShape::packed(1, width, embed), key_dtype)?.w;
+    let value_bytes = dense_gemv_bytes(DenseGemvShape::packed(1, hidden, embed), value_dtype)?.w;
+    let norm_bytes = width
+        .checked_mul(F32)
+        .ok_or_else(|| EngError::MemoryPlan("the n-gram norm bytes overflow".to_owned()))?;
+    let conv_bytes = width
+        .checked_mul(conv_kernel)
+        .and_then(|v| v.checked_mul(F32))
+        .ok_or_else(|| EngError::MemoryPlan("the n-gram conv bytes overflow".to_owned()))?;
+    Ok([
+        key_bytes,
+        value_bytes,
+        norm_bytes,
+        norm_bytes,
+        norm_bytes,
+        conv_bytes,
+    ])
 }
 
 /// Owned runtime state of a CUDA n-gram PLE input-row block inside a shared step.
@@ -450,28 +481,14 @@ impl LoopStepNgramRuntime {
                 source_row_bytes: spec.source.row_bytes(),
             },
         )?;
-        let key_bytes =
-            dense_gemv_bytes(DenseGemvShape::packed(1, width, spec.embed), spec.dtype)?.w;
-        let value_bytes = dense_gemv_bytes(
-            DenseGemvShape::packed(1, spec.hidden, spec.embed),
-            spec.dtype,
-        )?
-        .w;
-        let norm_bytes = width
-            .checked_mul(F32)
-            .ok_or_else(|| EngError::MemoryPlan("the n-gram norm bytes overflow".to_owned()))?;
-        let conv_bytes = width
-            .checked_mul(spec.conv_kernel)
-            .and_then(|v| v.checked_mul(F32))
-            .ok_or_else(|| EngError::MemoryPlan("the n-gram conv bytes overflow".to_owned()))?;
-        let expected_bytes = [
-            key_bytes,
-            value_bytes,
-            norm_bytes,
-            norm_bytes,
-            norm_bytes,
-            conv_bytes,
-        ];
+        let expected_bytes = ngram_expected_bytes(
+            width,
+            spec.hidden,
+            spec.embed,
+            spec.conv_kernel,
+            spec.key_dtype,
+            spec.value_dtype,
+        )?;
         for (name, need) in spec.names.iter().zip(expected_bytes) {
             let got = map.raw(name)?.bytes();
             if got < need {
@@ -558,7 +575,8 @@ impl LoopStepNgramRuntime {
             ngram: self.spec.ngram,
             eps,
             scale: self.spec.scale,
-            dtype: self.spec.dtype,
+            key_dtype: self.spec.key_dtype,
+            value_dtype: self.spec.value_dtype,
             key: io.raw(&self.spec.names[0])?,
             value: io.raw(&self.spec.names[1])?,
             norm_key: io.raw(&self.spec.names[2])?,
@@ -627,7 +645,7 @@ pub(crate) fn open_head_and_ngram<'a>(
 ) -> Result<HeadAndNgram<'a>, EngError> {
     let (output_norm, gated_dims) = match gated_site {
         Some(spec) => {
-            spec.validate(hidden)?;
+            spec.validate_for_layers(hidden, layer_count)?;
             for name in &spec.head_names {
                 map.raw(name)?;
             }
@@ -753,7 +771,8 @@ pub(crate) struct NgramBlock<'a> {
     pub(crate) eps: f32,
     /// The scale the stored rows are decoded under.
     pub(crate) scale: f32,
-    pub(crate) dtype: DenseDtype,
+    pub(crate) key_dtype: DenseDtype,
+    pub(crate) value_dtype: DenseDtype,
     /// `width x embed` and `hidden x embed`.
     pub(crate) key: DeviceRange<'a>,
     pub(crate) value: DeviceRange<'a>,
@@ -889,9 +908,9 @@ impl NgramBlock<'_> {
                 head_dim: self.row_dim,
             },
         )?;
-        for (features, weight, out) in [
-            (width, self.key, self.keys),
-            (self.hidden, self.value, self.projected),
+        for (features, dtype, weight, out) in [
+            (width, self.key_dtype, self.key, self.keys),
+            (self.hidden, self.value_dtype, self.value, self.projected),
         ] {
             let out_bytes = n
                 .checked_mul(features)
@@ -903,7 +922,7 @@ impl NgramBlock<'_> {
                 stream,
                 DenseGemvCall {
                     shape: DenseGemvShape::packed(n, features, self.embed),
-                    dtype: self.dtype,
+                    dtype,
                     w: weight,
                     x: self.rows.slice(0, embed_bytes)?,
                     y: out.slice(0, out_bytes)?,
@@ -1679,5 +1698,43 @@ mod tests {
                 "expected bad case {idx} to be rejected"
             );
         }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn ngram_expected_bytes_tracks_independent_key_and_value_dtypes() {
+        use crate::weights::GgufType;
+        let width = 128;
+        let hidden = 32;
+        let embed = 64;
+        let conv_kernel = 4;
+        let q8_0_row_bytes = (embed / 32) * 34;
+        let got = ngram_expected_bytes(
+            width,
+            hidden,
+            embed,
+            conv_kernel,
+            DenseDtype::F16,
+            DenseDtype::PackedGguf(GgufType::Q80),
+        )
+        .unwrap();
+        assert_eq!(got[0], width * embed * 2);
+        assert_eq!(got[1], hidden * q8_0_row_bytes);
+        assert_eq!(got[2], width * 4);
+        assert_eq!(got[3], width * 4);
+        assert_eq!(got[4], width * 4);
+        assert_eq!(got[5], width * conv_kernel * 4);
+
+        let swapped = ngram_expected_bytes(
+            width,
+            hidden,
+            embed,
+            conv_kernel,
+            DenseDtype::PackedGguf(GgufType::Q80),
+            DenseDtype::F32,
+        )
+        .unwrap();
+        assert_eq!(swapped[0], width * q8_0_row_bytes);
+        assert_eq!(swapped[1], hidden * embed * 4);
     }
 }

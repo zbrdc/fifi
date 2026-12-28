@@ -5036,3 +5036,93 @@ fn sequential_upload_order_sorts_by_shard_and_offset_skipping_fused() {
         vec![3, 2, 4, 0]
     );
 }
+
+#[test]
+fn merge_raw_and_merge_raw_funded_validate_before_mutating() {
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
+    let ctx = std::rc::Rc::new(CudaContext::new().expect("create the CUDA context"));
+    let raw_f32 = |name: &str| -> CudaWeight {
+        let buf = ctx.upload(&[0u8; 16]).expect("upload raw");
+        CudaWeight::Raw {
+            name: name.to_owned(),
+            ty: GgufType::F32,
+            buffer: buf,
+        }
+    };
+    let (_dir, weights) = open_fixture(&[weight_entry("nat", GgufType::Q80, (1, 32), vec![0; 34])]);
+    let native_weight = || -> CudaWeight {
+        let mut loaded =
+            BorrowedLoader::load_native_dense(&ctx, &weights, &["nat".to_owned()], &[], &[])
+                .expect("load native");
+        loaded.weights.pop().expect("one weight")
+    };
+
+    let mut set = CudaWeights::from_weights(vec![raw_f32("existing")]).expect("from_weights");
+    // Non-raw entry refused without mutating self.
+    assert!(set.merge_raw(vec![native_weight()]).is_err());
+    assert_eq!(set.weights.len(), 1);
+    // Duplicate vs existing index refused without mutating self.
+    assert!(
+        set.merge_raw(vec![raw_f32("fresh"), raw_f32("existing")])
+            .is_err()
+    );
+    assert!(set.get("fresh").is_none());
+    // Duplicate within batch refused without mutating self.
+    assert!(set.merge_raw(vec![raw_f32("dup"), raw_f32("dup")]).is_err());
+    assert!(set.get("dup").is_none());
+
+    // Funded variant validates before touching ResourceLedger or self.
+    let ledger = std::sync::Arc::new(ResourceLedger::discrete(1 << 20, 1 << 20));
+    assert!(
+        set.merge_raw_funded(
+            vec![native_weight()],
+            &ledger,
+            ResourceCategory::DenseWeights
+        )
+        .is_err()
+    );
+    assert!(
+        set.merge_raw_funded(
+            vec![raw_f32("fresh"), raw_f32("existing")],
+            &ledger,
+            ResourceCategory::DenseWeights,
+        )
+        .is_err()
+    );
+    assert!(
+        set.merge_raw_funded(
+            vec![raw_f32("dup"), raw_f32("dup")],
+            &ledger,
+            ResourceCategory::DenseWeights,
+        )
+        .is_err()
+    );
+    assert_eq!(
+        ledger
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::DenseWeights
+            )
+            .backed_bytes,
+        0
+    );
+    // Missing worker_set owner fails closed without mutating self.
+    assert!(
+        set.merge_raw_funded(
+            vec![raw_f32("funded")],
+            &ledger,
+            ResourceCategory::DenseWeights
+        )
+        .is_err()
+    );
+    assert!(set.get("funded").is_none());
+    assert_eq!(set.weights.len(), 1);
+    // Empty batch is a no-op even without worker_set.
+    set.merge_raw_funded(Vec::new(), &ledger, ResourceCategory::DenseWeights)
+        .expect("empty merge_raw_funded");
+    // Unfunded merge_raw accepts unique Raw tensors.
+    set.merge_raw(vec![raw_f32("added")]).expect("merge_raw");
+    assert!(set.get("added").is_some());
+    assert_eq!(set.weights.len(), 2);
+}

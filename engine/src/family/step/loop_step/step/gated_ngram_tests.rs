@@ -1024,6 +1024,7 @@ fn build_fixture(ctx: Rc<CudaContext>) -> (StepSpec, CudaWeights, SynthRef) {
                     "output_hc_up.weight".to_owned(),
                 ],
                 dtypes: [HyperDtype::F16, HyperDtype::Q80AndF16, HyperDtype::F16],
+                layer_dtypes: Vec::new(),
             }),
             gdn_form: GdnHeadsForm::AddEpsSigmoid,
             ngram: Some(LoopStepNgramSpec {
@@ -1037,7 +1038,8 @@ fn build_fixture(ctx: Rc<CudaContext>) -> (StepSpec, CudaWeights, SynthRef) {
                 conv_kernel: NGRAM_CONV_K,
                 ngram: NGRAM_ORDER,
                 scale: NGRAM_SCALE,
-                dtype: DenseDtype::F32,
+                key_dtype: DenseDtype::F32,
+                value_dtype: DenseDtype::F32,
                 names: [
                     "blk.1.ple_key.weight".to_owned(),
                     "blk.1.ple_value.weight".to_owned(),

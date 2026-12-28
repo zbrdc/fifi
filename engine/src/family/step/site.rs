@@ -351,6 +351,8 @@ pub(crate) struct GatedSpec {
     pub(crate) head_names: [String; 3],
     /// Weight encoding for `[Mixer, Forward, Head]`.
     pub(crate) dtypes: [HyperDtype; 3],
+    /// Optional per-visit `[Mixer, Forward]` overrides. Empty falls back to `dtypes[half]`.
+    pub(crate) layer_dtypes: Vec<[HyperDtype; 2]>,
 }
 
 #[cfg(feature = "native-cuda")]
@@ -366,6 +368,22 @@ impl GatedSpec {
         self.branches
             .checked_mul(hidden)
             .ok_or_else(|| EngError::BadRequest("gated site width overflows".to_owned()))
+    }
+
+    /// Validates geometry and checks that non-empty `layer_dtypes` matches `layer_count`.
+    pub(crate) fn validate_for_layers(
+        &self,
+        hidden: usize,
+        layer_count: usize,
+    ) -> Result<usize, EngError> {
+        let width = self.validate(hidden)?;
+        if !self.layer_dtypes.is_empty() && self.layer_dtypes.len() != layer_count {
+            return Err(EngError::BadRequest(format!(
+                "gated site layer_dtypes length {} does not match {layer_count} visits",
+                self.layer_dtypes.len()
+            )));
+        }
+        Ok(width)
     }
 
     /// Builds a [`Gated`] view over `core.normed` and `rows`.
@@ -392,9 +410,29 @@ impl GatedSpec {
         })
     }
 
-    /// Weight encoding for `half`.
+    /// Weight encoding for `half` using the uniform fallback table.
     pub(crate) fn dtype(&self, half: super::walk::Half) -> HyperDtype {
         self.dtypes[half as usize]
+    }
+
+    /// Weight encoding for `half` at logical visit `visit`.
+    pub(crate) fn dtype_at(
+        &self,
+        visit: usize,
+        half: super::walk::Half,
+    ) -> Result<HyperDtype, EngError> {
+        if self.layer_dtypes.is_empty() {
+            return Ok(self.dtypes[half as usize]);
+        }
+        self.layer_dtypes
+            .get(visit)
+            .map(|pair| pair[half as usize])
+            .ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "gated site layer_dtypes length {} has no entry for visit {visit}",
+                    self.layer_dtypes.len()
+                ))
+            })
     }
 }
 
@@ -424,6 +462,20 @@ pub(crate) fn gated_dtype_opt(
     spec.map(|s| s.dtype(half)).ok_or_else(|| {
         EngError::BadRequest(format!("{family}: this step has no gated residual site"))
     })
+}
+
+/// Resolves the [`HyperDtype`] for `half` at `visit` on an optional [`GatedSpec`].
+#[cfg(feature = "native-cuda")]
+pub(crate) fn gated_dtype_at_opt(
+    spec: Option<&GatedSpec>,
+    family: &str,
+    visit: usize,
+    half: super::walk::Half,
+) -> Result<HyperDtype, EngError> {
+    let spec = spec.ok_or_else(|| {
+        EngError::BadRequest(format!("{family}: this step has no gated residual site"))
+    })?;
+    spec.dtype_at(visit, half)
 }
 
 /// Dispatches either a mixed-stream head collapse, gated head read, or standard
@@ -727,5 +779,57 @@ impl StaticHyper<'_> {
                 block: floats(branch, 0, n * self.hidden)?,
             },
         )
+    }
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod tests {
+    use super::*;
+    use crate::family::step::walk::Half;
+
+    fn sample_spec(layer_dtypes: Vec<[HyperDtype; 2]>) -> GatedSpec {
+        GatedSpec {
+            branches: 4,
+            rank: 8,
+            head_names: [
+                "output_hc_norm.weight".to_owned(),
+                "output_hc_down.weight".to_owned(),
+                "output_hc_up.weight".to_owned(),
+            ],
+            dtypes: [HyperDtype::F16, HyperDtype::Q80AndF16, HyperDtype::Bf16],
+            layer_dtypes,
+        }
+    }
+
+    #[test]
+    fn gated_spec_uniform_fallback_and_per_layer_overrides() {
+        let uniform = sample_spec(Vec::new());
+        assert_eq!(uniform.validate_for_layers(16, 3).unwrap(), 64);
+        assert_eq!(uniform.dtype_at(0, Half::Mixer).unwrap(), HyperDtype::F16);
+        assert_eq!(
+            uniform.dtype_at(2, Half::Forward).unwrap(),
+            HyperDtype::Q80AndF16
+        );
+        assert_eq!(
+            gated_dtype_at_opt(Some(&uniform), "qwen4", 9, Half::Mixer).unwrap(),
+            HyperDtype::F16
+        );
+
+        let mixed = sample_spec(vec![
+            [HyperDtype::Bf16, HyperDtype::Q80AndF16],
+            [HyperDtype::F16, HyperDtype::Bf16],
+        ]);
+        assert_eq!(mixed.validate_for_layers(16, 2).unwrap(), 64);
+        assert_eq!(mixed.dtype_at(0, Half::Mixer).unwrap(), HyperDtype::Bf16);
+        assert_eq!(
+            mixed.dtype_at(0, Half::Forward).unwrap(),
+            HyperDtype::Q80AndF16
+        );
+        assert_eq!(mixed.dtype_at(1, Half::Mixer).unwrap(), HyperDtype::F16);
+        assert_eq!(mixed.dtype_at(1, Half::Forward).unwrap(), HyperDtype::Bf16);
+        assert_eq!(mixed.dtypes[2], HyperDtype::Bf16);
+        assert!(mixed.dtype_at(2, Half::Mixer).is_err());
+        assert!(mixed.validate_for_layers(16, 3).is_err());
+        assert!(gated_dtype_at_opt(None, "qwen4", 0, Half::Mixer).is_err());
     }
 }

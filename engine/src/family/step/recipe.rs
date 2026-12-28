@@ -1078,6 +1078,14 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn gated_dtype(&self, _half: Half) -> Result<HyperDtype, EngError> {
         unsupported(self.family(), "a gated residual site")
     }
+    /// Weight encoding for a gated site's `half` at logical visit `visit`.
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    fn gated_dtype_at(&self, _visit: usize, half: Half) -> Result<HyperDtype, EngError> {
+        self.gated_dtype(half)
+    }
     fn depth_site(&self) -> Result<DepthSite<'_, D>, EngError> {
         unsupported(self.family(), "a depth-attention residual site")
     }
@@ -1240,9 +1248,9 @@ fn fused_down_inject_span(
 fn read_gated_site<M: Model>(
     m: &M,
     io: &StepIo<'_>,
+    (visit, half): (usize, Half),
     layer: &Layer,
     half_names: &[String; 4],
-    half: Half,
     cur: &crate::kernels::cuda::DeviceBuffer,
     n: usize,
 ) -> Result<(), EngError> {
@@ -1256,7 +1264,7 @@ fn read_gated_site<M: Model>(
         "gated",
     )?;
     let [norm, down, up, inject] = half_names;
-    let dtype = m.gated_dtype(half)?;
+    let dtype = m.gated_dtype_at(visit, half)?;
     let (down_range, inject_range) = if down == inject {
         let is_q80 = dtype == HyperDtype::Q80AndF16;
         if is_q80 {
@@ -1632,7 +1640,7 @@ impl<M: Model> Visits for Walk<'_, M> {
                 (mixed.input.range(0, n * h * 4)?, None)
             }
             Site::Gated { halves } => {
-                read_gated_site(m, &io, layer, &halves[half as usize], half, cur, n)?;
+                read_gated_site(m, &io, (visit, half), layer, &halves[half as usize], cur, n)?;
                 return m.tap(visit, half, Stage::Read);
             }
             Site::StaticHyper { halves } => {
@@ -1982,7 +1990,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     }
                     let [norm, down, up, inject] = &halves[half as usize];
                     let weights = GatedWeights {
-                        dtype: m.gated_dtype(half)?,
+                        dtype: m.gated_dtype_at(visit, half)?,
                         norm: io.raw(norm)?,
                         down: io.raw(down)?,
                         up: io.raw(up)?,
