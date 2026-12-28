@@ -2647,7 +2647,7 @@ impl<'a> LoopStep<'a> {
         let outcome = crate::family::step::cassette::execute_cuda_cassette_op(
             &self.ctx,
             &self.stream,
-            self.weights,
+            &self.weights,
             self.expert_store.as_ref(),
             crate::family::step::cassette::CassetteTargetMetadata::new(
                 None,
