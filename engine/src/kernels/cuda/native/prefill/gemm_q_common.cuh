@@ -290,30 +290,32 @@ inline bool gemm_q_weight_evict_first_enabled() {
 }
 
 /* Opt-in default-off switch for the 128x8 (WARPS_M=8, WARPS_N=1) dense tile when m <= 8.
- * Unset, empty, "auto", "0"/"false"/"off"/"no", or invalid values fail closed to off. */
+ * Matches fifi_cuda_env::parse_default_off_named: only trimmed 1/true/on opts in. */
 constexpr bool gemm_q_bn8_selected(const char *raw) {
     if (raw == nullptr) return false;
     return fifi_cuda_env::eq_ascii_ci_trimmed(raw, "1") ||
            fifi_cuda_env::eq_ascii_ci_trimmed(raw, "true") ||
-           fifi_cuda_env::eq_ascii_ci_trimmed(raw, "on") ||
-           fifi_cuda_env::eq_ascii_ci_trimmed(raw, "yes");
+           fifi_cuda_env::eq_ascii_ci_trimmed(raw, "on");
 }
 
 static_assert(!gemm_q_bn8_selected(nullptr), "bn8 unset stays off");
 static_assert(!gemm_q_bn8_selected(""), "bn8 empty stays off");
 static_assert(!gemm_q_bn8_selected("auto"), "bn8 auto stays off");
 static_assert(!gemm_q_bn8_selected("0"), "bn8 0 stays off");
+static_assert(!gemm_q_bn8_selected("0 "), "bn8 trimmed 0 stays off");
 static_assert(!gemm_q_bn8_selected("false"), "bn8 false stays off");
 static_assert(!gemm_q_bn8_selected("off"), "bn8 off stays off");
 static_assert(!gemm_q_bn8_selected("no"), "bn8 no stays off");
+static_assert(!gemm_q_bn8_selected("yes"), "bn8 yes fails closed like parse_default_off_named");
 static_assert(!gemm_q_bn8_selected("bogus"), "bn8 bogus fails closed");
 static_assert(gemm_q_bn8_selected("1"), "bn8 1 opts in");
-static_assert(gemm_q_bn8_selected("true"), "bn8 true opts in");
+static_assert(gemm_q_bn8_selected(" true "), "bn8 trimmed true opts in");
 static_assert(gemm_q_bn8_selected("ON"), "bn8 ON opts in");
-static_assert(gemm_q_bn8_selected("yes"), "bn8 yes opts in");
 
 inline bool gemm_q_bn8_enabled() {
-    static const bool enabled = gemm_q_bn8_selected(std::getenv("FIFI_CUDA_GEMM_Q_BN8"));
+    static const bool enabled =
+        fifi_cuda_env::parse_default_off_named("FIFI_CUDA_GEMM_Q_BN8",
+                                               std::getenv("FIFI_CUDA_GEMM_Q_BN8"));
     return enabled;
 }
 

@@ -1006,7 +1006,12 @@ struct Bn8Sample {
 
 fn bn8_median_us(mut samples: Vec<f64>) -> f64 {
     samples.sort_by(f64::total_cmp);
-    samples[samples.len() / 2]
+    let mid = samples.len() / 2;
+    if samples.len().is_multiple_of(2) {
+        0.5 * (samples[mid - 1] + samples[mid])
+    } else {
+        samples[mid]
+    }
 }
 
 fn run_bn8_case(
@@ -1101,6 +1106,8 @@ fn collect_bn8_samples() -> Option<Vec<Bn8Sample>> {
         GemmQType::Q3K,
         GemmQType::Iq3Xxs,
         GemmQType::Iq4Xs,
+        GemmQType::Iq1S,
+        GemmQType::Iq1M,
         GemmQType::Mxfp4,
     ];
     let shapes = [
@@ -1125,7 +1132,7 @@ fn collect_bn8_samples() -> Option<Vec<Bn8Sample>> {
 #[ignore = "requires an admitted CUDA device"]
 fn gemm_q_dense_bn8_parity_and_bench() {
     const CHILD_PATH_ENV: &str = "GEMM_Q_BN8_CHILD_OUT";
-    const SWITCH_ENV: &str = "FIFI_CUDA_GEMM_Q_BN8";
+    const BN8_SWITCH_ENV: &str = "FIFI_CUDA_GEMM_Q_BN8";
 
     if let Some(out_path) = std::env::var_os(CHILD_PATH_ENV) {
         let Some(samples) = collect_bn8_samples() else {
@@ -1159,18 +1166,21 @@ fn gemm_q_dense_bn8_parity_and_bench() {
             .expect("crate-qualified module path")
             .1
     );
-    let output = std::process::Command::new(exe)
-        .args([
-            &test_path,
-            "--ignored",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD_PATH_ENV, &out_path)
-        .env(SWITCH_ENV, "1")
-        .output()
-        .expect("spawn bn8 child");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([
+        &test_path,
+        "--ignored",
+        "--exact",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env(CHILD_PATH_ENV, &out_path);
+    if std::env::var_os(BN8_SWITCH_ENV).is_some() {
+        cmd.env_remove(BN8_SWITCH_ENV);
+    } else {
+        cmd.env(BN8_SWITCH_ENV, "1");
+    }
+    let output = cmd.output().expect("spawn bn8 child");
     let blob = std::fs::read(&out_path).ok();
     let _ = std::fs::remove_file(&out_path);
     assert!(
