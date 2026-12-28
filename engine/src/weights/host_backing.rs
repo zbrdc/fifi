@@ -1409,7 +1409,8 @@ mod tests {
         assert_eq!(expert_id.checkpoint_digest, id1.checkpoint_digest);
         assert_eq!(expert_id.shard_index, 1);
 
-        // Open directly via open_admitted (may skip on non-Linux or Provenance::Bare hosts).
+        // Open directly via open_admitted (may refuse on non-Linux, Provenance::Bare, or
+        // unified-memory hosts, where file mappings share the device DRAM pool).
         let opened = SharedHostWeightBacking::open_admitted(&paths, &lens, false).expect("open");
         let backing = match opened {
             Ok(b) => b,
@@ -1419,11 +1420,12 @@ mod tests {
                         || reason == "cgroup_room_insufficient"
                         || reason == "host_spare_below_margin"
                         || reason == "host_spare_insufficient_for_backing"
+                        || reason == "integrated_unified_memory_uses_cold_stream"
                         || (!cfg!(target_os = "linux") && reason == "host_facts_unavailable"),
                     "unexpected admission refusal: {reason}"
                 );
                 // Still exercise the core SharedHostWeightBacking reader/staging/reclaim engine
-                // directly over MappedFile on Provenance::Bare / non-Linux hosts.
+                // directly over MappedFile on every host the admission refused.
                 let mapped = vec![
                     MappedFile::open(&shard_a, payload_a.len() as u64).expect("map a"),
                     MappedFile::open(&shard_b, payload_b.len() as u64).expect("map b"),
