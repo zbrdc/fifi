@@ -39,18 +39,18 @@ pub(crate) fn uses_qwen36_options(family: &str) -> bool {
 
 /// Whether `serve --model` and `POST /v1/engines` accept an explicit `context_limit` for `family`.
 pub(crate) fn supports_runtime_context_limit(family: &str) -> bool {
-    super::family_registry::supports_runtime_context_limit(family)
+    crate::family::registry::supports_runtime_context_limit(family)
 }
 
 /// The `kv_dtype` values accepted by `serve --model` and `POST /v1/engines` for `family`.
 pub(crate) fn supported_runtime_kv_dtypes(family: &str) -> &'static [&'static str] {
-    super::family_registry::supported_runtime_kv_dtypes(family)
+    crate::family::registry::supported_runtime_kv_dtypes(family)
 }
 
 /// Authoritative runtime start capabilities for every family `serve --model` / `POST /v1/engines`
 /// can derive, keyed by family name for `GET /v1/system`.
 pub(crate) fn runtime_launch_families() -> Vec<(&'static str, bool, &'static [&'static str])> {
-    super::family_registry::runtime_launch_families()
+    crate::family::registry::runtime_launch_families()
 }
 
 /// The listen address of a simplified startup, matching the shipped configurations (loopback).
@@ -1116,11 +1116,11 @@ fn select_family(
     inspection: &inspect::ModelInspection,
 ) -> Result<String, StartupError> {
     if let Some(family) = &args.family {
-        if super::family_registry::is_detectable_family(family)
+        if crate::family::registry::is_detectable_family(family)
             || family == sensenova::FAMILY
             || family == sensenova::decision::FAMILY
             || family == nemochonk::FAMILY
-            || super::family_registry::gguf_architecture_families().any(|(_, name)| name == family)
+            || crate::family::registry::gguf_architecture_families().any(|(_, name)| name == family)
         {
             return Ok(family.clone());
         }
@@ -1133,7 +1133,7 @@ fn select_family(
     if args.model_dir.is_file() && inspection.inkling_ggufs().next().is_some() {
         return Ok(inkling2_mini::FAMILY.into());
     }
-    let mut matches: Vec<&str> = super::family_registry::detectable_families()
+    let mut matches: Vec<&str> = crate::family::registry::detectable_families()
         .filter(|(_, types)| {
             types
                 .iter()
@@ -1146,7 +1146,7 @@ fn select_family(
     // A directory with no `config.json` model_type is identified by the architecture its weights
     // file declares.
     if matches.is_empty() {
-        matches = super::family_registry::gguf_architecture_families()
+        matches = crate::family::registry::gguf_architecture_families()
             .filter(|(architecture, _)| {
                 inspection
                     .gguf_files
@@ -1236,11 +1236,11 @@ fn select_weight_format(has_gguf: bool, has_safetensors: bool) -> &'static str {
 }
 
 fn detectable_names() -> String {
-    super::family_registry::detectable_families()
+    crate::family::registry::detectable_families()
         .map(|(name, _)| name)
         .chain(std::iter::once(sensenova::FAMILY))
         .chain(std::iter::once(nemochonk::FAMILY))
-        .chain(super::family_registry::gguf_architecture_families().map(|(_, name)| name))
+        .chain(crate::family::registry::gguf_architecture_families().map(|(_, name)| name))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1860,7 +1860,7 @@ mod tests {
 
     #[test]
     fn every_architecture_of_the_shared_table_identifies_its_family() {
-        for (architecture, family) in crate::server::family_registry::gguf_architecture_families() {
+        for (architecture, family) in crate::family::registry::gguf_architecture_families() {
             let dir = directory_of_architecture(architecture);
             let discovered = discover(&args_for(dir.path()))
                 .unwrap_or_else(|error| panic!("{architecture}: {}", error.0));
@@ -1952,7 +1952,7 @@ mod tests {
 
     #[test]
     fn a_row_outside_the_qwen_families_starts_from_a_bare_entry_that_prints_as_it_starts() {
-        for (architecture, family) in crate::server::family_registry::gguf_architecture_families() {
+        for (architecture, family) in crate::family::registry::gguf_architecture_families() {
             if super::uses_qwen36_options(family) {
                 continue;
             }

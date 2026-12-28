@@ -17,7 +17,6 @@ mod decision;
 mod engines;
 mod error;
 mod fake;
-pub(crate) mod family_registry;
 #[cfg(test)]
 mod family_registry_tests;
 mod fetch_name;

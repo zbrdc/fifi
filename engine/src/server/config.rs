@@ -49,7 +49,7 @@ pub(crate) use crate::family::minicpm::minicpm5::serve::FAMILY as MINICPM5_FAMIL
 pub(crate) const MINICPM5_ARCHITECTURE: &str = crate::family::minicpm::minicpm5::ARCHITECTURE;
 
 /// Why the engine does not serve a GGUF architecture not registered with
-/// `gguf_architecture: Some(...)` in [`super::family_registry::FAMILY_METADATA`], for the refusal
+/// `gguf_architecture: Some(...)` in [`crate::family::registry::FAMILY_METADATA`], for the refusal
 /// text. An architecture with no line is simply not a family of this engine.
 pub(crate) fn gguf_architecture_note(architecture: &str) -> Option<&'static str> {
     Some(match architecture {
@@ -68,9 +68,9 @@ pub(crate) fn gguf_architecture_note(architecture: &str) -> Option<&'static str>
     })
 }
 
-/// The GGUF architectures registered in [`super::family_registry::FAMILY_METADATA`], for refusal text.
+/// The GGUF architectures registered in [`crate::family::registry::FAMILY_METADATA`], for refusal text.
 pub(crate) fn known_gguf_architectures() -> String {
-    super::family_registry::gguf_architecture_families()
+    crate::family::registry::gguf_architecture_families()
         .map(|(architecture, _)| architecture)
         .collect::<Vec<_>>()
         .join(", ")
@@ -417,8 +417,8 @@ impl EngineConfig {
         Option<&crate::family::kv_disk::KvCacheOptions>,
         &'static str,
     )> {
-        use super::family_registry::KvCacheSlot;
-        match super::family_registry::kv_cache_slot(&self.family) {
+        use crate::family::registry::KvCacheSlot;
+        match crate::family::registry::kv_cache_slot(&self.family) {
             KvCacheSlot::None => None,
             KvCacheSlot::TopLevel(dir) => Some((self.kv_cache.as_ref(), dir)),
             KvCacheSlot::Qwen36 => Some((
@@ -585,13 +585,13 @@ impl Config {
     }
 
     fn fold_kv_cache_collect(&mut self, errors: &mut Vec<String>) {
-        use super::family_registry::KvCacheSlot;
+        use crate::family::registry::KvCacheSlot;
         for (index, engine) in self.engines.iter_mut().enumerate() {
             let Some(cache) = engine.kv_cache.take() else {
                 continue;
             };
             let refuse = |why: &str| format!("engines[{index}] sets kv_cache, which {why}");
-            match super::family_registry::kv_cache_slot(&engine.family) {
+            match crate::family::registry::kv_cache_slot(&engine.family) {
                 KvCacheSlot::Qwen36 => {
                     let options = engine.qwen36.get_or_insert_with(Default::default);
                     if options.kv_cache.is_some() {
@@ -879,7 +879,7 @@ fn collect_engine_family_errors(index: usize, engine: &EngineConfig, errors: &mu
         ));
     }
     if engine.context_limit.is_some()
-        && !super::family_registry::accepts_context_limit(engine.family.as_str())
+        && !crate::family::registry::accepts_context_limit(engine.family.as_str())
     {
         errors.push(format!(
             "engines[{index}] sets context_limit, which only the {FAKE_FAMILY} family and the {INKLING_FAMILY}, {INKLING2_FAMILY}, {RAON1_FAMILY}, {MINICPM5_FAMILY}, {SENSENOVA_FAMILY}, {NEMOCHONK_FAMILY}, {MELLUM_FAMILY}, {FLINT_FAMILY}, and {} families take",
@@ -929,12 +929,12 @@ fn collect_engine_family_errors(index: usize, engine: &EngineConfig, errors: &mu
     {
         errors.push(format!("engines[{index}].tokenizer_dir: {error}"));
     }
-    if !super::family_registry::is_known_family(&engine.family) {
+    if !crate::family::registry::is_known_family(&engine.family) {
         errors.push(format!(
             "engine {} has family {}, which this build does not support (supported: {})",
             engine.id,
             engine.family,
-            super::family_registry::family_names_joined()
+            crate::family::registry::family_names_joined()
         ));
     }
 }

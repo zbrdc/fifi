@@ -286,8 +286,8 @@ fn evaluate(
 
     let family = identify_family(inspection, candidate, &mut checks);
     let kind = family.as_deref().map_or(
-        crate::server::family_registry::PreflightKind::Shallow,
-        crate::server::family_registry::preflight_kind,
+        crate::family::registry::PreflightKind::Shallow,
+        crate::family::registry::preflight_kind,
     );
     let ctx = PreflightCtx {
         model_dir,
@@ -312,11 +312,11 @@ struct PreflightCtx<'a> {
 }
 
 fn dispatch_family_preflight(
-    kind: crate::server::family_registry::PreflightKind,
+    kind: crate::family::registry::PreflightKind,
     ctx: PreflightCtx<'_>,
     mut checks: Vec<Check>,
 ) -> PreflightReport {
-    use crate::server::family_registry::PreflightKind;
+    use crate::family::registry::PreflightKind;
     match kind {
         PreflightKind::SenseNova => {
             // The general inventory above read every .gguf file in the directory; this family
@@ -820,7 +820,7 @@ fn identify_family(
     checks: &mut Vec<Check>,
 ) -> Option<String> {
     if let Some(family) = &candidate.family {
-        if crate::server::family_registry::is_known_family(family) {
+        if crate::family::registry::is_known_family(family) {
             checks.push(Check::new(
                 "family",
                 CheckStatus::Pass,
@@ -833,7 +833,7 @@ fn identify_family(
             CheckStatus::Fail,
             format!(
                 "family {family} is not recognized by this build (supported: {})",
-                crate::server::family_registry::family_names_joined()
+                crate::family::registry::family_names_joined()
             ),
         ));
         return None;
@@ -850,7 +850,7 @@ fn identify_family(
         return Some(family.to_string());
     }
     let by_architecture = inspection.gguf_files.iter().find_map(|fact| {
-        crate::server::family_registry::gguf_architecture_families()
+        crate::family::registry::gguf_architecture_families()
             .find(|(architecture, _)| fact.architecture.as_deref() == Some(*architecture))
             .map(|(architecture, family)| (fact, architecture, family))
     });
@@ -896,7 +896,7 @@ fn identify_family(
         CheckStatus::Fail,
         format!(
             "the family cannot be identified from this directory; pass --family (supported: {})",
-            crate::server::family_registry::family_names_joined()
+            crate::family::registry::family_names_joined()
         ),
     ));
     None

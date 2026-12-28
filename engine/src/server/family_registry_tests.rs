@@ -123,7 +123,7 @@ fn gemma4_row_refuses_without_a_bolt_model() {
 /// members (flash-next and dense) whatever their literal names.
 #[test]
 fn every_family_the_config_gate_accepts_resolves_through_the_registry() {
-    for family in crate::server::family_registry::family_names() {
+    for family in crate::family::registry::family_names() {
         if family == crate::family::spec::QWEN_FAMILY {
             // The lineage alias never reaches a starter: `Config::from_file` rewrites it to
             // the shape of the model its directory holds before anything reads the name.
@@ -160,7 +160,7 @@ fn unknown_family_error_text_is_the_config_gate_text() {
     let error = crate::server::config::Config::from_file(&path).expect_err("unknown family");
     let expected = format!(
         "engine e1 has family gemma4-someday, which this build does not support (supported: {})",
-        crate::server::family_registry::family_names_joined()
+        crate::family::registry::family_names_joined()
     );
     assert_eq!(
         error.to_string(),
@@ -252,23 +252,23 @@ fn mellum2_1_row_accepts_context_limit_and_enforces_metal_gate() {
     }
 }
 
-/// Pins `server::family_registry::FAMILY_METADATA` against `run::FAMILY_STARTERS`,
+/// Pins `family::registry::FAMILY_METADATA` against `run::FAMILY_STARTERS`,
 /// `family::chat_protocols::protocols_for_family`, and runtime launch capabilities so a new
 /// family cannot drift across tables silently.
 #[test]
 fn family_metadata_matches_all_server_and_protocol_tables() {
-    use super::family_registry;
+    use crate::family::registry;
     use std::collections::BTreeSet;
 
-    let meta_names: Vec<&str> = family_registry::family_names().collect();
+    let meta_names: Vec<&str> = registry::family_names().collect();
 
     let meta_unique: BTreeSet<&str> = meta_names.iter().copied().collect();
     assert_eq!(meta_unique.len(), meta_names.len());
 
-    let meta_gguf: BTreeSet<(&str, &str)> = family_registry::gguf_architecture_families().collect();
+    let meta_gguf: BTreeSet<(&str, &str)> = registry::gguf_architecture_families().collect();
     let meta_gguf_arches: BTreeSet<&str> = meta_gguf.iter().map(|(arch, _)| *arch).collect();
     assert_eq!(meta_gguf_arches.len(), meta_gguf.len());
-    let meta_detect: BTreeSet<(&str, &[&str])> = family_registry::detectable_families().collect();
+    let meta_detect: BTreeSet<(&str, &[&str])> = registry::detectable_families().collect();
 
     let meta_starters: BTreeSet<&str> = meta_names
         .iter()
@@ -290,129 +290,107 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
     expected_launchable.insert(crate::family::qwen::sensenova::FAMILY);
     expected_launchable.insert(crate::family::qwen::sensenova::decision::FAMILY);
     expected_launchable.insert(crate::family::nemochonk::FAMILY);
-    let actual_launchable: BTreeSet<&str> = family_registry::FAMILY_METADATA
+    let actual_launchable: BTreeSet<&str> = registry::FAMILY_METADATA
         .iter()
         .filter(|e| e.runtime_launchable)
         .map(|e| e.name)
         .collect();
     assert_eq!(actual_launchable, expected_launchable);
 
-    let kv_slots: Vec<(&str, family_registry::KvCacheSlot)> = family_registry::FAMILY_METADATA
+    let kv_slots: Vec<(&str, registry::KvCacheSlot)> = registry::FAMILY_METADATA
         .iter()
         .map(|e| (e.name, e.kv_cache_slot))
         .collect();
     assert_eq!(
         kv_slots,
         vec![
-            ("fake", family_registry::KvCacheSlot::None),
+            ("fake", registry::KvCacheSlot::None),
             (
                 "qwen3_8_flash_next",
-                family_registry::KvCacheSlot::TopLevel("flash_next")
+                registry::KvCacheSlot::TopLevel("flash_next")
             ),
-            ("qwen3_6_35b_a3b", family_registry::KvCacheSlot::Qwen36),
-            ("qwen3_8_27b_dense", family_registry::KvCacheSlot::Qwen36),
-            ("qwen", family_registry::KvCacheSlot::None),
-            ("flint", family_registry::KvCacheSlot::TopLevel("flint")),
-            (
-                "nemotron35",
-                family_registry::KvCacheSlot::TopLevel("nemotron35")
-            ),
-            ("gemma4", family_registry::KvCacheSlot::Gemma4),
+            ("qwen3_6_35b_a3b", registry::KvCacheSlot::Qwen36),
+            ("qwen3_8_27b_dense", registry::KvCacheSlot::Qwen36),
+            ("qwen", registry::KvCacheSlot::None),
+            ("flint", registry::KvCacheSlot::TopLevel("flint")),
+            ("nemotron35", registry::KvCacheSlot::TopLevel("nemotron35")),
+            ("gemma4", registry::KvCacheSlot::Gemma4),
             (
                 "inkling2_mini",
-                family_registry::KvCacheSlot::TopLevel("inkling2_mini")
+                registry::KvCacheSlot::TopLevel("inkling2_mini")
             ),
-            (
-                "sensenova",
-                family_registry::KvCacheSlot::TopLevel("sensenova")
-            ),
-            ("sensenova_decision", family_registry::KvCacheSlot::None),
-            ("raon1", family_registry::KvCacheSlot::TopLevel("raon1")),
-            (
-                "inkling2_loop",
-                family_registry::KvCacheSlot::TopLevel("inkling2")
-            ),
-            (
-                "mellum2_1",
-                family_registry::KvCacheSlot::TopLevel("mellum2_1")
-            ),
-            (
-                "minicpm5",
-                family_registry::KvCacheSlot::TopLevel("minicpm5")
-            ),
+            ("sensenova", registry::KvCacheSlot::TopLevel("sensenova")),
+            ("sensenova_decision", registry::KvCacheSlot::None),
+            ("raon1", registry::KvCacheSlot::TopLevel("raon1")),
+            ("inkling2_loop", registry::KvCacheSlot::TopLevel("inkling2")),
+            ("mellum2_1", registry::KvCacheSlot::TopLevel("mellum2_1")),
+            ("minicpm5", registry::KvCacheSlot::TopLevel("minicpm5")),
             (
                 "muse_glimmer",
-                family_registry::KvCacheSlot::TopLevel("muse_glimmer")
+                registry::KvCacheSlot::TopLevel("muse_glimmer")
             ),
-            (
-                "nemochonk",
-                family_registry::KvCacheSlot::TopLevel("nemochonk")
-            ),
+            ("nemochonk", registry::KvCacheSlot::TopLevel("nemochonk")),
             (
                 "nemotron_h_moe",
-                family_registry::KvCacheSlot::TopLevel("nemotron_h_moe")
+                registry::KvCacheSlot::TopLevel("nemotron_h_moe")
             ),
         ]
     );
     assert_eq!(
-        family_registry::kv_cache_slot("unknown"),
-        family_registry::KvCacheSlot::None
+        registry::kv_cache_slot("unknown"),
+        registry::KvCacheSlot::None
     );
 
-    let preflight_kinds: Vec<(&str, family_registry::PreflightKind)> =
-        family_registry::FAMILY_METADATA
-            .iter()
-            .map(|e| {
-                assert_eq!(
-                    family_registry::preflight_kind(e.name),
-                    e.preflight,
-                    "preflight_kind({}) disagreed with FAMILY_METADATA",
-                    e.name
-                );
-                (e.name, e.preflight)
-            })
-            .collect();
+    let preflight_kinds: Vec<(&str, registry::PreflightKind)> = registry::FAMILY_METADATA
+        .iter()
+        .map(|e| {
+            assert_eq!(
+                registry::preflight_kind(e.name),
+                e.preflight,
+                "preflight_kind({}) disagreed with FAMILY_METADATA",
+                e.name
+            );
+            (e.name, e.preflight)
+        })
+        .collect();
     assert_eq!(
         preflight_kinds,
         vec![
-            ("fake", family_registry::PreflightKind::Shallow),
-            (
-                "qwen3_8_flash_next",
-                family_registry::PreflightKind::FlashNext
-            ),
-            ("qwen3_6_35b_a3b", family_registry::PreflightKind::Qwen36),
-            ("qwen3_8_27b_dense", family_registry::PreflightKind::Shallow),
-            ("qwen", family_registry::PreflightKind::Shallow),
-            ("flint", family_registry::PreflightKind::Flint),
-            ("nemotron35", family_registry::PreflightKind::Shallow),
-            ("gemma4", family_registry::PreflightKind::Gemma4),
-            ("inkling2_mini", family_registry::PreflightKind::Shallow),
-            ("sensenova", family_registry::PreflightKind::SenseNova),
+            ("fake", registry::PreflightKind::Shallow),
+            ("qwen3_8_flash_next", registry::PreflightKind::FlashNext),
+            ("qwen3_6_35b_a3b", registry::PreflightKind::Qwen36),
+            ("qwen3_8_27b_dense", registry::PreflightKind::Shallow),
+            ("qwen", registry::PreflightKind::Shallow),
+            ("flint", registry::PreflightKind::Flint),
+            ("nemotron35", registry::PreflightKind::Shallow),
+            ("gemma4", registry::PreflightKind::Gemma4),
+            ("inkling2_mini", registry::PreflightKind::Shallow),
+            ("sensenova", registry::PreflightKind::SenseNova),
             (
                 "sensenova_decision",
-                family_registry::PreflightKind::SenseNovaDecision
+                registry::PreflightKind::SenseNovaDecision
             ),
-            ("raon1", family_registry::PreflightKind::Raon1CudaOnly),
-            ("inkling2_loop", family_registry::PreflightKind::Inkling2),
-            ("mellum2_1", family_registry::PreflightKind::Shallow),
-            ("minicpm5", family_registry::PreflightKind::Shallow),
-            ("muse_glimmer", family_registry::PreflightKind::MuseGlimmer),
-            ("nemochonk", family_registry::PreflightKind::NemoChonk),
-            ("nemotron_h_moe", family_registry::PreflightKind::Shallow),
+            ("raon1", registry::PreflightKind::Raon1CudaOnly),
+            ("inkling2_loop", registry::PreflightKind::Inkling2),
+            ("mellum2_1", registry::PreflightKind::Shallow),
+            ("minicpm5", registry::PreflightKind::Shallow),
+            ("muse_glimmer", registry::PreflightKind::MuseGlimmer),
+            ("nemochonk", registry::PreflightKind::NemoChonk),
+            ("nemotron_h_moe", registry::PreflightKind::Shallow),
         ]
     );
     assert_eq!(
-        family_registry::preflight_kind("unknown"),
-        family_registry::PreflightKind::Shallow
+        registry::preflight_kind("unknown"),
+        registry::PreflightKind::Shallow
     );
 
-    let route_trace_families: Vec<&str> = family_registry::FAMILY_METADATA
+    let route_trace_families: Vec<&str> = registry::FAMILY_METADATA
         .iter()
-        .filter(|e| family_registry::supports_route_trace(e.name))
+        .filter(|e| registry::supports_route_trace(e.name))
         .map(|e| e.name)
         .collect();
     assert_eq!(route_trace_families, vec!["qwen3_6_35b_a3b"]);
-    assert!(!family_registry::supports_route_trace("unknown"));
+    assert!(!registry::supports_route_trace("unknown"));
 }
 
 /// Every concrete family in `FAMILY_METADATA` (excluding the `qwen` alias resolved prior to
@@ -420,10 +398,10 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
 /// than falling through to `"unrecognized family"`.
 #[test]
 fn all_registered_families_have_admission_planners() {
-    use super::family_registry;
+    use crate::family::registry;
 
     let missing_dir = tempfile::tempdir().expect("tempdir");
-    for entry in family_registry::FAMILY_METADATA {
+    for entry in registry::FAMILY_METADATA {
         if entry.name == crate::family::QWEN_FAMILY {
             continue;
         }

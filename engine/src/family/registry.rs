@@ -93,7 +93,9 @@ pub(crate) struct FamilyMeta {
 /// Authoritative registration metadata for all 17 families recognized by this build.
 pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     FamilyMeta {
-        name: super::fake::FAMILY,
+        // `server::fake` owns this name. The literal keeps the family tree free of a reference
+        // into the server; the starter linkage test fails if the two names ever differ.
+        name: "fake",
         preflight: PreflightKind::Shallow,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,

@@ -258,7 +258,7 @@ pub(crate) async fn add(
     let bare_family = body.family.clone().filter(|family| {
         state.supervised_engines()
             && super::run::holds_memory_until_restart(family)
-            && !super::family_registry::is_detectable_family(family)
+            && !crate::family::registry::is_detectable_family(family)
     });
     // The hub page adds an engine by directory alone, so a pack the request
     // names no family for is recognised by what it holds. A family the

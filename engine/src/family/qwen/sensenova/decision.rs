@@ -53,7 +53,7 @@ use crate::{
     weights::{GgufHeader, GgufLimits, GgufWeights, MetaValue, shared_header},
 };
 
-/// Serving family identifier registered in `server::family_registry`.
+/// Serving family identifier registered in `family::registry`.
 pub(crate) const FAMILY: &str = "sensenova_decision";
 const ARCHITECTURE: &str = "qwen35";
 /// `qwen35.decision.type`: the one checkpoint this module reads.

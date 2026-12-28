@@ -130,6 +130,7 @@ pub mod raon;
     reason = "the recipe types are live in the Flash-Next GGUF loader (qwen4_recipe and the native step module); StepStateLayout::from_recipe is test-only until S5.4 opens a model from the recipe"
 )]
 pub(crate) mod recipe;
+pub(crate) mod registry;
 #[cfg_attr(
     not(all(feature = "native-cuda", target_os = "linux")),
     allow(dead_code, reason = "CUDA decode step is the active producer")

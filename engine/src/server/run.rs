@@ -578,7 +578,7 @@ fn start_engines(file: &Config) -> Result<(Vec<Engine>, Vec<EngineEntry>), Start
     })) && file
         .engines
         .iter()
-        .filter(|entry| super::family_registry::metal_resident_on_mlx(&entry.family))
+        .filter(|entry| crate::family::registry::metal_resident_on_mlx(&entry.family))
         .count()
         > 1
     {
@@ -2323,7 +2323,7 @@ fn start_mellum(
 
 /// Starter dispatch for recognized families, not a list of usable backends.
 /// The config gate owns the unknown-family rejection text.
-/// Per-family policy flags live in `super::family_registry::FAMILY_METADATA`.
+/// Per-family policy flags live in `crate::family::registry::FAMILY_METADATA`.
 const FAMILY_STARTERS: &[(&str, Starter)] = &[
     (flint::FAMILY, start_flint),
     (muse_glimmer::FAMILY, start_muse_glimmer),
@@ -2349,7 +2349,7 @@ const FAMILY_STARTERS: &[(&str, Starter)] = &[
 /// refuses a second start. Stopping such an engine ends its jobs but returns no memory until the
 /// server process restarts.
 pub(crate) fn holds_memory_until_restart(family: &str) -> bool {
-    super::family_registry::holds_memory_until_restart(family)
+    crate::family::registry::holds_memory_until_restart(family)
 }
 
 /// The per-entry prefix-reuse decision, pure in its inputs so the family exclusion is testable
@@ -3866,7 +3866,7 @@ mod tests {
         // The one-model rule reads this column, so the pinned set is the
         // contract: exactly the MLX families carry the flag. A new family
         // must choose its column deliberately - this test names the choice.
-        let metal: Vec<&str> = crate::server::family_registry::FAMILY_METADATA
+        let metal: Vec<&str> = crate::family::registry::FAMILY_METADATA
             .iter()
             .filter(|entry| entry.metal_resident_on_mlx)
             .map(|entry| entry.name)
