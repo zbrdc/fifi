@@ -1977,23 +1977,105 @@ mod host_tests {
         assert!(plan.validate_against_resource_ledger(&discrete).is_err());
         drop(nvme_peer);
 
-        // Joint Host RAM conservation: 20 GiB available fits 12 GiB cold experts + ~7 GiB host
-        // overhead when host KV is 0, but CANNOT fit both 12 GiB cold experts AND 4 GiB host KV
-        // without a disk ring — TierPlan must fail closed rather than double-counting Host RAM.
+        // Boundary checks for top_k validation (`top_k == 0`, `top_k > experts`, `top_k == experts`).
+        let top_k_zero = TierInputs {
+            shape: TierShape { top_k: 0, ..shape },
+            ..inputs
+        };
+        let err_zero = TierPlan::new_joint_with_kv_tiers(
+            &top_k_zero,
+            None,
+            JointTieredMode::Legacy,
+            bounded_spec,
+        )
+        .expect_err("top_k == 0 must be refused");
+        assert!(format!("{err_zero:?}").contains("top_k 0 is outside 1..=64"));
+        let top_k_over = TierInputs {
+            shape: TierShape { top_k: 65, ..shape },
+            ..inputs
+        };
+        let err_over = TierPlan::new_joint_with_kv_tiers(
+            &top_k_over,
+            None,
+            JointTieredMode::Legacy,
+            bounded_spec,
+        )
+        .expect_err("top_k > experts must be refused");
+        assert!(format!("{err_over:?}").contains("top_k 65 is outside 1..=64"));
+        let top_k_exact = TierInputs {
+            shape: TierShape { top_k: 64, ..shape },
+            vram: VramBudget {
+                usable: 24 * GIB,
+                ..inputs.vram
+            },
+            ..inputs
+        };
+        TierPlan::new_joint_with_kv_tiers(
+            &top_k_exact,
+            None,
+            JointTieredMode::Legacy,
+            bounded_spec,
+        )
+        .expect("top_k == experts must be accepted");
+
+        // Joint Host RAM conservation: with total=32 GiB (os_floor=8 GiB) and HostTerms::DEFAULT
+        // (engine_heap=3 GiB, margin=2 GiB, slot/ngram overhead ~212 MiB), 27 GiB available fits
+        // 12 GiB cold experts (+1 spare 64 MiB slot = ~25.27 GiB total) when host KV is 0, but
+        // CANNOT fit an extra 4 GiB host KV (~29.27 GiB total) without a disk ring.
+        let no_host_kv_spec = KvTierSpec {
+            vram_kv_cap_bytes: Some(GIB),
+            host_kv_allowed: 0,
+            nvme_kv_allowed: 8 * GIB,
+        };
         let tight_host = TierInputs {
+            host: HostFrame::with_default_terms(HostMemory::from_pair(32 * GIB, 27 * GIB)),
+            ring_backing_bytes: 0,
+            ..inputs
+        };
+        let fit_no_host_kv = TierPlan::new_joint_with_kv_tiers(
+            &tight_host,
+            None,
+            JointTieredMode::Legacy,
+            no_host_kv_spec,
+        )
+        .expect("27 GiB available fits 12 GiB cold experts when host KV is 0");
+        assert_eq!(fit_no_host_kv.kv_placement().host_bytes, 0);
+        let host_kv_err = TierPlan::new_joint_with_kv_tiers(
+            &tight_host,
+            None,
+            JointTieredMode::Legacy,
+            bounded_spec,
+        )
+        .expect_err("host KV + pinned experts must not double-count Host RAM");
+        let host_kv_msg = format!("{host_kv_err:?}");
+        assert!(
+            host_kv_msg.contains("48 experts outside the 16 slots"),
+            "unexpected outside-expert refusal text: {host_kv_msg}"
+        );
+        assert!(
+            host_kv_msg.contains("alongside 4294967296 host-KV bytes"),
+            "unexpected host-KV refusal note: {host_kv_msg}"
+        );
+        let no_host_kv_refuse = TierInputs {
             host: HostFrame::with_default_terms(HostMemory::from_pair(32 * GIB, 20 * GIB)),
             ring_backing_bytes: 0,
             ..inputs
         };
+        let no_kv_err = TierPlan::new_joint_with_kv_tiers(
+            &no_host_kv_refuse,
+            None,
+            JointTieredMode::Legacy,
+            no_host_kv_spec,
+        )
+        .expect_err("20 GiB available refuses 12 GiB cold experts even without host KV");
+        let no_kv_msg = format!("{no_kv_err:?}");
         assert!(
-            TierPlan::new_joint_with_kv_tiers(
-                &tight_host,
-                None,
-                JointTieredMode::Legacy,
-                bounded_spec,
-            )
-            .is_err(),
-            "host KV + pinned experts must not double-count Host RAM"
+            no_kv_msg.contains("48 experts outside the 16 slots"),
+            "unexpected outside-expert refusal text: {no_kv_msg}"
+        );
+        assert!(
+            !no_kv_msg.contains("host-KV bytes"),
+            "host-KV note must be omitted when host_bytes == 0: {no_kv_msg}"
         );
 
         // Discrete VRAM and Host RAM refusal symmetry.
