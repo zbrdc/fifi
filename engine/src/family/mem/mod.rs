@@ -183,6 +183,10 @@ pub(crate) const HOST_MARGIN_BYTES: u64 = 2 * GIB;
 /// and allocator overhead.
 pub(crate) const CUDA_HOST_STAGING_RESERVE: u64 = 256 << 20;
 
+/// Host DMA ring slot count (`RING_DEPTH * RING_BATCH`) shared by `UngatedExpertStore` and
+/// admission geometry.
+pub(crate) const CUDA_UNGATED_RING_SLOTS: u64 = 16;
+
 /// The flat headroom an admission of one host object (a mapped expert set, a saved prefix, the
 /// tiered path's scratch and heap) keeps free beside it. These admissions keep no OS floor yet;
 /// moving them under [`os_floor_of`] changes what they admit, so it is its own change.

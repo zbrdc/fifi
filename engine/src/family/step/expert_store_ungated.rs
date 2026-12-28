@@ -27,7 +27,7 @@ use crate::family::mem::resource_ledger::{
     ExpertResidencyLedgerInput, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
     parse_tristate_switch, resolve_qualified_switch,
 };
-use crate::family::mem::{CUDA_HOST_STAGING_RESERVE, HostFacts};
+use crate::family::mem::{CUDA_HOST_STAGING_RESERVE, CUDA_UNGATED_RING_SLOTS, HostFacts};
 use crate::family::step::rows::{Rows, StepIo};
 use crate::kernels::cuda::resident::block_ops::BlockOp;
 use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall;
@@ -42,6 +42,7 @@ use crate::weights::{GgufType, GgufWeights, page_cache};
 const F32: usize = size_of::<f32>();
 const RING_DEPTH: usize = 4;
 const RING_BATCH: usize = 4;
+const _: () = assert!((RING_DEPTH * RING_BATCH) as u64 == CUDA_UNGATED_RING_SLOTS);
 const MAX_STAGE_SLOTS: usize = 64;
 const PINNED_FILL_CHUNK: usize = 64 << 20;
 /// Opt-in tri-state switch (`1`/`true`/`on`/`yes` enables zero-copy `cudaHostAllocMapped`
@@ -260,6 +261,24 @@ fn plan_host_pinned_with_spare(cold_bytes: &[u64], host_spare: u64) -> Vec<bool>
         }
     }
     mask
+}
+
+/// Returns the minimum count of trailing pinned layers whose summed bytes reach `need_bytes`.
+/// Returns `0` for `need_bytes == 0` and `pinned_sizes.len()` for totals below `need_bytes`.
+fn trailing_unpins_for_disk_ring(pinned_sizes: &[u64], need_bytes: u64) -> usize {
+    if need_bytes == 0 {
+        return 0;
+    }
+    let mut reclaimed = 0u64;
+    let mut count = 0usize;
+    for &bytes in pinned_sizes.iter().rev() {
+        reclaimed = reclaimed.saturating_add(bytes);
+        count += 1;
+        if reclaimed >= need_bytes {
+            break;
+        }
+    }
+    count
 }
 
 /// Selects cold layer indices in `cold_bytes` to pin in host RAM via [`layer_rung::place`].
@@ -726,7 +745,9 @@ impl UngatedExpertStore {
             stage_host_ring_bytes(max_cold_slice)?.1
         };
         let pin_mask = plan_host_pinned_layers(&cold_bytes, cfg.host_budget_bytes, disk_ring_bytes);
+        let planned_all_pinned = pin_mask.iter().all(|&p| p);
         let mut host_pinned_expert_bytes = 0u64;
+        let mut pinned_layers: Vec<(usize, u64)> = Vec::new();
         let mut cold_idx = 0usize;
         let mut pinning_stopped = false;
         for (layer_idx, layer) in layers.iter_mut().enumerate() {
@@ -741,9 +762,42 @@ impl UngatedExpertStore {
             match pin_cold_layer(ctx, &gguf, cfg, layer_idx, layer)? {
                 Some((backing, bytes)) => {
                     host_pinned_expert_bytes = host_pinned_expert_bytes.saturating_add(bytes);
+                    pinned_layers.push((layer_idx, bytes));
                     layer.backing = backing;
                 }
                 None => pinning_stopped = true,
+            }
+        }
+        if planned_all_pinned && pinning_stopped && disk_ring_bytes > 0 {
+            let static_unused = cfg
+                .host_budget_bytes
+                .saturating_sub(CUDA_HOST_STAGING_RESERVE)
+                .saturating_sub(host_pinned_expert_bytes);
+            let unused_budget = match HostFacts::read("ungated stage pool", "UngatedExpertStore") {
+                Ok(facts) => facts.payload_spare().min(static_unused),
+                Err(_) => static_unused,
+            };
+            if unused_budget < disk_ring_bytes {
+                let shortfall = disk_ring_bytes - unused_budget;
+                let sizes: Vec<u64> = pinned_layers.iter().map(|&(_, b)| b).collect();
+                let unpin_count = trailing_unpins_for_disk_ring(&sizes, shortfall);
+                let mut reclaimed = 0u64;
+                for _ in 0..unpin_count {
+                    if let Some((idx, bytes)) = pinned_layers.pop() {
+                        layers[idx].backing = LayerBacking::Disk;
+                        host_pinned_expert_bytes = host_pinned_expert_bytes.saturating_sub(bytes);
+                        reclaimed = reclaimed.saturating_add(bytes);
+                    }
+                }
+                if unpin_count > 0 {
+                    tracing::warn!(
+                        unpin_count,
+                        reclaimed_bytes = reclaimed,
+                        disk_ring_bytes,
+                        shortfall,
+                        "ungated_store: unpinned trailing cold layers to reserve host DMA ring after pinning stopped"
+                    );
+                }
             }
         }
 
@@ -1682,6 +1736,42 @@ mod tests {
             ),
             vec![true, true, false]
         );
+        assert_eq!(
+            plan_host_pinned_layers(&[200, 100], reserve + ring + 299, disk_ring),
+            vec![true, false]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[200, 100], reserve + ring + disk_ring + 199, disk_ring),
+            vec![false, true]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[200, 100], reserve + ring + disk_ring + 200, disk_ring),
+            vec![true, false]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[100, 200], reserve + ring + disk_ring + 99, disk_ring),
+            vec![false, false]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[100, 200], reserve + ring + disk_ring + 100, disk_ring),
+            vec![true, false]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[100, 200], reserve + ring + disk_ring + 299, disk_ring),
+            vec![true, true]
+        );
+    }
+
+    #[test]
+    fn trailing_unpins_for_disk_ring_reclaims_minimum_tail() {
+        assert_eq!(trailing_unpins_for_disk_ring(&[], 0), 0);
+        assert_eq!(trailing_unpins_for_disk_ring(&[100, 50], 0), 0);
+        assert_eq!(trailing_unpins_for_disk_ring(&[100, 50], 1), 1);
+        assert_eq!(trailing_unpins_for_disk_ring(&[100, 50], 50), 1);
+        assert_eq!(trailing_unpins_for_disk_ring(&[100, 50], 51), 2);
+        assert_eq!(trailing_unpins_for_disk_ring(&[100, 50], 150), 2);
+        assert_eq!(trailing_unpins_for_disk_ring(&[100, 50], 500), 2);
+        assert_eq!(trailing_unpins_for_disk_ring(&[100, 200, 50], 250), 2);
     }
 
     #[test]

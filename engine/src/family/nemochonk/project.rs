@@ -20,6 +20,7 @@ use super::{
 };
 
 pub(crate) use crate::family::mem::CUDA_HOST_STAGING_RESERVE;
+use crate::family::mem::CUDA_UNGATED_RING_SLOTS;
 
 /// Bytes of one MXFP4 expert slice in the GGUF block layout using [`GgufType::Mxfp4`] geometry.
 pub(crate) fn mxfp4_slice_bytes(
@@ -46,7 +47,6 @@ pub(crate) fn mxfp4_slice_bytes(
 
 const CUDA_MAX_PIECE: usize = 16;
 const CUDA_STAGE_SLOTS: usize = 32;
-const CUDA_RING_SLOTS: u64 = 16; // RING_DEPTH (4) * RING_BATCH (4) in UngatedExpertStore
 const CUDA_SCRATCH_BASE_BYTES: u64 = 64 << 20;
 
 /// Device- and host-budget arithmetic matching `CudaStep::open` and `UngatedExpertStore`,
@@ -95,7 +95,7 @@ pub(crate) fn cuda_demand_geometry(
         .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: staging VRAM overflow".into()))?;
     let stage_host_ring_bytes = up_bytes
         .max(down_bytes)
-        .checked_mul(CUDA_RING_SLOTS)
+        .checked_mul(CUDA_UNGATED_RING_SLOTS)
         .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: staging ring overflow".into()))?;
     let work_elems = (dense_ff.max(expert_ff) as u64)
         .checked_mul(8)
