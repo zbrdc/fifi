@@ -397,9 +397,10 @@ impl Alloc for OnMetal<'_> {
     }
 }
 
-/// Allocates device-local scratch buffers on a Vulkan device context.
+/// Allocates device-local scratch buffers on a Vulkan device context, reusing one frame for
+/// zero-fills.
 #[cfg(feature = "native-vulkan")]
-pub(crate) struct OnVulkan<'a>(pub(crate) &'a VulkanContext);
+pub(crate) struct OnVulkan<'a>(pub(crate) &'a VulkanContext, pub(crate) &'a VulkanFrame);
 
 #[cfg(feature = "native-vulkan")]
 impl Alloc for OnVulkan<'_> {
@@ -412,8 +413,7 @@ impl Alloc for OnVulkan<'_> {
 
     fn zeroed(&self, bytes: usize) -> Result<VulkanBuffer, EngError> {
         let buffer = self.bytes(bytes)?;
-        let frame = VulkanFrame::new(self.0)?;
-        buffer.zero(&frame)?;
+        buffer.zero(self.1)?;
         Ok(buffer)
     }
 }

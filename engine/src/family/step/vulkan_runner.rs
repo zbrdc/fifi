@@ -616,7 +616,7 @@ impl VulkanStepRunner {
 
         let chunk = max_chunk.clamp(1, DEFAULT_MAX_CHUNK).min(cache_rows);
         let dims = compute_dense_widths(&spec, chunk)?;
-        let alloc = Zeroed(OnVulkan(&ctx));
+        let alloc = Zeroed(OnVulkan(&ctx, &frame));
         let core = Core::new(
             &alloc,
             Widths {

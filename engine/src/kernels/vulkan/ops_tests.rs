@@ -885,7 +885,7 @@ fn assert_attn_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
 }
 
 fn assert_batched_device_contract_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
-    let alloc = OnVulkan(ctx);
+    let alloc = OnVulkan(ctx, frame);
     let d = 256usize;
     let n_ff = 256usize;
     let x_init = lcg_values(d, 51);

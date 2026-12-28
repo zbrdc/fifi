@@ -291,28 +291,118 @@ impl VulkanBuffer {
         }
         target.check_range(offset, bytes.len(), "an upload")?;
         let chunk = usize::try_from(staging.size).unwrap_or(usize::MAX).max(1);
+        let device = context.device();
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(context.queue_family())
+            .flags(
+                vk::CommandPoolCreateFlags::TRANSIENT
+                    | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+            );
+        // SAFETY: the device is valid, and `pool_info` outlives the call.
+        let pool = unsafe { device.create_command_pool(&pool_info, None) }
+            .map_err(|error| fail(format!("create staging upload pool: {error}")))?;
+        let result =
+            Self::upload_chunks_on_pool(context, pool, staging, target, offset, bytes, chunk);
+        // SAFETY: `upload_chunks_on_pool` waits for any in-flight submission before returning.
+        unsafe { device.destroy_command_pool(pool, None) };
+        result
+    }
+
+    fn upload_chunks_on_pool(
+        context: &VulkanContext,
+        pool: vk::CommandPool,
+        staging: &Self,
+        target: &Self,
+        offset: u64,
+        bytes: &[u8],
+        chunk: usize,
+    ) -> Result<(), EngError> {
+        let device = context.device();
+        let alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: `pool` is valid.
+        let command = unsafe { device.allocate_command_buffers(&alloc) }
+            .map_err(|error| fail(format!("allocate staging upload command: {error}")))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| fail("device allocated no staging upload command buffer"))?;
+        // SAFETY: the device is valid.
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(|error| fail(format!("create staging upload fence: {error}")))?;
+        let mut in_flight = false;
+        let loop_res = Self::submit_staging_chunks(
+            context,
+            command,
+            fence,
+            staging,
+            target,
+            offset,
+            bytes,
+            chunk,
+            &mut in_flight,
+        );
+        if in_flight {
+            // SAFETY: drain queue before destroying fence and command pool after failed wait.
+            unsafe {
+                let _ = device.queue_wait_idle(context.queue());
+            }
+        }
+        // SAFETY: no pending submission uses `fence`.
+        unsafe { device.destroy_fence(fence, None) };
+        loop_res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_staging_chunks(
+        context: &VulkanContext,
+        command: vk::CommandBuffer,
+        fence: vk::Fence,
+        staging: &Self,
+        target: &Self,
+        offset: u64,
+        bytes: &[u8],
+        chunk: usize,
+        in_flight: &mut bool,
+    ) -> Result<(), EngError> {
+        let device = context.device();
         let mut at = 0usize;
         while at < bytes.len() {
             let take = (bytes.len() - at).min(chunk);
             staging.write(0, &bytes[at..at + take])?;
             let dst_off = offset + at as u64;
-            submit_once(context, |command| {
-                let region = [vk::BufferCopy::default()
-                    .src_offset(0)
-                    .dst_offset(dst_off)
-                    .size(take as u64)];
-                // SAFETY: command buffer is recording, buffers are valid, and region fits both.
-                unsafe {
-                    context.device().cmd_copy_buffer(
-                        command,
-                        staging.buffer,
-                        target.buffer,
-                        &region,
-                    )
-                };
-                record_transfer_to_compute(context.device(), command, target.buffer);
-                Ok(())
-            })?;
+            // SAFETY: previous chunk waited for `fence` before looping.
+            unsafe { device.reset_command_buffer(command, vk::CommandBufferResetFlags::empty()) }
+                .map_err(|error| fail(format!("reset staging upload command: {error}")))?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            // SAFETY: `command` is freshly reset and idle.
+            unsafe { device.begin_command_buffer(command, &begin) }
+                .map_err(|error| fail(format!("begin staging upload command: {error}")))?;
+            let region = [vk::BufferCopy::default()
+                .src_offset(0)
+                .dst_offset(dst_off)
+                .size(take as u64)];
+            // SAFETY: command buffer is recording, buffers are valid, and region fits both.
+            unsafe { device.cmd_copy_buffer(command, staging.buffer, target.buffer, &region) };
+            record_transfer_to_compute(device, command, target.buffer);
+            // SAFETY: `command` is recording.
+            unsafe { device.end_command_buffer(command) }
+                .map_err(|error| fail(format!("end staging upload command: {error}")))?;
+            // SAFETY: `fence` is idle.
+            unsafe { device.reset_fences(&[fence]) }
+                .map_err(|error| fail(format!("reset staging upload fence: {error}")))?;
+            let commands = [command];
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            // SAFETY: `command` is executable and `fence` is unsignaled.
+            unsafe { device.queue_submit(context.queue(), &[submit], fence) }
+                .map_err(|error| fail(format!("submit staging upload command: {error}")))?;
+            *in_flight = true;
+            // SAFETY: `fence` belongs to the submission above.
+            unsafe { device.wait_for_fences(&[fence], true, u64::MAX) }
+                .map_err(|error| fail(format!("wait for staging upload: {error}")))?;
+            *in_flight = false;
             at += take;
         }
         Ok(())
