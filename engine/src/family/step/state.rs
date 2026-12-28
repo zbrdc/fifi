@@ -917,17 +917,7 @@ impl<B> State<B> {
 
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 impl State<crate::kernels::metal::DeviceBuffer> {
-    /// Reallocates carried state on Metal unified memory to `layout`. Keeps recurrent slots, full
-    /// sliding-window rings, and the first `fed` rows of each linear attention key and value plane
-    /// (`F16` or `Int8G32` row-major, with no transform or indexer). Leaves slack above `fed`
-    /// zeroed. Keeps the lifecycle epoch and advances the backing generation.
-    pub(crate) fn grow_metal(
-        &self,
-        ctx: &crate::kernels::metal::MetalContext,
-        frame: &mut crate::kernels::metal::MetalFrame,
-        layout: &StepStateLayout,
-        fed: usize,
-    ) -> Result<Self, EngError> {
+    fn validate_grow_metal(&self, layout: &StepStateLayout, fed: usize) -> Result<(), EngError> {
         let old_rows = self.rows;
         let new_rows = layout.rows();
         if fed > old_rows || fed > new_rows {
@@ -973,6 +963,81 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                 )));
             }
         }
+        Ok(())
+    }
+
+    fn copy_metal_kv_planes(
+        &self,
+        f: &mut crate::kernels::metal::Frame,
+        grown: &Self,
+        fed: usize,
+    ) -> Result<(), EngError> {
+        let copy_all = |f: &mut crate::kernels::metal::Frame,
+                        src: &crate::kernels::metal::DeviceBuffer,
+                        dst: &crate::kernels::metal::DeviceBuffer|
+         -> Result<(), EngError> {
+            let len = src.bytes();
+            if dst.bytes() != len {
+                return Err(EngError::BadRequest(
+                    "metal step state grow: fixed allocation byte mismatch".to_owned(),
+                ));
+            }
+            if len == 0 {
+                return Ok(());
+            }
+            f.copy(&src.range(0, len)?, &dst.range(0, len)?)
+        };
+        if let (Some(src), Some(dst)) = (&self.raw_rings, &grown.raw_rings) {
+            copy_all(f, src, dst)?;
+        }
+        for (slot, src_spec) in self.visit_meta.iter().enumerate() {
+            if src_spec.sliding.is_some() {
+                copy_all(f, &self.keys[slot], &grown.keys[slot])?;
+                if let (Some(sv), Some(dv)) = (&self.values[slot], &grown.values[slot]) {
+                    copy_all(f, sv, dv)?;
+                }
+                continue;
+            }
+            let k_row_bytes =
+                usize::try_from(src_spec.k_format.plane_position_bytes(src_spec.row_shape)?)
+                    .map_err(|_| EngError::MemoryPlan("metal grow k_row_bytes overflow".into()))?;
+            let k_len = fed
+                .checked_mul(k_row_bytes)
+                .ok_or_else(|| EngError::MemoryPlan("metal grow k_len overflow".into()))?;
+            if k_len > 0 {
+                f.copy(
+                    &self.keys[slot].range(0, k_len)?,
+                    &grown.keys[slot].range(0, k_len)?,
+                )?;
+            }
+            if let (Some(sv), Some(dv), Some(vf)) =
+                (&self.values[slot], &grown.values[slot], src_spec.v_format)
+            {
+                let v_row_bytes = usize::try_from(vf.plane_position_bytes(src_spec.row_shape)?)
+                    .map_err(|_| EngError::MemoryPlan("metal grow v_row_bytes overflow".into()))?;
+                let v_len = fed
+                    .checked_mul(v_row_bytes)
+                    .ok_or_else(|| EngError::MemoryPlan("metal grow v_len overflow".into()))?;
+                if v_len > 0 {
+                    f.copy(&sv.range(0, v_len)?, &dv.range(0, v_len)?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reallocates carried state on Metal unified memory to `layout`. Keeps recurrent slots, full
+    /// sliding-window rings, and the first `fed` rows of each linear attention key and value plane
+    /// (`F16` or `Int8G32` row-major, with no transform or indexer). Leaves slack above `fed`
+    /// zeroed. Keeps the lifecycle epoch and advances the backing generation.
+    pub(crate) fn grow_metal(
+        &self,
+        ctx: &crate::kernels::metal::MetalContext,
+        frame: &mut crate::kernels::metal::MetalFrame,
+        layout: &StepStateLayout,
+        fed: usize,
+    ) -> Result<Self, EngError> {
+        self.validate_grow_metal(layout, fed)?;
         let grown = Self::from_layout(
             &super::scratch::Zeroed(super::scratch::OnMetal(ctx)),
             layout,
@@ -1024,46 +1089,7 @@ impl State<crate::kernels::metal::DeviceBuffer> {
         );
         grown.rebacked();
         if fed > 0 {
-            if let (Some(src), Some(dst)) = (&self.raw_rings, &grown.raw_rings) {
-                copy_all(&mut f, src, dst)?;
-            }
-            for (slot, src_spec) in self.visit_meta.iter().enumerate() {
-                if src_spec.sliding.is_some() {
-                    copy_all(&mut f, &self.keys[slot], &grown.keys[slot])?;
-                    if let (Some(sv), Some(dv)) = (&self.values[slot], &grown.values[slot]) {
-                        copy_all(&mut f, sv, dv)?;
-                    }
-                    continue;
-                }
-                let k_row_bytes =
-                    usize::try_from(src_spec.k_format.plane_position_bytes(src_spec.row_shape)?)
-                        .map_err(|_| {
-                            EngError::MemoryPlan("metal grow k_row_bytes overflow".into())
-                        })?;
-                let k_len = fed
-                    .checked_mul(k_row_bytes)
-                    .ok_or_else(|| EngError::MemoryPlan("metal grow k_len overflow".into()))?;
-                if k_len > 0 {
-                    f.copy(
-                        &self.keys[slot].range(0, k_len)?,
-                        &grown.keys[slot].range(0, k_len)?,
-                    )?;
-                }
-                if let (Some(sv), Some(dv), Some(vf)) =
-                    (&self.values[slot], &grown.values[slot], src_spec.v_format)
-                {
-                    let v_row_bytes = usize::try_from(vf.plane_position_bytes(src_spec.row_shape)?)
-                        .map_err(|_| {
-                            EngError::MemoryPlan("metal grow v_row_bytes overflow".into())
-                        })?;
-                    let v_len = fed
-                        .checked_mul(v_row_bytes)
-                        .ok_or_else(|| EngError::MemoryPlan("metal grow v_len overflow".into()))?;
-                    if v_len > 0 {
-                        f.copy(&sv.range(0, v_len)?, &dv.range(0, v_len)?)?;
-                    }
-                }
-            }
+            self.copy_metal_kv_planes(&mut f, &grown, fed)?;
         }
         f.drain()?;
         Ok(grown)
