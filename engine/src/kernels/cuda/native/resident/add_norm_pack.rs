@@ -92,16 +92,12 @@ fn needs(ints: &AddNormInts) -> Result<Needs, DeviceFailure> {
     })
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(align)
-}
-
 fn check_fit(io: &AddNormRaw<'_>, need: &Needs) -> bool {
-    fits(&io.h, need.row, 4)
-        && fits(&io.weight, need.weight, 4)
-        && fits(&io.xf, need.xf, 16)
-        && io.delta.is_none_or(|delta| fits(&delta, need.row, 4))
-        && io.norm_out.is_none_or(|out| fits(&out, need.row, 16))
+    io.h.fits(need.row, 4)
+        && io.weight.fits(need.weight, 4)
+        && io.xf.fits(need.xf, 16)
+        && io.delta.is_none_or(|delta| delta.fits(need.row, 4))
+        && io.norm_out.is_none_or(|out| out.fits(need.row, 16))
 }
 
 /// `delta` and `weight` may overlap; every extent the kernel writes must be apart.

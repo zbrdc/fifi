@@ -280,10 +280,6 @@ pub(in crate::kernels::cuda) fn dims_width(dims: HyperDims) -> Option<usize> {
     (inside && width <= HYPER_MAX_WIDTH).then_some(width)
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes() >= need && range.offset().is_multiple_of(align)
-}
-
 fn ints(dims: HyperDims) -> Option<(c_int, c_int, c_int)> {
     Some((
         c_int::try_from(dims.m).ok()?,
@@ -299,17 +295,17 @@ fn check_read(call: &HyperReadRaw<'_>) -> Result<HyperReadBytes, DeviceFailure> 
     let paired = call.inject.is_some() == call.gate.is_some();
     let eps_ok = call.eps.is_finite() && call.eps >= 0.0;
     let optional_fits = |range: &Option<RawRange<'_>>, bytes: usize, align: usize| {
-        range.as_ref().is_none_or(|range| fits(range, bytes, align))
+        range.as_ref().is_none_or(|range| range.fits(bytes, align))
     };
-    let sized = fits(&call.x, need.x, FLOAT)
-        && fits(&call.norm_w, need.norm_w, HALF)
-        && fits(&call.down, need.down, HALF)
-        && fits(&call.up, need.up, HALF)
+    let sized = call.x.fits(need.x, FLOAT)
+        && call.norm_w.fits(need.norm_w, HALF)
+        && call.down.fits(need.down, HALF)
+        && call.up.fits(need.up, HALF)
         && optional_fits(&call.inject, need.inject, HALF)
-        && fits(&call.normed, need.normed, FLOAT)
-        && fits(&call.low, need.low, FLOAT)
-        && fits(&call.mix, need.mix, FLOAT)
-        && fits(&call.mixed, need.mixed, FLOAT)
+        && call.normed.fits(need.normed, FLOAT)
+        && call.low.fits(need.low, FLOAT)
+        && call.mix.fits(need.mix, FLOAT)
+        && call.mixed.fits(need.mixed, FLOAT)
         && optional_fits(&call.gate, need.gate, FLOAT);
     let mut written = vec![
         Span::of(&call.normed, need.normed),
@@ -419,9 +415,9 @@ pub(in crate::kernels::cuda) fn hyper_apply_launch(
         return Err(invalid_argument());
     };
     let x = Span::of(&call.x, x_bytes);
-    let ok = fits(&call.x, x_bytes, FLOAT)
-        && fits(&call.gate, gate_bytes, FLOAT)
-        && fits(&call.block, block_bytes, FLOAT)
+    let ok = call.x.fits(x_bytes, FLOAT)
+        && call.gate.fits(gate_bytes, FLOAT)
+        && call.block.fits(block_bytes, FLOAT)
         && x.apart(&Span::of(&call.gate, gate_bytes))
         && x.apart(&Span::of(&call.block, block_bytes));
     if !ok {
@@ -466,11 +462,11 @@ pub(in crate::kernels::cuda) fn hyper_mix_apply_launch(
         bytes(dims.hidden)?,
     );
     let out = Span::of(&call.out, x_bytes);
-    let ok = fits(&call.x, x_bytes, FLOAT)
-        && fits(&call.out, x_bytes, FLOAT)
-        && fits(&call.mix, mix_bytes, FLOAT)
-        && fits(&call.gate, gate_bytes, FLOAT)
-        && fits(&call.block, block_bytes, FLOAT)
+    let ok = call.x.fits(x_bytes, FLOAT)
+        && call.out.fits(x_bytes, FLOAT)
+        && call.mix.fits(mix_bytes, FLOAT)
+        && call.gate.fits(gate_bytes, FLOAT)
+        && call.block.fits(block_bytes, FLOAT)
         && out.apart(&Span::of(&call.x, x_bytes))
         && out.apart(&Span::of(&call.mix, mix_bytes))
         && out.apart(&Span::of(&call.gate, gate_bytes))

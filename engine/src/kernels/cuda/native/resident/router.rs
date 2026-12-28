@@ -89,12 +89,8 @@ fn needs(ints: &RouterInts) -> Option<Need> {
     })
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(align)
-}
-
 fn fits_if_given(range: Option<&RawRange<'_>>, need: usize, align: usize) -> bool {
-    range.is_none_or(|range| fits(range, need, align))
+    range.is_none_or(|range| range.fits(need, align))
 }
 
 fn outputs_apart(io: &RouterRaw<'_>, need: &Need) -> bool {
@@ -117,14 +113,14 @@ fn outputs_apart(io: &RouterRaw<'_>, need: &Need) -> bool {
 fn check_router(io: &RouterRaw<'_>) -> Result<(), DeviceFailure> {
     let need = needs(&io.ints).ok_or_else(invalid_argument)?;
     let paired = io.w_shared.is_some() == io.shared_gate.is_some();
-    let sized = fits(&io.x, need.x, 16)
-        && fits(&io.w, need.w, 16)
+    let sized = io.x.fits(need.x, 16)
+        && io.w.fits(need.w, 16)
         && fits_if_given(io.w_shared.as_ref(), need.w_shared, 16)
-        && fits(&io.logits, need.logits, 4)
-        && fits(&io.ids, need.picks, 4)
-        && fits(&io.weights, need.picks, 4)
+        && io.logits.fits(need.logits, 4)
+        && io.ids.fits(need.picks, 4)
+        && io.weights.fits(need.picks, 4)
         && fits_if_given(io.shared_gate.as_ref(), need.gate, 4)
-        && fits(&io.status, 4, 4);
+        && io.status.fits(4, 4);
     if !(paired && sized && outputs_apart(io, &need)) {
         return Err(invalid_argument());
     }
@@ -320,7 +316,7 @@ fn check_split_ranges(
     regions: &[(&RawRange<'_>, usize, usize, bool)],
 ) -> Result<(), DeviceFailure> {
     for (index, &(range, bytes, align, written)) in regions.iter().enumerate() {
-        if !fits(range, bytes, align) {
+        if !range.fits(bytes, align) {
             return Err(invalid_argument());
         }
         for &(other, other_bytes, _, other_written) in &regions[..index] {

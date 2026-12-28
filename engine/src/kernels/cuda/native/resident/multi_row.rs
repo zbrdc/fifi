@@ -236,19 +236,13 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes() >= need && range.offset().is_multiple_of(align)
-}
-
 fn int(value: usize) -> Result<c_int, DeviceFailure> {
     c_int::try_from(value).map_err(|_| invalid_argument())
 }
 
 /// The table range of `n` entries of `entry` bytes, 8-aligned.
 fn table_ok(table: &RawRange<'_>, n: usize, entry: usize) -> bool {
-    (1..=MULTI_ROW_MAX).contains(&n)
-        && n.checked_mul(entry)
-            .is_some_and(|need| fits(table, need, 8))
+    (1..=MULTI_ROW_MAX).contains(&n) && n.checked_mul(entry).is_some_and(|need| table.fits(need, 8))
 }
 
 pub(in crate::kernels::cuda) struct ConvMultiRaw<'a> {
@@ -283,9 +277,9 @@ pub(in crate::kernels::cuda) fn gdn_conv_multi_launch(
         .checked_mul(4 * float)
         .ok_or_else(invalid_argument)?;
     let sized = table_ok(&call.states, call.n, STATE_ENTRY_BYTES)
-        && fits(&call.proj, proj_need, 4)
-        && fits(&call.w, w_need, 16)
-        && fits(&call.out, out_need, 4)
+        && call.proj.fits(proj_need, 4)
+        && call.w.fits(w_need, 16)
+        && call.out.fits(out_need, 4)
         && call.ld >= call.channels;
     let out = Span::of(&call.out, out_need);
     let apart = out.apart(&Span::of(&call.proj, proj_need))
@@ -354,12 +348,12 @@ pub(in crate::kernels::cuda) fn gdn_delta_multi_launch(
     let head_bytes = call.n_v_heads * f;
     let out_need = call.n * call.n_v_heads * D * f;
     let sized = table_ok(&call.states, call.n, STATE_ENTRY_BYTES)
-        && fits(&call.conv, conv_need, 4)
-        && fits(&call.proj, proj_need, 4)
-        && fits(&call.a, head_bytes, 4)
-        && fits(&call.dt_bias, head_bytes, 4)
-        && fits(&call.norm_w, D * f, 4)
-        && fits(&call.out, out_need, 4)
+        && call.conv.fits(conv_need, 4)
+        && call.proj.fits(proj_need, 4)
+        && call.a.fits(head_bytes, 4)
+        && call.dt_bias.fits(head_bytes, 4)
+        && call.norm_w.fits(D * f, 4)
+        && call.out.fits(out_need, 4)
         && call.conv_ld >= conv_cols
         && call.ld >= proj_cols;
     let out = Span::of(&call.out, out_need);
@@ -445,18 +439,18 @@ pub(in crate::kernels::cuda) fn attn_prep_multi_launch(
     let sized = (d == 128 || d == 256)
         && rot_ok
         && table_ok(&call.table, call.n, KV_ROW_BYTES)
-        && fits(&call.proj, proj_need, 4)
+        && call.proj.fits(proj_need, 4)
         && call
             .norms
             .as_ref()
-            .is_none_or(|(q_norm, k_norm)| fits(q_norm, d * f, 4) && fits(k_norm, d * f, 4))
-        && fits(&call.q, q_need, 16)
-        && fits(&call.k_rows, kv_need, 16)
-        && fits(&call.v_rows, kv_need, 16)
+            .is_none_or(|(q_norm, k_norm)| q_norm.fits(d * f, 4) && k_norm.fits(d * f, 4))
+        && call.q.fits(q_need, 16)
+        && call.k_rows.fits(kv_need, 16)
+        && call.v_rows.fits(kv_need, 16)
         && call
             .inv_freq
             .as_ref()
-            .is_none_or(|r| fits(r, inv_freq_need, 4))
+            .is_none_or(|r| r.fits(inv_freq_need, 4))
         && call.ld >= row_width;
     let writes = [
         Span::of(&call.q, q_need),
@@ -529,9 +523,8 @@ pub(in crate::kernels::cuda) fn kv8_append_multi_launch(
     call: AppendMultiRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let need = call.n * call.n_kv_head * call.head_dim * size_of::<f32>();
-    let sized = table_ok(&call.table, call.n, KV_ROW_BYTES)
-        && fits(&call.k, need, 4)
-        && fits(&call.v, need, 4);
+    let sized =
+        table_ok(&call.table, call.n, KV_ROW_BYTES) && call.k.fits(need, 4) && call.v.fits(need, 4);
     if !sized {
         return Err(invalid_argument());
     }
@@ -571,9 +564,8 @@ pub(in crate::kernels::cuda) fn kv16_append_multi_launch(
     call: Append16MultiRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let need = call.n * call.n_kv_head * call.head_dim * size_of::<f32>();
-    let sized = table_ok(&call.table, call.n, KV_ROW_BYTES)
-        && fits(&call.k, need, 4)
-        && fits(&call.v, need, 4);
+    let sized =
+        table_ok(&call.table, call.n, KV_ROW_BYTES) && call.k.fits(need, 4) && call.v.fits(need, 4);
     if !sized {
         return Err(invalid_argument());
     }
@@ -651,13 +643,13 @@ fn decode_multi_launch(
         .map(|rows| (rows * call.ld + n_head * 2 * call.head_dim) * f)
         .ok_or_else(invalid_argument)?;
     let sized = table_ok(&call.table, call.n, KV_ROW_BYTES)
-        && fits(&call.q, q_need, 16)
-        && fits(&call.part, part_need, 16)
-        && fits(&call.out, out_need, 4)
+        && call.q.fits(q_need, 16)
+        && call.part.fits(part_need, 16)
+        && call.out.fits(out_need, 4)
         && call
             .proj
             .as_ref()
-            .is_none_or(|proj| fits(proj, proj_need, 4));
+            .is_none_or(|proj| proj.fits(proj_need, 4));
     let out = Span::of(&call.out, out_need);
     let part = Span::of(&call.part, part_need);
     let mut reads = vec![
@@ -756,9 +748,9 @@ fn attn_decode_gemma_multi_launch_inner(
         None => 0,
     };
     let sized = table_ok(&call.table, call.n, KV_ROW_BYTES)
-        && fits(&call.q, q_need, 4)
-        && fits(&call.out, q_need, 4)
-        && call.part.as_ref().is_none_or(|p| fits(p, part_need, 16));
+        && call.q.fits(q_need, 4)
+        && call.out.fits(q_need, 4)
+        && call.part.as_ref().is_none_or(|p| p.fits(part_need, 16));
     let out = Span::of(&call.out, q_need);
     let mut reads = vec![
         Span::of(&call.q, q_need),
@@ -782,7 +774,7 @@ fn attn_decode_gemma_multi_launch_inner(
             .ok_or_else(invalid_argument)?;
         let q8_span = Span::of(q8, q8_need);
         apart = apart
-            && fits(q8, q8_need, 4)
+            && q8.fits(q8_need, 4)
             && q8_span.apart(&out)
             && reads.iter().all(|read| q8_span.apart(read));
     }
