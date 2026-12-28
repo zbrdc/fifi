@@ -545,8 +545,15 @@ impl GgufWeights {
 
     /// The open file that holds `tensor`.
     #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        expect(dead_code, reason = "used by the span reads and the CUDA loader")
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(
+            dead_code,
+            reason = "used by the span reads and the CUDA/Metal loaders"
+        )
     )]
     pub(crate) fn file_of(&self, tensor: &GgufTensor) -> &File {
         &self.files[tensor.shard()]

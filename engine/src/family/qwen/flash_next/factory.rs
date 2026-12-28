@@ -56,6 +56,46 @@ pub(crate) fn start_engine_resolved(
     kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
 ) -> Result<(StartedEngine, Option<FlashSettings>), EngError> {
+    let metal_env = super::metal_serve::read_metal_env()?;
+    if metal_env.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        let context_limit = options
+            .and_then(|o| o.context)
+            .unwrap_or(super::metal_serve::METAL_FLASH_NEXT_DEFAULT_CONTEXT_LIMIT);
+        let model = if metal_env.as_deref().map(str::trim) == Some("1")
+            && cfg!(all(
+                feature = "native-metal",
+                target_os = "macos",
+                target_arch = "aarch64"
+            )) {
+            super::load::gguf::GgufModel::open(model_dir)?
+        } else {
+            None
+        };
+        let selection = super::metal_serve::resolve_flash_next_metal_selection(
+            metal_env.as_deref(),
+            model.is_some(),
+            context_limit,
+        )?;
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if selection == crate::family::step::metal_profile::MetalSelection::ExplicitOptIn {
+            let model = model.ok_or_else(|| {
+                EngError::BadRequest(
+                    "engine config: FIFI_FLASH_NEXT_METAL=1 requires a qwen4exp GGUF checkpoint"
+                        .to_owned(),
+                )
+            })?;
+            let started = super::metal_serve::start_metal_gguf(
+                model,
+                tokenizer_dir,
+                options,
+                prefix_reuse,
+                kv_cache,
+                ready_note,
+            )?;
+            return Ok((started, None));
+        }
+        let _ = selection;
+    }
     // A directory that starts from a pack keeps the pack's start, whatever GGUF lies beside it,
     // unless `INFERENCE_FLASH_NEXT_GGUF_SERVE` is on: the staged start pins its tokenizer through
     // the same manifest lookup and cannot run without one, so with the switch on a GGUF

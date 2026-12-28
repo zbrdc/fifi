@@ -72,7 +72,7 @@ mod step {
     }
 
     /// The shared step plan for `model`: forty layers plus layer-1 n-gram input rows.
-    pub(in super::super::super) fn qwen4_step_plan(
+    pub(in crate::family::qwen::flash_next) fn qwen4_step_plan(
         model: &GgufModel,
     ) -> Result<StepPlan, EngError> {
         qwen4_recipe()?.with_ngram_rows(1)?.step_plan(model.map())
@@ -121,6 +121,9 @@ mod step {
         shape
     }
 }
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(in crate::family::qwen::flash_next) use self::step::qwen4_step_plan;
 
 #[cfg(test)]
 mod tests {
