@@ -8,33 +8,6 @@ use super::buffer::VulkanBuffer;
 use super::context::VulkanContext;
 use crate::EngError;
 
-/// The queue of a Vulkan device. Stage 0 submits every operation to it and waits for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VulkanStream {
-    queue: vk::Queue,
-    queue_family: u32,
-}
-
-impl VulkanStream {
-    /// The queue of `context`.
-    pub fn new(context: &VulkanContext) -> Self {
-        Self {
-            queue: context.queue(),
-            queue_family: context.queue_family(),
-        }
-    }
-
-    /// The queue handle.
-    pub fn queue(&self) -> vk::Queue {
-        self.queue
-    }
-
-    /// The index of the queue family.
-    pub fn queue_family(&self) -> u32 {
-        self.queue_family
-    }
-}
-
 /// A byte range of a buffer.
 ///
 /// The range copies the buffer handle and stays tied to the buffer through its lifetime.
@@ -105,7 +78,7 @@ pub struct VulkanUnsupported<'a>(pub(crate) PhantomData<&'a ()>);
 /// or an offset off the device grid.
 pub fn check_bindings(
     context: &VulkanContext,
-    parts: [(&str, VulkanRange<'_>, u64); 3],
+    parts: &[(&str, VulkanRange<'_>, u64)],
 ) -> Result<(), EngError> {
     let capabilities = context.capabilities();
     let fits = |range: &VulkanRange<'_>, bytes: u64| {

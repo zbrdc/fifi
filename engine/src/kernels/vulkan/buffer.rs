@@ -9,12 +9,10 @@
 
 use ash::vk;
 
-use super::command::{
-    record_compute_to_transfer, record_fill_zero, record_transfer_to_compute, submit_once,
-    submit_once_on,
-};
+use super::command::{record_compute_to_transfer, record_transfer_to_compute, submit_once};
 use super::context::VulkanContext;
-use super::device::{VulkanRange, VulkanStream};
+use super::device::VulkanRange;
+use super::frame::VulkanFrame;
 use crate::EngError;
 
 /// The operation name of every failure of this module, so a `Backend` error names its stage.
@@ -230,18 +228,102 @@ impl VulkanBuffer {
         staging.read(0, out)
     }
 
-    /// Fills the whole device-local buffer with zeros on the queue of `stream`.
+    /// Creates a device-local buffer for storage and transfers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::BadRequest`] for a size of zero, and [`EngError::Backend`] for a
+    /// missing memory type or failed Vulkan call.
+    pub fn device_local(context: &VulkanContext, size: u64) -> Result<Self, EngError> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        Self::new(context, size, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    }
+
+    /// Creates a host-visible coherent staging buffer for uploads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::BadRequest`] for a size of zero, and [`EngError::Backend`] for a
+    /// missing memory type or failed Vulkan call.
+    pub fn staging(context: &VulkanContext, size: u64) -> Result<Self, EngError> {
+        Self::new(
+            context,
+            size,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            staging_properties(),
+        )
+    }
+
+    /// Copies `bytes` into `target` at `offset` reusing host-visible `staging` in chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::BadRequest`] for an empty slice or out-of-bounds range, and
+    /// [`EngError::Backend`] for a failed Vulkan call.
+    pub fn upload_with_staging(
+        context: &VulkanContext,
+        staging: &Self,
+        target: &Self,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), EngError> {
+        if bytes.is_empty() {
+            return Err(EngError::BadRequest(
+                "an upload needs at least one byte".to_owned(),
+            ));
+        }
+        target.check_range(offset, bytes.len(), "an upload")?;
+        let chunk = usize::try_from(staging.size).unwrap_or(usize::MAX).max(1);
+        let mut at = 0usize;
+        while at < bytes.len() {
+            let take = (bytes.len() - at).min(chunk);
+            staging.write(0, &bytes[at..at + take])?;
+            let dst_off = offset + at as u64;
+            submit_once(context, |command| {
+                let region = [vk::BufferCopy::default()
+                    .src_offset(0)
+                    .dst_offset(dst_off)
+                    .size(take as u64)];
+                // SAFETY: command buffer is recording, buffers are valid, and region fits both.
+                unsafe {
+                    context.device().cmd_copy_buffer(
+                        command,
+                        staging.buffer,
+                        target.buffer,
+                        &region,
+                    )
+                };
+                record_transfer_to_compute(context.device(), command, target.buffer);
+                Ok(())
+            })?;
+            at += take;
+        }
+        Ok(())
+    }
+
+    /// Fills the whole device-local buffer with zeros on `stream`.
     ///
     /// # Errors
     ///
     /// Returns [`EngError::Backend`] for a failed Vulkan call.
-    pub fn zero(&self, stream: &VulkanStream) -> Result<(), EngError> {
-        let device = &self.device;
-        submit_once_on(device, stream.queue_family(), stream.queue(), |command| {
-            record_fill_zero(device, command, self.buffer);
-            record_transfer_to_compute(device, command, self.buffer);
-            Ok(())
-        })
+    pub fn zero(&self, stream: &VulkanFrame) -> Result<(), EngError> {
+        stream.fill_zero(self)
+    }
+
+    /// Copies the `source` range into the `destination` range on `stream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::BadRequest`] for invalid or overlapping ranges, and
+    /// [`EngError::Backend`] for a failed Vulkan call.
+    pub fn copy_on(
+        stream: &VulkanFrame,
+        source: VulkanRange<'_>,
+        destination: VulkanRange<'_>,
+    ) -> Result<(), EngError> {
+        stream.copy_range(source, destination)
     }
 
     /// Copies the `source` range into the `destination` range on the device.

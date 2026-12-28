@@ -11,20 +11,30 @@
 pub mod buffer;
 pub mod command;
 pub mod context;
-#[cfg(all(test, feature = "native-cuda"))]
+#[cfg(test)]
 mod contract_tests;
 pub mod device;
 pub mod elementwise;
+pub mod frame;
 pub mod matvec;
+pub mod ops;
+#[cfg(test)]
+mod ops_tests;
 pub mod pipeline;
 pub mod shader;
+pub mod weights;
 
 pub use buffer::VulkanBuffer;
 pub use context::{VulkanCapabilities, VulkanContext};
-pub use device::{VulkanRange, VulkanStream, VulkanUnsupported};
+pub use device::{VulkanRange, VulkanUnsupported};
+pub use frame::VulkanFrame;
 pub use matvec::VulkanDenseDtype;
 pub use pipeline::{ComputePipeline, DescriptorPool, PipelineId};
 pub use shader::Shader;
+pub use weights::{VulkanWeight, VulkanWeightEncoding, VulkanWeights};
+
+/// Alias keeping Stage 0's `VulkanStream` name bound to the batched [`VulkanFrame`].
+pub type VulkanStream = VulkanFrame;
 
 /// Opens the test device selected by `FIFI_VULKAN_DEVICE`.
 ///

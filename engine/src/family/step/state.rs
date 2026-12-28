@@ -112,7 +112,7 @@ pub(crate) struct State<B = DefaultBuffer> {
     /// lifecycle epoch.
     backing: std::sync::atomic::AtomicU64,
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
+        not(any(test, feature = "native-cuda", feature = "native-vulkan")),
         expect(
             dead_code,
             reason = "recurrent slot count used by CUDA session parking"
@@ -122,22 +122,24 @@ pub(crate) struct State<B = DefaultBuffer> {
     #[cfg_attr(
         not(any(
             feature = "native-cuda",
+            feature = "native-vulkan",
             all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
         )),
         expect(
             dead_code,
-            reason = "recurrent kind metadata used by CUDA and Metal snapshots"
+            reason = "recurrent kind metadata used by CUDA, Metal, and Vulkan snapshots"
         )
     )]
     recurrent_kind: Option<RecurrentKind>,
     #[cfg_attr(
         not(any(
             feature = "native-cuda",
+            feature = "native-vulkan",
             all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
         )),
         expect(
             dead_code,
-            reason = "position encoding metadata used by CUDA and Metal snapshots"
+            reason = "position encoding metadata used by CUDA, Metal, and Vulkan snapshots"
         )
     )]
     position_encoding: Option<PositionEncoding>,

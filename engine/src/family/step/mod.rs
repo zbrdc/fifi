@@ -43,6 +43,7 @@
 pub(crate) mod async_pipe;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -71,6 +72,7 @@ pub mod cassette;
 pub(crate) mod chunk_identity;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -85,6 +87,7 @@ pub(crate) mod conv;
 pub(crate) mod cow_kv;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -105,6 +108,7 @@ pub(crate) mod delta;
 pub(crate) mod dense_blocks;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -158,6 +162,7 @@ pub(crate) mod expert_store_ungated;
 pub(crate) mod experts;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -175,6 +180,7 @@ pub(crate) mod ffn;
 pub(crate) mod gated_cuda_load;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -318,6 +324,7 @@ pub(crate) mod prefill_geometry;
 pub(crate) mod progressive_kv;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -337,6 +344,7 @@ pub(crate) mod replay;
 pub(crate) mod route;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -349,6 +357,7 @@ pub(crate) mod route;
 pub(crate) mod rows;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -369,6 +378,7 @@ pub(crate) mod scratch;
 pub(crate) mod section_timing;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -396,6 +406,7 @@ pub(crate) mod sparse_exec;
 pub(crate) mod spec_host;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -425,6 +436,7 @@ pub(crate) mod tail;
 pub(crate) mod tapped_spec;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(
@@ -442,6 +454,7 @@ pub(crate) mod trunk_recipe;
 pub(crate) mod verify;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(

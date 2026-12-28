@@ -1,0 +1,76 @@
+#version 450
+
+// GGUF Q8_0 matrix-vector / multi-row product: y[tok, col_off + row] = dot(W[row], x[tok]).
+// Block layout: 34 bytes per 32 elements (+0..2 f16 d, +2..34 i8[32]).
+// One workgroup per (row, token). Core Vulkan 1.3 only.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer XBuf { float x[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint n_tokens;
+    uint ld_y;
+    uint col_off;
+} pc;
+
+shared float s_acc[64];
+
+uint rd_u8(uint byte_off) {
+    return (w_words[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffu;
+}
+
+uint rd_u16(uint byte_off) {
+    return rd_u8(byte_off) | (rd_u8(byte_off + 1u) << 8u);
+}
+
+float rd_f16(uint byte_off) {
+    return unpackHalf2x16(rd_u16(byte_off)).x;
+}
+
+float rd_i8(uint byte_off) {
+    return float((int(rd_u8(byte_off)) << 24) >> 24);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (row >= pc.rows || tok >= pc.n_tokens) {
+        return;
+    }
+
+    uint blocks_per_row = pc.cols >> 5u;
+    uint row_byte_off = row * blocks_per_row * 34u;
+    uint x_row_off = tok * pc.cols;
+
+    float acc = 0.0;
+    for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 64u) {
+        uint blk = blk_base + tid;
+        if (blk < blocks_per_row) {
+            uint base = row_byte_off + blk * 34u;
+            float d = rd_f16(base);
+            uint xb = x_row_off + (blk << 5u);
+            for (uint j = 0u; j < 32u; ++j) {
+                acc += (d * rd_i8(base + 2u + j)) * x[xb + j];
+            }
+        }
+    }
+
+    s_acc[tid] = acc;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_acc[tid] += s_acc[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        y[tok * pc.ld_y + pc.col_off + row] = s_acc[0];
+    }
+}

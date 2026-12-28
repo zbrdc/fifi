@@ -21,7 +21,7 @@ use crate::EngError;
 const OPERATION: &str = "vulkan context";
 
 /// The number of pipeline slots of a context. It equals the number of [`PipelineId`] values.
-const PIPELINE_SLOTS: usize = 2;
+const PIPELINE_SLOTS: usize = 9;
 const _: () = assert!(PipelineId::ALL.len() == PIPELINE_SLOTS);
 
 /// Builds the `Backend` failure of this module.
@@ -49,9 +49,12 @@ pub struct VulkanCapabilities {
     pub vendor_id: u32,
     /// The device identifier that the vendor assigns.
     pub device_id: u32,
-    /// Total bytes across memory heaps carrying the device-local flag.
+    /// Total bytes across memory heaps carrying the device-local flag. This value overlaps
+    /// `host_visible_heap_bytes` on unified-memory and CPU devices. Do not sum the two totals.
     pub device_local_heap_bytes: u64,
-    /// Total bytes across unique memory heaps referenced by host-visible memory types.
+    /// Total bytes across unique memory heaps referenced by host-visible memory types. This value
+    /// overlaps `device_local_heap_bytes` on unified-memory and CPU devices. Do not sum the two
+    /// totals.
     pub host_visible_heap_bytes: u64,
     /// The required alignment of a storage buffer offset.
     pub min_storage_buffer_offset_alignment: u64,

@@ -514,8 +514,21 @@ pub(crate) const ROW_ATTENTION_ROWS: usize = {
 };
 
 /// The most rows a visit takes on the Metal attention that reads its position from device words.
-#[cfg(not(feature = "native-cuda"))]
+#[cfg(all(
+    not(feature = "native-cuda"),
+    feature = "native-metal",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
 pub(crate) const ROW_ATTENTION_ROWS: usize = crate::kernels::metal::ATTN_PREP_MAX_TOKENS;
+
+/// The most rows a visit takes on the standalone Vulkan attention path.
+#[cfg(all(
+    not(feature = "native-cuda"),
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    feature = "native-vulkan"
+))]
+pub(crate) const ROW_ATTENTION_ROWS: usize = 64;
 
 /// Byte size of a split-KV decode partial buffer storing `(2 + head_dim)` f32 values per
 /// `(row, head, split)`.

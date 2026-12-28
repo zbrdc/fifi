@@ -19,9 +19,15 @@ use super::experts::Picks;
 use super::ffn;
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
-use super::rows::{DefaultBuffer, DefaultDevice, Device, Out, Rows, StepIo, q8};
+use super::rows::{DefaultBuffer, DefaultDevice, Device};
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+use super::rows::{Out, Rows, StepIo, q8};
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
@@ -1113,6 +1119,7 @@ pub(crate) struct CombineDims {
 /// The rows a per-token expert product reads.
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 pub(crate) enum ExpertInput<'a, D: Device = DefaultDevice> {
@@ -1122,6 +1129,7 @@ pub(crate) enum ExpertInput<'a, D: Device = DefaultDevice> {
 
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 impl<D: Device> Clone for ExpertInput<'_, D> {
@@ -1132,6 +1140,7 @@ impl<D: Device> Clone for ExpertInput<'_, D> {
 
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 impl<D: Device> Copy for ExpertInput<'_, D> {}
@@ -1139,6 +1148,7 @@ impl<D: Device> Copy for ExpertInput<'_, D> {}
 /// The rows of a routed block, for chunks of up to `rows` token rows.
 #[cfg(any(
     feature = "native-cuda",
+    feature = "native-vulkan",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 pub(crate) struct Scratch<B = DefaultBuffer> {

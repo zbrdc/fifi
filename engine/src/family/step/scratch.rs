@@ -21,6 +21,8 @@ use crate::kernels::cuda::{
 };
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use crate::kernels::metal::{DeviceBuffer as MetalBuffer, MetalContext};
+#[cfg(feature = "native-vulkan")]
+use crate::kernels::vulkan::{VulkanBuffer, VulkanContext, VulkanFrame};
 
 /// Bytes of the device shortlist scratch (pinned to `kernels::cuda::resident::shortlist::MASS_SCRATCH_BYTES`).
 const SHORTLIST_SCRATCH_BYTES: usize = 3056;
@@ -392,6 +394,27 @@ impl Alloc for OnMetal<'_> {
         // `inference_metal_buffer_new` zero-fills newly allocated shared Metal buffers
         // via `std::memset`, so `allocate` avoids a second heap buffer, zero-fill, and copy.
         self.0.allocate(bytes)
+    }
+}
+
+/// Allocates device-local scratch buffers on a Vulkan device context.
+#[cfg(feature = "native-vulkan")]
+pub(crate) struct OnVulkan<'a>(pub(crate) &'a VulkanContext);
+
+#[cfg(feature = "native-vulkan")]
+impl Alloc for OnVulkan<'_> {
+    type Buf = VulkanBuffer;
+
+    fn bytes(&self, bytes: usize) -> Result<VulkanBuffer, EngError> {
+        // Vulkan rejects zero-byte buffers, so clamp zero declarations to 4 bytes.
+        VulkanBuffer::device_local(self.0, (bytes as u64).max(4))
+    }
+
+    fn zeroed(&self, bytes: usize) -> Result<VulkanBuffer, EngError> {
+        let buffer = self.bytes(bytes)?;
+        let frame = VulkanFrame::new(self.0)?;
+        buffer.zero(&frame)?;
+        Ok(buffer)
     }
 }
 

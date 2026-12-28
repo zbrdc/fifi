@@ -1,0 +1,32 @@
+#version 450
+
+// SwiGLU activation: out = silu(gate) * up.
+// Supports separate packed buffers or concatenated [gate | up] via offsets and strides.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer GateBuf { float gate[]; };
+layout(std430, binding = 1) readonly buffer UpBuf { float up[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint n_ff;
+    uint gate_offset;
+    uint up_offset;
+    uint ld_gate;
+    uint ld_up;
+    uint ld_out;
+} pc;
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    if (col >= pc.n_ff || row >= pc.rows) {
+        return;
+    }
+    float g = gate[row * pc.ld_gate + pc.gate_offset + col];
+    float u = up[row * pc.ld_up + pc.up_offset + col];
+    float silu = g / (1.0 + exp(-g));
+    out_data[row * pc.ld_out + col] = silu * u;
+}

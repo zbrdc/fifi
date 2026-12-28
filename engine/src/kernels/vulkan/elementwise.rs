@@ -3,6 +3,7 @@
 use super::command::submit_once;
 use super::context::VulkanContext;
 use super::device::{VulkanRange, check_bindings};
+use super::frame::VulkanFrame;
 use super::pipeline::{DescriptorPool, PipelineId, checked_workgroups, record_dispatch};
 use super::shader::ROW_ADD_F32;
 use crate::EngError;
@@ -47,11 +48,52 @@ pub fn row_add_f32(
                 })?;
             check_bindings(
                 context,
-                [("x", x, bytes), ("y", y, bytes), ("out", out, bytes)],
+                &[("x", x, bytes), ("y", y, bytes), ("out", out, bytes)],
             )?;
             dispatch_row_add(context, x, y, out, count)
         }
     }
+}
+
+/// Records `out = x + y` over `len` f32 values onto `frame`.
+///
+/// # Errors
+///
+/// Returns [`EngError::BadRequest`] for invalid ranges, and [`EngError::Backend`] for driver
+/// failures.
+pub fn row_add_f32_on(
+    context: &VulkanContext,
+    frame: &VulkanFrame,
+    x: VulkanRange<'_>,
+    y: VulkanRange<'_>,
+    out: VulkanRange<'_>,
+    len: usize,
+) -> Result<(), EngError> {
+    let count =
+        u32::try_from(len).map_err(|_| fail(format!("{len} values exceed the dispatch range")))?;
+    if count == 0 {
+        return Ok(());
+    }
+    let bytes = len
+        .checked_mul(4)
+        .map(|bytes| bytes as u64)
+        .ok_or_else(|| EngError::BadRequest("the byte count of the row overflows".to_owned()))?;
+    check_bindings(
+        context,
+        &[("x", x, bytes), ("y", y, bytes), ("out", out, bytes)],
+    )?;
+    let groups = checked_workgroups(
+        count,
+        ROW_ADD_F32.workgroup_size,
+        context.capabilities().max_compute_workgroup_count[0],
+    )?;
+    frame.dispatch(
+        context,
+        PipelineId::RowAddF32,
+        &[x, y, out],
+        &count.to_le_bytes(),
+        groups,
+    )
 }
 
 /// Dispatches the addition of `count` values.

@@ -1,0 +1,51 @@
+#version 450
+
+// RMSNorm with optional residual add and optional Gemma (1 + w) scale.
+// One workgroup per row (gl_WorkGroupID.y). Core Vulkan 1.3 only.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer XBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer DeltaBuf { float delta[]; };
+layout(std430, binding = 2) readonly buffer WeightBuf { float w[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint n;
+    float eps;
+    uint with_delta;
+    uint add_one_weight;
+} pc;
+
+shared float s_sum[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint base = row * pc.n;
+
+    float acc = 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) {
+        float v = x[base + i];
+        if (pc.with_delta != 0u) {
+            v += delta[base + i];
+            x[base + i] = v;
+        }
+        acc += v * v;
+    }
+
+    s_sum[tid] = acc;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        barrier();
+    }
+
+    float rstd = inversesqrt(s_sum[0] / float(pc.n) + pc.eps);
+    float w_bias = float(pc.add_one_weight);
+    for (uint i = tid; i < pc.n; i += 256u) {
+        out_data[base + i] = (x[base + i] * rstd) * (w[i] + w_bias);
+    }
+}

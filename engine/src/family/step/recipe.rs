@@ -2253,9 +2253,28 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 }
                 Forward::Routed(names) => {
                     if !m.forward_routed_external(visit, names, n)? {
-                        let (dims, scratch, shared) = m.routed_opt(n)?;
-                        let (x, out) = (core.normed_rows_for::<D>(), &core.forward_out);
-                        moe::forward_on(&io, names, dims, scratch, shared, x, n, out)?;
+                        #[cfg(any(
+                            feature = "native-cuda",
+                            all(
+                                feature = "native-metal",
+                                target_os = "macos",
+                                target_arch = "aarch64"
+                            )
+                        ))]
+                        {
+                            let (dims, scratch, shared) = m.routed_opt(n)?;
+                            let (x, out) = (core.normed_rows_for::<D>(), &core.forward_out);
+                            moe::forward_on(&io, names, dims, scratch, shared, x, n, out)?;
+                        }
+                        #[cfg(not(any(
+                            feature = "native-cuda",
+                            all(
+                                feature = "native-metal",
+                                target_os = "macos",
+                                target_arch = "aarch64"
+                            )
+                        )))]
+                        return unsupported(m.family(), "routed MoE forward on this device");
                     }
                     m.observe_routed(visit, n)?;
                 }
@@ -2470,7 +2489,13 @@ pub(crate) fn state_writing_prefix(layers: &[Layer]) -> usize {
         .map_or(0, |last| last + 1)
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )
+))]
 mod dense_tensor_tests {
     use super::*;
     use crate::family::gguf_model::Inventory;

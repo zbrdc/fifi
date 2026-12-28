@@ -35,3 +35,62 @@ pub const DENSE_MATVEC_F32: Shader = Shader {
     push_constant_bytes: 8,
     workgroup_size: 64,
 };
+
+/// RMSNorm with optional residual add and optional `(1 + w)` scale.
+pub const RMS_NORM_F32: Shader = Shader {
+    spirv: include_bytes!(concat!(env!("OUT_DIR"), "/vulkan-spirv/rms_norm_f32.spv")),
+    bindings: 4,
+    push_constant_bytes: 16,
+    workgroup_size: 256,
+};
+
+/// SwiGLU activation `out = silu(gate) * up`.
+pub const SWIGLU_F32: Shader = Shader {
+    spirv: include_bytes!(concat!(env!("OUT_DIR"), "/vulkan-spirv/swiglu_f32.spv")),
+    bindings: 3,
+    push_constant_bytes: 28,
+    workgroup_size: 256,
+};
+
+/// GGUF `Q8_0` matrix-vector and multi-row product.
+pub const MATVEC_Q8_0: Shader = Shader {
+    spirv: include_bytes!(concat!(env!("OUT_DIR"), "/vulkan-spirv/matvec_q8_0.spv")),
+    bindings: 3,
+    push_constant_bytes: 20,
+    workgroup_size: 64,
+};
+
+/// GGUF `Q4_K` matrix-vector and multi-row product.
+pub const MATVEC_Q4_K: Shader = Shader {
+    spirv: include_bytes!(concat!(env!("OUT_DIR"), "/vulkan-spirv/matvec_q4_k.spv")),
+    bindings: 3,
+    push_constant_bytes: 20,
+    workgroup_size: 64,
+};
+
+/// GGUF `Q6_K` matrix-vector and multi-row product.
+pub const MATVEC_Q6_K: Shader = Shader {
+    spirv: include_bytes!(concat!(env!("OUT_DIR"), "/vulkan-spirv/matvec_q6_k.spv")),
+    bindings: 3,
+    push_constant_bytes: 20,
+    workgroup_size: 64,
+};
+
+/// Per-head Q/K RMSNorm, NeoX half-split RoPE, and packed fp16 KV write.
+pub const ATTN_PREP_ROPE: Shader = Shader {
+    spirv: include_bytes!(concat!(env!("OUT_DIR"), "/vulkan-spirv/attn_prep_rope.spv")),
+    bindings: 9,
+    push_constant_bytes: 48,
+    workgroup_size: 128,
+};
+
+/// Causal GQA attention over packed fp16 KV cache.
+pub const ATTN_DECODE_GQA: Shader = Shader {
+    spirv: include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/vulkan-spirv/attn_decode_gqa.spv"
+    )),
+    bindings: 7,
+    push_constant_bytes: 44,
+    workgroup_size: 128,
+};

@@ -1,0 +1,158 @@
+#version 450
+
+// Per-head optional RMSNorm, NeoX half-split RoPE, and packed fp16 KV cache write.
+// Grid: (n_head + 2 * n_kv_head, m, 1). Supports even head_dim <= 256. Core Vulkan 1.3 only.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ProjBuf { float proj[]; };
+layout(std430, binding = 1) readonly buffer QNormBuf { float q_norm[]; };
+layout(std430, binding = 2) readonly buffer KNormBuf { float k_norm[]; };
+layout(std430, binding = 3) readonly buffer InvFreqBuf { float inv_freq[]; };
+layout(std430, binding = 4) readonly buffer PosBuf { int pos[]; };
+layout(std430, binding = 5) writeonly buffer KCacheBuf { uint k_cache[]; };
+layout(std430, binding = 6) writeonly buffer VCacheBuf { uint v_cache[]; };
+layout(std430, binding = 7) writeonly buffer QOutBuf { float q_out[]; };
+layout(std430, binding = 8) buffer StatusBuf { uint status[]; };
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n_head;
+    uint n_kv_head;
+    uint head_dim;
+    uint n_rot;
+    uint ld;
+    uint rows;
+    uint ring;
+    uint flags;
+    float eps;
+    float rope_base;
+    int imm_pos;
+} pc;
+
+const uint kFlagGate = 1u << 0u;
+const uint kFlagQNorm = 1u << 1u;
+const uint kFlagKNorm = 1u << 2u;
+const uint kFlagInvFreq = 1u << 3u;
+const uint kFlagImmPos = 1u << 4u;
+const uint kStatusInvalidStepState = 4u;
+const uint kQuietNaNBits = 0x7fc00000u;
+const uint kMaxPos = 0x40000000u;
+
+shared float s_vec[256];
+shared float s_out[256];
+shared float s_red[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint head_slot = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (t >= pc.m) {
+        return;
+    }
+
+    int p0 = ((pc.flags & kFlagImmPos) != 0u) ? pc.imm_pos : pos[0];
+    bool bad_pos =
+        (p0 < 0) || (pc.ring == 0u ? (uint(p0) + pc.m > pc.rows) : (uint(p0) >= kMaxPos));
+    if (bad_pos) {
+        if ((pc.flags & kFlagImmPos) == 0u && head_slot == 0u && t == 0u && tid == 0u) {
+            atomicOr(status[0], kStatusInvalidStepState);
+        }
+        if (head_slot < pc.n_head) {
+            uint q_off = (t * pc.n_head + head_slot) * pc.head_dim;
+            float nan_val = uintBitsToFloat(kQuietNaNBits);
+            for (uint d = tid; d < pc.head_dim; d += 128u) {
+                q_out[q_off + d] = nan_val;
+            }
+        }
+        return;
+    }
+
+    uint pos_t = uint(p0) + t;
+    uint cache_row = (pc.ring != 0u) ? (pos_t % pc.ring) : pos_t;
+    uint q_stride = ((pc.flags & kFlagGate) != 0u) ? (2u * pc.head_dim) : pc.head_dim;
+    uint row_base = t * pc.ld;
+    uint half_dim = pc.head_dim >> 1u;
+
+    if (head_slot >= pc.n_head + pc.n_kv_head) {
+        uint vh = head_slot - pc.n_head - pc.n_kv_head;
+        if (vh >= pc.n_kv_head) {
+            return;
+        }
+        uint src = row_base + pc.n_head * q_stride + (pc.n_kv_head + vh) * pc.head_dim;
+        uint dst = (cache_row * pc.n_kv_head + vh) * half_dim;
+        for (uint pair = tid; pair < half_dim; pair += 128u) {
+            v_cache[dst + pair] =
+                packHalf2x16(vec2(proj[src + 2u * pair], proj[src + 2u * pair + 1u]));
+        }
+        return;
+    }
+
+    bool is_q = head_slot < pc.n_head;
+    uint h = is_q ? head_slot : (head_slot - pc.n_head);
+    uint src = is_q
+        ? (row_base + h * q_stride)
+        : (row_base + pc.n_head * q_stride + h * pc.head_dim);
+
+    float sum_sq = 0.0;
+    for (uint d = tid; d < pc.head_dim; d += 128u) {
+        float val = proj[src + d];
+        s_vec[d] = val;
+        sum_sq += val * val;
+    }
+
+    bool do_norm = is_q ? ((pc.flags & kFlagQNorm) != 0u) : ((pc.flags & kFlagKNorm) != 0u);
+    if (do_norm) {
+        s_red[tid] = sum_sq;
+        barrier();
+        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_red[tid] += s_red[tid + stride];
+            }
+            barrier();
+        }
+        float rstd = inversesqrt(s_red[0] / float(pc.head_dim) + pc.eps);
+        for (uint d = tid; d < pc.head_dim; d += 128u) {
+            float nw = is_q ? q_norm[d] : k_norm[d];
+            s_vec[d] = (s_vec[d] * rstd) * nw;
+        }
+    }
+    barrier();
+
+    uint half_rot = pc.n_rot >> 1u;
+    float p_f = float(pos_t);
+    for (uint d = tid; d < pc.head_dim; d += 128u) {
+        float out_val = s_vec[d];
+        if (d < pc.n_rot) {
+            bool first_half = d < half_rot;
+            uint pair = first_half ? d : (d - half_rot);
+            float freq = ((pc.flags & kFlagInvFreq) != 0u)
+                ? inv_freq[pair]
+                : exp(-(float(2u * pair) / float(pc.n_rot)) * log(pc.rope_base));
+            precise float hi = p_f * freq;
+            precise float lo = fma(p_f, freq, -hi);
+            float k = roundEven(hi * 0.15915494309189535);
+            precise float theta = fma(-k, -1.7484556e-7, fma(-k, 6.2831854820251465, hi) + lo);
+            float c = cos(theta);
+            float s = sin(theta);
+            float x0 = s_vec[pair];
+            float x1 = s_vec[pair + half_rot];
+            out_val = first_half ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        }
+        s_out[d] = out_val;
+    }
+    barrier();
+
+    if (is_q) {
+        uint dst = (t * pc.n_head + h) * pc.head_dim;
+        for (uint d = tid; d < pc.head_dim; d += 128u) {
+            q_out[dst + d] = s_out[d];
+        }
+    } else {
+        uint dst = (cache_row * pc.n_kv_head + h) * half_dim;
+        for (uint pair = tid; pair < half_dim; pair += 128u) {
+            k_cache[dst + pair] =
+                packHalf2x16(vec2(s_out[2u * pair], s_out[2u * pair + 1u]));
+        }
+    }
+}

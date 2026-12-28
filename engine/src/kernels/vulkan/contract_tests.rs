@@ -3,13 +3,12 @@
 // TODO(vulkan-latency-measures): no test measures the latency of a dispatch.
 // TODO(vulkan-validation-layer-run): no run under the Khronos validation layer exists.
 
-use std::marker::PhantomData;
 use std::sync::Mutex;
 
 use ash::vk;
 
 use super::{
-    VulkanBuffer, VulkanContext, VulkanDenseDtype, VulkanStream, VulkanUnsupported, lcg_values,
+    VulkanBuffer, VulkanContext, VulkanDenseDtype, VulkanStream, VulkanWeights, lcg_values,
 };
 use crate::EngError;
 use crate::family::step::rows::{Device, StepIo, Vulkan};
@@ -69,11 +68,11 @@ fn cpu_reference(count: usize, compute: impl Fn(usize) -> f32 + Sync) -> Vec<f32
         .collect()
 }
 
-/// The step input of the contract tests. The weights of Stage 0 hold no tensor.
+/// The step input of the contract tests. The weights hold no tensor.
 fn step_io<'a>(
     context: &'a VulkanContext,
     stream: &'a VulkanStream,
-    weights: &'a VulkanUnsupported<'static>,
+    weights: &'a VulkanWeights,
     scratch: &'a VulkanBuffer,
 ) -> StepIo<'a, Vulkan> {
     StepIo {
@@ -89,8 +88,8 @@ fn step_io<'a>(
 }
 
 fn assert_row_add_parity(context: &VulkanContext) {
-    let stream = VulkanStream::new(context);
-    let weights = VulkanUnsupported(PhantomData);
+    let stream = VulkanStream::new(context).expect("vulkan frame");
+    let weights = VulkanWeights::empty();
     let len = 1000;
     let x = lcg_values(len, 1);
     let y = lcg_values(len, 2);
@@ -119,7 +118,7 @@ fn assert_row_add_parity(context: &VulkanContext) {
 }
 
 fn assert_copy_sub_range_parity(context: &VulkanContext) {
-    let stream = VulkanStream::new(context);
+    let stream = VulkanStream::new(context).expect("vulkan frame");
     let values: Vec<f32> = (0..8).map(|index| index as f32 + 0.5).collect();
     let source = device_buffer(context, 32);
     let destination = device_buffer(context, 64);
@@ -142,7 +141,7 @@ fn assert_copy_sub_range_parity(context: &VulkanContext) {
 }
 
 fn assert_dense_matvec_parity(context: &VulkanContext) {
-    let stream = VulkanStream::new(context);
+    let stream = VulkanStream::new(context).expect("vulkan frame");
     let rows = 37;
     let cols = 129;
     let w = lcg_values(rows * cols, 3);
@@ -226,10 +225,10 @@ fn all_available_vulkan_devices_pass_stage0_parity() {
 
 #[test]
 fn an_operation_of_a_later_stage_is_refused_by_name() {
-    let weights = VulkanUnsupported(PhantomData);
-    let error = Vulkan::native(&weights, "test", "attn_q").expect_err("refused");
+    let weights = VulkanWeights::empty();
+    let error = Vulkan::native(&weights, "test", "attn_q").expect_err("missing weight");
     match error {
-        EngError::Backend { operation, .. } => assert_eq!(operation, "native"),
+        EngError::BadRequest(message) => assert!(message.contains("attn_q")),
         other => panic!("unexpected error: {other:?}"),
     }
 }

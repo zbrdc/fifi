@@ -9,7 +9,10 @@ use ash::vk;
 
 use super::context::VulkanContext;
 use super::device::VulkanRange;
-use super::shader::{DENSE_MATVEC_F32, ROW_ADD_F32, Shader};
+use super::shader::{
+    ATTN_DECODE_GQA, ATTN_PREP_ROPE, DENSE_MATVEC_F32, MATVEC_Q4_K, MATVEC_Q6_K, MATVEC_Q8_0,
+    RMS_NORM_F32, ROW_ADD_F32, SWIGLU_F32, Shader,
+};
 use crate::EngError;
 
 /// The operation name of every failure of this module, so a `Backend` error names its stage.
@@ -127,6 +130,11 @@ impl ComputePipeline {
         .next()
         .ok_or_else(|| fail("the device created no compute pipeline"))?;
         Ok(pipeline)
+    }
+
+    /// The descriptor set layout of the pipeline.
+    pub(crate) fn set_layout(&self) -> vk::DescriptorSetLayout {
+        self.set_layout
     }
 
     /// The number of storage buffer bindings of the descriptor set layout.
@@ -279,17 +287,48 @@ pub enum PipelineId {
     RowAddF32,
     /// `y = w * x` for a row-major f32 matrix.
     DenseMatvecF32,
+    /// RMSNorm with optional residual add and optional `(1 + w)` scale.
+    RmsNormF32,
+    /// SwiGLU activation `out = silu(gate) * up`.
+    SwigluF32,
+    /// GGUF `Q8_0` matrix-vector and multi-row product.
+    MatvecQ8_0,
+    /// GGUF `Q4_K` matrix-vector and multi-row product.
+    MatvecQ4K,
+    /// GGUF `Q6_K` matrix-vector and multi-row product.
+    MatvecQ6K,
+    /// Per-head Q/K RMSNorm, NeoX half-split RoPE, and packed fp16 KV write.
+    AttnPrepRope,
+    /// Causal GQA attention over packed fp16 KV cache.
+    AttnDecodeGqa,
 }
 
 impl PipelineId {
     /// Every pipeline of a context, in slot order.
-    pub const ALL: [Self; 2] = [Self::RowAddF32, Self::DenseMatvecF32];
+    pub const ALL: [Self; 9] = [
+        Self::RowAddF32,
+        Self::DenseMatvecF32,
+        Self::RmsNormF32,
+        Self::SwigluF32,
+        Self::MatvecQ8_0,
+        Self::MatvecQ4K,
+        Self::MatvecQ6K,
+        Self::AttnPrepRope,
+        Self::AttnDecodeGqa,
+    ];
 
     /// The shader that builds the pipeline.
     pub fn shader(self) -> &'static Shader {
         match self {
             Self::RowAddF32 => &ROW_ADD_F32,
             Self::DenseMatvecF32 => &DENSE_MATVEC_F32,
+            Self::RmsNormF32 => &RMS_NORM_F32,
+            Self::SwigluF32 => &SWIGLU_F32,
+            Self::MatvecQ8_0 => &MATVEC_Q8_0,
+            Self::MatvecQ4K => &MATVEC_Q4_K,
+            Self::MatvecQ6K => &MATVEC_Q6_K,
+            Self::AttnPrepRope => &ATTN_PREP_ROPE,
+            Self::AttnDecodeGqa => &ATTN_DECODE_GQA,
         }
     }
 
@@ -300,11 +339,12 @@ impl PipelineId {
 }
 
 /// The workgroup count that covers `count` invocations with workgroups of `workgroup_size`.
+/// Call [`checked_workgroups`] to check the count against `max_compute_workgroup_count[0]`.
 pub fn workgroups(count: u32, workgroup_size: u32) -> [u32; 3] {
     [count.div_ceil(workgroup_size), 1, 1]
 }
 
-/// Validates and computes the workgroup count against `max_x`.
+/// Checks and computes the workgroup count against `max_x`.
 ///
 /// # Errors
 ///

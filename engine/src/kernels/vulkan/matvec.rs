@@ -6,6 +6,7 @@
 use super::command::submit_once;
 use super::context::VulkanContext;
 use super::device::{VulkanRange, check_bindings};
+use super::frame::VulkanFrame;
 use super::pipeline::{DescriptorPool, PipelineId, checked_workgroups, record_dispatch};
 use super::shader::DENSE_MATVEC_F32;
 use crate::EngError;
@@ -72,11 +73,68 @@ pub fn dense_matvec_f32(
         _ => {
             check_bindings(
                 context,
-                [("w", w, w_bytes), ("x", x, x_bytes), ("y", y, y_bytes)],
+                &[("w", w, w_bytes), ("x", x, x_bytes), ("y", y, y_bytes)],
             )?;
             dispatch_matvec(context, w, x, y, row_count, col_count)
         }
     }
+}
+
+/// Records `y = w * x` for a row-major f32 matrix onto `frame`.
+///
+/// # Errors
+///
+/// Returns [`EngError::BadRequest`] for invalid geometry or ranges, and [`EngError::Backend`]
+/// for driver failures.
+#[allow(clippy::too_many_arguments)]
+pub fn dense_matvec_f32_on(
+    context: &VulkanContext,
+    frame: &VulkanFrame,
+    w: VulkanRange<'_>,
+    x: VulkanRange<'_>,
+    y: VulkanRange<'_>,
+    rows: usize,
+    cols: usize,
+) -> Result<(), EngError> {
+    if cols == 0 && rows != 0 {
+        return Err(EngError::BadRequest(format!(
+            "the matrix of {rows} rows has no columns"
+        )));
+    }
+    let w_bytes = rows
+        .checked_mul(cols)
+        .and_then(f32_bytes)
+        .ok_or_else(|| EngError::BadRequest("the matrix size overflows".to_owned()))?;
+    let x_bytes = f32_bytes(cols)
+        .ok_or_else(|| EngError::BadRequest("the vector size overflows".to_owned()))?;
+    let y_bytes = f32_bytes(rows)
+        .ok_or_else(|| EngError::BadRequest("the output size overflows".to_owned()))?;
+    let row_count =
+        u32::try_from(rows).map_err(|_| fail(format!("{rows} rows exceed the dispatch range")))?;
+    let col_count = u32::try_from(cols)
+        .map_err(|_| fail(format!("{cols} columns exceed the dispatch range")))?;
+    if row_count == 0 {
+        return Ok(());
+    }
+    check_bindings(
+        context,
+        &[("w", w, w_bytes), ("x", x, x_bytes), ("y", y, y_bytes)],
+    )?;
+    let mut push = [0u8; 8];
+    push[..4].copy_from_slice(&row_count.to_le_bytes());
+    push[4..].copy_from_slice(&col_count.to_le_bytes());
+    let groups = checked_workgroups(
+        row_count,
+        DENSE_MATVEC_F32.workgroup_size,
+        context.capabilities().max_compute_workgroup_count[0],
+    )?;
+    frame.dispatch(
+        context,
+        PipelineId::DenseMatvecF32,
+        &[w, x, y],
+        &push,
+        groups,
+    )
 }
 
 /// Dispatches the product of `rows` by `cols` values.

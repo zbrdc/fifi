@@ -1,0 +1,128 @@
+#version 450
+
+// Causal GQA attention over packed fp16 KV cache with online FP32 softmax.
+// Grid: (n_head, m, 1). Supports even head_dim <= 256. Core Vulkan 1.3 only.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { float q[]; };
+layout(std430, binding = 1) readonly buffer KCacheBuf { uint k_cache[]; };
+layout(std430, binding = 2) readonly buffer VCacheBuf { uint v_cache[]; };
+layout(std430, binding = 3) readonly buffer KvLenBuf { int kv_len[]; };
+layout(std430, binding = 4) readonly buffer ProjBuf { float proj[]; };
+layout(std430, binding = 5) readonly buffer SinksBuf { float sinks[]; };
+layout(std430, binding = 6) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n_head;
+    uint n_kv_head;
+    uint head_dim;
+    uint ld;
+    uint cache_rows;
+    uint window;
+    uint ring;
+    uint flags;
+    float scale;
+    int imm_kv_len;
+} pc;
+
+const uint kFlagGate = 1u << 0u;
+const uint kFlagSinks = 1u << 1u;
+const uint kFlagImmKvLen = 1u << 2u;
+const uint kQuietNaNBits = 0x7fc00000u;
+const uint kMaxKvLen = 0x40000000u;
+
+shared float s_q[256];
+shared float s_red[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint qh = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (qh >= pc.n_head || t >= pc.m) {
+        return;
+    }
+
+    int kv_len_val = ((pc.flags & kFlagImmKvLen) != 0u) ? pc.imm_kv_len : kv_len[0];
+    bool bad_kv = (kv_len_val < 1)
+        || (uint(kv_len_val) >= kMaxKvLen)
+        || (pc.ring == 0u && uint(kv_len_val) + pc.m - 1u > pc.cache_rows);
+    uint q_base = (t * pc.n_head + qh) * pc.head_dim;
+    if (bad_kv) {
+        float nan_val = uintBitsToFloat(kQuietNaNBits);
+        for (uint d = tid; d < pc.head_dim; d += 128u) {
+            out_data[q_base + d] = nan_val;
+        }
+        return;
+    }
+
+    uint group_size = pc.n_head / pc.n_kv_head;
+    uint kvh = qh / group_size;
+    uint half_dim = pc.head_dim >> 1u;
+
+    for (uint d = tid; d < pc.head_dim; d += 128u) {
+        s_q[d] = q[q_base + d];
+    }
+    barrier();
+
+    uint end_pos = uint(kv_len_val) + t;
+    uint start_pos = (pc.window > 0u && end_pos > pc.window) ? (end_pos - pc.window) : 0u;
+    if (pc.ring > 0u && end_pos - start_pos > pc.ring) {
+        start_pos = end_pos - pc.ring;
+    }
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    bool has_sinks = (pc.flags & kFlagSinks) != 0u;
+    float m_val = has_sinks ? sinks[qh] : -3.402823466e+38;
+    float l_val = has_sinks ? 1.0 : 0.0;
+
+    for (uint pos = start_pos; pos < end_pos; ++pos) {
+        uint cell = (pc.ring > 0u) ? (pos % pc.ring) : pos;
+        uint kv_row = (cell * pc.n_kv_head + kvh) * half_dim;
+
+        float dot = 0.0;
+        if (tid < half_dim) {
+            vec2 kv = unpackHalf2x16(k_cache[kv_row + tid]);
+            dot = s_q[2u * tid] * kv.x + s_q[2u * tid + 1u] * kv.y;
+        }
+        s_red[tid] = dot;
+        barrier();
+        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_red[tid] += s_red[tid + stride];
+            }
+            barrier();
+        }
+
+        float score = s_red[0] * pc.scale;
+        float m_new = max(m_val, score);
+        float alpha = (l_val == 0.0 || m_val <= -3.402823466e+38) ? 0.0 : exp(m_val - m_new);
+        float beta = exp(score - m_new);
+        m_val = m_new;
+        l_val = l_val * alpha + beta;
+
+        if (tid < half_dim) {
+            vec2 vv = unpackHalf2x16(v_cache[kv_row + tid]);
+            acc0 = acc0 * alpha + beta * vv.x;
+            acc1 = acc1 * alpha + beta * vv.y;
+        }
+        barrier();
+    }
+
+    float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+    if (tid < half_dim) {
+        float v0 = acc0 * inv_l;
+        float v1 = acc1 * inv_l;
+        if ((pc.flags & kFlagGate) != 0u) {
+            uint gate_off = t * pc.ld + qh * 2u * pc.head_dim + pc.head_dim + 2u * tid;
+            float g0 = proj[gate_off];
+            float g1 = proj[gate_off + 1u];
+            v0 *= 1.0 / (1.0 + exp(-g0));
+            v1 *= 1.0 / (1.0 + exp(-g1));
+        }
+        out_data[q_base + 2u * tid] = v0;
+        out_data[q_base + 2u * tid + 1u] = v1;
+    }
+}

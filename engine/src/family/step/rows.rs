@@ -19,8 +19,9 @@ use super::moe::{self, CombineDims, ExpertInput, ExpertStep, RouteShape};
 use crate::EngError;
 #[cfg(feature = "native-vulkan")]
 use crate::kernels::vulkan::{
-    VulkanBuffer, VulkanContext, VulkanDenseDtype, VulkanRange, VulkanStream, VulkanUnsupported,
-    elementwise as vulkan_elementwise, matvec as vulkan_matvec,
+    VulkanBuffer, VulkanContext, VulkanDenseDtype, VulkanFrame, VulkanRange, VulkanUnsupported,
+    VulkanWeight, VulkanWeightEncoding, VulkanWeights, elementwise as vulkan_elementwise,
+    matvec as vulkan_matvec, ops as vulkan_ops,
 };
 
 #[cfg(feature = "native-cuda")]
@@ -206,6 +207,14 @@ pub(crate) type DefaultDevice = Cuda;
     target_arch = "aarch64"
 ))]
 pub(crate) type DefaultDevice = Metal;
+
+/// The default device backend for standalone Vulkan builds.
+#[cfg(all(
+    not(feature = "native-cuda"),
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    feature = "native-vulkan"
+))]
+pub(crate) type DefaultDevice = Vulkan;
 
 /// Default device buffer type on this build target.
 pub(crate) type DefaultBuffer = <DefaultDevice as Device>::Buffer;
@@ -1728,18 +1737,18 @@ fn vulkan_unsupported(operation: &'static str) -> EngError {
 
 /// The Vulkan implementation of [`Device`].
 ///
-/// Stage 0 serves the buffer, range, copy, row add and f32 mat-vec operations. Every other
-/// operation of the contract returns a `Backend` error that names it. The three weight queries
-/// have no weight to describe and answer zero.
+/// Serves buffer, range, copy, zero, RMSNorm, `F32`/`Q8_0`/`Q4_K`/`Q6_K` projections, row add,
+/// SwiGLU, dense `F32` head, and causal GQA attention over packed `fp16` KV caches. Other
+/// operations return a `Backend` error that names them.
 #[cfg(feature = "native-vulkan")]
 #[allow(unused_variables)]
 impl Device for Vulkan {
     type Context = VulkanContext;
-    type Stream = VulkanStream;
-    type Weights = VulkanUnsupported<'static>;
+    type Stream = VulkanFrame;
+    type Weights = VulkanWeights;
     type Buffer = VulkanBuffer;
     type Range<'b> = VulkanRange<'b>;
-    type Weight = VulkanUnsupported<'static>;
+    type Weight = VulkanWeight;
     type DenseDtype = VulkanDenseDtype;
     type ExpertPicks<'a> = VulkanUnsupported<'a>;
     type PrepShape = VulkanUnsupported<'static>;
@@ -1790,11 +1799,11 @@ impl Device for Vulkan {
     }
 
     fn weight_rows(weight: &Self::Weight) -> usize {
-        0
+        weight.n_rows()
     }
 
     fn weight_k(weight: &Self::Weight) -> usize {
-        0
+        weight.k()
     }
 
     fn native<'a>(
@@ -1802,7 +1811,7 @@ impl Device for Vulkan {
         family: &str,
         name: &str,
     ) -> Result<&'a Self::Weight, EngError> {
-        Err(vulkan_unsupported("native"))
+        weights.native(family, name)
     }
 
     fn raw_range<'a>(
@@ -1811,7 +1820,10 @@ impl Device for Vulkan {
         family: &str,
         name: &str,
     ) -> Result<Self::Range<'a>, EngError> {
-        Err(vulkan_unsupported("raw_range"))
+        match derived {
+            Some(derived) if derived.has_raw(name) => derived.raw(family, name),
+            _ => weights.raw(family, name),
+        }
     }
 
     fn raw_half<'a>(
@@ -1828,9 +1840,40 @@ impl Device for Vulkan {
         n: usize,
         norm: Norm<'_, '_, Self>,
         y: Self::Range<'_>,
-        q8_out: Self::Range<'_>,
+        _q8_out: Self::Range<'_>,
     ) -> Result<(), EngError> {
-        Err(vulkan_unsupported("norm"))
+        vulkan_ops::rms_norm_f32(
+            io.ctx,
+            io.stream,
+            vulkan_ops::RmsNormCall {
+                rows: n,
+                n: norm.d,
+                eps: norm.eps,
+                add_one_weight: false,
+                x: norm.x,
+                delta: norm.delta,
+                weight: norm.weight,
+                out: y,
+            },
+        )
+    }
+
+    fn role_reads_q8(
+        _io: &StepIo<'_, Self>,
+        _role: &str,
+        _weight: &Self::Weight,
+        _n: usize,
+    ) -> bool {
+        false
+    }
+
+    fn reads_q8(
+        _io: &StepIo<'_, Self>,
+        _weight: &Self::Weight,
+        _x: Rows<'_, Self>,
+        _n: usize,
+    ) -> bool {
+        false
     }
 
     fn project_into(
@@ -1840,7 +1883,84 @@ impl Device for Vulkan {
         n: usize,
         out: Out<'_, Self>,
     ) -> Result<(), EngError> {
-        Err(vulkan_unsupported("project_into"))
+        if n == 0 {
+            return Err(EngError::BadRequest(format!(
+                "{}: a Vulkan projection needs at least one row",
+                io.family
+            )));
+        }
+        let f32_rows = x.f32.ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "{}: Vulkan projections require f32 activation rows",
+                io.family
+            ))
+        })?;
+        let (rows, k) = (weight.n_rows(), weight.k());
+        let w_range = io.weights.weight_range(weight)?;
+        let x_bytes = n
+            .checked_mul(k)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngError::BadRequest("projection input size overflows".to_owned()))?;
+        let x_range = VulkanRange::whole(f32_rows)
+            .slice(0, x_bytes)
+            .ok_or_else(|| {
+                EngError::BadRequest("projection input buffer is shorter than expected".to_owned())
+            })?;
+        match weight.encoding() {
+            VulkanWeightEncoding::Q80 | VulkanWeightEncoding::Q4K | VulkanWeightEncoding::Q6K => {
+                vulkan_ops::matvec_gguf(
+                    io.ctx,
+                    io.stream,
+                    vulkan_ops::GgufMatvecCall {
+                        weight,
+                        w_range,
+                        x: x_range,
+                        y: out.dst,
+                        n_tokens: n,
+                        ld_y: out.ld,
+                        col_off: out.col_off,
+                    },
+                )
+            }
+            VulkanWeightEncoding::F32 => {
+                let align = io.ctx.capabilities().min_storage_buffer_offset_alignment;
+                let row_bytes = k
+                    .checked_mul(4)
+                    .ok_or_else(|| EngError::BadRequest("F32 input row overflows".to_owned()))?;
+                let out_bytes = rows
+                    .checked_mul(4)
+                    .ok_or_else(|| EngError::BadRequest("F32 output row overflows".to_owned()))?;
+                for tok in 0..n {
+                    let x_off = tok.checked_mul(row_bytes).ok_or_else(|| {
+                        EngError::BadRequest("F32 input offset overflows".to_owned())
+                    })?;
+                    let y_off = tok
+                        .checked_mul(out.ld)
+                        .and_then(|v| v.checked_add(out.col_off))
+                        .and_then(|v| v.checked_mul(4))
+                        .ok_or_else(|| {
+                            EngError::BadRequest("F32 output offset overflows".to_owned())
+                        })?;
+                    if !(x_off as u64).is_multiple_of(align)
+                        || !(y_off as u64).is_multiple_of(align)
+                    {
+                        return Err(EngError::BadRequest(format!(
+                            "F32 projection slice offsets ({x_off}, {y_off}) violate min_storage_buffer_offset_alignment ({align})"
+                        )));
+                    }
+                    let x_tok = x_range.slice(x_off, row_bytes).ok_or_else(|| {
+                        EngError::BadRequest("projection token input out of range".to_owned())
+                    })?;
+                    let y_tok = out.dst.slice(y_off, out_bytes).ok_or_else(|| {
+                        EngError::BadRequest("projection token output out of range".to_owned())
+                    })?;
+                    vulkan_matvec::dense_matvec_f32_on(
+                        io.ctx, io.stream, w_range, x_tok, y_tok, rows, k,
+                    )?;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn row_add(
@@ -1850,7 +1970,7 @@ impl Device for Vulkan {
         y: Self::Range<'_>,
         len: usize,
     ) -> Result<(), EngError> {
-        vulkan_elementwise::row_add_f32(io.ctx, x, y, out, len)
+        vulkan_elementwise::row_add_f32_on(io.ctx, io.stream, x, y, out, len)
     }
 
     fn swiglu_join(
@@ -1858,9 +1978,34 @@ impl Device for Vulkan {
         n: usize,
         width: usize,
         scratch: ffn::Scratch<'_, Self>,
-        q8_rows: bool,
+        _q8_rows: bool,
     ) -> Result<(), EngError> {
-        Err(vulkan_unsupported("swiglu_join"))
+        let act_f32 = scratch.act.f32.ok_or_else(|| {
+            EngError::BadRequest(format!("{}: the swiglu rows need f32 scratch", io.family))
+        })?;
+        let out_bytes = n
+            .checked_mul(width)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngError::BadRequest("swiglu output size overflows".to_owned()))?;
+        let out = VulkanRange::whole(act_f32)
+            .slice(0, out_bytes)
+            .ok_or_else(|| EngError::BadRequest("swiglu output buffer is too short".to_owned()))?;
+        vulkan_ops::swiglu_f32(
+            io.ctx,
+            io.stream,
+            vulkan_ops::SwigluCall {
+                rows: n,
+                n_ff: width,
+                gate_offset: scratch.gate.col_off,
+                up_offset: scratch.up.col_off,
+                ld_gate: scratch.gate.ld,
+                ld_up: scratch.up.ld,
+                ld_out: width,
+                gate: scratch.gate.dst,
+                up: scratch.up.dst,
+                out,
+            },
+        )
     }
 
     fn gelu_tanh_join(
@@ -1893,7 +2038,19 @@ impl Device for Vulkan {
         input: Self::Range<'_>,
         logits: &Self::Buffer,
     ) -> Result<(), EngError> {
-        Err(vulkan_unsupported("dense_head"))
+        let out_bytes = rows
+            .checked_mul(4)
+            .ok_or_else(|| EngError::BadRequest("dense_head output size overflows".to_owned()))?;
+        let out = VulkanRange::whole(logits)
+            .slice(0, out_bytes)
+            .ok_or_else(|| {
+                EngError::BadRequest("dense_head logits buffer is too short".to_owned())
+            })?;
+        match dtype {
+            VulkanDenseDtype::F32 => {
+                vulkan_matvec::dense_matvec_f32_on(io.ctx, io.stream, codes, input, out, rows, cols)
+            }
+        }
     }
 
     fn softcap_in_place(
@@ -1911,7 +2068,7 @@ impl Device for Vulkan {
         src: Self::Range<'_>,
         dst: Self::Range<'_>,
     ) -> Result<(), EngError> {
-        VulkanBuffer::copy(ctx, src, dst)
+        VulkanBuffer::copy_on(stream, src, dst)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2077,7 +2234,9 @@ impl Device for Vulkan {
         y: Self::Range<'_>,
     ) -> Result<(), EngError> {
         match dtype {
-            VulkanDenseDtype::F32 => vulkan_matvec::dense_matvec_f32(ctx, w, x, y, rows, cols),
+            VulkanDenseDtype::F32 => {
+                vulkan_matvec::dense_matvec_f32_on(ctx, stream, w, x, y, rows, cols)
+            }
         }
     }
 
@@ -2126,10 +2285,91 @@ impl Device for Vulkan {
         inv_freq: Option<Self::Range<'_>>,
         sinks: Option<Self::Range<'_>>,
         query: Self::Range<'_>,
-        part: &Self::Buffer,
+        _part: &Self::Buffer,
         attended: Self::Range<'_>,
     ) -> Result<(), EngError> {
-        Err(vulkan_unsupported("rotary_attend"))
+        if q8.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: Vulkan Q8 rotary attention is not implemented",
+                io.family
+            )));
+        }
+        let (q_norm, k_norm) = match norms {
+            Some((qn, kn)) => (Some(qn), Some(kn)),
+            None => (None, None),
+        };
+        let (prep_pos, decode_kv_len) = match at {
+            attend::At::Row {
+                pos,
+                kv_len,
+                status,
+            } => (
+                vulkan_ops::PrepPosition::Device { pos, status },
+                vulkan_ops::DecodeKvLen::Device(kv_len),
+            ),
+            attend::At::Chunk { p0, .. } => {
+                let p0_i32 = i32::try_from(p0).map_err(|_| {
+                    EngError::BadRequest(format!("{}: chunk p0 {p0} exceeds i32::MAX", io.family))
+                })?;
+                let kv_len_i32 = p0_i32.checked_add(1).ok_or_else(|| {
+                    EngError::BadRequest(format!("{}: chunk p0 {p0} overflows kv_len", io.family))
+                })?;
+                (
+                    vulkan_ops::PrepPosition::Immediate(p0_i32),
+                    vulkan_ops::DecodeKvLen::Immediate(kv_len_i32),
+                )
+            }
+        };
+        let k_cache = VulkanRange::whole(cache.k);
+        let v_cache = VulkanRange::whole(cache.v);
+        vulkan_ops::attn_prep_rope(
+            io.ctx,
+            io.stream,
+            vulkan_ops::AttnPrepCall {
+                m: n,
+                n_head: dims.heads,
+                n_kv_head: dims.kv_heads,
+                head_dim: dims.head_dim,
+                n_rot: dims.rot_dims,
+                ld,
+                rows: cache.rows,
+                ring: cache.ring,
+                has_gate,
+                eps: dims.eps,
+                rope_base: dims.freq_base,
+                proj,
+                q_norm,
+                k_norm,
+                inv_freq,
+                position: prep_pos,
+                k_cache,
+                v_cache,
+                q_out: query,
+            },
+        )?;
+        vulkan_ops::attn_decode_gqa(
+            io.ctx,
+            io.stream,
+            vulkan_ops::AttnDecodeCall {
+                m: n,
+                n_head: dims.heads,
+                n_kv_head: dims.kv_heads,
+                head_dim: dims.head_dim,
+                ld,
+                cache_rows: cache.rows,
+                window: cache.window.unwrap_or(0),
+                ring: cache.ring,
+                scale: dims.scale,
+                has_gate,
+                kv_len: decode_kv_len,
+                q: query,
+                k_cache,
+                v_cache,
+                proj: has_gate.then_some(proj),
+                sinks,
+                out: attended,
+            },
+        )
     }
 }
 

@@ -1750,6 +1750,7 @@ impl StepStateLayout {
     /// attention visit's `(slot, &Scoring)` geometry.
     #[cfg(any(
         feature = "native-cuda",
+        feature = "native-vulkan",
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
     ))]
     pub(crate) fn from_step_layers(
@@ -1766,6 +1767,7 @@ impl StepStateLayout {
     /// such as Bolt / Gemma 4). Forward references and gaps are still refused.
     #[cfg(any(
         feature = "native-cuda",
+        feature = "native-vulkan",
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
     ))]
     pub(crate) fn from_step_layers_shared(
@@ -1782,6 +1784,7 @@ impl StepStateLayout {
     /// so the slice can be measured without copying or renumbering the recipe.
     #[cfg(any(
         feature = "native-cuda",
+        feature = "native-vulkan",
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
     ))]
     pub(crate) fn from_step_slice(
@@ -1795,6 +1798,7 @@ impl StepStateLayout {
 
     #[cfg(any(
         feature = "native-cuda",
+        feature = "native-vulkan",
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
     ))]
     fn from_visits(
@@ -3950,6 +3954,7 @@ mod tests {
 
     #[cfg(any(
         feature = "native-cuda",
+        feature = "native-vulkan",
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
     ))]
     #[test]
