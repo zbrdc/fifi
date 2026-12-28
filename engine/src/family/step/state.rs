@@ -3479,7 +3479,7 @@ impl AsyncSnapshotImport {
 }
 
 /// Owns the lazily allocated double-buffered pinned snapshot stage, dedicated copy stream, and
-/// handoff fence used by CUDA device steps (`LoopStep`, `Raon1Device`) to overlap snapshot DMA
+/// handoff fence used by CUDA device steps (`LoopStep`) to overlap snapshot DMA
 /// with compute while preventing concurrent stage aliasing.
 ///
 /// Field drop order places GPU fences/streams alongside the pinned stage; callers must declare

@@ -1,17 +1,17 @@
 //! The serving entry of the Raon-1 family: the engine start that `fifisrv` calls for a `raon1`
 //! entry. The weights are one GGUF file. The tokenizer bundle comes from the same file.
 //!
-//! One session per engine, driven by the shared [`SerialDecode`] executor with prompt reuse over
-//! [`DecodeSession`]. The model side is [`RaonStep`], the shared [`DeviceStepper`] over
-//! [`Raon1Device`]. Prompt rows run as chunks without the head. Greedy decode picks tokens on the
-//! device for a resident embedding table. Non-greedy requests with `top_k <= 20` or open vocabulary
-//! draw via the host-equal device shortlist and softmax-mass certificate. Other requests read the
-//! logits row back to the host sampler.
+//! One session per engine, driven by the shared [`SerialDecode`] or [`PooledSessions`] executor
+//! with prompt reuse over [`DecodeSession`]. Production CUDA serving uses the shared
+//! [`CardDevice`] over [`LoopStep`]. Prompt rows run as chunks without the head. Greedy decode
+//! picks tokens on the device for a resident embedding table. Non-greedy requests with
+//! `top_k <= 20` or open vocabulary draw via the host-equal device shortlist and softmax-mass
+//! certificate. Other requests read the logits row back to the host sampler.
 
 use std::path::Path;
 
 #[cfg(feature = "native-cuda")]
-use crate::family::step::progressive_kv::{self as prog_kv, StepProgressiveKvCoordinator};
+use crate::family::step::progressive_kv as prog_kv;
 use crate::{
     EngError, family::executor::StartedEngine, sched::worker::ReadyNote, tokenizer::TokenizerBundle,
 };
@@ -324,352 +324,27 @@ mod metal_device {
 mod device {
     use super::*;
     use crate::family::engine_announce::spawn_planned_either;
-    use crate::family::raon::raon1::cuda::{CHUNK, HeadRows, Raon1Device, Raon1Part, RaonLoadMode};
-    use crate::family::session::Kept;
-    use crate::family::session_park::SessionParkMode;
-    use crate::family::step::pooled_host::{PooledDeviceStep, pooled_reuse_gguf_disk};
-    use crate::family::step::snapshot::{SnapshotShape, StateSnapshot};
-    use crate::family::step::state::AsyncSnapshotImport;
+    #[cfg(test)]
+    use crate::family::raon::raon1::cuda::Raon1Device;
+    use crate::family::raon::raon1::cuda::{CHUNK, RaonLoadMode, open_raon1_card};
+    use crate::family::step::card_device::acquire_card_guard;
+    use crate::family::step::pooled_host::pooled_reuse_gguf_disk;
     #[cfg(test)]
     use crate::family::step::stepper::DeviceStepper;
-    use crate::family::step::stepper::{DeviceStep, ShortlistIo, serial_reuse_gguf_disk};
+    use crate::family::step::stepper::serial_reuse_gguf_disk;
     use crate::sched::worker::BuiltExecutor;
 
-    /// The served stepper of Raon-1: shared position/generation/failure tracking over
-    /// [`Raon1Device`].
+    /// Test-only served stepper wrapper over [`Raon1Device`].
     #[cfg(test)]
     pub(crate) type RaonStep = DeviceStepper<Raon1Device>;
 
-    impl DeviceStep for Raon1Device {
-        fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
-            Some(Raon1Device::accounting_slot(self))
-        }
-
-        /// The turn boundary is the owner's committed transition: publish what changed.
-        fn publish_accounting(&self) -> bool {
-            Raon1Device::publish_accounting(self)
-        }
-
-        const OPERATION: &'static str = "raon1";
-
-        fn prefill_rows(&self) -> Option<usize> {
-            Some(CHUNK)
-        }
-
-        fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
-            Raon1Device::layer_visit_report(self)
-        }
-
-        fn compacted_expert_store(
-            &self,
-        ) -> Option<&crate::family::step::expert_store::CompactedExpertStore> {
-            Raon1Device::compacted_expert_store(self)
-        }
-
-        fn apply_cassette_op(
-            &mut self,
-            op: &crate::family::step::cassette::CassetteSelectOp,
-        ) -> crate::family::step::cassette::CassetteApplyOutcome {
-            Raon1Device::apply_cassette_op(self, op)
-        }
-
-        fn whole_stack_host_mapped_experts(
-            &self,
-        ) -> Option<crate::family::step::stepper::WholeStackExpertResidency> {
-            Raon1Device::whole_stack_host_mapped_experts(self)
-        }
-
-        fn bind_accounting_ledger(
-            &self,
-            ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
-        ) {
-            Raon1Device::bind_accounting_ledger(self, ledger)
-        }
-
-        fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
-            self.feed(tokens, pos, HeadRows::None)?;
-            Ok(())
-        }
-
-        fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
-            self.step_decode(token, pos)
-        }
-
-        fn compact_batch_size(&self) -> usize {
-            Raon1Device::compact_batch_size(self)
-        }
-
-        fn compact_rows_batch(
-            &mut self,
-            inputs: &[u32],
-            selected: &[u32],
-            pos: usize,
-            sampler_vocab: usize,
-        ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError> {
-            Raon1Device::compact_rows_batch(self, inputs, selected, pos, sampler_vocab)
-        }
-
-        fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
-            Some(self.shortlist_io())
-        }
-
-        fn takes_tokens(&self) -> bool {
-            self.takes_tokens()
-        }
-
-        fn decode_token(&mut self, token: u32, pos: usize, vocab: usize) -> Result<u32, EngError> {
-            self.decode_token(token, pos, vocab)
-        }
-
-        fn reset(&mut self) -> Result<(), EngError> {
-            self.reset()
-        }
-
-        fn reset_running(&mut self) -> Result<(), EngError> {
-            self.reset_running()
-        }
-
-        fn kept_bytes(&self) -> u64 {
-            self.kept_bytes()
-        }
-
-        fn keep(&self, rows: usize) -> Result<Kept, EngError> {
-            self.keep(rows)
-        }
-
-        fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
-            self.put_back(kept)
-        }
-
-        fn step_state(
-            &self,
-        ) -> Option<(
-            &crate::family::step::state::State,
-            &crate::kernels::cuda::DeviceStream,
-        )> {
-            Some(self.step_state())
-        }
-
-        fn after_state_import(&mut self) {
-            self.clear_cursor();
-        }
-
-        fn export_snapshot(
-            &self,
-            rows: usize,
-        ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError> {
-            Raon1Device::export_snapshot(self, rows).map(Some)
-        }
-
-        fn import_snapshot(
-            &mut self,
-            snap: &crate::family::step::snapshot::StateSnapshot,
-        ) -> Result<(), EngError> {
-            Raon1Device::import_snapshot(self, snap)
-        }
-
-        fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
-            self.moe_heat_report()
-        }
-
-        fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
-            self.moe_heat_counts()
-        }
-
-        fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
-            self.moe_evict_report()
-        }
-
-        fn kv_dtype_label(&self) -> Option<String> {
-            Some("f16".to_owned())
-        }
-
-        fn after_decode_sync(&self) -> Result<(), EngError> {
-            self.after_decode_sync()
-        }
-    }
-
-    impl PooledDeviceStep for Raon1Device {
-        type Part = Raon1Part;
-        type PrefixPath = ();
-        const LABEL: &'static str = "raon1";
-
-        fn prefix_path(&self) {}
-
-        fn context_cells(&self) -> usize {
-            self.cells()
-        }
-
-        fn ceiling_cells(&self) -> usize {
-            self.ceiling_cells()
-        }
-
-        fn trained_ceiling_cells(&self) -> usize {
-            self.trained_ceiling_cells()
-        }
-
-        fn default_session_park_mode(&self) -> SessionParkMode {
-            if self.auto_park_qualified() {
-                SessionParkMode::Auto
-            } else {
-                SessionParkMode::Off
-            }
-        }
-
-        fn invalidate_part_graphs(part: &mut Raon1Part) {
-            part.invalidate_graphs();
-        }
-
-        fn assess_reclaim_for_demand(
-            &self,
-            deficit_bytes: u64,
-            protected_commitments: u64,
-            prefill_active: bool,
-        ) -> crate::family::mem::moe_evict::ReclaimDisposition {
-            self.assess_reclaim_for_demand(deficit_bytes, protected_commitments, prefill_active)
-        }
-
-        fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
-            self.would_restore_on_slack(slack_bytes, prefill_active)
-        }
-
-        fn open_progressive_kv_from_env(
-            &self,
-        ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
-            Raon1Device::open_progressive_kv_from_env(self)
-        }
-
-        fn set_progressive_kv_ceiling(&mut self, target_tokens: usize) -> Result<(), EngError> {
-            Raon1Device::set_progressive_kv_ceiling(self, target_tokens)
-        }
-
-        fn vocab_rows(&self) -> usize {
-            self.vocab()
-        }
-
-        fn new_part(&mut self, cells: usize) -> Result<Raon1Part, EngError> {
-            Raon1Device::new_part(self, cells)
-        }
-
-        fn swap_part(&mut self, part: &mut Raon1Part) {
-            Raon1Device::swap_part(self, part);
-        }
-
-        fn grow_part(&mut self, part: &mut Raon1Part, cells: usize) -> Result<(), EngError> {
-            Raon1Device::grow_part(self, part, cells)
-        }
-
-        fn shrink_part(&mut self, part: &mut Raon1Part, cells: usize) -> Result<u64, EngError> {
-            Raon1Device::shrink_linear_part(self, part, cells)
-        }
-
-        fn shrink_resident_kv(&mut self, cells: usize, populated: usize) -> Result<u64, EngError> {
-            Raon1Device::shrink_resident_linear(self, cells, populated)
-        }
-
-        fn part_cells(part: &Raon1Part) -> usize {
-            part.cells()
-        }
-
-        fn part_fed(part: &Raon1Part) -> usize {
-            part.fed()
-        }
-
-        fn part_cursor_mut(part: &mut Raon1Part) -> (&mut usize, &mut bool) {
-            (&mut part.fed, &mut part.failed)
-        }
-
-        fn part_bytes_at(&self, cells: usize) -> u64 {
-            Raon1Device::part_bytes_at(self, cells)
-        }
-
-        fn part_category_backed_bytes(part: &Raon1Part) -> Option<(u64, u64, u64)> {
-            Some(part.category_backed_bytes())
-        }
-
-        fn part_category_occupied_bytes(
-            part: &Raon1Part,
-            materialized_rows: usize,
-        ) -> Option<(u64, u64)> {
-            part.category_occupied_bytes(materialized_rows)
-        }
-
-        fn resident_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
-            Some(Raon1Device::category_backed_bytes(self))
-        }
-
-        fn resident_category_occupied_bytes(&self, materialized_rows: usize) -> Option<(u64, u64)> {
-            Raon1Device::category_occupied_bytes(self, materialized_rows)
-        }
-
-        fn free_device_bytes(&self) -> Option<u64> {
-            Raon1Device::free_device_bytes(self)
-        }
-
-        fn total_device_bytes(&self) -> Option<u64> {
-            Raon1Device::total_device_bytes(self)
-        }
-
-        fn expert_residency_vram(&self) -> (u64, u64, usize) {
-            Raon1Device::expert_residency_vram(self)
-        }
-
-        fn run_expert_residency_op(
-            &mut self,
-            op: crate::family::step::progressive_kv::ExpertResidencyOp<'_>,
-        ) -> Result<
-            crate::family::step::progressive_kv::ExpertResidencyOpResult,
-            (Vec<u32>, EngError),
-        > {
-            Raon1Device::run_expert_residency_op(self, op)
-        }
-
-        fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
-            Raon1Device::sync_for_reclaim(self)
-        }
-
-        fn snapshot_shape(&self) -> SnapshotShape {
-            Raon1Device::snapshot_shape(self)
-        }
-
-        fn snapshot_bytes(&self, fed: usize) -> Result<usize, EngError> {
-            Raon1Device::snapshot_bytes(self, fed)
-        }
-
-        fn ensure_async_h2d_ready(&self) -> Result<bool, EngError> {
-            Raon1Device::ensure_async_h2d_ready(self)
-        }
-
-        fn begin_part_h2d_restore(
-            &self,
-            part: &Raon1Part,
-            snap: &StateSnapshot,
-        ) -> Result<AsyncSnapshotImport, EngError> {
-            Raon1Device::begin_part_h2d_restore(self, part, snap)
-        }
-
-        fn step_part_h2d_restore(
-            &self,
-            part: &mut Raon1Part,
-            imp: &mut AsyncSnapshotImport,
-            max_chunks: usize,
-            blocking: bool,
-        ) -> Result<bool, EngError> {
-            Raon1Device::step_part_h2d_restore(self, part, imp, max_chunks, blocking)
-        }
-
-        fn abort_part_h2d_restore(&self, part: &mut Raon1Part, imp: &mut AsyncSnapshotImport) {
-            Raon1Device::abort_part_h2d_restore(self, part, imp);
-        }
-    }
-
-    fn validate_vocab(model: &Raon1Device, eos: &[u32], vocab: usize) -> Result<(), EngError> {
-        if eos.is_empty() || eos.iter().any(|&id| id as usize >= model.vocab()) {
+    fn validate_vocab(model_vocab: usize, eos: &[u32], vocab: usize) -> Result<(), EngError> {
+        if eos.is_empty() || eos.iter().any(|&id| id as usize >= model_vocab) {
             return Err(EngError::Checkpoint(
                 "raon1 serve: EOS ids must be non-empty and within the vocabulary".into(),
             ));
         }
-        if vocab > model.vocab() {
+        if vocab > model_vocab {
             return Err(EngError::Checkpoint(
                 "raon1 serve: the tokenizer vocabulary exceeds the checkpoint's".into(),
             ));
@@ -747,21 +422,21 @@ mod device {
             EngError::Checkpoint("raon1 serve: the vocabulary exceeds usize".into())
         })?;
         let wanted = context_limit.map(|limit| limit as usize);
+        let mut guard = acquire_card_guard()?;
         let (engine, context) = spawn_planned_either(
             CHUNK,
             ready_note,
             "raon1",
             move |_, announce| {
                 let t_all = std::time::Instant::now();
-                let model = Raon1Device::load_with_mode(&path, wanted, load_mode, &mut |_| {})?;
-                let device_load_ms = t_all.elapsed().as_secs_f64() * 1e3;
-                validate_vocab(&model, &eos, vocab)?;
+                let opened = open_raon1_card(&path, wanted, load_mode, &mut guard, &mut |_| {})?;
+                validate_vocab(opened.card.step.vocab(), &eos, vocab)?;
                 let (ceiling, trained_ceiling, header, pos_enc, is_pooled) = (
-                    model.ceiling_cells(),
-                    model.trained_ceiling_cells(),
-                    model.weights_header().clone(),
-                    model.position_encoding(),
-                    model.is_pooled(),
+                    opened.ceiling,
+                    opened.trained_ceiling,
+                    opened.header,
+                    opened.pos_enc,
+                    opened.pooled,
                 );
                 let advertised =
                     prog_kv::advertised_context_cells(ceiling, trained_ceiling, is_pooled)?;
@@ -773,7 +448,7 @@ mod device {
                 let t_disk = std::time::Instant::now();
                 let built = if is_pooled {
                     let (pooled, session) = pooled_reuse_gguf_disk(
-                        model,
+                        opened.card,
                         eos,
                         vocab,
                         CHUNK,
@@ -795,7 +470,7 @@ mod device {
                     BuiltExecutor::Second(pooled, session)
                 } else {
                     let (serial, session) = serial_reuse_gguf_disk(
-                        model,
+                        opened.card,
                         eos,
                         vocab,
                         ceiling,
@@ -820,7 +495,7 @@ mod device {
                             "family": "raon1",
                             "phase": "serve_ready",
                             "pooled": is_pooled,
-                            "device_load_ms": r(device_load_ms),
+                            "device_load_ms": r(opened.device_load_ms),
                             "kv_disk_open_ms": r(t_disk.elapsed().as_secs_f64() * 1e3),
                             "total_ms": r(t_all.elapsed().as_secs_f64() * 1e3),
                         })

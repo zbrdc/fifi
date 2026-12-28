@@ -1,4 +1,4 @@
-//! Shared Raon-1 [`Layer`] recipe builder consumed by both CUDA (`LoopStep`/`Raon1Device`) and
+//! Shared Raon-1 [`Layer`] recipe builder consumed by both CUDA (`LoopStep`/`CardDevice`) and
 //! Apple Silicon Metal (`MetalStepRunner`).
 
 use super::{LOOP_CORE, RAON_1_MINI_PREVIEW, Raon1Spec, reference::Hyper};

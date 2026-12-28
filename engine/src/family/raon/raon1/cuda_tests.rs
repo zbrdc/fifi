@@ -990,7 +990,7 @@ fn the_device_scores_teacher_forced_windows() {
     let run = Run::from_env().expect("run");
     let sampler_vocab: usize = env("KVQ_SAMPLER_VOCAB").parse().expect("KVQ_SAMPLER_VOCAB");
     require_device("the_device_scores_teacher_forced_windows");
-    let device = Raon1Device::load(
+    let mut device = Raon1Device::load(
         &PathBuf::from(env("KVQ_MODEL")),
         Some(run.context + 1),
         &mut |_| {},

@@ -515,7 +515,7 @@ impl LayerReplays {
     }
 }
 
-/// Per-layer CUDA Graph replay cache for single-token walks (`LoopStep`, `Raon1Device`, `Inkling2`).
+/// Per-layer CUDA Graph replay cache for single-token walks (`LoopStep`, `Inkling2`).
 /// Captures dense visits whole and MoE visits in static pre/post phases. Keeps routed-MoE dispatch eager.
 /// Keys entries by caller state and disarms every layer on capture refusal.
 #[cfg(feature = "native-cuda")]

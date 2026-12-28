@@ -608,8 +608,7 @@ fn plan_raon1_demand(
     #[cfg(feature = "native-cuda")]
     let (kv_bytes, fixed_state, scratch_bytes, headroom_base, extra_expansion) = {
         let (_, _, _, [kv_per_pos, work_base, scratch_bytes]) =
-            raon1::cuda::Raon1Device::plan_demand_summary(spec, &hy, 0)
-                .map_err(|e| map_eng_err(engine, e))?;
+            raon1::cuda::plan_demand_summary(spec, &hy, 0).map_err(|e| map_eng_err(engine, e))?;
         let taps = (spec.layers.saturating_sub(spec.mla_layers.len()) as u64)
             .saturating_mul(3 * spec.heads * spec.head_dim * spec.conv_kernel * 4);
         let mla = (spec.mla_layers.len() as u64)
