@@ -34,31 +34,12 @@ enum Kind {
 
 impl Kind {
     fn accepts(self, dtype: GgufType) -> bool {
-        use GgufType::*;
         match self {
-            Self::F32 => dtype == F32,
-            Self::Dense => matches!(
-                dtype,
-                F32 | F16 | Bf16 | Q80 | Q4K | Q5K | Q6K | Iq3Xxs | Iq4Xs
-            ),
-            Self::Expert => matches!(
-                dtype,
-                F32 | F16
-                    | Bf16
-                    | Q80
-                    | Q4K
-                    | Q5K
-                    | Q6K
-                    | Nvfp4
-                    | Q20
-                    | Iq1S
-                    | Iq2Xxs
-                    | Iq2Xs
-                    | Iq2S
-                    | Iq3Xxs
-                    | Iq3S
-                    | Iq4Xs
-            ),
+            Self::F32 => dtype == GgufType::F32,
+            Self::Dense => dtype.is_plain_float() || dtype.has_native_kernel(),
+            Self::Expert => {
+                dtype.is_plain_float() || dtype.has_native_kernel() || dtype == GgufType::Nvfp4
+            }
         }
     }
 }
@@ -1026,5 +1007,335 @@ mod mapped_projection_tests {
             let mapped = project_packed_rows(dtype, row.len(), &row, &input, true).unwrap();
             assert_eq!(mapped[0].to_bits(), reference.to_bits(), "{dtype:?}");
         }
+    }
+
+    #[test]
+    fn kind_accepts_matches_shared_native_and_plain_float_predicates() {
+        let unsupported = [
+            GgufType::Q41,
+            GgufType::Q51,
+            GgufType::I8,
+            GgufType::I16,
+            GgufType::I32,
+            GgufType::I64,
+            GgufType::F64,
+        ];
+        let all_supported_dense: Vec<_> = GgufType::PLAIN_FLOATS
+            .into_iter()
+            .chain(GgufType::native_types())
+            .collect();
+        for ty in &all_supported_dense {
+            assert!(Kind::Dense.accepts(*ty), "Dense must accept {ty:?}");
+            assert!(Kind::Expert.accepts(*ty), "Expert must accept {ty:?}");
+            assert_eq!(Kind::F32.accepts(*ty), *ty == GgufType::F32);
+            assert!(
+                crate::weights::check_dequantizable(*ty).is_ok(),
+                "{ty:?} must be dequantizable"
+            );
+        }
+        assert!(Kind::Expert.accepts(GgufType::Iq4Nl));
+        assert!(Kind::Expert.accepts(GgufType::Iq1M));
+        assert!(!Kind::Dense.accepts(GgufType::Nvfp4));
+        assert!(Kind::Expert.accepts(GgufType::Nvfp4));
+        assert!(crate::weights::check_dequantizable(GgufType::Nvfp4).is_ok());
+        for ty in unsupported {
+            assert!(!Kind::F32.accepts(ty), "F32 must reject {ty:?}");
+            assert!(!Kind::Dense.accepts(ty), "Dense must reject {ty:?}");
+            assert!(!Kind::Expert.accepts(ty), "Expert must reject {ty:?}");
+        }
+    }
+
+    fn build_inkling2_loop_header(
+        bad_down_type: Option<GgufType>,
+        bad_norm_type: Option<GgufType>,
+    ) -> GgufHeader {
+        let mut kv: Vec<(&str, MetaValue)> = vec![
+            (
+                "general.architecture",
+                MetaValue::String("inkling2_loop".into()),
+            ),
+            (
+                "inkling2_loop.vocab_size",
+                MetaValue::U32(PADDED_VOCAB as u32),
+            ),
+            (
+                "inkling2_loop.vocab_size_unpadded",
+                MetaValue::U32(super::super::UNPADDED_VOCAB as u32),
+            ),
+            (
+                "inkling2_loop.attention.relative_length",
+                MetaValue::U32(RELATIVE_FEATURES as u32),
+            ),
+            (
+                "inkling2_loop.attention.relative_extent",
+                MetaValue::U32(RELATIVE_EXTENT as u32),
+            ),
+            (
+                "inkling2_loop.attention.layer_norm_rms_epsilon",
+                MetaValue::F32(1e-6),
+            ),
+            (
+                "inkling2_loop.attention.qk_clip",
+                MetaValue::F32(2.0 * (HEAD_DIM as f32).sqrt()),
+            ),
+            ("inkling2_loop.attention.relative_clip", MetaValue::F32(8.0)),
+            (
+                "inkling2_loop.attention.log_scale_floor",
+                MetaValue::U32(8192),
+            ),
+            (
+                "inkling2_loop.attention.log_scale_alpha",
+                MetaValue::F32(0.1),
+            ),
+            (
+                "inkling2_loop.shortconv.l_cache",
+                MetaValue::U32(CONV_TAPS as u32),
+            ),
+            (
+                "inkling2_loop.expert_weights_scale",
+                MetaValue::F32(super::super::ROUTE_SCALE),
+            ),
+            (
+                "inkling2_loop.activation.situ_beta",
+                MetaValue::F32(super::super::GATE_CAP),
+            ),
+            (
+                "inkling2_loop.activation.situ_linear_beta",
+                MetaValue::F32(super::super::UP_CAP),
+            ),
+            ("inkling2_loop.attn_res.block_size", MetaValue::U32(6)),
+            (
+                "inkling2_loop.final_logit_softcapping",
+                MetaValue::F32(30.0),
+            ),
+            ("inkling2_loop.rope.dimension_count", MetaValue::U32(0)),
+        ];
+        let hidden = HIDDEN as u64;
+        let query = QUERY_HEADS as u64;
+        let q_width = query * HEAD_DIM;
+        let kv_width = KV_HEADS * HEAD_DIM;
+        let experts = EXPERTS as u64;
+        let intermediate = INTERMEDIATE as u64;
+        let mut tensors: Vec<(String, Vec<u64>, GgufType)> = vec![
+            (
+                "token_embd.weight".into(),
+                vec![hidden, PADDED_VOCAB],
+                GgufType::Bf16,
+            ),
+            (
+                "output.weight".into(),
+                vec![hidden, PADDED_VOCAB],
+                GgufType::Iq4Xs,
+            ),
+            ("token_embd_norm.weight".into(), vec![hidden], GgufType::F32),
+            ("output_norm.weight".into(), vec![hidden], GgufType::F32),
+            (
+                "output_res_query.weight".into(),
+                vec![hidden],
+                GgufType::F32,
+            ),
+        ];
+        let dense_cycle = [
+            GgufType::Iq4Xs,
+            GgufType::Q4K,
+            GgufType::Q5K,
+            GgufType::Q6K,
+            GgufType::Q80,
+            GgufType::Iq4Nl,
+            GgufType::Q2K,
+            GgufType::Q3K,
+            GgufType::Q20,
+            GgufType::Iq3Xxs,
+            GgufType::Iq3S,
+            GgufType::Bf16,
+        ];
+        let gate_up_cycle = [
+            GgufType::Iq1S,
+            GgufType::Iq1M,
+            GgufType::Iq2Xxs,
+            GgufType::Iq2Xs,
+            GgufType::Iq2S,
+            GgufType::Iq3Xxs,
+            GgufType::Iq3S,
+            GgufType::Iq4Xs,
+            GgufType::Q2K,
+            GgufType::Q3K,
+            GgufType::Q4K,
+            GgufType::Q5K,
+            GgufType::Q6K,
+            GgufType::Q80,
+            GgufType::Q20,
+            GgufType::Iq4Nl,
+            GgufType::Mxfp4,
+            GgufType::Nvfp4,
+            GgufType::Bf16,
+            GgufType::F16,
+            GgufType::F32,
+            GgufType::Q40,
+            GgufType::Q50,
+            GgufType::Iq1M,
+        ];
+        let down_cycle = [
+            GgufType::Q20,
+            GgufType::Iq4Nl,
+            GgufType::Q40,
+            GgufType::Q50,
+            GgufType::Q80,
+            GgufType::Mxfp4,
+            GgufType::Bf16,
+            GgufType::F16,
+            GgufType::F32,
+        ];
+        for i in 0..LAYERS {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            let dt = dense_cycle[i % dense_cycle.len()];
+            for (name, shape) in [
+                ("attn_q.weight", vec![hidden, q_width]),
+                ("attn_k.weight", vec![hidden, kv_width]),
+                ("attn_v.weight", vec![hidden, kv_width]),
+                ("attn_gate.weight", vec![hidden, q_width]),
+                ("attn_output.weight", vec![q_width, hidden]),
+                ("attn_rel.weight", vec![hidden, RELATIVE_FEATURES * query]),
+                ("attn_sink_proj.weight", vec![hidden, query]),
+            ] {
+                tensors.push((p(name), shape, dt));
+            }
+            for (name, shape) in [
+                ("attn_q_clip.weight", vec![HEAD_DIM, query]),
+                (
+                    "attn_rel_bias.weight",
+                    vec![RELATIVE_FEATURES, RELATIVE_EXTENT],
+                ),
+                ("attn_rel_clip.weight", vec![RELATIVE_FEATURES, query]),
+                ("attn_k_conv.weight", vec![CONV_TAPS, kv_width]),
+                ("attn_v_conv.weight", vec![CONV_TAPS, kv_width]),
+                ("attn_post_conv.weight", vec![CONV_TAPS, hidden]),
+                ("ffn_post_conv.weight", vec![CONV_TAPS, hidden]),
+                ("ffn_gate_inp.weight", vec![hidden, experts]),
+                ("exp_probs_b.bias", vec![experts]),
+                ("ffn_norm.weight", vec![hidden]),
+                ("ffn_res_query.weight", vec![hidden]),
+            ] {
+                tensors.push((p(name), shape, GgufType::F32));
+            }
+            if is_local(i) {
+                let norm_ty = if i == 0 {
+                    bad_norm_type.unwrap_or(GgufType::F32)
+                } else {
+                    GgufType::F32
+                };
+                tensors.push((p("attn_norm.weight"), vec![hidden], norm_ty));
+                if i != 0 {
+                    tensors.push((p("attn_res_query.weight"), vec![hidden], GgufType::F32));
+                }
+            } else {
+                for stream in ["q", "k", "v"] {
+                    tensors.push((
+                        p(&format!("attn_{stream}_inp_norm.weight")),
+                        vec![hidden],
+                        GgufType::F32,
+                    ));
+                }
+                for stream in ["k", "v"] {
+                    tensors.push((
+                        p(&format!("attn_{stream}_conv_proj.weight")),
+                        vec![hidden, CONV_TAPS * KV_HEADS],
+                        dt,
+                    ));
+                }
+                tensors.push((p("attn_res_query.weight"), vec![hidden, 3], GgufType::F32));
+            }
+            let gu_ty = gate_up_cycle[i];
+            tensors.push((
+                p("ffn_gate_up_exps.weight"),
+                vec![hidden, 2 * intermediate, experts],
+                gu_ty,
+            ));
+            if gu_ty == GgufType::Nvfp4 {
+                tensors.push((p("ffn_gate_up_exps.scale"), vec![experts], GgufType::F32));
+            }
+            let down_ty = if i == 0 {
+                bad_down_type.unwrap_or(down_cycle[i % down_cycle.len()])
+            } else {
+                down_cycle[i % down_cycle.len()]
+            };
+            tensors.push((
+                p("ffn_down_exps.weight"),
+                vec![intermediate, hidden, experts],
+                down_ty,
+            ));
+            if (CORE_START..CORE_END).contains(&i) {
+                tensors.push((p("loop_msg_query.weight"), vec![hidden, 4], GgufType::F32));
+                for stream in ["q_ctrl", "k_ctrl", "v_ctrl", "ffn_ctrl"] {
+                    tensors.push((
+                        p(&format!("loop_{stream}_down.weight")),
+                        vec![2 * hidden, 64],
+                        GgufType::F32,
+                    ));
+                    for suffix in ["gain", "forget"] {
+                        tensors.push((
+                            p(&format!("loop_{stream}_{suffix}.weight")),
+                            vec![64, hidden],
+                            GgufType::F32,
+                        ));
+                    }
+                }
+            }
+        }
+        let mut buf = b"GGUF".to_vec();
+        buf.extend(3_u32.to_le_bytes());
+        buf.extend((tensors.len() as u64).to_le_bytes());
+        buf.extend((kv.len() as u64).to_le_bytes());
+        for (key, value) in kv.drain(..) {
+            buf.extend((key.len() as u64).to_le_bytes());
+            buf.extend(key.as_bytes());
+            match value {
+                MetaValue::U32(v) => {
+                    buf.extend(4_u32.to_le_bytes());
+                    buf.extend(v.to_le_bytes());
+                }
+                MetaValue::F32(v) => {
+                    buf.extend(6_u32.to_le_bytes());
+                    buf.extend(v.to_le_bytes());
+                }
+                MetaValue::String(s) => {
+                    buf.extend(8_u32.to_le_bytes());
+                    buf.extend((s.len() as u64).to_le_bytes());
+                    buf.extend(s.as_bytes());
+                }
+                other => panic!("unexpected test metadata {other:?}"),
+            }
+        }
+        let mut offset = 0_u64;
+        for (name, dims, ty) in &tensors {
+            buf.extend((name.len() as u64).to_le_bytes());
+            buf.extend(name.as_bytes());
+            buf.extend((dims.len() as u32).to_le_bytes());
+            for d in dims {
+                buf.extend(d.to_le_bytes());
+            }
+            buf.extend(ty.id().to_le_bytes());
+            buf.extend(offset.to_le_bytes());
+            let elems: u64 = dims.iter().product();
+            let bytes = (elems / ty.block_elems()) * ty.block_bytes();
+            offset = offset.checked_add(bytes).unwrap().next_multiple_of(32);
+        }
+        buf.resize(buf.len().next_multiple_of(32), 0);
+        let file_len = (buf.len() as u64).checked_add(offset).unwrap();
+        GgufHeader::parse(&mut std::io::Cursor::new(&buf), file_len, HEADER_LIMIT).unwrap()
+    }
+
+    #[test]
+    fn validate_tensors_accepts_gsq_rco_mixed_quant_and_rejects_invalid_types() {
+        let valid = build_inkling2_loop_header(None, None);
+        validate_tensors(&valid).expect("GSQ-RCO mixed-quant header should pass");
+
+        let bad_expert = build_inkling2_loop_header(Some(GgufType::Q41), None);
+        let err = validate_tensors(&bad_expert).unwrap_err().describe();
+        assert!(err.contains("compatible type"), "unexpected error: {err}");
+
+        let bad_norm = build_inkling2_loop_header(None, Some(GgufType::Iq4Nl));
+        let err = validate_tensors(&bad_norm).unwrap_err().describe();
+        assert!(err.contains("compatible type"), "unexpected error: {err}");
     }
 }
