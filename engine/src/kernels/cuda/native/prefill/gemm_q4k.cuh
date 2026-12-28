@@ -656,6 +656,13 @@ inline cudaError_t q4k_required_fixup_bytes(int rows, int k, int m, int nsm, int
     const int64_t nsm64 = static_cast<int64_t>(nsm);
     const bool ef = gemm_q_weight_evict_first_enabled();
     *out_bytes = 0u;
+    if (m <= 8 && gemm_q_bn8_enabled()) {
+        const int64_t ntiles = ceil_div_i64(rows, 128);
+        const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
+        *out_bytes = (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
+                                 static_cast<size_t>(rows) * sizeof(float)) : 0u;
+        return cudaSuccess;
+    }
     if (m <= 16) {
         const int64_t ntiles = ceil_div_i64(rows, 64) * ceil_div_i64(m, 16);
         if (m >= q4k_small_m_streamk_min_m(is_q5k)) {
@@ -738,6 +745,16 @@ inline cudaError_t launch_q4k_dense(const void *w, const int8_t *x_qs, const flo
 
     const bool ef = gemm_q_weight_evict_first_enabled();
 
+    if (m <= 8 && gemm_q_bn8_enabled()) {
+        constexpr int BM = 128, BN = 8;
+        const int64_t ntiles = ceil_div_i64(rows, BM);
+        const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
+        return ef
+            ? launch_q4k_dp<BM, BN, 8, 1, 2, true, IS_Q5K>(
+                wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream)
+            : launch_q4k_dp<BM, BN, 8, 1, 2, false, IS_Q5K>(
+                wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
+    }
     if (m <= 16) {
         constexpr int BM = 64, BN = 16;
         const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);

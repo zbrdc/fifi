@@ -887,7 +887,7 @@ inline bool copy_codebook_tab(const void *table, size_t table_bytes, gguf::Tab<T
 
 #ifdef GEMM_Q_DEFINE_DENSE_HELPERS
 template <class T, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
-          bool W_EVICT_FIRST = false>
+          bool W_EVICT_FIRST = false, int RAW_BUFS_OVR = 0>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 gemm_q_codebook_dp_kernel(
         const uint8_t * __restrict__ w,
@@ -919,7 +919,7 @@ gemm_q_codebook_dp_kernel(
     swizzle_tile_2d<4>(
         static_cast<int>(blockIdx.x) + static_cast<int>(blockIdx.y) * tiles_m,
         tiles_m, tiles_n, tm, tn);
-    process_codebook_tile<T, BM, BN, WARPS_M, WARPS_N, false, 2, 0, W_EVICT_FIRST>(
+    process_codebook_tile<T, BM, BN, WARPS_M, WARPS_N, false, 2, RAW_BUFS_OVR, W_EVICT_FIRST>(
         smem, w, x_qs, x_ds, out_base, nullptr, nullptr, tab,
         rows, m, m, m_pad, out_ld, n_steps, row_bytes, has_tail64,
         tm * BM, tn * BN, s_start, s_end);
@@ -930,7 +930,7 @@ gemm_q_codebook_dp_kernel(
 }
 
 template <class T, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
-          bool W_EVICT_FIRST = false>
+          bool W_EVICT_FIRST = false, int RAW_BUFS_OVR = 0>
 inline cudaError_t launch_cb_dp(
         const uint8_t *w, const int8_t *x_qs, const float *x_ds,
         float *dst, void *scratch, size_t scratch_bytes,
@@ -943,10 +943,11 @@ inline cudaError_t launch_cb_dp(
             return cudaErrorInvalidValue;
         }
     }
-    constexpr size_t smem = cb_smem_bytes<T, BM, BN>();
+    constexpr size_t smem = cb_smem_bytes<T, BM, BN, 2, RAW_BUFS_OVR>();
     static std::atomic<uint64_t> done_mask{0ULL};
     cudaError_t err = ensure_kernel_attrs(
-        gemm_q_codebook_dp_kernel<T, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>,
+        gemm_q_codebook_dp_kernel<T, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST,
+                                  RAW_BUFS_OVR>,
         smem, device, done_mask);
     if (err != cudaSuccess) {
         return err;
@@ -956,7 +957,7 @@ inline cudaError_t launch_cb_dp(
                     static_cast<unsigned>(ceil_div_i64(m, BN)),
                     static_cast<unsigned>(split_k));
     float *target = (split_k == 1) ? dst : reinterpret_cast<float *>(scratch);
-    gemm_q_codebook_dp_kernel<T, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>
+    gemm_q_codebook_dp_kernel<T, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, RAW_BUFS_OVR>
         <<<grid, 256u, smem, stream>>>(w, x_qs, x_ds, target, tab, rows, k, m, m_pad, ld, split_k);
     err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -985,9 +986,15 @@ inline int cb_dense_split_k(int rows, int k, int m, int bm, int bn, int nsm, boo
     return sk;
 }
 
+template <class T>
+__host__ __device__ constexpr int cb_bn8_min_blocks() {
+    return (cb_smem_bytes<T, 128, 8, 2, 1>() <= 49168u) ? 2 : 1;
+}
+
 inline size_t cb_required_fixup_bytes(int rows, int k, int m, int nsm, bool is_k128) {
-    const int bm = (m <= 64) ? 64 : 128;
-    const int bn = (m <= 16) ? 16 : ((m <= 32) ? 32 : ((m <= 64) ? 64 : 128));
+    const bool use_bn8 = (m <= 8) && gemm_q_bn8_enabled();
+    const int bm = (use_bn8 || m > 64) ? 128 : 64;
+    const int bn = use_bn8 ? 8 : ((m <= 16) ? 16 : ((m <= 32) ? 32 : ((m <= 64) ? 64 : 128)));
     const int sk = cb_dense_split_k(rows, k, m, bm, bn, nsm, is_k128);
     return (sk > 1) ? static_cast<size_t>(sk) * static_cast<size_t>(m) *
                           static_cast<size_t>(rows) * sizeof(float)
@@ -1007,6 +1014,14 @@ inline cudaError_t launch_codebook_dense(
     constexpr bool k128 = cb_is_k128<T>();
     const uint8_t *wb = reinterpret_cast<const uint8_t *>(w);
     const bool ef = gemm_q_weight_evict_first_enabled();
+    if (m <= 8 && gemm_q_bn8_enabled()) {
+        const int sk = cb_dense_split_k(rows, k, m, 128, 8, nsm, k128);
+        return ef
+            ? launch_cb_dp<T, 128, 8, 8, 1, cb_bn8_min_blocks<T>(), true, 1>(
+                wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab, rows, k, m, ld, sk, device, stream)
+            : launch_cb_dp<T, 128, 8, 8, 1, cb_bn8_min_blocks<T>(), false, 1>(
+                wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab, rows, k, m, ld, sk, device, stream);
+    }
     if (m <= 16) {
         const int sk = cb_dense_split_k(rows, k, m, 64, 16, nsm, k128);
         return ef

@@ -1825,11 +1825,28 @@ constexpr int typed_small_m_streamk_min_m() {
 }
 
 template <WeightType WTYPE>
+__host__ __device__ constexpr int typed_bn8_min_blocks() {
+    constexpr size_t base_b = type_smem_bytes<WTYPE, 128, 8, false, false>();
+    constexpr size_t sub_b = typed_supports_sub256_k<WTYPE>()
+        ? type_smem_bytes<WTYPE, 128, 8, true, false>()
+        : base_b;
+    constexpr size_t max_b = (sub_b > base_b) ? sub_b : base_b;
+    return (max_b <= 49168u) ? 2 : 1;
+}
+
+template <WeightType WTYPE>
 inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, int device,
                                               size_t *out_bytes) {
     const int n_k256 = typed_k_iters<WTYPE>(k);
     const int64_t nsm64 = static_cast<int64_t>(nsm);
     *out_bytes = 0u;
+    if (m <= 8 && gemm_q_bn8_enabled()) {
+        const int64_t ntiles = ceil_div_i64(rows, 128);
+        const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
+        *out_bytes = (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
+                                 static_cast<size_t>(rows) * sizeof(float)) : 0u;
+        return cudaSuccess;
+    }
     if (m <= 16) {
         const int64_t ntiles = ceil_div_i64(rows, 64) * ceil_div_i64(m, 16);
         int slots = 0;
@@ -1924,6 +1941,13 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
     const int n_k256 = typed_k_iters<WTYPE>(k);
     const int64_t nsm64 = static_cast<int64_t>(nsm);
 
+    if (m <= 8 && gemm_q_bn8_enabled()) {
+        constexpr int BM = 128, BN = 8;
+        const int64_t ntiles = ceil_div_i64(rows, BM);
+        const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
+        return launch_typed_single_tile_dp<WTYPE, BM, BN, 8, 1, typed_bn8_min_blocks<WTYPE>()>(
+            wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, sk, device, stream);
+    }
     if (m <= 16) {
         constexpr int BM = 64, BN = 16;
         const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);

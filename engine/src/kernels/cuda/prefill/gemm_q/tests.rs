@@ -995,6 +995,247 @@ fn gemm_q_dense_weight_evict_first_matches_rollback_bitwise() {
     }
 }
 
+struct Bn8Sample {
+    ty: GemmQType,
+    k: usize,
+    n: usize,
+    m: usize,
+    values: Vec<f32>,
+    median_us: f64,
+}
+
+fn bn8_median_us(mut samples: Vec<f64>) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+fn run_bn8_case(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    fixup: &DeviceBuffer,
+    ty: GemmQType,
+    shape: (usize, usize, usize),
+) -> Bn8Sample {
+    let (k, n, m) = shape;
+    let seed = 0x51A7_0001u64 ^ (k as u64) << 16 ^ (n as u64) << 4 ^ (m as u64);
+    let x = make_activations(m, k, k, seed);
+    let x_buf = testkit::upload_f32(ctx, &x);
+    let y_need = gemm_q_act_bytes(k, m).expect("act bytes");
+    let y_buf = testkit::upload_filled(ctx, POISON, y_need);
+    ctx.gemm_q_quantize(
+        stream,
+        GemmQQuantizeCall {
+            k,
+            row_stride: k,
+            m,
+            x: x_buf.range(0, x_buf.bytes()).expect("x"),
+            y: y_buf.range(0, y_need).expect("y"),
+        },
+    )
+    .expect("quantize");
+    let w_host = make_weights(ty, n, k, seed.wrapping_add(ty.ggml() as u64 * 17));
+    let w_buf = testkit::upload_bytes(ctx, &w_host);
+    let dst_bytes = m * n * 4;
+    let dst_buf = testkit::upload_filled(ctx, POISON, dst_bytes);
+    let call = GemmQDenseCall {
+        ty,
+        k,
+        n,
+        m,
+        ld: n,
+        col_off: 0,
+        w: w_buf.range(0, w_host.len()).expect("w"),
+        y: y_buf.range(0, y_need).expect("y"),
+        dst: dst_buf.range(0, dst_bytes).expect("dst"),
+        fixup: fixup.range(0, fixup.bytes()).expect("fixup"),
+        y_scale: None,
+    };
+    ctx.gemm_q_dense(stream, call)
+        .unwrap_or_else(|e| panic!("{ty:?} k={k} n={n} m={m}: {e:?}"));
+    stream.synchronize().expect("sync");
+    let raw = testkit::read_bytes(ctx, &dst_buf, dst_bytes);
+    let (chunks, rem) = raw.as_chunks::<4>();
+    assert!(rem.is_empty(), "gemm_q dst must be 4-byte aligned");
+    let values: Vec<f32> = chunks.iter().map(|c| f32::from_le_bytes(*c)).collect();
+    crate::test_parity::assert_all_finite(&format!("gemm_q_bn8 {ty:?} k={k} n={n} m={m}"), &values);
+    let mut median_us = 0.0;
+    if k >= 4096 {
+        let mut timings = Vec::with_capacity(20);
+        for _ in 0..10 {
+            ctx.gemm_q_dense(stream, call).expect("warmup");
+        }
+        stream.synchronize().expect("warmup sync");
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            ctx.gemm_q_dense(stream, call).expect("timed");
+            stream.synchronize().expect("timed sync");
+            timings.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        median_us = bn8_median_us(timings);
+    }
+    Bn8Sample {
+        ty,
+        k,
+        n,
+        m,
+        values,
+        median_us,
+    }
+}
+
+fn collect_bn8_samples() -> Option<Vec<Bn8Sample>> {
+    let ctx = CudaContext::new().ok()?;
+    if !ctx.is_ampere().unwrap_or(false) {
+        return None;
+    }
+    let stream = ctx.stream().expect("stream");
+    let nsm = ctx.device_attributes().expect("attrs").sm_count;
+    let fixup_bytes = gemm_q_fixup_bytes_for_sm(nsm).expect("fixup bytes");
+    let fixup = testkit::upload_filled(&ctx, 0, fixup_bytes);
+    let types = [
+        GemmQType::Q4K,
+        GemmQType::Q5K,
+        GemmQType::Q6K,
+        GemmQType::Q80,
+        GemmQType::Q50,
+        GemmQType::Q3K,
+        GemmQType::Iq3Xxs,
+        GemmQType::Iq4Xs,
+        GemmQType::Mxfp4,
+    ];
+    let shapes = [
+        (256usize, 129usize),
+        (512, 255),
+        (4096, 4096),
+        (4096, 12288),
+    ];
+    let ms = [1usize, 2, 4, 7, 8];
+    let mut out = Vec::with_capacity(types.len() * shapes.len() * ms.len());
+    for ty in types {
+        for &(k, n) in &shapes {
+            for &m in &ms {
+                out.push(run_bn8_case(&ctx, &stream, &fixup, ty, (k, n, m)));
+            }
+        }
+    }
+    Some(out)
+}
+
+#[test]
+#[ignore = "requires an admitted CUDA device"]
+fn gemm_q_dense_bn8_parity_and_bench() {
+    const CHILD_PATH_ENV: &str = "GEMM_Q_BN8_CHILD_OUT";
+    const SWITCH_ENV: &str = "FIFI_CUDA_GEMM_Q_BN8";
+
+    if let Some(out_path) = std::env::var_os(CHILD_PATH_ENV) {
+        let Some(samples) = collect_bn8_samples() else {
+            return;
+        };
+        let mut blob = Vec::new();
+        for s in samples {
+            blob.extend_from_slice(&(s.ty.ggml() as u32).to_le_bytes());
+            blob.extend_from_slice(&(s.k as u64).to_le_bytes());
+            blob.extend_from_slice(&(s.n as u64).to_le_bytes());
+            blob.extend_from_slice(&(s.m as u64).to_le_bytes());
+            blob.extend_from_slice(&s.median_us.to_le_bytes());
+            blob.extend_from_slice(&(s.values.len() as u64).to_le_bytes());
+            for v in s.values {
+                blob.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        std::fs::write(&out_path, &blob).expect("write bn8 child output");
+        return;
+    }
+
+    let Some(ref_samples) = collect_bn8_samples() else {
+        return;
+    };
+    let out_path = std::env::temp_dir().join(format!("gemm_q_bn8_{}.bin", std::process::id()));
+    let exe = std::env::current_exe().expect("current test exe");
+    let test_path = format!(
+        "{}::gemm_q_dense_bn8_parity_and_bench",
+        module_path!()
+            .split_once("::")
+            .expect("crate-qualified module path")
+            .1
+    );
+    let output = std::process::Command::new(exe)
+        .args([
+            &test_path,
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_PATH_ENV, &out_path)
+        .env(SWITCH_ENV, "1")
+        .output()
+        .expect("spawn bn8 child");
+    let blob = std::fs::read(&out_path).ok();
+    let _ = std::fs::remove_file(&out_path);
+    assert!(
+        output.status.success(),
+        "bn8 child failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let blob = blob.expect("missing bn8 child output");
+    let mut off = 0usize;
+    let take_u64 = |pos: &mut usize| -> u64 {
+        let v = u64::from_le_bytes(blob[*pos..*pos + 8].try_into().unwrap());
+        *pos += 8;
+        v
+    };
+    for r in &ref_samples {
+        let ty_id = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap()) as i32;
+        off += 4;
+        let k = take_u64(&mut off) as usize;
+        let n = take_u64(&mut off) as usize;
+        let m = take_u64(&mut off) as usize;
+        let bn8_us = f64::from_le_bytes(blob[off..off + 8].try_into().unwrap());
+        off += 8;
+        let count = take_u64(&mut off) as usize;
+        assert_eq!(
+            (ty_id, k, n, m, count),
+            (r.ty.ggml(), r.k, r.n, r.m, r.values.len())
+        );
+        let mut max_abs = 0.0f64;
+        let mut max_ref = 0.0f64;
+        let mut err_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        for &want in &r.values {
+            let got = f32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
+            off += 4;
+            let wf = f64::from(want);
+            let gf = f64::from(got);
+            let d = (gf - wf).abs();
+            max_abs = max_abs.max(d);
+            max_ref = max_ref.max(wf.abs());
+            err_sq += d * d;
+            ref_sq += wf * wf;
+        }
+        let nmse = if ref_sq > 0.0 {
+            err_sq / ref_sq
+        } else {
+            err_sq
+        };
+        let tol = 1e-4 * max_ref.max(1.0);
+        assert!(
+            max_abs <= tol && nmse <= 1e-9,
+            "bn8 mismatch {:?} k={k} n={n} m={m}: max_abs={max_abs:.3e} tol={tol:.3e} nmse={nmse:.3e}",
+            r.ty
+        );
+        if k >= 4096 {
+            eprintln!(
+                "GEMM_Q_BN8 {:?} k={k} n={n} m={m} bn16_us={:.2} bn8_us={bn8_us:.2} max_abs={max_abs:.3e} nmse={nmse:.3e}",
+                r.ty, r.median_us
+            );
+        }
+    }
+    assert_eq!(off, blob.len(), "trailing bytes in bn8 child output");
+}
+
 // ============================================================================
 // Grouped Routed-Expert (`mmid`) Host & Device Tests
 // ============================================================================
