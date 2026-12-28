@@ -19,6 +19,8 @@ pub(crate) mod decision;
 /// trunk on the host.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod decision_device;
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) mod decision_metal;
 #[cfg(all(test, feature = "native-cuda"))]
 mod dense_blocks_tests;
 #[cfg(all(test, feature = "native-cuda"))]

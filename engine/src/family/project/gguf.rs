@@ -26,13 +26,19 @@ pub(crate) struct GgufMatrix {
 }
 
 impl GgufMatrix {
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[cfg(any(
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
     /// `(rows, cols)` of the matrix, for a device loader that stages it as stored.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[cfg(any(
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     pub(crate) fn shape(&self) -> (usize, usize) {
         (self.rows, self.cols)
     }

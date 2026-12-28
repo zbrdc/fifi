@@ -2052,13 +2052,12 @@ fn start_sensenova_decision(
     _prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    let (started, cuda, env_explicit) =
+    let (started, backend, env_explicit) =
         sensenova::decision::start_engine(&config.model_dir, ready_note)?;
-    let (backend, backend_origin) = match (cuda, env_explicit) {
-        (true, true) => ("cuda", crate::capability::effective::Origin::Environment),
-        (true, false) => ("cuda", crate::capability::effective::Origin::Default),
-        (false, true) => ("cpu", crate::capability::effective::Origin::Environment),
-        (false, false) => ("cpu", crate::capability::effective::Origin::Default),
+    let backend_origin = if env_explicit {
+        crate::capability::effective::Origin::Environment
+    } else {
+        crate::capability::effective::Origin::Default
     };
     let effective = shared_served_effective(
         backend,

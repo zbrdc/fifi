@@ -699,15 +699,23 @@ impl GgufWeights {
 
     /// Minimum chunk size before [`Self::read_range_parallel`] spawns scoped worker threads.
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        expect(dead_code, reason = "used by the CUDA loader and unit tests")
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(dead_code, reason = "used by the CUDA/Metal loaders and unit tests")
     )]
     const PARALLEL_READ_MIN_BYTES: usize = 4 << 20;
 
     /// Page-aligned stripe boundary for [`Self::read_range_parallel`].
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        expect(dead_code, reason = "used by the CUDA loader and unit tests")
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(dead_code, reason = "used by the CUDA/Metal loaders and unit tests")
     )]
     const PARALLEL_READ_ALIGN: usize = 4096;
 
@@ -718,8 +726,12 @@ impl GgufWeights {
     /// `PARALLEL_READ_MIN_BYTES` (4 MiB). Preserves identical bounds checks and before/after
     /// file-length validation.
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        expect(dead_code, reason = "used by the CUDA loader and unit tests")
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(dead_code, reason = "used by the CUDA/Metal loaders and unit tests")
     )]
     pub(crate) fn read_range_parallel(
         &self,
@@ -755,8 +767,12 @@ impl GgufWeights {
     }
 
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        expect(dead_code, reason = "used by the CUDA loader and unit tests")
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(dead_code, reason = "used by the CUDA/Metal loaders and unit tests")
     )]
     fn effective_read_threads_with_backing(&self, requested: usize, has_backing: bool) -> usize {
         effective_parallel_workers(
@@ -769,8 +785,12 @@ impl GgufWeights {
     }
 
     #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        expect(dead_code, reason = "used by the CUDA loader and unit tests")
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(dead_code, reason = "used by the CUDA/Metal loaders and unit tests")
     )]
     fn read_range_parallel_with_min(
         &self,
@@ -1102,8 +1122,12 @@ fn file_is_rotational(_file: &File) -> bool {
 }
 
 #[cfg_attr(
-    not(any(test, feature = "native-cuda")),
-    expect(dead_code, reason = "used by the CUDA loader and unit tests")
+    not(any(
+        test,
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    expect(dead_code, reason = "used by the CUDA/Metal loaders and unit tests")
 )]
 fn effective_parallel_workers(
     requested: usize,

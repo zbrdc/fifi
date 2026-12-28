@@ -21,7 +21,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use serde_json::{Map, Value, json};
@@ -660,6 +660,9 @@ pub(crate) struct DecisionEngine {
     /// The trunk on a CUDA device. `None` runs the trunk on the host.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     device: Option<super::decision_device::DecisionDevice>,
+    /// The trunk on an Apple Silicon Metal device (opt-in via `FIFI_SENSENOVA_DECISION_METAL=1`).
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    metal_device: Option<super::decision_metal::DecisionMetal>,
 }
 
 impl DecisionEngine {
@@ -691,6 +694,8 @@ impl DecisionEngine {
             readout,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             device: None,
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            metal_device: None,
         })
     }
 
@@ -783,6 +788,11 @@ impl DecisionEngine {
             let sequences: Vec<&[u32]> = prepared.iter().map(|(_, _, t)| t.as_slice()).collect();
             return device.readout_rows_batch(projector, &self.weights, &sequences, cancel);
         }
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Some(device) = &self.metal_device {
+            let sequences: Vec<&[u32]> = prepared.iter().map(|(_, _, t)| t.as_slice()).collect();
+            return device.readout_rows_batch(projector, &self.weights, &sequences, cancel);
+        }
         let mut readouts = Vec::with_capacity(prepared.len());
         for (_, _, tokens) in prepared {
             if cancel.load(Ordering::SeqCst) {
@@ -800,18 +810,23 @@ impl DecisionEngine {
         if let Some(device) = &self.device {
             return Some(device.resource_ledger());
         }
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Some(device) = &self.metal_device {
+            return Some(device.resource_ledger());
+        }
         None
     }
 
-    fn uses_cuda(&self) -> bool {
+    fn backend_name(&self) -> &'static str {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        {
-            self.device.is_some()
+        if self.device.is_some() {
+            return "cuda";
         }
-        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-        {
-            false
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_device.is_some() {
+            return "metal";
         }
+        "cpu"
     }
 }
 
@@ -864,17 +879,23 @@ impl DecisionRunner for DecisionExecutor {
     }
 }
 
-/// Starts a serving worker for SenseNova-Decision and returns `(started, cuda, env_explicit)`.
+/// Starts a serving worker for SenseNova-Decision and returns `(started, backend, env_explicit)`.
 pub(crate) fn start_engine(
     model_dir: &Path,
     ready_note: ReadyNote,
-) -> Result<(StartedEngine, bool, bool), EngError> {
+) -> Result<(StartedEngine, &'static str, bool), EngError> {
     let file = select_gguf(model_dir)?;
     let bundle = bundle_from_lone_gguf_for(&file, QWEN_PROTOCOL)?;
     let workers = std::thread::available_parallelism().map_or(1, |count| count.get());
     let env_explicit = switch_setting(switch_raw().as_deref())?.is_some();
-    let cuda_active = Arc::new(AtomicBool::new(false));
-    let cuda_flag = Arc::clone(&cuda_active);
+    #[cfg(all(
+        not(all(feature = "native-cuda", target_os = "linux")),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    let env_explicit =
+        env_explicit | metal_switch_setting(metal_switch_raw().as_deref())?.is_some();
+    let backend_code = Arc::new(AtomicU8::new(0));
+    let backend_flag = Arc::clone(&backend_code);
     let (engine, context_limit) = spawn_planned_engine::<DecisionAdapter<DecisionExecutor>, _>(
         1,
         ready_note,
@@ -883,7 +904,12 @@ pub(crate) fn start_engine(
             let loaded = DecisionEngine::open(&file)?;
             let loaded = with_device_for_serve(loaded)?;
             let limit = u32::try_from(loaded.weights.shape.context).unwrap_or(u32::MAX);
-            cuda_flag.store(loaded.uses_cuda(), Ordering::SeqCst);
+            let code = match loaded.backend_name() {
+                "cuda" => 1,
+                "metal" => 2,
+                _ => 0,
+            };
+            backend_flag.store(code, Ordering::SeqCst);
             let projector =
                 GgufProjector::new(Arc::clone(&loaded.weights.gguf)).with_workers(workers);
             announce(limit);
@@ -896,13 +922,18 @@ pub(crate) fn start_engine(
             ))
         },
     )?;
+    let backend = match backend_code.load(Ordering::SeqCst) {
+        1 => "cuda",
+        2 => "metal",
+        _ => "cpu",
+    };
     Ok((
         StartedEngine {
             engine,
             bundle,
             context_limit,
         },
-        cuda_active.load(Ordering::SeqCst),
+        backend,
         env_explicit,
     ))
 }
@@ -1034,7 +1065,40 @@ fn with_device_for_serve(mut engine: DecisionEngine) -> Result<DecisionEngine, E
     }
 }
 
-#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+#[cfg(all(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+const METAL_ENV_SWITCH: &str = "FIFI_SENSENOVA_DECISION_METAL";
+
+#[cfg(all(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+fn metal_switch_raw() -> Option<String> {
+    std::env::var(METAL_ENV_SWITCH).ok()
+}
+
+#[cfg(all(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+fn metal_switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
+    parse_tri_state_bool(METAL_ENV_SWITCH, raw, false).map_err(|message| bad(&message))
+}
+
+#[cfg(all(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+fn with_device_for_serve(engine: DecisionEngine) -> Result<DecisionEngine, EngError> {
+    with_device(engine, None)
+}
+
+#[cfg(not(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+)))]
 fn with_device_for_serve(engine: DecisionEngine) -> Result<DecisionEngine, EngError> {
     with_device(engine, None)
 }
@@ -1054,9 +1118,40 @@ fn with_device(
     Ok(engine)
 }
 
-/// The trunk of a build without native CUDA on Linux.
+/// The trunk on Apple Silicon with native Metal.
+/// `--device cuda` and a truthy CUDA switch return a refusal.
+/// `--device cpu` keeps the host trunk.
+/// Otherwise `FIFI_SENSENOVA_DECISION_METAL=1` enables the opt-in Metal trunk.
+#[cfg(all(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+fn with_device(
+    mut engine: DecisionEngine,
+    device: Option<bool>,
+) -> Result<DecisionEngine, EngError> {
+    let cuda_on = resolve_device_choice(device, switch_raw().as_deref(), || false)?;
+    if cuda_on {
+        return Err(bad(&format!(
+            "--device cuda and {ENV_SWITCH}=1 need a build with the native CUDA feature on Linux"
+        )));
+    }
+    if device == Some(false) {
+        return Ok(engine);
+    }
+    let metal_on = metal_switch_setting(metal_switch_raw().as_deref())?.unwrap_or(false);
+    if metal_on {
+        engine.metal_device = Some(super::decision_metal::DecisionMetal::open(&engine.weights)?);
+    }
+    Ok(engine)
+}
+
+/// The trunk of a build without native CUDA on Linux or native Metal on Apple Silicon.
 /// `--device cuda` and a truthy switch return a refusal.
-#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+#[cfg(not(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+)))]
 fn with_device(engine: DecisionEngine, device: Option<bool>) -> Result<DecisionEngine, EngError> {
     let on = resolve_device_choice(device, switch_raw().as_deref(), || false)?;
     if on {
