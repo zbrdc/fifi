@@ -452,6 +452,12 @@ pub(crate) mod trunk_recipe;
     reason = "shared speculative verify adapter adopted incrementally by device families"
 )]
 pub(crate) mod verify;
+#[cfg(feature = "native-vulkan")]
+#[allow(
+    dead_code,
+    reason = "staged Vulkan dense step runner verified by GPU text-generation tests before server wiring"
+)]
+pub(crate) mod vulkan_runner;
 #[cfg(any(
     feature = "native-cuda",
     feature = "native-vulkan",

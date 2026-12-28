@@ -1973,7 +1973,7 @@ impl<M: Model> Visits for Walk<'_, M> {
     }
 }
 
-#[cfg(not(feature = "native-cuda"))]
+#[cfg(any(not(feature = "native-cuda"), feature = "native-vulkan"))]
 impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
     fn input_rows(&mut self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
         self.0.input_rows(visit, n, p0)
@@ -2070,6 +2070,10 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     let _ = halves;
                     return unsupported(m.family(), "a gated residual site on this device");
                 }
+            }
+            #[cfg(feature = "native-cuda")]
+            Site::Routed { .. } | Site::StaticHyper { .. } => {
+                return unsupported(m.family(), "a CUDA residual site on DeviceWalk");
             }
             Site::DepthAttention { queries, seal, .. } => {
                 if m.depth_custom_read(visit, half, n) {
@@ -2227,6 +2231,10 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                             return Err(attend::sparse_unrun(visit));
                         }
                     }
+                    #[cfg(feature = "native-cuda")]
+                    attend::Scoring::QkNorm { .. } => {
+                        return unsupported(m.family(), "CUDA QkNorm attention on DeviceWalk");
+                    }
                 },
             },
             Half::Forward => match &layer.forward {
@@ -2365,6 +2373,10 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     target_arch = "aarch64"
                 )))]
                 return unsupported(m.family(), "a gated residual site on this device");
+            }
+            #[cfg(feature = "native-cuda")]
+            Site::Routed { .. } | Site::StaticHyper { .. } => {
+                return unsupported(m.family(), "a CUDA residual site on DeviceWalk");
             }
             Site::DepthAttention { seal, .. } => {
                 let site = m.depth_site()?;
