@@ -207,9 +207,46 @@ impl PrefetchMetrics {
     }
 }
 
+/// Reusable scratch buffers for zero-churn layer-ahead prefetch calls.
+#[derive(Clone, Debug)]
+pub(crate) struct PrefetchScratch {
+    seen_blocks: BTreeSet<usize>,
+    seen_entries: BTreeSet<(usize, ChunkId)>,
+    ready_entries: BTreeSet<(usize, ChunkId)>,
+    /// Reusable plan populated by [`LayerAheadPrefetcher::select_ahead_into`].
+    pub(crate) plan: LayerPrefetchPlan,
+    /// Reusable bound output populated by [`LayerAheadPrefetcher::complete_and_bind_into`].
+    pub(crate) bound: BoundLayerPrefetch,
+}
+
+impl PrefetchScratch {
+    /// Pre-allocates reusable vector storage for up to `max_blocks_per_layer` entries.
+    pub(crate) fn with_capacity(max_blocks_per_layer: usize) -> Self {
+        Self {
+            seen_blocks: BTreeSet::new(),
+            seen_entries: BTreeSet::new(),
+            ready_entries: BTreeSet::new(),
+            plan: LayerPrefetchPlan {
+                source_layer: 0,
+                target_layer: 0,
+                deduped_blocks: Vec::with_capacity(max_blocks_per_layer),
+                hot_hits: 0,
+                ram_hits: 0,
+                nvme_misses: Vec::with_capacity(max_blocks_per_layer),
+            },
+            bound: BoundLayerPrefetch {
+                layer: 0,
+                slot_used: None,
+                bound_misses: Vec::with_capacity(max_blocks_per_layer),
+                exact_fallback_misses: Vec::with_capacity(max_blocks_per_layer),
+                late: false,
+            },
+        }
+    }
+}
+
 struct InFlightSlot<T> {
     target_layer: usize,
-    submitted_entries: Vec<(usize, ChunkId)>,
     ticket: Option<T>,
 }
 
@@ -217,6 +254,7 @@ struct InFlightSlot<T> {
 pub(crate) struct LayerAheadPrefetcher<B: PrefetchTierBackend> {
     config: PrefetchRingConfig,
     slots: Vec<Option<InFlightSlot<B::Ticket>>>,
+    slot_entries: Vec<Vec<(usize, ChunkId)>>,
     metrics: PrefetchMetrics,
 }
 
@@ -225,9 +263,13 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
     pub(crate) fn new(config: PrefetchRingConfig) -> Result<Self, EngError> {
         config.validate()?;
         let slots = (0..config.ring_slots).map(|_| None).collect();
+        let slot_entries = (0..config.ring_slots)
+            .map(|_| Vec::with_capacity(config.max_blocks_per_layer))
+            .collect();
         Ok(Self {
             config,
             slots,
+            slot_entries,
             metrics: PrefetchMetrics::default(),
         })
     }
@@ -242,6 +284,11 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
         &self.metrics
     }
 
+    /// Returns the count of currently occupied ring slots.
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_some()).count()
+    }
+
     /// Phase 1: deduplicates `picked_blocks` and separates hot, RAM, and true NVMe misses.
     ///
     /// Returns `Ok(None)` for target layers at or past `num_layers`.
@@ -251,36 +298,66 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
         num_layers: usize,
         tracker: &DormantBlockTracker,
         picked_blocks: &[usize],
-        mut is_ram_resident: F,
+        is_ram_resident: F,
     ) -> Result<Option<LayerPrefetchPlan>, EngError>
+    where
+        F: FnMut(usize, ChunkId) -> bool,
+    {
+        let mut scratch = PrefetchScratch::with_capacity(picked_blocks.len());
+        if self.select_ahead_into(
+            current_layer,
+            num_layers,
+            tracker,
+            picked_blocks,
+            is_ram_resident,
+            &mut scratch,
+        )? {
+            Ok(Some(scratch.plan))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Phase 1 without per-layer plan allocation: writes deduplicated tier splits into `scratch`.
+    ///
+    /// Returns `Ok(false)` for target layers at or past `num_layers`.
+    pub(crate) fn select_ahead_into<F>(
+        &self,
+        current_layer: usize,
+        num_layers: usize,
+        tracker: &DormantBlockTracker,
+        picked_blocks: &[usize],
+        mut is_ram_resident: F,
+        scratch: &mut PrefetchScratch,
+    ) -> Result<bool, EngError>
     where
         F: FnMut(usize, ChunkId) -> bool,
     {
         let Some(target_layer) = current_layer.checked_add(self.config.producer.lead_layers())
         else {
-            return Ok(None);
+            return Ok(false);
         };
         if target_layer >= num_layers {
-            return Ok(None);
+            return Ok(false);
         }
-        let mut seen = BTreeSet::new();
-        let mut deduped_blocks = Vec::with_capacity(picked_blocks.len());
+        scratch.seen_blocks.clear();
+        scratch.plan.deduped_blocks.clear();
+        scratch.plan.nvme_misses.clear();
         for &block in picked_blocks {
-            if seen.insert(block) {
-                deduped_blocks.push(block);
+            if scratch.seen_blocks.insert(block) {
+                scratch.plan.deduped_blocks.push(block);
             }
         }
-        if deduped_blocks.len() > self.config.max_blocks_per_layer {
+        if scratch.plan.deduped_blocks.len() > self.config.max_blocks_per_layer {
             return Err(rule(format!(
                 "layer {target_layer} selected {} unique blocks, exceeding limit {}",
-                deduped_blocks.len(),
+                scratch.plan.deduped_blocks.len(),
                 self.config.max_blocks_per_layer
             )));
         }
         let mut hot_hits = 0usize;
         let mut ram_hits = 0usize;
-        let mut nvme_misses = Vec::new();
-        for &block in &deduped_blocks {
+        for &block in &scratch.plan.deduped_blocks {
             let residency = tracker.residency(block).ok_or_else(|| {
                 rule(format!(
                     "block {block} out of range for tracker with {} blocks",
@@ -293,19 +370,56 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
                     if is_ram_resident(block, chunk_id) {
                         ram_hits += 1;
                     } else {
-                        nvme_misses.push((block, chunk_id));
+                        scratch.plan.nvme_misses.push((block, chunk_id));
                     }
                 }
             }
         }
-        Ok(Some(LayerPrefetchPlan {
-            source_layer: current_layer,
-            target_layer,
-            deduped_blocks,
-            hot_hits,
-            ram_hits,
-            nvme_misses,
-        }))
+        scratch.plan.source_layer = current_layer;
+        scratch.plan.target_layer = target_layer;
+        scratch.plan.hot_hits = hot_hits;
+        scratch.plan.ram_hits = ram_hits;
+        Ok(true)
+    }
+
+    fn submit_missing_slices(
+        &mut self,
+        backend: &mut B,
+        target_layer: usize,
+        hot_hits: usize,
+        ram_hits: usize,
+        nvme_misses: &[(usize, ChunkId)],
+    ) -> Result<usize, EngError> {
+        let slot = target_layer % self.config.ring_slots;
+        if let Some(existing) = &self.slots[slot] {
+            return Err(rule(format!(
+                "ring slot {slot} still holds unconsumed layer {} while submitting layer {target_layer}",
+                existing.target_layer
+            )));
+        }
+        let entry = if nvme_misses.is_empty() {
+            self.metrics.zero_miss_plans += 1;
+            self.slot_entries[slot].clear();
+            InFlightSlot {
+                target_layer,
+                ticket: None,
+            }
+        } else {
+            let ticket = backend.submit_missing(slot, target_layer, nvme_misses)?;
+            self.slot_entries[slot].clear();
+            self.slot_entries[slot].extend_from_slice(nvme_misses);
+            self.metrics.nvme_misses_submitted += nvme_misses.len() as u64;
+            self.metrics.submitted_waves += 1;
+            InFlightSlot {
+                target_layer,
+                ticket: Some(ticket),
+            }
+        };
+        self.metrics.plans_emitted += 1;
+        self.metrics.hot_hits += hot_hits as u64;
+        self.metrics.ram_hits += ram_hits as u64;
+        self.slots[slot] = Some(entry);
+        Ok(slot)
     }
 
     /// Phase 2: binds a fixed ring slot and submits only true NVMe misses to `backend`.
@@ -314,35 +428,28 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
         backend: &mut B,
         plan: LayerPrefetchPlan,
     ) -> Result<usize, EngError> {
-        let slot = plan.target_layer % self.config.ring_slots;
-        if let Some(existing) = &self.slots[slot] {
-            return Err(rule(format!(
-                "ring slot {slot} still holds unconsumed layer {} while submitting layer {}",
-                existing.target_layer, plan.target_layer
-            )));
-        }
-        let entry = if plan.nvme_misses.is_empty() {
-            self.metrics.zero_miss_plans += 1;
-            InFlightSlot {
-                target_layer: plan.target_layer,
-                submitted_entries: Vec::new(),
-                ticket: None,
-            }
-        } else {
-            let ticket = backend.submit_missing(slot, plan.target_layer, &plan.nvme_misses)?;
-            self.metrics.nvme_misses_submitted += plan.nvme_misses.len() as u64;
-            self.metrics.submitted_waves += 1;
-            InFlightSlot {
-                target_layer: plan.target_layer,
-                submitted_entries: plan.nvme_misses,
-                ticket: Some(ticket),
-            }
-        };
-        self.metrics.plans_emitted += 1;
-        self.metrics.hot_hits += plan.hot_hits as u64;
-        self.metrics.ram_hits += plan.ram_hits as u64;
-        self.slots[slot] = Some(entry);
-        Ok(slot)
+        self.submit_missing_slices(
+            backend,
+            plan.target_layer,
+            plan.hot_hits,
+            plan.ram_hits,
+            &plan.nvme_misses,
+        )
+    }
+
+    /// Phase 2 using reusable `scratch.plan` and pre-allocated ring slot storage.
+    pub(crate) fn submit_missing_from_scratch(
+        &mut self,
+        backend: &mut B,
+        scratch: &mut PrefetchScratch,
+    ) -> Result<usize, EngError> {
+        self.submit_missing_slices(
+            backend,
+            scratch.plan.target_layer,
+            scratch.plan.hot_hits,
+            scratch.plan.ram_hits,
+            &scratch.plan.nvme_misses,
+        )
     }
 
     /// Phase 3: waits for any in-flight transfer for `layer` and returns uncovered misses.
@@ -356,6 +463,19 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
         layer: usize,
         exact_missing_required: &[(usize, ChunkId)],
     ) -> Result<BoundLayerPrefetch, EngError> {
+        let mut scratch = PrefetchScratch::with_capacity(exact_missing_required.len());
+        self.complete_and_bind_into(backend, layer, exact_missing_required, &mut scratch)?;
+        Ok(scratch.bound)
+    }
+
+    /// Phase 3 writing bound hits and exact fallback misses into reusable `scratch.bound`.
+    pub(crate) fn complete_and_bind_into(
+        &mut self,
+        backend: &mut B,
+        layer: usize,
+        exact_missing_required: &[(usize, ChunkId)],
+        scratch: &mut PrefetchScratch,
+    ) -> Result<(), EngError> {
         let slot = layer % self.config.ring_slots;
         if let Some(existing) = &self.slots[slot]
             && existing.target_layer != layer
@@ -365,89 +485,134 @@ impl<B: PrefetchTierBackend> LayerAheadPrefetcher<B> {
                 existing.target_layer
             )));
         }
+        scratch.bound.layer = layer;
+        scratch.bound.bound_misses.clear();
+        scratch.bound.exact_fallback_misses.clear();
+        scratch.ready_entries.clear();
         let Some(entry) = self.slots[slot].take() else {
-            let fallback = dedup_missing_entries(exact_missing_required, &BTreeSet::new());
-            self.metrics.exact_fallback_misses += fallback.len() as u64;
-            return Ok(BoundLayerPrefetch {
-                layer,
-                slot_used: None,
-                bound_misses: Vec::new(),
-                exact_fallback_misses: fallback,
-                late: false,
-            });
+            scratch.bound.slot_used = None;
+            scratch.bound.late = false;
+            dedup_missing_entries_into(
+                exact_missing_required,
+                &scratch.ready_entries,
+                &mut scratch.seen_entries,
+                &mut scratch.bound.exact_fallback_misses,
+            );
+            self.metrics.exact_fallback_misses += scratch.bound.exact_fallback_misses.len() as u64;
+            return Ok(());
         };
-        let (bound_misses, ready_entries, late) = match entry.ticket {
-            None => (Vec::new(), BTreeSet::new(), false),
+        let late = match entry.ticket {
+            None => {
+                self.slot_entries[slot].clear();
+                false
+            }
             Some(ticket) => {
-                let completion = backend.wait_ready(slot, ticket)?;
-                let verified = validate_completion_blocks(
-                    layer,
-                    slot,
-                    &entry.submitted_entries,
-                    &completion.ready_blocks,
-                )?;
+                let completion = backend.wait_ready(slot, ticket);
+                let result = (|| {
+                    let completion = completion?;
+                    validate_completion_blocks_into(
+                        layer,
+                        slot,
+                        &self.slot_entries[slot],
+                        &completion.ready_blocks,
+                        &mut scratch.ready_entries,
+                    )?;
+                    Ok(completion)
+                })();
+                self.slot_entries[slot].clear();
+                let completion = result?;
                 if completion.late {
                     self.metrics.late_waits += 1;
                 } else {
                     self.metrics.overlapped_waves += 1;
                 }
-                (completion.ready_blocks, verified, completion.late)
+                scratch.bound.bound_misses.extend(completion.ready_blocks);
+                completion.late
             }
         };
-        let exact_fallback_misses = dedup_missing_entries(exact_missing_required, &ready_entries);
-        self.metrics.exact_fallback_misses += exact_fallback_misses.len() as u64;
-        Ok(BoundLayerPrefetch {
-            layer,
-            slot_used: Some(slot),
-            bound_misses,
-            exact_fallback_misses,
-            late,
-        })
+        dedup_missing_entries_into(
+            exact_missing_required,
+            &scratch.ready_entries,
+            &mut scratch.seen_entries,
+            &mut scratch.bound.exact_fallback_misses,
+        );
+        self.metrics.exact_fallback_misses += scratch.bound.exact_fallback_misses.len() as u64;
+        scratch.bound.slot_used = Some(slot);
+        scratch.bound.late = late;
+        Ok(())
+    }
+
+    /// Waits for every occupied slot and clears all ring state before session transitions.
+    ///
+    /// Continues draining remaining slots after an error and returns the first error seen.
+    pub(crate) fn drain_all(&mut self, backend: &mut B) -> Result<usize, EngError> {
+        let mut drained = 0usize;
+        let mut first_err = None;
+        for slot in 0..self.slots.len() {
+            let Some(entry) = self.slots[slot].take() else {
+                continue;
+            };
+            self.slot_entries[slot].clear();
+            drained += 1;
+            if let Some(ticket) = entry.ticket
+                && let Err(err) = backend.wait_ready(slot, ticket)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(drained),
+        }
     }
 }
 
-fn validate_completion_blocks(
+fn validate_completion_blocks_into(
     layer: usize,
     slot: usize,
     submitted: &[(usize, ChunkId)],
     ready_blocks: &[usize],
-) -> Result<BTreeSet<(usize, ChunkId)>, EngError> {
-    let expected: BTreeSet<usize> = submitted.iter().map(|&(b, _)| b).collect();
-    let mut seen = BTreeSet::new();
+    ready_out: &mut BTreeSet<(usize, ChunkId)>,
+) -> Result<(), EngError> {
+    ready_out.clear();
+    let mut seen_blocks = BTreeSet::new();
     for &b in ready_blocks {
-        if !expected.contains(&b) {
+        if !submitted.iter().any(|&(sb, _)| sb == b) {
             return Err(EngError::Checkpoint(format!(
                 "kv_prefetch: layer {layer} slot {slot} returned unexpected block {b}"
             )));
         }
-        if !seen.insert(b) {
+        if !seen_blocks.insert(b) {
             return Err(EngError::Checkpoint(format!(
                 "kv_prefetch: layer {layer} slot {slot} returned duplicate block {b}"
             )));
         }
     }
-    for &(b, _) in submitted {
-        if !seen.contains(&b) {
+    for &(b, chunk_id) in submitted {
+        if !seen_blocks.contains(&b) {
             return Err(EngError::Checkpoint(format!(
                 "kv_prefetch: layer {layer} slot {slot} omitted submitted block {b}"
             )));
         }
+        ready_out.insert((b, chunk_id));
     }
-    Ok(submitted.iter().copied().collect())
+    Ok(())
 }
 
-fn dedup_missing_entries(
+fn dedup_missing_entries_into(
     required: &[(usize, ChunkId)],
     already_ready: &BTreeSet<(usize, ChunkId)>,
-) -> Vec<(usize, ChunkId)> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    seen: &mut BTreeSet<(usize, ChunkId)>,
+    out: &mut Vec<(usize, ChunkId)>,
+) {
+    seen.clear();
+    out.clear();
     for &(block, chunk_id) in required {
         if !already_ready.contains(&(block, chunk_id)) && seen.insert((block, chunk_id)) {
             out.push((block, chunk_id));
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -815,6 +980,166 @@ mod tests {
             }
             .validate()
             .is_err()
+        );
+    }
+
+    #[derive(Default)]
+    struct DrainTrackingBackend {
+        waited_slots: Vec<usize>,
+        fail_slot: Option<usize>,
+        next_ticket: u64,
+    }
+
+    impl PrefetchTierBackend for DrainTrackingBackend {
+        type Ticket = (u64, Vec<usize>);
+
+        fn submit_missing(
+            &mut self,
+            _slot: usize,
+            _target_layer: usize,
+            misses: &[(usize, ChunkId)],
+        ) -> Result<Self::Ticket, EngError> {
+            self.next_ticket += 1;
+            Ok((self.next_ticket, misses.iter().map(|&(b, _)| b).collect()))
+        }
+
+        fn wait_ready(
+            &mut self,
+            slot: usize,
+            ticket: Self::Ticket,
+        ) -> Result<PrefetchCompletion, EngError> {
+            self.waited_slots.push(slot);
+            if self.fail_slot == Some(slot) {
+                return Err(EngError::BadRequest(format!("drain failure slot {slot}")));
+            }
+            Ok(PrefetchCompletion {
+                ready_blocks: ticket.1,
+                late: false,
+            })
+        }
+    }
+
+    #[test]
+    fn drain_all_clears_occupied_slots_and_preserves_first_error() {
+        let mut tracker = seeded_tracker(8);
+        tracker.mark_capped(2, cid(2));
+        tracker.mark_capped(3, cid(3));
+        let cfg = PrefetchRingConfig {
+            ring_slots: 3,
+            max_blocks_per_layer: 4,
+            producer: PrefetchProducerMode::NativeLookahead { lead_layers: 2 },
+        };
+        let mut prefetcher = LayerAheadPrefetcher::new(cfg).unwrap();
+        let mut backend = DrainTrackingBackend::default();
+
+        assert_eq!(prefetcher.in_flight_count(), 0);
+        assert_eq!(prefetcher.drain_all(&mut backend).unwrap(), 0);
+        assert!(backend.waited_slots.is_empty());
+
+        for src in 0..2usize {
+            let plan = prefetcher
+                .select_ahead(src, 8, &tracker, &[2 + src], |_, _| false)
+                .unwrap()
+                .unwrap();
+            prefetcher
+                .submit_missing_blocks(&mut backend, plan)
+                .unwrap();
+        }
+        assert_eq!(prefetcher.in_flight_count(), 2);
+        assert_eq!(prefetcher.drain_all(&mut backend).unwrap(), 2);
+        assert_eq!(prefetcher.in_flight_count(), 0);
+        assert_eq!(backend.waited_slots, vec![2, 0]);
+
+        // Error on first drained slot still drains remaining occupied slot and returns error.
+        backend.waited_slots.clear();
+        backend.fail_slot = Some(0);
+        for src in 0..2usize {
+            let plan = prefetcher
+                .select_ahead(src, 8, &tracker, &[2 + src], |_, _| false)
+                .unwrap()
+                .unwrap();
+            prefetcher
+                .submit_missing_blocks(&mut backend, plan)
+                .unwrap();
+        }
+        assert_eq!(prefetcher.in_flight_count(), 2);
+        let err = prefetcher.drain_all(&mut backend).unwrap_err();
+        assert!(err.to_string().contains("drain failure slot 0"));
+        assert_eq!(prefetcher.in_flight_count(), 0);
+        assert_eq!(backend.waited_slots, vec![0, 2]);
+    }
+
+    #[test]
+    fn scratch_reuse_matches_allocating_path_without_capacity_growth() {
+        let mut tracker = seeded_tracker(8);
+        tracker.mark_capped(2, cid(2));
+        tracker.mark_capped(3, cid(3));
+        tracker.mark_capped(4, cid(4));
+        let cfg = PrefetchRingConfig {
+            ring_slots: 2,
+            max_blocks_per_layer: 6,
+            producer: PrefetchProducerMode::NativeLookahead { lead_layers: 2 },
+        };
+        let mut prefetcher = LayerAheadPrefetcher::new(cfg).unwrap();
+        let mut alloc_prefetcher = LayerAheadPrefetcher::new(cfg).unwrap();
+        let mut backend = FakeBackend::default();
+        let mut alloc_backend = FakeBackend::default();
+        let mut scratch = PrefetchScratch::with_capacity(cfg.max_blocks_per_layer);
+        let cap_dedup = scratch.plan.deduped_blocks.capacity();
+        let cap_miss = scratch.plan.nvme_misses.capacity();
+        let cap_bound = scratch.bound.bound_misses.capacity();
+        let cap_fallback = scratch.bound.exact_fallback_misses.capacity();
+        let slot_caps: Vec<usize> = prefetcher.slot_entries.iter().map(Vec::capacity).collect();
+
+        for src in 0..8usize {
+            let picked = [0, 2, 3, 2, 4, 3];
+            let has_plan = prefetcher
+                .select_ahead_into(src, 10, &tracker, &picked, |b, _| b == 2, &mut scratch)
+                .unwrap();
+            assert!(has_plan);
+            let slot = prefetcher
+                .submit_missing_from_scratch(&mut backend, &mut scratch)
+                .unwrap();
+            assert_eq!(slot, (src + 2) % 2);
+            let req = if src % 3 == 0 {
+                vec![(3, cid(9)), (4, cid(4))]
+            } else {
+                vec![(3, cid(3)), (4, cid(4))]
+            };
+            prefetcher
+                .complete_and_bind_into(&mut backend, src + 2, &req, &mut scratch)
+                .unwrap();
+
+            let alloc_plan = alloc_prefetcher
+                .select_ahead(src, 10, &tracker, &picked, |b, _| b == 2)
+                .unwrap()
+                .unwrap();
+            assert_eq!(scratch.plan, alloc_plan);
+            alloc_prefetcher
+                .submit_missing_blocks(&mut alloc_backend, alloc_plan)
+                .unwrap();
+            let alloc_bound = alloc_prefetcher
+                .complete_and_bind(&mut alloc_backend, src + 2, &req)
+                .unwrap();
+            assert_eq!(scratch.bound, alloc_bound);
+        }
+        assert_eq!(prefetcher.metrics(), alloc_prefetcher.metrics());
+        assert_eq!(scratch.plan.deduped_blocks.capacity(), cap_dedup);
+        assert_eq!(scratch.plan.nvme_misses.capacity(), cap_miss);
+        assert_eq!(scratch.bound.bound_misses.capacity(), cap_bound);
+        assert_eq!(scratch.bound.exact_fallback_misses.capacity(), cap_fallback);
+        assert_eq!(
+            prefetcher
+                .slot_entries
+                .iter()
+                .map(Vec::capacity)
+                .collect::<Vec<_>>(),
+            slot_caps
+        );
+        assert!(
+            !prefetcher
+                .select_ahead_into(8, 10, &tracker, &[0], |_, _| false, &mut scratch)
+                .unwrap()
         );
     }
 }
