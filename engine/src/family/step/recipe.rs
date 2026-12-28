@@ -1209,6 +1209,33 @@ fn quantize_site_if_needed<M: Model>(
     Ok(())
 }
 
+#[cfg(any(test, feature = "native-cuda"))]
+fn fused_down_inject_span(
+    family: &str,
+    name: &str,
+    fused_bytes: usize,
+    down_bytes: usize,
+    inject_bytes: usize,
+    is_q80_and_f16: bool,
+) -> Result<(usize, usize), EngError> {
+    if is_q80_and_f16 {
+        return Err(EngError::BadRequest(format!(
+            "{family}: fused Q8_0 down/inject tensor {name} must be staged as separate down and F16 inject ranges"
+        )));
+    }
+    let total = down_bytes.checked_add(inject_bytes).ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "{family}: fused down/inject tensor {name} byte size overflows"
+        ))
+    })?;
+    if fused_bytes != total {
+        return Err(EngError::BadRequest(format!(
+            "{family}: fused down/inject tensor {name} has {fused_bytes} bytes, expected {total}"
+        )));
+    }
+    Ok((down_bytes, inject_bytes))
+}
+
 #[cfg(feature = "native-cuda")]
 fn read_gated_site<M: Model>(
     m: &M,
@@ -1229,12 +1256,43 @@ fn read_gated_site<M: Model>(
         "gated",
     )?;
     let [norm, down, up, inject] = half_names;
+    let dtype = m.gated_dtype(half)?;
+    let (down_range, inject_range) = if down == inject {
+        let is_q80 = dtype == HyperDtype::Q80AndF16;
+        if is_q80 {
+            fused_down_inject_span(m.family(), down, 0, 0, 0, true)?;
+        }
+        let fused = io.raw(down)?;
+        let need = crate::kernels::cuda::resident::hyper::read_bytes(
+            crate::kernels::cuda::resident::hyper::HyperShape {
+                m: 1,
+                branches: gated.branches,
+                hidden: gated.hidden,
+                rank: gated.rank,
+            },
+            dtype,
+        )?;
+        let (down_bytes, inject_bytes) = fused_down_inject_span(
+            m.family(),
+            down,
+            fused.bytes(),
+            need.down,
+            need.inject,
+            is_q80,
+        )?;
+        (
+            fused.slice(0, down_bytes)?,
+            Some(fused.slice(down_bytes, inject_bytes)?),
+        )
+    } else {
+        (io.raw(down)?, Some(io.raw(inject)?))
+    };
     let weights = GatedWeights {
-        dtype: m.gated_dtype(half)?,
+        dtype,
         norm: io.raw(norm)?,
-        down: io.raw(down)?,
+        down: down_range,
         up: io.raw(up)?,
-        inject: Some(io.raw(inject)?),
+        inject: inject_range,
     };
     gated.read(io, weights, cur, n)?;
     quantize_site_if_needed(m, io, layer, half, gated.input, n)
@@ -2757,5 +2815,29 @@ mod begin_width_tests {
             assert_eq!(begin_row_width(Some(&static_hyper), 256, 8).unwrap(), 2048);
             assert_eq!(begin_row_width(Some(&routed), 256, 2).unwrap(), 256);
         }
+    }
+
+    #[test]
+    fn fused_down_inject_span_checks_exact_size_and_q80_refusal() {
+        assert_eq!(
+            fused_down_inject_span("qwen4", "hc_down_inject", 256, 192, 64, false).unwrap(),
+            (192, 64)
+        );
+        assert!(matches!(
+            fused_down_inject_span("qwen4", "hc_down_inject", 257, 192, 64, false),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            fused_down_inject_span("qwen4", "hc_down_inject", 255, 192, 64, false),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            fused_down_inject_span("qwen4", "hc_down_inject", 0, usize::MAX, 1, false),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            fused_down_inject_span("qwen4", "hc_down_inject", 256, 192, 64, true),
+            Err(EngError::BadRequest(_))
+        ));
     }
 }

@@ -349,9 +349,15 @@ impl CudaWeights {
     /// or duplicate tensor names without mutating existing weights on error.
     #[allow(
         dead_code,
-        reason = "adopted by Slice 4B-2B gated/sparse/PLE CUDA LoopStep serving"
+        reason = "adopted by Slice 4B-2C gated/sparse/PLE CUDA LoopStep serving"
     )]
     pub(crate) fn merge_raw(&mut self, raw: Vec<CudaWeight>) -> Result<(), EngError> {
+        if !self.funding.is_empty() {
+            return Err(EngError::BadRequest(
+                "merge_raw refuses funded CudaWeights without explicit ResourceLedger charge"
+                    .into(),
+            ));
+        }
         let mut seen = std::collections::HashSet::with_capacity(raw.len());
         for weight in &raw {
             if !matches!(weight, CudaWeight::Raw { .. }) {

@@ -7,13 +7,13 @@
 //! explicit override tensors separately leaves `BorrowedLoader::upload` defaults untouched for
 //! every existing family.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use half::{bf16, f16};
 
 use crate::{
     EngError,
-    weights::{GgufType, dequantize},
+    weights::{GgufType, check_dequantizable, dequantize},
 };
 
 /// Transform applied to a raw override tensor from a checkpoint.
@@ -37,12 +37,61 @@ pub(crate) enum RawTargetDtype {
     F32,
 }
 
-/// One tensor that stages through raw buffers instead of `BorrowedLoader::upload`.
+/// Contiguous row range of a 2D `[k, out_rows]` GGUF matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowSlice {
+    pub(crate) first_row: u64,
+    pub(crate) row_count: u64,
+}
+
+/// One tensor (or 2D row slice) that stages through raw buffers instead of
+/// `BorrowedLoader::upload`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RawStageEntry {
     pub(crate) name: String,
+    pub(crate) source_name: Option<String>,
+    pub(crate) rows: Option<RowSlice>,
     pub(crate) kind: RawStageKind,
     pub(crate) target: RawTargetDtype,
+}
+
+impl RawStageEntry {
+    /// Stages a whole tensor under its own checkpoint name.
+    pub(crate) fn whole(
+        name: impl Into<String>,
+        kind: RawStageKind,
+        target: RawTargetDtype,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            source_name: None,
+            rows: None,
+            kind,
+            target,
+        }
+    }
+
+    /// Stages a contiguous 2D row slice of `source_name` under derived weight name `name`.
+    pub(crate) fn row_slice(
+        name: impl Into<String>,
+        source_name: impl Into<String>,
+        rows: RowSlice,
+        kind: RawStageKind,
+        target: RawTargetDtype,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            source_name: Some(source_name.into()),
+            rows: Some(rows),
+            kind,
+            target,
+        }
+    }
+
+    /// Returns the checkpoint tensor name read for this entry.
+    pub(crate) fn source_name(&self) -> &str {
+        self.source_name.as_deref().unwrap_or(&self.name)
+    }
 }
 
 fn alloc_encoded(name: &str, count: usize, elem_bytes: usize) -> Result<Vec<u8>, EngError> {
@@ -120,6 +169,257 @@ fn resolve_float_target(
     }
 }
 
+/// Computes the tensor-relative byte offset and length of `rows` in a 2D `[k, out_rows]` tensor.
+pub(crate) fn slice_row_bytes(
+    name: &str,
+    ty: GgufType,
+    dims: &[u64],
+    rows: RowSlice,
+) -> Result<(u64, usize), EngError> {
+    let [k, out_rows] = dims else {
+        return Err(EngError::Checkpoint(format!(
+            "raw stage tensor {name}: row slice requires 2D dims, found {dims:?}"
+        )));
+    };
+    let block_elems = ty.block_elems();
+    let block_bytes = ty.block_bytes();
+    if *k == 0 || block_elems == 0 || block_bytes == 0 || !k.is_multiple_of(block_elems) {
+        return Err(EngError::Checkpoint(format!(
+            "raw stage tensor {name}: row width {k} incompatible with {ty:?} block geometry ({block_elems}, {block_bytes})"
+        )));
+    }
+    if rows.row_count == 0
+        || rows
+            .first_row
+            .checked_add(rows.row_count)
+            .is_none_or(|end| end > *out_rows)
+    {
+        return Err(EngError::BadRequest(format!(
+            "raw stage tensor {name}: row slice [{}, +{}) outside {out_rows} rows",
+            rows.first_row, rows.row_count
+        )));
+    }
+    let row_bytes = (k / block_elems).checked_mul(block_bytes).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "raw stage tensor {name}: row byte stride overflows"
+        ))
+    })?;
+    let offset = rows.first_row.checked_mul(row_bytes).ok_or_else(|| {
+        EngError::MemoryPlan(format!("raw stage tensor {name}: row offset overflows"))
+    })?;
+    let len_u64 = rows.row_count.checked_mul(row_bytes).ok_or_else(|| {
+        EngError::MemoryPlan(format!("raw stage tensor {name}: slice length overflows"))
+    })?;
+    let len = usize::try_from(len_u64).map_err(|_| {
+        EngError::MemoryPlan(format!(
+            "raw stage tensor {name}: slice length exceeds usize"
+        ))
+    })?;
+    Ok((offset, len))
+}
+
+/// Computes the exact device byte length of one staged raw override for startup reserve planning.
+pub(crate) fn planned_raw_stage_bytes(
+    name: &str,
+    src_ty: GgufType,
+    dims: &[u64],
+    kind: RawStageKind,
+    target: RawTargetDtype,
+    rows: Option<RowSlice>,
+) -> Result<u64, EngError> {
+    let (src_elems, src_bytes) = match rows {
+        Some(slice) => {
+            let (_, len) = slice_row_bytes(name, src_ty, dims, slice)?;
+            let elems = dims[0].checked_mul(slice.row_count).ok_or_else(|| {
+                EngError::MemoryPlan(format!("raw stage tensor {name}: element count overflows"))
+            })?;
+            (elems, len as u64)
+        }
+        None => {
+            if dims.is_empty() || dims.contains(&0) {
+                return Err(EngError::Checkpoint(format!(
+                    "raw stage tensor {name}: dims {dims:?} must be non-empty and positive"
+                )));
+            }
+            let block_elems = src_ty.block_elems();
+            let block_bytes = src_ty.block_bytes();
+            if block_elems == 0 || block_bytes == 0 || !dims[0].is_multiple_of(block_elems) {
+                return Err(EngError::Checkpoint(format!(
+                    "raw stage tensor {name}: inner dim {} incompatible with {src_ty:?}",
+                    dims[0]
+                )));
+            }
+            let mut elems = 1u64;
+            for &d in dims {
+                elems = elems.checked_mul(d).ok_or_else(|| {
+                    EngError::MemoryPlan(format!(
+                        "raw stage tensor {name}: element count overflows"
+                    ))
+                })?;
+            }
+            let bytes = (elems / block_elems)
+                .checked_mul(block_bytes)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan(format!("raw stage tensor {name}: byte count overflows"))
+                })?;
+            (elems, bytes)
+        }
+    };
+    match kind {
+        RawStageKind::AsStored => {
+            if target != RawTargetDtype::AsStored {
+                return Err(EngError::BadRequest(format!(
+                    "raw stage tensor {name}: AsStored requires RawTargetDtype::AsStored"
+                )));
+            }
+            Ok(src_bytes)
+        }
+        RawStageKind::GammaOnePlusWShift => {
+            check_dequantizable(src_ty)?;
+            let out_ty = resolve_float_target(name, src_ty, target)?;
+            let elem_bytes = if matches!(out_ty, GgufType::F16 | GgufType::Bf16) {
+                size_of::<u16>() as u64
+            } else {
+                size_of::<f32>() as u64
+            };
+            src_elems.checked_mul(elem_bytes).ok_or_else(|| {
+                EngError::MemoryPlan(format!("raw stage tensor {name}: output bytes overflow"))
+            })
+        }
+        RawStageKind::CastF16 => {
+            check_dequantizable(src_ty)?;
+            if target != RawTargetDtype::F16 {
+                return Err(EngError::BadRequest(format!(
+                    "raw stage tensor {name}: CastF16 requires RawTargetDtype::F16"
+                )));
+            }
+            src_elems
+                .checked_mul(size_of::<u16>() as u64)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan(format!("raw stage tensor {name}: output bytes overflow"))
+                })
+        }
+    }
+}
+
+/// Plans raw staging entries for a fused `[down; inject]` hyper-connection matrix.
+///
+/// `Q8_0` keeps `down` rows as stored `Q8_0` and casts `inject` rows to `F16` under distinct
+/// names. `F16`/`BF16` stages one whole buffer for equal names or two `AsStored` slices.
+/// `F32` casts to `F16` as one whole buffer for equal names or two row slices.
+pub(crate) fn plan_fused_down_inject_entries(
+    down_inject_name: &str,
+    src_ty: GgufType,
+    rank: u64,
+    branches: u64,
+    down_name: &str,
+    inject_name: &str,
+) -> Result<Vec<RawStageEntry>, EngError> {
+    if rank == 0 || branches == 0 || rank.checked_add(branches).is_none() {
+        return Err(EngError::BadRequest(format!(
+            "raw stage tensor {down_inject_name}: rank ({rank}) and branches ({branches}) must be positive and fit u64"
+        )));
+    }
+    let down_rows = RowSlice {
+        first_row: 0,
+        row_count: rank,
+    };
+    let inject_rows = RowSlice {
+        first_row: rank,
+        row_count: branches,
+    };
+    match src_ty {
+        GgufType::Q80 => {
+            if down_name == inject_name {
+                return Err(EngError::BadRequest(format!(
+                    "raw stage tensor {down_inject_name}: Q8_0 requires distinct down and F16 inject names"
+                )));
+            }
+            Ok(vec![
+                RawStageEntry::row_slice(
+                    down_name,
+                    down_inject_name,
+                    down_rows,
+                    RawStageKind::AsStored,
+                    RawTargetDtype::AsStored,
+                ),
+                RawStageEntry::row_slice(
+                    inject_name,
+                    down_inject_name,
+                    inject_rows,
+                    RawStageKind::CastF16,
+                    RawTargetDtype::F16,
+                ),
+            ])
+        }
+        GgufType::F16 | GgufType::Bf16 => {
+            if down_name == inject_name {
+                if down_name != down_inject_name {
+                    return Err(EngError::BadRequest(format!(
+                        "raw stage tensor {down_inject_name}: equal down/inject name {down_name} must match source name"
+                    )));
+                }
+                Ok(vec![RawStageEntry::whole(
+                    down_inject_name,
+                    RawStageKind::AsStored,
+                    RawTargetDtype::AsStored,
+                )])
+            } else {
+                Ok(vec![
+                    RawStageEntry::row_slice(
+                        down_name,
+                        down_inject_name,
+                        down_rows,
+                        RawStageKind::AsStored,
+                        RawTargetDtype::AsStored,
+                    ),
+                    RawStageEntry::row_slice(
+                        inject_name,
+                        down_inject_name,
+                        inject_rows,
+                        RawStageKind::AsStored,
+                        RawTargetDtype::AsStored,
+                    ),
+                ])
+            }
+        }
+        GgufType::F32 => {
+            if down_name == inject_name {
+                if down_name != down_inject_name {
+                    return Err(EngError::BadRequest(format!(
+                        "raw stage tensor {down_inject_name}: equal down/inject name {down_name} must match source name"
+                    )));
+                }
+                Ok(vec![RawStageEntry::whole(
+                    down_inject_name,
+                    RawStageKind::CastF16,
+                    RawTargetDtype::F16,
+                )])
+            } else {
+                Ok(vec![
+                    RawStageEntry::row_slice(
+                        down_name,
+                        down_inject_name,
+                        down_rows,
+                        RawStageKind::CastF16,
+                        RawTargetDtype::F16,
+                    ),
+                    RawStageEntry::row_slice(
+                        inject_name,
+                        down_inject_name,
+                        inject_rows,
+                        RawStageKind::CastF16,
+                        RawTargetDtype::F16,
+                    ),
+                ])
+            }
+        }
+        other => Err(EngError::Checkpoint(format!(
+            "raw stage tensor {down_inject_name}: unsupported fused hyper dtype {other:?}"
+        ))),
+    }
+}
+
 /// Converts one raw override tensor's bytes using `kind` and `target`.
 ///
 /// Empty payloads and lengths misaligned to `src_ty.block_bytes()` fail closed. `GammaOnePlusWShift`
@@ -183,36 +483,55 @@ pub(crate) fn encode_raw_stage_bytes(
     }
 }
 
-/// Splits `all_names` into loader-managed names (excluding overrides) and deduplicated override
-/// entries, preserving original order in both lists.
+/// Splits `all_names` into loader-managed names (excluding every override's source tensor) and
+/// deduplicated override entries, preserving original order in both lists.
 ///
-/// Repeated entries with identical `(kind, target)` collapse to one entry. Repeated entries with
-/// conflicting `(kind, target)` fail closed with `BadRequest`.
+/// Repeated entries with identical `(name, source_name, rows, kind, target)` collapse to one
+/// entry. Repeated entries with conflicting specs sharing `name` fail closed with `BadRequest`.
 pub(crate) fn partition_raw_overrides(
     all_names: &[String],
     overrides: &[RawStageEntry],
 ) -> Result<(Vec<String>, Vec<RawStageEntry>), EngError> {
-    let mut seen: HashMap<&str, (RawStageKind, RawTargetDtype)> =
+    let mut seen: HashMap<&str, (&str, Option<RowSlice>, RawStageKind, RawTargetDtype)> =
         HashMap::with_capacity(overrides.len());
+    let mut excluded_sources: HashSet<&str> = HashSet::with_capacity(overrides.len());
     let mut deduped = Vec::with_capacity(overrides.len());
     for entry in overrides {
+        let spec = (entry.source_name(), entry.rows, entry.kind, entry.target);
         match seen.get(entry.name.as_str()) {
-            Some(&(kind, target)) if (kind, target) != (entry.kind, entry.target) => {
+            Some(&prev) if prev != spec => {
                 return Err(EngError::BadRequest(format!(
-                    "raw stage tensor {}: conflicting override specs ({kind:?}, {target:?}) vs ({:?}, {:?})",
-                    entry.name, entry.kind, entry.target
+                    "raw stage tensor {}: conflicting override specs {prev:?} vs {spec:?}",
+                    entry.name
                 )));
             }
             Some(_) => {}
             None => {
-                seen.insert(entry.name.as_str(), (entry.kind, entry.target));
+                seen.insert(entry.name.as_str(), spec);
+                excluded_sources.insert(entry.source_name());
+                excluded_sources.insert(entry.name.as_str());
                 deduped.push(entry.clone());
             }
         }
     }
+    let mut target_index: HashMap<&str, usize> = HashMap::with_capacity(deduped.len());
+    for (idx, entry) in deduped.iter().enumerate() {
+        target_index.insert(entry.name.as_str(), idx);
+    }
+    for (idx, entry) in deduped.iter().enumerate() {
+        if let Some(&other_idx) = target_index.get(entry.source_name())
+            && other_idx != idx
+        {
+            return Err(EngError::BadRequest(format!(
+                "raw stage tensor {}: source name {} collides with another override target",
+                entry.name,
+                entry.source_name()
+            )));
+        }
+    }
     let loader_names = all_names
         .iter()
-        .filter(|name| !seen.contains_key(name.as_str()))
+        .filter(|name| !excluded_sources.contains(name.as_str()))
         .cloned()
         .collect();
     Ok((loader_names, deduped))
@@ -249,17 +568,18 @@ pub(crate) fn resolve_gated_loop_step_selection(
     }
 }
 
-/// Reads and uploads explicit raw override tensors into `CudaWeight::Raw` buffers.
+/// Reads and uploads explicit raw override tensors and 2D row slices into `CudaWeight::Raw`
+/// buffers.
 ///
-/// Duplicate names fail closed before reading or uploading any tensor. Each tensor is read,
-/// encoded, and uploaded in turn to bound peak host memory to one tensor.
+/// Duplicate target names fail closed before reading or uploading any tensor. Each entry is
+/// processed in turn to bound peak host memory to one tensor or slice.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) fn stage_raw_cuda_weights(
     ctx: &crate::kernels::cuda::CudaContext,
     gguf: &crate::weights::GgufWeights,
     entries: &[RawStageEntry],
 ) -> Result<Vec<crate::family::project::cuda::CudaWeight>, EngError> {
-    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    let mut seen = HashSet::with_capacity(entries.len());
     for entry in entries {
         if !seen.insert(entry.name.as_str()) {
             return Err(EngError::BadRequest(format!(
@@ -270,7 +590,24 @@ pub(crate) fn stage_raw_cuda_weights(
     }
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
-        let (src_ty, src_bytes) = gguf.read_tensor(&entry.name)?;
+        let src_name = entry.source_name();
+        let (src_ty, src_bytes) = match entry.rows {
+            Some(slice) => {
+                let info = gguf.header().tensor(src_name).ok_or_else(|| {
+                    EngError::Checkpoint(format!(
+                        "raw stage tensor {}: missing source tensor {src_name}",
+                        entry.name
+                    ))
+                })?;
+                let (offset, len) =
+                    slice_row_bytes(&entry.name, info.ggml_type(), info.dims(), slice)?;
+                let mut buf = alloc_encoded(&entry.name, len, 1)?;
+                buf.resize(len, 0);
+                gguf.read_range(src_name, offset, &mut buf)?;
+                (info.ggml_type(), buf)
+            }
+            None => gguf.read_tensor(src_name)?,
+        };
         let (ty, encoded) =
             encode_raw_stage_bytes(&entry.name, src_ty, &src_bytes, entry.kind, entry.target)?;
         if encoded.is_empty() {
@@ -347,7 +684,6 @@ mod tests {
             vec![1.5, -2.0]
         );
 
-        // Non-finite inputs fail closed across F16, BF16, and F32 targets.
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let payload = raw_f32_bytes(&[bad]);
             for target in [
@@ -378,7 +714,6 @@ mod tests {
             );
         }
 
-        // Narrowing overflow fails closed for F16 (> 65504) and BF16 (f32::MAX rounds to +inf).
         assert!(
             encode_raw_stage_bytes(
                 "bad.f16_ovf",
@@ -410,7 +745,6 @@ mod tests {
             .is_err()
         );
 
-        // Empty and block-misaligned payloads fail closed across all kinds.
         for (kind, target) in [
             (RawStageKind::AsStored, RawTargetDtype::AsStored),
             (RawStageKind::GammaOnePlusWShift, RawTargetDtype::F32),
@@ -428,8 +762,6 @@ mod tests {
             )
             .is_err()
         );
-
-        // Incompatible kind/target pairings fail closed.
         assert!(
             encode_raw_stage_bytes(
                 "bad.q8",
@@ -469,27 +801,27 @@ mod tests {
             "blk.0.hc_attn_norm.weight".to_owned(),
             "blk.0.hc_attn_down_inject.weight".to_owned(),
         ];
-        let norm = RawStageEntry {
-            name: "blk.0.hc_attn_norm.weight".to_owned(),
-            kind: RawStageKind::GammaOnePlusWShift,
-            target: RawTargetDtype::F16,
-        };
-        let fused = RawStageEntry {
-            name: "blk.0.hc_attn_down_inject.weight".to_owned(),
-            kind: RawStageKind::AsStored,
-            target: RawTargetDtype::AsStored,
-        };
+        let norm = RawStageEntry::whole(
+            "blk.0.hc_attn_norm.weight",
+            RawStageKind::GammaOnePlusWShift,
+            RawTargetDtype::F16,
+        );
+        let fused = RawStageEntry::whole(
+            "blk.0.hc_attn_down_inject.weight",
+            RawStageKind::AsStored,
+            RawTargetDtype::AsStored,
+        );
         let (loader, raw) =
             partition_raw_overrides(&all, &[norm.clone(), fused.clone(), fused.clone()])
                 .expect("identical repeats deduplicate");
         assert_eq!(loader, vec!["blk.0.attn_q.weight"]);
         assert_eq!(raw, vec![norm.clone(), fused]);
 
-        let conflicting = RawStageEntry {
-            name: norm.name.clone(),
-            kind: RawStageKind::AsStored,
-            target: RawTargetDtype::AsStored,
-        };
+        let conflicting = RawStageEntry::whole(
+            norm.name.clone(),
+            RawStageKind::AsStored,
+            RawTargetDtype::AsStored,
+        );
         assert!(partition_raw_overrides(&all, &[norm, conflicting]).is_err());
 
         assert!(!resolve_gated_loop_step_selection("FIFI_TEST", None, true, true).unwrap());
@@ -499,5 +831,269 @@ mod tests {
         assert!(resolve_gated_loop_step_selection("FIFI_TEST", Some("1"), false, true).is_err());
         assert!(resolve_gated_loop_step_selection("FIFI_TEST", Some("1"), true, false).is_err());
         assert!(resolve_gated_loop_step_selection("FIFI_TEST", Some("yes"), true, true).is_err());
+    }
+
+    #[test]
+    fn slice_row_bytes_and_planned_bytes_cover_q80_and_plain_floats() {
+        let down = RowSlice {
+            first_row: 0,
+            row_count: 32,
+        };
+        let inject = RowSlice {
+            first_row: 32,
+            row_count: 4,
+        };
+        assert_eq!(
+            slice_row_bytes("hc.down", GgufType::Q80, &[64, 36], down).expect("q80 down"),
+            (0, 2176)
+        );
+        assert_eq!(
+            slice_row_bytes("hc.inject", GgufType::Q80, &[64, 36], inject).expect("q80 inject"),
+            (2176, 272)
+        );
+        assert_eq!(
+            planned_raw_stage_bytes(
+                "hc.down",
+                GgufType::Q80,
+                &[64, 36],
+                RawStageKind::AsStored,
+                RawTargetDtype::AsStored,
+                Some(down),
+            )
+            .expect("planned q80 down"),
+            2176
+        );
+        assert_eq!(
+            planned_raw_stage_bytes(
+                "hc.inject",
+                GgufType::Q80,
+                &[64, 36],
+                RawStageKind::CastF16,
+                RawTargetDtype::F16,
+                Some(inject),
+            )
+            .expect("planned f16 inject"),
+            512
+        );
+        assert_eq!(
+            planned_raw_stage_bytes(
+                "hc.norm",
+                GgufType::F32,
+                &[64],
+                RawStageKind::GammaOnePlusWShift,
+                RawTargetDtype::F16,
+                None,
+            )
+            .expect("planned norm"),
+            128
+        );
+        assert_eq!(
+            planned_raw_stage_bytes(
+                "hc.norm_f32",
+                GgufType::F32,
+                &[64],
+                RawStageKind::GammaOnePlusWShift,
+                RawTargetDtype::AsStored,
+                None,
+            )
+            .expect("planned norm f32"),
+            256
+        );
+        // Cross-check planned byte lengths against actual encoder outputs.
+        assert_eq!(
+            encode_raw_stage_bytes(
+                "hc.down",
+                GgufType::Q80,
+                &[0u8; 2176],
+                RawStageKind::AsStored,
+                RawTargetDtype::AsStored,
+            )
+            .expect("encode q80 down")
+            .1
+            .len() as u64,
+            2176
+        );
+        assert_eq!(
+            encode_raw_stage_bytes(
+                "hc.inject",
+                GgufType::Q80,
+                &[0u8; 272],
+                RawStageKind::CastF16,
+                RawTargetDtype::F16,
+            )
+            .expect("encode f16 inject")
+            .1
+            .len() as u64,
+            512
+        );
+        let f32_norm = raw_f32_bytes(&vec![1.5; 64]);
+        assert_eq!(
+            encode_raw_stage_bytes(
+                "hc.norm",
+                GgufType::F32,
+                &f32_norm,
+                RawStageKind::GammaOnePlusWShift,
+                RawTargetDtype::F16,
+            )
+            .expect("encode norm f16")
+            .1
+            .len() as u64,
+            128
+        );
+        assert_eq!(
+            encode_raw_stage_bytes(
+                "hc.norm_f32",
+                GgufType::F32,
+                &f32_norm,
+                RawStageKind::GammaOnePlusWShift,
+                RawTargetDtype::AsStored,
+            )
+            .expect("encode norm f32")
+            .1
+            .len() as u64,
+            256
+        );
+        // Non-dequantizable types fail closed in planner just like encoder.
+        for bad_ty in [GgufType::I32, GgufType::F64] {
+            for (kind, target) in [
+                (RawStageKind::GammaOnePlusWShift, RawTargetDtype::F16),
+                (RawStageKind::CastF16, RawTargetDtype::F16),
+            ] {
+                assert!(
+                    planned_raw_stage_bytes("bad.deq", bad_ty, &[64], kind, target, None).is_err()
+                );
+            }
+        }
+        assert!(slice_row_bytes("bad.1d", GgufType::F16, &[64], down).is_err());
+        assert!(
+            slice_row_bytes(
+                "bad.zero",
+                GgufType::F16,
+                &[64, 36],
+                RowSlice {
+                    first_row: 0,
+                    row_count: 0
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            slice_row_bytes(
+                "bad.oob",
+                GgufType::F16,
+                &[64, 36],
+                RowSlice {
+                    first_row: 33,
+                    row_count: 4
+                }
+            )
+            .is_err()
+        );
+        assert!(slice_row_bytes("bad.k", GgufType::Q80, &[30, 36], down).is_err());
+        assert!(
+            planned_raw_stage_bytes(
+                "bad.empty",
+                GgufType::F32,
+                &[],
+                RawStageKind::AsStored,
+                RawTargetDtype::AsStored,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fused_down_inject_plans_and_shared_source_partition() {
+        let src = "blk.0.hc_attn_down_inject.weight";
+        let q8 = plan_fused_down_inject_entries(
+            src,
+            GgufType::Q80,
+            32,
+            4,
+            "blk.0.hc_attn_down.weight",
+            "blk.0.hc_attn_inject.weight",
+        )
+        .expect("q8 split");
+        assert_eq!(q8.len(), 2);
+        assert_eq!(q8[0].source_name(), src);
+        assert_eq!(q8[1].source_name(), src);
+        assert_eq!(q8[0].kind, RawStageKind::AsStored);
+        assert_eq!(q8[1].kind, RawStageKind::CastF16);
+        assert_eq!(q8[1].target, RawTargetDtype::F16);
+
+        assert!(plan_fused_down_inject_entries(src, GgufType::Q80, 32, 4, src, src).is_err());
+        assert!(plan_fused_down_inject_entries(src, GgufType::Q4K, 32, 4, "d", "i").is_err());
+        assert!(plan_fused_down_inject_entries(src, GgufType::F16, 0, 4, src, src).is_err());
+        assert!(plan_fused_down_inject_entries(src, GgufType::F16, 32, 0, src, src).is_err());
+        assert!(plan_fused_down_inject_entries(src, GgufType::F16, u64::MAX, 1, src, src).is_err());
+        assert!(
+            plan_fused_down_inject_entries(src, GgufType::F16, 32, 4, "other", "other").is_err()
+        );
+        assert!(
+            plan_fused_down_inject_entries(src, GgufType::F32, 32, 4, "other", "other").is_err()
+        );
+
+        for half_ty in [GgufType::F16, GgufType::Bf16] {
+            let whole =
+                plan_fused_down_inject_entries(src, half_ty, 32, 4, src, src).expect("half whole");
+            assert_eq!(whole.len(), 1);
+            assert!(whole[0].rows.is_none());
+            assert_eq!(whole[0].kind, RawStageKind::AsStored);
+
+            let split =
+                plan_fused_down_inject_entries(src, half_ty, 32, 4, "d", "i").expect("half split");
+            assert_eq!(split.len(), 2);
+            assert_eq!(split[0].kind, RawStageKind::AsStored);
+            assert_eq!(split[1].kind, RawStageKind::AsStored);
+        }
+
+        let f32_whole =
+            plan_fused_down_inject_entries(src, GgufType::F32, 32, 4, src, src).expect("f32 whole");
+        assert_eq!(f32_whole.len(), 1);
+        assert_eq!(f32_whole[0].kind, RawStageKind::CastF16);
+
+        let f32_split =
+            plan_fused_down_inject_entries(src, GgufType::F32, 32, 4, "d", "i").expect("f32 split");
+        assert_eq!(f32_split.len(), 2);
+        assert_eq!(f32_split[0].kind, RawStageKind::CastF16);
+        assert_eq!(f32_split[1].kind, RawStageKind::CastF16);
+
+        let all = vec!["blk.0.attn_q.weight".to_owned(), src.to_owned()];
+        let (loader, overrides) = partition_raw_overrides(&all, &q8).expect("shared source");
+        assert_eq!(loader, vec!["blk.0.attn_q.weight"]);
+        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides[0].name, "blk.0.hc_attn_down.weight");
+        assert_eq!(overrides[1].name, "blk.0.hc_attn_inject.weight");
+
+        let slice = RowSlice {
+            first_row: 0,
+            row_count: 1,
+        };
+        let whole_x = RawStageEntry::whole("X", RawStageKind::AsStored, RawTargetDtype::AsStored);
+        let slice_from_x = RawStageEntry::row_slice(
+            "D",
+            "X",
+            slice,
+            RawStageKind::AsStored,
+            RawTargetDtype::AsStored,
+        );
+        assert!(partition_raw_overrides(&all, &[whole_x, slice_from_x]).is_err());
+
+        let chain_1 = RawStageEntry::row_slice(
+            "X",
+            "Y",
+            slice,
+            RawStageKind::AsStored,
+            RawTargetDtype::AsStored,
+        );
+        let chain_2 = RawStageEntry::row_slice(
+            "Z",
+            "X",
+            slice,
+            RawStageKind::AsStored,
+            RawTargetDtype::AsStored,
+        );
+        assert!(partition_raw_overrides(&all, &[chain_1, chain_2]).is_err());
     }
 }

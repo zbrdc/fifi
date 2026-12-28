@@ -109,7 +109,7 @@ pub(crate) fn hyper_read_bytes(shape: HyperShape) -> Result<HyperReadBytes, EngE
 }
 
 /// The bytes each range of a read of `shape` must hold with weights of `dtype`.
-fn read_bytes(shape: HyperShape, dtype: HyperDtype) -> Result<HyperReadBytes, EngError> {
+pub(crate) fn read_bytes(shape: HyperShape, dtype: HyperDtype) -> Result<HyperReadBytes, EngError> {
     check_dims(shape)?;
     if !(1..=HYPER_MAX_RANK).contains(&shape.rank) {
         return Err(EngError::BadRequest(format!(
