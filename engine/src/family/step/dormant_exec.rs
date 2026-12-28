@@ -10726,26 +10726,6 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn open_step_state_and_dormant(
-    ctx: &CudaContext,
-    spec: &StepPlanSpec,
-    state_dims: [usize; 6],
-    cache_rows: usize,
-    q8_kv: bool,
-    dormant_cfg: Option<DormantExecConfig>,
-) -> Result<(State, Option<StepDormantExecutor>), EngError> {
-    open_step_state_and_dormant_with_plan(
-        ctx,
-        spec,
-        state_dims,
-        cache_rows,
-        q8_kv,
-        dormant_cfg,
-        None,
-    )
-}
-
 pub(crate) fn open_step_state_and_dormant_with_plan(
     ctx: &CudaContext,
     spec: &StepPlanSpec,
@@ -10942,12 +10922,13 @@ mod tests {
             .expect("shared peer pool");
         let budget_bytes = peer_cfg.budget_bytes().unwrap();
 
-        let (mut state_a, _) = open_step_state_and_dormant(
+        let (mut state_a, _) = open_step_state_and_dormant_with_plan(
             &ctx,
             &spec_a,
             [128, 128, 4, 256, 512, 1],
             1024,
             true,
+            None,
             None,
         )
         .unwrap();

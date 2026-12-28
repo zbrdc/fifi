@@ -1,6 +1,6 @@
 //! Unified serving launcher for `nemotron_h_moe` GGUF models.
 //!
-//! - On CUDA Linux (`native-cuda`), launches directly onto Fifi's shared [`start_pure_attn_card`]
+//! - On CUDA Linux (`native-cuda`), launches directly onto Fifi's shared [`start_loop_card`]
 //!   ([`LoopStep`] + [`CardDevice`] + pooled `PooledStepHost`/`SessionParkStore` on eligible
 //!   configs, or `serial_reuse_gguf_disk_with_lattice` on `FIFI_STEP_POOLED_SESSIONS=0` and on
 //!   configs rejected by `check_sessions()`), using `ResourceLedger`, `RecurrentKind::Mamba`, and
@@ -24,7 +24,7 @@ use crate::family::{
         layout::{PositionEncoding, RecurrentKind},
         loop_shape::LoopShape,
         loop_step::{
-            serve::{PureAttnCardDesc, start_pure_attn_card},
+            serve::{LoopCardDesc, start_loop_card},
             step::{MAX_SPLITS, Routing, StepSpec},
         },
         mamba, moe,
@@ -151,7 +151,7 @@ fn step_spec_from_nemotron_h_moe(
     })
 }
 
-/// Launches a `nemotron_h_moe` checkpoint on CUDA via [`start_pure_attn_card`].
+/// Launches a `nemotron_h_moe` checkpoint on CUDA via [`start_loop_card`].
 /// Uses shared [`LoopStep`], [`CardDevice`], `HostStoreDisk`, and `ResourceLedger`.
 /// Uses `PooledStepHost` for configs accepted by `check_sessions()`, and `serial_reuse` for
 /// rejected configs or `FIFI_STEP_POOLED_SESSIONS=0`.
@@ -173,7 +173,7 @@ pub(crate) fn start_cuda_engine(
     let header = crate::weights::shared_header(&file, limits.max_header_bytes)?;
     let spec = NemotronHMoeSpec::from_header_file(&header, &file)?;
     let init = step_spec_from_nemotron_h_moe(&spec, false)?;
-    let desc = PureAttnCardDesc {
+    let desc = LoopCardDesc {
         arch: ARCH,
         family: FAMILY,
         adapter: "step.nemotron_h_moe",
@@ -194,7 +194,7 @@ pub(crate) fn start_cuda_engine(
         dflash2: None,
     };
     let spec_for_load = spec.clone();
-    start_pure_attn_card(
+    start_loop_card(
         file,
         limits,
         ready_note,

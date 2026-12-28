@@ -4224,7 +4224,7 @@ mod cuda {
     /// Opens either a GPU-CoW-backed external-KV [`State`] + [`StepCowPool`] + [`StepCowPart`]
     /// (when `FIFI_HONEYCOMB_GPU_COW=1` and `cache_rows > 1`), an elastic VMM F16 [`State`]
     /// (when `FIFI_CUDA_VMM=1` and `!q8_kv` without dormant KV), or the standard contiguous/dormant
-    /// [`State`] via [`open_step_state_and_dormant`].
+    /// [`State`] via [`open_step_state_and_dormant_with_plan`].
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn open_step_state_cow_or_dormant(
         ctx: &CudaContext,

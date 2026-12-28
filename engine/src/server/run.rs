@@ -1240,7 +1240,7 @@ fn start_muse_glimmer(
             geometry.piece_rows.max(16),
             false,
         )?;
-        let desc = crate::family::step::loop_step::serve::PureAttnCardDesc {
+        let desc = crate::family::step::loop_step::serve::LoopCardDesc {
             arch: crate::family::muse_glimmer::ARCH,
             family: crate::family::muse_glimmer::FAMILY,
             adapter: "step.muse_glimmer",
@@ -1260,7 +1260,7 @@ fn start_muse_glimmer(
         };
         let spec_for_load = spec.clone();
         let spec_for_step = spec;
-        let (engine, context_limit) = crate::family::step::loop_step::serve::start_pure_attn_card(
+        let (engine, context_limit) = crate::family::step::loop_step::serve::start_loop_card(
             file,
             limits,
             ready_note,
@@ -1428,7 +1428,7 @@ fn start_flint(
                 geometry.piece_rows.max(16),
                 false,
             )?;
-            let desc = crate::family::step::loop_step::serve::PureAttnCardDesc {
+            let desc = crate::family::step::loop_step::serve::LoopCardDesc {
                 arch: crate::family::flint::recipe::ARCH,
                 family: crate::family::flint::FAMILY,
                 adapter: "step.flint",
@@ -1445,88 +1445,87 @@ fn start_flint(
             };
             let flint_for_load = flint.clone();
             let flint_for_step = flint;
-            let (engine, context_limit) =
-                crate::family::step::loop_step::serve::start_pure_attn_card(
-                    file,
-                    limits,
-                    ready_note,
-                    eos,
-                    sampler_vocab,
-                    text_identity,
-                    kv_cache,
-                    config.context_limit,
-                    prefix_reuse,
-                    geometry,
-                    desc,
-                    move |ctx, gguf, path, piece, slack, requested, keep_free| {
-                        let model_layers = flint_for_load.layers();
-                        let all_names = crate::family::step::trunk_recipe::tensors(&model_layers);
-                        let kv_per_cell =
-                            crate::family::step::loop_step::step::LoopStep::swa_kv_bytes_per_cell_for(
-                                &flint_for_load.is_swa,
-                                flint_for_load.heads_q,
-                                flint_for_load.heads_kv,
+            let (engine, context_limit) = crate::family::step::loop_step::serve::start_loop_card(
+                file,
+                limits,
+                ready_note,
+                eos,
+                sampler_vocab,
+                text_identity,
+                kv_cache,
+                config.context_limit,
+                prefix_reuse,
+                geometry,
+                desc,
+                move |ctx, gguf, path, piece, slack, requested, keep_free| {
+                    let model_layers = flint_for_load.layers();
+                    let all_names = crate::family::step::trunk_recipe::tensors(&model_layers);
+                    let kv_per_cell =
+                        crate::family::step::loop_step::step::LoopStep::swa_kv_bytes_per_cell_for(
+                            &flint_for_load.is_swa,
+                            flint_for_load.heads_q,
+                            flint_for_load.heads_kv,
+                            flint_for_load.head_dim,
+                        )?;
+                    if evict_cfg.enabled {
+                        let moe_dims = crate::family::step::moe::Dims {
+                            hidden: flint_for_load.hidden,
+                            inner: flint_for_load.expert_ff,
+                            experts: flint_for_load.experts,
+                            used: flint_for_load.experts_used,
+                            gated_shared: false,
+                        };
+                        let (loaded, store) =
+                            crate::family::step::expert_store::open_evict_store_without_routed(
+                                ctx,
+                                gguf,
+                                Some(path),
+                                &model_layers,
                                 flint_for_load.head_dim,
+                                moe_dims,
+                                piece,
+                                kv_per_cell,
+                                evict_cfg,
                             )?;
-                        if evict_cfg.enabled {
-                            let moe_dims = crate::family::step::moe::Dims {
-                                hidden: flint_for_load.hidden,
-                                inner: flint_for_load.expert_ff,
-                                experts: flint_for_load.experts,
-                                used: flint_for_load.experts_used,
-                                gated_shared: false,
-                            };
-                            let (loaded, store) =
-                                crate::family::step::expert_store::open_evict_store_without_routed(
-                                    ctx,
-                                    gguf,
-                                    Some(path),
-                                    &model_layers,
-                                    flint_for_load.head_dim,
-                                    moe_dims,
-                                    piece,
-                                    kv_per_cell,
-                                    evict_cfg,
-                                )?;
-                            Ok((loaded, Some(store)))
-                        } else {
-                            let dense = crate::family::step::recipe::dense_tensors(
+                        Ok((loaded, Some(store)))
+                    } else {
+                        let dense = crate::family::step::recipe::dense_tensors(
+                            &model_layers,
+                            Some("output.weight"),
+                        );
+                        let fuses = crate::family::step::recipe::gate_fuses(
+                            &model_layers,
+                            flint_for_load.head_dim,
+                        );
+                        let full_target_kv = requested.unwrap_or(flint_for_load.context);
+                        let target_kv = requested.unwrap_or_else(|| full_target_kv.min(32_768));
+                        let reserve_bytes =
+                            crate::family::flint::recipe::dormant_flint_startup_gpu_reserve_bytes(
+                                &flint_for_load,
+                                keep_free,
+                                slack,
+                                kv_per_cell,
+                                full_target_kv,
+                                target_kv,
+                                piece,
+                            )?;
+                        let (loaded, _plan) =
+                            crate::family::step::expert_store::load_planned_native_dense(
+                                "flint",
+                                ctx,
+                                gguf,
                                 &model_layers,
-                                Some("output.weight"),
-                            );
-                            let fuses = crate::family::step::recipe::gate_fuses(
-                                &model_layers,
-                                flint_for_load.head_dim,
-                            );
-                            let full_target_kv = requested.unwrap_or(flint_for_load.context);
-                            let target_kv = requested.unwrap_or_else(|| full_target_kv.min(32_768));
-                            let reserve_bytes =
-                                crate::family::flint::recipe::dormant_flint_startup_gpu_reserve_bytes(
-                                    &flint_for_load,
-                                    keep_free,
-                                    slack,
-                                    kv_per_cell,
-                                    full_target_kv,
-                                    target_kv,
-                                    piece,
-                                )?;
-                            let (loaded, _plan) =
-                                crate::family::step::expert_store::load_planned_native_dense(
-                                    "flint",
-                                    ctx,
-                                    gguf,
-                                    &model_layers,
-                                    &all_names,
-                                    &dense,
-                                    &fuses,
-                                    reserve_bytes,
-                                    &["FIFI_HOST_EXPERT_BYTES"],
-                                )?;
-                            Ok((loaded, None))
-                        }
-                    },
-                    move |slack, q8| flint_for_step.step_spec(slack, q8),
-                )?;
+                                &all_names,
+                                &dense,
+                                &fuses,
+                                reserve_bytes,
+                                &["FIFI_HOST_EXPERT_BYTES"],
+                            )?;
+                        Ok((loaded, None))
+                    }
+                },
+                move |slack, q8| flint_for_step.step_spec(slack, q8),
+            )?;
             let effective = shared_served_effective(
                 "cuda",
                 crate::capability::effective::Origin::Derived,

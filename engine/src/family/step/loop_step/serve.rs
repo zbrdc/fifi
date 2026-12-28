@@ -526,13 +526,8 @@ pub(crate) fn start_with_sessions(
     })
 }
 
-/// Starts a Flint GGUF engine on CUDA through the shared [`LoopStep`], [`CardStep`], and
-/// [`StepDiskTier`] execution contract, automatically overflowing trailing routed expert stacks
-/// to pinned host memory (or using `CompactedExpertStore` when `FIFI_MOE_EVICT=1`) when free
-/// VRAM cannot hold all experts plus target KV caches.
-/// Family-agnostic metadata for pure-attention CUDA card engines started through
-/// [`start_pure_attn_card`].
-pub(crate) struct PureAttnCardDesc {
+/// Mixer-agnostic metadata for CUDA card engines started through [`start_loop_card`].
+pub(crate) struct LoopCardDesc {
     pub(crate) arch: &'static str,
     pub(crate) family: &'static str,
     pub(crate) adapter: &'static str,
@@ -548,10 +543,10 @@ pub(crate) struct PureAttnCardDesc {
     pub(crate) dflash2: Option<crate::family::step::spec_host::Dflash2ServeOptions>,
 }
 
-/// Shared starter for pure-attention GGUF families on CUDA through [`LoopStep`] and
-/// [`CardDevice`]. Callers parse their own family spec and supply `load_weights` + `build_spec`.
+/// Starts a GGUF model on CUDA through [`LoopStep`] and [`CardDevice`].
+/// Callers parse their family specification and provide `load_weights` and `build_spec`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn start_pure_attn_card(
+pub(crate) fn start_loop_card(
     file: PathBuf,
     limits: GgufLimits,
     ready_note: ReadyNote,
@@ -562,7 +557,7 @@ pub(crate) fn start_pure_attn_card(
     context_limit: Option<u32>,
     prefix_reuse: bool,
     geometry: PrefillGeometry,
-    desc: PureAttnCardDesc,
+    desc: LoopCardDesc,
     load_weights: impl FnOnce(
         &Rc<CudaContext>,
         &Arc<GgufWeights>,
@@ -578,7 +573,6 @@ pub(crate) fn start_pure_attn_card(
     + 'static,
     build_spec: impl Fn(usize, bool) -> Result<super::step::StepSpec, EngError> + Send + 'static,
 ) -> Result<(Engine, u32), EngError> {
-    let header = crate::weights::shared_header(&file, limits.max_header_bytes)?;
     let trained = u32::try_from(desc.context).unwrap_or(u32::MAX);
     bounded_context("card", context_limit, trained)?;
     geometry.check_capacity(desc.hidden)?;
@@ -697,7 +691,7 @@ pub(crate) fn start_pure_attn_card(
                 kv_cache.as_ref(),
                 prefix_reuse,
                 &file,
-                &header,
+                gguf.header(),
                 &text_identity,
                 &desc.pos_enc,
                 numeric_path,
@@ -724,7 +718,7 @@ pub(crate) fn start_pure_attn_card(
             kv_cache.as_ref(),
             prefix_reuse,
             &file,
-            &header,
+            gguf.header(),
             &text_identity,
             &desc.pos_enc,
             numeric_path,
