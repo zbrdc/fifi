@@ -1300,6 +1300,304 @@ fn select_eviction_victim(
     best.map(|(_, _, b)| b)
 }
 
+struct BoundedHotInit<'a> {
+    ctx: &'a CudaContext,
+    config: &'a DormantExecConfig,
+    sparse: Option<&'a SparseExec>,
+    stages: &'a [DormantRecallStage],
+    layers: usize,
+    heads_q: usize,
+    heads_kv: usize,
+    head_dim: usize,
+    capacity: usize,
+}
+
+struct BoundedHotPoolSpec {
+    hot_pool_blocks: usize,
+    hot_pool_rows: usize,
+    page_cells: usize,
+    wave_q_batch: usize,
+}
+
+struct PrefillScoreSpec<'a> {
+    dims: Dims,
+    plane_idx: usize,
+    q_sub: DeviceRange<'a>,
+    q_row_bytes: usize,
+    batch_len: usize,
+    tail_blk: usize,
+    past_end: usize,
+    score_scale: f32,
+    n_samples: usize,
+    need_span_bytes: usize,
+    status_word: DeviceRange<'a>,
+    basis_range: DeviceRange<'a>,
+    cold_candidates: &'a [usize],
+}
+
+struct CompactTailRecallParams<'a> {
+    chain: &'a RollingPrefixChain,
+    telemetry: &'a RefCell<DormantTelemetry>,
+    bt: usize,
+    full_blocks: usize,
+    kept_rows: usize,
+    slot: usize,
+    chunk_id: ChunkId,
+}
+
+fn attach_peer_pool_tiers(
+    ctx: &CudaContext,
+    layers: usize,
+    layout: BlockPlaneLayout,
+    config: &DormantExecConfig,
+    peer_pool: Option<Rc<SharedPeerPool>>,
+    stages: &mut [DormantRecallStage],
+) -> Result<Option<Rc<SharedPeerPool>>, EngError> {
+    let session_peer_cap = config.peer.map(|p| p.budget_bytes()).transpose()?;
+    if let Some(pool) = peer_pool {
+        let layouts = vec![layout; layers];
+        let tiers = if ctx.device() == pool.peer_ctx().device() {
+            #[cfg(test)]
+            {
+                pool.allocate_shared_tiers_loopback(ctx, &layouts, session_peer_cap)?
+            }
+            #[cfg(not(test))]
+            {
+                pool.allocate_shared_tiers(ctx, &layouts, session_peer_cap)?
+            }
+        } else {
+            pool.allocate_shared_tiers(ctx, &layouts, session_peer_cap)?
+        };
+        for (stage, tier) in stages.iter_mut().zip(tiers) {
+            stage.attach_peer_tier(Rc::clone(pool.peer_ctx()), tier)?;
+        }
+        Ok(Some(pool))
+    } else if let Some(peer_cfg) = config.peer {
+        let layouts = vec![layout; layers];
+        let pool = SharedPeerPool::get_or_open(ctx.device(), &peer_cfg)?;
+        let tiers = pool.allocate_shared_tiers(ctx, &layouts, session_peer_cap)?;
+        for (stage, tier) in stages.iter_mut().zip(tiers) {
+            stage.attach_peer_tier(Rc::clone(pool.peer_ctx()), tier)?;
+        }
+        Ok(Some(pool))
+    } else {
+        Ok(None)
+    }
+}
+
+fn build_bounded_hot_exec(
+    init: BoundedHotInit<'_>,
+    pool: BoundedHotPoolSpec,
+) -> Result<(BoundedHotExec, Vec<CompactSlot>), EngError> {
+    let BoundedHotInit {
+        ctx,
+        config,
+        sparse,
+        stages,
+        layers,
+        heads_q,
+        heads_kv,
+        head_dim,
+        capacity,
+    } = init;
+    let BoundedHotPoolSpec {
+        hot_pool_blocks,
+        hot_pool_rows,
+        page_cells,
+        wave_q_batch,
+    } = pool;
+    let stage_plane_bytes = plane_bytes(page_cells, heads_kv, head_dim, true);
+    let stage_k = [
+        ctx.allocate(stage_plane_bytes)?,
+        ctx.allocate(stage_plane_bytes)?,
+    ];
+    let stage_v = [
+        ctx.allocate(stage_plane_bytes)?,
+        ctx.allocate(stage_plane_bytes)?,
+    ];
+    let stage_scales_offset = plane_scales_offset(page_cells, heads_kv, head_dim);
+    let stage_copy_stream = ctx.stream()?;
+    let stage_copy_done = [ctx.event()?, ctx.event()?];
+    let stage_append_done = ctx.event()?;
+    let stage_compute_done = [ctx.event()?, ctx.event()?];
+    let cold_slot_bytes = page_cells
+        .checked_mul(stages[0].layout().token_bytes())
+        .ok_or_else(|| bad_request("cold ping-pong byte size overflow"))?
+        .max(1);
+    let cold_ping_pong = PinnedPingPong::new(ctx, cold_slot_bytes)?;
+    if config.sparse_prefill {
+        eprintln!(
+            "dormant_exec: FIFI_KV_DORMANT_SPARSE_PREFILL=1 active (prefill_cold_blocks={}, samples={PREFILL_SPARSE_SAMPLES})",
+            config.prefill_cold_blocks,
+        );
+    }
+    if config.block_sketch
+        && let Some(sp) = sparse
+    {
+        let sub_bt = sp.sketch_block_tokens();
+        let ratio = (sub_bt as f64) / 2.0;
+        if config.block_only {
+            eprintln!(
+                "dormant_exec: FIFI_KV_DORMANT_BLOCK_ONLY=1 active (bounds_bytes={}, block_scores_bytes={}, sketch_bytes={}, scores_bytes={}, sub_block_tokens={sub_bt}, compression={ratio:.1}x)",
+                sp.block_bounds_bytes(),
+                sp.block_scores_bytes(),
+                sp.sketch_bytes(),
+                sp.scores_bytes(),
+            );
+        } else {
+            eprintln!(
+                "dormant_exec: FIFI_KV_DORMANT_BLOCK_SKETCH=1 active (bounds_bytes={}, block_scores_bytes={}, sub_block_tokens={sub_bt}, compression={ratio:.1}x; decode per-token sketch retained)",
+                sp.block_bounds_bytes(),
+                sp.block_scores_bytes(),
+            );
+        }
+    }
+    let host_attn = if config.host_attn {
+        let state = HostColdAttnState::new(ctx, heads_q, heads_kv, head_dim)?;
+        eprintln!(
+            "dormant_exec: FIFI_KV_DORMANT_HOST_ATTN=1 active (threads={}, heads_q={heads_q}, heads_kv={heads_kv}, head_dim={head_dim})",
+            state.engine.threads(),
+        );
+        Some(RefCell::new(state))
+    } else {
+        None
+    };
+    let paged_shape = AttnQ8Shape {
+        m: 1,
+        n_head: heads_q,
+        n_kv_head: heads_kv,
+        head_dim,
+        cells: capacity,
+        ld: 0,
+    };
+    let mut paged_scratches = Vec::with_capacity(wave_q_batch);
+    for _ in 0..wave_q_batch {
+        paged_scratches.push(ctx.paged_q8_scratch(paged_shape, page_cells)?);
+    }
+    let phys_pos_buf = ctx.allocate(4)?;
+    let full_blocks = capacity.div_ceil(config.block_tokens);
+    let compact_slots = (0..layers)
+        .map(|_| {
+            CompactSlot::new(
+                full_blocks,
+                hot_pool_blocks,
+                config.block_tokens,
+                heads_kv,
+                head_dim,
+            )
+        })
+        .collect();
+    Ok((
+        BoundedHotExec {
+            hot_pool_blocks,
+            hot_pool_rows,
+            page_cells,
+            stage_k,
+            stage_v,
+            stage_scales_offset,
+            stage_copy_stream,
+            stage_copy_done,
+            stage_append_done,
+            stage_compute_done,
+            stage_in_use: Cell::new([false, false]),
+            cold_ping_pong: RefCell::new(cold_ping_pong),
+            host_attn,
+            paged_scratches: RefCell::new(paged_scratches),
+            phys_pos_buf,
+        },
+        compact_slots,
+    ))
+}
+
+fn recall_compact_partial_tail(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    stage: &mut DormantRecallStage,
+    cs: &mut CompactSlot,
+    planes: &[(&DeviceBuffer, usize); 4],
+    params: CompactTailRecallParams<'_>,
+) -> Result<(), EngError> {
+    let chain = params.chain;
+    let full_blocks = params.full_blocks;
+    if cs.free_phys.is_empty() {
+        let victim = cs
+            .phys_to_logical
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&b| b != full_blocks)
+            .min_by(|&a, &b| {
+                let ua = stage.tracker().utility(a).unwrap_or(0.0);
+                let ub = stage.tracker().utility(b).unwrap_or(0.0);
+                ua.total_cmp(&ub).then_with(|| a.cmp(&b))
+            })
+            .ok_or_else(|| {
+                bad_request(format!(
+                    "compact pool exhausted recalling partial tail block {full_blocks}"
+                ))
+            })?;
+        let victim_phys = cs.phys_of(victim).expect("victim was mapped");
+        let (v_cid, v_ver) = chain
+            .id_and_version(victim, params.slot)
+            .ok_or_else(|| bad_request(format!("missing causal chain entry for block {victim}")))?;
+        let v_tokens = chain
+            .valid_tokens(victim)
+            .unwrap_or(params.bt)
+            .min(params.bt);
+        if stage.admissible_demotion_limit(&[(victim, v_cid, v_ver, v_tokens)]) == 0 {
+            return Err(EngError::MemoryPlan(format!(
+                "dormant_exec: cold tier capacity exhausted evicting block {victim} during put_back"
+            )));
+        }
+        stage.demote_block_at_versioned(
+            ctx,
+            stream,
+            planes,
+            cs.hot_cells,
+            victim,
+            victim_phys,
+            v_tokens,
+            v_cid,
+            v_ver,
+            false,
+        )?;
+        let _ = cs.free_logical(victim);
+        stage.tracker_mut().mark_capped(victim, v_cid);
+        params.telemetry.borrow_mut().blocks_demoted += 1;
+    }
+    let phys = cs.alloc_phys(full_blocks).ok_or_else(|| {
+        bad_request(format!(
+            "compact pool exhausted recalling partial tail block {full_blocks}"
+        ))
+    })?;
+    let plan = crate::sched::dormant_recall::RecallPlan {
+        promotions: vec![(full_blocks, params.chunk_id)],
+        demotions: Vec::new(),
+        stall_for_recall: true,
+        dormant_mass_share: 1.0,
+        hot_blocks: stage.tracker().hot_blocks() + 1,
+        capped_blocks: stage.tracker().capped_blocks() - 1,
+    };
+    if let Err(err) = stage.execute_plan_at_versioned(
+        ctx,
+        stream,
+        planes,
+        cs.hot_cells,
+        params.kept_rows,
+        &plan,
+        |b| b,
+        |_| phys,
+        |b| chain.block(b).map_or(1, |e| e.version),
+        false,
+        true,
+    ) {
+        let _ = cs.free_logical(full_blocks);
+        return Err(err);
+    }
+    stage.tracker_mut().mark_hot(full_blocks);
+    Ok(())
+}
+
 impl StepDormantExecutor {
     /// Device bytes per cached position added by [`SparseExec`] (`sketch` + `scores`).
     pub(crate) fn per_position_bytes(layers: usize, n_kv_head: usize, rank: usize) -> u64 {
@@ -1508,36 +1806,8 @@ impl StepDormantExecutor {
                 });
             }
         }
-        let session_peer_cap = config.peer.map(|p| p.budget_bytes()).transpose()?;
-        let active_peer_pool = if let Some(pool) = peer_pool {
-            let layouts = vec![layout; layers];
-            let tiers = if ctx.device() == pool.peer_ctx().device() {
-                #[cfg(test)]
-                {
-                    pool.allocate_shared_tiers_loopback(ctx, &layouts, session_peer_cap)?
-                }
-                #[cfg(not(test))]
-                {
-                    pool.allocate_shared_tiers(ctx, &layouts, session_peer_cap)?
-                }
-            } else {
-                pool.allocate_shared_tiers(ctx, &layouts, session_peer_cap)?
-            };
-            for (stage, tier) in stages.iter_mut().zip(tiers) {
-                stage.attach_peer_tier(Rc::clone(pool.peer_ctx()), tier)?;
-            }
-            Some(pool)
-        } else if let Some(peer_cfg) = config.peer {
-            let layouts = vec![layout; layers];
-            let pool = SharedPeerPool::get_or_open(ctx.device(), &peer_cfg)?;
-            let tiers = pool.allocate_shared_tiers(ctx, &layouts, session_peer_cap)?;
-            for (stage, tier) in stages.iter_mut().zip(tiers) {
-                stage.attach_peer_tier(Rc::clone(pool.peer_ctx()), tier)?;
-            }
-            Some(pool)
-        } else {
-            None
-        };
+        let active_peer_pool =
+            attach_peer_pool_tiers(ctx, layers, layout, &config, peer_pool, &mut stages)?;
 
         let (bounded, initial_compact) = match physical_plan.map(|p| p.backing) {
             Some(DormantGpuBackingMode::BoundedHotPool {
@@ -1546,107 +1816,26 @@ impl StepDormantExecutor {
                 page_cells,
                 wave_q_batch,
             }) => {
-                let stage_plane_bytes = plane_bytes(page_cells, heads_kv, head_dim, true);
-                let stage_k = [
-                    ctx.allocate(stage_plane_bytes)?,
-                    ctx.allocate(stage_plane_bytes)?,
-                ];
-                let stage_v = [
-                    ctx.allocate(stage_plane_bytes)?,
-                    ctx.allocate(stage_plane_bytes)?,
-                ];
-                let stage_scales_offset = plane_scales_offset(page_cells, heads_kv, head_dim);
-                let stage_copy_stream = ctx.stream()?;
-                let stage_copy_done = [ctx.event()?, ctx.event()?];
-                let stage_append_done = ctx.event()?;
-                let stage_compute_done = [ctx.event()?, ctx.event()?];
-                let cold_slot_bytes = page_cells
-                    .checked_mul(stages[0].layout().token_bytes())
-                    .ok_or_else(|| bad_request("cold ping-pong byte size overflow"))?
-                    .max(1);
-                let cold_ping_pong = PinnedPingPong::new(ctx, cold_slot_bytes)?;
-                if config.sparse_prefill {
-                    eprintln!(
-                        "dormant_exec: FIFI_KV_DORMANT_SPARSE_PREFILL=1 active (prefill_cold_blocks={}, samples={PREFILL_SPARSE_SAMPLES})",
-                        config.prefill_cold_blocks,
-                    );
-                }
-                if config.block_sketch
-                    && let Some(sp) = &sparse
-                {
-                    let sub_bt = sp.sketch_block_tokens();
-                    let ratio = (sub_bt as f64) / 2.0;
-                    if config.block_only {
-                        eprintln!(
-                            "dormant_exec: FIFI_KV_DORMANT_BLOCK_ONLY=1 active (bounds_bytes={}, block_scores_bytes={}, sketch_bytes={}, scores_bytes={}, sub_block_tokens={sub_bt}, compression={ratio:.1}x)",
-                            sp.block_bounds_bytes(),
-                            sp.block_scores_bytes(),
-                            sp.sketch_bytes(),
-                            sp.scores_bytes(),
-                        );
-                    } else {
-                        eprintln!(
-                            "dormant_exec: FIFI_KV_DORMANT_BLOCK_SKETCH=1 active (bounds_bytes={}, block_scores_bytes={}, sub_block_tokens={sub_bt}, compression={ratio:.1}x; decode per-token sketch retained)",
-                            sp.block_bounds_bytes(),
-                            sp.block_scores_bytes(),
-                        );
-                    }
-                }
-                let host_attn = if config.host_attn {
-                    let state = HostColdAttnState::new(ctx, heads_q, heads_kv, head_dim)?;
-                    eprintln!(
-                        "dormant_exec: FIFI_KV_DORMANT_HOST_ATTN=1 active (threads={}, heads_q={heads_q}, heads_kv={heads_kv}, head_dim={head_dim})",
-                        state.engine.threads(),
-                    );
-                    Some(RefCell::new(state))
-                } else {
-                    None
-                };
-                let paged_shape = AttnQ8Shape {
-                    m: 1,
-                    n_head: heads_q,
-                    n_kv_head: heads_kv,
-                    head_dim,
-                    cells: capacity,
-                    ld: 0,
-                };
-                let mut paged_scratches = Vec::with_capacity(wave_q_batch);
-                for _ in 0..wave_q_batch {
-                    paged_scratches.push(ctx.paged_q8_scratch(paged_shape, page_cells)?);
-                }
-                let phys_pos_buf = ctx.allocate(4)?;
-                let full_blocks = capacity.div_ceil(config.block_tokens);
-                let compact_slots = (0..layers)
-                    .map(|_| {
-                        CompactSlot::new(
-                            full_blocks,
-                            hot_pool_blocks,
-                            config.block_tokens,
-                            heads_kv,
-                            head_dim,
-                        )
-                    })
-                    .collect();
-                (
-                    Some(BoundedHotExec {
+                let (bounded, compact_slots) = build_bounded_hot_exec(
+                    BoundedHotInit {
+                        ctx,
+                        config: &config,
+                        sparse: sparse.as_ref(),
+                        stages: &stages,
+                        layers,
+                        heads_q,
+                        heads_kv,
+                        head_dim,
+                        capacity,
+                    },
+                    BoundedHotPoolSpec {
                         hot_pool_blocks,
                         hot_pool_rows,
                         page_cells,
-                        stage_k,
-                        stage_v,
-                        stage_scales_offset,
-                        stage_copy_stream,
-                        stage_copy_done,
-                        stage_append_done,
-                        stage_compute_done,
-                        stage_in_use: Cell::new([false, false]),
-                        cold_ping_pong: RefCell::new(cold_ping_pong),
-                        host_attn,
-                        paged_scratches: RefCell::new(paged_scratches),
-                        phys_pos_buf,
-                    }),
-                    Some(compact_slots),
-                )
+                        wave_q_batch,
+                    },
+                )?;
+                (Some(bounded), Some(compact_slots))
             }
             _ => (None, None),
         };
@@ -4046,33 +4235,11 @@ impl StepDormantExecutor {
         cs.has_linear_prefix(num_blocks)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn sparse_prefill_select_past(
+    fn partition_prefill_past_blocks(
         &self,
-        io: &StepIo<'_, Cuda>,
-        dims: Dims,
-        bounded: &BoundedHotExec,
         source: WaveStagingSource<'_>,
-        q_sub: DeviceRange<'_>,
-        q_row_bytes: usize,
-        batch_p0: usize,
-        batch_len: usize,
-    ) -> Result<Option<Vec<usize>>, EngError> {
-        if !self.config.sparse_prefill {
-            return Ok(None);
-        }
-        let bt = self.config.block_tokens;
-        let tail_blk = batch_p0 / bt;
-        if tail_blk == 0 {
-            return Ok(None);
-        }
-        let sparse = self.sparse.as_ref().ok_or_else(|| {
-            bad_request("FIFI_KV_DORMANT_SPARSE_PREFILL=1 requires sparse executor state")
-        })?;
-        let plane_idx = sparse
-            .plane_of(source.stage_slot())
-            .ok_or_else(|| bad_request("sparse prefill attention slot out of range"))?;
-
+        tail_blk: usize,
+    ) -> Result<(Vec<usize>, Vec<usize>), EngError> {
         let mut selected = Vec::new();
         let mut cold_candidates = Vec::new();
         let recent_lo = tail_blk.saturating_sub(self.config.recent_blocks);
@@ -4105,11 +4272,198 @@ impl StepDormantExecutor {
                 }
             }
         }
+        Ok((selected, cold_candidates))
+    }
+
+    fn score_prefill_block_sketch(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        sparse: &SparseExec,
+        spec: &PrefillScoreSpec<'_>,
+        raw: &mut [u8],
+        max_mass: &mut [f64],
+    ) -> Result<bool, EngError> {
+        if !sparse.bounds_covers(spec.plane_idx, spec.tail_blk) {
+            return Ok(false);
+        }
+        let (hq, hkv, hd) = (spec.dims.heads, spec.dims.kv_heads, spec.dims.head_dim);
+        let stride_sub_blocks = sparse.sketch_blocks();
+        let sub_bt = sparse.sketch_block_tokens();
+        let sub_per_blk = sparse.sketch_sub_blocks_per_block();
+        let past_sub_blocks = spec.past_end.div_ceil(sub_bt).min(stride_sub_blocks);
+        let (q_range, q_stride_floats, q_total_rows) = if spec.n_samples == 1 {
+            (
+                spec.q_sub
+                    .slice((spec.batch_len - 1) * spec.q_row_bytes, spec.q_row_bytes)?,
+                0,
+                0,
+            )
+        } else {
+            (spec.q_sub, hq * hd, spec.batch_len)
+        };
+        let status = sparse.score_blocks_and_read(
+            io.ctx,
+            io.stream,
+            BlockSketchScoreShape {
+                n_samples: spec.n_samples,
+                q_stride_floats,
+                n_q_head: hq,
+                n_kv_head: hkv,
+                head_dim: hd,
+                rank: self.config.rank,
+                blocks: stride_sub_blocks,
+                past_blocks: past_sub_blocks,
+                scale: spec.score_scale,
+                q_total_rows,
+            },
+            q_range,
+            sparse.block_bounds_plane(spec.plane_idx)?,
+            spec.need_span_bytes,
+            raw,
+        )?;
+        if status != 0 {
+            return Err(bad_request(format!(
+                "sparse prefill scoring raised status mask {status:#x}"
+            )));
+        }
+        for &b in spec.cold_candidates {
+            max_mass[b] = pool_block_sketch_max(
+                raw,
+                hkv,
+                stride_sub_blocks,
+                sub_per_blk,
+                past_sub_blocks,
+                b,
+                "sparse block sketch",
+            )?;
+        }
+        Ok(true)
+    }
+
+    fn score_prefill_token_sketch(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        bounded: &BoundedHotExec,
+        sparse: &SparseExec,
+        spec: &PrefillScoreSpec<'_>,
+        raw: &mut [u8],
+        max_mass: &mut [f64],
+    ) -> Result<(), EngError> {
+        let (hq, hkv, hd) = (spec.dims.heads, spec.dims.kv_heads, spec.dims.head_dim);
+        let bt = self.config.block_tokens;
+        let stride_blocks = sparse.blocks();
+        let past_pos = (spec.past_end - 1) as i32;
+        bounded
+            .phys_pos_buf
+            .write_at_enqueue(io.stream, 0, &past_pos.to_le_bytes())?;
+        let pos_word = bounded.phys_pos_buf.range(0, 4)?;
+        let scores_range = sparse.scores_range()?;
+        let sketch_range = sparse.sketch_plane(spec.plane_idx)?;
+        let block_sums_range = sparse.block_sums_range()?;
+        for s in 0..spec.n_samples {
+            let row_s = if spec.n_samples == 1 {
+                spec.batch_len - 1
+            } else {
+                (s * (spec.batch_len - 1)) / (spec.n_samples - 1)
+            };
+            let q_row = spec
+                .q_sub
+                .slice(row_s * spec.q_row_bytes, spec.q_row_bytes)?;
+            io.ctx.sparse_score(
+                io.stream,
+                SparseScoreShape {
+                    n_q_head: hq,
+                    n_kv_head: hkv,
+                    head_dim: hd,
+                    rank: self.config.rank,
+                    cells: self.full_cache_rows,
+                    sink: 0,
+                    recent: 0,
+                    scale: spec.score_scale,
+                },
+                SparseScoreData {
+                    q: q_row,
+                    basis: spec.basis_range,
+                    sketch: sketch_range,
+                    scores: scores_range,
+                },
+                pos_word,
+                spec.status_word,
+            )?;
+            io.ctx.sparse_block_mass(
+                io.stream,
+                SparseBlockMassShape {
+                    n_kv_head: hkv,
+                    cells: self.full_cache_rows,
+                    block_tokens: bt,
+                    sink: 0,
+                    recent: 0,
+                },
+                SparseBlockMassData {
+                    scores: scores_range,
+                    block_sums: block_sums_range,
+                },
+                pos_word,
+                spec.status_word,
+            )?;
+            sparse
+                .block_sums_buffer()?
+                .read_at(io.stream, 0, &mut raw[..spec.need_span_bytes])?;
+            for &b in spec.cold_candidates {
+                let mut sum = 0.0_f64;
+                for kvh in 0..hkv {
+                    let off = (kvh * stride_blocks + b) * 4;
+                    let v =
+                        f32::from_le_bytes(raw[off..off + 4].try_into().expect("4-byte f32 slice"));
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(bad_request(format!(
+                            "sparse prefill received invalid block mass {v} at head={kvh} block={b}"
+                        )));
+                    }
+                    sum += f64::from(v);
+                }
+                if sum > max_mass[b] {
+                    max_mass[b] = sum;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_prefill_select_past(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        bounded: &BoundedHotExec,
+        source: WaveStagingSource<'_>,
+        q_sub: DeviceRange<'_>,
+        q_row_bytes: usize,
+        batch_p0: usize,
+        batch_len: usize,
+    ) -> Result<Option<Vec<usize>>, EngError> {
+        if !self.config.sparse_prefill {
+            return Ok(None);
+        }
+        let bt = self.config.block_tokens;
+        let tail_blk = batch_p0 / bt;
+        if tail_blk == 0 {
+            return Ok(None);
+        }
+        let sparse = self.sparse.as_ref().ok_or_else(|| {
+            bad_request("FIFI_KV_DORMANT_SPARSE_PREFILL=1 requires sparse executor state")
+        })?;
+        let plane_idx = sparse
+            .plane_of(source.stage_slot())
+            .ok_or_else(|| bad_request("sparse prefill attention slot out of range"))?;
+
+        let (mut selected, mut cold_candidates) =
+            self.partition_prefill_past_blocks(source, tail_blk)?;
         if cold_candidates.len() <= self.config.prefill_cold_blocks {
             return Ok(None);
         }
 
-        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let (hkv, hd) = (dims.kv_heads, dims.head_dim);
         let past_end = tail_blk * bt;
         if !sparse.sketch_covers(past_end) {
             return Ok(None);
@@ -4121,7 +4475,6 @@ impl StepDormantExecutor {
         let stride_blocks = sparse.blocks();
         let stride_sub_blocks = sparse.sketch_blocks();
         let sub_bt = sparse.sketch_block_tokens();
-        let sub_per_blk = sparse.sketch_sub_blocks_per_block();
         let past_sub_blocks = past_end.div_ceil(sub_bt).min(stride_sub_blocks);
         let need_span_bytes = if self.config.block_sketch {
             ((hkv - 1) * stride_sub_blocks + past_sub_blocks) * 4
@@ -4130,156 +4483,55 @@ impl StepDormantExecutor {
         };
         let n_samples = PREFILL_SPARSE_SAMPLES.min(batch_len).max(1);
         let mut max_mass = vec![0.0_f64; tail_blk];
-        let mut pre_checked_status: Option<u32> = None;
+        let mut already_checked_status = false;
 
         {
             let mut raw = self.host_scores_raw.borrow_mut();
             if raw.len() < need_span_bytes {
                 raw.resize(need_span_bytes, 0);
             }
+            let spec = PrefillScoreSpec {
+                dims,
+                plane_idx,
+                q_sub,
+                q_row_bytes,
+                batch_len,
+                tail_blk,
+                past_end,
+                score_scale,
+                n_samples,
+                need_span_bytes,
+                status_word,
+                basis_range,
+                cold_candidates: &cold_candidates,
+            };
             if self.config.block_sketch {
-                if !sparse.bounds_covers(plane_idx, tail_blk) {
+                if !self.score_prefill_block_sketch(io, sparse, &spec, &mut raw, &mut max_mass)? {
                     return Ok(None);
                 }
-                let (q_range, q_stride_floats, q_total_rows) = if n_samples == 1 {
-                    (
-                        q_sub.slice((batch_len - 1) * q_row_bytes, q_row_bytes)?,
-                        0,
-                        0,
-                    )
-                } else {
-                    (q_sub, hq * hd, batch_len)
-                };
-                let status = sparse.score_blocks_and_read(
-                    io.ctx,
-                    io.stream,
-                    BlockSketchScoreShape {
-                        n_samples,
-                        q_stride_floats,
-                        n_q_head: hq,
-                        n_kv_head: hkv,
-                        head_dim: hd,
-                        rank: self.config.rank,
-                        blocks: stride_sub_blocks,
-                        past_blocks: past_sub_blocks,
-                        scale: score_scale,
-                        q_total_rows,
-                    },
-                    q_range,
-                    sparse.block_bounds_plane(plane_idx)?,
-                    need_span_bytes,
-                    &mut raw,
-                )?;
-                if status != 0 {
-                    return Err(bad_request(format!(
-                        "sparse prefill scoring raised status mask {status:#x}"
-                    )));
-                }
-                pre_checked_status = Some(status);
-                for &b in &cold_candidates {
-                    max_mass[b] = pool_block_sketch_max(
-                        &raw,
-                        hkv,
-                        stride_sub_blocks,
-                        sub_per_blk,
-                        past_sub_blocks,
-                        b,
-                        "sparse block sketch",
-                    )?;
-                }
+                already_checked_status = true;
             } else {
-                let past_pos = (past_end - 1) as i32;
-                bounded
-                    .phys_pos_buf
-                    .write_at_enqueue(io.stream, 0, &past_pos.to_le_bytes())?;
-                let pos_word = bounded.phys_pos_buf.range(0, 4)?;
-                let scores_range = sparse.scores_range()?;
-                let sketch_range = sparse.sketch_plane(plane_idx)?;
-                let block_sums_range = sparse.block_sums_range()?;
-                for s in 0..n_samples {
-                    let row_s = if n_samples == 1 {
-                        batch_len - 1
-                    } else {
-                        (s * (batch_len - 1)) / (n_samples - 1)
-                    };
-                    let q_row = q_sub.slice(row_s * q_row_bytes, q_row_bytes)?;
-                    io.ctx.sparse_score(
-                        io.stream,
-                        SparseScoreShape {
-                            n_q_head: hq,
-                            n_kv_head: hkv,
-                            head_dim: hd,
-                            rank: self.config.rank,
-                            cells: self.full_cache_rows,
-                            sink: 0,
-                            recent: 0,
-                            scale: score_scale,
-                        },
-                        SparseScoreData {
-                            q: q_row,
-                            basis: basis_range,
-                            sketch: sketch_range,
-                            scores: scores_range,
-                        },
-                        pos_word,
-                        status_word,
-                    )?;
-                    io.ctx.sparse_block_mass(
-                        io.stream,
-                        SparseBlockMassShape {
-                            n_kv_head: hkv,
-                            cells: self.full_cache_rows,
-                            block_tokens: bt,
-                            sink: 0,
-                            recent: 0,
-                        },
-                        SparseBlockMassData {
-                            scores: scores_range,
-                            block_sums: block_sums_range,
-                        },
-                        pos_word,
-                        status_word,
-                    )?;
-                    sparse.block_sums_buffer()?.read_at(
-                        io.stream,
-                        0,
-                        &mut raw[..need_span_bytes],
-                    )?;
-                    for &b in &cold_candidates {
-                        let mut sum = 0.0_f64;
-                        for kvh in 0..hkv {
-                            let off = (kvh * stride_blocks + b) * 4;
-                            let v = f32::from_le_bytes(
-                                raw[off..off + 4].try_into().expect("4-byte f32 slice"),
-                            );
-                            if !v.is_finite() || v < 0.0 {
-                                return Err(bad_request(format!(
-                                    "sparse prefill received invalid block mass {v} at head={kvh} block={b}"
-                                )));
-                            }
-                            sum += f64::from(v);
-                        }
-                        if sum > max_mass[b] {
-                            max_mass[b] = sum;
-                        }
-                    }
-                }
+                self.score_prefill_token_sketch(
+                    io,
+                    bounded,
+                    sparse,
+                    &spec,
+                    &mut raw,
+                    &mut max_mass,
+                )?;
             }
         }
-        let status = match pre_checked_status {
-            Some(s) => s,
-            None => {
-                let mut status_bytes = [0u8; 4];
-                sparse
-                    .status_buffer()
-                    .read_at(io.stream, 0, &mut status_bytes)?;
-                u32::from_le_bytes(status_bytes)
+        if !already_checked_status {
+            let mut status_bytes = [0u8; 4];
+            sparse
+                .status_buffer()
+                .read_at(io.stream, 0, &mut status_bytes)?;
+            let status = u32::from_le_bytes(status_bytes);
+            if status != 0 {
+                return Err(bad_request(format!(
+                    "sparse prefill scoring raised status mask {status:#x}"
+                )));
             }
-        };
-        if status != 0 {
-            return Err(bad_request(format!(
-                "sparse prefill scoring raised status mask {status:#x}"
-            )));
         }
 
         cold_candidates
@@ -7225,6 +7477,115 @@ impl StepDormantExecutor {
         Ok(())
     }
 
+    fn put_back_compact(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &mut State,
+        kept_rows: usize,
+    ) -> Result<bool, EngError> {
+        let bt = self.config.block_tokens;
+        let full_blocks = kept_rows / bt;
+        let has_partial_tail = !kept_rows.is_multiple_of(bt);
+        let keep_blocks = kept_rows.div_ceil(bt);
+        let mut compact_guard = self.compact.borrow_mut();
+        let Some(compact_vec) = compact_guard.as_mut() else {
+            return Ok(false);
+        };
+        let mut stages = self.stages.borrow_mut();
+        for (slot, (cs, stage)) in compact_vec.iter_mut().zip(stages.iter_mut()).enumerate() {
+            stage.drain_pending()?;
+            for b in keep_blocks..cs.logical_to_phys.len() {
+                let _ = cs.free_logical(b);
+            }
+            if has_partial_tail
+                && let Some(BlockResidency::CappedStub { chunk_id }) =
+                    stage.tracker().residency(full_blocks)
+            {
+                let cache = state.cache(slot)?;
+                let planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
+                let chain = self.prefix_chain.borrow();
+                recall_compact_partial_tail(
+                    ctx,
+                    stream,
+                    stage,
+                    cs,
+                    &planes,
+                    CompactTailRecallParams {
+                        chain: &chain,
+                        telemetry: &self.telemetry,
+                        bt,
+                        full_blocks,
+                        kept_rows,
+                        slot,
+                        chunk_id,
+                    },
+                )?;
+            }
+            stage.rewind_to(kept_rows, false);
+            if has_partial_tail {
+                stage.tracker_mut().mark_hot(full_blocks);
+            }
+        }
+        Ok(true)
+    }
+
+    fn recall_uncompacted_partial_tail(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &mut State,
+        kept_rows: usize,
+        full_blocks: usize,
+    ) -> Result<(), EngError> {
+        let n_slots = self.stages.borrow().len();
+        for slot in 0..n_slots {
+            let is_tail_capped = {
+                let stages = self.stages.borrow();
+                matches!(
+                    stages[slot].tracker().residency(full_blocks),
+                    Some(BlockResidency::CappedStub { .. })
+                )
+            };
+            if !is_tail_capped {
+                continue;
+            }
+            let cache = state.cache(slot)?;
+            let mut stages = self.stages.borrow_mut();
+            let stage = &mut stages[slot];
+            if let Some(BlockResidency::CappedStub { chunk_id }) =
+                stage.tracker().residency(full_blocks)
+            {
+                let scales_offset = plane_scales_offset(cache.rows, self.heads_kv, self.head_dim);
+                let planes = kv_planes_with_bases(cache.k, cache.v, scales_offset);
+                let chain = self.prefix_chain.borrow();
+                let plan = crate::sched::dormant_recall::RecallPlan {
+                    promotions: vec![(full_blocks, chunk_id)],
+                    demotions: Vec::new(),
+                    stall_for_recall: true,
+                    dormant_mass_share: 1.0,
+                    hot_blocks: stage.tracker().hot_blocks() + 1,
+                    capped_blocks: stage.tracker().capped_blocks() - 1,
+                };
+                stage.execute_plan_at_versioned(
+                    ctx,
+                    stream,
+                    &planes,
+                    cache.rows,
+                    kept_rows,
+                    &plan,
+                    |b| b,
+                    |b| b,
+                    |b| chain.block(b).map_or(1, |e| e.version),
+                    self.config.zero_evicted,
+                    true,
+                )?;
+                stage.tracker_mut().mark_hot(full_blocks);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn put_back(
         &self,
         ctx: &CudaContext,
@@ -7240,7 +7601,6 @@ impl StepDormantExecutor {
         let bt = self.config.block_tokens;
         let full_blocks = kept_rows / bt;
         let has_partial_tail = !kept_rows.is_multiple_of(bt);
-        let keep_blocks = kept_rows.div_ceil(bt);
 
         if self.is_compacted()
             && !self.is_bounded_hot_pool()
@@ -7249,113 +7609,7 @@ impl StepDormantExecutor {
             self.expand_state_to_full(ctx, stream, state, kept_rows)?;
         }
 
-        let handled_compact = {
-            let mut compact_guard = self.compact.borrow_mut();
-            if let Some(compact_vec) = compact_guard.as_mut() {
-                let mut stages = self.stages.borrow_mut();
-                for (slot, (cs, stage)) in compact_vec.iter_mut().zip(stages.iter_mut()).enumerate()
-                {
-                    stage.drain_pending()?;
-                    for b in keep_blocks..cs.logical_to_phys.len() {
-                        let _ = cs.free_logical(b);
-                    }
-                    if has_partial_tail
-                        && let Some(BlockResidency::CappedStub { chunk_id }) =
-                            stage.tracker().residency(full_blocks)
-                    {
-                        let cache = state.cache(slot)?;
-                        let planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
-                        let chain = self.prefix_chain.borrow();
-                        if cs.free_phys.is_empty() {
-                            let victim = cs
-                                .phys_to_logical
-                                .iter()
-                                .flatten()
-                                .copied()
-                                .filter(|&b| b != full_blocks)
-                                .min_by(|&a, &b| {
-                                    let ua = stage.tracker().utility(a).unwrap_or(0.0);
-                                    let ub = stage.tracker().utility(b).unwrap_or(0.0);
-                                    ua.total_cmp(&ub).then_with(|| a.cmp(&b))
-                                })
-                                .ok_or_else(|| {
-                                    bad_request(format!(
-                                        "compact pool exhausted recalling partial tail block {full_blocks}"
-                                    ))
-                                })?;
-                            let victim_phys = cs.phys_of(victim).expect("victim was mapped");
-                            let (v_cid, v_ver) =
-                                chain.id_and_version(victim, slot).ok_or_else(|| {
-                                    bad_request(format!(
-                                        "missing causal chain entry for block {victim}"
-                                    ))
-                                })?;
-                            let v_tokens = chain.valid_tokens(victim).unwrap_or(bt).min(bt);
-                            if stage.admissible_demotion_limit(&[(victim, v_cid, v_ver, v_tokens)])
-                                == 0
-                            {
-                                return Err(EngError::MemoryPlan(format!(
-                                    "dormant_exec: cold tier capacity exhausted evicting block {victim} during put_back"
-                                )));
-                            }
-                            stage.demote_block_at_versioned(
-                                ctx,
-                                stream,
-                                &planes,
-                                cs.hot_cells,
-                                victim,
-                                victim_phys,
-                                v_tokens,
-                                v_cid,
-                                v_ver,
-                                false,
-                            )?;
-                            let _ = cs.free_logical(victim);
-                            stage.tracker_mut().mark_capped(victim, v_cid);
-                            self.telemetry.borrow_mut().blocks_demoted += 1;
-                        }
-                        let phys = cs.alloc_phys(full_blocks).ok_or_else(|| {
-                            bad_request(format!(
-                                "compact pool exhausted recalling partial tail block {full_blocks}"
-                            ))
-                        })?;
-                        let plan = crate::sched::dormant_recall::RecallPlan {
-                            promotions: vec![(full_blocks, chunk_id)],
-                            demotions: Vec::new(),
-                            stall_for_recall: true,
-                            dormant_mass_share: 1.0,
-                            hot_blocks: stage.tracker().hot_blocks() + 1,
-                            capped_blocks: stage.tracker().capped_blocks() - 1,
-                        };
-                        if let Err(err) = stage.execute_plan_at_versioned(
-                            ctx,
-                            stream,
-                            &planes,
-                            cs.hot_cells,
-                            kept_rows,
-                            &plan,
-                            |b| b,
-                            |_| phys,
-                            |b| chain.block(b).map_or(1, |e| e.version),
-                            false,
-                            true,
-                        ) {
-                            let _ = cs.free_logical(full_blocks);
-                            return Err(err);
-                        }
-                        stage.tracker_mut().mark_hot(full_blocks);
-                    }
-                    stage.rewind_to(kept_rows, false);
-                    if has_partial_tail {
-                        stage.tracker_mut().mark_hot(full_blocks);
-                    }
-                }
-                true
-            } else {
-                false
-            }
-        };
-        if handled_compact {
+        if self.put_back_compact(ctx, stream, state, kept_rows)? {
             let _ = self
                 .prefix_chain
                 .borrow_mut()
@@ -7386,51 +7640,7 @@ impl StepDormantExecutor {
         // Uncompacted: do NOT recall cold full blocks `< full_blocks`. Recall only a partial
         // tail block if `kept_rows` fell inside a currently cold block, then rewind cold tiers.
         if has_partial_tail {
-            let n_slots = self.stages.borrow().len();
-            for slot in 0..n_slots {
-                let is_tail_capped = {
-                    let stages = self.stages.borrow();
-                    matches!(
-                        stages[slot].tracker().residency(full_blocks),
-                        Some(BlockResidency::CappedStub { .. })
-                    )
-                };
-                if is_tail_capped {
-                    let cache = state.cache(slot)?;
-                    let mut stages = self.stages.borrow_mut();
-                    let stage = &mut stages[slot];
-                    if let Some(BlockResidency::CappedStub { chunk_id }) =
-                        stage.tracker().residency(full_blocks)
-                    {
-                        let scales_offset =
-                            plane_scales_offset(cache.rows, self.heads_kv, self.head_dim);
-                        let planes = kv_planes_with_bases(cache.k, cache.v, scales_offset);
-                        let chain = self.prefix_chain.borrow();
-                        let plan = crate::sched::dormant_recall::RecallPlan {
-                            promotions: vec![(full_blocks, chunk_id)],
-                            demotions: Vec::new(),
-                            stall_for_recall: true,
-                            dormant_mass_share: 1.0,
-                            hot_blocks: stage.tracker().hot_blocks() + 1,
-                            capped_blocks: stage.tracker().capped_blocks() - 1,
-                        };
-                        stage.execute_plan_at_versioned(
-                            ctx,
-                            stream,
-                            &planes,
-                            cache.rows,
-                            kept_rows,
-                            &plan,
-                            |b| b,
-                            |b| b,
-                            |b| chain.block(b).map_or(1, |e| e.version),
-                            self.config.zero_evicted,
-                            true,
-                        )?;
-                        stage.tracker_mut().mark_hot(full_blocks);
-                    }
-                }
-            }
+            self.recall_uncompacted_partial_tail(ctx, stream, state, kept_rows, full_blocks)?;
         }
         let _ = self
             .prefix_chain
@@ -8990,6 +9200,61 @@ fn cow_backed_block_tokens_ok(gpu_cow_on: bool, bt: usize) -> bool {
     gpu_cow_on && bt == KV8_BT_BLOCK_TOKENS
 }
 
+fn dormant_sparse_gpu_bytes(
+    spec: &StepPlanSpec,
+    cfg: &DormantExecConfig,
+    logical_rows: usize,
+    logical_blocks: usize,
+) -> Result<u64, EngError> {
+    if cfg.mode != DormantMode::Sparse {
+        return Ok(0);
+    }
+    let global_slots = spec.global_attend_slots();
+    let hkv = spec.heads_kv;
+    let hd = spec.head_dim;
+    let fixed = StepDormantExecutor::fixed_bytes(hkv, hd, cfg);
+    let per_pos = if cfg.block_only {
+        0
+    } else {
+        StepDormantExecutor::per_position_bytes(global_slots, hkv, cfg.rank)
+    };
+    let block_sums = (logical_blocks as u64)
+        .checked_mul(hkv as u64)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| EngError::MemoryPlan("dormant block_sums bytes overflow".into()))?;
+    let block_sketch_extra = if cfg.block_sketch {
+        let sub_blocks = logical_rows.div_ceil(cfg.effective_block_sketch_sub_tokens()) as u64;
+        let bounds = (global_slots as u64)
+            .checked_mul(hkv as u64)
+            .and_then(|v| v.checked_mul(sub_blocks))
+            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_mul(cfg.rank as u64))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| EngError::MemoryPlan("dormant block_bounds bytes overflow".into()))?;
+        let scores = sub_blocks
+            .checked_mul(hkv as u64)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngError::MemoryPlan("dormant block_scores bytes overflow".into()))?;
+        bounds
+            .checked_add(scores)
+            .and_then(|v| {
+                v.checked_add(super::sparse_exec::score_partials_bytes(
+                    spec.heads_q,
+                    cfg.rank,
+                ))
+            })
+            .ok_or_else(|| EngError::MemoryPlan("dormant block_sketch bytes overflow".into()))?
+    } else {
+        0
+    };
+    (logical_rows as u64)
+        .checked_mul(per_pos)
+        .and_then(|v| v.checked_add(fixed))
+        .and_then(|v| v.checked_add(block_sums))
+        .and_then(|v| v.checked_add(block_sketch_extra))
+        .ok_or_else(|| EngError::MemoryPlan("dormant sparse bytes overflow".into()))
+}
+
 /// Plans physical GPU, host RAM, pinned staging, and local NVMe requirements for active dormant
 /// recall at `logical_rows`, failing closed when any tier cannot cover its commitment.
 pub(crate) fn plan_dormant_physical_backing(
@@ -9050,58 +9315,7 @@ pub(crate) fn plan_dormant_physical_backing(
             .and_then(|v| v.checked_mul(plane_bytes(hot_pool_rows, hkv, hd, true) as u64))
             .ok_or_else(|| EngError::MemoryPlan("dormant hot GPU KV overflow".into()))?;
         let working_set = bounded_working_set_bytes(page_cells, spec.heads_q, hkv, hd)?;
-        let sparse_bytes = if cfg.mode == DormantMode::Sparse {
-            let fixed = StepDormantExecutor::fixed_bytes(hkv, hd, cfg);
-            let per_pos = if cfg.block_only {
-                0
-            } else {
-                StepDormantExecutor::per_position_bytes(global_slots, hkv, cfg.rank)
-            };
-            let block_sums = (logical_blocks as u64)
-                .checked_mul(hkv as u64)
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(|| EngError::MemoryPlan("dormant block_sums bytes overflow".into()))?;
-            let block_sketch_extra = if cfg.block_sketch {
-                let sub_blocks =
-                    logical_rows.div_ceil(cfg.effective_block_sketch_sub_tokens()) as u64;
-                let bounds = (global_slots as u64)
-                    .checked_mul(hkv as u64)
-                    .and_then(|v| v.checked_mul(sub_blocks))
-                    .and_then(|v| v.checked_mul(2))
-                    .and_then(|v| v.checked_mul(cfg.rank as u64))
-                    .and_then(|v| v.checked_mul(2))
-                    .ok_or_else(|| {
-                        EngError::MemoryPlan("dormant block_bounds bytes overflow".into())
-                    })?;
-                let scores = sub_blocks
-                    .checked_mul(hkv as u64)
-                    .and_then(|v| v.checked_mul(4))
-                    .ok_or_else(|| {
-                        EngError::MemoryPlan("dormant block_scores bytes overflow".into())
-                    })?;
-                bounds
-                    .checked_add(scores)
-                    .and_then(|v| {
-                        v.checked_add(super::sparse_exec::score_partials_bytes(
-                            spec.heads_q,
-                            cfg.rank,
-                        ))
-                    })
-                    .ok_or_else(|| {
-                        EngError::MemoryPlan("dormant block_sketch bytes overflow".into())
-                    })?
-            } else {
-                0
-            };
-            (logical_rows as u64)
-                .checked_mul(per_pos)
-                .and_then(|v| v.checked_add(fixed))
-                .and_then(|v| v.checked_add(block_sums))
-                .and_then(|v| v.checked_add(block_sketch_extra))
-                .ok_or_else(|| EngError::MemoryPlan("dormant sparse bytes overflow".into()))?
-        } else {
-            0
-        };
+        let sparse_bytes = dormant_sparse_gpu_bytes(spec, cfg, logical_rows, logical_blocks)?;
         (
             DormantGpuBackingMode::BoundedHotPool {
                 hot_pool_blocks,
@@ -9116,58 +9330,7 @@ pub(crate) fn plan_dormant_physical_backing(
             (page_cells / bt).max(1) as u64,
         )
     } else {
-        let sparse_bytes = if cfg.mode == DormantMode::Sparse {
-            let fixed = StepDormantExecutor::fixed_bytes(hkv, hd, cfg);
-            let per_pos = if cfg.block_only {
-                0
-            } else {
-                StepDormantExecutor::per_position_bytes(global_slots, hkv, cfg.rank)
-            };
-            let block_sums = (logical_blocks as u64)
-                .checked_mul(hkv as u64)
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(|| EngError::MemoryPlan("dormant block_sums bytes overflow".into()))?;
-            let block_sketch_extra = if cfg.block_sketch {
-                let sub_blocks =
-                    logical_rows.div_ceil(cfg.effective_block_sketch_sub_tokens()) as u64;
-                let bounds = (global_slots as u64)
-                    .checked_mul(hkv as u64)
-                    .and_then(|v| v.checked_mul(sub_blocks))
-                    .and_then(|v| v.checked_mul(2))
-                    .and_then(|v| v.checked_mul(cfg.rank as u64))
-                    .and_then(|v| v.checked_mul(2))
-                    .ok_or_else(|| {
-                        EngError::MemoryPlan("dormant block_bounds bytes overflow".into())
-                    })?;
-                let scores = sub_blocks
-                    .checked_mul(hkv as u64)
-                    .and_then(|v| v.checked_mul(4))
-                    .ok_or_else(|| {
-                        EngError::MemoryPlan("dormant block_scores bytes overflow".into())
-                    })?;
-                bounds
-                    .checked_add(scores)
-                    .and_then(|v| {
-                        v.checked_add(super::sparse_exec::score_partials_bytes(
-                            spec.heads_q,
-                            cfg.rank,
-                        ))
-                    })
-                    .ok_or_else(|| {
-                        EngError::MemoryPlan("dormant block_sketch bytes overflow".into())
-                    })?
-            } else {
-                0
-            };
-            (logical_rows as u64)
-                .checked_mul(per_pos)
-                .and_then(|v| v.checked_add(fixed))
-                .and_then(|v| v.checked_add(block_sums))
-                .and_then(|v| v.checked_add(block_sketch_extra))
-                .ok_or_else(|| EngError::MemoryPlan("dormant sparse bytes overflow".into()))?
-        } else {
-            0
-        };
+        let sparse_bytes = dormant_sparse_gpu_bytes(spec, cfg, logical_rows, logical_blocks)?;
         let simultaneous = if cfg.mode == DormantMode::Sparse
             && cfg.compact_vram
             && cfg.high_watermark_blocks.saturating_add(2) < logical_blocks
