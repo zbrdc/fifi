@@ -600,8 +600,11 @@ impl LoopStep<'_> {
         p0: usize,
         mut trace: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), EngError> {
-        self.trace_active.set(trace.is_some());
-        let trunk_eligible = trace.is_none() && self.decode_trunk_graph.get();
+        let stage_on = self.has_stage_trace();
+        #[cfg(test)]
+        self.trace_rows.set(m);
+        self.trace_active.set(trace.is_some() || stage_on);
+        let trunk_eligible = trace.is_none() && !stage_on && self.decode_trunk_graph.get();
         let res = if trunk_eligible && m == 1 {
             let key = u64::from(self.decode_bucket_for(p0) as u32);
             crate::family::step::replay::TrunkGraphSet::run_or_eager(
@@ -1167,6 +1170,74 @@ impl Model for LoopStep<'_> {
 
     fn gated_dtype(&self, half: Half) -> Result<HyperDtype, EngError> {
         site::gated_dtype_opt(self.gated_site.as_ref(), self.family, half)
+    }
+
+    #[cfg(test)]
+    fn tap(
+        &self,
+        visit: usize,
+        half: Half,
+        stage: crate::family::step::recipe::Stage,
+    ) -> Result<(), EngError> {
+        use crate::family::step::recipe::{Forward, Stage as WalkStage};
+        if self.stage_trace.borrow().is_none() {
+            return Ok(());
+        }
+        let n = self.trace_rows.get();
+        let snap_f32 = |name: String, buf: &DeviceBuffer, values: usize| -> Result<(), EngError> {
+            let mut bytes = vec![0u8; values * F32];
+            buf.read_at(&self.stream, 0, &mut bytes)?;
+            if let Some(trace) = self.stage_trace.borrow_mut().as_mut() {
+                trace.push((name, crate::family::step::tail::f32_values(&bytes)));
+            }
+            Ok(())
+        };
+        let label = |mixer: &str, forward: &str| match half {
+            Half::Mixer => format!("{mixer}-{visit}"),
+            Half::Forward => format!("{forward}-{visit}"),
+        };
+        match stage {
+            WalkStage::Read => snap_f32(
+                label("attn_norm", "ffn_norm"),
+                &self.rows.core.normed,
+                n * self.shape.hidden,
+            ),
+            WalkStage::Branch => {
+                if half == Half::Mixer
+                    && matches!(
+                        self.layers[visit].mixer.scoring(),
+                        Some(attend::Scoring::Latent(_))
+                    )
+                    && let (Some(ext), Some(lr)) = (self.latent.as_ref(), self.rows.latent.as_ref())
+                {
+                    let width = ext.dims.heads * ext.dims.head_dim;
+                    snap_f32("mla_out".to_owned(), &lr.attended, n * width)?;
+                    snap_f32("mla_gate".to_owned(), &lr.gate, n * width)?;
+                }
+                if half == Half::Forward
+                    && matches!(self.layers[visit].forward, Forward::Routed(_))
+                    && let Some((dims, sc)) = self.moe.as_ref()
+                {
+                    let mut bytes = vec![0u8; n * dims.used * F32];
+                    sc.ids.read_at(&self.stream, 0, &mut bytes)?;
+                    let ids = bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| i32::from_le_bytes(*c) as f32)
+                        .collect();
+                    if let Some(trace) = self.stage_trace.borrow_mut().as_mut() {
+                        trace.push((format!("moe_ids-{visit}"), ids));
+                    }
+                }
+                Ok(())
+            }
+            WalkStage::Apply => snap_f32(
+                label("hc_attn_out", "l_out"),
+                &self.rows.core.resid[self.rows.core.cur.get()],
+                n * self.streams * self.shape.hidden,
+            ),
+        }
     }
 }
 

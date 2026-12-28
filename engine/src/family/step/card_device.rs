@@ -485,13 +485,33 @@ impl PooledDeviceStep for CardDevice {
         self.step.set_cow_tenant_scope(scope);
     }
 
+    fn default_session_park_mode(&self) -> crate::family::session_park::SessionParkMode {
+        self.step.default_session_park_mode()
+    }
+
     fn open_session_park(
         &self,
         kv_cache: Option<&crate::family::kv_disk::Resolved>,
-        _header: &crate::weights::GgufHeader,
-        _text_identity: &crate::tokenizer::TokenizerIdentity,
-        _position_encoding: &crate::family::step::layout::PositionEncoding,
+        header: &crate::weights::GgufHeader,
+        text_identity: &crate::tokenizer::TokenizerIdentity,
+        position_encoding: &crate::family::step::layout::PositionEncoding,
     ) -> Result<crate::family::session_park::OpenedSessionPark, EngError> {
+        if self.step.is_single_plane_kv() {
+            return match (self.step_state(), self.shortlist_io()) {
+                (Some((state, _)), Some(io)) => {
+                    crate::family::session_park::SessionParkStore::from_step_state_env_with_kv_cache(
+                        io.ctx,
+                        state,
+                        header,
+                        text_identity,
+                        position_encoding,
+                        self.default_session_park_mode(),
+                        kv_cache,
+                    )
+                }
+                _ => Ok((None, None)),
+            };
+        }
         self.step.open_session_park(kv_cache)
     }
 
@@ -587,8 +607,16 @@ impl DeviceStep for CardDevice {
         }
     }
 
+    fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        self.step.layer_visit_report()
+    }
+
     fn compact_batch_size(&self) -> usize {
-        self.step.prefill_piece_rows().unwrap_or(1).max(1)
+        if self.step.is_exact_or_traced() {
+            1
+        } else {
+            self.step.prefill_piece_rows().unwrap_or(1).max(1)
+        }
     }
 
     fn compact_rows_batch(

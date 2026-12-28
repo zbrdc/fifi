@@ -502,12 +502,7 @@ fn latent_mixed_channel_delta_situ_prefill_decode_compact_and_sessions() {
         let max_d = d.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let log_z = max_d + d.iter().map(|&v| (v - max_d).exp()).sum::<f32>().ln();
         let exp_lp = f64::from(d[selected[i] as usize] - log_z);
-        let exp_argmax = d
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
-            .map(|(idx, _)| idx as u32)
-            .unwrap();
+        let exp_argmax = argmax_idx(d);
         assert!(c.entropy.is_finite(), "non-finite compact entropy at {i}");
         assert!(
             (c.selected_logprob - exp_lp).abs() < 2e-2,

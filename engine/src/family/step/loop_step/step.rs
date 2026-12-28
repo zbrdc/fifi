@@ -159,6 +159,13 @@ pub(crate) struct LoopStep<'a> {
     latent: Option<attend::latent::LatentExtension>,
     ffn_join: crate::family::step::ffn::Join,
     derived_weights: Option<CudaWeights>,
+    recurrence: Option<(crate::family::kv_disk::RecurrenceDescriptor, usize)>,
+    default_session_park_mode: crate::family::session_park::SessionParkMode,
+    headroom_bytes: u64,
+    #[cfg(test)]
+    stage_trace: RefCell<Option<Vec<(String, Vec<f32>)>>>,
+    #[cfg(test)]
+    trace_rows: Cell<usize>,
     family: &'static str,
     routing: Routing,
     /// The widths and the rows of a routed feed-forward, for a model that has one.
@@ -297,6 +304,7 @@ pub(crate) struct StepExtensions {
     pub(crate) dsa_dims: Option<attend::dsa::Dims>,
     pub(crate) latent: Option<attend::latent::LatentExtension>,
     pub(crate) derived_weights: Option<CudaWeights>,
+    pub(crate) recurrence: Option<(crate::family::kv_disk::RecurrenceDescriptor, usize)>,
 }
 
 impl Default for StepExtensions {
@@ -312,6 +320,7 @@ impl Default for StepExtensions {
             dsa_dims: None,
             latent: None,
             derived_weights: None,
+            recurrence: None,
         }
     }
 }
@@ -2057,7 +2066,7 @@ impl<'a> LoopStep<'a> {
         Ok(Self {
             accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
             cow_accounting_signature: Cell::new(None),
-            planned_tier_plan: None,
+            planned_tier_plan,
             planned_categories: None,
             stream,
             layers,
@@ -2097,6 +2106,13 @@ impl<'a> LoopStep<'a> {
             latent: extensions.latent,
             ffn_join: extensions.ffn_join,
             derived_weights: extensions.derived_weights,
+            recurrence: extensions.recurrence,
+            default_session_park_mode: crate::family::session_park::SessionParkMode::Off,
+            headroom_bytes: crate::family::mem::DEVICE.runtime_overhead_floor,
+            #[cfg(test)]
+            stage_trace: RefCell::new(None),
+            #[cfg(test)]
+            trace_rows: Cell::new(0),
             family,
             routing,
             moe,
@@ -2351,6 +2367,7 @@ impl<'a> LoopStep<'a> {
         }
         let can_capture = !eval_active
             && !drv_seal
+            && !self.has_stage_trace()
             && self.gated_site.is_none()
             && self.ngram.is_none()
             && self.dsa_dims.is_none()
@@ -2906,6 +2923,106 @@ impl<'a> LoopStep<'a> {
         self.whole_stack_expert_residency
     }
 
+    pub(crate) fn configure_pooled_admission(
+        &mut self,
+        ceiling: usize,
+        trained_ceiling: usize,
+        auto_park_qualified: bool,
+        headroom_bytes: u64,
+    ) {
+        self.ceiling_cells = ceiling;
+        self.trained_ceiling_cells = trained_ceiling.max(ceiling).max(self.cache_rows);
+        self.default_session_park_mode = if auto_park_qualified {
+            crate::family::session_park::SessionParkMode::Auto
+        } else {
+            crate::family::session_park::SessionParkMode::Off
+        };
+        self.headroom_bytes = headroom_bytes;
+    }
+
+    pub(crate) fn default_session_park_mode(&self) -> crate::family::session_park::SessionParkMode {
+        self.default_session_park_mode
+    }
+
+    pub(crate) fn is_single_plane_kv(&self) -> bool {
+        self.spec.single_plane_kv
+    }
+
+    pub(crate) fn is_exact_or_traced(&self) -> bool {
+        self.dq || self.exact_chunks || self.has_stage_trace()
+    }
+
+    pub(super) fn has_stage_trace(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.stage_trace.borrow().is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
+        let (rec, physical_layers) = self.recurrence.as_ref()?;
+        let kv_per_visit = if self.spec.single_plane_kv {
+            self.spec.heads_kv as u64 * self.spec.head_dim as u64 * 2
+        } else {
+            self.spec
+                .state_layout(1, self.q8_kv)
+                .ok()?
+                .kv_bytes_per_position()
+                .ok()?
+                / self.spec.attend_slots.max(1) as u64
+        };
+        let recurrent = (self.spec.delta_slots > 0).then_some((
+            self.spec.recurrent_kind,
+            self.spec.ring_floats,
+            self.spec.record_floats,
+        ));
+        let single_plane = self.spec.single_plane_kv;
+        let kv_row = crate::family::kv_format::KvRowShape {
+            heads_kv: self.spec.heads_kv as u64,
+            head_dim: self.spec.head_dim as u64,
+        };
+        let kv_fmt = if self.q8_kv {
+            crate::family::step::layout::KV_INT8_G32
+        } else {
+            crate::family::kv_format::KvFormat::F16
+        };
+        crate::family::step::recipe::layer_visit_report(
+            &self.layers,
+            rec,
+            *physical_layers,
+            self.cache_rows,
+            kv_per_visit,
+            |visits| {
+                let layout = crate::family::step::layout::StepStateLayout::from_step_slice(
+                    0,
+                    visits,
+                    recurrent,
+                    |_, _| {
+                        Ok(if single_plane {
+                            crate::family::step::layout::AttentionSpec::single_plane(
+                                crate::family::kv_format::KvFormat::F16,
+                                kv_row,
+                                None,
+                            )
+                        } else {
+                            crate::family::step::layout::AttentionSpec::uniform(
+                                kv_fmt, kv_row, None,
+                            )
+                        })
+                    },
+                )
+                .ok()?;
+                let plan = crate::family::step::scratch::Count::default();
+                State::from_layout(&plan, &layout).ok()?;
+                Some(plan.total())
+            },
+        )
+    }
+
     pub(crate) fn open_progressive_kv_from_env(
         &self,
         hdr: &crate::weights::GgufHeader,
@@ -2915,6 +3032,7 @@ impl<'a> LoopStep<'a> {
             &self.layers[..],
             self.expert_store.as_ref(),
             self.free_device_bytes(),
+            self.headroom_bytes,
         );
         cow_prog_kv(
             (self.family, self.cow_pool.as_ref(), self.dormant.is_some()),
@@ -3383,7 +3501,127 @@ impl<'a> LoopStep<'a> {
         self.window_replays.clear_mut();
         self.derived.reset();
         self.state = grown;
+        self.state_backing_generation = self.state.backing_generation();
         self.cache_rows = cells;
+        self.rows.core.cur.set(0);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trace_next_feed(&self) {
+        *self.stage_trace.borrow_mut() = Some(Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_trace(&self) -> Vec<(String, Vec<f32>)> {
+        self.stage_trace.borrow_mut().take().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grow_cells(&mut self, new_cells: usize, fed: usize) -> Result<(), EngError> {
+        if new_cells < fed || new_cells == 0 {
+            return Err(EngError::BadRequest(format!(
+                "{}: grow_cells target {new_cells} invalid for fed={fed}",
+                self.family
+            )));
+        }
+        self.grow_active_state_for_test(new_cells, fed)?;
+        self.stream.synchronize()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn time_latent_scores(
+        &self,
+        n: usize,
+        p0: usize,
+        rounds: usize,
+    ) -> Result<f64, EngError> {
+        let slots = self
+            .latent
+            .as_ref()
+            .map_or(0, |ext| ext.slot_to_factor.len());
+        self.stream.synchronize()?;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            for slot in 0..slots {
+                let (dims, rows) = Model::latent(self, slot, n)?;
+                attend::latent::attend(&self.io(self.exact(n)), dims, &rows, n, p0)?;
+            }
+        }
+        self.stream.synchronize()?;
+        Ok(start.elapsed().as_secs_f64() / rounds as f64)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delta_slots(&self) -> Vec<(usize, usize)> {
+        self.layers
+            .iter()
+            .filter_map(|layer| match &layer.mixer {
+                Mixer::Delta { names, slot } => {
+                    let block = names
+                        .conv
+                        .strip_prefix("blk.")
+                        .and_then(|rest| rest.split('.').next())
+                        .and_then(|b| b.parse().ok())
+                        .unwrap_or(usize::MAX);
+                    Some((block, *slot))
+                }
+                Mixer::Attend { .. } | Mixer::Mamba { .. } | Mixer::None => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loop_account(&self) -> Option<serde_json::Value> {
+        let report = self.layer_visit_report()?;
+        let memory = self.ctx.memory_info().ok()?;
+        let layout = self.state_layout_for(0).ok()?;
+        let plan = crate::family::step::scratch::Count::default();
+        State::from_layout(&plan, &layout).ok()?;
+        let derived_bytes = self
+            .derived_weights
+            .as_ref()
+            .map_or(0, |w| w.device_bytes() as u64);
+        let kv_per_pos = self
+            .state_layout_for(1)
+            .ok()?
+            .kv_bytes_per_position()
+            .ok()?;
+        Some(serde_json::json!({
+            "passes": report.passes,
+            "core_layers": report.core_layers,
+            "physical_layers": report.physical_layers,
+            "logical_visits": report.logical_visits,
+            "replay_visits": report.replay_visits,
+            "replay_state_bytes": report.replay_state_bytes,
+            "cells": self.cache_rows,
+            "resident_bytes": memory.total - memory.free,
+            "device_total_bytes": memory.total,
+            "state_bytes": plan.total() + derived_bytes,
+            "kv_bytes_per_position": kv_per_pos,
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chunk_last_logits_bytes(&self, row: usize) -> Result<Vec<u8>, EngError> {
+        self.head(row, self.dq)?;
+        let mut bytes = vec![0u8; self.shape.vocab * F32];
+        self.rows.core.logits.read_at(&self.stream, 0, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fill_latent_cache(&self, from: usize, word: [u8; 2]) -> Result<(), EngError> {
+        if !self.spec.single_plane_kv || from >= self.cache_rows {
+            return Ok(());
+        }
+        let row_bytes = self.spec.heads_kv * self.spec.head_dim * 2;
+        let fill: Vec<u8> = word.repeat((self.cache_rows - from) * (row_bytes / 2));
+        for slot in 0..self.spec.attend_slots {
+            self.state
+                .key_buffer(slot)?
+                .write_at(&self.stream, from * row_bytes, &fill)?;
+        }
         Ok(())
     }
 

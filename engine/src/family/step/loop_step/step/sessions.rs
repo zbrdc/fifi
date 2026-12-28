@@ -1034,7 +1034,11 @@ impl LoopStep<'_> {
 
     /// The parts of a prefix snapshot of this step and their sizes.
     pub(crate) fn snapshot_shape(&self) -> SnapshotShape {
-        self.state.snapshot_shape()
+        let shape = self.state.snapshot_shape();
+        match &self.recurrence {
+            Some((rec, _)) => shape.with_recurrence(rec.clone()),
+            None => shape,
+        }
     }
 
     /// The choices this step resolved at open that change the numbers it computes, in words:

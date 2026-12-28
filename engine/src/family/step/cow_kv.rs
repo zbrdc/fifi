@@ -4379,10 +4379,11 @@ mod cuda {
         (family, cow_pool, has_dormant): (&str, Option<&StepCowPool>, bool),
         (trained_ceiling, experts_per_layer, header): (usize, usize, &crate::weights::GgufHeader),
         make_layout: impl FnMut(usize) -> Result<StepStateLayout, EngError>,
-        (layers, expert_store, free_device_bytes): (
+        (layers, expert_store, free_device_bytes, headroom_bytes): (
             &[super::super::recipe::Layer],
             Option<&super::super::expert_store::CompactedExpertStore>,
             Option<u64>,
+            u64,
         ),
     ) -> Result<Option<super::super::progressive_kv::StepProgressiveKvCoordinator>, EngError> {
         if let Some(pool) = cow_pool
@@ -4409,7 +4410,7 @@ mod cuda {
             expert_store,
             cap,
             free_device_bytes,
-            crate::family::mem::DEVICE.runtime_overhead_floor,
+            headroom_bytes,
         )
     }
 
