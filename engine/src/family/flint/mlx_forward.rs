@@ -743,11 +743,7 @@ fn attention_rows(
         Some(dbg_layer),
         Some((projected.dtype(), projected.shape())),
     );
-    for (held, g) in planes.iter_mut().zip(guards) {
-        if let Some(g) = g {
-            Plane::commit_chunk(k, held, g, &projected)?;
-        }
-    }
+    Plane::commit_chunks(k, planes, guards, &projected)?;
     #[cfg(test)]
     commit_span.finish(Some((projected.dtype(), projected.shape())));
     #[cfg(test)]

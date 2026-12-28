@@ -1061,29 +1061,57 @@ mod native {
             [&self.key, &self.value]
         }
 
+        /// Complete every query consumer before committing one or more chunk guards.
+        pub(in crate::family::flint) fn commit_chunks(
+            k: &mut MlxKernels,
+            planes: &mut [&mut Option<Self>],
+            guards: Vec<Option<ChunkGuard>>,
+            consumed: &ExecutionTensor,
+        ) -> Result<(), EngError> {
+            let err = |msg: &str| Err(EngError::BadRequest(msg.into()));
+            if planes.len() != guards.len() {
+                return err("Flint chunk guard count mismatch");
+            }
+            let mut any = false;
+            for (held, guard) in planes.iter().zip(&guards) {
+                let Some(g) = guard else { continue };
+                if held.is_some() {
+                    return err("Flint chunk guard has no vacant cache slot");
+                }
+                if g.prepended {
+                    return err("ring-view chunk met the fenced commit");
+                }
+                any = true;
+            }
+            if !any {
+                return Ok(());
+            }
+            k.evaluate(&[consumed])?;
+            let mut next = Vec::with_capacity(guards.len());
+            for (i, g) in guards.into_iter().enumerate() {
+                if let Some(g) = g {
+                    let key = append_block(k, g.plane.key, &g.new_keys, g.plan.p0)?;
+                    let value = append_block(k, g.plane.value, &g.new_values, g.plan.p0)?;
+                    next.push((i, Self { key, value }));
+                }
+            }
+            let roots: Vec<_> = next.iter().flat_map(|(_, p)| [&p.key, &p.value]).collect();
+            k.evaluate(&roots)?;
+            for (i, p) in next {
+                *planes[i] = Some(p);
+            }
+            Ok(())
+        }
+
         /// Complete every query consumer before the first bulk cache write.
+        #[cfg(test)]
         pub(in crate::family::flint) fn commit_chunk(
             k: &mut MlxKernels,
             held: &mut Option<Self>,
             guard: ChunkGuard,
             consumed: &ExecutionTensor,
         ) -> Result<(), EngError> {
-            if held.is_some() {
-                return Err(EngError::BadRequest(
-                    "Flint chunk guard has no vacant cache slot".into(),
-                ));
-            }
-            if guard.prepended {
-                return Err(EngError::BadRequest(
-                    "ring-view chunk met the fenced commit".into(),
-                ));
-            }
-            k.evaluate(&[consumed])?;
-            let key = append_block(k, guard.plane.key, &guard.new_keys, guard.plan.p0)?;
-            let value = append_block(k, guard.plane.value, &guard.new_values, guard.plan.p0)?;
-            k.evaluate(&[&key, &value])?;
-            *held = Some(Self { key, value });
-            Ok(())
+            Self::commit_chunks(k, &mut [held], vec![Some(guard)], consumed)
         }
 
         /// Async chain: the one-row commit with no host-ordered fences. Instead of the two

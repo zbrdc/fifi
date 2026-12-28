@@ -403,43 +403,46 @@ fn packed_rect(k: &mut MlxKernels, out: u32, cols: u32, phase: u32) -> ResidentP
     k.import_packed(&host).unwrap()
 }
 
+fn synthetic_f32(k: &mut MlxKernels, shape: &[u32], len: usize, scale: f32) -> ExecutionTensor {
+    let data: Vec<f32> = (0..len)
+        .map(|i| (((i * 17 + 3) % 19) as f32 - 9.0) * scale)
+        .collect();
+    import_f32(k, shape, &data).unwrap()
+}
+
+fn synthetic_bf16(k: &mut MlxKernels, shape: &[u32], len: usize, scale: f32) -> ExecutionTensor {
+    let t = synthetic_f32(k, shape, len, scale);
+    k.cast(&t, Dtype::Bf16).unwrap()
+}
+
+fn synthetic_layer(k: &mut MlxKernels) -> Layer {
+    Layer {
+        input_norm: synthetic_bf16(k, &[2048], 2048, 0.0625),
+        post_norm: synthetic_bf16(k, &[2048], 2048, 0.0625),
+        q_norm: synthetic_bf16(k, &[128], 128, 0.125),
+        k_norm: synthetic_bf16(k, &[128], 128, 0.125),
+        // Use 1/16 multiples so sinks round-trip F32 -> BF16 -> F32 bit-exactly.
+        sink: synthetic_f32(k, &[1, 32], 32, 0.0625),
+        q: packed_rect(k, 4096, 2048, 1),
+        k: packed_rect(k, 512, 2048, 2),
+        v: packed_rect(k, 512, 2048, 3),
+        o: packed_rect(k, 2048, 4096, 4),
+        ffn: Ffn::Dense(swiglu(k, false)),
+    }
+}
+
 #[test]
 fn attention_rows_matches_solo_attention_with_sinks_across_positions() {
     let _serial = crate::native_test_lock();
     let mut k = MlxKernels::try_new().unwrap();
     k.allow_bf16(true);
-    let vec_f32 = |k: &mut MlxKernels, shape: &[u32], len: usize, scale: f32| {
-        let data: Vec<f32> = (0..len)
-            .map(|i| (((i * 17 + 3) % 19) as f32 - 9.0) * scale)
-            .collect();
-        import_f32(k, shape, &data).unwrap()
-    };
-    let vec_bf16 = |k: &mut MlxKernels, shape: &[u32], len: usize, scale: f32| {
-        let t = vec_f32(k, shape, len, scale);
-        k.cast(&t, Dtype::Bf16).unwrap()
-    };
-    let layer = Layer {
-        input_norm: vec_bf16(&mut k, &[2048], 2048, 0.0625),
-        post_norm: vec_bf16(&mut k, &[2048], 2048, 0.0625),
-        q_norm: vec_bf16(&mut k, &[128], 128, 0.125),
-        k_norm: vec_bf16(&mut k, &[128], 128, 0.125),
-        // Use 1/16 multiples so sinks round-trip F32 -> BF16 -> F32 bit-exactly.
-        sink: vec_f32(&mut k, &[1, 32], 32, 0.0625),
-        q: packed_rect(&mut k, 4096, 2048, 1),
-        k: packed_rect(&mut k, 512, 2048, 2),
-        v: packed_rect(&mut k, 512, 2048, 3),
-        o: packed_rect(&mut k, 2048, 4096, 4),
-        ffn: Ffn::Dense(swiglu(&mut k, false)),
-    };
+    let layer = synthetic_layer(&mut k);
     // Test both a full-attention layer (0) and a sliding-window RoPE layer (2).
     for (layer_idx, label) in [(0usize, "full"), (2usize, "swa")] {
         let cap = 256u32;
-        let x0_f = vec_f32(&mut k, &[1, 2048], 2048, 0.02);
-        let x0 = k.cast(&x0_f, Dtype::Bf16).unwrap();
-        let x1_pre_f = vec_f32(&mut k, &[1, 2048], 2048, 0.03);
-        let x1_pre = k.cast(&x1_pre_f, Dtype::Bf16).unwrap();
-        let x1_f = vec_f32(&mut k, &[1, 2048], 2048, -0.02);
-        let x1 = k.cast(&x1_f, Dtype::Bf16).unwrap();
+        let x0 = synthetic_bf16(&mut k, &[1, 2048], 2048, 0.02);
+        let x1_pre = synthetic_bf16(&mut k, &[1, 2048], 2048, 0.03);
+        let x1 = synthetic_bf16(&mut k, &[1, 2048], 2048, -0.02);
         let mut solo_p0: Option<Plane> = None;
         let mut solo_p1: Option<Plane> = None;
         let mut batch_p0: Option<Plane> = None;
@@ -510,6 +513,106 @@ fn attention_rows_matches_solo_attention_with_sinks_across_positions() {
             "layer={label} attention_rows diverged from solo attention: max_diff={max_diff:.4e}"
         );
     }
+}
+
+#[test]
+fn attention_rows_matches_solo_attention_across_swa_ring_wrap() {
+    let _serial = crate::native_test_lock();
+    let mut k = MlxKernels::try_new().unwrap();
+    k.allow_bf16(true);
+    let layer = synthetic_layer(&mut k);
+    let layer_idx = 2usize;
+    let cap = 1024u32;
+    let x0_pre = synthetic_bf16(&mut k, &[1, 2048], 2048, 0.015);
+    let x1_pre_a = synthetic_bf16(&mut k, &[260, 2048], 260 * 2048, 0.01);
+    let x1_pre_b = synthetic_bf16(&mut k, &[260, 2048], 260 * 2048, -0.01);
+    let x0 = synthetic_bf16(&mut k, &[1, 2048], 2048, 0.02);
+    let x1 = synthetic_bf16(&mut k, &[1, 2048], 2048, -0.02);
+
+    let mut solo_p0: Option<Plane> = None;
+    let mut solo_p1: Option<Plane> = None;
+    let mut batch_p0: Option<Plane> = None;
+    let mut batch_p1: Option<Plane> = None;
+
+    let p0_pre = ChunkCachePlan::new(layer_idx, 0, 1, cap).unwrap();
+    let p1_pre_a = ChunkCachePlan::new(layer_idx, 0, 260, cap).unwrap();
+    let p1_pre_b = ChunkCachePlan::new(layer_idx, 260, 260, cap).unwrap();
+    for (plane0, plane1) in [(&mut solo_p0, &mut solo_p1), (&mut batch_p0, &mut batch_p1)] {
+        let _ = attention_rows(
+            &mut k,
+            &layer,
+            &x0_pre,
+            &mut [plane0],
+            std::slice::from_ref(&p0_pre),
+            false,
+        )
+        .unwrap();
+        let _ = attention_rows(
+            &mut k,
+            &layer,
+            &x1_pre_a,
+            &mut [plane1],
+            std::slice::from_ref(&p1_pre_a),
+            false,
+        )
+        .unwrap();
+        let _ = attention_rows(
+            &mut k,
+            &layer,
+            &x1_pre_b,
+            &mut [plane1],
+            std::slice::from_ref(&p1_pre_b),
+            false,
+        )
+        .unwrap();
+    }
+
+    // Slot 0 stays unwrapped (pos=1, key_origin=0). Slot 1 wraps WINDOW=513 by 7 rows (pos=520, key_origin=8).
+    let plan0 = ChunkCachePlan::new(layer_idx, 1, 1, cap).unwrap();
+    let plan1 = ChunkCachePlan::new(layer_idx, 520, 1, cap).unwrap();
+    let solo0 = attention_rows(
+        &mut k,
+        &layer,
+        &x0,
+        &mut [&mut solo_p0],
+        std::slice::from_ref(&plan0),
+        false,
+    )
+    .unwrap();
+    let solo1 = attention_rows(
+        &mut k,
+        &layer,
+        &x1,
+        &mut [&mut solo_p1],
+        std::slice::from_ref(&plan1),
+        false,
+    )
+    .unwrap();
+    let solo_pair = k.concatenate(&[&solo0, &solo1], 0).unwrap();
+
+    let x_pair = k.concatenate(&[&x0, &x1], 0).unwrap();
+    let got = attention_rows(
+        &mut k,
+        &layer,
+        &x_pair,
+        &mut [&mut batch_p0, &mut batch_p1],
+        &[plan0, plan1],
+        false,
+    )
+    .unwrap();
+    assert!(batch_p0.is_some() && batch_p1.is_some());
+    let want_v = read(&mut k, &solo_pair);
+    let got_v = read(&mut k, &got);
+    assert_eq!(got_v.len(), want_v.len());
+    let max_diff = want_v
+        .iter()
+        .zip(&got_v)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff <= 1e-2,
+        "SWA ring-wrap attention_rows diverged from solo attention: max_diff={max_diff:.4e}"
+    );
 }
 
 #[test]

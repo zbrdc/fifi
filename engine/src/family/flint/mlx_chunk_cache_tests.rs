@@ -669,3 +669,137 @@ fn prepended_guard_fails_closed_at_the_fenced_commit() {
         assert!(held.is_some());
     }
 }
+
+#[test]
+fn commit_chunks_coalesces_evaluates_and_fails_closed() {
+    let _serial = crate::native_test_lock();
+    let mut k = MlxKernels::try_new().unwrap();
+    k.allow_bf16(true);
+    k.set_cache_limit(0).unwrap();
+    let cap = 8192u32;
+    let mut held0: Option<Plane> = None;
+    let mut held1: Option<Plane> = None;
+    put(
+        &mut k,
+        &mut held1,
+        &ChunkCachePlan::new(2, 0, 512, cap).unwrap(),
+    );
+    put(
+        &mut k,
+        &mut held1,
+        &ChunkCachePlan::new(2, 512, 1, cap).unwrap(),
+    );
+
+    let plan0 = ChunkCachePlan::new(2, 0, 1, cap).unwrap();
+    let plan1 = ChunkCachePlan::new(2, 513, 1, cap).unwrap();
+    let (k0, v0) = (input(&mut k, 0, 1, false), input(&mut k, 0, 1, true));
+    let (k1, v1) = (input(&mut k, 513, 1, false), input(&mut k, 513, 1, true));
+    let (uk0, uv0, g0) = Plane::prepare_chunk(&mut k, &mut held0, &plan0, &k0, &v0, false).unwrap();
+    let (uk1, uv1, g1) = Plane::prepare_chunk(&mut k, &mut held1, &plan1, &k1, &v1, false).unwrap();
+    let c0 = consumer(&mut k, &uk0, &uv0);
+    let c1 = consumer(&mut k, &uk1, &uv1);
+    let consumed = k.concatenate(&[&c0, &c1], 1).unwrap();
+
+    #[cfg(feature = "native-fault-qualification")]
+    k.qualification_reset_timing();
+    Plane::commit_chunks(
+        &mut k,
+        &mut [&mut held0, &mut held1],
+        vec![Some(g0), Some(g1)],
+        &consumed,
+    )
+    .unwrap();
+    #[cfg(feature = "native-fault-qualification")]
+    assert_eq!(
+        k.qualification_timing().evaluate_calls,
+        2,
+        "2-slot commit_chunks must issue 2 evaluate barriers instead of 4"
+    );
+    assert!(held0.is_some() && held1.is_some());
+
+    let (rk0_in, rv0_in) = (input(&mut k, 1, 1, false), input(&mut k, 1, 1, true));
+    let (rk0, rv0, _) = Plane::prepare_chunk(
+        &mut k,
+        &mut held0,
+        &ChunkCachePlan::new(2, 1, 1, cap).unwrap(),
+        &rk0_in,
+        &rv0_in,
+        false,
+    )
+    .unwrap();
+    let pk0 = k.slice(&rk0, &[0, 0, 0], &[4, 1, 128]).unwrap();
+    let pv0 = k.slice(&rv0, &[0, 0, 0], &[4, 1, 128]).unwrap();
+    check(&mut k, &pk0, 0, 1, false);
+    check(&mut k, &pv0, 0, 1, true);
+
+    let (rk1_in, rv1_in) = (input(&mut k, 514, 1, false), input(&mut k, 514, 1, true));
+    let (rk1, rv1, _) = Plane::prepare_chunk(
+        &mut k,
+        &mut held1,
+        &ChunkCachePlan::new(2, 514, 1, cap).unwrap(),
+        &rk1_in,
+        &rv1_in,
+        false,
+    )
+    .unwrap();
+    let pk1_origin = k.slice(&rk1, &[0, 0, 0], &[4, 1, 128]).unwrap();
+    let pk1 = k.slice(&rk1, &[0, 511, 0], &[4, 512, 128]).unwrap();
+    let pv1 = k.slice(&rv1, &[0, 511, 0], &[4, 512, 128]).unwrap();
+    check(&mut k, &pk1_origin, 2, 1, false);
+    check(&mut k, &pk1, 513, 1, false);
+    check(&mut k, &pv1, 513, 1, true);
+
+    // All-None guards succeed with zero evaluate barriers.
+    let mut none0: Option<Plane> = None;
+    let mut none1: Option<Plane> = None;
+    #[cfg(feature = "native-fault-qualification")]
+    k.qualification_reset_timing();
+    Plane::commit_chunks(
+        &mut k,
+        &mut [&mut none0, &mut none1],
+        vec![None, None],
+        &consumed,
+    )
+    .unwrap();
+    #[cfg(feature = "native-fault-qualification")]
+    assert_eq!(k.qualification_timing().evaluate_calls, 0);
+
+    // Count mismatch fails closed with zero evaluate barriers and leaves slot vacant.
+    let mut mis_slot: Option<Plane> = None;
+    let (_, _, g_mis) =
+        Plane::prepare_chunk(&mut k, &mut mis_slot, &plan0, &k0, &v0, false).unwrap();
+    #[cfg(feature = "native-fault-qualification")]
+    k.qualification_reset_timing();
+    let err = Plane::commit_chunks(
+        &mut k,
+        &mut [&mut mis_slot],
+        vec![Some(g_mis), None],
+        &consumed,
+    )
+    .expect_err("guard count mismatch must fail closed");
+    assert!(format!("{err:?}").contains("count mismatch"));
+    assert!(mis_slot.is_none());
+    #[cfg(feature = "native-fault-qualification")]
+    assert_eq!(k.qualification_timing().evaluate_calls, 0);
+
+    // Occupied second slot fails closed before mutating the first vacant slot.
+    let mut occ0: Option<Plane> = None;
+    let mut occ1: Option<Plane> = None;
+    put(&mut k, &mut occ1, &plan0);
+    let mut src: Option<Plane> = None;
+    let (_, _, g_occ0) = Plane::prepare_chunk(&mut k, &mut occ0, &plan0, &k0, &v0, false).unwrap();
+    let (_, _, g_occ1) = Plane::prepare_chunk(&mut k, &mut src, &plan0, &k0, &v0, false).unwrap();
+    #[cfg(feature = "native-fault-qualification")]
+    k.qualification_reset_timing();
+    let err = Plane::commit_chunks(
+        &mut k,
+        &mut [&mut occ0, &mut occ1],
+        vec![Some(g_occ0), Some(g_occ1)],
+        &consumed,
+    )
+    .expect_err("occupied slot must fail closed");
+    assert!(format!("{err:?}").contains("no vacant cache slot"));
+    assert!(occ0.is_none() && occ1.is_some());
+    #[cfg(feature = "native-fault-qualification")]
+    assert_eq!(k.qualification_timing().evaluate_calls, 0);
+}
