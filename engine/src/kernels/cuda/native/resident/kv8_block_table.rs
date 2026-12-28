@@ -27,10 +27,9 @@ pub(in crate::kernels::cuda) const fn valid_block_tokens(bt: usize) -> bool {
 }
 /// Returns the maximum physical block count keeping `total_blocks * bt < 2^30`.
 pub(in crate::kernels::cuda) const fn max_blocks_for(bt: usize) -> usize {
-    if bt == 0 {
-        0
-    } else {
-        ((1usize << 30) - 1) / bt
+    match ((1usize << 30) - 1).checked_div(bt) {
+        Some(n) => n,
+        None => 0,
     }
 }
 /// Maximum batched rows in a multi-row launch (`INFERENCE_CUDA_KV8_BT_MAX_ROWS`).

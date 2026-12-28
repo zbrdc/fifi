@@ -310,6 +310,18 @@ __device__ __forceinline__ void kv8_bt_accum_v_span(const signed char *vc,
     }
 }
 
+template <int D, int G>
+__device__ __forceinline__ void kv8_bt_accum_v_span_compact(const signed char *vc,
+                                                            const unsigned short *vs,
+                                                            const float (&s_p)[kTile][G], int j0,
+                                                            int count, float (&acc_vd)[G]) {
+    constexpr int kGroups = D / kQuant;
+    for (int k = 0; k < count; ++k) {
+        const float v = h2f(vs[(size_t)k * kGroups]) * (float)vc[(size_t)k * D];
+        kv8_bt_accum_pv_row<G>(s_p[j0 + k], v, acc_vd);
+    }
+}
+
 template <int D, int G, bool kMultiBlock>
 __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
     constexpr int NCH = D / 128;              // 1 (D=128), 2 (D=256), 4 (D=512)
@@ -322,6 +334,7 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
     __shared__ float s_corr[G];
     [[maybe_unused]] __shared__ uint32_t s_tile_pb[kMultiBlock ? kMaxTileBlocks : 1];
     [[maybe_unused]] __shared__ int s_tile_poison;
+    [[maybe_unused]] __shared__ int s_tile_meta[2];
 
     const int s = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -384,15 +397,14 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
     for (int base = k_begin; base < k_end; base += kTile) {
         const int nvalid = min(kTile, k_end - base);
         const int pos0 = first + base;
-        const int lb0 = pos0 >> a.block_shift;
-        const int off0 = pos0 & a.block_mask;
         [[maybe_unused]] bool single_block = true;
         [[maybe_unused]] size_t phys0 = 0, phys1 = 0;
         [[maybe_unused]] int split_j = nvalid;
-        [[maybe_unused]] int n_blk = 1;
         if constexpr (kMultiBlock) {
-            n_blk = (off0 + nvalid + a.block_mask) >> a.block_shift;
             if (tid == 0) {
+                const int lb0 = pos0 >> a.block_shift;
+                const int off0 = pos0 & a.block_mask;
+                const int n_blk = (off0 + nvalid + a.block_mask) >> a.block_shift;
                 int p = 0;
                 for (int b = 0; b < n_blk; ++b) {
                     const uint32_t pb = (lb0 + b < rw.max_blocks) ? bt[lb0 + b] : kNullBlock;
@@ -401,6 +413,8 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
                     }
                     s_tile_pb[b] = pb;
                 }
+                s_tile_meta[0] = off0;
+                s_tile_meta[1] = n_blk;
                 s_tile_poison = p;
             }
             __syncthreads();
@@ -410,6 +424,8 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
             }
         } else {
             // Fast path: 64-key tile spans at most two blocks when block_tokens >= 64.
+            const int lb0 = pos0 >> a.block_shift;
+            const int off0 = pos0 & a.block_mask;
             single_block = (off0 + nvalid) <= a.block_tokens;
             const uint32_t pb0 = (lb0 < rw.max_blocks) ? bt[lb0] : kNullBlock;
             const uint32_t pb1 =
@@ -431,7 +447,8 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
             if (j < nvalid) {
                 size_t phys_cell;
                 if constexpr (kMultiBlock) {
-                    const int rel = off0 + j;
+                    const int tile_off0 = s_tile_meta[0];
+                    const int rel = tile_off0 + j;
                     phys_cell = (size_t)s_tile_pb[rel >> a.block_shift] * a.block_stride_cells +
                                 (size_t)(rel & a.block_mask);
                 } else {
@@ -508,14 +525,16 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
                 const signed char *vcol = v_codes_h + d;
                 const unsigned short *vrow = v_scales_h + (d / kQuant);
                 if constexpr (kMultiBlock) {
+                    const int tile_n_blk = s_tile_meta[1];
                     int j_cur = 0;
-                    int off_cur = off0;
-                    for (int b = 0; b < n_blk; ++b) {
+                    int off_cur = s_tile_meta[0];
+#pragma unroll 1
+                    for (int b = 0; b < tile_n_blk; ++b) {
                         const int take = min(nvalid - j_cur, a.block_tokens - off_cur);
                         const size_t phys =
                             (size_t)s_tile_pb[b] * a.block_stride_cells + (size_t)off_cur;
-                        kv8_bt_accum_v_span<D, G>(vcol + phys * D, vrow + phys * groups, s_p, j_cur,
-                                                  take, acc[vd]);
+                        kv8_bt_accum_v_span_compact<D, G>(vcol + phys * D, vrow + phys * groups,
+                                                          s_p, j_cur, take, acc[vd]);
                         j_cur += take;
                         off_cur = 0;
                     }
@@ -698,6 +717,7 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     __shared__ float s_l_run[kCascadeM][G];
     [[maybe_unused]] __shared__ uint32_t s_tile_pb[kMultiBlock ? kMaxTileBlocks : 1];
     [[maybe_unused]] __shared__ int s_tile_poison;
+    [[maybe_unused]] __shared__ int s_tile_meta[2];
 
     const int s = blockIdx.x, kvh = blockIdx.y, g0 = blockIdx.z * kCascadeM;
     const int m_seq = min(kCascadeM, a.base.n - g0);
@@ -736,14 +756,14 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     bool poisoned = (bt0 == nullptr || rw0.max_blocks < shared_blocks);
     for (int base = k_begin; !poisoned && base < k_end; base += kTile) {
         const int nvalid = min(kTile, k_end - base);
-        const int lb0 = base >> a.base.block_shift;
-        const int off0 = base & a.base.block_mask;
         [[maybe_unused]] bool single_block = true;
         [[maybe_unused]] size_t phys0 = 0, phys1 = 0;
         [[maybe_unused]] int split_j = nvalid;
         if constexpr (kMultiBlock) {
-            const int n_blk = (off0 + nvalid + a.base.block_mask) >> a.base.block_shift;
             if (tid == 0) {
+                const int lb0 = base >> a.base.block_shift;
+                const int off0 = base & a.base.block_mask;
+                const int n_blk = (off0 + nvalid + a.base.block_mask) >> a.base.block_shift;
                 int p = 0;
                 for (int b = 0; b < n_blk; ++b) {
                     const uint32_t pb = (lb0 + b < rw0.max_blocks) ? bt0[lb0 + b] : kNullBlock;
@@ -752,6 +772,7 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
                     }
                     s_tile_pb[b] = pb;
                 }
+                s_tile_meta[0] = off0;
                 s_tile_poison = p;
             }
             __syncthreads();
@@ -760,6 +781,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
                 break;
             }
         } else {
+            const int lb0 = base >> a.base.block_shift;
+            const int off0 = base & a.base.block_mask;
             single_block = (off0 + nvalid) <= a.base.block_tokens;
             const uint32_t pb0 = (lb0 < rw0.max_blocks) ? bt0[lb0] : kNullBlock;
             const uint32_t pb1 =
@@ -783,7 +806,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
                 const int v_off = (idx % kVecPerKey) * 16;
                 size_t phys_cell;
                 if constexpr (kMultiBlock) {
-                    const int rel = off0 + j;
+                    const int tile_off0 = s_tile_meta[0];
+                    const int rel = tile_off0 + j;
                     phys_cell =
                         (size_t)s_tile_pb[rel >> a.base.block_shift] * a.base.block_stride_cells +
                         (size_t)(rel & a.base.block_mask);
@@ -799,7 +823,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
                 const int g_off = (idx % kScaleVecsPerKey) * 4;
                 size_t phys_cell;
                 if constexpr (kMultiBlock) {
-                    const int rel = off0 + j;
+                    const int tile_off0 = s_tile_meta[0];
+                    const int rel = tile_off0 + j;
                     phys_cell =
                         (size_t)s_tile_pb[rel >> a.base.block_shift] * a.base.block_stride_cells +
                         (size_t)(rel & a.base.block_mask);
@@ -888,7 +913,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
                 const int v_off = (idx % kVecPerKey) * 16;
                 size_t phys_cell;
                 if constexpr (kMultiBlock) {
-                    const int rel = off0 + j;
+                    const int tile_off0 = s_tile_meta[0];
+                    const int rel = tile_off0 + j;
                     phys_cell =
                         (size_t)s_tile_pb[rel >> a.base.block_shift] * a.base.block_stride_cells +
                         (size_t)(rel & a.base.block_mask);
@@ -904,7 +930,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
                 const int g_off = (idx % kScaleVecsPerKey) * 4;
                 size_t phys_cell;
                 if constexpr (kMultiBlock) {
-                    const int rel = off0 + j;
+                    const int tile_off0 = s_tile_meta[0];
+                    const int rel = tile_off0 + j;
                     phys_cell =
                         (size_t)s_tile_pb[rel >> a.base.block_shift] * a.base.block_stride_cells +
                         (size_t)(rel & a.base.block_mask);
@@ -976,6 +1003,35 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     }
 }
 
+template <int D, int G, int NCH>
+__device__ __forceinline__ void kv8_bt_score_key_gqa(
+    const signed char *kc, const unsigned short *ks, const float4 (&qv)[G][NCH],
+    float (&s_sc)[G][kTile + 1], int j, int lane) {
+    float dots[G];
+#pragma unroll
+    for (int c = 0; c < NCH; ++c) {
+        const float sv = h2f(ks[4 * c + (lane >> 3)]);
+        const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
+        const float k0 = sv * (float)(signed char)(word & 0xff);
+        const float k1 = sv * (float)(signed char)((word >> 8) & 0xff);
+        const float k2 = sv * (float)(signed char)((word >> 16) & 0xff);
+        const float k3 = sv * (float)(signed char)((word >> 24) & 0xff);
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            float p = (c == 0) ? (qv[g][0].x * k0) : fmaf(qv[g][c].x, k0, dots[g]);
+            p = fmaf(qv[g][c].y, k1, p);
+            p = fmaf(qv[g][c].z, k2, p);
+            p = fmaf(qv[g][c].w, k3, p);
+            dots[g] = p;
+        }
+    }
+    int head;
+    const float sum = reduce_gqa<G>(dots, lane, head);
+    if ((lane & ((32 / G) - 1)) == 0) {
+        s_sc[head][j] = sum;
+    }
+}
+
 template <int D, int G, bool kMultiBlock>
 __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs a) {
     constexpr int NCH = D / 128;
@@ -988,6 +1044,7 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
     __shared__ float s_corr[G];
     [[maybe_unused]] __shared__ uint32_t s_tile_pb[kMultiBlock ? kMaxTileBlocks : 1];
     [[maybe_unused]] __shared__ int s_tile_poison;
+    [[maybe_unused]] __shared__ int s_tile_meta[2];
 
     const int s = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -1013,10 +1070,11 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
         a.base.k_codes + (size_t)kvh * (a.base.code_head_cells * D);
     const unsigned short *const k_scales_h =
         a.base.k_scales + (size_t)kvh * (a.base.scale_head_cells * groups);
-    const signed char *const v_codes_h =
-        a.base.v_codes + (size_t)kvh * (a.base.code_head_cells * D);
-    const unsigned short *const v_scales_h =
-        a.base.v_scales + (size_t)kvh * (a.base.scale_head_cells * groups);
+    [[maybe_unused]] const signed char *const v_codes_h =
+        kMultiBlock ? nullptr : (a.base.v_codes + (size_t)kvh * (a.base.code_head_cells * D));
+    [[maybe_unused]] const unsigned short *const v_scales_h =
+        kMultiBlock ? nullptr
+                    : (a.base.v_scales + (size_t)kvh * (a.base.scale_head_cells * groups));
 
     float4 qv[G][NCH];
 #pragma unroll
@@ -1052,15 +1110,14 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
     for (int base = k_begin; base < k_end; base += kTile) {
         const int nvalid = min(kTile, k_end - base);
         const int pos0 = first + base;
-        const int lb0 = pos0 >> a.base.block_shift;
-        const int off0 = pos0 & a.base.block_mask;
         [[maybe_unused]] bool single_block = true;
         [[maybe_unused]] size_t phys0 = 0, phys1 = 0;
         [[maybe_unused]] int split_j = nvalid;
-        [[maybe_unused]] int n_blk = 1;
         if constexpr (kMultiBlock) {
-            n_blk = (off0 + nvalid + a.base.block_mask) >> a.base.block_shift;
             if (tid == 0) {
+                const int lb0 = pos0 >> a.base.block_shift;
+                const int off0 = pos0 & a.base.block_mask;
+                const int n_blk = (off0 + nvalid + a.base.block_mask) >> a.base.block_shift;
                 int p = 0;
                 for (int b = 0; b < n_blk; ++b) {
                     const uint32_t pb = (lb0 + b < rw.max_blocks) ? bt[lb0 + b] : kNullBlock;
@@ -1069,6 +1126,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
                     }
                     s_tile_pb[b] = pb;
                 }
+                s_tile_meta[0] = off0;
+                s_tile_meta[1] = n_blk;
                 s_tile_poison = p;
             }
             __syncthreads();
@@ -1077,6 +1136,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
                 break;
             }
         } else {
+            const int lb0 = pos0 >> a.base.block_shift;
+            const int off0 = pos0 & a.base.block_mask;
             single_block = (off0 + nvalid) <= a.base.block_tokens;
             const uint32_t pb0 = (lb0 < rw.max_blocks) ? bt[lb0] : kNullBlock;
             const uint32_t pb1 =
@@ -1091,44 +1152,30 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
             split_j = a.base.block_tokens - off0;
         }
 
-#pragma unroll
-        for (int i = 0; i < kTile / 8; ++i) {
-            const int j = warp + 8 * i;
-            if (j < nvalid) {
-                size_t phys_cell;
-                if constexpr (kMultiBlock) {
-                    const int rel = off0 + j;
-                    phys_cell =
+        if constexpr (kMultiBlock) {
+#pragma unroll 1
+            for (int i = 0; i < kTile / 8; ++i) {
+                const int j = warp + 8 * i;
+                if (j < nvalid) {
+                    const int rel = s_tile_meta[0] + j;
+                    const size_t phys_cell =
                         (size_t)s_tile_pb[rel >> a.base.block_shift] * a.base.block_stride_cells +
                         (size_t)(rel & a.base.block_mask);
-                } else {
-                    phys_cell =
+                    kv8_bt_score_key_gqa<D, G, NCH>(k_codes_h + phys_cell * D,
+                                                    k_scales_h + phys_cell * groups, qv, s_sc, j,
+                                                    lane);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < kTile / 8; ++i) {
+                const int j = warp + 8 * i;
+                if (j < nvalid) {
+                    const size_t phys_cell =
                         (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
-                }
-                const signed char *kc = k_codes_h + phys_cell * D;
-                const unsigned short *ks = k_scales_h + phys_cell * groups;
-                float dots[G];
-#pragma unroll
-                for (int c = 0; c < NCH; ++c) {
-                    const float sv = h2f(ks[4 * c + (lane >> 3)]);
-                    const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
-                    const float k0 = sv * (float)(signed char)(word & 0xff);
-                    const float k1 = sv * (float)(signed char)((word >> 8) & 0xff);
-                    const float k2 = sv * (float)(signed char)((word >> 16) & 0xff);
-                    const float k3 = sv * (float)(signed char)((word >> 24) & 0xff);
-#pragma unroll
-                    for (int g = 0; g < G; ++g) {
-                        float p = (c == 0) ? (qv[g][0].x * k0) : fmaf(qv[g][c].x, k0, dots[g]);
-                        p = fmaf(qv[g][c].y, k1, p);
-                        p = fmaf(qv[g][c].z, k2, p);
-                        p = fmaf(qv[g][c].w, k3, p);
-                        dots[g] = p;
-                    }
-                }
-                int head;
-                const float sum = reduce_gqa<G>(dots, lane, head);
-                if ((lane & ((32 / G) - 1)) == 0) {
-                    s_sc[head][j] = sum;
+                    kv8_bt_score_key_gqa<D, G, NCH>(k_codes_h + phys_cell * D,
+                                                    k_scales_h + phys_cell * groups, qv, s_sc, j,
+                                                    lane);
                 }
             }
         }
@@ -1170,21 +1217,28 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
                 acc[vd][g] *= s_corr[g];
             }
             if (d < D) {
-                const signed char *vcol = v_codes_h + d;
-                const unsigned short *vrow = v_scales_h + (d / kQuant);
                 if constexpr (kMultiBlock) {
+                    const signed char *vcol =
+                        a.base.v_codes + (size_t)kvh * (a.base.code_head_cells * D) + d;
+                    const unsigned short *vrow =
+                        a.base.v_scales + (size_t)kvh * (a.base.scale_head_cells * groups) +
+                        (d / kQuant);
+                    const int tile_n_blk = s_tile_meta[1];
                     int j_cur = 0;
-                    int off_cur = off0;
-                    for (int b = 0; b < n_blk; ++b) {
+                    int off_cur = s_tile_meta[0];
+#pragma unroll 1
+                    for (int b = 0; b < tile_n_blk; ++b) {
                         const int take = min(nvalid - j_cur, a.base.block_tokens - off_cur);
                         const size_t phys =
                             (size_t)s_tile_pb[b] * a.base.block_stride_cells + (size_t)off_cur;
-                        kv8_bt_accum_v_span<D, G>(vcol + phys * D, vrow + phys * groups, s_p, j_cur,
-                                                  take, acc[vd]);
+                        kv8_bt_accum_v_span_compact<D, G>(vcol + phys * D, vrow + phys * groups,
+                                                          s_p, j_cur, take, acc[vd]);
                         j_cur += take;
                         off_cur = 0;
                     }
                 } else {
+                    const signed char *vcol = v_codes_h + d;
+                    const unsigned short *vrow = v_scales_h + (d / kQuant);
                     const int n0 = single_block ? nvalid : min(nvalid, split_j);
                     kv8_bt_accum_v_span<D, G>(vcol + phys0 * D, vrow + phys0 * groups, s_p, 0, n0,
                                               acc[vd]);
@@ -1434,6 +1488,7 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
     __shared__ float s_l[G];
     [[maybe_unused]] __shared__ uint32_t s_tile_pb[kMultiBlock ? kMaxTileBlocks : 1];
     [[maybe_unused]] __shared__ int s_tile_poison;
+    [[maybe_unused]] __shared__ int s_tile_meta[2];
 
     const int kvh = blockIdx.x, t = blockIdx.y;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -1499,15 +1554,14 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
     for (int base = 0; base < count; base += kTile) {
         const int nvalid = min(kTile, count - base);
         const int pos_b = first + base;
-        const int lb0 = pos_b >> a.block_shift;
-        const int off0 = pos_b & a.block_mask;
         [[maybe_unused]] bool single_block = true;
         [[maybe_unused]] size_t phys0 = 0, phys1 = 0;
         [[maybe_unused]] int split_j = nvalid;
-        [[maybe_unused]] int n_blk = 1;
         if constexpr (kMultiBlock) {
-            n_blk = (off0 + nvalid + a.block_mask) >> a.block_shift;
             if (tid == 0) {
+                const int lb0 = pos_b >> a.block_shift;
+                const int off0 = pos_b & a.block_mask;
+                const int n_blk = (off0 + nvalid + a.block_mask) >> a.block_shift;
                 int p = 0;
                 for (int b = 0; b < n_blk; ++b) {
                     const uint32_t pb = (lb0 + b < a.max_blocks) ? a.block_table[lb0 + b] : kNullBlock;
@@ -1516,6 +1570,8 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
                     }
                     s_tile_pb[b] = pb;
                 }
+                s_tile_meta[0] = off0;
+                s_tile_meta[1] = n_blk;
                 s_tile_poison = p;
             }
             __syncthreads();
@@ -1524,6 +1580,8 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
                 break;
             }
         } else {
+            const int lb0 = pos_b >> a.block_shift;
+            const int off0 = pos_b & a.block_mask;
             single_block = (off0 + nvalid) <= a.block_tokens;
             const uint32_t pb0 = (lb0 < a.max_blocks) ? a.block_table[lb0] : kNullBlock;
             const uint32_t pb1 =
@@ -1544,7 +1602,8 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
             if (j < nvalid) {
                 size_t phys_cell;
                 if constexpr (kMultiBlock) {
-                    const int rel = off0 + j;
+                    const int tile_off0 = s_tile_meta[0];
+                    const int rel = tile_off0 + j;
                     phys_cell = (size_t)s_tile_pb[rel >> a.block_shift] * a.block_stride_cells +
                                 (size_t)(rel & a.block_mask);
                 } else {
@@ -1619,29 +1678,26 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
                 const signed char *vcol = v_codes_h + d;
                 const unsigned short *vrow = v_scales_h + (d / kQuant);
                 if constexpr (kMultiBlock) {
+                    const int tile_n_blk = s_tile_meta[1];
                     int j_cur = 0;
-                    int off_cur = off0;
-                    for (int b = 0; b < n_blk; ++b) {
+                    int off_cur = s_tile_meta[0];
+#pragma unroll 1
+                    for (int b = 0; b < tile_n_blk; ++b) {
                         const int take = min(nvalid - j_cur, a.block_tokens - off_cur);
                         const size_t phys =
                             (size_t)s_tile_pb[b] * a.block_stride_cells + (size_t)off_cur;
-                        const signed char *vc = vcol + phys * D;
-                        const unsigned short *vs = vrow + phys * groups;
-                        for (int jj = 0; jj < take; ++jj) {
-                            const float v = h2f(vs[(size_t)jj * groups]) * (float)vc[(size_t)jj * D];
-                            kv8_bt_accum_pv_row<G>(s_p[j_cur + jj], v, acc[vd]);
-                        }
+                        kv8_bt_accum_v_span_compact<D, G>(vcol + phys * D, vrow + phys * groups,
+                                                          s_p, j_cur, take, acc[vd]);
                         j_cur += take;
                         off_cur = 0;
                     }
                 } else {
-#pragma unroll 4
-                    for (int j = 0; j < nvalid; ++j) {
-                        const size_t phys_cell =
-                            (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
-                        const float v =
-                            h2f(vrow[phys_cell * groups]) * (float)vcol[phys_cell * D];
-                        kv8_bt_accum_pv_row<G>(s_p[j], v, acc[vd]);
+                    const int n0 = single_block ? nvalid : min(nvalid, split_j);
+                    kv8_bt_accum_v_span<D, G>(vcol + phys0 * D, vrow + phys0 * groups, s_p, 0, n0,
+                                              acc[vd]);
+                    if (n0 < nvalid) {
+                        kv8_bt_accum_v_span<D, G>(vcol + phys1 * D, vrow + phys1 * groups, s_p, n0,
+                                                  nvalid - n0, acc[vd]);
                     }
                 }
             }
