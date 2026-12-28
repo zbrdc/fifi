@@ -4048,6 +4048,59 @@ pub(crate) struct ActiveHostKvStagePool {
     bytes_staged: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stage_plane_head_runs<'a>(
+    ctx: &CudaContext,
+    copy_stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    buf: &DeviceBuffer,
+    shape: Kv8BtSlabShape,
+    is_scale: bool,
+    kv_head: usize,
+    active_phys: &[u32],
+    blocks: &[&'a [u8]],
+    slice_off: usize,
+    slen: usize,
+    slices: &mut Vec<&'a [u8]>,
+) -> Result<u64, EngError> {
+    let n_blocks = active_phys.len();
+    let mut staged_bytes = 0u64;
+    let mut pos = 0usize;
+    while pos < n_blocks {
+        let p0 = active_phys[pos] as usize;
+        let off0 = shape.plane_block_byte_offset(is_scale, kv_head, p0);
+        let mut run_end = pos + 1;
+        while run_end < n_blocks {
+            let pn = active_phys[run_end] as usize;
+            let run_span = (run_end - pos).checked_mul(slen);
+            let expect = run_span.and_then(|s| off0.checked_add(s));
+            let actual = shape.plane_block_byte_offset(is_scale, kv_head, pn);
+            if expect != Some(actual) {
+                break;
+            }
+            run_end += 1;
+        }
+        slices.clear();
+        slices.extend(
+            blocks[pos..run_end]
+                .iter()
+                .map(|blk| &blk[slice_off..slice_off + slen]),
+        );
+        if let Err(err) =
+            staging.write_contiguous_blocks_async(ctx, copy_stream, buf, off0, slen, slices)
+        {
+            let _ = staging.drain_all(copy_stream);
+            return Err(err);
+        }
+        let run_bytes = (run_end - pos).checked_mul(slen).ok_or_else(|| {
+            EngError::BadRequest("active_host_kv_stage: run bytes overflow".into())
+        })?;
+        staged_bytes = staged_bytes.saturating_add(run_bytes as u64);
+        pos = run_end;
+    }
+    Ok(staged_bytes)
+}
+
 impl ActiveHostKvStagePool {
     /// Reserves `2 * wave_blocks` staging blocks from `pool` and allocates fixed-address wave
     /// block-table buffers (`u32[wave_blocks]` each) plus stream-handoff [`DeviceEvent`]s.
@@ -4145,23 +4198,12 @@ impl ActiveHostKvStagePool {
         slot.device_table.range(0, self.wave_blocks * 4)
     }
 
-    /// Stages one cold-KV wave (`<= wave_blocks` full 128-token blocks per layer, packed in the
-    /// canonical `[k_codes, k_scales, v_codes, v_scales]` head-major per-block payload layout used
-    /// by `SessionParkStore`) onto `copy_stream` using `staging` (`PingPongStaging`).
-    ///
-    /// Waits on the GPU-side `compute_done` fence before overwriting a previously consumed buffer
-    /// (zero host stall) and updates the buffer's fixed-VA `device_table` in place.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn stage_wave_async(
-        &mut self,
-        ctx: &CudaContext,
-        copy_stream: &DeviceStream,
+    fn validate_stage_wave_inputs(
+        &self,
         pool: &GpuKvBlockPool,
-        staging: &mut PingPongStaging,
         layer_payloads: &[&[&[u8]]],
         valid_tokens: usize,
-        cancel: &AtomicBool,
-    ) -> Result<Option<ActiveKvWaveHandle>, EngError> {
+    ) -> Result<(usize, usize, usize), EngError> {
         if layer_payloads.len() != pool.num_layers() {
             return Err(EngError::BadRequest(format!(
                 "active_host_kv_stage: layer count {} != pool layers {}",
@@ -4219,6 +4261,29 @@ impl ActiveHostKvStagePool {
                 }
             }
         }
+        Ok((n_blocks, code_slice_bytes, scale_slice_bytes))
+    }
+
+    /// Stages one cold-KV wave (`<= wave_blocks` full 128-token blocks per layer, packed in the
+    /// canonical `[k_codes, k_scales, v_codes, v_scales]` head-major per-block payload layout used
+    /// by `SessionParkStore`) onto `copy_stream` using `staging` (`PingPongStaging`).
+    ///
+    /// Waits on the GPU-side `compute_done` fence before overwriting a previously consumed buffer
+    /// (zero host stall) and updates the buffer's fixed-VA `device_table` in place.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_wave_async(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        pool: &GpuKvBlockPool,
+        staging: &mut PingPongStaging,
+        layer_payloads: &[&[&[u8]]],
+        valid_tokens: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Option<ActiveKvWaveHandle>, EngError> {
+        let (n_blocks, code_slice_bytes, scale_slice_bytes) =
+            self.validate_stage_wave_inputs(pool, layer_payloads, valid_tokens)?;
+        let shape = pool.shape();
         if cancel.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -4262,44 +4327,21 @@ impl ActiveHostKvStagePool {
             for (plane_idx, is_scale, slen) in plane_spec {
                 let buf = planes[plane_idx];
                 for kv_head in 0..shape.n_kv_head {
-                    let mut pos = 0usize;
-                    while pos < n_blocks {
-                        let p0 = active_phys[pos] as usize;
-                        let off0 = shape.plane_block_byte_offset(is_scale, kv_head, p0);
-                        let mut run_end = pos + 1;
-                        while run_end < n_blocks {
-                            let pn = active_phys[run_end] as usize;
-                            let run_span = (run_end - pos).checked_mul(slen);
-                            let expect = run_span.and_then(|s| off0.checked_add(s));
-                            let actual = shape.plane_block_byte_offset(is_scale, kv_head, pn);
-                            if expect != Some(actual) {
-                                break;
-                            }
-                            run_end += 1;
-                        }
-                        slices.clear();
-                        slices.extend(
-                            blocks[pos..run_end]
-                                .iter()
-                                .map(|blk| &blk[slice_off..slice_off + slen]),
-                        );
-                        if let Err(err) = staging.write_contiguous_blocks_async(
-                            ctx,
-                            copy_stream,
-                            buf,
-                            off0,
-                            slen,
-                            &slices,
-                        ) {
-                            let _ = staging.drain_all(copy_stream);
-                            return Err(err);
-                        }
-                        let run_bytes = (run_end - pos).checked_mul(slen).ok_or_else(|| {
-                            EngError::BadRequest("active_host_kv_stage: run bytes overflow".into())
-                        })?;
-                        staged_bytes = staged_bytes.saturating_add(run_bytes as u64);
-                        pos = run_end;
-                    }
+                    let head_bytes = stage_plane_head_runs(
+                        ctx,
+                        copy_stream,
+                        staging,
+                        buf,
+                        shape,
+                        is_scale,
+                        kv_head,
+                        active_phys,
+                        blocks,
+                        slice_off,
+                        slen,
+                        &mut slices,
+                    )?;
+                    staged_bytes = staged_bytes.saturating_add(head_bytes);
                     slice_off += slen;
                 }
             }
