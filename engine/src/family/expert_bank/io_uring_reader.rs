@@ -120,13 +120,67 @@ fn validate_geometry(
     Ok(aligned)
 }
 
+/// Clamps `requested_qd` to a power of two within half of `memlock_soft_bytes`.
+///
+/// The other half stays reserved for ring pages and peer locked buffers.
+/// A return value of `0` indicates one slot exceeds `memlock_soft_bytes`.
+/// A return value of `1` indicates one slot fits within `memlock_soft_bytes`.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+pub(crate) fn clamp_qd_for_memlock_limit(
+    requested_qd: u32,
+    aligned_slot_bytes: usize,
+    memlock_soft_bytes: Option<u64>,
+) -> u32 {
+    if requested_qd == 0 || aligned_slot_bytes == 0 {
+        return 0;
+    }
+    let Some(soft_bytes) = memlock_soft_bytes else {
+        return 1u32 << requested_qd.ilog2();
+    };
+    let slot_u64 = aligned_slot_bytes as u64;
+    if soft_bytes < slot_u64 {
+        return 0;
+    }
+    let usable = (soft_bytes / 2).max(slot_u64);
+    let max_slots = (usable / slot_u64).min(u64::from(requested_qd)) as u32;
+    1u32 << max_slots.ilog2()
+}
+
+type CoalescedRequests = (Vec<(u64, usize)>, Vec<Vec<(usize, usize)>>);
+
+/// Coalesces duplicate file offsets in a read batch while keeping exact per-request `(idx, len)`.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+pub(crate) fn coalesce_read_requests(requests: &[(u64, usize)]) -> CoalescedRequests {
+    use std::collections::HashMap;
+    let mut index_by_off: HashMap<u64, usize> = HashMap::with_capacity(requests.len());
+    let mut unique_reqs: Vec<(u64, usize)> = Vec::with_capacity(requests.len());
+    let mut groups: Vec<Vec<(usize, usize)>> = Vec::with_capacity(requests.len());
+    for (req_idx, &(off, len)) in requests.iter().enumerate() {
+        if let Some(&u) = index_by_off.get(&off) {
+            if len > unique_reqs[u].1 {
+                unique_reqs[u].1 = len;
+            }
+            groups[u].push((req_idx, len));
+        } else {
+            let u = unique_reqs.len();
+            index_by_off.insert(off, u);
+            unique_reqs.push((off, len));
+            groups.push(vec![(req_idx, len)]);
+        }
+    }
+    (unique_reqs, groups)
+}
+
 #[cfg(target_os = "linux")]
 #[allow(
     unsafe_code,
     reason = "Linux io_uring ring mmap, registered fixed buffers, and syscall FFI"
 )]
 mod imp {
-    use super::{IoUringFallbackReason, IoUringProbeReport, MAX_RW_COUNT, validate_geometry};
+    use super::{
+        IoUringFallbackReason, IoUringProbeReport, MAX_RW_COUNT, clamp_qd_for_memlock_limit,
+        coalesce_read_requests, validate_geometry,
+    };
     use crate::EngError;
     use rustix::fd::{AsRawFd, OwnedFd};
     use rustix::io::Errno;
@@ -387,6 +441,13 @@ mod imp {
         }
     }
 
+    struct SlotCompletion<'a> {
+        wave_idx: usize,
+        res: i32,
+        unique_len: usize,
+        group: &'a [(usize, usize)],
+    }
+
     /// Exclusive Linux `io_uring` reader holding registered page-aligned fixed buffers.
     pub(crate) struct FixedBufferUringReader {
         ring_fd: OwnedFd,
@@ -397,14 +458,69 @@ mod imp {
         align_bytes: usize,
         buffers_registered: bool,
         poisoned: bool,
+        #[cfg(test)]
+        last_batch_unique_sqes: usize,
     }
 
     // SAFETY: `FixedBufferUringReader` exclusively owns its ring FD, mmap regions, and registered
     // buffer allocation with no shared interior mutability.
     unsafe impl Send for FixedBufferUringReader {}
 
+    fn open_with_exact_qd(
+        queue_depth: u32,
+        aligned_slot: usize,
+        align_bytes: usize,
+    ) -> Result<(FixedBufferUringReader, IoUringProbeReport), IoUringFallbackReason> {
+        let mut params = io_uring_params::default();
+        // SAFETY: `params` is zero-initialized with no `ATTACH_WQ` flag.
+        let ring_fd = unsafe { io_uring_setup(queue_depth, &mut params) }
+            .map_err(|e| IoUringFallbackReason::SetupDenied(e.raw_os_error()))?;
+        let maps = RingMaps::map(&ring_fd, &params)?;
+        let total_bytes = (queue_depth as usize) * aligned_slot;
+        let buf = AlignedSlabBuf::allocate(total_bytes, align_bytes)?;
+        let iovecs: Vec<iovec> = (0..queue_depth as usize)
+            .map(|i| iovec {
+                iov_base: buf.slot_ptr(i, aligned_slot).cast::<c_void>(),
+                iov_len: aligned_slot,
+            })
+            .collect();
+        // SAFETY: every `iovec` points to live, disjoint memory owned by `buf` for the full
+        // lifetime of registration (unregistered before `buf` drops).
+        unsafe {
+            io_uring_register(
+                &ring_fd,
+                IoringRegisterOp::RegisterBuffers,
+                iovecs.as_ptr().cast::<c_void>(),
+                queue_depth,
+            )
+        }
+        .map_err(|e| IoUringFallbackReason::RegisterBuffersDenied(e.raw_os_error()))?;
+        let report = IoUringProbeReport {
+            active: true,
+            queue_depth,
+            registered_slot_bytes: aligned_slot,
+            fallback: None,
+        };
+        Ok((
+            FixedBufferUringReader {
+                ring_fd,
+                maps,
+                buf: ManuallyDrop::new(buf),
+                queue_depth,
+                slot_bytes: aligned_slot,
+                align_bytes,
+                buffers_registered: true,
+                poisoned: false,
+                #[cfg(test)]
+                last_batch_unique_sqes: 0,
+            },
+            report,
+        ))
+    }
+
     impl FixedBufferUringReader {
-        /// Probes Linux `io_uring` and registers `queue_depth` aligned buffers of `slot_bytes`.
+        /// Probes Linux `io_uring` and registers up to `queue_depth` aligned buffers of
+        /// `slot_bytes`, clamping to `RLIMIT_MEMLOCK` and halving on `ENOMEM` down to `1`.
         pub(crate) fn probe_and_open(
             queue_depth: u32,
             slot_bytes: usize,
@@ -414,70 +530,28 @@ mod imp {
                 Ok(n) => n,
                 Err(reason) => return (None, IoUringProbeReport::inactive(reason)),
             };
-            let mut params = io_uring_params::default();
-            // SAFETY: `params` is zero-initialized with no `ATTACH_WQ` flag.
-            let ring_fd = match unsafe { io_uring_setup(queue_depth, &mut params) } {
-                Ok(fd) => fd,
-                Err(e) => {
-                    return (
-                        None,
-                        IoUringProbeReport::inactive(IoUringFallbackReason::SetupDenied(
-                            e.raw_os_error(),
-                        )),
-                    );
-                }
-            };
-            let maps = match RingMaps::map(&ring_fd, &params) {
-                Ok(m) => m,
-                Err(reason) => return (None, IoUringProbeReport::inactive(reason)),
-            };
-            let total_bytes = (queue_depth as usize) * aligned_slot;
-            let buf = match AlignedSlabBuf::allocate(total_bytes, align_bytes) {
-                Ok(b) => b,
-                Err(reason) => return (None, IoUringProbeReport::inactive(reason)),
-            };
-            let iovecs: Vec<iovec> = (0..queue_depth as usize)
-                .map(|i| iovec {
-                    iov_base: buf.slot_ptr(i, aligned_slot).cast::<c_void>(),
-                    iov_len: aligned_slot,
-                })
-                .collect();
-            // SAFETY: every `iovec` points to live, disjoint memory owned by `buf` for the full
-            // lifetime of registration (unregistered before `buf` drops).
-            if let Err(e) = unsafe {
-                io_uring_register(
-                    &ring_fd,
-                    IoringRegisterOp::RegisterBuffers,
-                    iovecs.as_ptr().cast::<c_void>(),
-                    queue_depth,
-                )
-            } {
+            let memlock_soft =
+                rustix::process::getrlimit(rustix::process::Resource::Memlock).current;
+            let mut qd = clamp_qd_for_memlock_limit(queue_depth, aligned_slot, memlock_soft);
+            if qd == 0 {
                 return (
                     None,
                     IoUringProbeReport::inactive(IoUringFallbackReason::RegisterBuffersDenied(
-                        e.raw_os_error(),
+                        Errno::NOMEM.raw_os_error(),
                     )),
                 );
             }
-            let report = IoUringProbeReport {
-                active: true,
-                queue_depth,
-                registered_slot_bytes: aligned_slot,
-                fallback: None,
-            };
-            (
-                Some(Self {
-                    ring_fd,
-                    maps,
-                    buf: ManuallyDrop::new(buf),
-                    queue_depth,
-                    slot_bytes: aligned_slot,
-                    align_bytes,
-                    buffers_registered: true,
-                    poisoned: false,
-                }),
-                report,
-            )
+            loop {
+                match open_with_exact_qd(qd, aligned_slot, align_bytes) {
+                    Ok((reader, report)) => return (Some(reader), report),
+                    Err(IoUringFallbackReason::RegisterBuffersDenied(e))
+                        if e == Errno::NOMEM.raw_os_error() && qd > 1 =>
+                    {
+                        qd /= 2;
+                    }
+                    Err(reason) => return (None, IoUringProbeReport::inactive(reason)),
+                }
+            }
         }
 
         /// Returns the registered byte capacity per fixed buffer slot.
@@ -489,6 +563,11 @@ mod imp {
         #[allow(dead_code)]
         pub(crate) const fn is_poisoned(&self) -> bool {
             self.poisoned
+        }
+
+        #[cfg(test)]
+        pub(crate) const fn last_batch_unique_sqes(&self) -> usize {
+            self.last_batch_unique_sqes
         }
 
         /// Reads `(file_offset, logical_len)` requests in waves through registered fixed buffers.
@@ -511,19 +590,28 @@ mod imp {
                 ));
             }
             if requests.is_empty() {
+                #[cfg(test)]
+                {
+                    self.last_batch_unique_sqes = 0;
+                }
                 return Ok(Vec::new());
             }
             self.validate_requests(requests)?;
+            let (unique_reqs, groups) = coalesce_read_requests(requests);
+            #[cfg(test)]
+            {
+                self.last_batch_unique_sqes = unique_reqs.len();
+            }
             let raw_fd = file.as_raw_fd();
             let max_wave = self.queue_depth as usize;
             let mut item_errors = Vec::new();
             let mut base = 0usize;
-            while base < requests.len() {
-                let end = (base + max_wave).min(requests.len());
+            while base < unique_reqs.len() {
+                let end = (base + max_wave).min(unique_reqs.len());
                 self.run_wave(
                     raw_fd,
-                    base,
-                    &requests[base..end],
+                    &unique_reqs[base..end],
+                    &groups[base..end],
                     &mut on_slot,
                     &mut item_errors,
                 )?;
@@ -599,11 +687,59 @@ mod imp {
             }
         }
 
+        fn dispatch_completed_slot<F>(
+            &self,
+            slot: SlotCompletion<'_>,
+            on_slot: &mut F,
+            item_errors: &mut Vec<(usize, EngError)>,
+            fatal_err: &mut Option<EngError>,
+        ) where
+            F: FnMut(usize, &[u8]) -> Result<(), EngError>,
+        {
+            if slot.res < 0 {
+                let errno = slot
+                    .res
+                    .checked_neg()
+                    .map_or(Errno::IO, Errno::from_raw_os_error);
+                for &(req_idx, _) in slot.group {
+                    item_errors.push((
+                        req_idx,
+                        EngError::Checkpoint(format!(
+                            "io_uring_reader: read {req_idx} failed: {errno}"
+                        )),
+                    ));
+                }
+                return;
+            }
+            let got = slot.res as usize;
+            let ready_len = got.min(slot.unique_len);
+            // SAFETY: CQE completion guarantees the kernel finished writing `got` bytes
+            // (`ready_len <= got` and `ready_len <= unique_len <= slot_bytes`) into `wave_idx`.
+            let data = unsafe {
+                self.buf
+                    .slot_slice(slot.wave_idx, self.slot_bytes, ready_len)
+            };
+            for &(req_idx, expected) in slot.group {
+                if got < expected {
+                    item_errors.push((
+                        req_idx,
+                        EngError::Checkpoint(format!(
+                            "io_uring_reader: short read on {req_idx}: got {got} < expected {expected}"
+                        )),
+                    ));
+                } else if fatal_err.is_none()
+                    && let Err(err) = on_slot(req_idx, &data[..expected])
+                {
+                    *fatal_err = Some(err);
+                }
+            }
+        }
+
         fn run_wave<F>(
             &mut self,
             raw_fd: i32,
-            base: usize,
             wave: &[(u64, usize)],
+            wave_groups: &[Vec<(usize, usize)>],
             on_slot: &mut F,
             item_errors: &mut Vec<(usize, EngError)>,
         ) -> Result<(), EngError>
@@ -688,37 +824,17 @@ mod imp {
                         }
                         continue;
                     }
-                    let req_idx = base + wave_idx;
-                    let expected = wave[wave_idx].1;
-                    if res < 0 {
-                        let errno = Errno::from_raw_os_error(-res);
-                        item_errors.push((
-                            req_idx,
-                            EngError::Checkpoint(format!(
-                                "io_uring_reader: read {req_idx} failed: {errno}"
-                            )),
-                        ));
-                        continue;
-                    }
-                    let got = res as usize;
-                    if got < expected {
-                        item_errors.push((
-                            req_idx,
-                            EngError::Checkpoint(format!(
-                                "io_uring_reader: short read on {req_idx}: got {got} < expected {expected}"
-                            )),
-                        ));
-                        continue;
-                    }
-                    if fatal_err.is_none() {
-                        // SAFETY: CQE completion guarantees the kernel finished writing `got` bytes
-                        // (`got >= expected`) into slot `wave_idx`.
-                        let data =
-                            unsafe { self.buf.slot_slice(wave_idx, self.slot_bytes, expected) };
-                        if let Err(err) = on_slot(req_idx, data) {
-                            fatal_err = Some(err);
-                        }
-                    }
+                    self.dispatch_completed_slot(
+                        SlotCompletion {
+                            wave_idx,
+                            res,
+                            unique_len: wave[wave_idx].1,
+                            group: &wave_groups[wave_idx],
+                        },
+                        on_slot,
+                        item_errors,
+                        &mut fatal_err,
+                    );
                 }
                 self.maps.cq_head().store(cq_head, Ordering::Release);
             }
@@ -780,7 +896,8 @@ mod imp {
                 }
             }
             if safe_to_free {
-                // SAFETY: buffer is no longer registered with the kernel or ring is unpoisoned.
+                // SAFETY: buffer is no longer registered with the kernel (never registered or
+                // unregistered cleanly above).
                 unsafe { ManuallyDrop::drop(&mut self.buf) };
             }
         }
@@ -860,6 +977,138 @@ mod tests {
                 parse_io_uring_opt_in_value(Some(bad)),
                 Err(EngError::BadRequest(_))
             ));
+        }
+    }
+
+    #[test]
+    fn clamp_qd_for_memlock_limit_bounds_to_power_of_two_and_rejects_tiny_limit() {
+        assert_eq!(clamp_qd_for_memlock_limit(128, 139_264, None), 128);
+        assert_eq!(clamp_qd_for_memlock_limit(64, 4_096, None), 64);
+        assert_eq!(
+            clamp_qd_for_memlock_limit(128, 139_264, Some(8 * 1024 * 1024)),
+            16
+        );
+        assert_eq!(
+            clamp_qd_for_memlock_limit(128, 69_632, Some(8 * 1024 * 1024)),
+            32
+        );
+        assert_eq!(
+            clamp_qd_for_memlock_limit(128, 4_096, Some(8 * 1024 * 1024)),
+            128
+        );
+        assert_eq!(clamp_qd_for_memlock_limit(64, 139_264, Some(204_800)), 1);
+        assert_eq!(clamp_qd_for_memlock_limit(64, 139_264, Some(139_264)), 1);
+        assert_eq!(clamp_qd_for_memlock_limit(64, 139_264, Some(278_528)), 1);
+        assert_eq!(clamp_qd_for_memlock_limit(48, 4_096, None), 32);
+        assert_eq!(clamp_qd_for_memlock_limit(64, 139_264, Some(65_536)), 0);
+        assert_eq!(clamp_qd_for_memlock_limit(0, 4_096, None), 0);
+        assert_eq!(clamp_qd_for_memlock_limit(16, 0, None), 0);
+    }
+
+    #[test]
+    fn coalesce_read_requests_dedups_offsets_and_keeps_max_len() {
+        let (u_empty, g_empty) = coalesce_read_requests(&[]);
+        assert!(u_empty.is_empty());
+        assert!(g_empty.is_empty());
+
+        let reqs = [
+            (0u64, 4_096usize),
+            (16_384, 8_192),
+            (0, 16_384),
+            (32_768, 4_096),
+            (0, 4_096),
+            (16_384, 4_096),
+        ];
+        let (unique, groups) = coalesce_read_requests(&reqs);
+        assert_eq!(unique, vec![(0, 16_384), (16_384, 8_192), (32_768, 4_096)]);
+        assert_eq!(
+            groups,
+            vec![
+                vec![(0, 4_096), (2, 16_384), (4, 4_096)],
+                vec![(1, 8_192), (5, 4_096)],
+                vec![(3, 4_096)],
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn io_uring_reader_clamps_qd_and_coalesces_duplicate_offsets() {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+        const SLOT: usize = 139_264;
+        const ALIGN: usize = 4_096;
+        let (reader, report) = FixedBufferUringReader::probe_and_open(128, SLOT, ALIGN);
+        let Some(mut reader) = reader else {
+            eprintln!(
+                "skipping io_uring clamp/coalesce test: {:?}",
+                report.fallback
+            );
+            return;
+        };
+        assert!(report.active);
+        assert!(report.queue_depth >= 1 && report.queue_depth.is_power_of_two());
+        assert!(report.queue_depth <= 128);
+        assert_eq!(report.registered_slot_bytes, SLOT);
+        if let Some(soft) = rustix::process::getrlimit(rustix::process::Resource::Memlock).current
+            && soft <= 8 * 1024 * 1024
+        {
+            assert!(
+                report.queue_depth <= 16,
+                "expected clamped qd <= 16 under soft={soft}, got {}",
+                report.queue_depth
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uring-coalesce.slab");
+        let stride = SLOT;
+        let blocks = 4usize;
+        let mut backing = vec![0u8; blocks * stride];
+        for b in 0..blocks {
+            let start = b * stride;
+            for i in 0..stride {
+                backing[start + i] = ((b.wrapping_mul(41) + i.wrapping_mul(19)) & 0xff) as u8;
+            }
+        }
+        std::fs::write(&path, &backing).unwrap();
+        std::fs::File::open(&path).unwrap().sync_all().unwrap();
+
+        let direct = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlags::DIRECT.bits() as i32)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("skipping O_DIRECT coalesce test: {e}");
+                return;
+            }
+        };
+        let buffered = std::fs::File::open(&path).unwrap();
+        let reqs = [
+            (0u64, 4_096usize),
+            (stride as u64, 16_384),
+            (0u64, 16_384),
+            ((2 * stride) as u64, 4_096),
+            (0u64, 4_096),
+            (stride as u64, 8_192),
+        ];
+        let mut got: Vec<Vec<u8>> = vec![Vec::new(); reqs.len()];
+        let errs = reader
+            .read_batch_with(&direct, &reqs, |idx, bytes| {
+                got[idx] = bytes.to_vec();
+                Ok(())
+            })
+            .unwrap();
+        assert!(errs.is_empty(), "unexpected item errors: {errs:?}");
+        assert_eq!(reader.last_batch_unique_sqes(), 3);
+        assert!(reader.last_batch_unique_sqes() < reqs.len());
+        for (idx, &(off, len)) in reqs.iter().enumerate() {
+            let mut want = vec![0u8; len];
+            buffered.read_exact_at(&mut want, off).unwrap();
+            assert_eq!(got[idx], want, "mismatch at req {idx} off={off} len={len}");
         }
     }
 
@@ -974,6 +1223,10 @@ mod tests {
             eprintln!("skipping nvme_pread_vs_io_uring_qd_matrix_probe: {report:?}");
             return;
         };
+        eprintln!(
+            "nvme_pread_vs_io_uring_qd_matrix_probe: active qd={} slot_bytes={}",
+            report.queue_depth, report.registered_slot_bytes
+        );
         let mut pread_alloc = imp::AlignedSlabBuf::allocate(MAX_BLOCK, ALIGN).unwrap();
         // SAFETY: `pread_alloc` holds `MAX_BLOCK` initialized aligned bytes owned by this test.
         let pread_buf = unsafe { pread_alloc.slot_slice_mut(MAX_BLOCK) };
