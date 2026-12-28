@@ -324,11 +324,8 @@ impl Drop for VulkanBuffer {
 mod tests {
     use super::*;
 
-    /// The name that the Mesa software rasterizer reports.
-    const LAVAPIPE: &str = "llvmpipe";
-
     fn context() -> VulkanContext {
-        VulkanContext::new(Some(LAVAPIPE)).expect("lavapipe context")
+        super::super::test_context()
     }
 
     #[test]

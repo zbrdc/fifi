@@ -1,8 +1,8 @@
 //! The Vulkan device tree.
 //!
 //! Stage 0 serves the first device operations through the shared device contract
-//! (`family::step::rows::Device`) on a Vulkan 1.3 device. The tree is verified on the Mesa
-//! software rasterizer (lavapipe). No GPU run exists yet.
+//! (`family::step::rows::Device`) on a Vulkan 1.3 device. The device tests select a target with
+//! `FIFI_VULKAN_DEVICE` and default to the Mesa software rasterizer (`llvmpipe`).
 
 // The tree calls the Vulkan driver directly. This is the one scoped `allow(unsafe_code)` of the
 // tree, and every unsafe block states its safety argument.
@@ -25,6 +25,24 @@ pub use device::{VulkanRange, VulkanStream, VulkanUnsupported};
 pub use matvec::VulkanDenseDtype;
 pub use pipeline::{ComputePipeline, DescriptorPool, PipelineId};
 pub use shader::Shader;
+
+/// Opens the test device selected by `FIFI_VULKAN_DEVICE`.
+///
+/// The value `auto` opens the first compute device that supports Vulkan 1.3 or newer. An unset
+/// or empty value opens `llvmpipe`. Any other value matches a substring of the device name.
+#[cfg(test)]
+pub(crate) fn test_context() -> VulkanContext {
+    match VulkanContext::selector_from_env().expect("valid FIFI_VULKAN_DEVICE") {
+        context::VulkanDeviceSelector::Unset => {
+            VulkanContext::new(Some("llvmpipe")).expect("llvmpipe context")
+        }
+        context::VulkanDeviceSelector::Auto => {
+            VulkanContext::new(None).expect("auto vulkan context")
+        }
+        context::VulkanDeviceSelector::Substring(selector) => VulkanContext::new(Some(&selector))
+            .unwrap_or_else(|error| panic!("vulkan context for {selector:?}: {error:?}")),
+    }
+}
 
 // TODO(vulkan-lcg-helper-order): a shared test-data helper for the kernels replaces this one.
 /// `count` f32 values in `[-1.0, 1.0)` from a linear congruential generator that starts at

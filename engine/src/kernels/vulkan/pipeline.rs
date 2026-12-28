@@ -300,9 +300,33 @@ impl PipelineId {
 }
 
 /// The workgroup count that covers `count` invocations with workgroups of `workgroup_size`.
-// TODO(vulkan-workgroups-clamp): clamp the count to max_compute_workgroup_count.
 pub fn workgroups(count: u32, workgroup_size: u32) -> [u32; 3] {
     [count.div_ceil(workgroup_size), 1, 1]
+}
+
+/// Validates and computes the workgroup count against `max_x`.
+///
+/// # Errors
+///
+/// Returns [`EngError::BadRequest`] for a zero `workgroup_size` or a count above `max_x`.
+pub fn checked_workgroups(
+    count: u32,
+    workgroup_size: u32,
+    max_x: u32,
+) -> Result<[u32; 3], EngError> {
+    if workgroup_size == 0 {
+        return Err(EngError::BadRequest(
+            "workgroup size must be above zero".to_owned(),
+        ));
+    }
+    let groups = workgroups(count, workgroup_size);
+    if groups[0] > max_x {
+        return Err(EngError::BadRequest(format!(
+            "dispatch of {} workgroups exceeds max_compute_workgroup_count[0] ({max_x})",
+            groups[0]
+        )));
+    }
+    Ok(groups)
 }
 
 /// Records the bind of `pipeline` and `set`, the push constants `push`, and a dispatch of
@@ -348,9 +372,6 @@ mod tests {
     use super::super::shader::ROW_ADD_F32;
     use super::*;
 
-    /// The name that the Mesa software rasterizer reports.
-    const LAVAPIPE: &str = "llvmpipe";
-
     #[test]
     fn every_pipeline_id_names_its_slot() {
         for (slot, id) in PipelineId::ALL.into_iter().enumerate() {
@@ -359,9 +380,18 @@ mod tests {
     }
 
     #[test]
+    fn checked_workgroups_enforces_limit_and_nonzero_size() {
+        assert_eq!(checked_workgroups(256, 64, 4).expect("exact"), [4, 1, 1]);
+        let over = checked_workgroups(257, 64, 4).expect_err("over limit");
+        assert!(matches!(over, EngError::BadRequest(_)), "{over:?}");
+        let zero = checked_workgroups(1, 0, 4).expect_err("zero workgroup");
+        assert!(matches!(zero, EngError::BadRequest(_)), "{zero:?}");
+    }
+
+    #[test]
     #[ignore = "requires a Vulkan device (lavapipe or a GPU)"]
     fn a_pipeline_cache_round_trips_its_data() {
-        let context = VulkanContext::new(Some(LAVAPIPE)).expect("lavapipe context");
+        let context = super::super::test_context();
         let first = ComputePipeline::new(&context, &ROW_ADD_F32, &[]).expect("first pipeline");
         let data = first.cache_data().expect("cache data");
         assert!(!data.is_empty());

@@ -2,8 +2,9 @@
 //!
 //! [`VulkanContext::new`] opens the loader, creates an instance, and selects a physical device.
 //! The selector is a substring of the device name. Without a selector, the context takes the
-//! first device that has a compute queue. The context owns the loader, the instance, and the
-//! logical device, and it reports the device limits in a [`VulkanCapabilities`] record.
+//! first compute device that supports Vulkan 1.3 or newer. The context owns the loader, the
+//! instance, and the logical device, and it reports the device limits in a [`VulkanCapabilities`]
+//! record.
 //!
 //! The Vulkan bindings of `ash` 0.38 destroy nothing on drop. The drop of the context destroys
 //! the pipelines, then the logical device, then the instance. The loader handle is a field, so
@@ -31,12 +32,11 @@ fn fail(message: impl Into<String>) -> EngError {
     }
 }
 
-/// What the planner may assume about one Vulkan device.
+/// What the planner assumes about one Vulkan device.
 ///
-/// The record holds the limits that the backend derives its own bounds from: buffer offsets,
-/// storage ranges, workgroup sizes, and the subgroup size. A kernel reads the subgroup size from
-/// here, because a software rasterizer can report a subgroup of four.
-// TODO(vulkan-limits-dump): no code prints or serializes the limits of one device.
+/// The record holds the device limits and memory heap totals. The backend derives buffer offsets,
+/// storage ranges, workgroup sizes, and subgroup sizes from it. A kernel reads the subgroup size
+/// from here, because a software rasterizer reports a small subgroup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VulkanCapabilities {
     /// The device name that the driver reports.
@@ -49,11 +49,15 @@ pub struct VulkanCapabilities {
     pub vendor_id: u32,
     /// The device identifier that the vendor assigns.
     pub device_id: u32,
+    /// Total bytes across memory heaps carrying the device-local flag.
+    pub device_local_heap_bytes: u64,
+    /// Total bytes across unique memory heaps referenced by host-visible memory types.
+    pub host_visible_heap_bytes: u64,
     /// The required alignment of a storage buffer offset.
     pub min_storage_buffer_offset_alignment: u64,
-    /// The largest range that one storage buffer descriptor can cover.
+    /// The largest range that one storage buffer descriptor covers.
     pub max_storage_buffer_range: u64,
-    /// The shared memory that one workgroup can use, in bytes.
+    /// The shared memory that one workgroup uses, in bytes.
     pub max_compute_shared_memory_size: u32,
     /// The largest number of invocations in one workgroup.
     pub max_compute_workgroup_invocations: u32,
@@ -71,6 +75,36 @@ pub struct VulkanCapabilities {
     pub max_memory_allocation_count: u32,
     /// The queue family of the compute queue.
     pub queue_family: u32,
+}
+
+impl VulkanCapabilities {
+    /// Formats a concise summary of the device limits and memory heap sizes.
+    pub fn summary(&self) -> String {
+        let (maj, min, patch) = self.api_version;
+        let [gx, gy, gz] = self.max_compute_workgroup_count;
+        format!(
+            "{} type={:?} api={maj}.{min}.{patch} vendor=0x{:04x} device=0x{:04x} \
+             device_local_bytes={} host_visible_bytes={} min_ssbo_align={} max_ssbo_range={} \
+             max_shmem={} max_wg_inv={} max_wg_count=[{gx},{gy},{gz}] max_push={} \
+             subgroup={}/{}/{} max_allocs={} queue_family={}",
+            self.device_name,
+            self.device_type,
+            self.vendor_id,
+            self.device_id,
+            self.device_local_heap_bytes,
+            self.host_visible_heap_bytes,
+            self.min_storage_buffer_offset_alignment,
+            self.max_storage_buffer_range,
+            self.max_compute_shared_memory_size,
+            self.max_compute_workgroup_invocations,
+            self.max_push_constants_size,
+            self.min_subgroup_size,
+            self.subgroup_size,
+            self.max_subgroup_size,
+            self.max_memory_allocation_count,
+            self.queue_family,
+        )
+    }
 }
 
 /// One Vulkan device with its compute queue.
@@ -93,13 +127,32 @@ pub struct VulkanContext {
 
 impl VulkanContext {
     /// Opens the Vulkan device whose name contains `selector`. Without a selector, it opens the
-    /// first device that has a compute queue.
+    /// first compute device that supports Vulkan 1.3 or newer.
     ///
     /// # Errors
     ///
     /// Returns [`EngError::Backend`] for a missing loader, for a selector without a device, and
     /// for a failed Vulkan call. The message of a missing device lists the device names.
     pub fn new(selector: Option<&str>) -> Result<Self, EngError> {
+        Self::open_with(|instance| open_device(instance, selector))
+    }
+
+    /// Opens the Vulkan device at `index` in the instance device list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::Backend`] for a missing loader, an out-of-range index, an unsupported
+    /// device, or a failed Vulkan call.
+    pub fn open_index(index: usize) -> Result<Self, EngError> {
+        Self::open_with(|instance| open_device_index(instance, index))
+    }
+
+    /// Creates a Vulkan 1.3 instance and initializes the device chosen by `opener`.
+    fn open_with(
+        opener: impl FnOnce(
+            &ash::Instance,
+        ) -> Result<(vk::PhysicalDevice, String, u32, ash::Device), EngError>,
+    ) -> Result<Self, EngError> {
         // SAFETY: the call reads the Vulkan loader of the platform and returns an entry whose
         // functions are valid until its library is unloaded. The context keeps the entry as a
         // field until the instance is destroyed.
@@ -116,7 +169,7 @@ impl VulkanContext {
             )
         }
         .map_err(|error| fail(format!("create the instance: {error}")))?;
-        let (physical_device, name, queue_family, device) = match open_device(&instance, selector) {
+        let (physical_device, name, queue_family, device) = match opener(&instance) {
             Ok(opened) => opened,
             Err(error) => {
                 // SAFETY: the instance is valid, the failed step created no device, and no
@@ -130,7 +183,13 @@ impl VulkanContext {
         // SAFETY: the physical device comes from the instance.
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
-        let capabilities = read_capabilities(&instance, physical_device, name, queue_family);
+        let capabilities = read_capabilities(
+            &instance,
+            physical_device,
+            name,
+            queue_family,
+            &memory_properties,
+        );
         Ok(Self {
             pipelines: [const { OnceLock::new() }; PIPELINE_SLOTS],
             device,
@@ -141,6 +200,70 @@ impl VulkanContext {
             memory_properties,
             capabilities,
         })
+    }
+
+    /// Opens the Vulkan device named by `FIFI_VULKAN_DEVICE`.
+    ///
+    /// An unset value, an empty value, or `auto` opens the first Vulkan 1.3 compute device. Any
+    /// other value matches a substring of the device name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::BadRequest`] for a non-UTF-8 selector and [`EngError::Backend`] for a
+    /// missing loader, a missing device, or a failed call.
+    pub fn from_env() -> Result<Self, EngError> {
+        match Self::selector_from_env()? {
+            VulkanDeviceSelector::Unset | VulkanDeviceSelector::Auto => Self::new(None),
+            VulkanDeviceSelector::Substring(selector) => Self::new(Some(&selector)),
+        }
+    }
+
+    /// Reads the `FIFI_VULKAN_DEVICE` device selector from the process environment.
+    pub(crate) fn selector_from_env() -> Result<VulkanDeviceSelector, EngError> {
+        parse_device_selector(std::env::var("FIFI_VULKAN_DEVICE"))
+    }
+
+    /// Lists `(physical_device_index, device_name)` for every compute-capable Vulkan 1.3 device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::Backend`] for a missing loader or a failed Vulkan call.
+    pub fn enumerate_devices() -> Result<Vec<(usize, String)>, EngError> {
+        // SAFETY: the loader stays in scope until the temporary instance is destroyed.
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|error| fail(format!("load the Vulkan loader: {error}")))?;
+        let application = vk::ApplicationInfo::default()
+            .application_name(c"fifi")
+            .api_version(vk::API_VERSION_1_3);
+        // SAFETY: `entry` is loaded, and `application` outlives the call.
+        let instance = unsafe {
+            entry.create_instance(
+                &vk::InstanceCreateInfo::default().application_info(&application),
+                None,
+            )
+        }
+        .map_err(|error| fail(format!("create the instance: {error}")))?;
+        let result = (|| {
+            // SAFETY: `instance` is valid, and the call reads the device list.
+            let devices = unsafe { instance.enumerate_physical_devices() }
+                .map_err(|error| fail(format!("enumerate the physical devices: {error}")))?;
+            let mut found = Vec::new();
+            for (index, physical_device) in devices.into_iter().enumerate() {
+                if compute_queue_family(&instance, physical_device).is_none() {
+                    continue;
+                }
+                // SAFETY: `physical_device` comes from the enumeration above.
+                let properties =
+                    unsafe { instance.get_physical_device_properties(physical_device) };
+                if properties.api_version >= vk::API_VERSION_1_3 {
+                    found.push((index, device_name(&properties)));
+                }
+            }
+            Ok(found)
+        })();
+        // SAFETY: no logical device or child object was created on this temporary instance.
+        unsafe { instance.destroy_instance(None) };
+        result
     }
 
     /// The limits of the device.
@@ -204,7 +327,8 @@ impl VulkanContext {
         requirements: vk::MemoryRequirements,
         flags: vk::MemoryPropertyFlags,
     ) -> Option<u32> {
-        let count = self.memory_properties.memory_type_count as usize;
+        let count = (self.memory_properties.memory_type_count as usize)
+            .min(self.memory_properties.memory_types.len());
         self.memory_properties.memory_types[..count]
             .iter()
             .enumerate()
@@ -232,15 +356,47 @@ impl Drop for VulkanContext {
     }
 }
 
-/// Selects the compute device of `instance` that `selector` names and opens it with one queue.
-// TODO(vulkan-version-refusal-test): the refusal of a device below 1.3 has no test.
-fn open_device(
+/// Parsed value of the `FIFI_VULKAN_DEVICE` device selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VulkanDeviceSelector {
+    /// The variable is unset or empty.
+    Unset,
+    /// The variable selects the first Vulkan 1.3 compute device.
+    Auto,
+    /// The variable selects a device whose name contains the string.
+    Substring(String),
+}
+
+/// Parses a raw `FIFI_VULKAN_DEVICE` lookup result.
+fn parse_device_selector(
+    value: Result<String, std::env::VarError>,
+) -> Result<VulkanDeviceSelector, EngError> {
+    match value {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(VulkanDeviceSelector::Unset)
+            } else if trimmed.eq_ignore_ascii_case("auto") {
+                Ok(VulkanDeviceSelector::Auto)
+            } else {
+                Ok(VulkanDeviceSelector::Substring(trimmed.to_owned()))
+            }
+        }
+        Err(std::env::VarError::NotPresent) => Ok(VulkanDeviceSelector::Unset),
+        Err(std::env::VarError::NotUnicode(_)) => Err(EngError::BadRequest(
+            "FIFI_VULKAN_DEVICE is not valid UTF-8".to_owned(),
+        )),
+    }
+}
+
+/// Validates version and queue support, then creates one compute queue on `physical_device`.
+fn create_device_for_physical(
     instance: &ash::Instance,
-    selector: Option<&str>,
+    physical_device: vk::PhysicalDevice,
+    name: String,
 ) -> Result<(vk::PhysicalDevice, String, u32, ash::Device), EngError> {
-    let (physical_device, name) = select_device(instance, selector)?;
-    // SAFETY: the physical device comes from the enumeration of `instance`, and the call only
-    // reads its properties.
+    // SAFETY: the physical device comes from the enumeration of `instance`, and the call reads
+    // its properties.
     let version = unsafe { instance.get_physical_device_properties(physical_device) }.api_version;
     if version < vk::API_VERSION_1_3 {
         return Err(fail(format!(
@@ -267,38 +423,115 @@ fn open_device(
     Ok((physical_device, name, queue_family, device))
 }
 
-/// Selects the first compute device whose name contains `selector`. It takes the first compute
-/// device for `None`.
-// TODO(vulkan-version-selection): a first compute device below 1.3 hides a later qualifying one.
+/// Selects the compute device of `instance` that `selector` names and opens it with one queue.
+fn open_device(
+    instance: &ash::Instance,
+    selector: Option<&str>,
+) -> Result<(vk::PhysicalDevice, String, u32, ash::Device), EngError> {
+    let (physical_device, name) = select_device(instance, selector)?;
+    create_device_for_physical(instance, physical_device, name)
+}
+
+/// Opens the physical device at `index` in `instance` with one compute queue.
+fn open_device_index(
+    instance: &ash::Instance,
+    index: usize,
+) -> Result<(vk::PhysicalDevice, String, u32, ash::Device), EngError> {
+    // SAFETY: `instance` is a valid instance, and the call reads the device list.
+    let devices = unsafe { instance.enumerate_physical_devices() }
+        .map_err(|error| fail(format!("enumerate the physical devices: {error}")))?;
+    let physical_device = *devices.get(index).ok_or_else(|| {
+        fail(format!(
+            "device index {index} is out of range for {} Vulkan devices",
+            devices.len()
+        ))
+    })?;
+    // SAFETY: `physical_device` comes from the enumeration above.
+    let properties = unsafe { instance.get_physical_device_properties(physical_device) };
+    create_device_for_physical(instance, physical_device, device_name(&properties))
+}
+
+/// Chooses the index of the first qualifying compute device from `(api_version, name)` pairs.
+fn choose_compute_device(
+    candidates: &[(u32, String)],
+    selector: Option<&str>,
+) -> Result<usize, EngError> {
+    if candidates.is_empty() {
+        return Err(fail(
+            "no device has a compute queue; the compute devices are []",
+        ));
+    }
+    let available = candidates
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    match selector {
+        None => {
+            if let Some(index) = candidates
+                .iter()
+                .position(|(version, _)| *version >= vk::API_VERSION_1_3)
+            {
+                return Ok(index);
+            }
+            let rejected = candidates
+                .iter()
+                .map(|(version, name)| {
+                    format!(
+                        "{name} ({}.{})",
+                        vk::api_version_major(*version),
+                        vk::api_version_minor(*version)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(fail(format!(
+                "no compute device supports Vulkan 1.3 or newer; the compute devices are [{rejected}]"
+            )))
+        }
+        Some(wanted) => {
+            if let Some(index) = candidates.iter().position(|(version, name)| {
+                name.contains(wanted) && *version >= vk::API_VERSION_1_3
+            }) {
+                return Ok(index);
+            }
+            if let Some((version, name)) = candidates.iter().find(|(_, name)| name.contains(wanted))
+            {
+                return Err(fail(format!(
+                    "device {name} supports Vulkan {}.{}, and the backend needs 1.3",
+                    vk::api_version_major(*version),
+                    vk::api_version_minor(*version),
+                )));
+            }
+            Err(fail(format!(
+                "no device is named like {wanted:?}; the compute devices are [{available}]"
+            )))
+        }
+    }
+}
+
+/// Selects the first qualifying compute device whose name contains `selector`. Takes the first
+/// Vulkan 1.3 compute device for `None`.
 fn select_device(
     instance: &ash::Instance,
     selector: Option<&str>,
 ) -> Result<(vk::PhysicalDevice, String), EngError> {
-    // SAFETY: `instance` is a valid instance, and the call only reads the device list.
+    // SAFETY: `instance` is a valid instance, and the call reads the device list.
     let devices = unsafe { instance.enumerate_physical_devices() }
         .map_err(|error| fail(format!("enumerate the physical devices: {error}")))?;
-    let mut names = Vec::new();
-    let mut chosen = None;
-    let compute_devices = devices
-        .into_iter()
-        .filter(|device| compute_queue_family(instance, *device).is_some());
-    for physical_device in compute_devices {
+    let mut handles = Vec::new();
+    let mut candidates = Vec::new();
+    for physical_device in devices {
+        if compute_queue_family(instance, physical_device).is_none() {
+            continue;
+        }
         // SAFETY: the physical device comes from the enumeration above.
         let properties = unsafe { instance.get_physical_device_properties(physical_device) };
-        let name = device_name(&properties);
-        let matches = selector.is_none_or(|wanted| name.contains(wanted));
-        chosen = chosen.or_else(|| matches.then(|| (physical_device, name.clone())));
-        names.push(name);
+        handles.push(physical_device);
+        candidates.push((properties.api_version, device_name(&properties)));
     }
-    let available = names.join(", ");
-    chosen.ok_or_else(|| match selector {
-        Some(wanted) => fail(format!(
-            "no device is named like {wanted:?}; the compute devices are [{available}]"
-        )),
-        None => fail(format!(
-            "no device has a compute queue; the compute devices are [{available}]"
-        )),
-    })
+    let index = choose_compute_device(&candidates, selector)?;
+    Ok((handles[index], candidates[index].1.clone()))
 }
 
 /// The index of the first queue family that supports compute work.
@@ -322,12 +555,47 @@ fn device_name(properties: &vk::PhysicalDeviceProperties) -> String {
         .into_owned()
 }
 
+/// Computes device-local and host-visible heap totals from `memory_properties`.
+fn heap_totals(memory_properties: &vk::PhysicalDeviceMemoryProperties) -> (u64, u64) {
+    let heap_count =
+        (memory_properties.memory_heap_count as usize).min(memory_properties.memory_heaps.len());
+    let type_count =
+        (memory_properties.memory_type_count as usize).min(memory_properties.memory_types.len());
+    let mut device_local_heap_bytes = 0u64;
+    for heap in &memory_properties.memory_heaps[..heap_count] {
+        if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            device_local_heap_bytes = device_local_heap_bytes.saturating_add(heap.size);
+        }
+    }
+    let mut host_visible_heaps = [false; vk::MAX_MEMORY_HEAPS];
+    for memory_type in &memory_properties.memory_types[..type_count] {
+        if memory_type
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            && let Some(seen) = host_visible_heaps.get_mut(memory_type.heap_index as usize)
+        {
+            *seen = true;
+        }
+    }
+    let mut host_visible_heap_bytes = 0u64;
+    for (heap, seen) in memory_properties.memory_heaps[..heap_count]
+        .iter()
+        .zip(&host_visible_heaps[..heap_count])
+    {
+        if *seen {
+            host_visible_heap_bytes = host_visible_heap_bytes.saturating_add(heap.size);
+        }
+    }
+    (device_local_heap_bytes, host_visible_heap_bytes)
+}
+
 /// Reads the limits of `physical_device` into a capability record.
 fn read_capabilities(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     name: String,
     queue_family: u32,
+    memory_properties: &vk::PhysicalDeviceMemoryProperties,
 ) -> VulkanCapabilities {
     let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
     let mut size_control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
@@ -339,6 +607,7 @@ fn read_capabilities(
     unsafe { instance.get_physical_device_properties2(physical_device, &mut properties) };
     let device = properties.properties;
     let limits = &device.limits;
+    let (device_local_heap_bytes, host_visible_heap_bytes) = heap_totals(memory_properties);
     VulkanCapabilities {
         device_name: name,
         device_type: device.device_type,
@@ -349,6 +618,8 @@ fn read_capabilities(
         ),
         vendor_id: device.vendor_id,
         device_id: device.device_id,
+        device_local_heap_bytes,
+        host_visible_heap_bytes,
         min_storage_buffer_offset_alignment: limits.min_storage_buffer_offset_alignment,
         max_storage_buffer_range: u64::from(limits.max_storage_buffer_range),
         max_compute_shared_memory_size: limits.max_compute_shared_memory_size,
@@ -370,6 +641,139 @@ mod tests {
     /// The name that the Mesa software rasterizer reports.
     const LAVAPIPE: &str = "llvmpipe";
 
+    fn assert_common_capabilities(context: &VulkanContext) {
+        let capabilities = context.capabilities();
+        assert!(capabilities.min_storage_buffer_offset_alignment <= 256);
+        assert!(capabilities.max_storage_buffer_range >= 1 << 27);
+        assert!(capabilities.max_compute_workgroup_invocations >= 128);
+        assert!(capabilities.min_subgroup_size <= capabilities.subgroup_size);
+        assert!(capabilities.subgroup_size <= capabilities.max_subgroup_size);
+        assert!(capabilities.max_memory_allocation_count >= 4096);
+        assert!(capabilities.device_local_heap_bytes > 0);
+        assert!(capabilities.host_visible_heap_bytes > 0);
+        assert_eq!(capabilities.queue_family, context.queue_family());
+    }
+
+    #[test]
+    fn choose_compute_device_skips_old_device_for_auto_selection() {
+        let devices = vec![
+            (vk::make_api_version(0, 1, 2, 0), "Old GPU".to_owned()),
+            (vk::make_api_version(0, 1, 4, 0), "Modern GPU".to_owned()),
+        ];
+        assert_eq!(choose_compute_device(&devices, None).expect("pick"), 1);
+    }
+
+    #[test]
+    fn choose_compute_device_refuses_when_all_devices_are_below_1_3() {
+        let devices = vec![
+            (vk::make_api_version(0, 1, 1, 0), "Old A".to_owned()),
+            (vk::make_api_version(0, 1, 2, 5), "Old B".to_owned()),
+        ];
+        let error = choose_compute_device(&devices, None).expect_err("refused");
+        let desc = error.describe();
+        assert!(desc.contains("Vulkan 1.3"), "{desc}");
+        assert!(desc.contains("Old A (1.1)"), "{desc}");
+        assert!(desc.contains("Old B (1.2)"), "{desc}");
+    }
+
+    #[test]
+    fn choose_compute_device_refuses_old_selector_and_prefers_newer_match() {
+        let old_only = vec![(vk::make_api_version(0, 1, 2, 0), "Acme GPU".to_owned())];
+        let error = choose_compute_device(&old_only, Some("Acme")).expect_err("refused");
+        let desc = error.describe();
+        assert!(desc.contains("Acme GPU"), "{desc}");
+        assert!(desc.contains("Vulkan 1.2"), "{desc}");
+        assert!(desc.contains("1.3"), "{desc}");
+
+        let mixed = vec![
+            (vk::make_api_version(0, 1, 2, 0), "Acme Old".to_owned()),
+            (vk::make_api_version(0, 1, 3, 0), "Acme New".to_owned()),
+        ];
+        assert_eq!(
+            choose_compute_device(&mixed, Some("Acme")).expect("pick newer"),
+            1
+        );
+    }
+
+    #[test]
+    fn choose_compute_device_lists_devices_for_missing_selector() {
+        let devices = vec![
+            (vk::make_api_version(0, 1, 4, 0), "Alpha GPU".to_owned()),
+            (vk::make_api_version(0, 1, 4, 0), "Beta GPU".to_owned()),
+        ];
+        let error = choose_compute_device(&devices, Some("Gamma")).expect_err("missing");
+        let desc = error.describe();
+        assert!(desc.contains("Gamma"), "{desc}");
+        assert!(desc.contains("Alpha GPU"), "{desc}");
+        assert!(desc.contains("Beta GPU"), "{desc}");
+    }
+
+    #[test]
+    fn capabilities_summary_includes_limits_and_heaps() {
+        let caps = VulkanCapabilities {
+            device_name: "Test GPU".to_owned(),
+            device_type: vk::PhysicalDeviceType::DISCRETE_GPU,
+            api_version: (1, 4, 312),
+            vendor_id: 0x10de,
+            device_id: 0x2204,
+            device_local_heap_bytes: 24 << 30,
+            host_visible_heap_bytes: 48 << 30,
+            min_storage_buffer_offset_alignment: 64,
+            max_storage_buffer_range: 1 << 30,
+            max_compute_shared_memory_size: 49_152,
+            max_compute_workgroup_invocations: 1024,
+            max_compute_workgroup_count: [65535, 65535, 65535],
+            max_push_constants_size: 256,
+            subgroup_size: 32,
+            min_subgroup_size: 32,
+            max_subgroup_size: 32,
+            max_memory_allocation_count: 4294,
+            queue_family: 2,
+        };
+        let summary = caps.summary();
+        assert!(summary.contains("Test GPU"), "{summary}");
+        assert!(summary.contains("api=1.4.312"), "{summary}");
+        assert!(summary.contains("vendor=0x10de"), "{summary}");
+        assert!(
+            summary.contains("device_local_bytes=25769803776"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("host_visible_bytes=51539607552"),
+            "{summary}"
+        );
+        assert!(summary.contains("subgroup=32/32/32"), "{summary}");
+    }
+
+    #[test]
+    fn parse_device_selector_handles_unset_auto_substring_and_invalid_utf8() {
+        assert_eq!(
+            parse_device_selector(Err(std::env::VarError::NotPresent)).expect("unset"),
+            VulkanDeviceSelector::Unset
+        );
+        assert_eq!(
+            parse_device_selector(Ok("   ".to_owned())).expect("blank"),
+            VulkanDeviceSelector::Unset
+        );
+        assert_eq!(
+            parse_device_selector(Ok("auto".to_owned())).expect("auto"),
+            VulkanDeviceSelector::Auto
+        );
+        assert_eq!(
+            parse_device_selector(Ok(" AUTO ".to_owned())).expect("AUTO"),
+            VulkanDeviceSelector::Auto
+        );
+        assert_eq!(
+            parse_device_selector(Ok(" RTX 3090 ".to_owned())).expect("substring"),
+            VulkanDeviceSelector::Substring("RTX 3090".to_owned())
+        );
+        let invalid = parse_device_selector(Err(std::env::VarError::NotUnicode(
+            std::ffi::OsString::from("bad"),
+        )))
+        .expect_err("invalid utf8");
+        assert!(matches!(invalid, EngError::BadRequest(_)), "{invalid:?}");
+    }
+
     #[test]
     #[ignore = "requires a Vulkan device (lavapipe or a GPU)"]
     fn lavapipe_context_reports_its_capabilities() {
@@ -377,13 +781,15 @@ mod tests {
         let capabilities = context.capabilities();
         assert!(capabilities.device_name.contains(LAVAPIPE));
         assert_eq!(capabilities.device_type, vk::PhysicalDeviceType::CPU);
-        assert!(capabilities.min_storage_buffer_offset_alignment <= 256);
-        assert!(capabilities.max_storage_buffer_range >= 1 << 27);
-        assert!(capabilities.max_compute_workgroup_invocations >= 128);
-        assert!(capabilities.min_subgroup_size <= capabilities.subgroup_size);
-        assert!(capabilities.subgroup_size <= capabilities.max_subgroup_size);
-        assert!(capabilities.max_memory_allocation_count >= 4096);
-        assert_eq!(capabilities.queue_family, context.queue_family());
+        assert_common_capabilities(&context);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device (lavapipe or a GPU)"]
+    fn selected_device_reports_its_capabilities() {
+        let context = super::super::test_context();
+        eprintln!("[vulkan] {}", context.capabilities().summary());
+        assert_common_capabilities(&context);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use super::command::submit_once;
 use super::context::VulkanContext;
 use super::device::{VulkanRange, check_bindings};
-use super::pipeline::{DescriptorPool, PipelineId, record_dispatch, workgroups};
+use super::pipeline::{DescriptorPool, PipelineId, checked_workgroups, record_dispatch};
 use super::shader::DENSE_MATVEC_F32;
 use crate::EngError;
 
@@ -94,7 +94,11 @@ fn dispatch_matvec(
     let mut push = [0u8; 8];
     push[..4].copy_from_slice(&rows.to_le_bytes());
     push[4..].copy_from_slice(&cols.to_le_bytes());
-    let groups = workgroups(rows, DENSE_MATVEC_F32.workgroup_size);
+    let groups = checked_workgroups(
+        rows,
+        DENSE_MATVEC_F32.workgroup_size,
+        context.capabilities().max_compute_workgroup_count[0],
+    )?;
     submit_once(context, |command| {
         record_dispatch(command, pipeline, set, &push, groups);
         Ok(())
@@ -109,11 +113,8 @@ mod tests {
     use super::super::lcg_values;
     use super::*;
 
-    /// The name that the Mesa software rasterizer reports.
-    const LAVAPIPE: &str = "llvmpipe";
-
     fn context() -> VulkanContext {
-        VulkanContext::new(Some(LAVAPIPE)).expect("lavapipe context")
+        super::super::test_context()
     }
 
     /// A device-local buffer of `bytes` bytes for storage and transfers.
