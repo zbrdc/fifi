@@ -1042,7 +1042,7 @@ fn run_bn8_case(
     let w_buf = testkit::upload_bytes(ctx, &w_host);
     let dst_bytes = m * n * 4;
     let dst_buf = testkit::upload_filled(ctx, POISON, dst_bytes);
-    let call = GemmQDenseCall {
+    let make_call = || GemmQDenseCall {
         ty,
         k,
         n,
@@ -1055,7 +1055,7 @@ fn run_bn8_case(
         fixup: fixup.range(0, fixup.bytes()).expect("fixup"),
         y_scale: None,
     };
-    ctx.gemm_q_dense(stream, call)
+    ctx.gemm_q_dense(stream, make_call())
         .unwrap_or_else(|e| panic!("{ty:?} k={k} n={n} m={m}: {e:?}"));
     stream.synchronize().expect("sync");
     let raw = testkit::read_bytes(ctx, &dst_buf, dst_bytes);
@@ -1067,12 +1067,12 @@ fn run_bn8_case(
     if k >= 4096 {
         let mut timings = Vec::with_capacity(20);
         for _ in 0..10 {
-            ctx.gemm_q_dense(stream, call).expect("warmup");
+            ctx.gemm_q_dense(stream, make_call()).expect("warmup");
         }
         stream.synchronize().expect("warmup sync");
         for _ in 0..20 {
             let t0 = std::time::Instant::now();
-            ctx.gemm_q_dense(stream, call).expect("timed");
+            ctx.gemm_q_dense(stream, make_call()).expect("timed");
             stream.synchronize().expect("timed sync");
             timings.push(t0.elapsed().as_secs_f64() * 1e6);
         }
@@ -1095,7 +1095,7 @@ fn collect_bn8_samples() -> Option<Vec<Bn8Sample>> {
     }
     let stream = ctx.stream().expect("stream");
     let nsm = ctx.device_attributes().expect("attrs").sm_count;
-    let fixup_bytes = gemm_q_fixup_bytes_for_sm(nsm).expect("fixup bytes");
+    let fixup_bytes = gemm_q_fixup_bytes_for_sm(nsm as usize).expect("fixup bytes");
     let fixup = testkit::upload_filled(&ctx, 0, fixup_bytes);
     let types = [
         GemmQType::Q4K,
