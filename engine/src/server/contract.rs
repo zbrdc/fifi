@@ -189,6 +189,49 @@ mod tests {
         );
     }
 
+    /// Collects each `$ref` under `node` that names no node of the fixture.
+    /// Returns the number of references visited. The crate has no YAML parser,
+    /// so the check reads the fixture: an undefined component passes the hash
+    /// check and the route scan, and only the web validator reports it.
+    fn dangling_references(node: &Value, fixture: &Value, dangling: &mut Vec<String>) -> usize {
+        match node {
+            Value::Object(map) => {
+                let mut visited = 0;
+                if let Some(Value::String(reference)) = map.get("$ref") {
+                    visited += 1;
+                    if fixture.pointer(reference.trim_start_matches('#')).is_none() {
+                        dangling.push(reference.clone());
+                    }
+                }
+                map.values()
+                    .map(|value| dangling_references(value, fixture, dangling))
+                    .sum::<usize>()
+                    + visited
+            }
+            Value::Array(items) => items
+                .iter()
+                .map(|item| dangling_references(item, fixture, dangling))
+                .sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn every_reference_in_the_contract_resolves() {
+        let fixture = super::fixture();
+        let mut dangling = Vec::new();
+        let visited = dangling_references(&fixture["paths"], fixture, &mut dangling);
+        // A silent scan gap (a moved subtree, a broken walk) cannot pass.
+        assert!(
+            visited >= 100,
+            "the reference scan visited {visited} references; the scan is broken"
+        );
+        assert!(
+            dangling.is_empty(),
+            "references api/openapi.yaml does not define: {dangling:?}"
+        );
+    }
+
     #[test]
     fn a_body_that_follows_the_contract_passes() {
         let body = json!({"error": {"message": "bad", "code": "bad_request"}});

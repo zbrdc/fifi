@@ -3813,7 +3813,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/ContextLengthExceeded"
+          $ref: "#/components/responses/CapacityConflict"
         "422":
           $ref: "#/components/responses/CheckpointFailure"
         "500":
