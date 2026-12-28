@@ -611,8 +611,8 @@ mod tests {
             Ok(_) => panic!("4-layer small model must be refused"),
         };
         assert!(
-            matches!(err, EngError::Checkpoint(ref msg) if msg.contains("stored layer 4")),
-            "expected missing layer 4 refusal, got {err:?}"
+            matches!(err, EngError::Checkpoint(ref msg) if msg.contains("matches no model of the family")),
+            "expected unmatched model refusal, got {err:?}"
         );
     }
 

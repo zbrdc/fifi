@@ -43,82 +43,42 @@ pub(in super::super) fn qwen4_recipe() -> Result<Recipe, EngError> {
 ))]
 mod step {
     use super::super::GgufModel;
-    use super::qwen4_recipe;
     use crate::{
         EngError,
         family::{
-            recipe::{NgramInput, StepPlan},
-            step::{
-                delta::RuleNames,
-                recipe::{Forward, Layer, Mixer, Scoring, Site},
-            },
+            qwen::identity::{Shape as QwenShape, by_dims},
+            recipe::{NgramInput, Recipe, StepPlan},
+            step::recipe::Layer,
         },
     };
 
-    /// The shared step's layers for `model`, named from the file's own tensors.
-    pub(in super::super::super) fn qwen4_layers(model: &GgufModel) -> Result<Vec<Layer>, EngError> {
-        qwen4_recipe()?.layers(model.map())
+    fn recipe_for(model: &GgufModel) -> Result<Recipe, EngError> {
+        let dims = &model.config().dims;
+        let ple = u32::try_from(dims.ple_layer)
+            .map_err(|_| EngError::Checkpoint("PLE layer index exceeds u32".to_owned()))?;
+        Recipe::from_spec(by_dims(dims, QwenShape::Next)?)?.with_ngram_rows(ple)
     }
 
-    /// What a step stages to fold Qwen4's n-gram rows in: the six PLE tensors of stored layer 1
-    /// and the table their rows come from, named by the recipe through the file's own map.
+    /// The shared step's layers for `model`, named from the file's own tensors.
+    pub(in super::super::super) fn qwen4_layers(model: &GgufModel) -> Result<Vec<Layer>, EngError> {
+        recipe_for(model)?.layers(model.map())
+    }
+
+    /// What a step stages to fold Qwen4's n-gram rows in: the six PLE tensors of the file's
+    /// configured PLE layer and the table their rows come from.
     pub(in super::super::super) fn qwen4_input_rows(
         model: &GgufModel,
     ) -> Result<NgramInput, EngError> {
-        qwen4_recipe()?
-            .with_ngram_rows(1)?
-            .input_rows(model.map())?
+        qwen4_step_plan(model)?
+            .input_rows
             .ok_or_else(|| EngError::Checkpoint("the qwen4 recipe names no input rows".to_owned()))
     }
 
-    /// The shared step plan for `model`: forty layers plus layer-1 n-gram input rows.
+    /// The shared step plan for `model`: layers plus configured n-gram input rows.
     pub(in crate::family::qwen::flash_next) fn qwen4_step_plan(
         model: &GgufModel,
     ) -> Result<StepPlan, EngError> {
-        qwen4_recipe()?.with_ngram_rows(1)?.step_plan(model.map())
-    }
-
-    /// What a layer list holds, counted by the variants the shared step dispatches on.
-    #[derive(Debug, Default, PartialEq, Eq)]
-    pub(in super::super::super) struct Shape {
-        pub(in super::super::super) layers: usize,
-        pub(in super::super::super) gated_sites: usize,
-        pub(in super::super::super) delta_visits: usize,
-        pub(in super::super::super) sparse_visits: usize,
-        pub(in super::super::super) rotary_visits: usize,
-        pub(in super::super::super) routed_forwards: usize,
-        pub(in super::super::super) fused_delta_inputs: usize,
-    }
-
-    /// Counts the variants of `layers`.
-    pub(in super::super::super) fn shape_of(layers: &[Layer]) -> Shape {
-        let mut shape = Shape {
-            layers: layers.len(),
-            ..Shape::default()
-        };
-        for layer in layers {
-            if matches!(layer.site, Site::Gated { .. }) {
-                shape.gated_sites += 1;
-            }
-            match &layer.mixer {
-                Mixer::Delta { names, .. } => {
-                    shape.delta_visits += 1;
-                    if matches!(names.rule, RuleNames::Heads { ref inputs } if inputs.len() == 2) {
-                        shape.fused_delta_inputs += 1;
-                    }
-                }
-                Mixer::Attend { scoring, .. } => match scoring {
-                    Scoring::Sparse { .. } => shape.sparse_visits += 1,
-                    Scoring::Rotary { .. } => shape.rotary_visits += 1,
-                    _ => {}
-                },
-                Mixer::Mamba { .. } | Mixer::None => {}
-            }
-            if matches!(layer.forward, Forward::Routed(_)) {
-                shape.routed_forwards += 1;
-            }
-        }
-        shape
+        recipe_for(model)?.step_plan(model.map())
     }
 }
 
@@ -128,6 +88,58 @@ pub(in crate::family::qwen::flash_next) use self::step::qwen4_step_plan;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Shape {
+        layers: usize,
+        gated_sites: usize,
+        delta_visits: usize,
+        sparse_visits: usize,
+        rotary_visits: usize,
+        routed_forwards: usize,
+        fused_delta_inputs: usize,
+    }
+
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    fn shape_of(layers: &[crate::family::step::recipe::Layer]) -> Shape {
+        use crate::family::step::{
+            delta::RuleNames,
+            recipe::{Forward, Mixer, Scoring, Site},
+        };
+        let mut shape = Shape {
+            layers: layers.len(),
+            ..Default::default()
+        };
+        for layer in layers {
+            shape.gated_sites += usize::from(matches!(layer.site, Site::Gated { .. }));
+            match &layer.mixer {
+                Mixer::Delta { names, .. } => {
+                    shape.delta_visits += 1;
+                    shape.fused_delta_inputs += usize::from(
+                        matches!(names.rule, RuleNames::Heads { ref inputs } if inputs.len() == 2),
+                    );
+                }
+                Mixer::Attend {
+                    scoring: Scoring::Sparse { .. },
+                    ..
+                } => shape.sparse_visits += 1,
+                Mixer::Attend {
+                    scoring: Scoring::Rotary { .. },
+                    ..
+                } => shape.rotary_visits += 1,
+                Mixer::Attend { .. } | Mixer::Mamba { .. } | Mixer::None => {}
+            }
+            shape.routed_forwards += usize::from(matches!(layer.forward, Forward::Routed(_)));
+        }
+        shape
+    }
 
     /// The spec alone: no checkpoint, no device. This is the shape the shared recipe builds for
     /// Qwen4 before any tensor is named.
@@ -163,7 +175,7 @@ mod tests {
             .expect("open")
             .expect("a qwen4exp model");
         let layers = step::qwen4_layers(&model).expect("the shared recipe names this checkpoint");
-        let shape = step::shape_of(&layers);
+        let shape = shape_of(&layers);
         eprintln!("qwen4 shared layers: {shape:?}");
         assert_eq!(shape.layers, 40);
         assert_eq!(
@@ -231,7 +243,7 @@ mod tests {
             .expect("open")
             .expect("a qwen4exp model");
         let plan = step::qwen4_step_plan(&model).expect("the shared step plan resolves qwen4");
-        let shape = step::shape_of(&plan.layers);
+        let shape = shape_of(&plan.layers);
         assert_eq!(shape.layers, 40);
         assert_eq!(shape.gated_sites, 40);
         assert_eq!(shape.delta_visits, 30);
@@ -239,6 +251,40 @@ mod tests {
         assert_eq!(shape.rotary_visits, 0);
         assert_eq!(shape.routed_forwards, 40);
         assert_eq!(shape.fused_delta_inputs, 30);
+        let rows = plan.input_rows.expect("layer 1 n-gram input rows");
+        assert_eq!(rows.layer, 1);
+        assert_eq!(rows.key, "blk.1.ple_key.weight");
+        assert_eq!(rows.value, "blk.1.ple_value.weight");
+        assert_eq!(rows.norm_key, "blk.1.ple_norm_key.weight");
+        assert_eq!(rows.norm_query, "blk.1.ple_norm_query.weight");
+        assert_eq!(rows.norm_conv, "blk.1.ple_norm_conv.weight");
+        assert_eq!(rows.conv, "blk.1.ple_conv1d.weight");
+        assert_eq!(rows.table, "per_layer_token_embd.weight");
+    }
+
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn the_synthetic_qwen38_flash_next_48l_checkpoint_opens_as_a_shared_step_plan() {
+        let geometry = super::super::testkit::Geometry::flash_next();
+        let written = super::super::testkit::write_full(
+            &super::super::testkit::Spec::for_geometry(&geometry),
+            &geometry,
+        );
+        let model = super::super::GgufModel::open(&written.first)
+            .expect("open")
+            .expect("a qwen4exp model");
+        let plan = step::qwen4_step_plan(&model).expect("the shared step plan resolves qwen3.8");
+        let shape = shape_of(&plan.layers);
+        assert_eq!(shape.layers, 48);
+        assert_eq!(shape.gated_sites, 48);
+        assert_eq!(shape.delta_visits, 36);
+        assert_eq!(shape.sparse_visits, 12);
+        assert_eq!(shape.rotary_visits, 0);
+        assert_eq!(shape.routed_forwards, 48);
+        assert_eq!(shape.fused_delta_inputs, 0);
         let rows = plan.input_rows.expect("layer 1 n-gram input rows");
         assert_eq!(rows.layer, 1);
         assert_eq!(rows.key, "blk.1.ple_key.weight");

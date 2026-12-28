@@ -209,7 +209,7 @@ pub(crate) struct Spec {
     /// Tensors to write with other dimensions.
     pub(super) reshape: Vec<(String, Vec<u64>)>,
     /// Tensors to write with another type.
-    pub(super) retype: Vec<(String, GgufType)>,
+    pub(in crate::family::qwen::flash_next) retype: Vec<(String, GgufType)>,
     /// Tensors no role claims.
     pub(super) extra: Vec<String>,
     /// Rows of the n-gram table.
@@ -238,7 +238,7 @@ impl Default for Spec {
 
 impl Spec {
     /// The default spec of a geometry: its expert types and its n-gram table rows.
-    pub(super) fn for_geometry(geometry: &Geometry) -> Self {
+    pub(in crate::family::qwen::flash_next) fn for_geometry(geometry: &Geometry) -> Self {
         Self {
             expert_types: geometry.expert_types.clone(),
             ngram_rows: geometry.ngram_rows,
@@ -643,7 +643,7 @@ pub(crate) fn write_flash(spec: &Spec) -> Written {
 }
 
 /// [`write_flash`] for any geometry; the files carry the geometry's stem.
-pub(super) fn write_full(spec: &Spec, geometry: &Geometry) -> Written {
+pub(in crate::family::qwen::flash_next) fn write_full(spec: &Spec, geometry: &Geometry) -> Written {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = {
         // The shapes come from the metadata alone, so a header-only file gives the config.

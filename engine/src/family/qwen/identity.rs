@@ -88,7 +88,10 @@ pub fn by_architecture(architecture: &str) -> Option<&'static FamilySpec> {
 
 /// The model of `shape` whose geometry is exactly `dims`; `Err` names every candidate's
 /// differences when none matches.
-fn by_dims(dims: &Dims, shape: Shape) -> Result<&'static FamilySpec, EngError> {
+pub(in crate::family::qwen) fn by_dims(
+    dims: &Dims,
+    shape: Shape,
+) -> Result<&'static FamilySpec, EngError> {
     let candidates: Vec<(&FamilySpec, Vec<String>)> = QWEN_VARIANTS
         .iter()
         .filter(|spec| shape_of(spec) == shape)

@@ -542,7 +542,13 @@ pub const QWEN3_8_FLASH_NEXT: FamilySpec = FamilySpec {
         branches: 4,
         rank: 320,
     }),
-    indexer: None,
+    indexer: Some(IndexerGeometry {
+        heads: 4,
+        key_heads: 1,
+        head_dim: 128,
+        ratio: 4,
+        budget: 2048,
+    }),
 };
 
 pub fn qwen3_8_flash_next() -> FamilySpec {
