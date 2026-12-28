@@ -65,9 +65,12 @@ fn corpus_turn(
         "messages": conv["messages"].as_array().unwrap()[..upto],
         "tools": conv["tools"],
     });
-    let request = crate::server::anthropic::parse_anthropic(&serde_json::to_vec(&body).unwrap())
-        .expect("production anthropic parse");
-    (request.input.messages, request.input.tools)
+    let (messages, tools) = crate::tokenizer::anthropic::parse_prompt_inputs(
+        body.as_object().expect("object"),
+        &mut |_| {},
+    )
+    .expect("production anthropic parse");
+    (messages, tools)
 }
 
 fn corpus() -> serde_json::Value {

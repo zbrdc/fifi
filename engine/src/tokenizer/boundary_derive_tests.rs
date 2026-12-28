@@ -326,11 +326,11 @@ fn derived_boundaries_match_three_pass_on_the_real_corpus() {
             "messages": conv["messages"],
             "tools": conv["tools"],
         });
-        let request =
-            crate::server::anthropic::parse_anthropic(&serde_json::to_vec(&body).unwrap())
-                .expect("production anthropic parse");
-        let messages = request.input.messages;
-        let tools = request.input.tools;
+        let (messages, tools) = crate::tokenizer::anthropic::parse_prompt_inputs(
+            body.as_object().expect("object"),
+            &mut |_| {},
+        )
+        .expect("production anthropic parse");
         assert!(
             messages
                 .first()
