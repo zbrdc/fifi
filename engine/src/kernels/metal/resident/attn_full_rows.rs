@@ -156,6 +156,7 @@ fn span_bytes(
     width: usize,
     elem_bytes: usize,
 ) -> Result<usize, EngError> {
+    debug_assert!(rows >= 1);
     let tail = off
         .checked_add(width)
         .ok_or_else(|| bad("Metal attn_full_rows span overflows"))?;
@@ -566,5 +567,182 @@ mod tests {
             }
         }
         assert!(max_err < 1e-5, "max_err={max_err}");
+    }
+
+    #[test]
+    fn metal_attn_full_rows_edge_cases_and_overlap_rejections() {
+        let ctx = match MetalContext::new() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let check_parity = |m: usize, n_head: usize, n_kv_head: usize, head_dim: usize| {
+            let q_w = n_head * head_dim;
+            let kv_w = n_kv_head * head_dim;
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            let q: Vec<f32> = (0..m * q_w)
+                .map(|i| (((i * 29) % 73) as f32 - 36.0) * 0.03)
+                .collect();
+            let k_f16: Vec<u16> = (0..m * kv_w)
+                .map(|i| f32_to_f16_bits((((i * 17) % 67) as f32 - 33.0) * 0.03))
+                .collect();
+            let v_f16: Vec<u16> = (0..m * kv_w)
+                .map(|i| f32_to_f16_bits((((i * 43) % 61) as f32 - 30.0) * 0.03))
+                .collect();
+            let k_bytes: Vec<u8> = k_f16.iter().flat_map(|h| h.to_le_bytes()).collect();
+            let v_bytes: Vec<u8> = v_f16.iter().flat_map(|h| h.to_le_bytes()).collect();
+            let q_buf = ctx.upload(&f32_bytes(&q)).unwrap();
+            let k_buf = ctx.upload(&k_bytes).unwrap();
+            let v_buf = ctx.upload(&v_bytes).unwrap();
+            let o_buf = ctx.allocate(m * q_w * 4).unwrap();
+            ctx.attn_full_rows(AttnFullRowsCall {
+                shape: AttnFullRowsShape {
+                    m,
+                    n_head,
+                    n_kv_head,
+                    head_dim,
+                    q_off: 0,
+                    gate_off: 0,
+                    gate_step: 0,
+                    k_off: 0,
+                    v_off: 0,
+                    out_off: 0,
+                    ld_q: q_w,
+                    ld_gate: 0,
+                    ld_k: kv_w,
+                    ld_v: kv_w,
+                    ld_out: q_w,
+                },
+                scale,
+                q: q_buf.range(0, q_buf.bytes()).unwrap(),
+                gate: None,
+                k: k_buf.range(0, k_buf.bytes()).unwrap(),
+                v: v_buf.range(0, v_buf.bytes()).unwrap(),
+                out: o_buf.range(0, o_buf.bytes()).unwrap(),
+            })
+            .unwrap();
+            let got = read_f32s(&o_buf.read(0, o_buf.bytes()).unwrap());
+            let gqa = n_head / n_kv_head;
+            let mut max_err = 0.0f64;
+            for t in 0..m {
+                for h in 0..n_head {
+                    let kvh = h / gqa;
+                    let mut scores = Vec::with_capacity(m);
+                    let mut m_val = f64::NEG_INFINITY;
+                    for s in 0..m {
+                        let mut dot = 0.0f64;
+                        for d in 0..head_dim {
+                            dot += (q[(t * n_head + h) * head_dim + d] as f64)
+                                * f16_to_f64(k_f16[(s * n_kv_head + kvh) * head_dim + d]);
+                        }
+                        let sc = dot * (scale as f64);
+                        m_val = m_val.max(sc);
+                        scores.push(sc);
+                    }
+                    let sum: f64 = scores.iter().map(|sc| (sc - m_val).exp()).sum();
+                    for d in 0..head_dim {
+                        let mut acc = 0.0f64;
+                        for s in 0..m {
+                            acc += ((scores[s] - m_val).exp() / sum)
+                                * f16_to_f64(v_f16[(s * n_kv_head + kvh) * head_dim + d]);
+                        }
+                        max_err =
+                            max_err.max((got[(t * n_head + h) * head_dim + d] as f64 - acc).abs());
+                    }
+                }
+            }
+            assert!(
+                max_err < 1e-5,
+                "m={m} head_dim={head_dim} max_err={max_err}"
+            );
+        };
+        check_parity(3, 2, 1, 17);
+        check_parity(1, 2, 1, 64);
+
+        let (m, n_head, n_kv_head, head_dim) = (2usize, 4usize, 2usize, 16usize);
+        let q_w = n_head * head_dim;
+        let kv_w = n_kv_head * head_dim;
+        let g_w = q_w;
+        let q_buf = ctx.allocate(m * q_w * 4).unwrap();
+        let k_buf = ctx.allocate(m * kv_w * 2).unwrap();
+        let v_buf = ctx.allocate(m * kv_w * 2).unwrap();
+        let g_buf = ctx.allocate(m * g_w * 4).unwrap();
+        let o_buf = ctx.allocate(m * q_w * 4).unwrap();
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let valid = AttnFullRowsShape {
+            m,
+            n_head,
+            n_kv_head,
+            head_dim,
+            q_off: 0,
+            gate_off: 0,
+            gate_step: head_dim,
+            k_off: 0,
+            v_off: 0,
+            out_off: 0,
+            ld_q: q_w,
+            ld_gate: g_w,
+            ld_k: kv_w,
+            ld_v: kv_w,
+            ld_out: q_w,
+        };
+        let reject = |shape,
+                      gate: Option<DeviceRange<'_>>,
+                      k: DeviceRange<'_>,
+                      v: DeviceRange<'_>,
+                      out: DeviceRange<'_>| {
+            assert!(matches!(
+                ctx.attn_full_rows(AttnFullRowsCall {
+                    shape,
+                    scale,
+                    q: q_buf.range(0, q_buf.bytes()).unwrap(),
+                    gate,
+                    k,
+                    v,
+                    out,
+                }),
+                Err(EngError::BadRequest(_))
+            ));
+            crate::kernels::metal::ensure_usable(&crate::kernels::metal::TERMINAL).unwrap();
+        };
+        let kr = k_buf.range(0, k_buf.bytes()).unwrap();
+        let vr = v_buf.range(0, v_buf.bytes()).unwrap();
+        let gr = g_buf.range(0, g_buf.bytes()).unwrap();
+        let or = o_buf.range(0, o_buf.bytes()).unwrap();
+        reject(AttnFullRowsShape { n_head: 3, ..valid }, None, kr, vr, or);
+        reject(
+            AttnFullRowsShape {
+                head_dim: 257,
+                ..valid
+            },
+            None,
+            kr,
+            vr,
+            or,
+        );
+        reject(
+            AttnFullRowsShape {
+                gate_step: head_dim - 1,
+                ..valid
+            },
+            Some(gr),
+            kr,
+            vr,
+            or,
+        );
+        reject(
+            AttnFullRowsShape {
+                ld_gate: g_w - 1,
+                ..valid
+            },
+            Some(gr),
+            kr,
+            vr,
+            or,
+        );
+        let qr = q_buf.range(0, q_buf.bytes()).unwrap();
+        reject(valid, Some(gr), kr, vr, gr);
+        reject(valid, None, kr, vr, kr);
+        reject(valid, None, kr, vr, vr);
+        reject(valid, None, kr, vr, qr);
     }
 }

@@ -395,9 +395,9 @@ pub(crate) struct DecisionWeights {
     pub(super) recurrent: Vec<bool>,
     pub(super) token_embd: GgufMatrix,
     pub(super) output_norm: Vec<f32>,
-    classes: GgufMatrix,
+    pub(super) classes: GgufMatrix,
     /// `classifier.output_labels`: option `i` answers with `codes[i]`.
-    codes: Vec<String>,
+    pub(super) codes: Vec<String>,
 }
 
 impl DecisionWeights {
@@ -497,7 +497,7 @@ fn string_array(
 
 /// Hidden rows of `tokens` after the last block: one per token, before the final norm.
 /// The pass reads every stored row once per sequence. Only the recurrence runs per token.
-fn trunk<P: Projector<Weight = GgufMatrix>>(
+pub(super) fn trunk<P: Projector<Weight = GgufMatrix>>(
     projector: &mut P,
     weights: &DecisionWeights,
     tokens: &[u32],
@@ -701,7 +701,13 @@ impl DecisionEngine {
 
     /// The hidden rows of `tokens` after the last block: on the device the engine holds, else
     /// on the host.
-    #[cfg(all(test, feature = "native-cuda"))]
+    #[cfg(all(
+        test,
+        any(
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
     fn hidden_rows(
         &self,
         projector: &mut impl Projector<Weight = GgufMatrix>,
@@ -709,6 +715,10 @@ impl DecisionEngine {
     ) -> Result<Vec<Vec<f32>>, EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if let Some(device) = &self.device {
+            return device.rows(projector, &self.weights, tokens);
+        }
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Some(device) = &self.metal_device {
             return device.rows(projector, &self.weights, tokens);
         }
         trunk(projector, &self.weights, tokens)
@@ -1065,9 +1075,12 @@ fn with_device_for_serve(mut engine: DecisionEngine) -> Result<DecisionEngine, E
     }
 }
 
-#[cfg(all(
-    not(all(feature = "native-cuda", target_os = "linux")),
-    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+#[cfg(any(
+    test,
+    all(
+        not(all(feature = "native-cuda", target_os = "linux")),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )
 ))]
 const METAL_ENV_SWITCH: &str = "FIFI_SENSENOVA_DECISION_METAL";
 
@@ -1079,9 +1092,12 @@ fn metal_switch_raw() -> Option<String> {
     std::env::var(METAL_ENV_SWITCH).ok()
 }
 
-#[cfg(all(
-    not(all(feature = "native-cuda", target_os = "linux")),
-    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+#[cfg(any(
+    test,
+    all(
+        not(all(feature = "native-cuda", target_os = "linux")),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )
 ))]
 fn metal_switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
     parse_tri_state_bool(METAL_ENV_SWITCH, raw, false).map_err(|message| bad(&message))
@@ -1194,6 +1210,30 @@ mod tests {
             assert!(matches!(switch_setting(raw), Ok(None)), "{raw:?}");
         }
         assert!(switch_setting(Some("maybe")).is_err());
+    }
+
+    /// The Metal opt-in switch accepts true words, false words, and empty values, and rejects others.
+    #[test]
+    fn metal_switch_setting_reads_the_tri_state() {
+        for word in ["1", "true", "on"] {
+            assert!(
+                matches!(metal_switch_setting(Some(word)), Ok(Some(true))),
+                "{word}"
+            );
+        }
+        for word in ["0", "false", "off"] {
+            assert!(
+                matches!(metal_switch_setting(Some(word)), Ok(Some(false))),
+                "{word}"
+            );
+        }
+        for raw in [None, Some(""), Some("  ")] {
+            assert!(matches!(metal_switch_setting(raw), Ok(None)), "{raw:?}");
+        }
+        assert!(matches!(
+            metal_switch_setting(Some("maybe")),
+            Err(EngError::BadRequest(_))
+        ));
     }
 
     /// CLI flags override the environment switch, and both override `default` without calling it.
@@ -1801,5 +1841,163 @@ mod tests {
         }
         let single_ms = t_single.elapsed().as_secs_f64() * 1000.0;
         eprintln!("3-question parity: batch={batch_ms:.1} ms vs single_sum={single_ms:.1} ms");
+    }
+
+    /// The vendor example through the Apple silicon Metal trunk: choice and token count match,
+    /// confidence stays within 1e-4 of the vendor number.
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "needs SENSENOVA_DECISION_GGUF, the released checkpoint, and Apple silicon Metal"]
+    fn decides_the_vendor_email_example_on_metal() {
+        let path = std::env::var("SENSENOVA_DECISION_GGUF").expect("set SENSENOVA_DECISION_GGUF");
+        let mut engine = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
+        engine.metal_device =
+            Some(super::super::decision_metal::DecisionMetal::open(&engine.weights).unwrap());
+        assert_eq!(engine.backend_name(), "metal");
+        let mut projector =
+            crate::family::project::gguf::GgufProjector::new(Arc::clone(&engine.weights.gguf))
+                .with_workers(workers());
+        let started = std::time::Instant::now();
+        let out = engine
+            .infer(&mut projector, &vendor_email_request())
+            .unwrap();
+        let category = &out["answers"]["category"];
+        assert_eq!(category["choice"], "phishing");
+        let confidence = category["confidence"].as_f64().unwrap();
+        eprintln!(
+            "metal pass over {} tokens in {:.2} s: confidence {confidence}",
+            out["usage"]["input_tokens"],
+            started.elapsed().as_secs_f32()
+        );
+        assert!(
+            (confidence - 0.9999379096870625).abs() < 1e-4,
+            "{confidence}"
+        );
+        assert_eq!(out["usage"]["input_tokens"], 242);
+    }
+
+    /// Metal readout row against the host trunk on the vendor email example.
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "needs SENSENOVA_DECISION_GGUF, the released checkpoint, and Apple silicon Metal"]
+    fn metal_readout_row_matches_the_host() {
+        let path = std::env::var("SENSENOVA_DECISION_GGUF").expect("set SENSENOVA_DECISION_GGUF");
+        let host = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
+        let mut device = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
+        device.metal_device =
+            Some(super::super::decision_metal::DecisionMetal::open(&device.weights).unwrap());
+        let (state, parsed) = questions(&vendor_email_request()).unwrap();
+        let prompt = render(&state, &parsed[0].1, &device.weights.codes).unwrap();
+        let tokens = device.tokenizer.tokenizer().encode(&prompt).unwrap();
+        let mut projector =
+            crate::family::project::gguf::GgufProjector::new(Arc::clone(&device.weights.gguf))
+                .with_workers(workers());
+        let on_host = host.hidden_rows(&mut projector, &tokens).unwrap();
+        let on_metal = device.hidden_rows(&mut projector, &tokens).unwrap();
+        let (host_row, metal_row) = (on_host.last().unwrap(), on_metal.last().unwrap());
+        let largest = |row: &[f32]| row.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let worst = host_row
+            .iter()
+            .zip(metal_row)
+            .fold(0.0f32, |w, (a, b)| w.max((a - b).abs()));
+        eprintln!(
+            "{} tokens: worst lane difference {worst:e} against host max {} and metal max {}",
+            tokens.len(),
+            largest(host_row),
+            largest(metal_row)
+        );
+        assert!(
+            worst <= largest(host_row) / 1024.0,
+            "worst lane difference {worst:e}"
+        );
+    }
+
+    /// Packed multi-question Metal pass matches single-question readouts and releases
+    /// `ExecutionWorkspace` bytes from `ResourceLedger`.
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "needs SENSENOVA_DECISION_GGUF, the released checkpoint, and Apple silicon Metal"]
+    fn metal_batched_readouts_match_single_passes() {
+        let path = std::env::var("SENSENOVA_DECISION_GGUF").expect("set SENSENOVA_DECISION_GGUF");
+        let engine = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
+        let device = super::super::decision_metal::DecisionMetal::open(&engine.weights).unwrap();
+        let mut projector =
+            crate::family::project::gguf::GgufProjector::new(Arc::clone(&engine.weights.gguf))
+                .with_workers(workers());
+        let request = json!({
+            "state": "The order listed Hangzhou, but the shipping label said Suzhou. A worker checked the order and printed a new label. A second scan confirmed Hangzhou and a readable barcode. There is no record of loading the parcel.",
+            "questions": {
+                "issue": {
+                    "type": "choice",
+                    "instructions": "What was wrong at the first sorting check?",
+                    "criteria": {
+                        "barcode": "The barcode was unreadable",
+                        "address": "The city on the label differed from the order",
+                        "damage": "The parcel was damaged"
+                    }
+                },
+                "loaded": {
+                    "type": "noul",
+                    "instructions": "The record confirms that the parcel was loaded."
+                },
+                "verification": {
+                    "type": "score",
+                    "instructions": "How far did the team get in correcting the destination?",
+                    "criteria": [
+                        "Identified the mismatch",
+                        "Printed a new label but did not check it",
+                        "Scanned the new label and confirmed the city matches the order"
+                    ]
+                }
+            }
+        });
+        let (state, parsed) = questions(&request).unwrap();
+        let sequences: Vec<Vec<u32>> = parsed
+            .iter()
+            .map(|(_, q)| {
+                let prompt = render(&state, q, &engine.weights.codes).unwrap();
+                engine.tokenizer.tokenizer().encode(&prompt).unwrap()
+            })
+            .collect();
+        let ledger = device.resource_ledger();
+        let domain = ledger.canonical_device_domain();
+        let cat_bytes = |cat| {
+            ledger
+                .snapshot()
+                .category(domain, cat)
+                .committed_physical_bytes()
+        };
+        use crate::family::mem::resource_ledger::ResourceCategory;
+        let ws_before = cat_bytes(ResourceCategory::ExecutionWorkspace);
+        let weights_before = cat_bytes(ResourceCategory::DenseWeights);
+        assert!(weights_before > 0);
+        let cancel = AtomicBool::new(false);
+        let seq_refs: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
+        let t_batch = std::time::Instant::now();
+        let batched = device
+            .readout_rows_batch(&mut projector, &engine.weights, &seq_refs, &cancel)
+            .unwrap()
+            .unwrap();
+        let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(cat_bytes(ResourceCategory::DenseWeights), weights_before);
+        assert_eq!(cat_bytes(ResourceCategory::ExecutionWorkspace), ws_before);
+        let t_single = std::time::Instant::now();
+        for (idx, ((name, _), seq)) in parsed.iter().zip(&sequences).enumerate() {
+            let single = device.rows(&mut projector, &engine.weights, seq).unwrap();
+            let single_last = single.last().unwrap();
+            let largest = single_last.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let worst = single_last
+                .iter()
+                .zip(&batched[idx])
+                .fold(0.0f32, |w, (a, b)| w.max((a - b).abs()));
+            assert!(
+                worst <= largest * 1e-4,
+                "{name}: {worst:e} > 1e-4 * {largest}"
+            );
+        }
+        let single_ms = t_single.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "metal 3-question parity: batch={batch_ms:.1} ms vs single_sum={single_ms:.1} ms"
+        );
     }
 }
