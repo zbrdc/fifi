@@ -5,7 +5,7 @@
 //! Arm C (`sparse`) vs Arm D (`exact`) execution modes.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 #[cfg(unix)]
@@ -1343,6 +1343,331 @@ struct CompactTailRecallParams<'a> {
     kept_rows: usize,
     slot: usize,
     chunk_id: ChunkId,
+}
+
+struct BoundedAppendParams<'a> {
+    hot_cells: usize,
+    hot_scales_offset: usize,
+    n: usize,
+    p0: usize,
+    k_rows: DeviceRange<'a>,
+    v_rows: DeviceRange<'a>,
+    pos_word: DeviceRange<'a>,
+    status_word: DeviceRange<'a>,
+}
+
+struct NonboundedAppendParams<'a> {
+    compact_cells: Option<(usize, usize)>,
+    n: usize,
+    p0: usize,
+    k_rows: DeviceRange<'a>,
+    v_rows: DeviceRange<'a>,
+    pos_word: DeviceRange<'a>,
+    status_word: DeviceRange<'a>,
+}
+
+struct SparseSketchRow<'a> {
+    slot: usize,
+    n: usize,
+    k_rows: DeviceRange<'a>,
+    pos_word: DeviceRange<'a>,
+    status_word: DeviceRange<'a>,
+}
+
+struct BoundedDispatchArgs<'a> {
+    ld: usize,
+    n: usize,
+    p0: usize,
+    has_gate: bool,
+    query: DeviceRange<'a>,
+    proj: DeviceRange<'a>,
+    part: &'a DeviceBuffer,
+    attended: DeviceRange<'a>,
+    pos_word: DeviceRange<'a>,
+    kv_len_word: DeviceRange<'a>,
+    status_word: DeviceRange<'a>,
+}
+
+struct HotDenseArgs<'a> {
+    ld: usize,
+    n: usize,
+    up_to: usize,
+    has_gate: bool,
+    query: DeviceRange<'a>,
+    proj: DeviceRange<'a>,
+    part: &'a DeviceBuffer,
+    attended: DeviceRange<'a>,
+    kv_len_word: DeviceRange<'a>,
+}
+
+struct SparseScoreResult {
+    adaptive_step: bool,
+    block_counts: Vec<u32>,
+    total_picks: u64,
+    per_block_mass: Vec<f32>,
+}
+
+struct BlockOnlyScoreReq<'a> {
+    plane_idx: usize,
+    visible_keys: usize,
+    num_blocks: usize,
+    score_scale: f32,
+    query: DeviceRange<'a>,
+}
+
+struct TokenSketchScoreReq<'a> {
+    plane_idx: usize,
+    visible_keys: usize,
+    num_blocks: usize,
+    chosen_top_k: usize,
+    row_stride: usize,
+    score_scale: f32,
+    query: DeviceRange<'a>,
+    pos_word: DeviceRange<'a>,
+    status_word: DeviceRange<'a>,
+}
+
+struct CompactEvictCtx<'a> {
+    chain: &'a RollingPrefixChain,
+    config: &'a DormantExecConfig,
+    slot: usize,
+    visible_keys: usize,
+    selected_set: &'a BTreeSet<usize>,
+}
+
+struct SparsePlanExecReq<'a> {
+    chain: &'a RollingPrefixChain,
+    visible_keys: usize,
+    num_blocks: usize,
+    chosen_top_k: usize,
+    row_stride: usize,
+    exp_row_stride: usize,
+    cand_hi: usize,
+    per_block_mass: &'a [f32],
+    selected_blocks: &'a [usize],
+}
+
+struct TokenSparseRowLayout {
+    hkv: usize,
+    row_stride: usize,
+    exp_row_stride: usize,
+    bt: usize,
+    sink: usize,
+    recent: usize,
+    cand_hi: usize,
+}
+
+struct TokenSparseRowsIn<'a> {
+    host_indices: &'a [u32],
+    host_counts: &'a [u32],
+    expand_blocks: &'a [usize],
+    expand_set: &'a BTreeSet<usize>,
+}
+
+struct SparseExecutedPlan {
+    cells: usize,
+    scales_offset: usize,
+    stats: crate::family::step::dormant_stage::StageStepStats,
+    phys_counts: [u32; 64],
+    mid_lens: [usize; 64],
+}
+
+struct SparseDecodeFinalizeReq<'a> {
+    plane_idx: usize,
+    visible_keys: usize,
+    cand_hi: usize,
+    exp_row_stride: usize,
+    chosen_top_k: usize,
+    has_gate: bool,
+    t0: Instant,
+    query: DeviceRange<'a>,
+    proj: DeviceRange<'a>,
+    part: &'a DeviceBuffer,
+    attended: DeviceRange<'a>,
+    status_word: DeviceRange<'a>,
+}
+
+fn plan_sparse_recall(
+    stage: &mut DormantRecallStage,
+    chain: &RollingPrefixChain,
+    slot: usize,
+    bt: usize,
+    visible_keys: usize,
+    per_block_mass: &[f32],
+    selected_blocks: &[usize],
+) -> Result<crate::sched::dormant_recall::RecallPlan, EngError> {
+    let mut tmp = stage.tracker().clone();
+    let plan = tmp.observe_and_plan_bounded(
+        visible_keys,
+        per_block_mass,
+        selected_blocks,
+        |b| chain.chunk_id(b, slot).unwrap_or([0; 32]),
+        true,
+        |promos, cands| {
+            let cand_meta: Vec<(usize, ChunkId, u64, usize)> = cands
+                .iter()
+                .map(|&(b, cid)| {
+                    let v = chain.block(b).map_or(1, |e| e.version);
+                    let vt = chain.valid_tokens(b).unwrap_or(bt).min(bt);
+                    (b, cid, v, vt)
+                })
+                .collect();
+            stage.admissible_demotion_limit_with_promotions(promos, &cand_meta)
+        },
+    )?;
+    *stage.tracker_mut() = tmp;
+    Ok(plan)
+}
+
+fn evict_extra_compact_blocks(
+    cs: &mut CompactSlot,
+    stage: &mut DormantRecallStage,
+    tracker_snap: &crate::sched::dormant_recall::TrackerSnapshot,
+    plan: &mut crate::sched::dormant_recall::RecallPlan,
+    demote_phys: &mut BTreeMap<usize, usize>,
+    ctx: &CompactEvictCtx<'_>,
+) -> Result<(), EngError> {
+    let freed_by_plan = demote_phys.len();
+    if plan.promotions.len() <= cs.free_phys.len() + freed_by_plan {
+        return Ok(());
+    }
+    let bt = ctx.config.block_tokens;
+    let need_extra = plan.promotions.len() - (cs.free_phys.len() + freed_by_plan);
+    let mut candidates: Vec<usize> = cs
+        .phys_to_logical
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&b| {
+            !demote_phys.contains_key(&b)
+                && !ctx.selected_set.contains(&b)
+                && !is_block_protected(b, ctx.visible_keys, ctx.config)
+                && matches!(stage.tracker().residency(b), Some(BlockResidency::Hot))
+        })
+        .collect();
+    candidates.sort_by(|&a, &b| {
+        let ua = stage.tracker().utility(a).unwrap_or(0.0);
+        let ub = stage.tracker().utility(b).unwrap_or(0.0);
+        ua.total_cmp(&ub).then_with(|| a.cmp(&b))
+    });
+    candidates.truncate(need_extra);
+    if candidates.len() < need_extra {
+        stage.tracker_mut().restore_snapshot(tracker_snap.clone());
+        return Err(bad_request(
+            "compact pool exhausted with insufficient evictable blocks for promotion",
+        ));
+    }
+    let mut combined_cands: Vec<(usize, ChunkId, u64, usize)> = plan
+        .demotions
+        .iter()
+        .map(|&(b, cid)| {
+            let v = ctx.chain.block(b).map_or(1, |e| e.version);
+            let vt = ctx.chain.valid_tokens(b).unwrap_or(bt).min(bt);
+            (b, cid, v, vt)
+        })
+        .collect();
+    for &b in &candidates {
+        let cid = ctx.chain.chunk_id(b, ctx.slot).unwrap_or([0; 32]);
+        let v = ctx.chain.block(b).map_or(1, |e| e.version);
+        let vt = ctx.chain.valid_tokens(b).unwrap_or(bt).min(bt);
+        combined_cands.push((b, cid, v, vt));
+    }
+    if stage.admissible_demotion_limit_with_promotions(&plan.promotions, &combined_cands)
+        < combined_cands.len()
+    {
+        stage.tracker_mut().restore_snapshot(tracker_snap.clone());
+        return Err(EngError::MemoryPlan(
+            "dormant_exec: cold tier capacity exhausted for compact promotions".to_owned(),
+        ));
+    }
+    for b in candidates {
+        if let Some(p) = cs.phys_of(b) {
+            let cid = ctx.chain.chunk_id(b, ctx.slot).unwrap_or([0; 32]);
+            demote_phys.insert(b, p);
+            plan.demotions.push((b, cid));
+            stage.tracker_mut().mark_capped(b, cid);
+        }
+    }
+    Ok(())
+}
+
+fn rank_expand_blocks(
+    cands: impl Iterator<Item = usize>,
+    tracker: &DormantBlockTracker,
+    per_block_mass: &[f32],
+    block_only: bool,
+    expand_hot_blocks: usize,
+) -> (Vec<usize>, BTreeSet<usize>) {
+    let mut hot_cands: Vec<(usize, f32)> = cands
+        .map(|b| (b, per_block_mass[b].max(tracker.utility(b).unwrap_or(0.0))))
+        .filter(|&(_, s)| s > 0.0)
+        .collect();
+    hot_cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if !block_only {
+        hot_cands.truncate(expand_hot_blocks);
+    }
+    let expand_blocks: Vec<usize> = hot_cands.into_iter().map(|(b, _)| b).collect();
+    let expand_set: BTreeSet<usize> = expand_blocks.iter().copied().collect();
+    (expand_blocks, expand_set)
+}
+
+fn fill_token_sparse_phys_rows(
+    phys_indices_host: &mut [u32],
+    layout: TokenSparseRowLayout,
+    rows: TokenSparseRowsIn<'_>,
+    map_cand: impl Fn(usize) -> Option<usize>,
+    map_prot: impl Fn(usize) -> Option<usize>,
+) -> ([u32; 64], [usize; 64]) {
+    let mut phys_counts = [0_u32; 64];
+    let mut mid_lens = [0_usize; 64];
+    for kvh in 0..layout.hkv {
+        let cnt = rows.host_counts[kvh] as usize;
+        let take = cnt.saturating_sub(layout.sink + layout.recent);
+        let sink_end_in_row = (take + layout.sink).min(cnt);
+        let row_base = kvh * layout.row_stride;
+        let out_base = kvh * layout.exp_row_stride;
+        let mut out_len = 0_usize;
+        for &eb in rows.expand_blocks {
+            if let Some(phys) = map_cand(eb) {
+                let t_lo = (eb * layout.bt).max(layout.sink);
+                let t_hi = ((eb + 1) * layout.bt).min(layout.cand_hi);
+                for t in t_lo..t_hi {
+                    phys_indices_host[out_base + out_len] =
+                        (phys * layout.bt + (t % layout.bt)) as u32;
+                    out_len += 1;
+                }
+            }
+        }
+        for &cell in &rows.host_indices[row_base..row_base + take] {
+            let b = (cell as usize) / layout.bt;
+            if !rows.expand_set.contains(&b)
+                && let Some(phys) = map_cand(b)
+            {
+                phys_indices_host[out_base + out_len] =
+                    (phys * layout.bt + (cell as usize % layout.bt)) as u32;
+                out_len += 1;
+            }
+        }
+        for &cell in &rows.host_indices[row_base + take..row_base + sink_end_in_row] {
+            let b = (cell as usize) / layout.bt;
+            if let Some(phys) = map_prot(b) {
+                phys_indices_host[out_base + out_len] =
+                    (phys * layout.bt + (cell as usize % layout.bt)) as u32;
+                out_len += 1;
+            }
+        }
+        mid_lens[kvh] = out_len;
+        for &cell in &rows.host_indices[row_base + sink_end_in_row..row_base + cnt] {
+            let b = (cell as usize) / layout.bt;
+            if let Some(phys) = map_prot(b) {
+                phys_indices_host[out_base + out_len] =
+                    (phys * layout.bt + (cell as usize % layout.bt)) as u32;
+                out_len += 1;
+            }
+        }
+        phys_counts[kvh] = out_len as u32;
+    }
+    (phys_counts, mid_lens)
 }
 
 fn attach_peer_pool_tiers(
@@ -2975,393 +3300,136 @@ impl StepDormantExecutor {
         if let Some(bounded) = &self.bounded {
             let (hot_cells, hot_scales_offset) = compact_cells
                 .ok_or_else(|| bad_request("bounded hot pool missing compact slot table"))?;
-            if n == 1 {
-                let bt = self.config.block_tokens;
-                let logical_block = p0 / bt;
-                let code_bytes = hot_cells * hkv * hd;
-                let scale_bytes = hot_cells * hkv * (hd / 32) * 2;
-                let linear_hot_append = p0 < hot_cells
-                    && !self.has_any_cold_blocks()
-                    && self.is_linear_hot_prefix(cache.slot, p0)
-                    && self
-                        .compact
-                        .borrow()
-                        .as_ref()
-                        .and_then(|v| v.get(cache.slot))
-                        .is_some_and(|cs| cs.can_claim_linear_phys(logical_block));
-                if linear_hot_append {
-                    // Claim `logical_block -> phys == logical_block` explicitly (immune to LIFO
-                    // `free_phys` order after `put_back`) without any host-to-device `phys_pos`
-                    // write so CUDA Graph capture & replay stay sound while `0` blocks are cold.
-                    let claimed = {
-                        let mut compact = self.compact.borrow_mut();
-                        compact
-                            .as_mut()
-                            .and_then(|v| v.get_mut(cache.slot))
-                            .is_some_and(|cs| cs.claim_linear_phys(logical_block))
-                    };
-                    if !claimed {
-                        return Err(EngError::Checkpoint(format!(
-                            "bounded hot pool failed to claim linear physical block {logical_block}"
-                        )));
-                    }
-                    self.stages.borrow_mut()[cache.slot]
-                        .tracker_mut()
-                        .ensure_hot_block(logical_block, p0 + 1);
-                    io.ctx.kv8_append(
-                        io.stream,
-                        Kv8Shape::linear(1, hkv, hd, hot_cells, Kv8CodeScale::StoredHalf),
-                        Kv8Data {
-                            k: k_rows,
-                            v: v_rows,
-                            k_codes: cache.k.range(0, code_bytes)?,
-                            k_scales: cache.k.range(hot_scales_offset, scale_bytes)?,
-                            v_codes: cache.v.range(0, code_bytes)?,
-                            v_scales: cache.v.range(hot_scales_offset, scale_bytes)?,
-                        },
-                        pos_word,
-                        status_word,
-                    )?;
-                } else {
-                    let phys_pos = self.ensure_append_slot_compacted_excluding(
-                        io.ctx,
-                        io.stream,
-                        cache.slot,
-                        cache.k,
-                        cache.v,
-                        p0,
-                        p0 + 1,
-                        Some((logical_block, logical_block)),
-                    )?;
-                    bounded.phys_pos_buf.write_at_enqueue(
-                        io.stream,
-                        0,
-                        &(phys_pos as i32).to_le_bytes(),
-                    )?;
-                    io.ctx.kv8_append(
-                        io.stream,
-                        Kv8Shape::linear(1, hkv, hd, hot_cells, Kv8CodeScale::StoredHalf),
-                        Kv8Data {
-                            k: k_rows,
-                            v: v_rows,
-                            k_codes: cache.k.range(0, code_bytes)?,
-                            k_scales: cache.k.range(hot_scales_offset, scale_bytes)?,
-                            v_codes: cache.v.range(0, code_bytes)?,
-                            v_scales: cache.v.range(hot_scales_offset, scale_bytes)?,
-                        },
-                        bounded.phys_pos_buf.range(0, 4)?,
-                        status_word,
-                    )?;
-                }
-            } else {
-                self.append_chunk_into_bounded_hot_pool(
-                    io.ctx,
-                    io.stream,
-                    cache,
+            self.append_bounded_hot_row(
+                io,
+                dims,
+                cache,
+                bounded,
+                BoundedAppendParams {
                     hot_cells,
                     hot_scales_offset,
-                    p0,
                     n,
+                    p0,
                     k_rows,
                     v_rows,
-                )?;
-            }
-            if let Some(sparse) = &self.sparse {
-                let plane_idx = sparse.plane_of(cache.slot).ok_or_else(|| {
-                    bad_request(format!("attention slot {} out of range", cache.slot))
-                })?;
-                if sparse.block_only_enabled() {
-                    io.ctx.sparse_block_sketch_append(
-                        io.stream,
-                        BlockSketchAppendShape {
-                            rows: n,
-                            n_kv_head: hkv,
-                            head_dim: hd,
-                            rank: self.config.rank,
-                            cells: self.full_cache_rows,
-                            block_tokens: sparse.sketch_block_tokens(),
-                            blocks: sparse.sketch_blocks(),
-                        },
-                        BlockSketchAppendData {
-                            k: k_rows,
-                            basis: sparse.basis_range()?,
-                            bounds: sparse.block_bounds_plane(plane_idx)?,
-                        },
-                        pos_word,
-                        status_word,
-                    )?;
-                } else if sparse.block_sketch_enabled() {
-                    io.ctx.sparse_block_sketch_append_fused(
-                        io.stream,
-                        BlockSketchAppendShape {
-                            rows: n,
-                            n_kv_head: hkv,
-                            head_dim: hd,
-                            rank: self.config.rank,
-                            cells: self.full_cache_rows,
-                            block_tokens: sparse.sketch_block_tokens(),
-                            blocks: sparse.sketch_blocks(),
-                        },
-                        BlockSketchAppendFusedData {
-                            k: k_rows,
-                            basis: sparse.basis_range()?,
-                            sketch: sparse.sketch_plane(plane_idx)?,
-                            bounds: sparse.block_bounds_plane(plane_idx)?,
-                        },
-                        pos_word,
-                        status_word,
-                    )?;
-                } else {
-                    io.ctx.sparse_sketch(
-                        io.stream,
-                        SparseSketchShape {
-                            rows: n,
-                            n_kv_head: hkv,
-                            head_dim: hd,
-                            rank: self.config.rank,
-                            cells: self.full_cache_rows,
-                        },
-                        SparseSketchData {
-                            k: k_rows,
-                            basis: sparse.basis_range()?,
-                            sketch: sparse.sketch_plane(plane_idx)?,
-                        },
-                        pos_word,
-                        status_word,
-                    )?;
-                }
-            }
-            let visible_end = p0 + n;
-            if self.is_linear_hot_prefix(cache.slot, visible_end) {
-                return self.launch_dense_q8_decode(
-                    io,
-                    dims,
-                    cache,
+                    pos_word,
+                    status_word,
+                },
+            )?;
+            self.append_sparse_sketch(
+                io,
+                dims,
+                SparseSketchRow {
+                    slot: cache.slot,
+                    n,
+                    k_rows,
+                    pos_word,
+                    status_word,
+                },
+            )?;
+            return self.dispatch_bounded_row(
+                io,
+                dims,
+                cache,
+                bounded,
+                BoundedDispatchArgs {
                     ld,
                     n,
+                    p0,
+                    has_gate,
+                    query,
+                    proj,
+                    part,
+                    attended,
+                    pos_word,
+                    kv_len_word,
+                    status_word,
+                },
+            );
+        }
+        self.append_nonbounded_row(
+            io,
+            dims,
+            cache,
+            NonboundedAppendParams {
+                compact_cells,
+                n,
+                p0,
+                k_rows,
+                v_rows,
+                pos_word,
+                status_word,
+            },
+        )?;
+        self.append_sparse_sketch(
+            io,
+            dims,
+            SparseSketchRow {
+                slot: cache.slot,
+                n,
+                k_rows,
+                pos_word,
+                status_word,
+            },
+        )?;
+
+        if n > 1 {
+            return self.ensure_hot_and_dense_decode(
+                io,
+                dims,
+                cache,
+                HotDenseArgs {
+                    ld,
+                    n,
+                    up_to: p0 + n,
                     has_gate,
                     query,
                     proj,
                     part,
                     attended,
                     kv_len_word,
-                );
-            }
-            if n == 1
-                && self.config.mode == DormantMode::Sparse
-                && let Some(sparse) = &self.sparse
-                && sparse.sketch_covers(p0)
-                && visible_end > self.config.sink + self.config.recent
-            {
-                return self.launch_sparse_decode(
-                    io,
-                    dims,
-                    cache,
-                    p0,
-                    has_gate,
-                    query,
-                    proj,
-                    part,
-                    attended,
-                    pos_word,
-                    status_word,
-                );
-            }
-            return self.run_bounded_paged_attention(
-                io, dims, cache, bounded, ld, n, p0, has_gate, proj, query, attended,
-            );
-        }
-        if let Some((hot_cells, hot_scales_offset)) = compact_cells {
-            if n != 1 {
-                return Err(bad_request(
-                    "multi-row At::Row is not valid while compacted; expand_for_prefill must run first",
-                ));
-            }
-            let phys_pos = self.ensure_append_slot_compacted(
-                io.ctx, io.stream, cache.slot, cache.k, cache.v, p0,
-            )?;
-            let phys_buf = &self.slot_scratch[cache.slot].phys_pos;
-            phys_buf.write_at_enqueue(io.stream, 0, &(phys_pos as i32).to_le_bytes())?;
-            let code_bytes = hot_cells * hkv * hd;
-            let scale_bytes = hot_cells * hkv * (hd / 32) * 2;
-            io.ctx.kv8_append(
-                io.stream,
-                Kv8Shape::linear(1, hkv, hd, hot_cells, Kv8CodeScale::StoredHalf),
-                Kv8Data {
-                    k: k_rows,
-                    v: v_rows,
-                    k_codes: cache.k.range(0, code_bytes)?,
-                    k_scales: cache.k.range(hot_scales_offset, scale_bytes)?,
-                    v_codes: cache.v.range(0, code_bytes)?,
-                    v_scales: cache.v.range(hot_scales_offset, scale_bytes)?,
                 },
-                phys_buf.range(0, 4)?,
-                status_word,
-            )?;
-        } else {
-            let cells = cache.rows;
-            let code_bytes = cells * hkv * hd;
-            let scale_bytes = cells * hkv * (hd / 32) * 2;
-            let scales_offset = plane_scales_offset(cells, hkv, hd);
-            io.ctx.kv8_append(
-                io.stream,
-                Kv8Shape::linear(n, hkv, hd, cells, Kv8CodeScale::StoredHalf),
-                Kv8Data {
-                    k: k_rows,
-                    v: v_rows,
-                    k_codes: cache.k.range(0, code_bytes)?,
-                    k_scales: cache.k.range(scales_offset, scale_bytes)?,
-                    v_codes: cache.v.range(0, code_bytes)?,
-                    v_scales: cache.v.range(scales_offset, scale_bytes)?,
-                },
-                pos_word,
-                status_word,
-            )?;
-        }
-
-        if let Some(sparse) = &self.sparse {
-            let plane_idx = sparse.plane_of(cache.slot).ok_or_else(|| {
-                bad_request(format!("attention slot {} out of range", cache.slot))
-            })?;
-            if sparse.block_only_enabled() {
-                io.ctx.sparse_block_sketch_append(
-                    io.stream,
-                    BlockSketchAppendShape {
-                        rows: n,
-                        n_kv_head: hkv,
-                        head_dim: hd,
-                        rank: self.config.rank,
-                        cells: self.full_cache_rows,
-                        block_tokens: sparse.sketch_block_tokens(),
-                        blocks: sparse.sketch_blocks(),
-                    },
-                    BlockSketchAppendData {
-                        k: k_rows,
-                        basis: sparse.basis_range()?,
-                        bounds: sparse.block_bounds_plane(plane_idx)?,
-                    },
-                    pos_word,
-                    status_word,
-                )?;
-            } else if sparse.block_sketch_enabled() {
-                io.ctx.sparse_block_sketch_append_fused(
-                    io.stream,
-                    BlockSketchAppendShape {
-                        rows: n,
-                        n_kv_head: hkv,
-                        head_dim: hd,
-                        rank: self.config.rank,
-                        cells: self.full_cache_rows,
-                        block_tokens: sparse.sketch_block_tokens(),
-                        blocks: sparse.sketch_blocks(),
-                    },
-                    BlockSketchAppendFusedData {
-                        k: k_rows,
-                        basis: sparse.basis_range()?,
-                        sketch: sparse.sketch_plane(plane_idx)?,
-                        bounds: sparse.block_bounds_plane(plane_idx)?,
-                    },
-                    pos_word,
-                    status_word,
-                )?;
-            } else {
-                io.ctx.sparse_sketch(
-                    io.stream,
-                    SparseSketchShape {
-                        rows: n,
-                        n_kv_head: hkv,
-                        head_dim: hd,
-                        rank: self.config.rank,
-                        cells: self.full_cache_rows,
-                    },
-                    SparseSketchData {
-                        k: k_rows,
-                        basis: sparse.basis_range()?,
-                        sketch: sparse.sketch_plane(plane_idx)?,
-                    },
-                    pos_word,
-                    status_word,
-                )?;
-            }
-        }
-
-        if n > 1 {
-            self.ensure_hot_through(
-                io.ctx,
-                io.stream,
-                cache.slot,
-                cache.k,
-                cache.v,
-                cache.rows,
-                p0 + n,
-            )?;
-            return self.launch_dense_q8_decode(
-                io,
-                dims,
-                cache,
-                ld,
-                n,
-                has_gate,
-                query,
-                proj,
-                part,
-                attended,
-                kv_len_word,
             );
         }
 
         let visible_keys = p0 + 1;
         let dense_cutoff = self.config.sink + self.config.recent + *self.current_top_k.borrow();
         if !self.is_compacted() && visible_keys <= dense_cutoff {
-            self.ensure_hot_through(
-                io.ctx,
-                io.stream,
-                cache.slot,
-                cache.k,
-                cache.v,
-                cache.rows,
-                visible_keys,
-            )?;
-            return self.launch_dense_q8_decode(
+            return self.ensure_hot_and_dense_decode(
                 io,
                 dims,
                 cache,
-                ld,
-                1,
-                has_gate,
-                query,
-                proj,
-                part,
-                attended,
-                kv_len_word,
-            );
-        }
-
-        match self.config.mode {
-            DormantMode::Exact => {
-                self.ensure_hot_through(
-                    io.ctx,
-                    io.stream,
-                    cache.slot,
-                    cache.k,
-                    cache.v,
-                    cache.rows,
-                    visible_keys,
-                )?;
-                self.launch_dense_q8_decode(
-                    io,
-                    dims,
-                    cache,
+                HotDenseArgs {
                     ld,
-                    1,
+                    n: 1,
+                    up_to: visible_keys,
                     has_gate,
                     query,
                     proj,
                     part,
                     attended,
                     kv_len_word,
-                )
-            }
+                },
+            );
+        }
+
+        match self.config.mode {
+            DormantMode::Exact => self.ensure_hot_and_dense_decode(
+                io,
+                dims,
+                cache,
+                HotDenseArgs {
+                    ld,
+                    n: 1,
+                    up_to: visible_keys,
+                    has_gate,
+                    query,
+                    proj,
+                    part,
+                    attended,
+                    kv_len_word,
+                },
+            ),
             DormantMode::Sparse => {
                 if self.is_compacted() && visible_keys <= self.config.sink + self.config.recent {
                     return Err(bad_request(format!(
@@ -3379,27 +3447,21 @@ impl StepDormantExecutor {
                             "sketch prefix does not cover position {p0} while compacted"
                         )));
                     }
-                    self.ensure_hot_through(
-                        io.ctx,
-                        io.stream,
-                        cache.slot,
-                        cache.k,
-                        cache.v,
-                        cache.rows,
-                        visible_keys,
-                    )?;
-                    return self.launch_dense_q8_decode(
+                    return self.ensure_hot_and_dense_decode(
                         io,
                         dims,
                         cache,
-                        ld,
-                        1,
-                        has_gate,
-                        query,
-                        proj,
-                        part,
-                        attended,
-                        kv_len_word,
+                        HotDenseArgs {
+                            ld,
+                            n: 1,
+                            up_to: visible_keys,
+                            has_gate,
+                            query,
+                            proj,
+                            part,
+                            attended,
+                            kv_len_word,
+                        },
                     );
                 }
                 self.launch_sparse_decode(
@@ -3416,6 +3478,311 @@ impl StepDormantExecutor {
                     status_word,
                 )
             }
+        }
+    }
+
+    fn dispatch_bounded_row(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache: Cache<'_, Cuda>,
+        bounded: &BoundedHotExec,
+        args: BoundedDispatchArgs<'_>,
+    ) -> Result<(), EngError> {
+        let visible_end = args.p0 + args.n;
+        if self.is_linear_hot_prefix(cache.slot, visible_end) {
+            return self.launch_dense_q8_decode(
+                io,
+                dims,
+                cache,
+                args.ld,
+                args.n,
+                args.has_gate,
+                args.query,
+                args.proj,
+                args.part,
+                args.attended,
+                args.kv_len_word,
+            );
+        }
+        if args.n == 1
+            && self.config.mode == DormantMode::Sparse
+            && let Some(sparse) = &self.sparse
+            && sparse.sketch_covers(args.p0)
+            && visible_end > self.config.sink + self.config.recent
+        {
+            return self.launch_sparse_decode(
+                io,
+                dims,
+                cache,
+                args.p0,
+                args.has_gate,
+                args.query,
+                args.proj,
+                args.part,
+                args.attended,
+                args.pos_word,
+                args.status_word,
+            );
+        }
+        self.run_bounded_paged_attention(
+            io,
+            dims,
+            cache,
+            bounded,
+            args.ld,
+            args.n,
+            args.p0,
+            args.has_gate,
+            args.proj,
+            args.query,
+            args.attended,
+        )
+    }
+
+    fn ensure_hot_and_dense_decode(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache: Cache<'_, Cuda>,
+        args: HotDenseArgs<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_hot_through(
+            io.ctx, io.stream, cache.slot, cache.k, cache.v, cache.rows, args.up_to,
+        )?;
+        self.launch_dense_q8_decode(
+            io,
+            dims,
+            cache,
+            args.ld,
+            args.n,
+            args.has_gate,
+            args.query,
+            args.proj,
+            args.part,
+            args.attended,
+            args.kv_len_word,
+        )
+    }
+
+    fn append_bounded_hot_row(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache: Cache<'_, Cuda>,
+        bounded: &BoundedHotExec,
+        params: BoundedAppendParams<'_>,
+    ) -> Result<(), EngError> {
+        let (hkv, hd) = (dims.kv_heads, dims.head_dim);
+        if params.n != 1 {
+            return self.append_chunk_into_bounded_hot_pool(
+                io.ctx,
+                io.stream,
+                cache,
+                params.hot_cells,
+                params.hot_scales_offset,
+                params.p0,
+                params.n,
+                params.k_rows,
+                params.v_rows,
+            );
+        }
+        let bt = self.config.block_tokens;
+        let logical_block = params.p0 / bt;
+        let code_bytes = params.hot_cells * hkv * hd;
+        let scale_bytes = params.hot_cells * hkv * (hd / 32) * 2;
+        let linear_hot_append = params.p0 < params.hot_cells
+            && !self.has_any_cold_blocks()
+            && self.is_linear_hot_prefix(cache.slot, params.p0)
+            && self
+                .compact
+                .borrow()
+                .as_ref()
+                .and_then(|v| v.get(cache.slot))
+                .is_some_and(|cs| cs.can_claim_linear_phys(logical_block));
+        let append_pos = if linear_hot_append {
+            // Claim `logical_block -> phys == logical_block` explicitly (immune to LIFO
+            // `free_phys` order after `put_back`) without any host-to-device `phys_pos`
+            // write so CUDA Graph capture & replay stay sound while `0` blocks are cold.
+            let claimed = {
+                let mut compact = self.compact.borrow_mut();
+                compact
+                    .as_mut()
+                    .and_then(|v| v.get_mut(cache.slot))
+                    .is_some_and(|cs| cs.claim_linear_phys(logical_block))
+            };
+            if !claimed {
+                return Err(EngError::Checkpoint(format!(
+                    "bounded hot pool failed to claim linear physical block {logical_block}"
+                )));
+            }
+            self.stages.borrow_mut()[cache.slot]
+                .tracker_mut()
+                .ensure_hot_block(logical_block, params.p0 + 1);
+            params.pos_word
+        } else {
+            let phys_pos = self.ensure_append_slot_compacted_excluding(
+                io.ctx,
+                io.stream,
+                cache.slot,
+                cache.k,
+                cache.v,
+                params.p0,
+                params.p0 + 1,
+                Some((logical_block, logical_block)),
+            )?;
+            bounded.phys_pos_buf.write_at_enqueue(
+                io.stream,
+                0,
+                &(phys_pos as i32).to_le_bytes(),
+            )?;
+            bounded.phys_pos_buf.range(0, 4)?
+        };
+        io.ctx.kv8_append(
+            io.stream,
+            Kv8Shape::linear(1, hkv, hd, params.hot_cells, Kv8CodeScale::StoredHalf),
+            Kv8Data {
+                k: params.k_rows,
+                v: params.v_rows,
+                k_codes: cache.k.range(0, code_bytes)?,
+                k_scales: cache.k.range(params.hot_scales_offset, scale_bytes)?,
+                v_codes: cache.v.range(0, code_bytes)?,
+                v_scales: cache.v.range(params.hot_scales_offset, scale_bytes)?,
+            },
+            append_pos,
+            params.status_word,
+        )
+    }
+
+    fn append_nonbounded_row(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache: Cache<'_, Cuda>,
+        params: NonboundedAppendParams<'_>,
+    ) -> Result<(), EngError> {
+        let (hkv, hd) = (dims.kv_heads, dims.head_dim);
+        if let Some((hot_cells, hot_scales_offset)) = params.compact_cells {
+            if params.n != 1 {
+                return Err(bad_request(
+                    "multi-row At::Row is not valid while compacted; expand_for_prefill must run first",
+                ));
+            }
+            let phys_pos = self.ensure_append_slot_compacted(
+                io.ctx, io.stream, cache.slot, cache.k, cache.v, params.p0,
+            )?;
+            let phys_buf = &self.slot_scratch[cache.slot].phys_pos;
+            phys_buf.write_at_enqueue(io.stream, 0, &(phys_pos as i32).to_le_bytes())?;
+            let code_bytes = hot_cells * hkv * hd;
+            let scale_bytes = hot_cells * hkv * (hd / 32) * 2;
+            io.ctx.kv8_append(
+                io.stream,
+                Kv8Shape::linear(1, hkv, hd, hot_cells, Kv8CodeScale::StoredHalf),
+                Kv8Data {
+                    k: params.k_rows,
+                    v: params.v_rows,
+                    k_codes: cache.k.range(0, code_bytes)?,
+                    k_scales: cache.k.range(hot_scales_offset, scale_bytes)?,
+                    v_codes: cache.v.range(0, code_bytes)?,
+                    v_scales: cache.v.range(hot_scales_offset, scale_bytes)?,
+                },
+                phys_buf.range(0, 4)?,
+                params.status_word,
+            )
+        } else {
+            let cells = cache.rows;
+            let code_bytes = cells * hkv * hd;
+            let scale_bytes = cells * hkv * (hd / 32) * 2;
+            let scales_offset = plane_scales_offset(cells, hkv, hd);
+            io.ctx.kv8_append(
+                io.stream,
+                Kv8Shape::linear(params.n, hkv, hd, cells, Kv8CodeScale::StoredHalf),
+                Kv8Data {
+                    k: params.k_rows,
+                    v: params.v_rows,
+                    k_codes: cache.k.range(0, code_bytes)?,
+                    k_scales: cache.k.range(scales_offset, scale_bytes)?,
+                    v_codes: cache.v.range(0, code_bytes)?,
+                    v_scales: cache.v.range(scales_offset, scale_bytes)?,
+                },
+                params.pos_word,
+                params.status_word,
+            )
+        }
+    }
+
+    fn append_sparse_sketch(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        row: SparseSketchRow<'_>,
+    ) -> Result<(), EngError> {
+        let Some(sparse) = &self.sparse else {
+            return Ok(());
+        };
+        let (hkv, hd) = (dims.kv_heads, dims.head_dim);
+        let plane_idx = sparse
+            .plane_of(row.slot)
+            .ok_or_else(|| bad_request(format!("attention slot {} out of range", row.slot)))?;
+        if sparse.block_only_enabled() {
+            io.ctx.sparse_block_sketch_append(
+                io.stream,
+                BlockSketchAppendShape {
+                    rows: row.n,
+                    n_kv_head: hkv,
+                    head_dim: hd,
+                    rank: self.config.rank,
+                    cells: self.full_cache_rows,
+                    block_tokens: sparse.sketch_block_tokens(),
+                    blocks: sparse.sketch_blocks(),
+                },
+                BlockSketchAppendData {
+                    k: row.k_rows,
+                    basis: sparse.basis_range()?,
+                    bounds: sparse.block_bounds_plane(plane_idx)?,
+                },
+                row.pos_word,
+                row.status_word,
+            )
+        } else if sparse.block_sketch_enabled() {
+            io.ctx.sparse_block_sketch_append_fused(
+                io.stream,
+                BlockSketchAppendShape {
+                    rows: row.n,
+                    n_kv_head: hkv,
+                    head_dim: hd,
+                    rank: self.config.rank,
+                    cells: self.full_cache_rows,
+                    block_tokens: sparse.sketch_block_tokens(),
+                    blocks: sparse.sketch_blocks(),
+                },
+                BlockSketchAppendFusedData {
+                    k: row.k_rows,
+                    basis: sparse.basis_range()?,
+                    sketch: sparse.sketch_plane(plane_idx)?,
+                    bounds: sparse.block_bounds_plane(plane_idx)?,
+                },
+                row.pos_word,
+                row.status_word,
+            )
+        } else {
+            io.ctx.sparse_sketch(
+                io.stream,
+                SparseSketchShape {
+                    rows: row.n,
+                    n_kv_head: hkv,
+                    head_dim: hd,
+                    rank: self.config.rank,
+                    cells: self.full_cache_rows,
+                },
+                SparseSketchData {
+                    k: row.k_rows,
+                    basis: sparse.basis_range()?,
+                    sketch: sparse.sketch_plane(plane_idx)?,
+                },
+                row.pos_word,
+                row.status_word,
+            )
         }
     }
 
@@ -6056,18 +6423,19 @@ impl StepDormantExecutor {
         pos_word: DeviceRange<'_>,
         status_word: DeviceRange<'_>,
     ) -> Result<(), EngError> {
-        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let hd = dims.head_dim;
         let visible_keys = p0 + 1;
         let sink = self.config.sink;
         let recent = self.config.recent;
         let bt = self.config.block_tokens;
+        let slot = cache.slot;
         let sparse = self
             .sparse
             .as_ref()
             .ok_or_else(|| bad_request("sparse executor unavailable"))?;
         let plane_idx = sparse
-            .plane_of(cache.slot)
-            .ok_or_else(|| bad_request(format!("attention slot {} out of range", cache.slot)))?;
+            .plane_of(slot)
+            .ok_or_else(|| bad_request(format!("attention slot {slot} out of range")))?;
         if self.try_launch_reused_sparse_decode(
             io,
             dims,
@@ -6091,224 +6459,339 @@ impl StepDormantExecutor {
         let chosen_top_k = *self.current_top_k.borrow();
         let row_stride = chosen_top_k + sink + recent;
         let num_blocks = visible_keys.div_ceil(bt);
-        let (adaptive_step, block_counts, total_picks, per_block_mass) = if sparse
-            .block_only_enabled()
-        {
-            if !sparse.bounds_covers(plane_idx, num_blocks) {
-                return Err(bad_request(format!(
-                    "sparse block_only decode bounds do not cover {num_blocks} visible blocks"
-                )));
+        let score = if sparse.block_only_enabled() {
+            self.score_sparse_block_only(
+                io,
+                dims,
+                sparse,
+                BlockOnlyScoreReq {
+                    plane_idx,
+                    visible_keys,
+                    num_blocks,
+                    score_scale,
+                    query,
+                },
+            )?
+        } else {
+            self.score_sparse_token_sketch(
+                io,
+                dims,
+                sparse,
+                TokenSketchScoreReq {
+                    plane_idx,
+                    visible_keys,
+                    num_blocks,
+                    chosen_top_k,
+                    row_stride,
+                    score_scale,
+                    query,
+                    pos_word,
+                    status_word,
+                },
+            )?
+        };
+        let selected_blocks =
+            self.select_sparse_active_blocks(slot, visible_keys, num_blocks, &score);
+        let exp_row_stride = row_stride + self.select_every + self.expand_hot_blocks * bt;
+        let cand_hi = visible_keys - recent;
+        let executed = {
+            let chain = self.prefix_chain.borrow();
+            let plan_req = SparsePlanExecReq {
+                chain: &chain,
+                visible_keys,
+                num_blocks,
+                chosen_top_k,
+                row_stride,
+                exp_row_stride,
+                cand_hi,
+                per_block_mass: &score.per_block_mass,
+                selected_blocks: &selected_blocks,
+            };
+            let mut compact_guard = self.compact.borrow_mut();
+            if let Some(compact_vec) = compact_guard.as_mut() {
+                self.execute_compact_sparse_plan(
+                    io,
+                    dims,
+                    cache,
+                    sparse,
+                    &mut compact_vec[slot],
+                    &plan_req,
+                )?
+            } else {
+                drop(compact_guard);
+                self.execute_uncompacted_sparse_plan(io, dims, cache, sparse, &plan_req)?
             }
-            sparse.clear_status(io.stream)?;
-            let stride_sub_blocks = sparse.sketch_blocks();
-            let sub_bt = sparse.sketch_block_tokens();
-            let sub_per_blk = sparse.sketch_sub_blocks_per_block();
-            let past_sub_blocks = visible_keys.div_ceil(sub_bt).min(stride_sub_blocks);
-            let need_span_bytes = ((hkv - 1) * stride_sub_blocks + past_sub_blocks) * 4;
+        };
+        self.finalize_sparse_decode(
+            io,
+            dims,
+            cache,
+            sparse,
+            &executed,
+            SparseDecodeFinalizeReq {
+                plane_idx,
+                visible_keys,
+                cand_hi,
+                exp_row_stride,
+                chosen_top_k,
+                has_gate,
+                t0,
+                query,
+                proj,
+                part,
+                attended,
+                status_word,
+            },
+        )
+    }
+
+    fn score_sparse_block_only(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        sparse: &SparseExec,
+        req: BlockOnlyScoreReq<'_>,
+    ) -> Result<SparseScoreResult, EngError> {
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        if !sparse.bounds_covers(req.plane_idx, req.num_blocks) {
+            return Err(bad_request(format!(
+                "sparse block_only decode bounds do not cover {} visible blocks",
+                req.num_blocks
+            )));
+        }
+        sparse.clear_status(io.stream)?;
+        let stride_sub_blocks = sparse.sketch_blocks();
+        let sub_bt = sparse.sketch_block_tokens();
+        let sub_per_blk = sparse.sketch_sub_blocks_per_block();
+        let past_sub_blocks = req.visible_keys.div_ceil(sub_bt).min(stride_sub_blocks);
+        let need_span_bytes = ((hkv - 1) * stride_sub_blocks + past_sub_blocks) * 4;
+        let mut raw = self.host_scores_raw.borrow_mut();
+        if raw.len() < need_span_bytes {
+            raw.resize(need_span_bytes, 0);
+        }
+        let status = sparse.score_blocks_and_read(
+            io.ctx,
+            io.stream,
+            BlockSketchScoreShape {
+                n_samples: 1,
+                q_stride_floats: 0,
+                n_q_head: hq,
+                n_kv_head: hkv,
+                head_dim: hd,
+                rank: self.config.rank,
+                blocks: stride_sub_blocks,
+                past_blocks: past_sub_blocks,
+                scale: req.score_scale,
+                q_total_rows: 0,
+            },
+            req.query,
+            sparse.block_bounds_plane(req.plane_idx)?,
+            need_span_bytes,
+            &mut raw,
+        )?;
+        if status != 0 {
+            return Err(bad_request(format!(
+                "sparse block_only decode scoring raised status mask {status:#x}"
+            )));
+        }
+        let mut block_raw = vec![0.0_f64; req.num_blocks];
+        let mut total_mass = 0.0_f64;
+        for (b, dst) in block_raw.iter_mut().enumerate().take(req.num_blocks) {
+            if is_block_protected(b, req.visible_keys, &self.config) {
+                continue;
+            }
+            let sum = pool_block_sketch_max(
+                &raw,
+                hkv,
+                stride_sub_blocks,
+                sub_per_blk,
+                past_sub_blocks,
+                b,
+                "sparse block_only decode",
+            )?;
+            *dst = sum;
+            total_mass += sum;
+        }
+        let per_block_mass = if total_mass > 0.0 {
+            block_raw
+                .into_iter()
+                .map(|v| (v / total_mass) as f32)
+                .collect()
+        } else {
+            vec![0.0_f32; req.num_blocks]
+        };
+        Ok(SparseScoreResult {
+            adaptive_step: true,
+            block_counts: Vec::new(),
+            total_picks: 0,
+            per_block_mass,
+        })
+    }
+
+    fn score_sparse_token_sketch(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        sparse: &SparseExec,
+        req: TokenSketchScoreReq<'_>,
+    ) -> Result<SparseScoreResult, EngError> {
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let sink = self.config.sink;
+        let recent = self.config.recent;
+        let bt = self.config.block_tokens;
+        let scores_range = sparse.scores_range()?;
+        io.ctx.sparse_score(
+            io.stream,
+            SparseScoreShape {
+                n_q_head: hq,
+                n_kv_head: hkv,
+                head_dim: hd,
+                rank: self.config.rank,
+                cells: self.full_cache_rows,
+                sink,
+                recent,
+                scale: req.score_scale,
+            },
+            SparseScoreData {
+                q: req.query,
+                basis: sparse.basis_range()?,
+                sketch: sparse.sketch_plane(req.plane_idx)?,
+                scores: scores_range,
+            },
+            req.pos_word,
+            req.status_word,
+        )?;
+        let adaptive_step = self.force_adaptive_next.get()
+            || (self.config.adaptive_every > 0
+                && self
+                    .telemetry
+                    .borrow()
+                    .decode_steps
+                    .is_multiple_of(self.config.adaptive_every as u64));
+        let topk_shape = SparseTopkShape {
+            n_kv_head: hkv,
+            cells: self.full_cache_rows,
+            top_k: req.chosen_top_k,
+            sink,
+            recent,
+        };
+        let idx_range = sparse.indices_range()?.slice(0, topk_shape.index_bytes())?;
+        let cnt_range = sparse.counts_range()?;
+        io.ctx.sparse_topk(
+            io.stream,
+            topk_shape,
+            SparseTopkData {
+                scores: scores_range,
+                indices: idx_range,
+                counts: cnt_range,
+            },
+            req.pos_word,
+            req.status_word,
+        )?;
+        if adaptive_step {
+            io.ctx.sparse_block_mass(
+                io.stream,
+                SparseBlockMassShape {
+                    n_kv_head: hkv,
+                    cells: self.full_cache_rows,
+                    block_tokens: bt,
+                    sink,
+                    recent,
+                },
+                SparseBlockMassData {
+                    scores: scores_range,
+                    block_sums: sparse.block_sums_range()?,
+                },
+                req.pos_word,
+                req.status_word,
+            )?;
+        }
+        // Read indices + counts (<= 8.5 KiB) for physical slot remap and cluster detection.
+        let mut host_idx_bytes = vec![0u8; topk_shape.index_bytes()];
+        let mut host_cnt_bytes = vec![0u8; topk_shape.count_bytes()];
+        sparse
+            .indices_buffer()
+            .read_at(io.stream, 0, &mut host_idx_bytes)?;
+        sparse
+            .counts_buffer()
+            .read_at(io.stream, 0, &mut host_cnt_bytes)?;
+        {
+            let mut host_indices = self.host_indices.borrow_mut();
+            let mut host_counts = self.host_counts.borrow_mut();
+            for (d, bytes) in host_indices[..hkv * req.row_stride]
+                .iter_mut()
+                .zip(host_idx_bytes.as_chunks::<4>().0)
+            {
+                *d = u32::from_le_bytes(*bytes);
+            }
+            for (d, bytes) in host_counts[..hkv]
+                .iter_mut()
+                .zip(host_cnt_bytes.as_chunks::<4>().0)
+            {
+                *d = u32::from_le_bytes(*bytes);
+            }
+        }
+        let mut block_counts = vec![0_u32; req.num_blocks];
+        let mut total_picks = 0_u64;
+        {
+            let host_indices = self.host_indices.borrow();
+            let host_counts = self.host_counts.borrow();
+            for (kvh, &cnt_u32) in host_counts.iter().enumerate().take(hkv) {
+                let cnt = cnt_u32 as usize;
+                let take = cnt.saturating_sub(sink + recent);
+                let head_row = &host_indices[kvh * req.row_stride..kvh * req.row_stride + take];
+                for &cell in head_row {
+                    let b = (cell as usize) / bt;
+                    if b < req.num_blocks {
+                        block_counts[b] += 1;
+                        total_picks += 1;
+                    }
+                }
+            }
+        }
+        let per_block_mass = if adaptive_step {
+            let stride_blocks = sparse.blocks();
+            let need_span_bytes = ((hkv - 1) * stride_blocks + req.num_blocks) * 4;
             let mut raw = self.host_scores_raw.borrow_mut();
             if raw.len() < need_span_bytes {
                 raw.resize(need_span_bytes, 0);
             }
-            let status = sparse.score_blocks_and_read(
-                io.ctx,
-                io.stream,
-                BlockSketchScoreShape {
-                    n_samples: 1,
-                    q_stride_floats: 0,
-                    n_q_head: hq,
-                    n_kv_head: hkv,
-                    head_dim: hd,
-                    rank: self.config.rank,
-                    blocks: stride_sub_blocks,
-                    past_blocks: past_sub_blocks,
-                    scale: score_scale,
-                    q_total_rows: 0,
-                },
-                query,
-                sparse.block_bounds_plane(plane_idx)?,
-                need_span_bytes,
-                &mut raw,
-            )?;
-            if status != 0 {
-                return Err(bad_request(format!(
-                    "sparse block_only decode scoring raised status mask {status:#x}"
-                )));
-            }
-            let mut block_raw = vec![0.0_f64; num_blocks];
-            let mut total_mass = 0.0_f64;
-            for (b, dst) in block_raw.iter_mut().enumerate().take(num_blocks) {
-                if is_block_protected(b, visible_keys, &self.config) {
-                    continue;
-                }
-                let sum = pool_block_sketch_max(
-                    &raw,
-                    hkv,
-                    stride_sub_blocks,
-                    sub_per_blk,
-                    past_sub_blocks,
-                    b,
-                    "sparse block_only decode",
-                )?;
-                *dst = sum;
-                total_mass += sum;
-            }
-            let mass = if total_mass > 0.0 {
-                block_raw
-                    .into_iter()
-                    .map(|v| (v / total_mass) as f32)
-                    .collect()
-            } else {
-                vec![0.0_f32; num_blocks]
-            };
-            (true, Vec::new(), 0_u64, mass)
-        } else {
-            let scores_range = sparse.scores_range()?;
-            io.ctx.sparse_score(
-                io.stream,
-                SparseScoreShape {
-                    n_q_head: hq,
-                    n_kv_head: hkv,
-                    head_dim: hd,
-                    rank: self.config.rank,
-                    cells: self.full_cache_rows,
-                    sink,
-                    recent,
-                    scale: score_scale,
-                },
-                SparseScoreData {
-                    q: query,
-                    basis: sparse.basis_range()?,
-                    sketch: sparse.sketch_plane(plane_idx)?,
-                    scores: scores_range,
-                },
-                pos_word,
-                status_word,
-            )?;
-
-            let adaptive_step = self.force_adaptive_next.get()
-                || (self.config.adaptive_every > 0
-                    && self
-                        .telemetry
-                        .borrow()
-                        .decode_steps
-                        .is_multiple_of(self.config.adaptive_every as u64));
-
-            let topk_shape = SparseTopkShape {
-                n_kv_head: hkv,
-                cells: self.full_cache_rows,
-                top_k: chosen_top_k,
+            sparse
+                .block_sums_buffer()?
+                .read_at(io.stream, 0, &mut raw[..need_span_bytes])?;
+            normalize_block_sums_to_mass(
+                &raw[..need_span_bytes],
+                hkv,
+                stride_blocks,
+                req.num_blocks,
+                bt,
                 sink,
+                req.visible_keys,
                 recent,
-            };
-            let idx_range = sparse.indices_range()?.slice(0, topk_shape.index_bytes())?;
-            let cnt_range = sparse.counts_range()?;
-            io.ctx.sparse_topk(
-                io.stream,
-                topk_shape,
-                SparseTopkData {
-                    scores: scores_range,
-                    indices: idx_range,
-                    counts: cnt_range,
-                },
-                pos_word,
-                status_word,
-            )?;
-            if adaptive_step {
-                io.ctx.sparse_block_mass(
-                    io.stream,
-                    SparseBlockMassShape {
-                        n_kv_head: hkv,
-                        cells: self.full_cache_rows,
-                        block_tokens: bt,
-                        sink,
-                        recent,
-                    },
-                    SparseBlockMassData {
-                        scores: scores_range,
-                        block_sums: sparse.block_sums_range()?,
-                    },
-                    pos_word,
-                    status_word,
-                )?;
-            }
-
-            // Read indices + counts (<= 8.5 KiB) for physical slot remap and cluster detection.
-            let mut host_idx_bytes = vec![0u8; topk_shape.index_bytes()];
-            let mut host_cnt_bytes = vec![0u8; topk_shape.count_bytes()];
-            sparse
-                .indices_buffer()
-                .read_at(io.stream, 0, &mut host_idx_bytes)?;
-            sparse
-                .counts_buffer()
-                .read_at(io.stream, 0, &mut host_cnt_bytes)?;
-
-            {
-                let mut host_indices = self.host_indices.borrow_mut();
-                let mut host_counts = self.host_counts.borrow_mut();
-                for (d, bytes) in host_indices[..hkv * row_stride]
-                    .iter_mut()
-                    .zip(host_idx_bytes.as_chunks::<4>().0)
-                {
-                    *d = u32::from_le_bytes(*bytes);
-                }
-                for (d, bytes) in host_counts[..hkv]
-                    .iter_mut()
-                    .zip(host_cnt_bytes.as_chunks::<4>().0)
-                {
-                    *d = u32::from_le_bytes(*bytes);
-                }
-            }
-
-            let mut block_counts = vec![0_u32; num_blocks];
-            let mut total_picks = 0_u64;
-            {
-                let host_indices = self.host_indices.borrow();
-                let host_counts = self.host_counts.borrow();
-                for (kvh, &cnt_u32) in host_counts.iter().enumerate().take(hkv) {
-                    let cnt = cnt_u32 as usize;
-                    let take = cnt.saturating_sub(sink + recent);
-                    let head_row = &host_indices[kvh * row_stride..kvh * row_stride + take];
-                    for &cell in head_row {
-                        let b = (cell as usize) / bt;
-                        if b < num_blocks {
-                            block_counts[b] += 1;
-                            total_picks += 1;
-                        }
-                    }
-                }
-            }
-
-            let per_block_mass: Vec<f32> = if adaptive_step {
-                let stride_blocks = sparse.blocks();
-                let need_span_bytes = ((hkv - 1) * stride_blocks + num_blocks) * 4;
-                let mut raw = self.host_scores_raw.borrow_mut();
-                if raw.len() < need_span_bytes {
-                    raw.resize(need_span_bytes, 0);
-                }
-                sparse
-                    .block_sums_buffer()?
-                    .read_at(io.stream, 0, &mut raw[..need_span_bytes])?;
-                normalize_block_sums_to_mass(
-                    &raw[..need_span_bytes],
-                    hkv,
-                    stride_blocks,
-                    num_blocks,
-                    bt,
-                    sink,
-                    visible_keys,
-                    recent,
-                )
+            )
+        } else {
+            let inv = if total_picks > 0 {
+                1.0 / (total_picks as f32)
             } else {
-                let inv = if total_picks > 0 {
-                    1.0 / (total_picks as f32)
-                } else {
-                    0.0
-                };
-                block_counts.iter().map(|&c| (c as f32) * inv).collect()
+                0.0
             };
-            (adaptive_step, block_counts, total_picks, per_block_mass)
+            block_counts.iter().map(|&c| (c as f32) * inv).collect()
         };
+        Ok(SparseScoreResult {
+            adaptive_step,
+            block_counts,
+            total_picks,
+            per_block_mass,
+        })
+    }
 
+    fn select_sparse_active_blocks(
+        &self,
+        slot: usize,
+        visible_keys: usize,
+        num_blocks: usize,
+        score: &SparseScoreResult,
+    ) -> Vec<usize> {
         // Cap active selected blocks strictly at `low_watermark_blocks - protected_count` so
         // steady-state hot residency never triggers sawtooth high->low->high thrashing, and gate
         // cold `CappedStub` promotions on genuine above-background concentration.
@@ -6321,402 +6804,228 @@ impl StepDormantExecutor {
             .saturating_sub(protected_count);
         let cand_blocks = num_blocks.saturating_sub(protected_count).max(1);
         let min_cold_mass = (2.0 / (cand_blocks as f32)).clamp(0.0008, 0.15);
-        let expected_hits = (total_picks as f32) / (cand_blocks as f32);
-        let max_block_hits = ((hkv * bt * 3) / 4).max(1) as u32;
+        let expected_hits = (score.total_picks as f32) / (cand_blocks as f32);
+        let max_block_hits = ((self.heads_kv * self.config.block_tokens * 3) / 4).max(1) as u32;
         let min_cold_hits = ((expected_hits * 4.0).ceil() as u32)
             .max(24)
             .min(max_block_hits);
-
-        let slot = cache.slot;
-        let selected_blocks: Vec<usize> = {
-            let stages = self.stages.borrow();
-            let tracker = stages[slot].tracker();
-            let ranked_blocks = rank_sparse_candidates(
-                num_blocks,
-                visible_keys,
-                &self.config,
-                &per_block_mass,
-                &block_counts,
-            );
-
-            let mut chosen = Vec::with_capacity(max_active);
-            let mut cum_mass = 0.0_f32;
-            let mut cold_promoted = 0_usize;
-            for (rank_idx, b) in ranked_blocks.into_iter().enumerate() {
-                if chosen.len() >= max_active {
-                    break;
-                }
-                let is_hot = matches!(tracker.residency(b), Some(BlockResidency::Hot));
-                if is_hot {
-                    chosen.push(b);
-                    cum_mass += per_block_mass[b];
-                } else if cold_promoted < MAX_COLD_PROMOTIONS_PER_STEP {
-                    let strong = if adaptive_step {
-                        (per_block_mass[b] >= min_cold_mass && cum_mass < self.config.target_mass)
-                            || (rank_idx < 4 && per_block_mass[b] >= min_cold_mass * 0.75)
-                    } else {
-                        block_counts.get(b).copied().unwrap_or(0) >= min_cold_hits
-                    };
-                    if strong {
-                        chosen.push(b);
-                        cum_mass += per_block_mass[b];
-                        cold_promoted += 1;
-                    }
-                }
+        let stages = self.stages.borrow();
+        let tracker = stages[slot].tracker();
+        let ranked_blocks = rank_sparse_candidates(
+            num_blocks,
+            visible_keys,
+            &self.config,
+            &score.per_block_mass,
+            &score.block_counts,
+        );
+        let mut chosen = Vec::with_capacity(max_active);
+        let mut cum_mass = 0.0_f32;
+        let mut cold_promoted = 0_usize;
+        for (rank_idx, b) in ranked_blocks.into_iter().enumerate() {
+            if chosen.len() >= max_active {
+                break;
             }
-            chosen.sort_unstable();
-            chosen
-        };
-
-        let chain = self.prefix_chain.borrow();
-        let exp_row_stride = row_stride + self.select_every + self.expand_hot_blocks * bt;
-        let cand_hi = visible_keys - recent;
-        let mut compact_guard = self.compact.borrow_mut();
-
-        if let Some(compact_vec) = compact_guard.as_mut() {
-            let cs = &mut compact_vec[slot];
-            let selected_set: BTreeSet<usize> = selected_blocks.iter().copied().collect();
-
-            let mut stages = self.stages.borrow_mut();
-            let stage = &mut stages[slot];
-            let tracker_snap = stage.tracker().snapshot();
-            let mut plan = {
-                let mut tmp = stage.tracker().clone();
-                let p = tmp.observe_and_plan_bounded(
-                    visible_keys,
-                    &per_block_mass,
-                    &selected_blocks,
-                    |b| chain.chunk_id(b, slot).unwrap_or([0; 32]),
-                    true,
-                    |promos, cands| {
-                        let cand_meta: Vec<(usize, ChunkId, u64, usize)> = cands
-                            .iter()
-                            .map(|&(b, cid)| {
-                                let v = chain.block(b).map_or(1, |e| e.version);
-                                let vt = chain.valid_tokens(b).unwrap_or(bt).min(bt);
-                                (b, cid, v, vt)
-                            })
-                            .collect();
-                        stage.admissible_demotion_limit_with_promotions(promos, &cand_meta)
-                    },
-                )?;
-                *stage.tracker_mut() = tmp;
-                p
-            };
-
-            // Capture physical slots for demotions before freeing them.
-            let mut demote_phys = std::collections::BTreeMap::new();
-            for &(b, _) in &plan.demotions {
-                if let Some(p) = cs.phys_of(b) {
-                    demote_phys.insert(b, p);
-                }
-            }
-
-            // Free any extra cold non-selected/non-protected blocks if promotions exceed free slots.
-            let freed_by_plan = demote_phys.len();
-            if plan.promotions.len() > cs.free_phys.len() + freed_by_plan {
-                let need_extra = plan.promotions.len() - (cs.free_phys.len() + freed_by_plan);
-                let mut candidates: Vec<usize> = cs
-                    .phys_to_logical
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&b| {
-                        !demote_phys.contains_key(&b)
-                            && !selected_set.contains(&b)
-                            && !is_block_protected(b, visible_keys, &self.config)
-                            && matches!(stage.tracker().residency(b), Some(BlockResidency::Hot))
-                    })
-                    .collect();
-                candidates.sort_by(|&a, &b| {
-                    let ua = stage.tracker().utility(a).unwrap_or(0.0);
-                    let ub = stage.tracker().utility(b).unwrap_or(0.0);
-                    ua.total_cmp(&ub).then_with(|| a.cmp(&b))
-                });
-                candidates.truncate(need_extra);
-                if candidates.len() < need_extra {
-                    stage.tracker_mut().restore_snapshot(tracker_snap);
-                    return Err(bad_request(
-                        "compact pool exhausted with insufficient evictable blocks for promotion",
-                    ));
-                }
-                let mut combined_cands: Vec<(usize, ChunkId, u64, usize)> = plan
-                    .demotions
-                    .iter()
-                    .map(|&(b, cid)| {
-                        let v = chain.block(b).map_or(1, |e| e.version);
-                        let vt = chain.valid_tokens(b).unwrap_or(bt).min(bt);
-                        (b, cid, v, vt)
-                    })
-                    .collect();
-                for &b in &candidates {
-                    let cid = chain.chunk_id(b, slot).unwrap_or([0; 32]);
-                    let v = chain.block(b).map_or(1, |e| e.version);
-                    let vt = chain.valid_tokens(b).unwrap_or(bt).min(bt);
-                    combined_cands.push((b, cid, v, vt));
-                }
-                if stage
-                    .admissible_demotion_limit_with_promotions(&plan.promotions, &combined_cands)
-                    < combined_cands.len()
-                {
-                    stage.tracker_mut().restore_snapshot(tracker_snap);
-                    return Err(EngError::MemoryPlan(
-                        "dormant_exec: cold tier capacity exhausted for compact promotions"
-                            .to_owned(),
-                    ));
-                }
-                for b in candidates {
-                    if let Some(p) = cs.phys_of(b) {
-                        let cid = chain.chunk_id(b, slot).unwrap_or([0; 32]);
-                        demote_phys.insert(b, p);
-                        plan.demotions.push((b, cid));
-                        stage.tracker_mut().mark_capped(b, cid);
-                    }
-                }
-            }
-
-            let saved_l2p = cs.logical_to_phys.clone();
-            let saved_p2l = cs.phys_to_logical.clone();
-            let saved_free = cs.free_phys.clone();
-            let saved_linear_prefix = cs.linear_hot_prefix_blocks;
-            let mut promote_phys = std::collections::BTreeMap::new();
-            for &(b, _) in &plan.demotions {
-                let _ = cs.free_logical(b);
-            }
-            for &(b, _) in &plan.promotions {
-                let p = match cs.alloc_phys(b) {
-                    Some(p) => p,
-                    None => {
-                        cs.logical_to_phys = saved_l2p;
-                        cs.phys_to_logical = saved_p2l;
-                        cs.free_phys = saved_free;
-                        cs.linear_hot_prefix_blocks = saved_linear_prefix;
-                        stage.tracker_mut().restore_snapshot(tracker_snap);
-                        return Err(bad_request(format!(
-                            "compact slot exhausted promoting block {b}"
-                        )));
-                    }
+            let is_hot = matches!(tracker.residency(b), Some(BlockResidency::Hot));
+            if is_hot {
+                chosen.push(b);
+                cum_mass += score.per_block_mass[b];
+            } else if cold_promoted < MAX_COLD_PROMOTIONS_PER_STEP {
+                let strong = if score.adaptive_step {
+                    (score.per_block_mass[b] >= min_cold_mass && cum_mass < self.config.target_mass)
+                        || (rank_idx < 4 && score.per_block_mass[b] >= min_cold_mass * 0.75)
+                } else {
+                    score.block_counts.get(b).copied().unwrap_or(0) >= min_cold_hits
                 };
-                promote_phys.insert(b, p);
-            }
-
-            let planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
-            let stats = match stage.execute_plan_at_versioned(
-                io.ctx,
-                io.stream,
-                &planes,
-                cs.hot_cells,
-                visible_keys,
-                &plan,
-                |b| demote_phys[&b],
-                |b| promote_phys[&b],
-                |b| chain.block(b).map_or(1, |e| e.version),
-                false,
-                true,
-            ) {
-                Ok(stats) => stats,
-                Err(err) => {
-                    cs.logical_to_phys = saved_l2p;
-                    cs.phys_to_logical = saved_p2l;
-                    cs.free_phys = saved_free;
-                    cs.linear_hot_prefix_blocks = saved_linear_prefix;
-                    stage.tracker_mut().restore_snapshot(tracker_snap);
-                    return Err(err);
-                }
-            };
-
-            // Expand all cells of the top `expand_hot_blocks` highest-relevance hot blocks so
-            // full semantic/induction blocks in VRAM are attended with exact Q8 KV.
-            let mut hot_cands: Vec<(usize, f32)> = cs
-                .phys_to_logical
-                .iter()
-                .flatten()
-                .copied()
-                .filter(|&b| b < num_blocks && !is_block_protected(b, visible_keys, &self.config))
-                .map(|b| {
-                    let score = per_block_mass[b].max(stage.tracker().utility(b).unwrap_or(0.0));
-                    (b, score)
-                })
-                .filter(|&(_, s)| s > 0.0)
-                .collect();
-            hot_cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            if !sparse.block_only_enabled() {
-                hot_cands.truncate(self.expand_hot_blocks);
-            }
-            let expand_blocks: Vec<usize> = hot_cands.into_iter().map(|(b, _)| b).collect();
-            let expand_set: BTreeSet<usize> = expand_blocks.iter().copied().collect();
-
-            let mut phys_counts = [0_u32; 64];
-            let mut mid_lens = [0_usize; 64];
-            if sparse.block_only_enabled() {
-                let mut phys_indices_host = self.phys_indices_host.borrow_mut();
-                let (mlen, cnt) = fill_block_only_phys_rows(
-                    &mut phys_indices_host,
-                    hkv,
-                    exp_row_stride,
-                    &expand_blocks,
-                    sink,
-                    cand_hi,
-                    visible_keys,
-                    bt,
-                    chosen_top_k + self.expand_hot_blocks * bt,
-                    |t| cs.phys_of(t / bt).map(|p| (p * bt + (t % bt)) as u32),
-                );
-                mid_lens[..hkv].fill(mlen);
-                phys_counts[..hkv].fill(cnt);
-            } else {
-                let host_indices = self.host_indices.borrow();
-                let host_counts = self.host_counts.borrow();
-                let mut phys_indices_host = self.phys_indices_host.borrow_mut();
-                for kvh in 0..hkv {
-                    let cnt = host_counts[kvh] as usize;
-                    let take = cnt.saturating_sub(sink + recent);
-                    let sink_end_in_row = (take + sink).min(cnt);
-                    let mut out_len = 0_usize;
-                    for &eb in &expand_blocks {
-                        if let Some(phys) = cs.phys_of(eb) {
-                            let t_lo = (eb * bt).max(sink);
-                            let t_hi = ((eb + 1) * bt).min(cand_hi);
-                            for t in t_lo..t_hi {
-                                phys_indices_host[kvh * exp_row_stride + out_len] =
-                                    (phys * bt + (t % bt)) as u32;
-                                out_len += 1;
-                            }
-                        }
-                    }
-                    for &cell in &host_indices[kvh * row_stride..kvh * row_stride + take] {
-                        let b = (cell as usize) / bt;
-                        if !expand_set.contains(&b)
-                            && let Some(phys) = cs.phys_of(b)
-                        {
-                            phys_indices_host[kvh * exp_row_stride + out_len] =
-                                (phys * bt + (cell as usize % bt)) as u32;
-                            out_len += 1;
-                        }
-                    }
-                    for &cell in
-                        &host_indices[kvh * row_stride + take..kvh * row_stride + sink_end_in_row]
-                    {
-                        let b = (cell as usize) / bt;
-                        if let Some(phys) = cs.phys_of(b) {
-                            phys_indices_host[kvh * exp_row_stride + out_len] =
-                                (phys * bt + (cell as usize % bt)) as u32;
-                            out_len += 1;
-                        }
-                    }
-                    mid_lens[kvh] = out_len;
-                    for &cell in
-                        &host_indices[kvh * row_stride + sink_end_in_row..kvh * row_stride + cnt]
-                    {
-                        let b = (cell as usize) / bt;
-                        if let Some(phys) = cs.phys_of(b) {
-                            phys_indices_host[kvh * exp_row_stride + out_len] =
-                                (phys * bt + (cell as usize % bt)) as u32;
-                            out_len += 1;
-                        }
-                    }
-                    phys_counts[kvh] = out_len as u32;
+                if strong {
+                    chosen.push(b);
+                    cum_mass += score.per_block_mass[b];
+                    cold_promoted += 1;
                 }
             }
-            {
-                let phys_indices_host = self.phys_indices_host.borrow();
-                let mut reuse = self.reuse.borrow_mut();
-                let r = &mut reuse[slot];
-                let expect_recent = visible_keys - cand_hi;
-                let mut all_recent_ok = self.select_every <= 64;
-                for (kvh, &mlen) in mid_lens.iter().enumerate().take(hkv) {
-                    r.mid_phys[kvh].clear();
-                    r.mid_phys[kvh].extend_from_slice(
-                        &phys_indices_host[kvh * exp_row_stride..kvh * exp_row_stride + mlen],
-                    );
-                    if (phys_counts[kvh] as usize) != mlen + expect_recent {
-                        all_recent_ok = false;
-                    }
-                }
-                r.cached_cand_hi = cand_hi;
-                r.gpu_written_up_to = visible_keys;
-                r.steps_since_select = 1;
-                r.valid = self.select_every > 1 && all_recent_ok;
-                self.enqueue_phys_selection(
-                    io.stream,
-                    slot,
-                    hkv,
-                    exp_row_stride,
-                    &phys_indices_host,
-                    &phys_counts,
-                )?;
-            }
-            let phys_idx_bytes = hkv * exp_row_stride * 4;
-            let phys_idx_range = self.slot_scratch[slot]
-                .phys_indices
-                .range(0, phys_idx_bytes)?;
-            let cnt_range = self.slot_scratch[slot].phys_counts.range(0, hkv * 4)?;
-
-            let us = t0.elapsed().as_secs_f64() * 1e6;
-            self.telemetry.borrow_mut().record_visit(
-                stats.promoted_blocks,
-                stats.demoted_blocks,
-                chosen_top_k,
-                us,
-            );
-            sparse.note_launch(plane_idx);
-
-            let code_bytes = cs.hot_cells * hkv * hd;
-            let scale_bytes = cs.hot_cells * hkv * (hd / 32) * 2;
-            return dispatch_sparse_decode(
-                io.ctx,
-                io.stream,
-                part,
-                SparseDecodeShape {
-                    n_kv_head: hkv,
-                    n_head: hq,
-                    head_dim: hd,
-                    cells: cs.hot_cells,
-                    row: exp_row_stride,
-                    scale: dims.scale,
-                },
-                SparseDecodeData {
-                    q: query,
-                    k_codes: cache.k.range(0, code_bytes)?,
-                    k_scales: cache.k.range(cs.scales_offset, scale_bytes)?,
-                    v_codes: cache.v.range(0, code_bytes)?,
-                    v_scales: cache.v.range(cs.scales_offset, scale_bytes)?,
-                    indices: phys_idx_range,
-                    counts: cnt_range,
-                    out: attended,
-                    proj: has_gate.then_some(proj),
-                    status: status_word,
-                },
-            );
         }
+        chosen.sort_unstable();
+        chosen
+    }
 
-        // Uncompacted sparse path (full_cache_rows).
+    fn execute_compact_sparse_plan(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache: Cache<'_, Cuda>,
+        sparse: &SparseExec,
+        cs: &mut CompactSlot,
+        req: &SparsePlanExecReq<'_>,
+    ) -> Result<SparseExecutedPlan, EngError> {
+        let bt = self.config.block_tokens;
+        let slot = cache.slot;
+        let selected_set: BTreeSet<usize> = req.selected_blocks.iter().copied().collect();
         let mut stages = self.stages.borrow_mut();
         let stage = &mut stages[slot];
         let tracker_snap = stage.tracker().snapshot();
-        let plan = {
-            let mut tmp = stage.tracker().clone();
-            let p = tmp.observe_and_plan_bounded(
-                visible_keys,
-                &per_block_mass,
-                &selected_blocks,
-                |b| chain.chunk_id(b, slot).unwrap_or([0; 32]),
-                true,
-                |promos, cands| {
-                    let cand_meta: Vec<(usize, ChunkId, u64, usize)> = cands
-                        .iter()
-                        .map(|&(b, cid)| {
-                            let v = chain.block(b).map_or(1, |e| e.version);
-                            let vt = chain.valid_tokens(b).unwrap_or(bt).min(bt);
-                            (b, cid, v, vt)
-                        })
-                        .collect();
-                    stage.admissible_demotion_limit_with_promotions(promos, &cand_meta)
-                },
-            )?;
-            *stage.tracker_mut() = tmp;
-            p
+        let mut plan = plan_sparse_recall(
+            stage,
+            req.chain,
+            slot,
+            bt,
+            req.visible_keys,
+            req.per_block_mass,
+            req.selected_blocks,
+        )?;
+        // Capture physical slots for demotions before freeing them.
+        let mut demote_phys = BTreeMap::new();
+        for &(b, _) in &plan.demotions {
+            if let Some(p) = cs.phys_of(b) {
+                demote_phys.insert(b, p);
+            }
+        }
+        evict_extra_compact_blocks(
+            cs,
+            stage,
+            &tracker_snap,
+            &mut plan,
+            &mut demote_phys,
+            &CompactEvictCtx {
+                chain: req.chain,
+                config: &self.config,
+                slot,
+                visible_keys: req.visible_keys,
+                selected_set: &selected_set,
+            },
+        )?;
+        let saved_l2p = cs.logical_to_phys.clone();
+        let saved_p2l = cs.phys_to_logical.clone();
+        let saved_free = cs.free_phys.clone();
+        let saved_linear_prefix = cs.linear_hot_prefix_blocks;
+        let mut promote_phys = BTreeMap::new();
+        for &(b, _) in &plan.demotions {
+            let _ = cs.free_logical(b);
+        }
+        for &(b, _) in &plan.promotions {
+            let Some(p) = cs.alloc_phys(b) else {
+                cs.logical_to_phys = saved_l2p;
+                cs.phys_to_logical = saved_p2l;
+                cs.free_phys = saved_free;
+                cs.linear_hot_prefix_blocks = saved_linear_prefix;
+                stage.tracker_mut().restore_snapshot(tracker_snap);
+                return Err(bad_request(format!(
+                    "compact slot exhausted promoting block {b}"
+                )));
+            };
+            promote_phys.insert(b, p);
+        }
+        let planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
+        let stats = match stage.execute_plan_at_versioned(
+            io.ctx,
+            io.stream,
+            &planes,
+            cs.hot_cells,
+            req.visible_keys,
+            &plan,
+            |b| demote_phys[&b],
+            |b| promote_phys[&b],
+            |b| req.chain.block(b).map_or(1, |e| e.version),
+            false,
+            true,
+        ) {
+            Ok(stats) => stats,
+            Err(err) => {
+                cs.logical_to_phys = saved_l2p;
+                cs.phys_to_logical = saved_p2l;
+                cs.free_phys = saved_free;
+                cs.linear_hot_prefix_blocks = saved_linear_prefix;
+                stage.tracker_mut().restore_snapshot(tracker_snap);
+                return Err(err);
+            }
         };
+        // Expand all cells of the top `expand_hot_blocks` highest-relevance hot blocks so
+        // full semantic/induction blocks in VRAM are attended with exact Q8 KV.
+        let (expand_blocks, expand_set) = rank_expand_blocks(
+            cs.phys_to_logical.iter().flatten().copied().filter(|&b| {
+                b < req.num_blocks && !is_block_protected(b, req.visible_keys, &self.config)
+            }),
+            stage.tracker(),
+            req.per_block_mass,
+            sparse.block_only_enabled(),
+            self.expand_hot_blocks,
+        );
+        let hkv = dims.kv_heads;
+        let (phys_counts, mid_lens) = if sparse.block_only_enabled() {
+            let mut phys_indices_host = self.phys_indices_host.borrow_mut();
+            let (mlen, cnt) = fill_block_only_phys_rows(
+                &mut phys_indices_host,
+                hkv,
+                req.exp_row_stride,
+                &expand_blocks,
+                self.config.sink,
+                req.cand_hi,
+                req.visible_keys,
+                bt,
+                req.chosen_top_k + self.expand_hot_blocks * bt,
+                |t| cs.phys_of(t / bt).map(|p| (p * bt + (t % bt)) as u32),
+            );
+            let mut counts = [0_u32; 64];
+            let mut lens = [0_usize; 64];
+            lens[..hkv].fill(mlen);
+            counts[..hkv].fill(cnt);
+            (counts, lens)
+        } else {
+            let host_indices = self.host_indices.borrow();
+            let host_counts = self.host_counts.borrow();
+            let mut phys_indices_host = self.phys_indices_host.borrow_mut();
+            fill_token_sparse_phys_rows(
+                &mut phys_indices_host,
+                TokenSparseRowLayout {
+                    hkv,
+                    row_stride: req.row_stride,
+                    exp_row_stride: req.exp_row_stride,
+                    bt,
+                    sink: self.config.sink,
+                    recent: self.config.recent,
+                    cand_hi: req.cand_hi,
+                },
+                TokenSparseRowsIn {
+                    host_indices: &host_indices,
+                    host_counts: &host_counts,
+                    expand_blocks: &expand_blocks,
+                    expand_set: &expand_set,
+                },
+                |b| cs.phys_of(b),
+                |b| cs.phys_of(b),
+            )
+        };
+        Ok(SparseExecutedPlan {
+            cells: cs.hot_cells,
+            scales_offset: cs.scales_offset,
+            stats,
+            phys_counts,
+            mid_lens,
+        })
+    }
+
+    fn execute_uncompacted_sparse_plan(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache: Cache<'_, Cuda>,
+        sparse: &SparseExec,
+        req: &SparsePlanExecReq<'_>,
+    ) -> Result<SparseExecutedPlan, EngError> {
+        let hkv = dims.kv_heads;
+        let hd = dims.head_dim;
+        let bt = self.config.block_tokens;
+        let slot = cache.slot;
+        let mut stages = self.stages.borrow_mut();
+        let stage = &mut stages[slot];
+        let tracker_snap = stage.tracker().snapshot();
+        let plan = plan_sparse_recall(
+            stage,
+            req.chain,
+            slot,
+            bt,
+            req.visible_keys,
+            req.per_block_mass,
+            req.selected_blocks,
+        )?;
         let scales_offset = plane_scales_offset(self.full_cache_rows, hkv, hd);
         let planes = kv_planes_with_bases(cache.k, cache.v, scales_offset);
         let stats = match stage.execute_plan_at_versioned(
@@ -6724,11 +7033,11 @@ impl StepDormantExecutor {
             io.stream,
             &planes,
             self.full_cache_rows,
-            visible_keys,
+            req.visible_keys,
             &plan,
             |b| b,
             |b| b,
-            |b| chain.block(b).map_or(1, |e| e.version),
+            |b| req.chain.block(b).map_or(1, |e| e.version),
             self.config.zero_evicted,
             true,
         ) {
@@ -6738,155 +7047,149 @@ impl StepDormantExecutor {
                 return Err(err);
             }
         };
-
-        let mut hot_cands: Vec<(usize, f32)> = (0..num_blocks)
-            .filter(|&b| {
-                !is_block_protected(b, visible_keys, &self.config)
+        let (expand_blocks, expand_set) = rank_expand_blocks(
+            (0..req.num_blocks).filter(|&b| {
+                !is_block_protected(b, req.visible_keys, &self.config)
                     && matches!(stage.tracker().residency(b), Some(BlockResidency::Hot))
-            })
-            .map(|b| {
-                let score = per_block_mass[b].max(stage.tracker().utility(b).unwrap_or(0.0));
-                (b, score)
-            })
-            .filter(|&(_, s)| s > 0.0)
-            .collect();
-        hot_cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        if !sparse.block_only_enabled() {
-            hot_cands.truncate(self.expand_hot_blocks);
-        }
-        let expand_blocks: Vec<usize> = hot_cands.into_iter().map(|(b, _)| b).collect();
-        let expand_set: BTreeSet<usize> = expand_blocks.iter().copied().collect();
-
-        let mut phys_counts = [0_u32; 64];
-        let mut mid_lens = [0_usize; 64];
-        if sparse.block_only_enabled() {
+            }),
+            stage.tracker(),
+            req.per_block_mass,
+            sparse.block_only_enabled(),
+            self.expand_hot_blocks,
+        );
+        let (phys_counts, mid_lens) = if sparse.block_only_enabled() {
             let mut phys_indices_host = self.phys_indices_host.borrow_mut();
             let (mlen, cnt) = fill_block_only_phys_rows(
                 &mut phys_indices_host,
                 hkv,
-                exp_row_stride,
+                req.exp_row_stride,
                 &expand_blocks,
-                sink,
-                cand_hi,
-                visible_keys,
+                self.config.sink,
+                req.cand_hi,
+                req.visible_keys,
                 bt,
-                chosen_top_k + self.expand_hot_blocks * bt,
+                req.chosen_top_k + self.expand_hot_blocks * bt,
                 |t| {
                     matches!(stage.tracker().residency(t / bt), Some(BlockResidency::Hot))
                         .then_some(t as u32)
                 },
             );
-            mid_lens[..hkv].fill(mlen);
-            phys_counts[..hkv].fill(cnt);
+            let mut counts = [0_u32; 64];
+            let mut lens = [0_usize; 64];
+            lens[..hkv].fill(mlen);
+            counts[..hkv].fill(cnt);
+            (counts, lens)
         } else {
             let host_indices = self.host_indices.borrow();
             let host_counts = self.host_counts.borrow();
             let mut phys_indices_host = self.phys_indices_host.borrow_mut();
-            for kvh in 0..hkv {
-                let cnt = host_counts[kvh] as usize;
-                let take = cnt.saturating_sub(sink + recent);
-                let sink_end_in_row = (take + sink).min(cnt);
-                let mut out_len = 0_usize;
-                for &eb in &expand_blocks {
-                    let t_lo = (eb * bt).max(sink);
-                    let t_hi = ((eb + 1) * bt).min(cand_hi);
-                    for t in t_lo..t_hi {
-                        phys_indices_host[kvh * exp_row_stride + out_len] = t as u32;
-                        out_len += 1;
-                    }
-                }
-                for &cell in &host_indices[kvh * row_stride..kvh * row_stride + take] {
-                    let b = (cell as usize) / bt;
-                    if !expand_set.contains(&b)
-                        && matches!(stage.tracker().residency(b), Some(BlockResidency::Hot))
-                    {
-                        phys_indices_host[kvh * exp_row_stride + out_len] = cell;
-                        out_len += 1;
-                    }
-                }
-                for &cell in
-                    &host_indices[kvh * row_stride + take..kvh * row_stride + sink_end_in_row]
-                {
-                    phys_indices_host[kvh * exp_row_stride + out_len] = cell;
-                    out_len += 1;
-                }
-                mid_lens[kvh] = out_len;
-                for &cell in
-                    &host_indices[kvh * row_stride + sink_end_in_row..kvh * row_stride + cnt]
-                {
-                    phys_indices_host[kvh * exp_row_stride + out_len] = cell;
-                    out_len += 1;
-                }
-                phys_counts[kvh] = out_len as u32;
-            }
-        }
-        drop(stages);
+            fill_token_sparse_phys_rows(
+                &mut phys_indices_host,
+                TokenSparseRowLayout {
+                    hkv,
+                    row_stride: req.row_stride,
+                    exp_row_stride: req.exp_row_stride,
+                    bt,
+                    sink: self.config.sink,
+                    recent: self.config.recent,
+                    cand_hi: req.cand_hi,
+                },
+                TokenSparseRowsIn {
+                    host_indices: &host_indices,
+                    host_counts: &host_counts,
+                    expand_blocks: &expand_blocks,
+                    expand_set: &expand_set,
+                },
+                |b| matches!(stage.tracker().residency(b), Some(BlockResidency::Hot)).then_some(b),
+                Some,
+            )
+        };
+        Ok(SparseExecutedPlan {
+            cells: self.full_cache_rows,
+            scales_offset,
+            stats,
+            phys_counts,
+            mid_lens,
+        })
+    }
+
+    fn finalize_sparse_decode(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache: Cache<'_, Cuda>,
+        sparse: &SparseExec,
+        executed: &SparseExecutedPlan,
+        req: SparseDecodeFinalizeReq<'_>,
+    ) -> Result<(), EngError> {
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let slot = cache.slot;
         {
             let phys_indices_host = self.phys_indices_host.borrow();
             let mut reuse = self.reuse.borrow_mut();
             let r = &mut reuse[slot];
-            let expect_recent = visible_keys - cand_hi;
+            let expect_recent = req.visible_keys - req.cand_hi;
             let mut all_recent_ok = self.select_every <= 64;
-            for (kvh, &mlen) in mid_lens.iter().enumerate().take(hkv) {
+            for (kvh, &mlen) in executed.mid_lens.iter().enumerate().take(hkv) {
                 r.mid_phys[kvh].clear();
                 r.mid_phys[kvh].extend_from_slice(
-                    &phys_indices_host[kvh * exp_row_stride..kvh * exp_row_stride + mlen],
+                    &phys_indices_host[kvh * req.exp_row_stride..kvh * req.exp_row_stride + mlen],
                 );
-                if (phys_counts[kvh] as usize) != mlen + expect_recent {
+                if (executed.phys_counts[kvh] as usize) != mlen + expect_recent {
                     all_recent_ok = false;
                 }
             }
-            r.cached_cand_hi = cand_hi;
-            r.gpu_written_up_to = visible_keys;
+            r.cached_cand_hi = req.cand_hi;
+            r.gpu_written_up_to = req.visible_keys;
             r.steps_since_select = 1;
             r.valid = self.select_every > 1 && all_recent_ok;
             self.enqueue_phys_selection(
                 io.stream,
                 slot,
                 hkv,
-                exp_row_stride,
+                req.exp_row_stride,
                 &phys_indices_host,
-                &phys_counts,
+                &executed.phys_counts,
             )?;
         }
-        let phys_idx_bytes = hkv * exp_row_stride * 4;
-
-        let us = t0.elapsed().as_secs_f64() * 1e6;
+        let phys_idx_bytes = hkv * req.exp_row_stride * 4;
+        let phys_idx_range = self.slot_scratch[slot]
+            .phys_indices
+            .range(0, phys_idx_bytes)?;
+        let cnt_range = self.slot_scratch[slot].phys_counts.range(0, hkv * 4)?;
+        let us = req.t0.elapsed().as_secs_f64() * 1e6;
         self.telemetry.borrow_mut().record_visit(
-            stats.promoted_blocks,
-            stats.demoted_blocks,
-            chosen_top_k,
+            executed.stats.promoted_blocks,
+            executed.stats.demoted_blocks,
+            req.chosen_top_k,
             us,
         );
-        sparse.note_launch(plane_idx);
-
-        let code_bytes = self.full_cache_rows * hkv * hd;
-        let scale_bytes = self.full_cache_rows * hkv * (hd / 32) * 2;
+        sparse.note_launch(req.plane_idx);
+        let code_bytes = executed.cells * hkv * hd;
+        let scale_bytes = executed.cells * hkv * (hd / 32) * 2;
         dispatch_sparse_decode(
             io.ctx,
             io.stream,
-            part,
+            req.part,
             SparseDecodeShape {
                 n_kv_head: hkv,
                 n_head: hq,
                 head_dim: hd,
-                cells: self.full_cache_rows,
-                row: exp_row_stride,
+                cells: executed.cells,
+                row: req.exp_row_stride,
                 scale: dims.scale,
             },
             SparseDecodeData {
-                q: query,
+                q: req.query,
                 k_codes: cache.k.range(0, code_bytes)?,
-                k_scales: cache.k.range(scales_offset, scale_bytes)?,
+                k_scales: cache.k.range(executed.scales_offset, scale_bytes)?,
                 v_codes: cache.v.range(0, code_bytes)?,
-                v_scales: cache.v.range(scales_offset, scale_bytes)?,
-                indices: self.slot_scratch[slot]
-                    .phys_indices
-                    .range(0, phys_idx_bytes)?,
-                counts: self.slot_scratch[slot].phys_counts.range(0, hkv * 4)?,
-                out: attended,
-                proj: has_gate.then_some(proj),
-                status: status_word,
+                v_scales: cache.v.range(executed.scales_offset, scale_bytes)?,
+                indices: phys_idx_range,
+                counts: cnt_range,
+                out: req.attended,
+                proj: req.has_gate.then_some(req.proj),
+                status: req.status_word,
             },
         )
     }
