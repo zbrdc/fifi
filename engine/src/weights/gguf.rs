@@ -114,7 +114,8 @@ pub enum MoeQuantClass {
     /// Quantized format without `gemm_q_mmid`: window `matvec_gguf` loop + fused SwiGLU vs
     /// `gemm_dq_mmid` (`Q2_K`).
     DequantOnly,
-    /// Microscaled FP4 (`MXFP4`): loop-only in CUDA routed MoE until a grouped kernel exists.
+    /// Microscaled FP4 (`MXFP4`): window `matvec_gguf` loop + fused SwiGLU and codebook
+    /// `gemm_q_mmid` on CUDA routed MoE (no `matvec_expert_q` sub-warp arm yet).
     Mxfp4,
     /// Two-level FP4 (`NVFP4`): Ampere+ `gemm_q_mmid` capable where grouped-eligible.
     Nvfp4,

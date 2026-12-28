@@ -60,6 +60,7 @@ pub(crate) const ENV_MOE_GROUPED_POLICY: &str = "FIFI_MOE_GROUPED_POLICY";
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct StackDispatchProfile {
     pub(crate) quant_class: MoeQuantClass,
+    pub(crate) gguf_type: Option<GgufType>,
     pub(crate) bytes_per_elem: f64,
     pub(crate) grouped_supported: bool,
     pub(crate) uses_gemm_q: bool,
@@ -71,6 +72,7 @@ impl StackDispatchProfile {
     pub(crate) fn generic(grouped_supported: bool) -> Self {
         Self {
             quant_class: MoeQuantClass::Other,
+            gguf_type: None,
             bytes_per_elem: 0.5625,
             grouped_supported,
             uses_gemm_q: grouped_supported,
@@ -87,12 +89,31 @@ impl StackDispatchProfile {
     ) -> Self {
         Self {
             quant_class: ty.moe_quant_class(),
+            gguf_type: Some(ty),
             bytes_per_elem: ty.moe_bytes_per_elem().max(0.125),
             grouped_supported,
             uses_gemm_q,
             fused_swiglu_capable,
         }
     }
+}
+
+fn stack_pair_fused_capable(gate: StackDispatchProfile, up: StackDispatchProfile) -> bool {
+    gate.fused_swiglu_capable && up.fused_swiglu_capable && gate.gguf_type == up.gguf_type
+}
+
+fn pair_pad_metrics(
+    gate: StackDispatchProfile,
+    up: StackDispatchProfile,
+    slots_per_exp: f64,
+) -> (f64, f64, f64) {
+    let (g_eff, g_tiles, g_waste) = stack_pad_metrics(gate, slots_per_exp);
+    let (u_eff, u_tiles, u_waste) = stack_pad_metrics(up, slots_per_exp);
+    (
+        0.5 * (g_eff + u_eff),
+        0.5 * (g_tiles + u_tiles),
+        0.5 * (g_waste + u_waste),
+    )
 }
 
 /// Inspects a CUDA native expert stack to populate its [`StackDispatchProfile`].
@@ -592,7 +613,7 @@ fn score_dispatch_regime(
             + if dn_grouped { 0.0 } else { dn_exp_bytes });
 
     let l2_reuse = loop_l2_reuse_fraction(working_set, u, slots, params.l2_capacity_bytes);
-    let (_, gu_tiles, gu_pad_waste) = stack_pad_metrics(q.gate, slots_per_exp);
+    let (_, gu_tiles, gu_pad_waste) = pair_pad_metrics(q.gate, q.up, slots_per_exp);
     let (_, dn_tiles, dn_pad_waste) = stack_pad_metrics(q.down, slots_per_exp);
 
     let can_fused_swiglu = can_use_fused_swiglu(q, fused_cap_gu, gu_grouped, dn_grouped);
@@ -848,9 +869,9 @@ impl DispatchMetrics {
         } else {
             0.0
         };
-        let (gu_eff, _, _) = stack_pad_metrics(q.gate, slots_per_exp);
+        let (gu_eff, _, _) = pair_pad_metrics(q.gate, q.up, slots_per_exp);
         let (dn_eff, _, _) = stack_pad_metrics(q.down, slots_per_exp);
-        let fused_cap_gu = q.gate.fused_swiglu_capable && q.up.fused_swiglu_capable;
+        let fused_cap_gu = stack_pair_fused_capable(q.gate, q.up);
         let default_params = AdaptiveModelParams::rtx3090_default();
         let cost_loop = if has_work {
             score_dispatch_regime(q, &default_params, false, false, u, fused_cap_gu)
@@ -3310,6 +3331,26 @@ mod tests {
         mixed.down = profile_for(GgufType::Mxfp4);
         let d = adaptive.decide(&mixed);
         assert!(d.gate_up && !d.down);
+
+        // Mixed [gate, up] with different exact GGUF types disables fused SwiGLU in the cost
+        // model (matching runtime fused_swiglu_weights_match) and averages both stacks' padding.
+        let mut mixed_gu = qwen36_query(4, GgufType::Q4K);
+        mixed_gu.up = profile_for(GgufType::Q6K);
+        let d_mixed_gu = adaptive.decide(&mixed_gu);
+        assert!(
+            !d_mixed_gu.uses_fused_swiglu_in_loop,
+            "mixed Q4_K/Q6_K gate+up cannot share a fused SwiGLU launch"
+        );
+        let mut mixed_pad = qwen36_query(4, GgufType::Q4K);
+        mixed_pad.up = profile_for(GgufType::Q2K);
+        let uni_m = DispatchMetrics::new(&qwen36_query(4, GgufType::Q4K), true);
+        let mix_m = DispatchMetrics::new(&mixed_pad, true);
+        assert!(
+            mix_m.gu_eff < uni_m.gu_eff,
+            "mixing Q2_K up (wider tile) should lower gu_eff: mix={} uni={}",
+            mix_m.gu_eff,
+            uni_m.gu_eff
+        );
     }
 
     #[test]
