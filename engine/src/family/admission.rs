@@ -4388,10 +4388,10 @@ mod tests {
             .saturating_sub(plan_geometry.stage_host_ring_bytes)
             .saturating_sub(CUDA_HOST_STAGING_RESERVE);
         let mask = crate::family::mem::layer_rung::plan_host_pinned_with_spare(
-            &[layer_bytes; 2],
+            &[layer_bytes; 4],
             loader_spare,
         );
-        assert_eq!(mask, [true, false]);
+        assert_eq!(mask, [true, false, false, false]);
         let loader_pinned = mask.into_iter().filter(|&pinned| pinned).count() as u64;
         assert_eq!(loader_pinned, planned_pinned);
         assert_eq!(demand.host_persistent_bytes, loader_pinned * layer_bytes);
