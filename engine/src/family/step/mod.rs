@@ -65,6 +65,11 @@ pub(crate) mod block_sketch;
 pub(crate) mod card_device;
 #[allow(
     dead_code,
+    reason = "host builds compile and test the shared MoE cassette registry; families and fifisrv adopt it incrementally"
+)]
+pub(crate) mod cassette;
+#[allow(
+    dead_code,
     reason = "host builds compile and test causal rolling-prefix chunk identity; CUDA families adopt StepDormantExecutor incrementally"
 )]
 pub(crate) mod chunk_identity;
