@@ -4,6 +4,8 @@ Dynamic single-GPU model residency lets one `fifisrv` coordinator serve multiple
 
 Dynamic residency is opt-in and off by default. Configurations without a top-level `residency` block keep the standard startup behavior.
 
+On a host with several GPUs, set `CUDA_VISIBLE_DEVICES` to the UUID of one GPU (`nvidia-smi -L` lists them). The coordinator measures the memory of the first GPU in that variable, and the worker loads onto it.
+
 ## How it works
 
 1. At startup, the coordinator lists every configured model on `/v1/models` and `/v1/engines`. Each model starts dormant, with one exception: the model that `residency.initial_engine` names preloads.

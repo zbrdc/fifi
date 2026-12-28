@@ -3478,22 +3478,42 @@ fn last_tail(tail: &Mutex<Vec<String>>) -> String {
         .unwrap_or_else(|| "no output".to_string())
 }
 
-/// Safe subprocess GPU VRAM probe (GPU 0). Never opens a CUDA context in the coordinator.
-pub(crate) fn probe_gpu_vram_mib() -> Option<VramReading> {
+/// The `nvidia-smi` arguments that select the card a worker of this process gets: the first entry
+/// of `CUDA_VISIBLE_DEVICES`, an index or a UUID, or the first card when it is unset. `None` when
+/// it hides every card. CUDA may number the cards of one host in another order than `nvidia-smi`,
+/// so only a UUID names the same card to both.
+fn first_visible_card(visible: Option<&str>) -> Option<Vec<&str>> {
+    let Some(visible) = visible else {
+        return Some(Vec::new());
+    };
+    let card = visible.split(',').next().unwrap_or_default().trim();
+    (!card.is_empty() && !card.starts_with('-')).then(|| vec!["-i", card])
+}
+
+/// One `--query-gpu` line of the card a worker gets. Never opens a CUDA context in the coordinator.
+fn query_worker_gpu(fields: &str, format: &str) -> Option<String> {
+    let visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     let out = Command::new("nvidia-smi")
+        .args(first_visible_card(visible.as_deref())?)
         .args([
-            "--query-gpu=memory.used,memory.total",
-            "--format=csv,noheader,nounits",
+            format!("--query-gpu={fields}"),
+            format!("--format={format}"),
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
+        .ok()
+        .filter(|out| out.status.success())?;
     let text = String::from_utf8_lossy(&out.stdout);
-    parse_vram_csv_line(text.lines().next()?)
+    Some(text.lines().next()?.trim().to_owned())
+}
+
+/// Safe subprocess VRAM probe of the card a worker gets.
+pub(crate) fn probe_gpu_vram_mib() -> Option<VramReading> {
+    parse_vram_csv_line(&query_worker_gpu(
+        "memory.used,memory.total",
+        "csv,noheader,nounits",
+    )?)
 }
 
 fn parse_vram_csv_line(line: &str) -> Option<VramReading> {
@@ -3512,21 +3532,7 @@ pub(super) fn probe_gpu_device_key(backend_domain: PhysicalBackendDomain) -> Str
     if backend_domain == PhysicalBackendDomain::UnifiedMemory {
         return "unified".to_owned();
     }
-    let bus_id = Command::new("nvidia-smi")
-        .args(["--query-gpu=pci.bus_id", "--format=csv,noheader"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
+    let bus_id = query_worker_gpu("pci.bus_id", "csv,noheader");
     canonical_gpu_device_key(bus_id.as_deref(), 0)
 }
 
@@ -3902,6 +3908,19 @@ mod tests {
     use crate::server::testkit;
     use axum::http::StatusCode;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn the_probes_ask_for_the_card_a_worker_gets() {
+        assert_eq!(first_visible_card(None), Some(vec![]));
+        assert_eq!(first_visible_card(Some("2,0")), Some(vec!["-i", "2"]));
+        assert_eq!(
+            first_visible_card(Some(" GPU-282e266a , GPU-704fef60")),
+            Some(vec!["-i", "GPU-282e266a"])
+        );
+        for hidden in ["", " ", "-1", ",1"] {
+            assert_eq!(first_visible_card(Some(hidden)), None, "{hidden:?}");
+        }
+    }
 
     #[test]
     fn parses_vram_csv_and_drain_outcome_lines() {
