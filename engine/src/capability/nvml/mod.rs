@@ -28,10 +28,10 @@ use crate::EngError;
 use crate::sched::slo::SloConfig;
 
 /// Opt-in environment switch (`0` or `1`, default `0`) enabling 1 Hz read-only NVML telemetry.
-pub(crate) const NVML_TELEMETRY_VAR: &str = "FIFI_NVML_TELEMETRY";
+pub const NVML_TELEMETRY_VAR: &str = "FIFI_NVML_TELEMETRY";
 
 /// Default background sampling interval (1 Hz).
-pub(crate) const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// NVML clock event / throttle reason bitmask constants from `nvml.h`.
 const REASON_GPU_IDLE: u64 = 0x001;
@@ -53,7 +53,7 @@ const POWER_OR_THERMAL_MASK: u64 = REASON_SW_POWER_CAP
 
 /// Parses [`NVML_TELEMETRY_VAR`]: unset or `"0"` disables NVML telemetry. `"1"` enables it. The
 /// function refuses any other value with `BadRequest`.
-pub(crate) fn parse_nvml_telemetry_env(raw: Option<&str>) -> Result<bool, EngError> {
+pub fn parse_nvml_telemetry_env(raw: Option<&str>) -> Result<bool, EngError> {
     match raw {
         None | Some("0") => Ok(false),
         Some("1") => Ok(true),
@@ -64,7 +64,7 @@ pub(crate) fn parse_nvml_telemetry_env(raw: Option<&str>) -> Result<bool, EngErr
 }
 
 /// Validates [`NVML_TELEMETRY_VAR`] from the process environment (rejecting non-UTF-8).
-pub(crate) fn read_nvml_telemetry_env() -> Result<bool, EngError> {
+pub fn read_nvml_telemetry_env() -> Result<bool, EngError> {
     match std::env::var(NVML_TELEMETRY_VAR) {
         Ok(value) => parse_nvml_telemetry_env(Some(&value)),
         Err(std::env::VarError::NotPresent) => Ok(false),
@@ -76,11 +76,11 @@ pub(crate) fn read_nvml_telemetry_env() -> Result<bool, EngError> {
 
 /// Stable per-GPU hardware identifiers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct GpuIdentity {
-    pub(crate) index: u32,
-    pub(crate) uuid: String,
-    pub(crate) name: String,
-    pub(crate) pci_bus_id: String,
+pub struct GpuIdentity {
+    pub index: u32,
+    pub uuid: String,
+    pub name: String,
+    pub pci_bus_id: String,
 }
 
 /// Single point-in-time raw read from NVML for one GPU.
@@ -108,14 +108,14 @@ pub(super) trait NvmlBackend: Send {
 
 /// Decoded NVML clock throttle state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct ThrottleStatus {
-    pub(crate) raw_mask: u64,
-    pub(crate) power_or_thermal_throttled: bool,
-    pub(crate) active_reasons: Vec<&'static str>,
+pub struct ThrottleStatus {
+    pub raw_mask: u64,
+    pub power_or_thermal_throttled: bool,
+    pub active_reasons: Vec<&'static str>,
 }
 
 /// Decodes an NVML `nvmlClocksEventReasons` / `nvmlClocksThrottleReasons` bitmask.
-pub(crate) fn decode_throttle_reasons(mask: u64) -> ThrottleStatus {
+pub fn decode_throttle_reasons(mask: u64) -> ThrottleStatus {
     const TABLE: &[(u64, &str)] = &[
         (REASON_GPU_IDLE, "gpu_idle"),
         (REASON_APP_CLOCKS, "applications_clocks_setting"),
@@ -141,14 +141,14 @@ pub(crate) fn decode_throttle_reasons(mask: u64) -> ThrottleStatus {
 /// How a GPU's cumulative energy counter was obtained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum EnergySource {
+pub enum EnergySource {
     HardwareCounter,
     PowerIntegration,
     Unavailable,
 }
 
 impl EnergySource {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::HardwareCounter => "hardware_counter",
             Self::PowerIntegration => "power_integration",
@@ -159,27 +159,27 @@ impl EnergySource {
 
 /// Latest telemetry snapshot for one GPU.
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct GpuSnapshot {
-    pub(crate) identity: GpuIdentity,
-    pub(crate) power_watts: Option<f64>,
-    pub(crate) power_limit_watts: Option<f64>,
-    pub(crate) energy_joules_total: f64,
-    pub(crate) active_energy_joules_total: f64,
-    pub(crate) idle_energy_joules_total: f64,
-    pub(crate) energy_source: EnergySource,
-    pub(crate) temperature_celsius: Option<u32>,
-    pub(crate) gpu_utilization_pct: Option<u32>,
-    pub(crate) memory_utilization_pct: Option<u32>,
-    pub(crate) clock_graphics_mhz: Option<u32>,
-    pub(crate) clock_memory_mhz: Option<u32>,
-    pub(crate) memory_used_bytes: Option<u64>,
-    pub(crate) memory_total_bytes: Option<u64>,
-    pub(crate) throttle: Option<ThrottleStatus>,
+pub struct GpuSnapshot {
+    pub identity: GpuIdentity,
+    pub power_watts: Option<f64>,
+    pub power_limit_watts: Option<f64>,
+    pub energy_joules_total: f64,
+    pub active_energy_joules_total: f64,
+    pub idle_energy_joules_total: f64,
+    pub energy_source: EnergySource,
+    pub temperature_celsius: Option<u32>,
+    pub gpu_utilization_pct: Option<u32>,
+    pub memory_utilization_pct: Option<u32>,
+    pub clock_graphics_mhz: Option<u32>,
+    pub clock_memory_mhz: Option<u32>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+    pub throttle: Option<ThrottleStatus>,
 }
 
 /// Lock-free process-wide serving counters updated once per completed inference request.
 #[derive(Default)]
-pub(crate) struct ServingTokenCounters {
+pub struct ServingTokenCounters {
     completed_requests: AtomicU64,
     prompt_tokens: AtomicU64,
     prefill_tokens: AtomicU64,
@@ -191,30 +191,30 @@ pub(crate) struct ServingTokenCounters {
 
 /// Point-in-time snapshot of [`ServingTokenCounters`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub(crate) struct ServingTokenSnapshot {
-    pub(crate) completed_requests: u64,
-    pub(crate) prompt_tokens: u64,
-    pub(crate) prefill_tokens: u64,
-    pub(crate) decode_tokens: u64,
-    pub(crate) timely_decode_tokens: u64,
-    pub(crate) prefill_time_us: u64,
-    pub(crate) decode_time_us: u64,
+pub struct ServingTokenSnapshot {
+    pub completed_requests: u64,
+    pub prompt_tokens: u64,
+    pub prefill_tokens: u64,
+    pub decode_tokens: u64,
+    pub timely_decode_tokens: u64,
+    pub prefill_time_us: u64,
+    pub decode_time_us: u64,
 }
 
 /// Token counts, phase durations, and optional active SLO contract for one completed request.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CompletedRequestStats {
-    pub(crate) prompt_tokens: u32,
-    pub(crate) reused_tokens: u32,
-    pub(crate) completion_tokens: u32,
-    pub(crate) prefill: Option<Duration>,
-    pub(crate) decode: Option<(u32, Duration)>,
-    pub(crate) first_token: Option<Duration>,
-    pub(crate) slo: Option<SloConfig>,
+pub struct CompletedRequestStats {
+    pub prompt_tokens: u32,
+    pub reused_tokens: u32,
+    pub completion_tokens: u32,
+    pub prefill: Option<Duration>,
+    pub decode: Option<(u32, Duration)>,
+    pub first_token: Option<Duration>,
+    pub slo: Option<SloConfig>,
 }
 
 impl ServingTokenCounters {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
@@ -223,7 +223,7 @@ impl ServingTokenCounters {
     /// - `prefill_tokens` counts freshly prefilled prompt tokens (`prompt_tokens - reused_tokens`).
     /// - `timely_decode_tokens` counts `completion_tokens` for a request that satisfied every
     ///   configured budget and whose `slo` defines an explicit TTFT or TPOT contract.
-    pub(crate) fn record_completed(&self, req: CompletedRequestStats) {
+    pub fn record_completed(&self, req: CompletedRequestStats) {
         let freshly_prefilled = req.prompt_tokens.saturating_sub(req.reused_tokens);
         self.completed_requests.fetch_add(1, Ordering::Relaxed);
         self.prompt_tokens
@@ -252,7 +252,7 @@ impl ServingTokenCounters {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> ServingTokenSnapshot {
+    pub fn snapshot(&self) -> ServingTokenSnapshot {
         ServingTokenSnapshot {
             completed_requests: self.completed_requests.load(Ordering::Relaxed),
             prompt_tokens: self.prompt_tokens.load(Ordering::Relaxed),
@@ -293,28 +293,28 @@ fn is_timely(
 /// Serving energy efficiency summary separating request-level totals, phase-attributed
 /// active-energy estimates, and SLO-timely tokens/J.
 #[derive(Clone, Debug, Default, Serialize)]
-pub(crate) struct ServingEfficiency {
-    pub(crate) tokens: ServingTokenSnapshot,
-    pub(crate) total_gpu_energy_joules: f64,
-    pub(crate) active_gpu_energy_joules: f64,
-    pub(crate) idle_gpu_energy_joules: f64,
+pub struct ServingEfficiency {
+    pub tokens: ServingTokenSnapshot,
+    pub total_gpu_energy_joules: f64,
+    pub active_gpu_energy_joules: f64,
+    pub idle_gpu_energy_joules: f64,
     /// Request-level energy per completed request (includes prefill + decode + idle overhead).
-    pub(crate) joules_per_completed_request: Option<f64>,
+    pub joules_per_completed_request: Option<f64>,
     /// Request-level energy per total processed token (`prefill + decode`).
-    pub(crate) joules_per_total_token: Option<f64>,
-    pub(crate) total_tokens_per_joule: Option<f64>,
+    pub joules_per_total_token: Option<f64>,
+    pub total_tokens_per_joule: Option<f64>,
     /// Request-level energy divided by generated decode tokens (explicitly includes prefill).
-    pub(crate) joules_per_decode_token_request_level: Option<f64>,
-    pub(crate) decode_tokens_per_joule_request_level: Option<f64>,
+    pub joules_per_decode_token_request_level: Option<f64>,
+    pub decode_tokens_per_joule_request_level: Option<f64>,
     /// Phase-attributed estimate: `active_gpu_energy * prefill_time_share / prefill_tokens`.
-    pub(crate) joules_per_prefill_token_phase_est: Option<f64>,
-    pub(crate) prefill_tokens_per_joule_phase_est: Option<f64>,
+    pub joules_per_prefill_token_phase_est: Option<f64>,
+    pub prefill_tokens_per_joule_phase_est: Option<f64>,
     /// Phase-attributed estimate: `active_gpu_energy * decode_time_share / decode_tokens`.
-    pub(crate) joules_per_decode_token_phase_est: Option<f64>,
-    pub(crate) decode_tokens_per_joule_phase_est: Option<f64>,
+    pub joules_per_decode_token_phase_est: Option<f64>,
+    pub decode_tokens_per_joule_phase_est: Option<f64>,
     /// SLO-timely decode tokens per total GPU joule (populated for an active SLO contract).
-    pub(crate) timely_decode_tokens_per_joule: Option<f64>,
-    pub(crate) joules_per_timely_decode_token: Option<f64>,
+    pub timely_decode_tokens_per_joule: Option<f64>,
+    pub joules_per_timely_decode_token: Option<f64>,
 }
 
 fn ratio(num: f64, den: f64) -> Option<f64> {
@@ -326,7 +326,7 @@ fn ratio(num: f64, den: f64) -> Option<f64> {
     }
 }
 
-pub(crate) fn compute_efficiency(
+pub fn compute_efficiency(
     tokens: ServingTokenSnapshot,
     total_j: f64,
     active_j: f64,
@@ -387,13 +387,13 @@ pub(crate) fn compute_efficiency(
 
 /// Complete NVML telemetry snapshot exposed to `/metrics` and `/v1/slo`.
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct NvmlTelemetrySnapshot {
-    pub(crate) available: bool,
-    pub(crate) unavailable_reason: Option<String>,
-    pub(crate) sample_interval_ms: u64,
-    pub(crate) samples_total: u64,
-    pub(crate) gpus: Vec<GpuSnapshot>,
-    pub(crate) serving_efficiency: ServingEfficiency,
+pub struct NvmlTelemetrySnapshot {
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+    pub sample_interval_ms: u64,
+    pub samples_total: u64,
+    pub gpus: Vec<GpuSnapshot>,
+    pub serving_efficiency: ServingEfficiency,
 }
 
 struct DeviceAccum {
@@ -494,7 +494,7 @@ impl DeviceAccum {
 }
 
 /// Owns the low-frequency background NVML sampler thread and latest snapshot.
-pub(crate) struct NvmlSampler {
+pub struct NvmlSampler {
     latest: Arc<RwLock<NvmlTelemetrySnapshot>>,
     counters: Arc<ServingTokenCounters>,
     stop: Arc<(Mutex<bool>, Condvar)>,
@@ -507,7 +507,7 @@ impl NvmlSampler {
     ///
     /// Never fails startup on missing NVML libraries, driver errors, or permissions:
     /// degrades gracefully to an `available = false` snapshot and logs once to stderr.
-    pub(crate) fn start_from_env(
+    pub fn start_from_env(
         counters: Arc<ServingTokenCounters>,
         has_active_work: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Option<Arc<Self>>, EngError> {
@@ -541,7 +541,7 @@ impl NvmlSampler {
         }
     }
 
-    pub(crate) fn unavailable(
+    pub fn unavailable(
         reason: String,
         interval: Duration,
         counters: Arc<ServingTokenCounters>,
@@ -723,7 +723,7 @@ impl NvmlSampler {
     }
 
     /// Returns the latest NVML snapshot refreshed with current lock-free serving token counters.
-    pub(crate) fn snapshot(&self) -> NvmlTelemetrySnapshot {
+    pub fn snapshot(&self) -> NvmlTelemetrySnapshot {
         let mut snap = self
             .latest
             .read()

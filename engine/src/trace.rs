@@ -43,13 +43,13 @@ use tracing_subscriber::layer::{Layer, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 
 /// The switch: `1`, `true` or `on` installs the subscriber. Anything else keeps it off.
-pub(crate) const TRACE: &str = "FIFI_TRACE";
+pub const TRACE: &str = "FIFI_TRACE";
 /// The level: `error`, `warn`, `info`, `debug` or `trace`. `info` otherwise.
-pub(crate) const TRACE_LEVEL: &str = "FIFI_TRACE_LEVEL";
+pub const TRACE_LEVEL: &str = "FIFI_TRACE_LEVEL";
 /// The destination: a file opened for append, or standard error for an unset value.
-pub(crate) const TRACE_FILE: &str = "FIFI_TRACE_FILE";
+pub const TRACE_FILE: &str = "FIFI_TRACE_FILE";
 /// The targets: a comma-separated list of module paths, or every target for an unset value.
-pub(crate) const TRACE_TARGET: &str = "FIFI_TRACE_TARGET";
+pub const TRACE_TARGET: &str = "FIFI_TRACE_TARGET";
 
 /// The `kind` of every trace line. A request-log line has none.
 const KIND: &str = "fifi.trace";
@@ -296,7 +296,7 @@ where
 
 /// Installs the subscriber from the process environment, once per process. A failure prints
 /// one line and leaves tracing off: a diagnostic never keeps the server from starting.
-pub(crate) fn install_from_env() {
+pub fn install_from_env() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| match subscriber_from(|name| std::env::var_os(name)) {
         Ok(Some(subscriber)) => {

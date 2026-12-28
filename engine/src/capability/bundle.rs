@@ -32,37 +32,37 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// The schema identity, versioned independently of the application.
-pub(crate) const BUNDLE_SCHEMA: &str = "fifi-diagnostic-bundle/1";
+pub const BUNDLE_SCHEMA: &str = "fifi-diagnostic-bundle/1";
 
 /// One engine's diagnostics, pre-collected: the collector has already run the
 /// preflight and the settings resolution. For that reason, `build` stays pure,
 /// and a failed section degrades to its `unavailable` text without touching the
 /// others.
-pub(crate) struct EngineInput {
-    pub(crate) id: String,
-    pub(crate) family: String,
-    pub(crate) model_dir: PathBuf,
-    pub(crate) preflight: Result<PreflightReport, String>,
+pub struct EngineInput {
+    pub id: String,
+    pub family: String,
+    pub model_dir: PathBuf,
+    pub preflight: Result<PreflightReport, String>,
     /// The effective-settings rows (`config effective`), or the
     /// resolution refusal.
-    pub(crate) effective: Result<Vec<Value>, String>,
+    pub effective: Result<Vec<Value>, String>,
 }
 
 /// Everything `build` needs. Every measured value arrives as an input and is
 /// labeled as measured in the document.
-pub(crate) struct BundleInputs {
-    pub(crate) facts: HardwareFacts,
-    pub(crate) engines: Vec<EngineInput>,
+pub struct BundleInputs {
+    pub facts: HardwareFacts,
+    pub engines: Vec<EngineInput>,
     /// This is the `/etc/os-release` `PRETTY_NAME` value, which requires a
     /// readable file.
-    pub(crate) os_release: Option<String>,
+    pub os_release: Option<String>,
     /// Collection time, unix seconds.
-    pub(crate) generated_unix: u64,
+    pub generated_unix: u64,
     /// The home directory whose prefix becomes `~` in every string.
-    pub(crate) home: String,
+    pub home: String,
     /// This is the reason a requested config contributed no engines, for a
     /// config that could not be parsed.
-    pub(crate) config_note: Option<String>,
+    pub config_note: Option<String>,
 }
 
 /// One probed value in the bundle's own shape. `Probe`'s tagged
@@ -103,7 +103,7 @@ fn hardware_json(facts: &HardwareFacts) -> Value {
 
 /// Builds the bundle document. Pure: the same inputs produce the same
 /// bytes, so a user can regenerate and diff a bundle.
-pub(crate) fn build(inputs: &BundleInputs) -> Value {
+pub fn build(inputs: &BundleInputs) -> Value {
     let engines: Vec<Value> = inputs
         .engines
         .iter()
@@ -308,7 +308,7 @@ fn summary_of(bundle: &Value) -> String {
 /// refused`). Usernames live in home paths, so a bundle shows `~` instead. The
 /// only other absolute paths the bundle carries are system paths (preflight
 /// names none, and the OS section names none).
-pub(crate) fn sanitize_path(path: &str, home: &str) -> String {
+pub fn sanitize_path(path: &str, home: &str) -> String {
     if home.is_empty() {
         return path.to_string();
     }
@@ -519,7 +519,7 @@ fn os_release_pretty_name() -> Option<String> {
 /// follow). The `.part` file is created with `create_new` (`O_EXCL`). Therefore
 /// a symlink planted at that path is refused instead of written through. No
 /// file outside the destination directory is ever opened for writing.
-pub(crate) fn write_atomically(path: &Path, body: &str) -> Result<(), String> {
+pub fn write_atomically(path: &Path, body: &str) -> Result<(), String> {
     if path.symlink_metadata().is_ok() {
         return Err(format!(
             "doctor: bundle destination {} already exists; refusing to overwrite",

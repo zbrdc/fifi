@@ -569,7 +569,7 @@ pub(crate) fn flash_mlx_config_effective(
     ))
 }
 
-pub(crate) fn flint_effective_for_build() -> Result<Vec<EffectiveSetting>, crate::EngError> {
+pub fn flint_effective_for_build() -> Result<Vec<EffectiveSetting>, crate::EngError> {
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     {
         use crate::family::flint::{factory, mlx_state};
@@ -656,28 +656,28 @@ pub(crate) fn flint_effective_for_build() -> Result<Vec<EffectiveSetting>, crate
 /// Every populated field reflects a genuinely resolved value and its origin. Optional fields stay
 /// `None` rather than guessing for a property that a backend determines dynamically after load.
 #[derive(Clone, Debug)]
-pub(crate) struct ServedEffectiveInput {
-    pub(crate) backend: &'static str,
-    pub(crate) backend_origin: Origin,
-    pub(crate) weight_format: &'static str,
-    pub(crate) weight_format_origin: Origin,
-    pub(crate) checkpoint: Option<String>,
-    pub(crate) context_limit: u32,
-    pub(crate) context_limit_origin: Origin,
-    pub(crate) kv_dtype: Option<(String, Origin)>,
-    pub(crate) kv_transform: Option<(String, Origin)>,
-    pub(crate) activation_dtype: Option<(String, Origin)>,
-    pub(crate) accumulation_dtype: Option<(String, Origin)>,
-    pub(crate) loop_passes: Option<(usize, Origin)>,
-    pub(crate) prefix_reuse: bool,
-    pub(crate) prefix_reuse_origin: Origin,
-    pub(crate) kv_disk: bool,
-    pub(crate) kv_disk_origin: Origin,
+pub struct ServedEffectiveInput {
+    pub backend: &'static str,
+    pub backend_origin: Origin,
+    pub weight_format: &'static str,
+    pub weight_format_origin: Origin,
+    pub checkpoint: Option<String>,
+    pub context_limit: u32,
+    pub context_limit_origin: Origin,
+    pub kv_dtype: Option<(String, Origin)>,
+    pub kv_transform: Option<(String, Origin)>,
+    pub activation_dtype: Option<(String, Origin)>,
+    pub accumulation_dtype: Option<(String, Origin)>,
+    pub loop_passes: Option<(usize, Origin)>,
+    pub prefix_reuse: bool,
+    pub prefix_reuse_origin: Origin,
+    pub kv_disk: bool,
+    pub kv_disk_origin: Origin,
 }
 
 /// Extracts only the final file or directory name of a checkpoint path so `/v1/system` reports
 /// checkpoint identity without disclosing host filesystem directory layouts.
-pub(crate) fn checkpoint_label(path: &std::path::Path) -> Option<String> {
+pub fn checkpoint_label(path: &std::path::Path) -> Option<String> {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
@@ -685,7 +685,7 @@ pub(crate) fn checkpoint_label(path: &std::path::Path) -> Option<String> {
 
 /// Renders resolved configuration rows for a serving engine through the shared [`EffectiveSetting`]
 /// contract consumed by `GET /v1/system`, WebGUI diagnostics, and `fifieval` provenance.
-pub(crate) fn served_effective(input: &ServedEffectiveInput) -> Vec<EffectiveSetting> {
+pub fn served_effective(input: &ServedEffectiveInput) -> Vec<EffectiveSetting> {
     let mut rows = vec![
         row("backend", input.backend.to_string(), input.backend_origin),
         row(
@@ -729,7 +729,7 @@ pub(crate) fn served_effective(input: &ServedEffectiveInput) -> Vec<EffectiveSet
 
 /// Appends the resolved `prefix_reuse` and `kv_disk` capability rows so family-specific and
 /// shared effective views report them identically.
-pub(crate) fn append_prefix_and_disk_rows(
+pub fn append_prefix_and_disk_rows(
     rows: &mut Vec<EffectiveSetting>,
     prefix_reuse: bool,
     prefix_reuse_origin: Origin,

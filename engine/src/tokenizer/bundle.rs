@@ -691,7 +691,7 @@ impl TokenizerBundle {
     /// together (the wrap never rides without replay). `ENGINESRV_THINK_REPLAY=0`
     /// forces both off in every case. Config, too, can only turn these off — never on,
     /// and never past template eligibility.
-    pub(crate) fn disable_replay(&mut self) {
+    pub fn disable_replay(&mut self) {
         self.template.think_replay = false;
         self.template.notice_toolwrap = false;
     }
@@ -699,7 +699,7 @@ impl TokenizerBundle {
     /// Per-entry config opt-out of the notice wrap alone: disables the notice
     /// wrap with replay staying on. It is a no-op for a replay that is already
     /// off (the wrap never rides without it).
-    pub(crate) fn disable_notice_wrap(&mut self) {
+    pub fn disable_notice_wrap(&mut self) {
         if self.template.think_replay {
             self.template.notice_toolwrap = false;
         }

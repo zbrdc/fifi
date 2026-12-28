@@ -30,7 +30,7 @@
 pub mod bundle;
 pub mod effective;
 pub mod inspect;
-pub(crate) mod nvml;
+pub mod nvml;
 pub mod preflight;
 pub mod probe;
 // Gates with its caller: shared hardware fact descriptors and attention-split helpers used on
@@ -111,7 +111,7 @@ pub fn mib(bytes: u64) -> String {
 }
 
 /// The best SIMD ISA of this host, a detection result on every architecture.
-pub(crate) fn cpu_isa() -> String {
+pub fn cpu_isa() -> String {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f") {

@@ -39,7 +39,7 @@ pub(crate) mod test_parity;
 mod test_paths;
 pub mod text;
 pub mod tokenizer;
-pub(crate) mod trace;
+pub mod trace;
 pub mod weights;
 
 /// The process admits two adapter leases, so every library test module shares this one lock.

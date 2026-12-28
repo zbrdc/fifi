@@ -1,6 +1,6 @@
 //! Tokenizer and chat-template ownership for the engine.
 
-pub(crate) mod anthropic;
+pub mod anthropic;
 mod bundle;
 mod decode;
 mod encode;

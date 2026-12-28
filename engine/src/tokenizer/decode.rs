@@ -33,7 +33,7 @@ impl IncrementalDecoder {
     /// Creates a decoder that emits the literal UTF-8 text of special tokens rather than skipping
     /// them. Used by `/v1/score` byte accounting so literal special-token strings inside scored
     /// documents (such as chat markers in source code) retain their true UTF-8 byte lengths.
-    pub(crate) fn including_special_tokens(tok: &Tokenizer) -> Self {
+    pub fn including_special_tokens(tok: &Tokenizer) -> Self {
         Self {
             skip_special_tokens: false,
             ..Self::new(tok)

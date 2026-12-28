@@ -13,7 +13,7 @@ const DOCUMENT_NOTE: &str = "[document omitted: this model reads text only]";
 
 /// Converts the `messages`, optional `system`, and optional `tools` members of an Anthropic
 /// Messages JSON object into engine prompt messages and tool specifications.
-pub(crate) fn parse_prompt_inputs(
+pub fn parse_prompt_inputs(
     body: &Map<String, Value>,
     on_unknown_field: &mut dyn FnMut(&str),
 ) -> Result<(Vec<PromptMessage>, Vec<ToolSpec>), String> {

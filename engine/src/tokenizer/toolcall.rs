@@ -904,7 +904,7 @@ fn parse_json_envelope_body(
 }
 
 /// Formats a JSON value using `<|"|>`-delimited `ColonBrace` syntax.
-pub(crate) fn format_colon_brace_value(value: &Value) -> String {
+pub fn format_colon_brace_value(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(flag) => if *flag { "true" } else { "false" }.to_string(),

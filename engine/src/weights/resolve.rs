@@ -32,19 +32,19 @@ const MAX_NATIVE_COLS: u64 = 32_768;
 
 /// Verified, deduplicated physical checkpoint files resolved for one model load.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResolvedFileSet {
-    pub(crate) unique_files: Vec<PathBuf>,
-    pub(crate) unique_bytes: u64,
-    pub(crate) deduplicated_links: usize,
+pub struct ResolvedFileSet {
+    pub unique_files: Vec<PathBuf>,
+    pub unique_bytes: u64,
+    pub deduplicated_links: usize,
 }
 
 /// Metadata summary of an indexed `.safetensors` checkpoint (`model.safetensors.index.json`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct IndexedSafetensorsPlan {
-    pub(crate) files: ResolvedFileSet,
-    pub(crate) indexed_tensors: usize,
-    pub(crate) payload_bytes: u64,
-    pub(crate) largest_tensor_bytes: u64,
+pub struct IndexedSafetensorsPlan {
+    pub files: ResolvedFileSet,
+    pub indexed_tensors: usize,
+    pub payload_bytes: u64,
+    pub largest_tensor_bytes: u64,
 }
 
 #[cfg(unix)]
@@ -61,7 +61,7 @@ fn file_identity(meta: &fs::Metadata, canonical: &Path) -> (u64, u64, PathBuf) {
 
 /// Resolves every referenced loader path to a verified local file and deduplicates
 /// repeated references, hard links, and symbolic links to the same physical inode.
-pub(crate) fn resolve_referenced_files(paths: &[PathBuf]) -> Result<ResolvedFileSet, EngError> {
+pub fn resolve_referenced_files(paths: &[PathBuf]) -> Result<ResolvedFileSet, EngError> {
     if paths.is_empty() {
         return Err(EngError::Checkpoint(
             "checkpoint admission requires at least one resolved weight file".into(),
@@ -126,7 +126,7 @@ pub(crate) fn resolve_referenced_files(paths: &[PathBuf]) -> Result<ResolvedFile
 /// Verifies and summarizes an indexed `.safetensors` directory from its
 /// `model.safetensors.index.json` weight map and individual shard headers without reading
 /// tensor payloads.
-pub(crate) fn resolve_indexed_safetensors(dir: &Path) -> Result<IndexedSafetensorsPlan, EngError> {
+pub fn resolve_indexed_safetensors(dir: &Path) -> Result<IndexedSafetensorsPlan, EngError> {
     let guard = LocalGuard::new()?;
     guard.check(dir, "model weights")?;
     let index_path = dir.join("model.safetensors.index.json");
@@ -227,7 +227,7 @@ pub(crate) fn resolve_indexed_safetensors(dir: &Path) -> Result<IndexedSafetenso
 
 /// Verifies and opens a single GGUF file or complete split GGUF set, returning the verified
 /// [`GgufWeights`] reader alongside its deduplicated physical shard files.
-pub(crate) fn resolve_single_or_split_gguf(
+pub fn resolve_single_or_split_gguf(
     path: &Path,
     limits: GgufLimits,
 ) -> Result<(GgufWeights, ResolvedFileSet), EngError> {
@@ -237,7 +237,7 @@ pub(crate) fn resolve_single_or_split_gguf(
 /// Verifies and opens a single GGUF file or complete split GGUF set using
 /// [`GgufWeights::open_any_type`] (matching Flint/SenseNova loaders). The call returns the reader
 /// and its deduplicated physical shard files.
-pub(crate) fn resolve_single_or_split_gguf_any_type(
+pub fn resolve_single_or_split_gguf_any_type(
     path: &Path,
     limits: GgufLimits,
 ) -> Result<(GgufWeights, ResolvedFileSet), EngError> {
@@ -264,11 +264,7 @@ fn resolve_gguf_with_check(
 /// Mirrors `kernels::cuda::plan::native_device_bytes`: plain F32 stays 4 bytes/elem, and small 1D
 /// F16/BF16 vectors (< `SMALL_VECTOR_BYTES`) widen to F32. Larger half tensors keep 2 bytes/elem,
 /// and quantized types keep their packed native block layout.
-pub(crate) fn gguf_tensor_native_bytes(
-    name: &str,
-    ty: GgufType,
-    dims: &[u64],
-) -> Result<u64, EngError> {
+pub fn gguf_tensor_native_bytes(name: &str, ty: GgufType, dims: &[u64]) -> Result<u64, EngError> {
     let overflow = || EngError::MemoryPlan(format!("tensor {name}: device size overflows u64"));
     let (&cols, rest) = dims
         .split_first()
@@ -307,7 +303,7 @@ pub(crate) fn gguf_tensor_native_bytes(
 }
 
 /// Host-portable device byte size of a plain-float matrix promoted to `Q8_0` blocks at load.
-pub(crate) fn gguf_q8_0_encoded_bytes(name: &str, dims: &[u64]) -> Result<u64, EngError> {
+pub fn gguf_q8_0_encoded_bytes(name: &str, dims: &[u64]) -> Result<u64, EngError> {
     let overflow = || EngError::MemoryPlan(format!("tensor {name}: device size overflows u64"));
     let (&cols, rest) = dims
         .split_first()

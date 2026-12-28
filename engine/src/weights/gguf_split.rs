@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 
 /// A file name that follows the split pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ShardName {
+pub struct ShardName {
     /// The name before `-NNNNN-of-NNNNN.gguf`.
-    pub(crate) stem: String,
+    pub stem: String,
     /// One-based shard number.
-    pub(crate) number: u32,
-    pub(crate) count: u32,
+    pub number: u32,
+    pub count: u32,
     /// The file extension as spelled, `.gguf` or a case variant.
     extension: String,
 }
@@ -22,7 +22,7 @@ pub(crate) struct ShardName {
 impl ShardName {
     /// Reads `file_name` as a split shard name. `None` for any other name, including a
     /// shard number of zero or above the count.
-    pub(crate) fn parse(file_name: &str) -> Option<Self> {
+    pub fn parse(file_name: &str) -> Option<Self> {
         let (body, extension) = strip_extension(file_name)?;
         let (rest, count) = body.rsplit_once("-of-")?;
         let (stem, number) = rest.rsplit_once('-')?;

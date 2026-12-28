@@ -165,7 +165,7 @@ use crate::EngError;
 /// Per-adapter budget of distinct baked keys, not tapes or bytes. Settings need this
 /// checked value on every backend, even when the native compile registry is absent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ProgramLimit(usize);
+pub struct ProgramLimit(usize);
 
 impl Default for ProgramLimit {
     fn default() -> Self {
@@ -174,7 +174,7 @@ impl Default for ProgramLimit {
 }
 
 impl ProgramLimit {
-    pub(crate) fn new(value: usize) -> Result<Self, EngError> {
+    pub fn new(value: usize) -> Result<Self, EngError> {
         // Vec<u64> must be addressable even if the registry eventually fills the budget.
         if value == 0 || value > isize::MAX as usize / size_of::<u64>() {
             return Err(EngError::BadRequest(
@@ -184,7 +184,7 @@ impl ProgramLimit {
         Ok(Self(value))
     }
 
-    pub(crate) fn get(self) -> usize {
+    pub fn get(self) -> usize {
         self.0
     }
 }

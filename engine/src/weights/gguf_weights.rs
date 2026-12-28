@@ -47,17 +47,17 @@ fn supported_type(ty: GgufType) -> bool {
 
 /// Size limits checked before anything large is allocated.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct GgufLimits {
+pub struct GgufLimits {
     /// Upper bound on the header and tensor table, passed to the header parser.
-    pub(crate) max_header_bytes: u64,
+    pub max_header_bytes: u64,
     /// Upper bound on one tensor's payload, and so on one read buffer.
-    pub(crate) max_tensor_bytes: u64,
+    pub max_tensor_bytes: u64,
 }
 
 /// An open GGUF checkpoint (one file or a split set) whose header and tensor types have
 /// been checked.
 #[derive(Debug)]
-pub(crate) struct GgufWeights {
+pub struct GgufWeights {
     /// One handle per shard, in shard order. One entry for a single file.
     files: Vec<File>,
     paths: Vec<PathBuf>,

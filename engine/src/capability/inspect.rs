@@ -354,7 +354,7 @@ fn partition_tokenizer_files(tokenizer_dir: &Path) -> (Vec<String>, Vec<String>)
 /// Returns whether the GGUF at `path` declares an Inkling architecture. An
 /// Inkling text checkpoint reads its sidecar files from its parent directory,
 /// unlike other bare GGUFs, which are their own tokenizer.
-pub(crate) fn gguf_is_inkling(path: &Path) -> bool {
+pub fn gguf_is_inkling(path: &Path) -> bool {
     crate::weights::shared_header(path, GGUF_HEADER_CAP_BYTES)
         .ok()
         .and_then(|header| match header.meta("general.architecture") {

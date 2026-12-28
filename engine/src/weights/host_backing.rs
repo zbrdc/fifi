@@ -70,7 +70,7 @@ const REGION_PRESSURE_RECHECK_BYTES: u64 = 64 * 1024 * 1024;
 /// buffers and cold storage reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum HostBackingClass {
+pub enum HostBackingClass {
     /// Clean read-only `MAP_SHARED` file pages in the OS page cache, never `mlock`ed or dirtied.
     ReclaimableFileBacked,
     /// Bounded non-reclaimable page-locked DMA staging memory (e.g. device upload ring slots).
@@ -97,7 +97,7 @@ impl HostBackingClass {
         )
     }
 
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::ReclaimableFileBacked => "reclaimable_file_backed",
             Self::PinnedTransferRing => "pinned_transfer_ring",
@@ -120,7 +120,7 @@ impl HostBackingClass {
         reason = "shared logical region taxonomy for tensor, layer, and expert-block staging"
     )
 )]
-pub(crate) enum LogicalRegionKind {
+pub enum LogicalRegionKind {
     WholeCheckpoint,
     TensorRange,
     LayerGroup { first_layer: u32, last_layer: u32 },
@@ -131,7 +131,7 @@ pub(crate) enum LogicalRegionKind {
 /// Stable logical identity for an immutable checkpoint or weight region, independent of worker
 /// PID, process lifetime, and current physical backing tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct LogicalBackingId {
+pub struct LogicalBackingId {
     /// Content- and geometry-derived checkpoint digest (SHA-256).
     pub(crate) checkpoint_digest: [u8; 32],
     /// Shard index inside a single-file (`0`) or split checkpoint set.
@@ -253,7 +253,7 @@ impl LogicalBackingId {
     }
 
     /// Short hex identifier suitable for structured switch and loader receipts.
-    pub(crate) fn short_hex(self) -> String {
+    pub fn short_hex(self) -> String {
         let mut out = String::with_capacity(16);
         for byte in &self.checkpoint_digest[..8] {
             use std::fmt::Write as _;
@@ -265,20 +265,15 @@ impl LogicalBackingId {
 
 /// Byte extent inside one shard that can be staged or reclaimed independently of the whole model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WeightRegionExtent {
-    pub(crate) shard_index: usize,
-    pub(crate) offset: u64,
-    pub(crate) len: u64,
-    pub(crate) kind: LogicalRegionKind,
+pub struct WeightRegionExtent {
+    pub shard_index: usize,
+    pub offset: u64,
+    pub len: u64,
+    pub kind: LogicalRegionKind,
 }
 
 impl WeightRegionExtent {
-    pub(crate) const fn new(
-        shard_index: usize,
-        offset: u64,
-        len: u64,
-        kind: LogicalRegionKind,
-    ) -> Self {
+    pub const fn new(shard_index: usize, offset: u64, len: u64, kind: LogicalRegionKind) -> Self {
         Self {
             shard_index,
             offset,
@@ -332,7 +327,7 @@ pub(crate) const fn host_weight_backing_qualified_default() -> bool {
 }
 
 /// Tri-state resolution (`env_override.unwrap_or(qualified_default)`).
-pub(crate) fn host_weight_backing_enabled() -> bool {
+pub fn host_weight_backing_enabled() -> bool {
     host_weight_backing_env_override().unwrap_or_else(host_weight_backing_qualified_default)
 }
 
@@ -401,19 +396,19 @@ pub(crate) struct RegionStageOutcome {
 
 /// Receipt describing how shared host-weight backing participated in a load or model switch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct HostWeightBackingReceipt {
-    pub(crate) enabled: bool,
-    pub(crate) backing_class: HostBackingClass,
-    pub(crate) reclaimable: bool,
+pub struct HostWeightBackingReceipt {
+    pub enabled: bool,
+    pub backing_class: HostBackingClass,
+    pub reclaimable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) logical_id_short: Option<String>,
-    pub(crate) mapped_bytes: u64,
-    pub(crate) retained_models: usize,
-    pub(crate) retained_bytes: u64,
-    pub(crate) reclaimed_bytes: u64,
-    pub(crate) regions_staged: usize,
+    pub logical_id_short: Option<String>,
+    pub mapped_bytes: u64,
+    pub retained_models: usize,
+    pub retained_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub regions_staged: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) fallback_reason: Option<&'static str>,
+    pub fallback_reason: Option<&'static str>,
 }
 
 /// Shared read-lock fence over an active [`SharedHostWeightBacking`].
@@ -624,7 +619,7 @@ impl Drop for StreamingPteReaperGuard {
 /// readers via `reclaim_lock`. The method also marks the handle reclaimed and releases mapped PTEs
 /// + clean OS page cache via [`MappedFile::unmap`] and [`MappedFile::drop_cache`].
 #[derive(Debug)]
-pub(crate) struct SharedHostWeightBacking {
+pub struct SharedHostWeightBacking {
     logical_id: LogicalBackingId,
     class: HostBackingClass,
     shards: Vec<MappedFile>,
@@ -645,7 +640,7 @@ impl SharedHostWeightBacking {
     /// Returns `Ok(Ok(Arc<Self>))` for an admitted backing and `Ok(Err(reason))` for a clean
     /// policy/headroom fallback to cold loading. The call returns `Err` only for an unexpected
     /// mapping failure of an admitted file.
-    pub(crate) fn open_admitted(
+    pub fn open_admitted(
         shards: &[PathBuf],
         expected_lens: &[u64],
         integrated_device: bool,
@@ -896,39 +891,39 @@ impl SharedHostWeightBacking {
         }
     }
 
-    pub(crate) const fn logical_id(&self) -> LogicalBackingId {
+    pub const fn logical_id(&self) -> LogicalBackingId {
         self.logical_id
     }
 
-    pub(crate) const fn class(&self) -> HostBackingClass {
+    pub const fn class(&self) -> HostBackingClass {
         self.class
     }
 
-    pub(crate) const fn total_bytes(&self) -> u64 {
+    pub const fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
 
-    pub(crate) fn shard_count(&self) -> usize {
+    pub fn shard_count(&self) -> usize {
         self.shards.len()
     }
 
-    pub(crate) fn shard_len(&self, shard_index: usize) -> Option<u64> {
+    pub fn shard_len(&self, shard_index: usize) -> Option<u64> {
         self.shards.get(shard_index).map(MappedFile::len)
     }
 
-    pub(crate) fn is_reclaimed(&self) -> bool {
+    pub fn is_reclaimed(&self) -> bool {
         self.reclaimed_fast.load(Ordering::Acquire)
     }
 
-    pub(crate) fn is_fully_promoted(&self) -> bool {
+    pub fn is_fully_promoted(&self) -> bool {
         self.fully_promoted.load(Ordering::Acquire)
     }
 
-    pub(crate) fn mark_fully_promoted(&self) {
+    pub fn mark_fully_promoted(&self) {
         self.fully_promoted.store(true, Ordering::Release);
     }
 
-    pub(crate) fn regions_staged(&self) -> usize {
+    pub fn regions_staged(&self) -> usize {
         self.regions_staged.load(Ordering::Acquire)
     }
 

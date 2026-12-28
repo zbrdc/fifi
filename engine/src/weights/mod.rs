@@ -38,7 +38,7 @@ pub(crate) use gguf_tables::{KSIGNS_IQ2XS, KVALUES_FP4};
 mod gguf_identity;
 mod gguf_weights;
 mod header;
-pub(crate) mod host_backing;
+pub mod host_backing;
 mod indexed;
 mod pack_digest;
 pub(crate) use pack_digest::{Hidden, pack_digest, pack_digest_with_manifests};
@@ -89,13 +89,14 @@ pub use gguf_experts::{
     ExpertSlice, ExpertSlices, ExpertTensorNames, GgufExpertIndex, LocatorError,
 };
 pub use gguf_identity::{TENSOR_SAMPLE, gguf_identity_digest};
+pub use gguf_split::ShardName;
+pub(crate) use gguf_split::shard_name_of;
 #[cfg(test)]
 pub(crate) use gguf_split::write_two_shard_set;
-pub(crate) use gguf_split::{ShardName, shard_name_of};
 pub(crate) use gguf_weights::TensorSpan;
-pub(crate) use gguf_weights::{GgufLimits, GgufWeights};
+pub use gguf_weights::{GgufLimits, GgufWeights};
 pub use indexed::IndexedWeights;
-pub(crate) use resolve::{
+pub use resolve::{
     IndexedSafetensorsPlan, ResolvedFileSet, gguf_q8_0_encoded_bytes, gguf_tensor_native_bytes,
     resolve_indexed_safetensors, resolve_referenced_files, resolve_single_or_split_gguf,
     resolve_single_or_split_gguf_any_type,
