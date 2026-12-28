@@ -21,4 +21,11 @@ pub(crate) mod metal_bounds;
 pub(crate) mod metal_decode;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) mod metal_prefill;
+#[cfg(all(
+    test,
+    feature = "native-metal",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+mod metal_qual;
 pub(crate) mod pooled;

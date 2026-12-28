@@ -231,7 +231,7 @@ pub(crate) mod metal_profile;
     target_os = "macos",
     target_arch = "aarch64"
 ))]
-mod metal_qual;
+pub(crate) mod metal_qual;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 #[allow(
     dead_code,
