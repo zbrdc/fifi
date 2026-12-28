@@ -94,7 +94,7 @@ pub struct CassetteTargetMetadata {
 impl CassetteTargetMetadata {
     /// Builds target metadata from optional arch and expert count values.
     #[cfg_attr(
-        not(any(all(feature = "native-cuda", target_os = "linux"), test)),
+        not(all(feature = "native-cuda", target_os = "linux")),
         allow(dead_code)
     )]
     pub fn new(arch: Option<&str>, expert_count: Option<usize>) -> Self {
@@ -478,7 +478,7 @@ fn validate_single_filename(name: &str) -> Result<(), EngError> {
     let mut comps = Path::new(name).components();
     match (comps.next(), comps.next()) {
         (Some(Component::Normal(_)), None) => Ok(()),
-        _ => Err(bad(format!("invalid cassette payload_file name: {name:?}"))),
+        _ => Err(bad("invalid cassette payload_file name")),
     }
 }
 
@@ -519,6 +519,13 @@ fn read_regular_file_capped(path: &Path, limit: u64, label: &str) -> Result<Vec<
     if !meta.is_file() {
         return Err(bad(format!("cassette {label} is not a regular file")));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(bad(format!("cassette {label} hard links are not allowed")));
+        }
+    }
     if meta.len() > limit {
         return Err(bad(format!(
             "cassette {label} exceeds maximum allowed size"
@@ -538,9 +545,16 @@ fn read_regular_file_capped(path: &Path, limit: u64, label: &str) -> Result<Vec<
 }
 
 fn check_no_symlink_below(canon_root: &Path, target: &Path, label: &str) -> Result<(), EngError> {
-    let Ok(rel) = target.strip_prefix(canon_root) else {
-        return Ok(());
-    };
+    let rel = target.strip_prefix(canon_root).map_err(|_| {
+        bad(format!(
+            "cassette {label} path must stay inside the configured cassette directory"
+        ))
+    })?;
+    if rel.as_os_str().is_empty() {
+        return Err(bad(format!(
+            "cassette {label} path must stay inside the configured cassette directory"
+        )));
+    }
     let mut cur = canon_root.to_path_buf();
     for comp in rel.components() {
         cur.push(comp);
@@ -558,6 +572,7 @@ fn canonical_path_within_root(
     path: &Path,
     label: &str,
 ) -> Result<std::path::PathBuf, EngError> {
+    check_no_symlink_below(canon_root, path, label)?;
     let sym_meta = fs::symlink_metadata(path)
         .map_err(|err| bad(format!("read cassette {label}: {:?}", err.kind())))?;
     if sym_meta.file_type().is_symlink() {
@@ -578,9 +593,23 @@ fn canonical_path_within_root(
 }
 
 impl CassetteBundle {
-    /// Loads a cassette bundle whose manifest and payload sit strictly inside `root`.
+    /// Loads a cassette bundle inside `root` while capping payload reads to `max_payload_bytes`.
     /// All returned errors omit host filesystem paths.
-    pub fn load_within_root(manifest_path: &Path, root: &Path) -> Result<Self, EngError> {
+    pub fn load_within_root_with_limit(
+        manifest_path: &Path,
+        root: &Path,
+        max_payload_bytes: u64,
+    ) -> Result<Self, EngError> {
+        let root_sym = fs::symlink_metadata(root)
+            .map_err(|_| bad("configured cassette directory is unavailable"))?;
+        if root_sym.file_type().is_symlink() {
+            return Err(bad(
+                "configured cassette directory symlinks are not allowed",
+            ));
+        }
+        if !root_sym.file_type().is_dir() {
+            return Err(bad("configured cassette directory is not a directory"));
+        }
         let canon_root = fs::canonicalize(root)
             .map_err(|_| bad("configured cassette directory is unavailable"))?;
         let root_meta = fs::metadata(&canon_root)
@@ -588,20 +617,30 @@ impl CassetteBundle {
         if !root_meta.is_dir() {
             return Err(bad("configured cassette directory is not a directory"));
         }
+        if manifest_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(bad(
+                "cassette manifest path must stay inside the configured cassette directory",
+            ));
+        }
         let candidate = if manifest_path.is_absolute() {
-            manifest_path.to_path_buf()
-        } else {
-            if manifest_path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-            {
+            let rel = manifest_path
+                .strip_prefix(&canon_root)
+                .or_else(|_| manifest_path.strip_prefix(root))
+                .map_err(|_| {
+                    bad("cassette manifest path must stay inside the configured cassette directory")
+                })?;
+            if rel.as_os_str().is_empty() {
                 return Err(bad(
                     "cassette manifest path must stay inside the configured cassette directory",
                 ));
             }
+            canon_root.join(rel)
+        } else {
             canon_root.join(manifest_path)
         };
-        check_no_symlink_below(&canon_root, &candidate, "manifest")?;
         let canon_manifest = canonical_path_within_root(&canon_root, &candidate, "manifest")?;
         let raw_bytes = read_regular_file_capped(&canon_manifest, MAX_MANIFEST_BYTES, "manifest")?;
         let raw = String::from_utf8(raw_bytes)
@@ -612,16 +651,30 @@ impl CassetteBundle {
         if manifest.payload_bytes > MAX_PAYLOAD_BYTES {
             return Err(bad("cassette payload exceeds maximum allowed size"));
         }
+        let effective_limit = MAX_PAYLOAD_BYTES.min(max_payload_bytes);
+        if manifest.payload_bytes > effective_limit {
+            return Err(bad("cassette registry byte cap exceeded"));
+        }
         let parent = canon_manifest
             .parent()
             .ok_or_else(|| bad("cassette manifest path has no parent directory"))?;
         let payload_path = parent.join(&manifest.payload_file);
         let canon_payload = canonical_path_within_root(&canon_root, &payload_path, "payload")?;
-        let payload = read_regular_file_capped(&canon_payload, MAX_PAYLOAD_BYTES, "payload")?;
+        let payload = read_regular_file_capped(&canon_payload, effective_limit, "payload")
+            .map_err(|err| {
+                if effective_limit < MAX_PAYLOAD_BYTES
+                    && err.describe().contains("exceeds maximum allowed size")
+                {
+                    bad("cassette registry byte cap exceeded")
+                } else {
+                    err
+                }
+            })?;
         Self::from_parts(manifest, payload)
     }
 
-    /// Load and fully validate a cassette bundle from its `manifest.json` path.
+    /// Loads a cassette bundle from `manifest_path` for unit tests.
+    #[cfg(test)]
     pub fn load(manifest_path: &Path) -> Result<Self, EngError> {
         let raw_bytes = read_regular_file_capped(manifest_path, MAX_MANIFEST_BYTES, "manifest")?;
         let raw = String::from_utf8(raw_bytes)
@@ -679,7 +732,8 @@ impl CassetteBundle {
                 )));
             }
             if let Some(&(prev_type, prev_len)) = tensor_meta.get(entry.tensor.as_str()) {
-                if prev_type != entry.tensor_type || prev_len != entry.byte_len {
+                if !prev_type.eq_ignore_ascii_case(&entry.tensor_type) || prev_len != entry.byte_len
+                {
                     return Err(bad(format!(
                         "inconsistent cassette metadata for {}: expected ({prev_type}, {prev_len} bytes), got ({}, {} bytes)",
                         entry.tensor, entry.tensor_type, entry.byte_len
@@ -867,6 +921,16 @@ impl CassetteRegistry {
         self.bundles.values().fold(0u64, |acc, bundle| {
             acc.saturating_add(bundle.payload_bytes() as u64)
         })
+    }
+
+    /// Remaining payload bytes available under `max_total_bytes` for `id`.
+    pub fn remaining_bytes_for(&self, id: &str) -> u64 {
+        let existing = self
+            .bundles
+            .get(id)
+            .map_or(0u64, |old| old.payload_bytes() as u64);
+        let used = self.total_payload_bytes().saturating_sub(existing);
+        self.max_total_bytes.saturating_sub(used)
     }
 
     /// Total host bytes currently retained in lazy base-weight snapshots.
@@ -2009,5 +2073,88 @@ mod tests {
             .describe()
             .contains("source_file_size mismatch")
         );
+    }
+
+    #[test]
+    fn load_within_root_enforces_symlinks_traversal_and_remaining_cap() {
+        let root = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        let payload_bytes = vec![1u8; 8];
+        let manifest_path = root.path().join("m.json");
+        let bin_path = root.path().join("m.bin");
+        fs::write(&bin_path, &payload_bytes).expect("write bin");
+        let manifest = serde_json::json!({
+            "schema": CASSETTE_SCHEMA_VERSION,
+            "kind": "test_patch",
+            "arch": "raon1",
+            "source_file_size": 64,
+            "expert_count": 4,
+            "payload_file": "m.bin",
+            "payload_bytes": 8,
+            "entries": []
+        });
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).expect("json"))
+            .expect("write manifest");
+
+        // Remaining budget below payload_bytes fails before reading payload.
+        let cap_err =
+            CassetteBundle::load_within_root_with_limit(Path::new("m.json"), root.path(), 4)
+                .expect_err("remaining cap must reject");
+        assert!(cap_err.describe().contains("registry byte cap"));
+
+        // Absolute path with ParentDir fails lexically.
+        let abs_dotdot = root.path().join("a/../m.json");
+        let dd_err = CassetteBundle::load_within_root_with_limit(
+            &abs_dotdot,
+            root.path(),
+            MAX_PAYLOAD_BYTES,
+        )
+        .expect_err("abs parent dir must reject");
+        assert!(
+            dd_err
+                .describe()
+                .contains("inside the configured cassette directory")
+        );
+
+        #[cfg(unix)]
+        {
+            // External symlink pointing inside root must not pass lexical prefix check.
+            let ext_link = outside.path().join("ext_to_root");
+            std::os::unix::fs::symlink(root.path(), &ext_link).expect("ext symlink");
+            let ext_err = CassetteBundle::load_within_root_with_limit(
+                &ext_link.join("m.json"),
+                root.path(),
+                MAX_PAYLOAD_BYTES,
+            )
+            .expect_err("external symlink into root must reject");
+            assert!(
+                ext_err
+                    .describe()
+                    .contains("inside the configured cassette directory")
+            );
+
+            // Symlinked root itself must be rejected.
+            let root_link = outside.path().join("root_link");
+            std::os::unix::fs::symlink(root.path(), &root_link).expect("root symlink");
+            let r_err = CassetteBundle::load_within_root_with_limit(
+                Path::new("m.json"),
+                &root_link,
+                MAX_PAYLOAD_BYTES,
+            )
+            .expect_err("symlink root must reject");
+            assert!(r_err.describe().contains("symlinks are not allowed"));
+
+            // Hard-linked payload file must be rejected.
+            let hl_path = root.path().join("hl.bin");
+            fs::hard_link(&bin_path, &hl_path).expect("hard link");
+            let hl_err = CassetteBundle::load_within_root_with_limit(
+                Path::new("m.json"),
+                root.path(),
+                MAX_PAYLOAD_BYTES,
+            )
+            .expect_err("hard link payload must reject");
+            assert!(hl_err.describe().contains("hard links are not allowed"));
+            fs::remove_file(&hl_path).expect("cleanup hl");
+        }
     }
 }

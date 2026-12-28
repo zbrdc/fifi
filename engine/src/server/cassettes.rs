@@ -350,17 +350,37 @@ pub(crate) async fn load_engine(
     };
     let req_id = req.id.clone();
     let manifest_path = req.manifest_path;
-    let load_res = with_registry_blocking(Arc::clone(&entry.cassettes), move |reg| {
-        if reg.active_id() == Some(req_id.as_str()) {
-            return Err(Box::new(err_response(
-                StatusCode::CONFLICT,
-                format!("cannot overwrite active cassette {req_id:?}; deactivate first"),
-            )));
-        }
-        let bundle = CassetteBundle::load_within_root(&manifest_path, &cassette_root)
-            .map_err(|err| Box::new(err_response(StatusCode::BAD_REQUEST, err.describe())))?;
+    let registry = Arc::clone(&entry.cassettes);
+    let load_res = tokio::task::spawn_blocking(move || {
+        let remaining_bytes = {
+            let reg = registry.lock().map_err(|_| {
+                Box::new(err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "cassette registry lock poisoned",
+                ))
+            })?;
+            if reg.active_id() == Some(req_id.as_str()) {
+                return Err(Box::new(err_response(
+                    StatusCode::CONFLICT,
+                    format!("cannot overwrite active cassette {req_id:?}; deactivate first"),
+                )));
+            }
+            reg.remaining_bytes_for(&req_id)
+        };
+        let bundle = CassetteBundle::load_within_root_with_limit(
+            &manifest_path,
+            &cassette_root,
+            remaining_bytes,
+        )
+        .map_err(|err| Box::new(err_response(StatusCode::BAD_REQUEST, err.describe())))?;
         let patch_bytes = bundle.patch_bytes();
         let entry_count = bundle.manifest.entries.len();
+        let mut reg = registry.lock().map_err(|_| {
+            Box::new(err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cassette registry lock poisoned",
+            ))
+        })?;
         let replaced = match reg.register(req_id, bundle) {
             Ok(replaced) => replaced,
             Err(err) => {
@@ -375,7 +395,13 @@ pub(crate) async fn load_engine(
         };
         Ok((patch_bytes, entry_count, reg.generation(), replaced))
     })
-    .await;
+    .await
+    .unwrap_or_else(|_| {
+        Err(Box::new(err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cassette registry task failed",
+        )))
+    });
     let (patch_bytes, entry_count, generation, replaced) = match load_res {
         Ok(ok) => ok,
         Err(resp) => return *resp,
@@ -1111,8 +1137,17 @@ mod tests {
                 .with_cassette_dir(Some(root.path().to_path_buf())),
         ));
 
-        // Escape via absolute path outside root and relative ../ traversal both fail path-free.
-        for bad_path in [manifest_out.clone(), "../outside.json".to_owned()] {
+        // Escape via absolute path outside root, absolute path with .., and relative ../ traversal all fail path-free.
+        let abs_dotdot = root
+            .path()
+            .join("sub/../ok.json")
+            .to_string_lossy()
+            .into_owned();
+        for bad_path in [
+            manifest_out.clone(),
+            abs_dotdot,
+            "../outside.json".to_owned(),
+        ] {
             let (st, hdrs, raw) = testkit::send(
                 &app,
                 json_req(
@@ -1162,8 +1197,75 @@ mod tests {
         let d2: Value = serde_json::from_slice(&raw2).expect("json");
         assert_eq!(d2["replaced"], true);
 
+        // Selecting "ok" and attempting to overwrite it via POST returns 409 Conflict.
+        let (st_sel, _, _) = testkit::send(
+            &app,
+            json_req(
+                Method::POST,
+                "/v1/engines/e1/cassettes/select",
+                Some(testkit::API_KEY),
+                Some(&json!({"id": "ok"})),
+            ),
+        )
+        .await;
+        assert_eq!(st_sel, StatusCode::OK);
+        let (st_conflict, _, _) = testkit::send(
+            &app,
+            json_req(
+                Method::POST,
+                "/v1/engines/e1/cassettes",
+                Some(testkit::API_KEY),
+                Some(&json!({"id": "ok", "manifest_path": manifest_in})),
+            ),
+        )
+        .await;
+        assert_eq!(st_conflict, StatusCode::CONFLICT);
+
         #[cfg(unix)]
         {
+            let link_root_holder = tempfile::tempdir().expect("link root holder");
+            let sym_root = link_root_holder.path().join("sym_root");
+            std::os::unix::fs::symlink(root.path(), &sym_root).expect("symlink root");
+            let app_sym_root = router(Arc::new(
+                AppState::new(
+                    testkit::API_KEY,
+                    vec![testkit::entry("e1", "model-a", &engine, 4_096)],
+                )
+                .with_cassettes_enabled(true)
+                .with_cassette_dir(Some(sym_root)),
+            ));
+            let (st, _, raw) = testkit::send(
+                &app_sym_root,
+                json_req(
+                    Method::POST,
+                    "/v1/engines/e1/cassettes",
+                    Some(testkit::API_KEY),
+                    Some(&json!({"id": "symroot", "manifest_path": "ok.json"})),
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            let text = String::from_utf8(raw.to_vec()).expect("utf8");
+            assert!(text.contains("symlink"));
+            assert!(!text.contains(&root.path().to_string_lossy().into_owned()));
+
+            let sym_sub = root.path().join("sub_link");
+            std::os::unix::fs::symlink(outside.path(), &sym_sub).expect("symlink subdir");
+            let (st, _, raw) = testkit::send(
+                &app,
+                json_req(
+                    Method::POST,
+                    "/v1/engines/e1/cassettes",
+                    Some(testkit::API_KEY),
+                    Some(&json!({"id": "symsub", "manifest_path": "sub_link/esc.json"})),
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            let text = String::from_utf8(raw.to_vec()).expect("utf8");
+            assert!(text.contains("symlink"));
+            assert!(!text.contains(&outside.path().to_string_lossy().into_owned()));
+
             let link_manifest = root.path().join("link.json");
             std::os::unix::fs::symlink(&manifest_out, &link_manifest).expect("symlink manifest");
             let (st, _, raw) = testkit::send(
