@@ -102,15 +102,22 @@ pub(super) fn err_response(status: StatusCode, message: impl Into<String>) -> Re
         .into_response()
 }
 
-pub(super) fn require_operator(tenant: Option<&TenantId>) -> Result<(), Box<Response>> {
+pub(super) fn require_operator_for(
+    tenant: Option<&TenantId>,
+    feature: &str,
+) -> Result<(), Box<Response>> {
     if tenant.is_some_and(|t| t.as_str() == TenantId::DEFAULT_NAME) {
         Ok(())
     } else {
         Err(Box::new(err_response(
             StatusCode::FORBIDDEN,
-            "cassette controls require the primary operator API key",
+            format!("{feature} require the primary operator API key"),
         )))
     }
+}
+
+fn require_operator(tenant: Option<&TenantId>) -> Result<(), Box<Response>> {
+    require_operator_for(tenant, "cassette controls")
 }
 
 fn require_enabled(state: &AppState) -> Result<(), Box<Response>> {
@@ -124,9 +131,10 @@ fn require_enabled(state: &AppState) -> Result<(), Box<Response>> {
     }
 }
 
-pub(super) fn find_local_engine(
+pub(super) fn find_local_engine_for(
     state: &AppState,
     id: &str,
+    feature: &str,
 ) -> Result<Arc<EngineEntry>, Box<Response>> {
     if !valid_engine_id(id) {
         return Err(Box::new(err_response(
@@ -141,13 +149,17 @@ pub(super) fn find_local_engine(
         return Err(Box::new(err_response(
             StatusCode::BAD_REQUEST,
             format!(
-                "engine '{id}' runs as a supervised worker; runtime cassette controls are only supported on in-process engines"
+                "engine '{id}' runs as a supervised worker; {feature} are only supported on in-process engines"
             ),
         )));
     }
     Err(Box::new(
         ServerError::NotFound(format!("unknown engine '{id}'")).into_response(),
     ))
+}
+
+fn find_local_engine(state: &AppState, id: &str) -> Result<Arc<EngineEntry>, Box<Response>> {
+    find_local_engine_for(state, id, "runtime cassette controls")
 }
 
 async fn read_json_body<T: for<'de> Deserialize<'de>>(body: Body) -> Result<T, Box<Response>> {

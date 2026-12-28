@@ -1120,6 +1120,10 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
         self.stepper.device().moe_heat_report()
     }
 
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.stepper.device().moe_heat_counts()
+    }
+
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.stepper.device().moe_evict_report()
     }

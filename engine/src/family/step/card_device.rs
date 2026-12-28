@@ -665,6 +665,9 @@ impl DeviceStep for CardDevice {
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         self.step.moe_heat_report()
     }
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.step.moe_heat_counts()
+    }
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.step.moe_evict_report()
     }

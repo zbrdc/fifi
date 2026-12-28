@@ -294,6 +294,10 @@ pub(crate) trait TokenStepper {
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         None
     }
+    /// Returns per-`(layer, expert)` cumulative hit counts (`None` for inactive telemetry).
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        None
+    }
     /// Opt-in physical routed-MoE expert eviction controller report (`None` when off).
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         None

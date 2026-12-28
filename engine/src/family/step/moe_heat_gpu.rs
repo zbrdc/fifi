@@ -334,8 +334,9 @@ impl GpuMoeHeatObserver {
         self.epoch_tracker.report(Some(stats))
     }
 
-    /// Synchronizes all streams, harvests ready epochs, and flushes pending device counters so
-    /// trailing steps appear in cumulative counts. Call outside CUDA Graph capture.
+    /// Synchronizes streams that hold in-flight snapshot events and `stream`, harvests ready
+    /// epochs, and flushes pending device counters so trailing steps appear in cumulative counts.
+    /// Call outside CUDA Graph capture.
     pub(crate) fn flush_and_harvest(
         &mut self,
         ctx: &CudaContext,
@@ -387,14 +388,18 @@ fn parse_blk_layer(stack_name: &str) -> Option<usize> {
     digits.parse::<usize>().ok()
 }
 
-/// Maps dense routed-layer indices to physical GGUF block indices parsed from stack names.
+/// Maps dense routed-layer indices to physical GGUF block indices from stack names (dense fallback).
 pub(crate) fn routed_layer_map(layers: &[Layer]) -> Vec<usize> {
     let (_, entries) = routed_visit_entries(layers);
-    entries
-        .iter()
-        .enumerate()
-        .map(|(dense_idx, stacks)| parse_blk_layer(&stacks[0]).unwrap_or(dense_idx))
-        .collect()
+    let mut parsed = Vec::with_capacity(entries.len());
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    for stacks in &entries {
+        match parse_blk_layer(&stacks[0]) {
+            Some(idx) if seen.insert(idx) => parsed.push(idx),
+            _ => return (0..entries.len()).collect(),
+        }
+    }
+    parsed
 }
 
 /// Returns cumulative per-`(layer, expert)` counts using a precomputed `layer_map`.
@@ -864,5 +869,38 @@ mod tests {
         assert_eq!(parse_blk_layer("blk.51.ffn_gate_exps.weight"), Some(51));
         assert_eq!(parse_blk_layer("blk.bad.ffn_gate_exps.weight"), None);
         assert_eq!(parse_blk_layer("custom.layer"), None);
+    }
+
+    #[test]
+    fn routed_layer_map_deduplicates_loops_and_avoids_collisions() {
+        use crate::family::step::moe::{Names, Router, SigmoidRule};
+        use crate::family::step::recipe::{Forward, Mixer, Site};
+        let routed_layer = |gate: &str| Layer {
+            norms: [Some("n0".into()), Some("n1".into())],
+            site: Site::Plain,
+            mixer: Mixer::None,
+            forward: Forward::Routed(Names {
+                router: "r".into(),
+                rule: Router::Sigmoid {
+                    bias: None,
+                    rule: SigmoidRule::Device,
+                },
+                stacks: [gate.into(), "u".into(), "d".into()],
+                shared: ["sg".into(), "su".into(), "sd".into()],
+            }),
+        };
+        // Repeated visits sharing the same stack tuple emit one physical layer index.
+        let layers = vec![
+            routed_layer("blk.2.ffn_gate_exps.weight"),
+            routed_layer("blk.5.ffn_gate_exps.weight"),
+            routed_layer("blk.2.ffn_gate_exps.weight"),
+        ];
+        assert_eq!(routed_layer_map(&layers), vec![2, 5]);
+        // Mixed custom and blk.N naming falls back to dense indices to avoid collisions.
+        let mixed = vec![
+            routed_layer("custom.layer"),
+            routed_layer("blk.0.ffn_gate_exps.weight"),
+        ];
+        assert_eq!(routed_layer_map(&mixed), vec![0, 1]);
     }
 }

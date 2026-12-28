@@ -1272,7 +1272,7 @@ fn drain_inner(
                 });
             }
             Message::MoeHeatSnapshot { reply } => {
-                let _ = reply.send(None);
+                drop(reply);
             }
             Message::ReconcileSlo | Message::Stop => {}
         }
@@ -1557,7 +1557,7 @@ fn work_loaded<E: ExecutorOps>(
                 SingleSlotNext::Timeout => continue,
                 SingleSlotNext::Stop | SingleSlotNext::Disconnected => break,
             };
-        let (job, ticket, mut reserve) = match message {
+        let (job, ticket, reserve) = match message {
             Message::Job(job, ticket, reserve) => (job, ticket, reserve),
             Message::ReconcileSlo => continue,
             Message::Cassette {
@@ -1581,114 +1581,16 @@ fn work_loaded<E: ExecutorOps>(
             }
             Message::Stop => break,
         };
-        if shared.state() == EngineState::NativeFailed {
-            record_decision_skipped(shared, &job, DecisionOutcome::Failed);
-            drop(ticket);
-            reject(job);
-            continue;
-        }
-        if shared.slo.has_pending_config() {
-            let _ = shared.slo.apply_pending_config(&[]);
-            sync_prefix_catalog(shared, &executor);
-        }
-        if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
-            record_decision_skipped(shared, &job, DecisionOutcome::Cancelled);
-            drop(ticket);
-            cancel_unstarted(job);
-            continue;
-        }
-        shared.slo.bind_dequeued_reserve(
-            &mut reserve,
-            job.prompt.len(),
-            job.generation.remaining_tokens(),
+        run_serial_job(
+            &mut executor,
+            &mut session,
+            shared,
+            prefill_chunk,
+            current,
+            job,
+            ticket,
+            reserve,
         );
-        let prompt_for_prefix = job.prefix_boundary.map(|_| job.prompt.as_slice());
-        if let Some(reject) = shared.slo.check_queue_deadline_for_prompt(
-            job.arrived_at,
-            prompt_for_prefix,
-            job.prompt.len(),
-            reserve.job_id(),
-            true,
-        ) {
-            record_decision_skipped(shared, &job, DecisionOutcome::Failed);
-            drop(ticket);
-            shared.admission.record_rejected();
-            {
-                let _span = job.span.enter();
-                tracing::warn!(retry_after_secs = reject.retry_after_secs(), "job shed");
-            }
-            send_terminal(
-                &job.events,
-                JobEvent::Overloaded {
-                    message: reject.message(),
-                    retry_after_secs: reject.retry_after_secs(),
-                },
-            );
-            continue;
-        }
-        let Job {
-            prompt,
-            generation,
-            score,
-            decision,
-            events,
-            state,
-            arrived_at,
-            prefix_boundary,
-            root_boundary,
-            tenant_scope,
-            span,
-            resume: _,
-        } = job;
-        // Every transition this iteration reports nests under the job's span, on this
-        // thread, until the iteration ends; a panic unwinds through the guard.
-        let _job_span = span.enter();
-        // Register the cancel flag first and read `stop` second. `shutdown` sets `stop` first
-        // and reads the flag second, so one of the two sees the other.
-        *lock(&shared.running) = Some(Arc::clone(&generation.cancel));
-        drop(ticket);
-        if shared.stop.load(Ordering::SeqCst) {
-            generation.cancel.store(true, Ordering::SeqCst);
-        }
-        shared.set_state(EngineState::Busy);
-        shared.admission.record_admitted();
-        send_data(&events, JobEvent::Started);
-        tracing::info!("job started");
-        let events = current.insert(events);
-        executor.set_tenant_scope(tenant_scope.as_deref());
-        let next = if let Some(decision) = decision {
-            run_decision_job(
-                &mut executor,
-                decision,
-                &generation,
-                events,
-                state,
-                shared,
-                arrived_at,
-            )
-        } else {
-            let plan = PromptPlan {
-                tokens: &prompt,
-                boundary: prefix_boundary,
-                root: root_boundary,
-            };
-            run_job(
-                &mut executor,
-                &mut session,
-                &plan,
-                generation,
-                score,
-                events,
-                state,
-                prefill_chunk,
-                shared,
-                &mut reserve,
-            )
-        };
-        *lock(&shared.running) = None;
-        shared.sync_session_capacity(executor.session_capacity_bounds());
-        shared.set_state(next);
-        *current = None;
     }
     if let Some(line) = shared.slo.prefix_calibration_line() {
         eprintln!("{line}");
@@ -1712,6 +1614,127 @@ fn work_loaded<E: ExecutorOps>(
         );
         drain_with_decision_metrics(jobs, shared, DecisionOutcome::Failed, cancel_unstarted);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_serial_job<E: ExecutorOps>(
+    executor: &mut E,
+    session: &mut E::Session,
+    shared: &Arc<Shared>,
+    prefill_chunk: usize,
+    current: &mut Option<mpsc::Sender<JobEvent>>,
+    job: Job,
+    ticket: QueueTicket,
+    mut reserve: crate::sched::slo::SloReserve,
+) {
+    if shared.state() == EngineState::NativeFailed {
+        record_decision_skipped(shared, &job, DecisionOutcome::Failed);
+        drop(ticket);
+        reject(job);
+        return;
+    }
+    if shared.slo.has_pending_config() {
+        let _ = shared.slo.apply_pending_config(&[]);
+        sync_prefix_catalog(shared, executor);
+    }
+    if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
+        record_decision_skipped(shared, &job, DecisionOutcome::Cancelled);
+        drop(ticket);
+        cancel_unstarted(job);
+        return;
+    }
+    shared.slo.bind_dequeued_reserve(
+        &mut reserve,
+        job.prompt.len(),
+        job.generation.remaining_tokens(),
+    );
+    let prompt_for_prefix = job.prefix_boundary.map(|_| job.prompt.as_slice());
+    if let Some(reject) = shared.slo.check_queue_deadline_for_prompt(
+        job.arrived_at,
+        prompt_for_prefix,
+        job.prompt.len(),
+        reserve.job_id(),
+        true,
+    ) {
+        record_decision_skipped(shared, &job, DecisionOutcome::Failed);
+        drop(ticket);
+        shared.admission.record_rejected();
+        {
+            let _span = job.span.enter();
+            tracing::warn!(retry_after_secs = reject.retry_after_secs(), "job shed");
+        }
+        send_terminal(
+            &job.events,
+            JobEvent::Overloaded {
+                message: reject.message(),
+                retry_after_secs: reject.retry_after_secs(),
+            },
+        );
+        return;
+    }
+    let Job {
+        prompt,
+        generation,
+        score,
+        decision,
+        events,
+        state,
+        arrived_at,
+        prefix_boundary,
+        root_boundary,
+        tenant_scope,
+        span,
+        resume: _,
+    } = job;
+    // Every transition this iteration reports nests under the job's span, on this
+    // thread, until the iteration ends; a panic unwinds through the guard.
+    let _job_span = span.enter();
+    // Register the cancel flag first and read `stop` second. `shutdown` sets `stop` first
+    // and reads the flag second, so one of the two sees the other.
+    *lock(&shared.running) = Some(Arc::clone(&generation.cancel));
+    drop(ticket);
+    if shared.stop.load(Ordering::SeqCst) {
+        generation.cancel.store(true, Ordering::SeqCst);
+    }
+    shared.set_state(EngineState::Busy);
+    shared.admission.record_admitted();
+    send_data(&events, JobEvent::Started);
+    tracing::info!("job started");
+    let events = current.insert(events);
+    executor.set_tenant_scope(tenant_scope.as_deref());
+    let next = if let Some(decision) = decision {
+        run_decision_job(
+            executor,
+            decision,
+            &generation,
+            events,
+            state,
+            shared,
+            arrived_at,
+        )
+    } else {
+        let plan = PromptPlan {
+            tokens: &prompt,
+            boundary: prefix_boundary,
+            root: root_boundary,
+        };
+        run_job(
+            executor,
+            session,
+            &plan,
+            generation,
+            score,
+            events,
+            state,
+            prefill_chunk,
+            shared,
+            &mut reserve,
+        )
+    };
+    *lock(&shared.running) = None;
+    shared.sync_session_capacity(executor.session_capacity_bounds());
+    shared.set_state(next);
+    *current = None;
 }
 
 fn publish_loaded_metadata<E: ExecutorOps>(
@@ -1855,6 +1878,9 @@ fn drain_ready_messages(
                 return Some(SingleSlotNext::Message(Box::new(Message::ReconcileSlo)));
             }
             Ok(msg @ Message::Cassette { .. }) => {
+                return Some(SingleSlotNext::Message(Box::new(msg)));
+            }
+            Ok(msg @ Message::MoeHeatSnapshot { .. }) => {
                 return Some(SingleSlotNext::Message(Box::new(msg)));
             }
             Ok(Message::Stop) => return Some(SingleSlotNext::Stop),

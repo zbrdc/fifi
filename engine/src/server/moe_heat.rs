@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use super::auth::TenantId;
-use super::cassettes::{err_response, find_local_engine, require_operator};
+use super::cassettes::{err_response, find_local_engine_for, require_operator_for};
 use super::state::AppState;
 use crate::sched::worker::SubmitError;
 
@@ -45,10 +45,10 @@ pub(crate) async fn snapshot_engine(
     UrlPath(engine_id): UrlPath<String>,
     tenant: Option<Extension<TenantId>>,
 ) -> Response {
-    if let Err(resp) = require_operator(tenant.as_deref()) {
+    if let Err(resp) = require_operator_for(tenant.as_deref(), "routing-heat snapshots") {
         return *resp;
     }
-    let entry = match find_local_engine(&state, &engine_id) {
+    let entry = match find_local_engine_for(&state, &engine_id, "routing-heat snapshots") {
         Ok(entry) => entry,
         Err(resp) => return *resp,
     };
