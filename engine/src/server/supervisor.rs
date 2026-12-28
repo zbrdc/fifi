@@ -123,6 +123,98 @@ struct Worker {
     config_path: Option<PathBuf>,
 }
 
+#[cfg(target_os = "linux")]
+type SpawnRequest = (Command, mpsc::Sender<std::io::Result<Child>>);
+
+#[cfg(target_os = "linux")]
+static WORKER_SPAWNER: Mutex<Option<mpsc::Sender<SpawnRequest>>> = Mutex::new(None);
+
+/// Configure a child process to receive `SIGTERM` on parent exit on Linux.
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    reason = "child-only Linux PR_SET_PDEATHSIG pre_exec hook"
+)]
+fn set_parent_death_sigterm(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    unsafe extern "C" {
+        fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+        fn getppid() -> std::ffi::c_int;
+    }
+
+    const PR_SET_PDEATHSIG: std::ffi::c_int = 1;
+    const SIGTERM: std::ffi::c_ulong = 15;
+    const EPIPE: std::ffi::c_int = 32;
+    const ZERO: std::ffi::c_ulong = 0;
+
+    let parent_pid = std::process::id();
+    // SAFETY: The closure runs in the forked child before exec and uses only
+    // stack values, Linux syscalls (`prctl`, `getppid`), and allocation-free
+    // errno-based `io::Error` returns (no allocator, locks, or formatting).
+    // `prctl(int, ...)` matches the Linux/glibc/musl variadic ABI with
+    // `c_ulong` arguments, and `getppid()` returns `pid_t` (`c_int` on Linux).
+    // Checking `getppid()` after `prctl` closes the fork-before-prctl race.
+    unsafe {
+        cmd.pre_exec(move || {
+            if prctl(PR_SET_PDEATHSIG, SIGTERM, ZERO, ZERO, ZERO) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if getppid() as u32 != parent_pid {
+                return Err(std::io::Error::from_raw_os_error(EPIPE));
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Spawn a child process from a process-lifetime thread on Linux.
+#[cfg(target_os = "linux")]
+pub(super) fn spawn_with_parent_death_sigterm(cmd: Command) -> std::io::Result<Child> {
+    let tx = {
+        let mut slot = WORKER_SPAWNER.lock().unwrap_or_else(poison);
+        if let Some(existing) = slot.as_ref() {
+            existing.clone()
+        } else {
+            let (tx, rx) = mpsc::channel::<SpawnRequest>();
+            std::thread::Builder::new()
+                .name("fifi-worker-spawner".into())
+                .spawn(move || {
+                    while let Ok((mut cmd, reply)) = rx.recv() {
+                        set_parent_death_sigterm(&mut cmd);
+                        let _ = reply.send(cmd.spawn());
+                    }
+                })?;
+            *slot = Some(tx.clone());
+            tx
+        }
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if tx.send((cmd, reply_tx)).is_err() {
+        *WORKER_SPAWNER.lock().unwrap_or_else(poison) = None;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "worker spawner thread stopped",
+        ));
+    }
+    match reply_rx.recv() {
+        Ok(result) => result,
+        Err(_) => {
+            *WORKER_SPAWNER.lock().unwrap_or_else(poison) = None;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "worker spawner thread exited during spawn",
+            ))
+        }
+    }
+}
+
+/// Spawn a child process directly on platforms without Linux parent-death signals.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn spawn_with_parent_death_sigterm(mut cmd: Command) -> std::io::Result<Child> {
+    cmd.spawn()
+}
+
 // Keep all grants with the process, even between spawn and installing its pipe readers.
 pub(crate) struct WorkerProcess {
     pub(crate) child: Child,
@@ -175,8 +267,7 @@ impl WorkerProcess {
         }
         let mut child = None;
         let mut launch = || {
-            let spawned = cmd
-                .spawn()
+            let spawned = spawn_with_parent_death_sigterm(std::mem::replace(cmd, Command::new("")))
                 .map_err(|error| format!("the supervised worker failed to start: {error}"))?;
             let pid = spawned.id();
             child = Some(spawned);
@@ -2587,5 +2678,81 @@ mod tests {
         supervisor.stop_all();
         assert_eq!(peer_ledger.domain_headroom(dev), 900 * MIB_BYTES);
         assert_eq!(sup_ledger.snapshot().domain(dev).outstanding_credits, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_with_parent_death_sigterm_kills_child_on_parent_exit() {
+        const CHILD: &str = "FIFI_PDEATHSIG_PROBE_CHILD";
+        const SENTINEL: &str = "PDEATHSIG_PROBE_OK";
+        if std::env::var_os(CHILD).is_some() {
+            let mut sleeper = Command::new("sleep");
+            sleeper
+                .arg("15")
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::null());
+            #[allow(
+                clippy::zombie_processes,
+                reason = "child intentionally outlives this exiting subprocess so PR_SET_PDEATHSIG(SIGTERM) terminates it"
+            )]
+            let _child =
+                super::spawn_with_parent_death_sigterm(sleeper).expect("spawn sleep child");
+            eprintln!("{SENTINEL}");
+            return;
+        }
+
+        let selector =
+            "server::supervisor::tests::spawn_with_parent_death_sigterm_kills_child_on_parent_exit";
+        let started = std::time::Instant::now();
+        let output = Command::new(std::env::current_exe().expect("current test binary"))
+            .args(["--exact", selector, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("pdeathsig child test run");
+        let elapsed = started.elapsed();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "pdeathsig child failed ({:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            output.status
+        );
+        assert!(
+            stderr.contains(SENTINEL),
+            "sentinel missing:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "sleep 15 was not terminated on parent exit ({elapsed:?}):\nstdout: {stdout}\nstderr: {stderr}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_with_parent_death_sigterm_survives_caller_thread_exit() {
+        const SENTINEL: &str = "PDEATHSIG_SURVIVED_OK";
+        let child = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 0.2; printf 'PDEATHSIG_SURVIVED_OK\\n'"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            super::spawn_with_parent_death_sigterm(cmd).expect("spawn probe child")
+        })
+        .join()
+        .expect("caller thread join");
+        let output = child.wait_with_output().expect("wait for probe child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "spawner probe child failed ({:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains(SENTINEL),
+            "sentinel missing:\nstdout: {stdout}\nstderr: {stderr}"
+        );
     }
 }

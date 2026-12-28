@@ -3301,7 +3301,7 @@ fn spawn_and_wait_ready(
     } else {
         cmd.env_remove(HOST_LEDGER_WORKER_GRANT_ENV);
     }
-    let child_result = cmd.spawn();
+    let child_result = super::supervisor::spawn_with_parent_death_sigterm(cmd);
     let mut child = match child_result {
         Ok(child) => child,
         Err(error) => {
