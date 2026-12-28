@@ -71,16 +71,20 @@ pub(crate) fn cuda_demand_geometry_from_header(
     header: &GgufHeader,
     g: &Geometry,
 ) -> Result<CudaDemandGeometry, EngError> {
+    if g.experts == 0 || g.top_k == 0 || g.top_k > g.experts {
+        return Err(EngError::BadRequest(
+            "nemochonk cuda: invalid MoE header geometry".into(),
+        ));
+    }
     let (mut layer_bytes, mut max_up, mut max_dn) = (Vec::new(), 0u64, 0u64);
     let experts = g.experts as u64;
     let ovf = |w: &str| EngError::MemoryPlan(format!("nemochonk cuda: {w} overflow"));
-    for (b, plan) in g
+    for (b, _) in g
         .blocks
         .iter()
         .enumerate()
         .filter(|(_, p)| p.ffn == FfnKind::Moe)
     {
-        let _ = plan;
         let up_n = format!("blk.{b}.ffn_up_exps.weight");
         let dn_n = format!("blk.{b}.ffn_down_exps.weight");
         let miss = |n: &str| EngError::Checkpoint(format!("nemochonk cuda: missing {n}"));
@@ -106,7 +110,7 @@ pub(crate) fn cuda_demand_geometry_from_header(
                 .ok_or_else(|| ovf("layer size"))?,
         );
     }
-    if layer_bytes.is_empty() || g.experts == 0 || g.top_k == 0 || g.top_k > g.experts {
+    if layer_bytes.is_empty() {
         return Err(EngError::BadRequest(
             "nemochonk cuda: invalid MoE header geometry".into(),
         ));
@@ -511,7 +515,7 @@ fn backend_missing(name: &str) -> EngError {
     ))
 }
 
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::{GgufType, choose_host_pinned_layers, gguf_slice_bytes};
 

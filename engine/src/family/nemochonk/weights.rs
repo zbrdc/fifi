@@ -13,8 +13,8 @@ use std::{
 use crate::{
     EngError,
     weights::{
-        ExpertTensorNames, GgufExpertIndex, GgufHeader, GgufLimits, GgufType, GgufWeights,
-        LocatorError, MetaValue, dequantize_into,
+        ExpertTensorNames, GgufExpertIndex, GgufHeader, GgufLimits, GgufWeights, LocatorError,
+        MetaValue, dequantize_into,
     },
 };
 
