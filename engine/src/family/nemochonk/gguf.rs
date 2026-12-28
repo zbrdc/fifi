@@ -260,6 +260,22 @@ fn add(
     Ok(())
 }
 
+fn add_specs(
+    map: &mut BTreeMap<String, ExpectedTensor>,
+    prefix: &str,
+    specs: &[(&str, [u64; 4], GgufType)],
+) -> Result<(), EngError> {
+    for &(name, dims, ty) in specs {
+        let full = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        add(map, full, &dims, ty)?;
+    }
+    Ok(())
+}
+
 /// Builds the converted inventory in GGUF dimension order (the contiguous row length is first). The
 /// block sequence comes from the same hybrid descriptor as the consolidated loader. No
 /// dense-attention substitution is permitted for a GDP or sparse-attention block.
@@ -267,244 +283,142 @@ fn expected_inventory(
     geometry: &GgufGeometry,
 ) -> Result<BTreeMap<String, ExpectedTensor>, EngError> {
     let mut map = BTreeMap::new();
-    let d = geometry.dim;
-    let hyper = geometry.hyper;
-    add(
+    let (d, h) = (geometry.dim, geometry.hyper);
+    let (vocab, dense_ff, expert_ff, latent, experts) = (
+        geometry.vocab,
+        geometry.dense_ff,
+        geometry.expert_ff,
+        geometry.latent,
+        geometry.experts,
+    );
+    add_specs(
         &mut map,
-        "token_embd.weight".into(),
-        &[d, geometry.vocab, 1, 1],
-        GgufType::Q80,
-    )?;
-    add(
-        &mut map,
-        "output.weight".into(),
-        &[d, geometry.vocab, 1, 1],
-        GgufType::Q80,
-    )?;
-    add(
-        &mut map,
-        "output_norm.weight".into(),
-        &[d, 1, 1, 1],
-        GgufType::F32,
-    )?;
-    add(
-        &mut map,
-        "hc_head_read.weight".into(),
-        &[hyper, 1, 1, 1],
-        GgufType::F32,
+        "",
+        &[
+            ("token_embd.weight", [d, vocab, 1, 1], GgufType::Q80),
+            ("output.weight", [d, vocab, 1, 1], GgufType::Q80),
+            ("output_norm.weight", [d, 1, 1, 1], GgufType::F32),
+            ("hc_head_read.weight", [h, 1, 1, 1], GgufType::F32),
+        ],
     )?;
 
     for (index, block) in geometry.blocks.iter().enumerate() {
         let p = format!("blk.{index}");
-        add(
+        add_specs(
             &mut map,
-            format!("{p}.attn_norm.weight"),
-            &[d, 1, 1, 1],
-            GgufType::F32,
-        )?;
-        add(
-            &mut map,
-            format!("{p}.hc_attn_mix.weight"),
-            &[hyper, hyper, 1, 1],
-            GgufType::F16,
-        )?;
-        add(
-            &mut map,
-            format!("{p}.hc_attn_read.weight"),
-            &[hyper, 1, 1, 1],
-            GgufType::F32,
-        )?;
-        add(
-            &mut map,
-            format!("{p}.hc_attn_write.weight"),
-            &[hyper, 1, 1, 1],
-            GgufType::F32,
+            &p,
+            &[
+                ("attn_norm.weight", [d, 1, 1, 1], GgufType::F32),
+                ("hc_attn_mix.weight", [h, h, 1, 1], GgufType::F16),
+                ("hc_attn_read.weight", [h, 1, 1, 1], GgufType::F32),
+                ("hc_attn_write.weight", [h, 1, 1, 1], GgufType::F32),
+            ],
         )?;
         match block.mixer {
             MixerKind::Gdp => {
                 let k = geometry.qk_heads * geometry.qk_head_dim * 3;
                 let v = geometry.v_heads * geometry.v_head_dim * 3;
                 let inner = geometry.v_heads * geometry.v_head_dim;
-                for (suffix, dims) in [
-                    ("attn_q.weight", vec![d, d, 1, 1]),
-                    ("attn_k.weight", vec![d, k, 1, 1]),
-                    ("attn_v.weight", vec![d, v, 1, 1]),
-                    ("attn_output.weight", vec![inner, d, 1, 1]),
-                    ("attn_gate.weight", vec![d, inner, 1, 1]),
-                    ("ssm_alpha.weight", vec![d, geometry.qk_heads, 1, 1]),
-                    (
-                        "ssm_beta.weight",
-                        vec![d, geometry.qk_heads * geometry.householders, 1, 1],
-                    ),
-                ] {
-                    add(&mut map, format!("{p}.{suffix}"), &dims, GgufType::Q80)?;
-                }
-                add(
+                let ssm_b = geometry.qk_heads * geometry.householders;
+                add_specs(
                     &mut map,
-                    format!("{p}.ssm_a.weight"),
-                    &[geometry.qk_heads, 1, 1, 1],
-                    GgufType::F32,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ssm_dt.bias"),
-                    &[geometry.dt_rank, 1, 1, 1],
-                    GgufType::F32,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ssm_norm.weight"),
-                    &[inner, 1, 1, 1],
-                    GgufType::F32,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ssm_conv1d.weight"),
-                    &[geometry.conv_kernel, d + k + v, 1, 1],
-                    GgufType::F32,
+                    &p,
+                    &[
+                        ("attn_q.weight", [d, d, 1, 1], GgufType::Q80),
+                        ("attn_k.weight", [d, k, 1, 1], GgufType::Q80),
+                        ("attn_v.weight", [d, v, 1, 1], GgufType::Q80),
+                        ("attn_output.weight", [inner, d, 1, 1], GgufType::Q80),
+                        ("attn_gate.weight", [d, inner, 1, 1], GgufType::Q80),
+                        (
+                            "ssm_alpha.weight",
+                            [d, geometry.qk_heads, 1, 1],
+                            GgufType::Q80,
+                        ),
+                        ("ssm_beta.weight", [d, ssm_b, 1, 1], GgufType::Q80),
+                        ("ssm_a.weight", [geometry.qk_heads, 1, 1, 1], GgufType::F32),
+                        ("ssm_dt.bias", [geometry.dt_rank, 1, 1, 1], GgufType::F32),
+                        ("ssm_norm.weight", [inner, 1, 1, 1], GgufType::F32),
+                        (
+                            "ssm_conv1d.weight",
+                            [geometry.conv_kernel, d + k + v, 1, 1],
+                            GgufType::F32,
+                        ),
+                    ],
                 )?;
             }
             MixerKind::SparseAttention => {
                 let q = geometry.heads * geometry.head_dim;
                 let kv = geometry.kv_heads * geometry.head_dim;
-                for (suffix, dims) in [
-                    ("attn_q.weight", vec![d, q, 1, 1]),
-                    ("attn_k.weight", vec![d, kv, 1, 1]),
-                    ("attn_v.weight", vec![d, kv, 1, 1]),
-                    ("attn_output.weight", vec![q, d, 1, 1]),
-                ] {
-                    add(&mut map, format!("{p}.{suffix}"), &dims, GgufType::Q80)?;
-                }
+                add_specs(
+                    &mut map,
+                    &p,
+                    &[
+                        ("attn_q.weight", [d, q, 1, 1], GgufType::Q80),
+                        ("attn_k.weight", [d, kv, 1, 1], GgufType::Q80),
+                        ("attn_v.weight", [d, kv, 1, 1], GgufType::Q80),
+                        ("attn_output.weight", [q, d, 1, 1], GgufType::Q80),
+                    ],
+                )?;
                 if block.has_own_indexer() {
-                    for (suffix, dims) in [
-                        (
-                            "indexer.attn_k.weight",
-                            vec![d, geometry.dsa_head_dim, 1, 1],
-                        ),
-                        (
-                            "indexer.attn_q_b.weight",
-                            vec![d, geometry.dsa_heads * geometry.dsa_head_dim, 1, 1],
-                        ),
-                        ("indexer.proj.weight", vec![d, geometry.dsa_heads, 1, 1]),
-                    ] {
-                        add(&mut map, format!("{p}.{suffix}"), &dims, GgufType::Q80)?;
-                    }
-                    for suffix in ["indexer.k_norm.weight", "indexer.k_norm.bias"] {
-                        add(
-                            &mut map,
-                            format!("{p}.{suffix}"),
-                            &[geometry.dsa_head_dim, 1, 1, 1],
-                            GgufType::F32,
-                        )?;
-                    }
-                    for suffix in ["indexer.q_norm.weight", "indexer.q_norm.bias"] {
-                        add(
-                            &mut map,
-                            format!("{p}.{suffix}"),
-                            &[d, 1, 1, 1],
-                            GgufType::F32,
-                        )?;
-                    }
+                    let (dh, dd) = (geometry.dsa_heads, geometry.dsa_head_dim);
+                    add_specs(
+                        &mut map,
+                        &p,
+                        &[
+                            ("indexer.attn_k.weight", [d, dd, 1, 1], GgufType::Q80),
+                            ("indexer.attn_q_b.weight", [d, dh * dd, 1, 1], GgufType::Q80),
+                            ("indexer.proj.weight", [d, dh, 1, 1], GgufType::Q80),
+                            ("indexer.k_norm.weight", [dd, 1, 1, 1], GgufType::F32),
+                            ("indexer.k_norm.bias", [dd, 1, 1, 1], GgufType::F32),
+                            ("indexer.q_norm.weight", [d, 1, 1, 1], GgufType::F32),
+                            ("indexer.q_norm.bias", [d, 1, 1, 1], GgufType::F32),
+                        ],
+                    )?;
                 }
             }
         }
         match block.ffn {
             FfnKind::None => {}
             FfnKind::Dense => {
-                add(
+                add_specs(
                     &mut map,
-                    format!("{p}.ffn_norm.weight"),
-                    &[d, 1, 1, 1],
-                    GgufType::F32,
+                    &p,
+                    &[
+                        ("ffn_norm.weight", [d, 1, 1, 1], GgufType::F32),
+                        ("ffn_down.weight", [dense_ff, d, 1, 1], GgufType::Q80),
+                        ("ffn_up.weight", [d, dense_ff, 1, 1], GgufType::Q80),
+                    ],
                 )?;
-                add(
-                    &mut map,
-                    format!("{p}.ffn_down.weight"),
-                    &[geometry.dense_ff, d, 1, 1],
-                    GgufType::Q80,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ffn_up.weight"),
-                    &[d, geometry.dense_ff, 1, 1],
-                    GgufType::Q80,
-                )?;
-                add_ffn_connection(&mut map, &p, hyper)?;
+                add_ffn_connection(&mut map, &p, h)?;
             }
             FfnKind::Moe => {
-                add(
+                add_specs(
                     &mut map,
-                    format!("{p}.ffn_norm.weight"),
-                    &[d, 1, 1, 1],
-                    GgufType::F32,
+                    &p,
+                    &[
+                        ("ffn_norm.weight", [d, 1, 1, 1], GgufType::F32),
+                        ("exp_probs_b.bias", [experts, 1, 1, 1], GgufType::F32),
+                        (
+                            "ffn_down_exps.weight",
+                            [expert_ff, latent, experts, 1],
+                            GgufType::Mxfp4,
+                        ),
+                        (
+                            "ffn_up_exps.weight",
+                            [latent, expert_ff, experts, 1],
+                            GgufType::Mxfp4,
+                        ),
+                        ("ffn_down_shexp.weight", [expert_ff, d, 1, 1], GgufType::Q80),
+                        ("ffn_up_shexp.weight", [d, expert_ff, 1, 1], GgufType::Q80),
+                        ("ffn_gate_inp.weight", [d, experts, 1, 1], GgufType::F32),
+                        ("ffn_latent_down.weight", [d, latent, 1, 1], GgufType::Q80),
+                        ("ffn_latent_up.weight", [latent, d, 1, 1], GgufType::Q80),
+                        ("ffn_pre_exp_norm.weight", [d, 1, 1, 1], GgufType::F32),
+                        ("ffn_routed_norm.weight", [latent, 1, 1, 1], GgufType::F32),
+                        ("hc_moe_read.weight", [h, 1, 1, 1], GgufType::F32),
+                    ],
                 )?;
-                add(
-                    &mut map,
-                    format!("{p}.exp_probs_b.bias"),
-                    &[geometry.experts, 1, 1, 1],
-                    GgufType::F32,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ffn_down_exps.weight"),
-                    &[geometry.expert_ff, geometry.latent, geometry.experts, 1],
-                    GgufType::Mxfp4,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ffn_up_exps.weight"),
-                    &[geometry.latent, geometry.expert_ff, geometry.experts, 1],
-                    GgufType::Mxfp4,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ffn_down_shexp.weight"),
-                    &[geometry.expert_ff, d, 1, 1],
-                    GgufType::Q80,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ffn_up_shexp.weight"),
-                    &[d, geometry.expert_ff, 1, 1],
-                    GgufType::Q80,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ffn_gate_inp.weight"),
-                    &[d, geometry.experts, 1, 1],
-                    GgufType::F32,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ffn_latent_down.weight"),
-                    &[d, geometry.latent, 1, 1],
-                    GgufType::Q80,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ffn_latent_up.weight"),
-                    &[geometry.latent, d, 1, 1],
-                    GgufType::Q80,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ffn_pre_exp_norm.weight"),
-                    &[d, 1, 1, 1],
-                    GgufType::F32,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.ffn_routed_norm.weight"),
-                    &[geometry.latent, 1, 1, 1],
-                    GgufType::F32,
-                )?;
-                add(
-                    &mut map,
-                    format!("{p}.hc_moe_read.weight"),
-                    &[hyper, 1, 1, 1],
-                    GgufType::F32,
-                )?;
-                add_ffn_connection(&mut map, &p, hyper)?;
+                add_ffn_connection(&mut map, &p, h)?;
             }
         }
     }
@@ -516,23 +430,14 @@ fn add_ffn_connection(
     prefix: &str,
     hyper: u64,
 ) -> Result<(), EngError> {
-    add(
+    add_specs(
         map,
-        format!("{prefix}.hc_ffn_mix.weight"),
-        &[hyper, hyper, 1, 1],
-        GgufType::F16,
-    )?;
-    add(
-        map,
-        format!("{prefix}.hc_ffn_read.weight"),
-        &[hyper, 1, 1, 1],
-        GgufType::F32,
-    )?;
-    add(
-        map,
-        format!("{prefix}.hc_ffn_write.weight"),
-        &[hyper, 1, 1, 1],
-        GgufType::F32,
+        prefix,
+        &[
+            ("hc_ffn_mix.weight", [hyper, hyper, 1, 1], GgufType::F16),
+            ("hc_ffn_read.weight", [hyper, 1, 1, 1], GgufType::F32),
+            ("hc_ffn_write.weight", [hyper, 1, 1, 1], GgufType::F32),
+        ],
     )
 }
 
