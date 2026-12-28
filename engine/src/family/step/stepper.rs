@@ -1763,6 +1763,25 @@ pub(crate) trait DeviceStep {
     /// Feeds `tokens` starting at `pos` without running the output head.
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError>;
 
+    /// Whether [`Self::feed_embed_rows`] accepts precomputed embedding rows directly.
+    fn supports_embed_rows(&self) -> bool {
+        false
+    }
+
+    /// Feeds precomputed `[n_rows, row_width]` embedding rows starting at `pos` without running
+    /// the output head. Default refuses with `BadRequest`.
+    fn feed_embed_rows(
+        &mut self,
+        _rows: &[f32],
+        _row_width: usize,
+        _pos: usize,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: precomputed embedding row feeds are not supported",
+            Self::OPERATION
+        )))
+    }
+
     /// Native prompt prefill chunk width in tokens (`Some(piece.max(1))` when reported by a
     /// fixed device stepper, or `None` when unchunked or host-planned).
     fn prefill_rows(&self) -> Option<usize> {
@@ -2425,6 +2444,35 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         let fed = self.device.feed_rows(tokens, self.pos);
         self.checked(fed)?;
         self.pos += tokens.len();
+        Ok(())
+    }
+
+    fn supports_embed_rows(&self) -> bool {
+        self.device.supports_embed_rows()
+    }
+
+    fn feed_embed_rows(&mut self, rows: &[f32], row_width: usize) -> Result<(), EngError> {
+        if !self.device.supports_embed_rows() {
+            return Err(EngError::BadRequest(format!(
+                "{}: precomputed embedding row feeds are not supported",
+                D::OPERATION
+            )));
+        }
+        if row_width == 0 || !rows.len().is_multiple_of(row_width) {
+            return Err(EngError::BadRequest(format!(
+                "{}: embed_rows length {} is not a multiple of positive row_width {row_width}",
+                D::OPERATION,
+                rows.len()
+            )));
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let n_rows = rows.len() / row_width;
+        self.begin();
+        let fed = self.device.feed_embed_rows(rows, row_width, self.pos);
+        self.checked(fed)?;
+        self.pos += n_rows;
         Ok(())
     }
 
@@ -4326,6 +4374,107 @@ mod tests {
         assert!(fail.next_token(0, &mut s, 3).is_err());
         assert!(fail.failed);
         assert_eq!(fail.fed(), 0);
+    }
+
+    #[test]
+    fn device_stepper_embed_rows_delegates_and_guards_invalid_inputs_without_poisoning() {
+        struct EmbedDevice {
+            supports: bool,
+            fail_feed: bool,
+            calls: Vec<(usize, usize, Vec<f32>)>,
+        }
+        impl DeviceStep for EmbedDevice {
+            const OPERATION: &'static str = "embed_fake";
+            fn feed_rows(&mut self, _tokens: &[u32], _pos: usize) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn supports_embed_rows(&self) -> bool {
+                self.supports
+            }
+            fn feed_embed_rows(
+                &mut self,
+                rows: &[f32],
+                row_width: usize,
+                pos: usize,
+            ) -> Result<(), EngError> {
+                if !self.supports || self.fail_feed {
+                    return Err(EngError::BadRequest("unsupported_or_boom".into()));
+                }
+                self.calls.push((pos, row_width, rows.to_vec()));
+                Ok(())
+            }
+            fn takes_tokens(&self) -> bool {
+                false
+            }
+            fn decode_token(
+                &mut self,
+                _token: u32,
+                _pos: usize,
+                _vocab: usize,
+            ) -> Result<u32, EngError> {
+                unreachable!("takes_tokens is false")
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn kept_bytes(&self) -> u64 {
+                0
+            }
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                Ok(Kept {
+                    rows,
+                    parts: Vec::new(),
+                })
+            }
+            fn put_back(&mut self, _kept: &Kept) -> Result<(), EngError> {
+                Ok(())
+            }
+        }
+
+        let mut unsupported = DeviceStepper::over(EmbedDevice {
+            supports: false,
+            fail_feed: false,
+            calls: Vec::new(),
+        })
+        .unwrap();
+        assert!(!unsupported.supports_embed_rows());
+        assert!(unsupported.feed_embed_rows(&[1.0], 2).is_err());
+        assert!(unsupported.feed_embed_rows(&[1.0, 2.0], 0).is_err());
+        assert!(unsupported.feed_embed_rows(&[1.0, 2.0], 2).is_err());
+        assert_eq!(unsupported.fed(), 0);
+        assert_eq!(unsupported.kept_generation(), 0);
+        assert!(!unsupported.failed);
+
+        let mut failing = DeviceStepper::over(EmbedDevice {
+            supports: true,
+            fail_feed: true,
+            calls: Vec::new(),
+        })
+        .unwrap();
+        assert!(failing.feed_embed_rows(&[1.0, 2.0], 2).is_err());
+        assert!(failing.failed);
+        assert_eq!(failing.fed(), 0);
+
+        let mut ok_step = DeviceStepper::over(EmbedDevice {
+            supports: true,
+            fail_feed: false,
+            calls: Vec::new(),
+        })
+        .unwrap();
+        assert!(ok_step.supports_embed_rows());
+        assert!(ok_step.feed_embed_rows(&[1.0], 2).is_err());
+        assert_eq!(ok_step.kept_generation(), 0);
+        assert!(!ok_step.failed);
+        ok_step.feed_embed_rows(&[], 2).unwrap();
+        assert_eq!(ok_step.fed(), 0);
+        ok_step.feed_embed_rows(&[1.0, 2.0, 3.0, 4.0], 2).unwrap();
+        assert_eq!(ok_step.fed(), 2);
+        assert_eq!(ok_step.kept_generation(), 1);
+        assert!(!ok_step.failed);
+        assert_eq!(ok_step.device.calls, vec![(0, 2, vec![1.0, 2.0, 3.0, 4.0])]);
     }
 }
 

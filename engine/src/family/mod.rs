@@ -244,7 +244,7 @@ pub(crate) mod token_forcing;
     not(test),
     allow(
         dead_code,
-        reason = "staged: #174 Slice 3A GGUF ViT weight loader; Slice 3B wires into MmprojEncoder"
+        reason = "staged: #174 Slice 3A/3B GGUF ViT loader wired into MmprojEncoder; Slice 3C wires into serving"
     )
 )]
 pub(crate) mod vit_gguf;

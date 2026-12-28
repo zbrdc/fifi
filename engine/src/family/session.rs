@@ -51,6 +51,18 @@ pub(crate) trait TokenStepper {
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<()> {
         tokens.iter().try_for_each(|&token| self.feed(token))
     }
+    /// Whether [`Self::feed_embed_rows`] accepts precomputed embedding rows directly.
+    fn supports_embed_rows(&self) -> bool {
+        false
+    }
+    /// Feeds precomputed `[n_rows, row_width]` embedding rows in feed order without running the
+    /// output head. Default refuses with `BadRequest`.
+    fn feed_embed_rows(&mut self, _rows: &[f32], _row_width: usize) -> Result<()> {
+        Err(EngError::BadRequest(format!(
+            "{}: precomputed embedding row feeds are not supported",
+            Self::OPERATION
+        )))
+    }
     /// Feeds `token`, runs the head, and returns the full logits row of the next token.
     fn logits(&mut self, token: u32) -> Result<Vec<f32>>;
     /// Whether [`Self::compact_row`] can report a device reduction without reading the row back.

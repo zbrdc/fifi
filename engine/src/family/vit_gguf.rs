@@ -1674,5 +1674,51 @@ mod tests {
         assert_eq!(s_enc.grid(), (1, 2, 2));
         assert_eq!(s_enc.n_rows(), 4);
         assert_eq!(s_enc.row_width(), 4);
+
+        struct CaptureStepper {
+            tokens: Vec<u32>,
+            embeds: Vec<(usize, Vec<f32>)>,
+        }
+        impl crate::family::session::TokenStepper for CaptureStepper {
+            const OPERATION: &'static str = "vit_gguf capture stepper";
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                self.feed_rows(&[token])
+            }
+            fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+                self.tokens.extend_from_slice(tokens);
+                Ok(())
+            }
+            fn supports_embed_rows(&self) -> bool {
+                true
+            }
+            fn feed_embed_rows(&mut self, rows: &[f32], row_width: usize) -> Result<(), EngError> {
+                self.embeds.push((row_width, rows.to_vec()));
+                Ok(())
+            }
+            fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
+                Err(EngError::BadRequest("unused".to_owned()))
+            }
+        }
+        let mut capture = CaptureStepper {
+            tokens: Vec::new(),
+            embeds: Vec::new(),
+        };
+        let summary = crate::family::mmproj::feed_prompt_spans(
+            &mut capture,
+            &[
+                PromptSpan::Tokens(&[7, 8]),
+                PromptSpan::from_encoded(&enc_a1),
+                PromptSpan::Tokens(&[9]),
+            ],
+            Some(spec.header_sha256),
+        )
+        .expect("end-to-end splice");
+        assert_eq!(capture.tokens, vec![7, 8, 9]);
+        assert_eq!(capture.embeds, vec![(16, enc_a1.rows().to_vec())]);
+        assert_eq!(summary.total_rows, 4);
+        assert_eq!(summary.token_rows, 3);
+        assert_eq!(summary.embed_rows, 1);
+        assert!(!summary.allow_token_only_prefix_reuse);
+        assert!(summary.prefix_cache_key.is_some());
     }
 }

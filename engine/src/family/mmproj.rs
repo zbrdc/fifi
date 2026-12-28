@@ -13,12 +13,14 @@ use crate::family::mem::resource_ledger::{
     CommittedAllocation, LedgerReservation, PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
     ResourceOwnerId, ResourceOwnerKind,
 };
+use crate::family::session::TokenStepper;
 use crate::weights::{GgufHeader, MetaValue};
 
 const CLIP_ARCH: &str = "clip";
 const VISION_PREFIX: &str = "clip.vision";
 const VISION_ATTN_PREFIX: &str = "clip.vision.attention";
 const PROMPT_SPAN_DOMAIN_TAG: &[u8] = b"fifi.mmproj.prompt_span.v1\0";
+const PROMPT_SPAN_MMPROJ_DOMAIN_TAG: &[u8] = b"fifi.mmproj.prompt_span_with_mmproj.v1\0";
 
 /// Projector family declared by `clip.projector_type` in a GGUF `mmproj` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -486,6 +488,150 @@ pub(crate) fn prompt_span_cache_key_digest(spans: &[PromptSpan<'_>]) -> Result<[
     Ok(hasher.finalize())
 }
 
+/// Summary returned by [`feed_prompt_spans`] after splicing token and media spans into a stepper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PromptSpanFeedSummary {
+    pub(crate) total_rows: usize,
+    pub(crate) token_rows: usize,
+    pub(crate) embed_rows: usize,
+    pub(crate) has_embeds: bool,
+    pub(crate) prefix_cache_key: Option<[u8; 32]>,
+    pub(crate) allow_token_only_prefix_reuse: bool,
+}
+
+/// Computes a domain-separated cache key digest binding mixed prompt spans to an optional projector
+/// header SHA-256 so distinct projectors never collide on identical media bytes.
+pub(crate) fn prompt_span_cache_key_with_mmproj(
+    spans: &[PromptSpan<'_>],
+    mmproj_header_sha256: Option<[u8; 32]>,
+) -> Result<[u8; 32], EngError> {
+    if mmproj_header_sha256 == Some([0u8; 32]) {
+        return Err(EngError::BadRequest(
+            "mmproj: projector header digest must be non-zero when supplied".to_owned(),
+        ));
+    }
+    let span_digest = prompt_span_cache_key_digest(spans)?;
+    let mut hasher = FastSha256::new();
+    hasher.update(PROMPT_SPAN_MMPROJ_DOMAIN_TAG);
+    match mmproj_header_sha256 {
+        Some(sha) => {
+            hasher.update(&[1u8]);
+            hasher.update(&sha);
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+    hasher.update(&span_digest);
+    Ok(hasher.finalize())
+}
+
+fn validate_embed_span(
+    rows: &[f32],
+    n_rows: usize,
+    row_width: usize,
+    content_digest: [u8; 32],
+) -> Result<(), EngError> {
+    let expected = n_rows
+        .checked_mul(row_width)
+        .ok_or_else(|| EngError::BadRequest("mmproj: prompt span embed size overflow".into()))?;
+    if n_rows == 0 || row_width == 0 || rows.len() != expected {
+        return Err(EngError::BadRequest(format!(
+            "mmproj: prompt span embed length {} does not match {n_rows}x{row_width}",
+            rows.len()
+        )));
+    }
+    if content_digest == [0u8; 32] {
+        return Err(EngError::BadRequest(
+            "mmproj: prompt span embed requires a non-zero content digest".to_owned(),
+        ));
+    }
+    if let Some((idx, &val)) = rows.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(EngError::BadRequest(format!(
+            "mmproj: prompt span embed contains non-finite value {val} at element {idx}"
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies all spans, digests, finite elements, and stepper support first.
+///
+/// Rejected inputs leave `stepper` unchanged. With `allow_token_only_prefix_reuse == false`,
+/// callers disable token-ID-only prefix reuse and key reuse on `prefix_cache_key`.
+pub(crate) fn feed_prompt_spans(
+    stepper: &mut impl TokenStepper,
+    spans: &[PromptSpan<'_>],
+    mmproj_header_sha256: Option<[u8; 32]>,
+) -> Result<PromptSpanFeedSummary, EngError> {
+    let mut token_rows = 0usize;
+    let mut embed_rows = 0usize;
+    let mut has_embeds = false;
+    for span in spans {
+        match *span {
+            PromptSpan::Tokens(tokens) => {
+                token_rows = token_rows.checked_add(tokens.len()).ok_or_else(|| {
+                    EngError::BadRequest("mmproj: prompt span token count overflow".into())
+                })?;
+            }
+            PromptSpan::Embeds {
+                rows,
+                n_rows,
+                row_width,
+                content_digest,
+            } => {
+                validate_embed_span(rows, n_rows, row_width, content_digest)?;
+                has_embeds = true;
+                embed_rows = embed_rows.checked_add(n_rows).ok_or_else(|| {
+                    EngError::BadRequest("mmproj: prompt span embed count overflow".into())
+                })?;
+            }
+        }
+    }
+    let total_rows = token_rows
+        .checked_add(embed_rows)
+        .ok_or_else(|| EngError::BadRequest("mmproj: prompt span total row overflow".into()))?;
+    let prefix_cache_key = if has_embeds {
+        if !stepper.supports_embed_rows() {
+            return Err(EngError::BadRequest(format!(
+                "{}: stepper does not support precomputed embedding rows",
+                stepper_operation_label(stepper)
+            )));
+        }
+        Some(prompt_span_cache_key_with_mmproj(
+            spans,
+            mmproj_header_sha256,
+        )?)
+    } else {
+        None
+    };
+    for span in spans {
+        match *span {
+            PromptSpan::Tokens(tokens) => {
+                if !tokens.is_empty() {
+                    stepper.feed_rows(tokens)?;
+                }
+            }
+            PromptSpan::Embeds {
+                rows, row_width, ..
+            } => {
+                stepper.feed_embed_rows(rows, row_width)?;
+            }
+        }
+    }
+    Ok(PromptSpanFeedSummary {
+        total_rows,
+        token_rows,
+        embed_rows,
+        has_embeds,
+        prefix_cache_key,
+        allow_token_only_prefix_reuse: !has_embeds,
+    })
+}
+
+fn stepper_operation_label<S: TokenStepper>(_: &S) -> &'static str {
+    S::OPERATION
+}
+
 /// Active RAII reservations for one multimodal projector under [`ResourceLedger`].
 pub(crate) struct MmprojReservation {
     weights: Option<LedgerReservation>,
@@ -889,5 +1035,220 @@ mod tests {
         let msg = err.describe();
         assert!(msg.contains("qwen2.5vl_merger"), "msg={msg}");
         assert!(msg.contains("video"), "msg={msg}");
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum RecordedFeed {
+        Tokens(Vec<u32>),
+        Embeds { row_width: usize, rows: Vec<f32> },
+    }
+
+    struct MockStepper {
+        supports_embeds: bool,
+        events: Vec<RecordedFeed>,
+    }
+
+    impl TokenStepper for MockStepper {
+        const OPERATION: &'static str = "mock mmproj stepper";
+
+        fn feed(&mut self, token: u32) -> Result<(), EngError> {
+            self.feed_rows(&[token])
+        }
+
+        fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+            self.events.push(RecordedFeed::Tokens(tokens.to_vec()));
+            Ok(())
+        }
+
+        fn supports_embed_rows(&self) -> bool {
+            self.supports_embeds
+        }
+
+        fn feed_embed_rows(&mut self, rows: &[f32], row_width: usize) -> Result<(), EngError> {
+            if !self.supports_embeds {
+                return Err(EngError::BadRequest(format!(
+                    "{}: precomputed embedding row feeds are not supported",
+                    Self::OPERATION
+                )));
+            }
+            self.events.push(RecordedFeed::Embeds {
+                row_width,
+                rows: rows.to_vec(),
+            });
+            Ok(())
+        }
+
+        fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
+            Err(EngError::BadRequest("unused".to_owned()))
+        }
+    }
+
+    struct DefaultTraitStepper;
+
+    impl TokenStepper for DefaultTraitStepper {
+        const OPERATION: &'static str = "default trait stepper";
+
+        fn feed(&mut self, _token: u32) -> Result<(), EngError> {
+            Ok(())
+        }
+
+        fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
+            Err(EngError::BadRequest("unused".to_owned()))
+        }
+    }
+
+    #[test]
+    fn default_token_stepper_refuses_embed_rows_and_text_only_spans_succeed() {
+        let mut stepper = DefaultTraitStepper;
+        assert!(!stepper.supports_embed_rows());
+        let err = stepper
+            .feed_embed_rows(&[1.0, 2.0], 2)
+            .expect_err("default refuses embeds");
+        assert!(matches!(err, EngError::BadRequest(_)));
+
+        let summary = feed_prompt_spans(
+            &mut stepper,
+            &[PromptSpan::Tokens(&[3, 4]), PromptSpan::Tokens(&[])],
+            None,
+        )
+        .expect("text only succeeds");
+        assert_eq!(
+            summary,
+            PromptSpanFeedSummary {
+                total_rows: 2,
+                token_rows: 2,
+                embed_rows: 0,
+                has_embeds: false,
+                prefix_cache_key: None,
+                allow_token_only_prefix_reuse: true,
+            }
+        );
+    }
+
+    #[test]
+    fn feed_prompt_spans_splices_in_order_and_binds_mmproj_digest() {
+        let rows_a = [1.0f32, 2.0, 3.0, 4.0];
+        let digest_a = [0x11u8; 32];
+        let digest_b = [0x22u8; 32];
+        let proj_a = [0xAAu8; 32];
+        let proj_b = [0xBBu8; 32];
+        let mut stepper = MockStepper {
+            supports_embeds: true,
+            events: Vec::new(),
+        };
+        let spans_a = [
+            PromptSpan::Tokens(&[10, 11]),
+            PromptSpan::Embeds {
+                rows: &rows_a,
+                n_rows: 2,
+                row_width: 2,
+                content_digest: digest_a,
+            },
+            PromptSpan::Tokens(&[12]),
+        ];
+        let sum_a = feed_prompt_spans(&mut stepper, &spans_a, Some(proj_a)).expect("splice ok");
+        assert_eq!(
+            stepper.events,
+            vec![
+                RecordedFeed::Tokens(vec![10, 11]),
+                RecordedFeed::Embeds {
+                    row_width: 2,
+                    rows: rows_a.to_vec(),
+                },
+                RecordedFeed::Tokens(vec![12]),
+            ]
+        );
+        assert_eq!(sum_a.total_rows, 5);
+        assert_eq!(sum_a.token_rows, 3);
+        assert_eq!(sum_a.embed_rows, 2);
+        assert!(sum_a.has_embeds);
+        assert!(!sum_a.allow_token_only_prefix_reuse);
+        let key_proj_a = sum_a.prefix_cache_key.expect("cache key");
+
+        let key_proj_b = prompt_span_cache_key_with_mmproj(&spans_a, Some(proj_b)).expect("proj b");
+        let spans_b = [
+            PromptSpan::Tokens(&[10, 11]),
+            PromptSpan::Embeds {
+                rows: &rows_a,
+                n_rows: 2,
+                row_width: 2,
+                content_digest: digest_b,
+            },
+            PromptSpan::Tokens(&[12]),
+        ];
+        let key_img_b = prompt_span_cache_key_with_mmproj(&spans_b, Some(proj_a)).expect("img b");
+        assert_ne!(key_proj_a, key_proj_b);
+        assert_ne!(key_proj_a, key_img_b);
+    }
+
+    #[test]
+    fn feed_prompt_spans_prevalidates_before_feeding_any_span() {
+        let valid_rows = [1.0f32, 2.0];
+        let mut unsupported = MockStepper {
+            supports_embeds: false,
+            events: Vec::new(),
+        };
+        let err = feed_prompt_spans(
+            &mut unsupported,
+            &[
+                PromptSpan::Tokens(&[1, 2]),
+                PromptSpan::Embeds {
+                    rows: &valid_rows,
+                    n_rows: 1,
+                    row_width: 2,
+                    content_digest: [0x33u8; 32],
+                },
+            ],
+            None,
+        )
+        .expect_err("unsupported must fail");
+        assert!(matches!(err, EngError::BadRequest(_)));
+        assert!(unsupported.events.is_empty());
+
+        let mut supported = MockStepper {
+            supports_embeds: true,
+            events: Vec::new(),
+        };
+        for bad in [
+            PromptSpan::Embeds {
+                rows: &valid_rows,
+                n_rows: 1,
+                row_width: 2,
+                content_digest: [0u8; 32],
+            },
+            PromptSpan::Embeds {
+                rows: &[1.0, f32::NAN],
+                n_rows: 1,
+                row_width: 2,
+                content_digest: [0x44u8; 32],
+            },
+            PromptSpan::Embeds {
+                rows: &[1.0],
+                n_rows: 1,
+                row_width: 2,
+                content_digest: [0x44u8; 32],
+            },
+        ] {
+            let err = feed_prompt_spans(&mut supported, &[PromptSpan::Tokens(&[9]), bad], None)
+                .expect_err("bad embed must fail");
+            assert!(matches!(err, EngError::BadRequest(_)));
+            assert!(supported.events.is_empty());
+        }
+        let zero_proj_err = feed_prompt_spans(
+            &mut supported,
+            &[
+                PromptSpan::Tokens(&[9]),
+                PromptSpan::Embeds {
+                    rows: &valid_rows,
+                    n_rows: 1,
+                    row_width: 2,
+                    content_digest: [0x55u8; 32],
+                },
+            ],
+            Some([0u8; 32]),
+        )
+        .expect_err("zero projector digest must fail");
+        assert!(matches!(zero_proj_err, EngError::BadRequest(_)));
+        assert!(supported.events.is_empty());
     }
 }

@@ -237,6 +237,70 @@ impl<S: RowsStep, E: Embedding> DeviceStep for RowsDeviceStep<S, E> {
         Ok(())
     }
 
+    fn supports_embed_rows(&self) -> bool {
+        true
+    }
+
+    fn feed_embed_rows(
+        &mut self,
+        rows: &[f32],
+        row_width: usize,
+        pos: usize,
+    ) -> Result<(), EngError> {
+        let hidden = self.step.hidden();
+        if row_width != hidden {
+            return Err(EngError::BadRequest(format!(
+                "{}: embed row width {row_width} does not match hidden {hidden}",
+                self.step.family()
+            )));
+        }
+        if !rows.len().is_multiple_of(row_width) {
+            return Err(EngError::BadRequest(format!(
+                "{}: embed_rows length {} is not a multiple of hidden {hidden}",
+                self.step.family(),
+                rows.len()
+            )));
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let total = rows.len() / row_width;
+        let end = pos.checked_add(total).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "{}: position overflow in feed_embed_rows",
+                self.step.family()
+            ))
+        })?;
+        let state_rows = self.step.state().rows();
+        if end > state_rows {
+            return Err(EngError::BadRequest(format!(
+                "{}: feed range {pos}..{end} exceeds state rows {state_rows}",
+                self.step.family()
+            )));
+        }
+        let chunk_elems = self
+            .step
+            .chunk_rows()
+            .max(1)
+            .checked_mul(hidden)
+            .ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "{}: chunk size overflow in feed_embed_rows",
+                    self.step.family()
+                ))
+            })?;
+        // Invalidate any prior chunk row count before feeding raw embedding rows.
+        self.rows.set(0);
+        let mut cur_pos = pos;
+        for chunk in rows.chunks(chunk_elems) {
+            let n = chunk.len() / hidden;
+            self.step.run(chunk, cur_pos)?;
+            self.step.check_status()?;
+            cur_pos += n;
+        }
+        Ok(())
+    }
+
     fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
         self.run_chunk(&[token], pos)?;
         self.check_status()?;
