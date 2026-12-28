@@ -112,17 +112,24 @@ mod tests {
 
     #[test]
     fn a_first_row_mismatch_is_a_plain_step() {
-        let (draw, _) = script(&[1, 2]);
+        let (draw, served) = script(&[1, 2]);
         let run = accept_run(&[9], 100, draw, never).expect("run");
         assert_eq!(run.tokens, [1]);
         assert_eq!(run.drafts_accepted(), 0);
+        assert_eq!(run.rows_kept(), 1);
+        assert!(!run.stopped);
+        assert_eq!(served.get(), 1);
     }
 
     #[test]
     fn a_window_without_drafts_is_a_plain_step() {
-        let (draw, _) = script(&[4]);
+        let (draw, served) = script(&[4]);
         let run = accept_run(&[], 100, draw, never).expect("run");
         assert_eq!(run.tokens, [4]);
+        assert_eq!(run.drafts_accepted(), 0);
+        assert_eq!(run.rows_kept(), 1);
+        assert!(!run.stopped);
+        assert_eq!(served.get(), 1);
     }
 
     #[test]
@@ -130,8 +137,28 @@ mod tests {
         let (draw, served) = script(&[5, 2, 7]);
         let run = accept_run(&[5, 2], 100, draw, |t| t == 2).expect("run");
         assert_eq!(run.tokens, [5, 2]);
+        assert_eq!(run.drafts_accepted(), 1);
+        assert_eq!(run.rows_kept(), 2);
         assert!(run.stopped);
         assert_eq!(served.get(), 2);
+
+        // Stop on row 0 matching the first draft.
+        let (draw0, served0) = script(&[5, 6]);
+        let run0 = accept_run(&[5], 100, draw0, |t| t == 5).expect("run");
+        assert_eq!(run0.tokens, [5]);
+        assert_eq!(run0.drafts_accepted(), 0);
+        assert_eq!(run0.rows_kept(), 1);
+        assert!(run0.stopped);
+        assert_eq!(served0.get(), 1);
+
+        // Stop on a mismatched draw still marks stopped and halts lazily.
+        let (draw_mis, served_mis) = script(&[5, 2, 7]);
+        let run_mis = accept_run(&[5, 9], 100, draw_mis, |t| t == 2).expect("run");
+        assert_eq!(run_mis.tokens, [5, 2]);
+        assert_eq!(run_mis.drafts_accepted(), 1);
+        assert_eq!(run_mis.rows_kept(), 2);
+        assert!(run_mis.stopped);
+        assert_eq!(served_mis.get(), 2);
     }
 
     #[test]
@@ -139,8 +166,28 @@ mod tests {
         let (draw, served) = script(&[5, 6, 7, 8]);
         let run = accept_run(&[5, 6, 7], 2, draw, never).expect("run");
         assert_eq!(run.tokens, [5, 6]);
+        assert_eq!(run.drafts_accepted(), 1);
+        assert_eq!(run.rows_kept(), 2);
         assert!(!run.stopped);
         assert_eq!(served.get(), 2);
+
+        // Zero limit draws nothing and preserves saturating drafts_accepted().
+        let (draw0, served0) = script(&[5]);
+        let run0 = accept_run(&[5], 0, draw0, never).expect("run");
+        assert!(run0.tokens.is_empty());
+        assert_eq!(run0.drafts_accepted(), 0);
+        assert_eq!(run0.rows_kept(), 0);
+        assert!(!run0.stopped);
+        assert_eq!(served0.get(), 0);
+
+        // Stop token on the final allowed slot still sets stopped = true.
+        let (draw_stop, served_stop) = script(&[5, 6, 7]);
+        let run_stop = accept_run(&[5, 6], 2, draw_stop, |t| t == 6).expect("run");
+        assert_eq!(run_stop.tokens, [5, 6]);
+        assert_eq!(run_stop.drafts_accepted(), 1);
+        assert_eq!(run_stop.rows_kept(), 2);
+        assert!(run_stop.stopped);
+        assert_eq!(served_stop.get(), 2);
     }
 
     #[test]
@@ -196,5 +243,69 @@ mod tests {
             reference.push(token);
         }
         assert_eq!(committed, reference);
+
+        // Property sweep over drafts, draws, output limits (including 0), and stop masks.
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngSeed, TestRunner};
+        let name = "speculate_accept_run";
+        let seed = crate::property::report::seed_for(name);
+        let cases = crate::property::report::bounded_cases();
+        let started = std::time::Instant::now();
+        let mut runner = TestRunner::new(Config {
+            cases,
+            failure_persistence: None,
+            rng_seed: RngSeed::Fixed(seed),
+            ..Config::default()
+        });
+        let strategy = (0usize..=8).prop_flat_map(|draft_len| {
+            (
+                proptest::collection::vec(0u32..8, draft_len),
+                proptest::collection::vec(0u32..8, draft_len + 1),
+                0usize..=(draft_len + 2),
+                any::<u8>(),
+            )
+        });
+        let rows_drawn = Cell::new(0u64);
+        runner
+            .run(&strategy, |(drafts, draws, limit, stop_mask)| {
+                let stops = |t: u32| (stop_mask & (1u8 << t)) != 0;
+                let (draw, served) = script(&draws);
+                let run = accept_run(&drafts, limit, draw, stops).expect("run");
+
+                let mut exp_tokens = Vec::new();
+                let mut exp_stopped = false;
+                for (row, &tok) in draws.iter().enumerate() {
+                    if exp_tokens.len() == limit {
+                        break;
+                    }
+                    exp_tokens.push(tok);
+                    if stops(tok) {
+                        exp_stopped = true;
+                        break;
+                    }
+                    if drafts.get(row) != Some(&tok) {
+                        break;
+                    }
+                }
+
+                prop_assert_eq!(&run.tokens, &exp_tokens);
+                prop_assert_eq!(run.stopped, exp_stopped);
+                prop_assert_eq!(run.stopped, run.tokens.last().is_some_and(|&t| stops(t)));
+                prop_assert_eq!(served.get(), run.tokens.len());
+                prop_assert!(run.tokens.len() <= limit);
+                prop_assert_eq!(run.drafts_accepted(), run.tokens.len().saturating_sub(1));
+                prop_assert_eq!(run.rows_kept(), run.tokens.len());
+                rows_drawn.set(rows_drawn.get() + served.get() as u64);
+                Ok(())
+            })
+            .expect("accept_run property failed");
+        crate::property::report::PropertyRun::new(
+            name,
+            seed,
+            cases,
+            started.elapsed(),
+            vec![("rows_drawn", rows_drawn.get())],
+        )
+        .finish();
     }
 }
