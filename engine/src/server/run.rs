@@ -1881,7 +1881,7 @@ fn start_nemochonk(
         .map(crate::family::kv_disk::KvCacheOptions::checked)
         .transpose()
         .map_err(EngError::BadRequest)?;
-    let (started, cuda, kv_disk_armed) = nemochonk::serve::start_engine(
+    let (started, backend, kv_disk_armed) = nemochonk::serve::start_engine(
         &config.model_dir,
         &config.tokenizer_dir,
         config.context_limit,
@@ -1889,7 +1889,6 @@ fn start_nemochonk(
         kv_cache,
         ready_note,
     )?;
-    let backend = if cuda { "cuda" } else { "cpu" };
     let effective = shared_served_effective(
         backend,
         crate::capability::effective::Origin::Default,

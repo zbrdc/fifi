@@ -80,7 +80,7 @@ pub(crate) fn start_engine(
     prefix_reuse: bool,
     kv_cache: Option<KvCacheSettings>,
     ready_note: ReadyNote,
-) -> Result<(StartedEngine, bool, bool), EngError> {
+) -> Result<(StartedEngine, &'static str, bool), EngError> {
     let backend = select_backend(model)?;
     let (bundle, trained) = match &backend {
         Backend::Gguf(file) => (
@@ -108,6 +108,18 @@ pub(crate) fn start_engine(
     let text_identity = *bundle.identity();
     let limit = bounded_context(FAMILY, requested_context, trained)?;
     let cuda = cuda_enabled_for_gguf() && matches!(&backend, Backend::Gguf(_));
+    let metal = if !cuda && matches!(&backend, Backend::Gguf(_)) {
+        super::metal_serve::metal_enabled_for_gguf()?
+    } else {
+        false
+    };
+    let backend_name = if cuda {
+        "cuda"
+    } else if metal {
+        "metal"
+    } else {
+        "cpu"
+    };
     if cuda {
         crate::family::mem::require_discrete_cuda_host(
             crate::family::mem::is_integrated_uma_host(),
@@ -140,16 +152,22 @@ pub(crate) fn start_engine(
             } else {
                 String::new()
             };
-        let weights = match &backend {
+        let step = match &backend {
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Backend::Gguf(file) if metal => {
+                let gguf = GgufWeights::open_any_type(file, LIMITS, None)?;
+                let geometry = super::weights::validate_metadata(&gguf)?;
+                ServeStep::open_metal(file, geometry, limit, PREFILL_PIECE)?
+            }
             Backend::Gguf(file) => {
                 let gguf = Arc::new(GgufWeights::open_any_type(file, LIMITS, None)?);
-                Weights::open(gguf)?
+                ServeStep::open(Weights::open(gguf)?, cuda, limit)?
             }
             Backend::Checkpoint(directory) => {
-                Weights::open_checkpoint(CheckpointManifest::open(directory)?)?
+                let weights = Weights::open_checkpoint(CheckpointManifest::open(directory)?)?;
+                ServeStep::open(weights, cuda, limit)?
             }
         };
-        let step = ServeStep::open(weights, cuda, limit)?;
         let disk_tier = if prefix_reuse {
             let shape = snapshot_shape(step.geometry())?;
             let (label, adapter, backend_tag, numeric_path) = if cuda {
@@ -158,6 +176,13 @@ pub(crate) fn start_engine(
                     "nemochonk.cuda",
                     "cuda.single-card",
                     "nemochonk-cuda-f32-state-v1".to_owned(),
+                )
+            } else if metal {
+                (
+                    "nemochonk metal",
+                    "nemochonk.metal",
+                    "metal.apple-silicon",
+                    "nemochonk-metal-f32-state-v1".to_owned(),
                 )
             } else {
                 (
@@ -201,7 +226,7 @@ pub(crate) fn start_engine(
         bundle,
         context_limit: limit,
     };
-    Ok((started, cuda, kv_disk_armed))
+    Ok((started, backend_name, kv_disk_armed))
 }
 
 #[cfg(test)]

@@ -570,11 +570,16 @@ impl TokenStepper for Step {
     }
 }
 
-/// Serving stepper selecting the shared CUDA 13.0 path or the host CPU rollback/checkpoint step.
+/// Serving stepper selecting CUDA, native Metal, or the host CPU rollback/checkpoint step.
 pub(crate) enum ServeStep {
     Cpu(Box<Step>),
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     Cuda(Box<super::cuda_step::CudaStep>),
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    Metal {
+        step: Box<crate::family::step::metal_hybrid_step::MetalHybridStep>,
+        geometry: Box<Geometry>,
+    },
 }
 
 impl ServeStep {
@@ -590,11 +595,34 @@ impl ServeStep {
         Ok(Self::Cpu(Box::new(Step::open(weights))))
     }
 
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn open_metal(
+        file: &std::path::Path,
+        geometry: Geometry,
+        limit: u32,
+        max_piece: usize,
+    ) -> Result<Self, EngError> {
+        let spec = super::metal_serve::hybrid_spec_for(&geometry);
+        let step = crate::family::step::metal_hybrid_step::MetalHybridStep::open_gguf(
+            file,
+            super::weights::LIMITS.max_header_bytes,
+            spec,
+            limit as usize,
+            max_piece,
+        )?;
+        Ok(Self::Metal {
+            step: Box::new(step),
+            geometry: Box::new(geometry),
+        })
+    }
+
     pub(crate) fn geometry(&self) -> &Geometry {
         match self {
             Self::Cpu(step) => step.weights.geometry(),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.geometry(),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { geometry, .. } => geometry,
         }
     }
 }
@@ -607,6 +635,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.feed(token),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.feed(token),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.feed(token),
         }
     }
 
@@ -615,6 +645,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.feed_rows(tokens),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.feed_rows(tokens),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.feed_rows(tokens),
         }
     }
 
@@ -623,6 +655,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.logits(token),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.logits(token),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.logits(token),
         }
     }
 
@@ -631,6 +665,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.supports_compact_scoring(),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.supports_compact_scoring(),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.supports_compact_scoring(),
         }
     }
 
@@ -644,6 +680,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.compact_row(token, selected, sampler_vocab),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.compact_row(token, selected, sampler_vocab),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.compact_row(token, selected, sampler_vocab),
         }
     }
 
@@ -657,6 +695,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.next_token(token, sampler, sampler_vocab),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.next_token(token, sampler, sampler_vocab),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.next_token(token, sampler, sampler_vocab),
         }
     }
 
@@ -665,6 +705,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.fed(),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.fed(),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.fed(),
         }
     }
 
@@ -673,6 +715,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.reset(),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.reset(),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.reset(),
         }
     }
 
@@ -681,6 +725,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.kept_bytes(),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.kept_bytes(),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.kept_bytes(),
         }
     }
 
@@ -689,6 +735,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.keeps_full_state_in_ram(),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.keeps_full_state_in_ram(),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.keeps_full_state_in_ram(),
         }
     }
 
@@ -697,6 +745,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.keep(),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.keep(),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.keep(),
         }
     }
 
@@ -705,6 +755,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.put_back(kept),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.put_back(kept),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.put_back(kept),
         }
     }
 
@@ -713,6 +765,8 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.kept_generation(),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.kept_generation(),
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            Self::Metal { step, .. } => step.kept_generation(),
         }
     }
 }

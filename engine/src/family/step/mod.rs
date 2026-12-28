@@ -218,6 +218,12 @@ pub(crate) mod mamba;
     target_arch = "aarch64"
 ))]
 pub(crate) mod metal_ane;
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[allow(
+    dead_code,
+    reason = "shared hybrid GDP/DSA/latent-MoE Metal runner used by nemochonk::metal_serve"
+)]
+pub(crate) mod metal_hybrid_step;
 pub(crate) mod metal_profile;
 #[cfg(all(
     test,
