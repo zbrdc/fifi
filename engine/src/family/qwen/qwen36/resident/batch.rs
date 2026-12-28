@@ -66,14 +66,6 @@ impl ResidentDecoder<'_> {
         }
         results
     }
-
-    pub(super) fn step_rows(
-        &mut self,
-        states: &mut [&mut ResidentState],
-        tokens: &[u32],
-    ) -> Result<Vec<StepResult>, EngError> {
-        self.decode_rows(states, tokens, StepMode::Generate)
-    }
 }
 
 impl ResidentDecoder<'_> {
@@ -669,7 +661,9 @@ mod tests {
             for (i, want) in stream.iter().enumerate() {
                 let mut window: Vec<&mut super::super::state::ResidentState> =
                     states.iter_mut().collect();
-                let got = dec.step_rows(&mut window, &tokens).unwrap();
+                let got = dec
+                    .decode_rows(&mut window, &tokens, StepMode::Generate)
+                    .unwrap();
                 for (slot, r) in got.iter().enumerate() {
                     assert_eq!(r.token, Some(*want), "bf16 B={b} slot {slot} step {i}");
                 }
@@ -702,7 +696,9 @@ mod tests {
         {
             let mut window: Vec<&mut super::super::state::ResidentState> =
                 vec![&mut healthy, &mut spent];
-            let err = dec.step_rows(&mut window, &[7, 9]).unwrap_err();
+            let err = dec
+                .decode_rows(&mut window, &[7, 9], StepMode::Generate)
+                .unwrap_err();
             assert!(matches!(err, crate::EngError::ContextLimit(_)), "{err:?}");
         }
         // The refusal poisoned nothing: the healthy state steps on its own.
@@ -755,7 +751,9 @@ mod tests {
             for (step_i, _) in solo[0].iter().enumerate() {
                 let mut window: Vec<&mut super::super::state::ResidentState> =
                     states.iter_mut().collect();
-                let got = decoder.step_rows(&mut window, &tokens).unwrap();
+                let got = decoder
+                    .decode_rows(&mut window, &tokens, StepMode::Generate)
+                    .unwrap();
                 for s in 0..b {
                     assert_eq!(
                         got[s].token,
@@ -778,7 +776,9 @@ mod tests {
             for _ in 0..2 {
                 let mut window: Vec<&mut super::super::state::ResidentState> =
                     states.iter_mut().collect();
-                let got = decoder.step_rows(&mut window, &tokens).unwrap();
+                let got = decoder
+                    .decode_rows(&mut window, &tokens, StepMode::Generate)
+                    .unwrap();
                 for s in 0..n {
                     tokens[s] = got[s].token.unwrap();
                 }
@@ -789,7 +789,9 @@ mod tests {
             for _ in 0..k {
                 let mut window: Vec<&mut super::super::state::ResidentState> =
                     states.iter_mut().collect();
-                let got = decoder.step_rows(&mut window, &tokens).unwrap();
+                let got = decoder
+                    .decode_rows(&mut window, &tokens, StepMode::Generate)
+                    .unwrap();
                 for s in 0..n {
                     tokens[s] = got[s].token.unwrap();
                 }
@@ -827,7 +829,9 @@ mod tests {
             for _ in 0..4 {
                 let mut window: Vec<&mut super::super::state::ResidentState> =
                     states.iter_mut().collect();
-                let got = decoder.step_rows(&mut window, &tokens).unwrap();
+                let got = decoder
+                    .decode_rows(&mut window, &tokens, StepMode::Generate)
+                    .unwrap();
                 for s in 0..7 {
                     tokens[s] = got[s].token.unwrap();
                 }
@@ -843,7 +847,9 @@ mod tests {
             tokens.push(first.token.unwrap());
             let mut window: Vec<&mut super::super::state::ResidentState> =
                 states.iter_mut().collect();
-            let _got = decoder.step_rows(&mut window, &tokens).unwrap();
+            let _got = decoder
+                .decode_rows(&mut window, &tokens, StepMode::Generate)
+                .unwrap();
             println!(
                 "newcomer prefill service time (128-token prompt, seven paused slots; excludes queue/admission): {:.2} s",
                 prefill_seconds
@@ -880,7 +886,10 @@ mod tests {
             for (step_i, want) in solo_tokens.iter().enumerate() {
                 let mut window: Vec<&mut super::super::state::ResidentState> = vec![&mut state];
                 let before = super::BATCH_CALLS.with(std::cell::Cell::get);
-                let got = dec.step_rows(&mut window, &[t]).unwrap().remove(0);
+                let got = dec
+                    .decode_rows(&mut window, &[t], StepMode::Generate)
+                    .unwrap()
+                    .remove(0);
                 assert_eq!(super::BATCH_CALLS.with(std::cell::Cell::get), before);
                 assert_eq!(got.token, Some(*want), "B=1 step {step_i}");
                 t = got.token.unwrap();
@@ -897,7 +906,9 @@ mod tests {
                 let tokens = vec![t; b];
                 let mut window: Vec<&mut super::super::state::ResidentState> =
                     states.iter_mut().collect();
-                let got = dec.step_rows(&mut window, &tokens).unwrap();
+                let got = dec
+                    .decode_rows(&mut window, &tokens, StepMode::Generate)
+                    .unwrap();
                 for (slot, r) in got.iter().enumerate() {
                     assert_eq!(r.token, Some(*want), "B={b} slot {slot} step {step_i}");
                 }

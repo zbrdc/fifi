@@ -22,11 +22,14 @@ use crate::kernels::cuda::{
 
 pub(crate) use crate::family::window::window_chunk_ranges;
 
-/// Environment switch for Qwen3.6 batched multi-sequence decode windows (enabled by default;
-/// set `Q36_BATCHED_WINDOW=0` / `false` / `off` / `no` to fall back to time-sliced decode).
+/// Environment switch for the Qwen3.6 specialist batched multi-sequence decode window.
+/// Enabled by default. Set `Q36_BATCHED_WINDOW` to `0`, `false`, `off`, or `no` to fall back
+/// to time-sliced decode.
 pub(crate) const BATCHED_WINDOW_VAR: &str = "Q36_BATCHED_WINDOW";
 
-/// Batched window flag: enabled by default unless explicitly set to `0`, `false`, `off`, or `no`.
+/// Shared boolean parser for opt-out step switches (`Q36_BATCHED_WINDOW`,
+/// `FIFI_STEP_BATCHED_WINDOW`, `FIFI_STEP_POOLED_SESSIONS`, and `FIFI_STEP_PINNED_STAGE`).
+/// Returns `true` unless the value is `0`, `false`, `off`, or `no`.
 pub(crate) fn batched_window_enabled(value: Option<&str>) -> bool {
     value.is_none_or(|raw| crate::env_switch::parse_bool_word(raw, true) != Some(false))
 }
