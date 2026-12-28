@@ -275,6 +275,10 @@ struct PreTokenizer {
 ///   alternative. It also has punctuation runs with trailing newlines or slashes, and
 ///   whitespace runs. There is no normalization. A pre-token that is a whole vocabulary entry
 ///   is emitted without merging, as llama.cpp's `tekken-num3` does.
+/// - `inkling2`: script-aware word runs with optional leading non-letters and contractions. It
+///   also matches left-to-right digit groups of up to three, punctuation runs with trailing
+///   newlines or slashes, and whitespace runs. Normalization is off. The tokenizer emits a
+///   pre-token that matches a whole vocabulary entry without merging.
 fn pre_tokenizer(pre: &str) -> Option<PreTokenizer> {
     let (patterns, nfc, ignore_merges) = match pre {
         "raon" => {
@@ -336,6 +340,13 @@ fn pre_tokenizer(pre: &str) -> Option<PreTokenizer> {
         "tekken-num3" => (
             vec![
                 "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
+            ],
+            false,
+            true,
+        ),
+        "inkling2" => (
+            vec![
+                "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
             ],
             false,
             true,
@@ -639,7 +650,7 @@ impl GgufTokenizer {
     fn byte_level_json(&self) -> Result<serde_json::Value, EngError> {
         let pre = pre_tokenizer(&self.pre).ok_or_else(|| {
             reject(format!(
-                "tokenizer.ggml.pre {} has no known split pattern (known: raon, qwen2, qwen35, qwen4, pixtral, tekken, mellum2, minicpm5, flint, tekken-num3)",
+                "tokenizer.ggml.pre {} has no known split pattern (known: raon, qwen2, qwen35, qwen4, pixtral, tekken, mellum2, minicpm5, flint, tekken-num3, inkling2)",
                 self.pre
             ))
         })?;
@@ -1798,6 +1809,7 @@ pub(crate) mod tests {
             ("minicpm5", false, false),
             ("flint", false, false),
             ("tekken-num3", false, true),
+            ("inkling2", false, true),
         ] {
             let path = tiny_file("gpt2", pre);
             let parts = GgufTokenizer::read(&path)
@@ -1828,6 +1840,62 @@ pub(crate) mod tests {
             json["pre_tokenizer"].clone()
         };
         assert_eq!(pre_tokenizer("qwen4"), pre_tokenizer("qwen35"));
+    }
+
+    #[test]
+    fn inkling2_pre_tokenizer_defaults_and_splits() {
+        use tokenizers::pre_tokenizers::split::Split;
+        use tokenizers::{OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer as _};
+
+        let pre = super::pre_tokenizer("inkling2").expect("inkling2 pre-tokenizer");
+        assert!(!pre.nfc);
+        assert!(pre.ignore_merges);
+        assert_eq!(pre.patterns.len(), 1);
+
+        let kvs = vocabulary_kvs(
+            "gpt2",
+            &["a", "b", "<|im_end|>"],
+            &[1, 1, 3],
+            &[],
+            TEMPLATE,
+            2,
+            vec![kv_string("tokenizer.ggml.pre", "inkling2")],
+        );
+        let path = write_temp(&gguf_file(&kvs));
+        let parts = GgufTokenizer::read(&path)
+            .expect("read")
+            .parts()
+            .expect("inkling2 parses without error");
+        let _ = std::fs::remove_file(path);
+
+        let json: serde_json::Value =
+            serde_json::from_slice(&parts.tokenizer_json).expect("tokenizer json");
+        assert_eq!(json["normalizer"], serde_json::Value::Null);
+        assert_eq!(json["model"]["ignore_merges"], true);
+
+        let split: Split =
+            serde_json::from_value(json["pre_tokenizer"]["pretokenizers"][0].clone())
+                .expect("split stage deserializes");
+        let split_text = |text: &str| -> Vec<String> {
+            let mut pt = PreTokenizedString::from(text);
+            split.pre_tokenize(&mut pt).expect("pre_tokenize");
+            pt.get_splits(OffsetReferential::Original, OffsetType::Byte)
+                .into_iter()
+                .map(|(piece, _, _)| piece.to_owned())
+                .collect()
+        };
+
+        assert_eq!(split_text("don't"), vec!["don't"]);
+        assert_eq!(split_text("It's"), vec!["It's"]);
+        assert_eq!(split_text("HTMLParser"), vec!["HTMLParser"]);
+        assert_eq!(split_text("CamelCaseWord"), vec!["Camel", "Case", "Word"]);
+        assert_eq!(split_text("1234567"), vec!["123", "456", "7"]);
+        assert_eq!(split_text("foo/bar"), vec!["foo", "/bar"]);
+        assert_eq!(split_text("a//\nnext"), vec!["a", "//\n", "next"]);
+        assert_eq!(split_text(" !//\nnext"), vec![" !//\n", "next"]);
+        assert_eq!(split_text("?!\n  end"), vec!["?!\n", " ", " end"]);
+        assert_eq!(split_text("a   b"), vec!["a", "  ", " b"]);
+        assert_eq!(split_text("   \n"), vec!["   \n"]);
     }
 
     #[test]
