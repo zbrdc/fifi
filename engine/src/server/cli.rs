@@ -1115,4 +1115,39 @@ mod tests {
             "{out}"
         );
     }
+
+    #[test]
+    fn write_doctor_bundle_records_sanitized_note_for_invalid_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad_cfg = dir.path().join("bad.json");
+        let out_path = dir.path().join("bundle.json");
+        std::fs::write(&bad_cfg, "{not valid json").expect("write invalid config");
+
+        let summary = super::write_doctor_bundle(&out_path, Some(&bad_cfg))
+            .expect("bundle write succeeds when config is invalid");
+        assert!(summary.contains("wrote"), "{summary}");
+        assert!(out_path.exists());
+
+        let text = std::fs::read_to_string(&out_path).expect("read bundle");
+        let bundle: serde_json::Value =
+            serde_json::from_str(&text).expect("bundle output is valid JSON");
+        let engines = bundle["manifest"]
+            .as_array()
+            .expect("manifest array")
+            .iter()
+            .find(|row| row["name"] == "engines")
+            .expect("engines manifest entry");
+        assert_eq!(engines["status"], "unavailable");
+        let detail = engines["detail"].as_str().expect("engines detail string");
+        assert!(detail.contains("is invalid:"), "{detail}");
+
+        let home = std::env::var("HOME").unwrap_or_default();
+        let expected_path =
+            crate::capability::bundle::sanitize_path(&bad_cfg.display().to_string(), &home);
+        assert!(detail.contains(&expected_path), "{detail}");
+        let home_trimmed = home.trim_end_matches('/');
+        if home_trimmed.len() > 1 && bad_cfg.to_string_lossy().starts_with(home_trimmed) {
+            assert!(!detail.contains(home_trimmed), "{detail}");
+        }
+    }
 }
