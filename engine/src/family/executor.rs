@@ -632,6 +632,10 @@ pub(crate) trait ExecutorOps {
     fn supports_decision(&self) -> bool {
         false
     }
+    /// Returns an optional stateless validator run before queueing a decision request.
+    fn decision_validator(&self) -> Option<crate::family::decision::DecisionValidator> {
+        None
+    }
     /// Answers one structured decision request serialized on the engine worker thread.
     /// Returns `Ok(None)` on cancellation. The default returns an explicit capability refusal.
     fn decision(
@@ -2894,6 +2898,10 @@ impl<R: crate::family::decision::DecisionRunner> ExecutorOps for DecisionAdapter
         true
     }
 
+    fn decision_validator(&self) -> Option<crate::family::decision::DecisionValidator> {
+        self.0.decision_validator()
+    }
+
     fn decision(
         &mut self,
         request: &crate::family::decision::DecisionRequest,
@@ -2981,6 +2989,13 @@ where
         match self {
             Self::Plain(a) => a.supports_decision(),
             Self::Spec(b) => b.supports_decision(),
+        }
+    }
+
+    fn decision_validator(&self) -> Option<crate::family::decision::DecisionValidator> {
+        match self {
+            Self::Plain(a) => a.decision_validator(),
+            Self::Spec(b) => b.decision_validator(),
         }
     }
 

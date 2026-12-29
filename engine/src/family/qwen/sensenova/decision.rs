@@ -166,6 +166,16 @@ impl Kind {
     }
 }
 
+const TOO_MANY_OPTIONS: &str = "the question has more options than the model has answer codes";
+
+/// Validates a text decision request payload against the schema and `max` without running inference.
+pub(crate) fn validate_request(req: &Value, max: usize) -> Result<(), EngError> {
+    if questions(req)?.1.iter().any(|(_, q)| q.options.len() > max) {
+        return Err(bad(TOO_MANY_OPTIONS));
+    }
+    Ok(())
+}
+
 /// The questions of a text request: an object with `state` and a nonempty `questions`
 /// object. Media, assets and localization questions are refused.
 fn questions(request: &Value) -> Result<(String, Vec<(String, Question)>), EngError> {
@@ -300,9 +310,7 @@ fn noul_options(criteria: &Value) -> Result<Vec<(String, String)>, EngError> {
 /// The vendor's prompt for one text question.
 fn render(state: &str, question: &Question, codes: &[String]) -> Result<String, EngError> {
     if question.options.len() > codes.len() {
-        return Err(bad(
-            "the question has more options than the model has answer codes",
-        ));
+        return Err(bad(TOO_MANY_OPTIONS));
     }
     let query = if question.query.is_empty() {
         "Choose the best matching option."
@@ -886,6 +894,11 @@ struct DecisionExecutor {
 }
 
 impl DecisionRunner for DecisionExecutor {
+    fn decision_validator(&self) -> Option<crate::family::decision::DecisionValidator> {
+        let max_codes = self.engine.weights.codes.len();
+        Some(Arc::new(move |r| validate_request(&r.payload, max_codes)))
+    }
+
     fn run_decision(
         &mut self,
         request: &DecisionRequest,
@@ -1626,6 +1639,9 @@ mod tests {
             single[0].1.options,
             [("only".to_string(), "one".to_string())]
         );
+        let q = json!({"state":"","questions":{"q":{"type":"choice","criteria":{"a":"1","b":"2","c":"3"}}}});
+        assert!(validate_request(&q, 3).is_ok() && validate_request(&q, 2).is_err());
+        assert!(validate_request(&json!({"state": "", "questions": {}}), 3).is_err());
     }
 
     /// The probabilities are the vendor tool's own output for `examples/en/text.json` and

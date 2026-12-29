@@ -72,11 +72,19 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
             Some(entry.handle.slo_inspect().config),
         );
     }
-    let decoder = IncrementalDecoder::new(entry.bundle.tokenizer());
-    let generation = GenerationState::non_sampling(decoder);
     let request = DecisionRequest {
         payload: Value::Object(object),
     };
+    if let Err(error) = entry.handle.validate_decision(&request) {
+        let n_questions =
+            crate::sched::decision_sched::inspect_decision_payload(&request.payload).0;
+        log.set_decision_meta(n_questions, 0);
+        let err: ServerError = error.into();
+        log.fail(&err, 0);
+        return Err(err);
+    }
+    let decoder = IncrementalDecoder::new(entry.bundle.tokenizer());
+    let generation = GenerationState::non_sampling(decoder);
     let (mut job, mut handle, received) = Job::new_decision(generation, request);
     let n_questions = job.decision_question_count();
     let queue_depth_at_admit = entry.handle.queued();
@@ -186,6 +194,28 @@ mod tests {
         }
     }
 
+    fn validate_fake_decision(
+        reject_vision: bool,
+        request: &DecisionRequest,
+    ) -> Result<(), EngError> {
+        if reject_vision && request.payload.get("images").is_some() {
+            return Err(EngError::BadRequest(
+                "sensenova-decision: images, videos and assets need the vision path".into(),
+            ));
+        }
+        let Some(questions) = request.payload.get("questions").and_then(Value::as_object) else {
+            return Err(EngError::BadRequest(
+                "sensenova-decision: questions must be a nonempty object".into(),
+            ));
+        };
+        if questions.is_empty() {
+            return Err(EngError::BadRequest(
+                "sensenova-decision: questions must be a nonempty object".into(),
+            ));
+        }
+        Ok(())
+    }
+
     struct FakeDecisionExec {
         reject_vision: bool,
     }
@@ -201,6 +231,13 @@ mod tests {
             true
         }
 
+        fn decision_validator(&self) -> Option<crate::family::decision::DecisionValidator> {
+            let reject_vision = self.reject_vision;
+            Some(Arc::new(move |request| {
+                validate_fake_decision(reject_vision, request)
+            }))
+        }
+
         fn decision(
             &mut self,
             request: &DecisionRequest,
@@ -209,22 +246,7 @@ mod tests {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(None);
             }
-            if self.reject_vision && request.payload.get("images").is_some() {
-                return Err(EngError::BadRequest(
-                    "sensenova-decision: images, videos and assets need the vision path".into(),
-                ));
-            }
-            let Some(questions) = request.payload.get("questions").and_then(Value::as_object)
-            else {
-                return Err(EngError::BadRequest(
-                    "sensenova-decision: questions must be a nonempty object".into(),
-                ));
-            };
-            if questions.is_empty() {
-                return Err(EngError::BadRequest(
-                    "sensenova-decision: questions must be a nonempty object".into(),
-                ));
-            }
+            validate_fake_decision(self.reject_vision, request)?;
             Ok(Some(DecisionOutput {
                 body: json!({
                     "model": "SenseNova-Decision",
@@ -455,8 +477,22 @@ mod tests {
 
     #[test]
     fn decision_executor_and_adapter_honor_contract() {
-        struct StubRunner;
+        struct StubRunner {
+            with_validator: bool,
+        }
         impl DecisionRunner for StubRunner {
+            fn decision_validator(&self) -> Option<crate::family::decision::DecisionValidator> {
+                self.with_validator.then(|| {
+                    Arc::new(|req: &DecisionRequest| {
+                        if req.payload.get("questions").is_some() {
+                            Ok(())
+                        } else {
+                            Err(EngError::BadRequest("missing questions".into()))
+                        }
+                    }) as crate::family::decision::DecisionValidator
+                })
+            }
+
             fn run_decision(
                 &mut self,
                 _request: &DecisionRequest,
@@ -471,8 +507,29 @@ mod tests {
                 }))
             }
         }
-        let mut adapter = DecisionAdapter(StubRunner);
+        let mut adapter = DecisionAdapter(StubRunner {
+            with_validator: false,
+        });
         assert!(adapter.supports_decision());
+        assert!(adapter.decision_validator().is_none());
+        let validated_adapter = DecisionAdapter(StubRunner {
+            with_validator: true,
+        });
+        let validator = validated_adapter
+            .decision_validator()
+            .expect("DecisionAdapter forwards Some(validator)");
+        assert!(
+            validator(&DecisionRequest {
+                payload: json!({"state": "hi"})
+            })
+            .is_err()
+        );
+        assert!(
+            validator(&DecisionRequest {
+                payload: json!({"state": "hi", "questions": {"q": {"type": "noul"}}})
+            })
+            .is_ok()
+        );
         assert!(!adapter.supports_score());
         assert!(!adapter.enforces_output_constraints());
         assert!(adapter.resource_ledger_arc().is_none());
@@ -724,5 +781,145 @@ mod tests {
         assert_eq!(snap2.succeeded_total, 3);
         assert_eq!(snap2.burst_reorders_total, 0);
         assert_eq!(snap2.burst_starvation_promotions_total, 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_decision_payload_rejected_before_queue_admission() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct ValidatedGateExec {
+            started: mpsc::SyncSender<()>,
+            release: mpsc::Receiver<()>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl ExecutorOps for ValidatedGateExec {
+            type Session = ();
+            fn enforces_output_constraints(&self) -> bool {
+                false
+            }
+            fn supports_decision(&self) -> bool {
+                true
+            }
+            fn decision_validator(&self) -> Option<crate::family::decision::DecisionValidator> {
+                Some(Arc::new(|request| {
+                    let valid = request
+                        .payload
+                        .get("questions")
+                        .and_then(Value::as_object)
+                        .is_some_and(|map| !map.is_empty());
+                    if valid {
+                        Ok(())
+                    } else {
+                        Err(EngError::BadRequest(
+                            "questions must be a nonempty object".into(),
+                        ))
+                    }
+                }))
+            }
+            fn decision(
+                &mut self,
+                _request: &DecisionRequest,
+                _cancel: &AtomicBool,
+            ) -> Result<Option<DecisionOutput>, EngError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.started.send(());
+                self.release
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release blocker within 5s");
+                Ok(Some(DecisionOutput {
+                    body: json!({"model": "SenseNova-Decision", "answers": {}, "usage": {"input_tokens": 1, "output_tokens": 0}}),
+                    input_tokens: 1,
+                }))
+            }
+            fn history<'s>(&self, _st: &'s Self::Session) -> &'s [u32] {
+                &[]
+            }
+            fn reset(&mut self, _st: &mut Self::Session) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn prefill(&mut self, _st: &mut Self::Session, _toks: &[u32]) -> Result<(), EngError> {
+                Err(EngError::BadRequest("decision only".into()))
+            }
+            fn decode(
+                &mut self,
+                _st: &mut Self::Session,
+                _generation: &mut GenerationState,
+            ) -> Result<DecodeBatch, EngError> {
+                Err(EngError::BadRequest("decision only".into()))
+            }
+            fn boundary(&mut self, _st: &mut Self::Session) {}
+        }
+
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let engine = spawn_engine(1, move |_| {
+            Ok((
+                ValidatedGateExec {
+                    started: started_tx,
+                    release: release_rx,
+                    calls: calls_ref,
+                },
+                (),
+            ))
+        })
+        .expect("spawn validated gate engine");
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let (app, capture) = app_with_log(&engine);
+        let entry = testkit::entry("dec", "sensenova-decision-4b", &engine, 32_768);
+
+        let (_blocker_h, blocker_rx) = submit_decision_direct(
+            &entry,
+            json!({"model": "sensenova-decision-4b", "state": "blk", "questions": {"q": {"type": "noul"}}}),
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocker enters executor");
+
+        let invalid = json!({"model": "sensenova-decision-4b", "state": "x", "questions": {}});
+        let (status, _, body) = tokio::time::timeout(
+            Duration::from_secs(2),
+            testkit::send(&app, testkit::post_json("/v1/decision", &invalid)),
+        )
+        .await
+        .expect("invalid payload must not wait behind blocked worker");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err_body: Value = serde_json::from_slice(&body).expect("error JSON body");
+        assert_eq!(err_body["error"]["code"], "bad_request");
+        assert!(
+            err_body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("questions must be a nonempty object"),
+            "{err_body}"
+        );
+        let raw_log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let entry_log: Value = serde_json::from_str(
+            raw_log
+                .lines()
+                .last()
+                .expect("reqlog line for rejected request"),
+        )
+        .expect("reqlog JSON");
+        assert_eq!(entry_log["status"], 400);
+        assert_eq!(entry_log["error_code"], "bad_request");
+        assert_eq!(entry_log["n_questions"], 0);
+        assert_eq!(entry_log["queue_depth_at_admit"], 0);
+        assert!(entry_log["exec_ms"].is_null(), "{entry_log}");
+        assert_eq!(engine.handle().queued(), 0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        release_tx.send(()).expect("release blocker");
+        assert!(matches!(blocker_rx.await, Ok(Ok(Some(_)))));
+        let snap = engine
+            .handle()
+            .metrics_snapshot()
+            .decision
+            .expect("decision snapshot");
+        assert_eq!(snap.requests_total, 1);
+        assert_eq!(snap.failed_total, 0);
     }
 }

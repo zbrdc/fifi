@@ -23,9 +23,18 @@ pub struct DecisionOutput {
     pub input_tokens: u32,
 }
 
+/// Stateless pre-admission schema validator run on the HTTP thread before queueing.
+pub(crate) type DecisionValidator =
+    Arc<dyn Fn(&DecisionRequest) -> Result<(), EngError> + Send + Sync>;
+
 /// Backend contract wrapped by `executor::DecisionAdapter` for `POST /v1/decision`.
 /// Engine runners live on a single worker thread so `Send` is not required.
 pub(crate) trait DecisionRunner: 'static {
+    /// Returns an optional `Send + Sync` payload validator executed before queue admission.
+    fn decision_validator(&self) -> Option<DecisionValidator> {
+        None
+    }
+
     fn run_decision(
         &mut self,
         request: &DecisionRequest,

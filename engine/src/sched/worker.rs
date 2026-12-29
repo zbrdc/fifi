@@ -201,6 +201,8 @@ struct Shared {
     supports_score: AtomicBool,
     /// Whether the built executor implements `ExecutorOps::decision`. Published once at load.
     supports_decision: AtomicBool,
+    /// Pre-admission validator for `POST /v1/decision`. Published once at load.
+    decision_validator: OnceLock<crate::family::decision::DecisionValidator>,
     /// What the batch worker's ticks and session pool did, as counters a reader snapshots.
     ticks: batch_worker::TickCounters,
     /// Admission and preemption counters for metrics exposition.
@@ -269,6 +271,7 @@ impl Shared {
             enforces_constraints: AtomicBool::new(false),
             supports_score: AtomicBool::new(false),
             supports_decision: AtomicBool::new(false),
+            decision_validator: OnceLock::new(),
             ticks: batch_worker::TickCounters::default(),
             admission: crate::sched::admission::AdmissionCounters::default(),
             slo: crate::sched::slo::SloTracker::default(),
@@ -554,6 +557,16 @@ impl EngineHandle {
     pub(crate) fn supports_decision(&self) -> bool {
         matches!(self.state(), EngineState::Ready | EngineState::Busy)
             && self.shared.supports_decision.load(Ordering::SeqCst)
+    }
+    /// Checks a `POST /v1/decision` payload with the published validator before queueing.
+    pub(crate) fn validate_decision(
+        &self,
+        request: &crate::family::decision::DecisionRequest,
+    ) -> Result<(), EngError> {
+        match self.shared.decision_validator.get() {
+            Some(validator) => validator(request),
+            None => Ok(()),
+        }
     }
     /// What the built executor has reported about output constraints. `None` until it has
     /// reported. `Some(false)` only for a loaded executor that affirmatively says it does not
@@ -1817,6 +1830,9 @@ fn publish_loaded_metadata<E: ExecutorOps>(
     shared
         .supports_decision
         .store(executor.supports_decision(), Ordering::SeqCst);
+    if let Some(validator) = executor.decision_validator() {
+        let _ = shared.decision_validator.set(validator);
+    }
     *lock(&shared.degradation) = executor.residency_degradation();
     if let Some(plan) = executor.mlx_execution_plan() {
         let _ = shared.mlx_execution.set(LoadedMlxExecution {
