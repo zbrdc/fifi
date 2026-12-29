@@ -3283,3 +3283,408 @@ fn attn_prep_multi_ring_mode_allows_wrap_and_refuses_max_cells() {
         "kMaxCells ring row must write quiet NaN q"
     );
 }
+
+struct G16NopeFixture<'a> {
+    rig: &'a Rig,
+    proj_b: DeviceBuffer,
+    qn_b: DeviceBuffer,
+    kn_b: DeviceBuffer,
+    split: AttnSplit,
+    scale: f32,
+    q8_row_bytes: usize,
+}
+
+const G16_HEAD: usize = 32;
+const G16_KV: usize = 2;
+const G16_D: usize = 128;
+const G16_CELLS: usize = 256;
+const G16_LD: usize = (G16_HEAD * 2 + G16_KV * 2) * G16_D;
+const G16_CODE_BYTES: usize = G16_KV * G16_CELLS * G16_D;
+const G16_SCALE_BYTES: usize = G16_KV * G16_CELLS * (G16_D / 32) * 2;
+const G16_Q_ROW: usize = G16_HEAD * G16_D * 4;
+const G16_KV_ROW: usize = G16_KV * G16_D * 4;
+
+fn g16_nope_row_bytes(rng: &mut Rng, pos: i32) -> RowBytes {
+    let mut step = StepParams::new(1, pos).expect("step").to_bytes().to_vec();
+    step[4..8].copy_from_slice(&pos.to_le_bytes());
+    step[8..12].copy_from_slice(&(pos + 1).to_le_bytes());
+    let k_codes = (0..G16_CODE_BYTES)
+        .map(|_| (rng.below(255) as i32 - 127) as i8 as u8)
+        .collect();
+    let k_scales = (0..G16_SCALE_BYTES / 2)
+        .flat_map(|_| testkit::f16_bits(0.004 + 0.03 * rng.unit() as f32).to_le_bytes())
+        .collect();
+    let v_codes = (0..G16_CODE_BYTES)
+        .map(|_| (rng.below(255) as i32 - 127) as i8 as u8)
+        .collect();
+    let v_scales = (0..G16_SCALE_BYTES / 2)
+        .flat_map(|_| testkit::f16_bits(0.004 + 0.03 * rng.unit() as f32).to_le_bytes())
+        .collect();
+    RowBytes {
+        k_codes,
+        k_scales,
+        v_codes,
+        v_scales,
+        step,
+    }
+}
+
+fn check_g16_nope_single_row(
+    fx: &G16NopeFixture<'_>,
+    r: usize,
+    many_row: &RowBuffers,
+    row: &RowBuffers,
+    multi_out: (&[u8], &[u8], &[u8], &[u8], &[u8]),
+) -> (f32, i32) {
+    use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
+
+    let (q_many, k_many, v_many, out_many, q8_many) = multi_out;
+    let rig = fx.rig;
+    let short_split = AttnSplit {
+        max_splits: 1,
+        min_keys: AttnSplit::Q8.min_keys,
+    };
+    let part_bytes_1 = attn_q8_part_bytes_for(1, G16_HEAD, G16_D, fx.split.max_splits).unwrap();
+    let part_bytes_short = attn_q8_part_bytes_for(1, G16_HEAD, G16_D, 1).unwrap();
+    let (q, k, v) = (
+        rig.filled(SENTINEL, G16_Q_ROW),
+        rig.filled(SENTINEL, G16_KV_ROW),
+        rig.filled(SENTINEL, G16_KV_ROW),
+    );
+    let (part, out) = (
+        rig.filled(SENTINEL, part_bytes_1),
+        rig.filled(SENTINEL, G16_Q_ROW),
+    );
+    let (part_s, out_s, q8_s) = (
+        rig.filled(SENTINEL, part_bytes_short),
+        rig.filled(SENTINEL, G16_Q_ROW),
+        rig.filled(SENTINEL, fx.q8_row_bytes),
+    );
+    let proj_row = fx.proj_b.range(r * G16_LD * 4, G16_LD * 4).unwrap();
+    rig.ctx
+        .attn_prep_rows(
+            &rig.stream,
+            AttnPrepRowsCall {
+                shape: AttnPrepShape {
+                    m: 1,
+                    n_head: G16_HEAD,
+                    n_kv_head: G16_KV,
+                    head_dim: G16_D,
+                    n_rot: 0,
+                    has_gate: true,
+                    slot: SlotMode::Position,
+                    rows: G16_CELLS,
+                    ld: G16_LD,
+                },
+                rope: ROPE,
+                admit_pos: 0,
+                proj: proj_row,
+                norms: Some((
+                    fx.qn_b.range(0, G16_D * 4).unwrap(),
+                    fx.kn_b.range(0, G16_D * 4).unwrap(),
+                )),
+                k_rows: k.range(0, G16_KV_ROW).unwrap(),
+                v_rows: v.range(0, G16_KV_ROW).unwrap(),
+                q: q.range(0, G16_Q_ROW).unwrap(),
+                pos: row.step.range(4, 4).unwrap(),
+                status: row.step.range(16, 4).unwrap(),
+                inv_freq: None,
+            },
+        )
+        .expect("prep single g16 nope");
+    rig.ctx
+        .kv8_append(
+            &rig.stream,
+            Kv8Shape::linear(1, G16_KV, G16_D, G16_CELLS, Kv8CodeScale::StoredHalf),
+            Kv8Data {
+                k: k.range(0, G16_KV_ROW).unwrap(),
+                v: v.range(0, G16_KV_ROW).unwrap(),
+                k_codes: row.k_codes.range(0, G16_CODE_BYTES).unwrap(),
+                k_scales: row.k_scales.range(0, G16_SCALE_BYTES).unwrap(),
+                v_codes: row.v_codes.range(0, G16_CODE_BYTES).unwrap(),
+                v_scales: row.v_scales.range(0, G16_SCALE_BYTES).unwrap(),
+            },
+            row.step.range(4, 4).unwrap(),
+            row.step.range(16, 4).unwrap(),
+        )
+        .expect("append single g16 nope");
+    let call_base = AttnQ8Shape {
+        m: 1,
+        n_head: G16_HEAD,
+        n_kv_head: G16_KV,
+        head_dim: G16_D,
+        cells: G16_CELLS,
+        ld: G16_LD,
+    };
+    rig.ctx
+        .attn_decode_q8(
+            &rig.stream,
+            AttnDecodeQ8Call {
+                shape: call_base,
+                span: AttnSpan::FULL,
+                split: fx.split,
+                scale: fx.scale,
+                q: q.range(0, G16_Q_ROW).unwrap(),
+                proj: Some(proj_row),
+                k_codes: row.k_codes.range(0, G16_CODE_BYTES).unwrap(),
+                k_scales: row.k_scales.range(0, G16_SCALE_BYTES).unwrap(),
+                v_codes: row.v_codes.range(0, G16_CODE_BYTES).unwrap(),
+                v_scales: row.v_scales.range(0, G16_SCALE_BYTES).unwrap(),
+                kv_len: row.step.range(8, 4).unwrap(),
+                part: part.range(0, part_bytes_1).unwrap(),
+                out: out.range(0, G16_Q_ROW).unwrap(),
+            },
+        )
+        .expect("decode single g16 nope");
+    rig.ctx
+        .attn_decode_q8_with_q8(
+            &rig.stream,
+            AttnDecodeQ8Call {
+                shape: call_base,
+                span: AttnSpan::FULL,
+                split: short_split,
+                scale: fx.scale,
+                q: q.range(0, G16_Q_ROW).unwrap(),
+                proj: Some(proj_row),
+                k_codes: row.k_codes.range(0, G16_CODE_BYTES).unwrap(),
+                k_scales: row.k_scales.range(0, G16_SCALE_BYTES).unwrap(),
+                v_codes: row.v_codes.range(0, G16_CODE_BYTES).unwrap(),
+                v_scales: row.v_scales.range(0, G16_SCALE_BYTES).unwrap(),
+                kv_len: row.step.range(8, 4).unwrap(),
+                part: part_s.range(0, part_bytes_short).unwrap(),
+                out: out_s.range(0, G16_Q_ROW).unwrap(),
+            },
+            Some(q8_s.range(0, fx.q8_row_bytes).unwrap()),
+            None,
+            None,
+        )
+        .expect("decode short_k g16 nope");
+    assert_eq!(
+        rig.read(&q, G16_Q_ROW),
+        q_many[r * G16_Q_ROW..(r + 1) * G16_Q_ROW],
+        "g16 nope q row {r}"
+    );
+    assert_eq!(
+        rig.read(&k, G16_KV_ROW),
+        k_many[r * G16_KV_ROW..(r + 1) * G16_KV_ROW],
+        "g16 nope k_rows row {r}"
+    );
+    assert_eq!(
+        rig.read(&v, G16_KV_ROW),
+        v_many[r * G16_KV_ROW..(r + 1) * G16_KV_ROW],
+        "g16 nope v_rows row {r}"
+    );
+    assert_eq!(
+        rig.read(&out, G16_Q_ROW),
+        out_many[r * G16_Q_ROW..(r + 1) * G16_Q_ROW],
+        "g16 nope multi vs single split out row {r}"
+    );
+    for (name, x, y, len) in [
+        ("k_codes", &many_row.k_codes, &row.k_codes, G16_CODE_BYTES),
+        (
+            "k_scales",
+            &many_row.k_scales,
+            &row.k_scales,
+            G16_SCALE_BYTES,
+        ),
+        ("v_codes", &many_row.v_codes, &row.v_codes, G16_CODE_BYTES),
+        (
+            "v_scales",
+            &many_row.v_scales,
+            &row.v_scales,
+            G16_SCALE_BYTES,
+        ),
+        ("step", &many_row.step, &row.step, STEP_BYTES),
+    ] {
+        assert_eq!(
+            rig.read(x, len),
+            rig.read(y, len),
+            "g16 nope {name} row {r}"
+        );
+    }
+    let multi_f32 = testkit::floats(&out_many[r * G16_Q_ROW..(r + 1) * G16_Q_ROW]);
+    let short_f32 = testkit::floats(&rig.read(&out_s, G16_Q_ROW));
+    let max_err = multi_f32
+        .iter()
+        .zip(&short_f32)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let q8_ref = &q8_many[r * fx.q8_row_bytes..(r + 1) * fx.q8_row_bytes];
+    let q8_dir = rig.read(&q8_s, fx.q8_row_bytes);
+    let max_q_diff = q8_ref
+        .as_chunks::<36>()
+        .0
+        .iter()
+        .zip(q8_dir.as_chunks::<36>().0)
+        .flat_map(|(a, b)| {
+            a[4..]
+                .iter()
+                .zip(&b[4..])
+                .map(|(&x, &y)| (i32::from(x as i8) - i32::from(y as i8)).abs())
+        })
+        .max()
+        .unwrap_or(0);
+    (max_err, max_q_diff)
+}
+
+#[test]
+fn g16_d128_nope_multi_rows_match_single_row_and_measure_short_k_drift() {
+    use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
+    use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
+
+    if !testkit::device_present("g16 d128 nope multi-row q8 parity") {
+        return;
+    }
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x5040_1612_8000_0001);
+    let positions = [48i32, 49, 55, 130];
+    let n = positions.len();
+    let rows: Vec<RowBytes> = positions
+        .iter()
+        .map(|&p| g16_nope_row_bytes(&mut rng, p))
+        .collect();
+    let proj = normal(&mut rng, n * G16_LD, 1.0);
+    let q_norm: Vec<f32> = normal(&mut rng, G16_D, 0.2)
+        .iter()
+        .map(|v| v + 1.0)
+        .collect();
+    let k_norm: Vec<f32> = normal(&mut rng, G16_D, 0.2)
+        .iter()
+        .map(|v| v + 1.0)
+        .collect();
+    let fx = G16NopeFixture {
+        rig: &rig,
+        proj_b: rig.up(&proj),
+        qn_b: rig.up(&q_norm),
+        kn_b: rig.up(&k_norm),
+        split: AttnSplit::Q8,
+        scale: (G16_D as f32).sqrt().recip(),
+        q8_row_bytes: q8_1_bytes(G16_HEAD * G16_D, 1).unwrap(),
+    };
+    let proj_bytes = n * G16_LD * 4;
+    let part_bytes = attn_q8_part_bytes_for(n, G16_HEAD, G16_D, fx.split.max_splits).unwrap();
+    let many: Vec<RowBuffers> = rows.iter().map(|r| upload_row(&rig, r)).collect();
+    let kv_rows_many: Vec<KvRow<'_>> = many
+        .iter()
+        .map(|b| KvRow {
+            k_codes: b.k_codes.range(0, G16_CODE_BYTES).unwrap(),
+            k_scales: b.k_scales.range(0, G16_SCALE_BYTES).unwrap(),
+            v_codes: b.v_codes.range(0, G16_CODE_BYTES).unwrap(),
+            v_scales: b.v_scales.range(0, G16_SCALE_BYTES).unwrap(),
+            step: b.step.range(0, STEP_BYTES).unwrap(),
+            cells: G16_CELLS,
+        })
+        .collect();
+    let table = rig.ctx.kv_rows(&kv_rows_many).expect("kv table");
+    let (q_m, k_m, v_m) = (
+        rig.filled(SENTINEL, n * G16_Q_ROW),
+        rig.filled(SENTINEL, n * G16_KV_ROW),
+        rig.filled(SENTINEL, n * G16_KV_ROW),
+    );
+    let (part_m, out_m) = (
+        rig.filled(SENTINEL, part_bytes),
+        rig.filled(SENTINEL, n * G16_Q_ROW),
+    );
+    let q8_m = rig.filled(SENTINEL, n * fx.q8_row_bytes);
+
+    rig.ctx
+        .attn_prep_multi(
+            &rig.stream,
+            PrepMultiCall {
+                n_head: G16_HEAD,
+                n_kv_head: G16_KV,
+                head_dim: G16_D,
+                n_rot: 0,
+                ld: G16_LD,
+                rope: ROPE,
+                proj: fx.proj_b.range(0, proj_bytes).unwrap(),
+                norms: Some((
+                    fx.qn_b.range(0, G16_D * 4).unwrap(),
+                    fx.kn_b.range(0, G16_D * 4).unwrap(),
+                )),
+                k_rows: k_m.range(0, n * G16_KV_ROW).unwrap(),
+                v_rows: v_m.range(0, n * G16_KV_ROW).unwrap(),
+                q: q_m.range(0, n * G16_Q_ROW).unwrap(),
+                ring: 0,
+                rows: &table,
+                inv_freq: None,
+            },
+        )
+        .expect("prep many g16 nope");
+    rig.ctx
+        .kv8_append_multi(
+            &rig.stream,
+            AppendMultiCall {
+                shape: Kv8Shape::linear(n, G16_KV, G16_D, G16_CELLS, Kv8CodeScale::StoredHalf),
+                k: k_m.range(0, n * G16_KV_ROW).unwrap(),
+                v: v_m.range(0, n * G16_KV_ROW).unwrap(),
+                rows: &table,
+            },
+        )
+        .expect("append many g16 nope");
+    rig.ctx
+        .attn_decode_q8_multi(
+            &rig.stream,
+            DecodeMultiCall {
+                shape: AttnQ8Shape {
+                    m: n,
+                    n_head: G16_HEAD,
+                    n_kv_head: G16_KV,
+                    head_dim: G16_D,
+                    cells: G16_CELLS,
+                    ld: G16_LD,
+                },
+                span: AttnSpan::FULL,
+                split: fx.split,
+                scale: fx.scale,
+                q: q_m.range(0, n * G16_Q_ROW).unwrap(),
+                proj: Some(fx.proj_b.range(0, proj_bytes).unwrap()),
+                rows: &table,
+                part: part_m.range(0, part_bytes).unwrap(),
+                out: out_m.range(0, n * G16_Q_ROW).unwrap(),
+            },
+        )
+        .expect("decode many g16 nope");
+    rig.ctx
+        .quantize_q8_1(
+            &rig.stream,
+            QuantizeCall {
+                x: out_m.range(0, n * G16_Q_ROW).unwrap(),
+                y: q8_m.range(0, n * fx.q8_row_bytes).unwrap(),
+                k: G16_HEAD * G16_D,
+                ncols: n,
+            },
+        )
+        .expect("quantize multi out");
+    let (q_many, k_many, v_many, out_many, q8_many) = (
+        rig.read(&q_m, n * G16_Q_ROW),
+        rig.read(&k_m, n * G16_KV_ROW),
+        rig.read(&v_m, n * G16_KV_ROW),
+        rig.read(&out_m, n * G16_Q_ROW),
+        rig.read(&q8_m, n * fx.q8_row_bytes),
+    );
+    let single: Vec<RowBuffers> = rows.iter().map(|r| upload_row(&rig, r)).collect();
+    let (mut worst_short_f32, mut worst_short_q8_diff) = (0.0f32, 0i32);
+    for (r, row) in single.iter().enumerate() {
+        let (err, qdiff) = check_g16_nope_single_row(
+            &fx,
+            r,
+            &many[r],
+            row,
+            (&q_many, &k_many, &v_many, &out_many, &q8_many),
+        );
+        worst_short_f32 = worst_short_f32.max(err);
+        worst_short_q8_diff = worst_short_q8_diff.max(qdiff);
+    }
+    eprintln!(
+        "g16_d128_nope_multi_rows: bit-exact vs single-row split; vs short_k worst_f32={worst_short_f32:e} worst_q8_diff={worst_short_q8_diff}"
+    );
+    assert!(
+        worst_short_f32 < 1e-5,
+        "g16 nope short_k f32 drift {worst_short_f32:e}"
+    );
+    assert!(
+        worst_short_q8_diff <= 1,
+        "g16 nope short_k q8_1 diff {worst_short_q8_diff}"
+    );
+}
