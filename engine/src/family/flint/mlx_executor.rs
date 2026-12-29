@@ -100,6 +100,23 @@ impl FlintSession {
     pub(super) fn snapshot_prefix_now(&self) -> super::mlx_state::PrefixSnapshot {
         self.state.snapshot_prefix()
     }
+
+    /// Current cached KV position of this session (test-only inspection for SWA wrap checks).
+    #[cfg(test)]
+    pub(super) fn pos(&self) -> u32 {
+        self.state.pos
+    }
+
+    /// Constructs a fresh empty session for multi-session test harnesses without exposing fields.
+    #[cfg(test)]
+    pub(super) fn new_for_test() -> Self {
+        Self {
+            state: State::new(),
+            core: DecodeSession::default(),
+            request_prefill_piece: None,
+            prefill_pair: false,
+        }
+    }
 }
 
 pub(super) struct Step<'a> {

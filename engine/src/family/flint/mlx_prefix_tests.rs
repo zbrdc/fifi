@@ -858,3 +858,407 @@ fn engine_vocab(engine: &FlintExecutor) -> usize {
     // validates vocab against the tokenizer's.
     engine.vocab
 }
+
+/// Test-only multi-session wrapper that lifts `max_seqs` above `1` without changing production
+/// `FlintExecutor::max_seqs()`. Every window call still executes `crate::family::window::decode_window`
+/// and `FlintExecutor`'s real `WindowRows` implementation (`Model::decode_rows`).
+struct MultiSessionFlint<'a>(&'a mut FlintExecutor, usize);
+
+impl ExecutorOps for MultiSessionFlint<'_> {
+    type Session = FlintSession;
+
+    fn max_seqs(&self) -> usize {
+        self.1
+    }
+
+    fn decode_window(
+        &mut self,
+        sessions: &mut [&mut FlintSession],
+        generations: &mut [&mut crate::family::executor::GenerationState],
+    ) -> Result<Vec<Result<crate::tokenizer::DecodeBatch, crate::EngError>>, crate::EngError> {
+        crate::family::window::decode_window(self, sessions, generations)
+    }
+
+    fn check_prompt(&self, prompt_tokens: usize) -> Result<(), crate::EngError> {
+        self.0.check_prompt(prompt_tokens)
+    }
+
+    fn history<'s>(&self, st: &'s FlintSession) -> &'s [u32] {
+        self.0.history(st)
+    }
+
+    fn reset(&mut self, st: &mut FlintSession) -> Result<(), crate::EngError> {
+        self.0.reset(st)
+    }
+
+    fn prefill(&mut self, st: &mut FlintSession, toks: &[u32]) -> Result<(), crate::EngError> {
+        self.0.prefill(st, toks)
+    }
+
+    fn decode(
+        &mut self,
+        st: &mut FlintSession,
+        generation: &mut crate::family::executor::GenerationState,
+    ) -> Result<crate::tokenizer::DecodeBatch, crate::EngError> {
+        self.0.decode(st, generation)
+    }
+
+    fn boundary(&mut self, st: &mut FlintSession) {
+        self.0.boundary(st);
+    }
+}
+
+impl crate::family::window::WindowRows for MultiSessionFlint<'_> {
+    type Stepper<'a>
+        = super::mlx_executor::Step<'a>
+    where
+        Self: 'a;
+    type Permit = ();
+    const OPERATION: &'static str = "flint";
+
+    fn split<'a>(
+        &'a mut self,
+        st: &'a mut FlintSession,
+    ) -> (
+        &'a mut crate::family::session::DecodeSession,
+        super::mlx_executor::Step<'a>,
+        crate::family::session::Limits<'a>,
+    ) {
+        <FlintExecutor as crate::family::window::WindowRows>::split(self.0, st)
+    }
+
+    fn check_row(&self, st: &FlintSession, token: u32) -> Result<(), crate::EngError> {
+        <FlintExecutor as crate::family::window::WindowRows>::check_row(self.0, st, token)
+    }
+
+    fn row_growth(&self, st: &FlintSession) -> Result<u64, crate::EngError> {
+        <FlintExecutor as crate::family::window::WindowRows>::row_growth(self.0, st)
+    }
+
+    fn reserve_growth(&mut self, bytes: u64) -> Result<(), crate::EngError> {
+        <FlintExecutor as crate::family::window::WindowRows>::reserve_growth(self.0, bytes)
+    }
+
+    fn step_rows(
+        &mut self,
+        sessions: &mut [&mut FlintSession],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, crate::EngError> {
+        <FlintExecutor as crate::family::window::WindowRows>::step_rows(self.0, sessions, tokens)
+    }
+}
+
+/// Live `flint-int4` MLX multi-session `decode_window` parity and throughput A/B qualification.
+///
+/// Compares solo sequential `FlintExecutor::decode()` (default `async_chain=on`, `ring_view=on`,
+/// `step_greedy`) against batched `crate::family::window::decode_window()` over
+/// `FlintExecutor`'s `WindowRows` (`Model::decode_rows`) for `m=2` short, `m=4` short, and `m=2`
+/// staggered SWA ring wrap (`pos > WINDOW=513`). Run with `FLINT_MODEL_DIR` and optionally
+/// `FIFI_FLINT_MLX_CONTEXT_LIMIT=8192`.
+#[test]
+#[ignore = "explicit Mac GPU allocation; real flint-int4 live multi-session decode_window A/B"]
+fn flint_mlx_live_decode_window_parity_and_ab() {
+    use crate::family::executor::GenerationState;
+    use crate::tokenizer::IncrementalDecoder;
+    use std::time::Instant;
+
+    const MAX_TOKENS: u32 = 64;
+    let _serial = crate::native_test_lock();
+    let root = std::env::var_os("FLINT_MODEL_DIR")
+        .or_else(|| std::env::var_os("FLINT_QUAL_MODEL"))
+        .map_or_else(|| Path::new("/not-set").to_path_buf(), Into::into);
+    assert!(
+        root.is_dir(),
+        "set FLINT_MODEL_DIR to the local flint-int4 directory (got {})",
+        root.display()
+    );
+
+    let bundle = factory::load_tokenizer(&root).expect("load Flint tokenizer");
+    let eos = bundle.eos_token_ids().to_vec();
+    let vocab = bundle.vocab_size() as usize;
+
+    let t_open = Instant::now();
+    let (mut engine, mut base_session) =
+        FlintExecutor::open(&root, eos, vocab, [0u8; 32]).expect("open live Flint MLX executor");
+    let load_s = t_open.elapsed().as_secs_f64();
+    let mem_open = engine
+        .model
+        .kernels
+        .memory_stats()
+        .expect("memory_stats after open");
+    eprintln!(
+        "FLINT_MLX_OPEN load_s={load_s:.3} context_limit={} prefill_piece={} async_chain={} ring_view={} coalesce_residual={} active_mib={:.1} cache_mib={:.1} peak_mib={:.1}",
+        engine.context_limit,
+        engine.prefill_piece,
+        super::mlx_forward::async_chain_flagged(),
+        super::mlx_forward::ring_view_flagged(),
+        super::mlx_forward::coalesce_residual_flagged(),
+        mem_open.active as f64 / (1024.0 * 1024.0),
+        mem_open.cache as f64 / (1024.0 * 1024.0),
+        mem_open.peak as f64 / (1024.0 * 1024.0),
+    );
+
+    let prompt_texts = [
+        "List the first twenty prime numbers separated by commas, with no extra commentary.",
+        "Write a concise three-sentence explanation of why ocean tides follow the Moon's orbit around Earth.",
+        "Compute 17 * 23, 19 * 29, and 31 * 37 step by step on separate lines.",
+        "Give four bullet points comparing solid-state drives and spinning hard drives for random reads.",
+    ];
+    let short_prompts: Vec<Vec<u32>> = prompt_texts
+        .iter()
+        .map(|text| bundle.tokenizer().encode(text).expect("encode prompt"))
+        .collect();
+    let mut wrap_prompt = Vec::with_capacity(580);
+    while wrap_prompt.len() < 560 {
+        wrap_prompt.extend_from_slice(&short_prompts[1]);
+    }
+    wrap_prompt.truncate(560);
+
+    // Warm up solo and 2-row batched graphs before timing.
+    {
+        engine.reset(&mut base_session).expect("warm solo reset");
+        feed(&mut engine, &mut base_session, &short_prompts[0]);
+        let mut g = GenerationState::non_sampling(IncrementalDecoder::new(bundle.tokenizer()))
+            .with_max_tokens(2);
+        for _ in 0..2 {
+            let b = engine.decode(&mut base_session, &mut g).expect("warm solo");
+            if b.finish.is_some() {
+                break;
+            }
+        }
+        let mut w0 = FlintSession::new_for_test();
+        let mut w1 = FlintSession::new_for_test();
+        engine.reset(&mut w0).expect("warm w0 reset");
+        engine.reset(&mut w1).expect("warm w1 reset");
+        feed(&mut engine, &mut w0, &short_prompts[0]);
+        feed(&mut engine, &mut w1, &short_prompts[1]);
+        let mut g0 = GenerationState::non_sampling(IncrementalDecoder::new(bundle.tokenizer()))
+            .with_max_tokens(2);
+        let mut g1 = GenerationState::non_sampling(IncrementalDecoder::new(bundle.tokenizer()))
+            .with_max_tokens(2);
+        let mut multi = MultiSessionFlint(&mut engine, 2);
+        for _ in 0..2 {
+            let _ = multi
+                .decode_window(&mut [&mut w0, &mut w1], &mut [&mut g0, &mut g1])
+                .expect("warm batched");
+        }
+        // Warm up m=4 shapes and SWA ring-wrap attention before timing.
+        let mut w4: Vec<FlintSession> = (0..4).map(|_| FlintSession::new_for_test()).collect();
+        for (s, prompt) in w4.iter_mut().zip(&short_prompts) {
+            engine.reset(s).expect("warm w4 reset");
+            feed(&mut engine, s, prompt);
+        }
+        let mut g4: Vec<GenerationState> = (0..4)
+            .map(|_| {
+                GenerationState::non_sampling(IncrementalDecoder::new(bundle.tokenizer()))
+                    .with_max_tokens(2)
+            })
+            .collect();
+        {
+            let mut multi = MultiSessionFlint(&mut engine, 4);
+            let mut srefs: Vec<_> = w4.iter_mut().collect();
+            let mut grefs: Vec<_> = g4.iter_mut().collect();
+            let _ = multi
+                .decode_window(&mut srefs, &mut grefs)
+                .expect("warm m=4");
+        }
+        drop(w4);
+        let mut ww0 = FlintSession::new_for_test();
+        let mut ww1 = FlintSession::new_for_test();
+        engine.reset(&mut ww0).expect("warm wrap0 reset");
+        engine.reset(&mut ww1).expect("warm wrap1 reset");
+        feed(&mut engine, &mut ww0, &short_prompts[0]);
+        feed(&mut engine, &mut ww1, &wrap_prompt);
+        let mut gw0 = GenerationState::non_sampling(IncrementalDecoder::new(bundle.tokenizer()))
+            .with_max_tokens(1);
+        let mut gw1 = GenerationState::non_sampling(IncrementalDecoder::new(bundle.tokenizer()))
+            .with_max_tokens(1);
+        let mut multi = MultiSessionFlint(&mut engine, 2);
+        let _ = multi
+            .decode_window(&mut [&mut ww0, &mut ww1], &mut [&mut gw0, &mut gw1])
+            .expect("warm swa wrap");
+        engine.reset(&mut base_session).expect("warm base cleanup");
+    }
+
+    let cases: [(&str, Vec<&[u32]>, bool); 3] = [
+        (
+            "flint_mlx_m2_short",
+            vec![&short_prompts[0], &short_prompts[1]],
+            false,
+        ),
+        (
+            "flint_mlx_m4_short",
+            vec![
+                &short_prompts[0],
+                &short_prompts[1],
+                &short_prompts[2],
+                &short_prompts[3],
+            ],
+            false,
+        ),
+        (
+            "flint_mlx_m2_swa_wrap",
+            vec![&short_prompts[0], &wrap_prompt],
+            true,
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (case_name, prompts, expect_swa_wrap) in cases {
+        let m = prompts.len();
+
+        // 1. Solo sequential baseline (`FlintExecutor::decode`).
+        let mut solo_toks: Vec<Vec<u32>> = vec![Vec::new(); m];
+        let mut solo_per_s: Vec<f64> = vec![0.0; m];
+        let mut solo_decode_s = 0.0f64;
+        let t_solo = Instant::now();
+        for (slot, prompt) in prompts.iter().enumerate() {
+            engine.reset(&mut base_session).expect("solo reset");
+            feed(&mut engine, &mut base_session, prompt);
+            let mut state_gen =
+                GenerationState::non_sampling(IncrementalDecoder::new(bundle.tokenizer()))
+                    .with_max_tokens(MAX_TOKENS);
+            let t_slot = Instant::now();
+            for _ in 0..MAX_TOKENS {
+                let batch = engine
+                    .decode(&mut base_session, &mut state_gen)
+                    .expect("solo decode");
+                solo_toks[slot].extend_from_slice(&batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            let slot_s = t_slot.elapsed().as_secs_f64();
+            solo_decode_s += slot_s;
+            solo_per_s[slot] = if slot_s > 0.0 {
+                solo_toks[slot].len() as f64 / slot_s
+            } else {
+                0.0
+            };
+        }
+        let solo_s = t_solo.elapsed().as_secs_f64();
+        let solo_total_toks: usize = solo_toks.iter().map(Vec::len).sum();
+        let solo_agg_tok_s = if solo_decode_s > 0.0 {
+            solo_total_toks as f64 / solo_decode_s
+        } else {
+            0.0
+        };
+        engine
+            .reset(&mut base_session)
+            .expect("release solo KV before batched phase");
+
+        // 2. Batched `decode_window` across `m` fresh sessions.
+        let mut sessions: Vec<FlintSession> =
+            (0..m).map(|_| FlintSession::new_for_test()).collect();
+        let mut prefill_pos = Vec::with_capacity(m);
+        for (s, prompt) in sessions.iter_mut().zip(&prompts) {
+            engine.reset(s).expect("batched reset");
+            feed(&mut engine, s, prompt);
+            prefill_pos.push(s.pos());
+        }
+        if expect_swa_wrap {
+            assert!(
+                prefill_pos[1] > super::mlx_state::WINDOW,
+                "expected SWA wrap prefill pos > {}, got {}",
+                super::mlx_state::WINDOW,
+                prefill_pos[1]
+            );
+        }
+        let mut gens: Vec<GenerationState> = (0..m)
+            .map(|_| {
+                GenerationState::non_sampling(IncrementalDecoder::new(bundle.tokenizer()))
+                    .with_max_tokens(MAX_TOKENS)
+            })
+            .collect();
+        let mut done = vec![false; m];
+        let mut batched_toks: Vec<Vec<u32>> = vec![Vec::new(); m];
+        let t_batch = Instant::now();
+        {
+            let mut multi = MultiSessionFlint(&mut engine, m);
+            for _ in 0..MAX_TOKENS {
+                let mut active_idx = Vec::with_capacity(m);
+                let mut sess_refs = Vec::with_capacity(m);
+                let mut gen_refs = Vec::with_capacity(m);
+                for (slot, ((s, g), &finished)) in sessions
+                    .iter_mut()
+                    .zip(gens.iter_mut())
+                    .zip(&done)
+                    .enumerate()
+                {
+                    if !finished {
+                        active_idx.push(slot);
+                        sess_refs.push(s);
+                        gen_refs.push(g);
+                    }
+                }
+                if active_idx.is_empty() {
+                    break;
+                }
+                let out = multi
+                    .decode_window(&mut sess_refs, &mut gen_refs)
+                    .expect("batched decode_window");
+                assert_eq!(out.len(), active_idx.len());
+                for (slot, row) in active_idx.into_iter().zip(out) {
+                    let batch = row.expect("batched window row ok");
+                    batched_toks[slot].extend_from_slice(&batch.tokens);
+                    if batch.finish.is_some() {
+                        done[slot] = true;
+                    }
+                }
+            }
+        }
+        let batch_decode_s = t_batch.elapsed().as_secs_f64();
+        let batch_total_toks: usize = batched_toks.iter().map(Vec::len).sum();
+        let batch_agg_tok_s = batch_total_toks as f64 / batch_decode_s;
+        let batch_per_s: Vec<f64> = batched_toks
+            .iter()
+            .map(|t| t.len() as f64 / batch_decode_s)
+            .collect();
+        let ratio = batch_agg_tok_s / solo_agg_tok_s;
+
+        let mut all_exact = true;
+        let mut mismatch_details = Vec::new();
+        for slot in 0..m {
+            if batched_toks[slot] != solo_toks[slot] {
+                all_exact = false;
+                let first_diff = batched_toks[slot]
+                    .iter()
+                    .zip(&solo_toks[slot])
+                    .position(|(a, b)| a != b)
+                    .unwrap_or_else(|| batched_toks[slot].len().min(solo_toks[slot].len()));
+                let detail = format!(
+                    "slot={slot} first_diff={first_diff} solo_len={} batch_len={} solo_tok={:?} batch_tok={:?}",
+                    solo_toks[slot].len(),
+                    batched_toks[slot].len(),
+                    solo_toks[slot].get(first_diff),
+                    batched_toks[slot].get(first_diff),
+                );
+                mismatch_details.push(detail);
+            }
+        }
+        if !all_exact {
+            failures.push(format!("{case_name}: {}", mismatch_details.join("; ")));
+        }
+
+        let mem = engine
+            .model
+            .kernels
+            .memory_stats()
+            .expect("memory_stats after case");
+        eprintln!(
+            "FLINT_MLX_AB case={case_name} m={m} prefill_pos={prefill_pos:?} solo_toks={solo_total_toks} solo_decode_s={solo_decode_s:.6} solo_wall_incl_prefill_s={solo_s:.6} solo_agg_tok_s={solo_agg_tok_s:.6} solo_per_s={solo_per_s:.2?} batch_toks={batch_total_toks} batch_decode_s={batch_decode_s:.6} batch_agg_tok_s={batch_agg_tok_s:.6} batch_per_s={batch_per_s:.2?} ratio={ratio:.4} exact={all_exact} active_mib={:.1} cache_mib={:.1} peak_mib={:.1}",
+            mem.active as f64 / (1024.0 * 1024.0),
+            mem.cache as f64 / (1024.0 * 1024.0),
+            mem.peak as f64 / (1024.0 * 1024.0),
+        );
+        if !mismatch_details.is_empty() {
+            eprintln!("FLINT_MLX_AB_MISMATCH case={case_name} {mismatch_details:?}");
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Flint MLX live decode_window parity mismatches: {}",
+        failures.join(" | ")
+    );
+}
