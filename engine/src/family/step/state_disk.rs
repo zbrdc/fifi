@@ -3269,16 +3269,28 @@ impl HostSnapshotReuse {
         })
     }
 
+    #[cfg_attr(
+        not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code, reason = "used by pooled Metal HostSnapshotReuse")
+    )]
     pub(crate) fn prefix_store_match_len(&self, prompt: &[u32]) -> usize {
         self.prefix.longest_candidate_len(prompt, &()).unwrap_or(0)
     }
 
+    #[cfg_attr(
+        not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code, reason = "used by pooled Metal HostSnapshotReuse")
+    )]
     pub(crate) fn disk_match_len(&self, prompt: &[u32]) -> usize {
         self.disk
             .as_ref()
             .map_or(0, |d| d.longest_disk_candidate_len(prompt))
     }
 
+    #[cfg_attr(
+        not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code, reason = "used by pooled Metal HostSnapshotReuse")
+    )]
     pub(crate) fn evict_one_prefix_entry(&mut self, protect: Option<u64>) -> Option<u64> {
         let before: u64 = self
             .prefix
