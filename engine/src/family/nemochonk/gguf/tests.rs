@@ -310,6 +310,7 @@ pub(crate) fn write_admission_four_moe_fixture(dir: &Path) -> PathBuf {
 
 fn four_moe_mixed_quant_geometry() -> GgufGeometry {
     let mut geometry = tiny_geometry();
+    geometry.dim = 64;
     geometry.latent = 256;
     geometry.expert_ff = 256;
     geometry.experts = 32;
