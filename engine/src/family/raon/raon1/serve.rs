@@ -332,7 +332,6 @@ mod device {
     #[cfg(test)]
     use crate::family::raon::raon1::cuda::Raon1Device;
     use crate::family::raon::raon1::cuda::{CHUNK, RaonLoadMode, open_raon1_card};
-    use crate::family::step::card_device::acquire_card_guard;
     use crate::family::step::pooled_host::pooled_reuse_gguf_disk;
     #[cfg(test)]
     use crate::family::step::stepper::DeviceStepper;
@@ -427,14 +426,13 @@ mod device {
             EngError::Checkpoint("raon1 serve: the vocabulary exceeds usize".into())
         })?;
         let wanted = context_limit.map(|limit| limit as usize);
-        let mut guard = acquire_card_guard()?;
         let (engine, context) = spawn_planned_either(
             CHUNK,
             ready_note,
             "raon1",
             move |_, announce| {
                 let t_all = std::time::Instant::now();
-                let opened = open_raon1_card(&path, wanted, load_mode, &mut guard, &mut |_| {})?;
+                let opened = open_raon1_card(&path, wanted, load_mode, &mut |_| {})?;
                 validate_vocab(opened.card.step.vocab(), &eos, vocab)?;
                 let (ceiling, trained_ceiling, header, pos_enc, is_pooled) = (
                     opened.ceiling,

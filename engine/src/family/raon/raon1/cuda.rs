@@ -3,8 +3,8 @@
 //! Shared `family::step` modules execute all chunk walks, decode steps, graph replay, KV state,
 //! pooled sessions, snapshots, progressive KV, MoE eviction, and compact scoring.
 //! This module retains Raon-1 GGUF selection, MLA factor upload, and joined convolution tap upload.
-//! It also keeps the admission demand summary and a `#[cfg(test)]` [`Raon1Device`] wrapper that
-//! frees test `CudaWeights` between multi-load device restart tests (`TODO(#209)`).
+//! It also keeps the admission demand summary and a `#[cfg(test)]` [`Raon1Device`] wrapper over
+//! [`CardDevice`] (`LoopStep` owns `Rc<CudaWeights>` directly and frees it on drop).
 
 use std::path::Path;
 use std::rc::Rc;
@@ -24,7 +24,6 @@ use crate::family::mem::moe_evict::{
 use crate::family::project::cuda::{
     BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, Reserve, WeightLayout, served_admission,
 };
-use crate::family::session_park::SingleEngineGuard;
 use crate::family::step::attend::latent;
 use crate::family::step::card_device::CardDevice;
 use crate::family::step::dormant_exec::{StepPlanSpec, plan_device_kv_tier_for_store};
@@ -501,7 +500,6 @@ fn load_raon1_parts(
 
 fn build_raon1_card(
     parts: PreparedRaon1Load,
-    weights_ref: &'static CudaWeights,
 ) -> Result<(CardDevice, Raon1Model, PositionEncoding, bool, bool, f64), EngError> {
     let t_step = std::time::Instant::now();
     let ctx_for_binding = Rc::clone(&parts.ctx);
@@ -604,7 +602,7 @@ fn build_raon1_card(
     let has_expert_store = expert_store.is_some();
     let mut step = LoopStep::open_spec_with_dormant_plan(
         parts.ctx,
-        weights_ref,
+        Rc::new(parts.weights),
         desc,
         parts.initial_cells,
         false,
@@ -654,41 +652,16 @@ fn build_raon1_card(
 }
 
 /// Opens Raon-1 once onto shared [`CardDevice`] + [`LoopStep<'static>`].
-/// Production callers own process lifetime via `guard` and `Box::leak` (`TODO(#209)`).
+/// `LoopStep` owns `Rc<CudaWeights>` directly and releases device memory on drop.
 pub(crate) fn open_raon1_card(
     path: &Path,
     context_limit: Option<usize>,
     mode: RaonLoadMode,
-    guard: &mut SingleEngineGuard,
     announce: &mut dyn FnMut(usize),
 ) -> Result<OpenedRaon1Card, EngError> {
     let parts = load_raon1_parts(path, context_limit, mode, announce)?;
     let (ceiling, trained_ceiling) = (parts.ceiling, parts.trained_ceiling);
-    let weights_ref: &'static CudaWeights = Box::leak(Box::new(parts.weights));
-    // Re-wrap parts without the moved `weights` field by passing a clean tuple helper.
-    let (card, model, pos_enc, pooled, _auto_park, device_load_ms) = build_raon1_card_with_leaked(
-        parts.ctx,
-        parts.model,
-        parts.spec,
-        parts.hy,
-        parts.layers,
-        parts.recurrence,
-        parts.factors,
-        parts.mla_of_slot,
-        parts.derived,
-        parts.expert_store,
-        parts.ceiling,
-        parts.trained_ceiling,
-        parts.initial_cells,
-        parts.kv_per_position,
-        parts.pooled,
-        parts.auto_park_qualified,
-        parts.t_start,
-        parts.profile_on,
-        parts.timings_ms,
-        weights_ref,
-    )?;
-    guard.commit();
+    let (card, model, pos_enc, pooled, _auto_park, device_load_ms) = build_raon1_card(parts)?;
     Ok(OpenedRaon1Card {
         card,
         header: model.weights().header().clone(),
@@ -698,56 +671,6 @@ pub(crate) fn open_raon1_card(
         trained_ceiling,
         device_load_ms,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_raon1_card_with_leaked(
-    ctx: Rc<CudaContext>,
-    model: Raon1Model,
-    spec: Raon1Spec,
-    hy: Hyper,
-    layers: Vec<Layer>,
-    recurrence: RecurrenceDescriptor,
-    factors: Vec<latent::LatentFactors>,
-    mla_of_slot: Vec<usize>,
-    derived: CudaWeights,
-    expert_store: Option<CompactedExpertStore>,
-    ceiling: usize,
-    trained_ceiling: usize,
-    initial_cells: usize,
-    kv_per_position: u64,
-    pooled: bool,
-    auto_park_qualified: bool,
-    t_start: std::time::Instant,
-    profile_on: bool,
-    timings_ms: [f64; 4],
-    weights_ref: &'static CudaWeights,
-) -> Result<(CardDevice, Raon1Model, PositionEncoding, bool, bool, f64), EngError> {
-    build_raon1_card(
-        PreparedRaon1Load {
-            ctx,
-            model,
-            spec,
-            hy,
-            layers,
-            recurrence,
-            factors,
-            mla_of_slot,
-            derived,
-            weights: CudaWeights::from_weights(Vec::new())?,
-            expert_store,
-            ceiling,
-            trained_ceiling,
-            initial_cells,
-            kv_per_position,
-            pooled,
-            auto_park_qualified,
-            t_start,
-            profile_on,
-            timings_ms,
-        },
-        weights_ref,
-    )
 }
 
 #[cfg(test)]
@@ -801,29 +724,9 @@ mod test_harness {
         raon_plan_spec(layers, &Hyper::default())?.state_layout(cells, false)
     }
 
-    struct WeightsBoxGuard(*mut CudaWeights);
-
-    impl Drop for WeightsBoxGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: Allocated with `Box::into_raw(Box::new(weights))` and no borrow remains
-                // when `WeightsBoxGuard` drops (either build failed or `Raon1Device` dropped `card`).
-                #[allow(
-                    unsafe_code,
-                    reason = "TODO(#209): reclaim test CudaWeights after CardDevice drops so multi-load RTX 3090 restart tests do not OOM before #209 lands Arc<CudaWeights>"
-                )]
-                unsafe {
-                    drop(Box::from_raw(self.0));
-                }
-            }
-        }
-    }
-
-    /// Test-only owning wrapper over [`CardDevice`] that drops the card before freeing its
-    /// `CudaWeights` so multi-load 19 GiB RTX 3090 restart tests do not OOM (`TODO(#209)`).
+    /// Test-only owning wrapper over [`CardDevice`] (`LoopStep` owns `Rc<CudaWeights>` directly).
     pub(crate) struct Raon1Device {
         card: Option<CardDevice>,
-        _weights: WeightsBoxGuard,
         model: Raon1Model,
         pos_enc: PositionEncoding,
     }
@@ -866,41 +769,10 @@ mod test_harness {
             announce: &mut dyn FnMut(usize),
         ) -> Result<Self, EngError> {
             let parts = load_raon1_parts(path, context_limit, mode, announce)?;
-            let raw = Box::into_raw(Box::new(parts.weights));
-            let weights_guard = WeightsBoxGuard(raw);
-            // SAFETY: `weights_guard` keeps `raw` allocated strictly longer than `card`
-            // (dropped in `Raon1Device::drop` before `weights_guard` drops).
-            #[allow(
-                unsafe_code,
-                reason = "TODO(#209): borrow test-owned CudaWeights as 'static until LoopStep takes Arc<CudaWeights>"
-            )]
-            let weights_ref: &'static CudaWeights = unsafe { &*raw };
             let (card, model, pos_enc, _pooled, _auto_park_qualified, _ms) =
-                build_raon1_card_with_leaked(
-                    parts.ctx,
-                    parts.model,
-                    parts.spec,
-                    parts.hy,
-                    parts.layers,
-                    parts.recurrence,
-                    parts.factors,
-                    parts.mla_of_slot,
-                    parts.derived,
-                    parts.expert_store,
-                    parts.ceiling,
-                    parts.trained_ceiling,
-                    parts.initial_cells,
-                    parts.kv_per_position,
-                    parts.pooled,
-                    parts.auto_park_qualified,
-                    parts.t_start,
-                    parts.profile_on,
-                    parts.timings_ms,
-                    weights_ref,
-                )?;
+                build_raon1_card(parts)?;
             Ok(Self {
                 card: Some(card),
-                _weights: weights_guard,
                 model,
                 pos_enc,
             })
