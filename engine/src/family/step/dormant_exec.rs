@@ -8908,6 +8908,15 @@ impl StepPlanSpec {
         )
     }
 
+    /// Runs pre-load KV format and dormant-topology checks before reading model weights.
+    pub(crate) fn preflight_card_open(&self) -> Result<(), EngError> {
+        self.check_kv_experimental()?;
+        if DormantExecConfig::from_env()?.is_some() {
+            self.check_dormant_topology_support()?;
+        }
+        Ok(())
+    }
+
     /// Declares explicit per-attention-visit K/V plane pairs (including per-visit transforms) for
     /// heterogeneous active-session cache precision.
     #[cfg_attr(
