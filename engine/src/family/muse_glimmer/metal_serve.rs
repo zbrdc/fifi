@@ -631,4 +631,156 @@ mod tests {
             live_f16 - live_q8
         );
     }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "needs MUSE_GLIMMER_GGUF_FILE and MUSE_GLIMMER_TOKENIZER_DIR on Apple Silicon Metal"]
+    fn real_gguf_metal_batched_window_f16_and_int8_qual() {
+        use super::hybrid_spec_from_mapped;
+        use crate::family::MUSE_GLIMMER_PROTOCOL;
+        use crate::family::executor::{ExecutorOps, GenerationState, SerialDecode};
+        use crate::family::kv_format::KvFormat;
+        use crate::family::mem::resource_ledger::ResourceLedger;
+        use crate::family::pooled_sessions::PartHost;
+        use crate::family::session::DecodeSession;
+        use crate::family::step::layout::KV_INT8_G32;
+        use crate::family::step::metal_pooled::{MetalPartHost, open_metal_pooled_sessions};
+        use crate::family::step::metal_runner::{MetalStepRunner, MetalTokenStepper};
+        use crate::tokenizer::{IncrementalDecoder, TokenizerBundle};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let ctx = 4096usize.max(2 * crate::family::cell_pool::INITIAL_CELLS);
+        const CHUNK: usize = 128;
+        const STEPS: usize = 8;
+
+        let path =
+            PathBuf::from(std::env::var("MUSE_GLIMMER_GGUF_FILE").expect("MUSE_GLIMMER_GGUF_FILE"));
+        let tok_dir = PathBuf::from(
+            std::env::var("MUSE_GLIMMER_TOKENIZER_DIR").expect("MUSE_GLIMMER_TOKENIZER_DIR"),
+        );
+        let bundle = TokenizerBundle::load_observed_for(&tok_dir, MUSE_GLIMMER_PROTOCOL)
+            .expect("load Muse Glimmer tokenizer");
+        let eos = bundle.eos_token_ids().to_vec();
+        let vocab = usize::try_from(bundle.vocab_size()).expect("vocab fits usize");
+        let prompt_a = bundle
+            .tokenizer()
+            .encode("Explain why sliding-window attention bounds KV memory growth in one sentence.")
+            .expect("encode prompt A");
+        let prompt_b = bundle
+            .tokenizer()
+            .encode("List three primary colors separated by commas.")
+            .expect("encode prompt B");
+
+        let run_solo = |exec: &mut SerialDecode<MetalTokenStepper>,
+                        prompt: &[u32],
+                        steps: usize|
+         -> (Vec<u32>, f64) {
+            let mut st = DecodeSession::default();
+            exec.reset(&mut st).expect("solo reset");
+            exec.prefill(&mut st, prompt).expect("solo prefill");
+            let mut gen_state =
+                GenerationState::non_sampling(IncrementalDecoder::new(bundle.tokenizer()))
+                    .with_max_tokens(steps as u32);
+            let t0 = Instant::now();
+            for _ in 0..steps {
+                let batch = exec.decode(&mut st, &mut gen_state).expect("solo decode");
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+            (exec.history(&st)[prompt.len()..].to_vec(), elapsed_ms)
+        };
+
+        for (tag, fmt) in [("f16", KvFormat::F16), ("int8_g32", KV_INT8_G32)] {
+            let t_open = Instant::now();
+            let runner = MetalStepRunner::open_gguf_hybrid_with_kv_format(
+                &path,
+                ctx,
+                CHUNK,
+                fmt,
+                hybrid_spec_from_mapped,
+            )
+            .unwrap_or_else(|err| panic!("open {tag} Muse Metal: {err:?}"));
+            let open_s = t_open.elapsed().as_secs_f64();
+            let live_bytes = runner.live_bytes() as u64;
+            let ws = runner.recommended_max_working_set_size().unwrap_or(0) as u64;
+            let ledger = ResourceLedger::from_current_mac(
+                (ws > 0).then_some(ws),
+                live_bytes,
+                None,
+                false,
+                0,
+                0,
+            );
+            let mut serial =
+                SerialDecode::new(MetalTokenStepper::new(runner), eos.clone(), vocab, ctx)
+                    .with_resource_ledger(Arc::clone(&ledger));
+            let (ref_a, solo_a_ms) = run_solo(&mut serial, &prompt_a, STEPS);
+            let (ref_b, solo_b_ms) = run_solo(&mut serial, &prompt_b, STEPS);
+            let n_steps = ref_a.len().min(ref_b.len());
+            assert!(
+                n_steps >= 4,
+                "fmt={tag} expected >= 4 decode steps, got ref_a={} ref_b={}",
+                ref_a.len(),
+                ref_b.len()
+            );
+            let solo_ms = solo_a_ms + solo_b_ms;
+
+            let host = MetalPartHost::new(serial, eos.clone(), vocab, ctx, Arc::clone(&ledger))
+                .with_batched_window(true);
+            assert!(
+                PartHost::batched(&host),
+                "fmt={tag} expected PartHost::batched == true on Muse Metal"
+            );
+            let direct_rows = PartHost::direct_window_rows(&host);
+            let (mut pooled, mut sess_a) =
+                open_metal_pooled_sessions(host, 2, false).expect("open pooled 2");
+            let mut sess_b = pooled.new_session().expect("new session B");
+            pooled.reset(&mut sess_a).expect("reset A");
+            pooled.reset(&mut sess_b).expect("reset B");
+            pooled.prefill(&mut sess_a, &prompt_a).expect("prefill A");
+            pooled.prefill(&mut sess_b, &prompt_b).expect("prefill B");
+
+            let mut gen_a =
+                GenerationState::non_sampling(IncrementalDecoder::new(bundle.tokenizer()))
+                    .with_max_tokens(n_steps as u32);
+            let mut gen_b =
+                GenerationState::non_sampling(IncrementalDecoder::new(bundle.tokenizer()))
+                    .with_max_tokens(n_steps as u32);
+            let t_win = Instant::now();
+            for step in 0..n_steps {
+                let mut sessions = [&mut sess_a, &mut sess_b];
+                let mut gens = [&mut gen_a, &mut gen_b];
+                let out = pooled
+                    .decode_window(&mut sessions, &mut gens)
+                    .unwrap_or_else(|err| panic!("fmt={tag} step={step} decode_window: {err:?}"));
+                assert_eq!(out.len(), 2, "fmt={tag} step={step} window len");
+                let mut iter = out.into_iter();
+                let batch_a = iter.next().expect("row 0").expect("row 0 ok");
+                let batch_b = iter.next().expect("row 1").expect("row 1 ok");
+                assert_eq!(
+                    batch_a.tokens,
+                    vec![ref_a[step]],
+                    "fmt={tag} step={step} session A mismatch"
+                );
+                assert_eq!(
+                    batch_b.tokens,
+                    vec![ref_b[step]],
+                    "fmt={tag} step={step} session B mismatch"
+                );
+            }
+            let batched_ms = t_win.elapsed().as_secs_f64() * 1e3;
+            let pooled_a = pooled.history(&sess_a)[prompt_a.len()..].to_vec();
+            let pooled_b = pooled.history(&sess_b)[prompt_b.len()..].to_vec();
+            assert_eq!(pooled_a, ref_a[..n_steps], "fmt={tag} pooled_a mismatch");
+            assert_eq!(pooled_b, ref_b[..n_steps], "fmt={tag} pooled_b mismatch");
+            eprintln!(
+                "MUSE_METAL_BATCHED_WINDOW_OK fmt={tag} open_s={open_s:.2} live_bytes={live_bytes} direct_rows={direct_rows} steps={n_steps} solo_ms={solo_ms:.2} batched_ms={batched_ms:.2} parity=exact"
+            );
+            drop((sess_a, sess_b, pooled, ledger));
+        }
+    }
 }
