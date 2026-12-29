@@ -1325,12 +1325,11 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                 host_off += len;
             }
         }
-        for (visit, ((spec, snap_v), (k_buf, v_buf))) in self
+        for ((spec, snap_v), (k_buf, v_buf)) in self
             .visit_meta
             .iter()
             .zip(&shape.visits)
             .zip(self.keys.iter().zip(&self.values))
-            .enumerate()
         {
             let (snap_rows, src_row_skip, runs) =
                 Self::visit_runs_for_snapshot(spec, snap_v, fed, fed)?;
@@ -1367,8 +1366,6 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                     vf,
                     spec.transform,
                 )?;
-            } else {
-                let _ = visit;
             }
         }
         StateSnapshot::from_parts(shape, fed, data)
@@ -1712,6 +1709,7 @@ impl<B: SnapshotBuf> State<B> {
     /// Collects the ordered `(buffer, dev_offset, host_offset, byte_len)` spans matching `shape`'s
     /// exact canonical buffer layout for `snap_fed` stored positions and `target_fed`
     /// (`<= snap_fed`) active positions.
+    #[cfg(feature = "native-cuda")]
     fn collect_owned_snapshot_spans(
         &self,
         shape: &SnapshotShape,
@@ -1837,6 +1835,7 @@ impl<B: SnapshotBuf> State<B> {
         Ok(spans)
     }
 
+    #[cfg(feature = "native-cuda")]
     fn span_buffer(&self, target: SpanTarget) -> Result<&B, EngError> {
         match target {
             SpanTarget::Ring => self.ring.as_ref().ok_or_else(|| {
@@ -3640,10 +3639,7 @@ impl State {
     }
 }
 
-#[cfg(any(
-    feature = "native-cuda",
-    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-))]
+#[cfg(feature = "native-cuda")]
 #[derive(Clone, Copy)]
 enum SpanTarget {
     Ring,
@@ -3654,10 +3650,7 @@ enum SpanTarget {
     Value(usize),
 }
 
-#[cfg(any(
-    feature = "native-cuda",
-    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-))]
+#[cfg(feature = "native-cuda")]
 struct OwnedSnapshotSpan {
     target: SpanTarget,
     dev_off: usize,
@@ -4067,10 +4060,7 @@ impl AsyncStageOwner {
     }
 }
 
-#[cfg(any(
-    feature = "native-cuda",
-    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-))]
+#[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 fn push_plane_spans(
     target: SpanTarget,
