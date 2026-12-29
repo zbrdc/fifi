@@ -1596,12 +1596,9 @@ impl GgufLoad<'_, '_> {
         // Qualified on constrained partial-fit packed CUDA (exact greedy parity, +48.5% prefill,
         // +33.7% decode, 0 OOMs up to 128K): activate automatically when env is unset, while
         // preserving explicit `FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION=0` rollback.
-        let partial_resident_attention =
-            if std::env::var_os("FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION").is_some() {
-                Switch::PartialResidentAttention.on()
-            } else {
-                self.opts.packed && !full_expert_fit
-            };
+        let partial_resident_attention = Switch::PartialResidentAttention
+            .value()
+            .unwrap_or(self.opts.packed && !full_expert_fit);
         let t_pre_attn = Instant::now();
         let mut pre_admitted = None;
         let mut unadmitted = None;
@@ -4302,24 +4299,24 @@ mod moe_evict_tests {
     fn batch_streamed_follows_effective_eviction_policy_and_honors_explicit_rollback() {
         use super::batch_streamed_for_env;
         // No-pressure full-resident load with default unset switch: stays off (zero extra VRAM).
-        assert!(!batch_streamed_for_env(false, false, true, false));
+        assert!(!batch_streamed_for_env(None, true, false));
         // Constrained partial-fit load with default unset switch: auto-arms qualified batched
         // streaming without manual env vars.
-        assert!(batch_streamed_for_env(false, false, false, false));
+        assert!(batch_streamed_for_env(None, false, false));
         // Eviction active (explicit FIFI_MOE_EVICT=1 or conditional-default fallback), switch unset:
         // auto-arms batched gguf_moe execution for compacted/evicted layers.
-        assert!(batch_streamed_for_env(false, false, true, true));
-        assert!(batch_streamed_for_env(false, false, false, true));
+        assert!(batch_streamed_for_env(None, true, true));
+        assert!(batch_streamed_for_env(None, false, true));
         // Explicit FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS=0 rollback: always disables even when
         // partial-fit or eviction is active.
-        assert!(!batch_streamed_for_env(true, false, false, false));
-        assert!(!batch_streamed_for_env(true, false, true, true));
-        assert!(!batch_streamed_for_env(true, false, false, true));
+        assert!(!batch_streamed_for_env(Some(false), false, false));
+        assert!(!batch_streamed_for_env(Some(false), true, true));
+        assert!(!batch_streamed_for_env(Some(false), false, true));
         // Explicit FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS=1 opt-in: enables when partial-fit or
         // eviction active; keeps full-resident no-pressure loads untouched.
-        assert!(batch_streamed_for_env(true, true, false, false));
-        assert!(batch_streamed_for_env(true, true, true, true));
-        assert!(!batch_streamed_for_env(true, true, true, false));
+        assert!(batch_streamed_for_env(Some(true), false, false));
+        assert!(batch_streamed_for_env(Some(true), true, true));
+        assert!(!batch_streamed_for_env(Some(true), true, false));
     }
 
     #[test]
@@ -4368,24 +4365,18 @@ fn resident_attention_admission(
 /// an explicit `FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS=0/1` override for clean rollback.
 fn batch_streamed_allowed(full_expert_fit: bool, evict_active: bool) -> bool {
     batch_streamed_for_env(
-        std::env::var_os("FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS").is_some(),
-        Switch::BatchStreamedExperts.on(),
+        Switch::BatchStreamedExperts.value(),
         full_expert_fit,
         evict_active,
     )
 }
 
 fn batch_streamed_for_env(
-    explicit_override: bool,
-    switch_on: bool,
+    env_override: Option<bool>,
     full_expert_fit: bool,
     evict_active: bool,
 ) -> bool {
-    if explicit_override {
-        switch_on && (!full_expert_fit || evict_active)
-    } else {
-        !full_expert_fit || evict_active
-    }
+    env_override.unwrap_or(true) && (!full_expert_fit || evict_active)
 }
 
 #[cfg(test)]

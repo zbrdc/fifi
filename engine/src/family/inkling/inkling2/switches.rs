@@ -5,8 +5,9 @@
 //! So does `DECODE_Q8_EXPERTS`, although it measured faster: its q8_1 input window adds numerical
 //! divergence for a 1.57 % served gain, which does not pay in the standard configuration (Dan,
 //! 2026-12-05); `1` selects it.
-//! The load policy alone defaults to `auto`: the host's figures choose its rules when the load
-//! runs.
+//! `LoadPolicy`, `BatchStreamedExperts`, and `PartialResidentAttention` default to `auto`: the
+//! host figures or partial-fit policy choose each path at load time while honoring explicit
+//! `0`/`1` overrides.
 crate::family::switch_table::switch_table! {
     #[cfg_attr(
         not(all(feature = "native-cuda", target_os = "linux")),
@@ -20,7 +21,7 @@ crate::family::switch_table::switch_table! {
         BatchExperts = "FIFI_INKLING_CUDA_BATCH_EXPERTS", true;
         BatchRelativeAttention = "FIFI_INKLING_CUDA_BATCH_RELATIVE_ATTENTION", true;
         BatchRouter = "FIFI_INKLING_CUDA_BATCH_ROUTER", true;
-        BatchStreamedExperts = "FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS", false;
+        BatchStreamedExperts = "FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS", auto;
         CacheExperts = "FIFI_INKLING_CUDA_CACHE_EXPERTS", true;
         ChainAttentionInput = "FIFI_INKLING_CUDA_CHAIN_ATTENTION_INPUT", true;
         ChainAttentionOutput = "FIFI_INKLING_CUDA_CHAIN_ATTENTION_OUTPUT", true;
@@ -47,7 +48,7 @@ crate::family::switch_table::switch_table! {
         MultirowControllers = "FIFI_INKLING_CUDA_MULTIROW_CONTROLLERS", true;
         Nvfp4DownCoop = "FIFI_INKLING_CUDA_NVFP4_DOWN_COOP", true;
         PackedGguf = "FIFI_INKLING_CUDA_PACKED_GGUF", true;
-        PartialResidentAttention = "FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION", false;
+        PartialResidentAttention = "FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION", auto;
         PrefillAttentionSide = "FIFI_INKLING_CUDA_PREFILL_ATTENTION_SIDE", true;
         PrefillTensorCoreProjections = "FIFI_INKLING_CUDA_PREFILL_TENSOR_CORE_PROJECTIONS", true;
         PrefillTensorCoreExperts = "FIFI_INKLING_CUDA_PREFILL_TENSOR_CORE_EXPERTS", true;
@@ -110,11 +111,7 @@ mod tests {
 
     #[test]
     fn the_diagnostic_paths_are_off_by_default() {
-        for switch in [
-            Switch::Profile,
-            Switch::PrefillQ8RowReuseReport,
-            Switch::PartialResidentAttention,
-        ] {
+        for switch in [Switch::Profile, Switch::PrefillQ8RowReuseReport] {
             assert_eq!(TABLE[switch as usize].2, Some(false), "{switch:?}");
         }
     }
@@ -146,12 +143,21 @@ mod tests {
     #[test]
     fn the_load_policy_defaults_to_auto() {
         assert_eq!(TABLE[Switch::LoadPolicy as usize].2, None);
+        assert_eq!(TABLE[Switch::BatchStreamedExperts as usize].2, None);
+        assert_eq!(TABLE[Switch::PartialResidentAttention as usize].2, None);
         let automatic: Vec<_> = TABLE
             .iter()
             .filter(|row| row.2.is_none())
             .map(|row| row.1)
             .collect();
-        assert_eq!(automatic, vec!["FIFI_INKLING_CUDA_LOAD_POLICY"]);
+        assert_eq!(
+            automatic,
+            vec![
+                "FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS",
+                "FIFI_INKLING_CUDA_LOAD_POLICY",
+                "FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION",
+            ]
+        );
     }
 
     #[test]
