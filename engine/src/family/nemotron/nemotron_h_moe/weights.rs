@@ -1,5 +1,5 @@
 //! GGUF weight loader for `nemotron_h_moe` backed by Fifi's shared [`GgufWeights`]
-//! and [`dequantize_into`] (supporting `Q8_0`, `Q5_0`, `IQ4_NL`, `MXFP4`, `F32`, `F16`, `BF16`).
+//! and [`dequantize`] (supporting `Q8_0`, `Q5_0`, `IQ4_NL`, `MXFP4`, `F32`, `F16`, `BF16`).
 
 use std::path::{Path, PathBuf};
 #[cfg(any(test, not(all(feature = "native-cuda", target_os = "linux"))))]
@@ -9,7 +9,7 @@ use crate::{EngError, weights::GgufLimits};
 #[cfg(any(test, not(all(feature = "native-cuda", target_os = "linux"))))]
 use crate::{
     tensor::{Dtype, Tensor},
-    weights::{GgufTensor, GgufWeights, check_dequantizable, dequantize_into},
+    weights::{GgufTensor, GgufWeights, check_dequantizable, dequantize},
 };
 
 use super::FAMILY;
@@ -75,13 +75,9 @@ impl Weights {
 
     /// Reads one full tensor into host F32 bytes, dequantizing through shared `gguf_dequant`.
     pub(crate) fn read_f32(&self, name: &str) -> Result<Vec<f32>, EngError> {
-        let info = self.tensor_info(name)?;
-        let values = info.element_count() as usize;
+        self.tensor_info(name)?;
         let (ty, raw) = self.gguf.read_tensor(name)?;
-        let mut out = vec![0.0f32; values];
-        dequantize_into(ty, &raw, &mut out)
-            .map_err(|e| err(format!("dequantize {name} ({ty:?}): {e:?}")))?;
-        Ok(out)
+        dequantize(ty, &raw).map_err(|e| err(format!("dequantize {name} ({ty:?}): {e:?}")))
     }
 
     /// Reads one full tensor as an F32 [`Tensor`] with the requested row-major shape.
@@ -156,10 +152,8 @@ impl Weights {
             .ok_or_else(|| err(format!("tensor {name} offset overflow")))?;
         let mut raw = vec![0u8; slice_bytes];
         self.gguf.read_range(name, offset as u64, &mut raw)?;
-        let mut out = vec![0.0f32; values_per_slice];
-        dequantize_into(ty, &raw, &mut out)
-            .map_err(|e| err(format!("dequantize {name}[{slice_index}] ({ty:?}): {e:?}")))?;
-        Ok(out)
+        dequantize(ty, &raw)
+            .map_err(|e| err(format!("dequantize {name}[{slice_index}] ({ty:?}): {e:?}")))
     }
 
     /// Reads one expert matrix `[rows, cols]` from a 3D expert stack as an F32 [`Tensor`].

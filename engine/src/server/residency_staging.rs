@@ -38,15 +38,6 @@ const STAGE_PRESSURE_RECHECK_BYTES: u64 = 64 * 1024 * 1024;
 /// Residency threshold (percent) at or above which a checkpoint is already warm in OS page cache.
 const ALREADY_WARM_PCT: f64 = 98.0;
 
-/// Parses an operator boolean word (`1`/`true`/`on`/`yes` vs `0`/`false`/`off`/`no`).
-pub(crate) fn parse_switch_word(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "false" | "off" | "no" => Some(false),
-        "1" | "true" | "on" | "yes" => Some(true),
-        _ => None,
-    }
-}
-
 pub(crate) use crate::family::mem::unified::is_integrated_uma_host;
 
 /// Capability-scoped runtime policy resolution for `FIFI_RESIDENCY_PREDICTIVE_STAGE`, carrying
@@ -68,7 +59,7 @@ pub(crate) fn resolve_predictive_stage_os(
         return qualified_default;
     };
     if let Some(text) = raw.to_str()
-        && let Some(parsed) = parse_switch_word(text)
+        && let Some(parsed) = crate::env_switch::parse_bool_word_yes_no(text)
     {
         return parsed;
     }
@@ -94,7 +85,7 @@ pub(crate) fn resolve_predictive_stage_policy_os(
 ) -> PredictiveStageSelection {
     if let Some(raw) = env_value {
         if let Some(text) = raw.to_str()
-            && let Some(parsed) = parse_switch_word(text)
+            && let Some(parsed) = crate::env_switch::parse_bool_word_yes_no(text)
         {
             return PredictiveStageSelection {
                 enabled: parsed,
@@ -1072,15 +1063,17 @@ mod tests {
         assert_eq!(resolve_predictive_stage(None), host_default);
         assert!(resolve_predictive_stage(Some(true)));
         assert!(!resolve_predictive_stage(Some(false)));
-        assert_eq!(parse_switch_word("1"), Some(true));
-        assert_eq!(parse_switch_word(" true "), Some(true));
-        assert_eq!(parse_switch_word("ON"), Some(true));
-        assert_eq!(parse_switch_word("0"), Some(false));
-        assert_eq!(parse_switch_word("false"), Some(false));
-        assert_eq!(parse_switch_word("off"), Some(false));
-        assert_eq!(parse_switch_word("no"), Some(false));
-        assert_eq!(parse_switch_word(""), None);
-        assert_eq!(parse_switch_word("maybe"), None);
+        use crate::env_switch::parse_bool_word_yes_no;
+        assert_eq!(parse_bool_word_yes_no("1"), Some(true));
+        assert_eq!(parse_bool_word_yes_no(" true "), Some(true));
+        assert_eq!(parse_bool_word_yes_no("ON"), Some(true));
+        assert_eq!(parse_bool_word_yes_no("yes"), Some(true));
+        assert_eq!(parse_bool_word_yes_no("0"), Some(false));
+        assert_eq!(parse_bool_word_yes_no("false"), Some(false));
+        assert_eq!(parse_bool_word_yes_no("off"), Some(false));
+        assert_eq!(parse_bool_word_yes_no("no"), Some(false));
+        assert_eq!(parse_bool_word_yes_no(""), None);
+        assert_eq!(parse_bool_word_yes_no("maybe"), None);
 
         // Policy selection reasons cover unset, explicit on/off, and fail-closed invalid/non-UTF-8.
         assert_eq!(

@@ -11,10 +11,10 @@
 use crate::{
     EngError,
     family::project::gguf::{GgufMatrix as TensorRef, GgufProjector},
-    weights::{GgufHeader, GgufWeights, MetaValue, dequantize_into, is_plain_float},
+    weights::{GgufHeader, GgufWeights, MetaValue, dequantize, is_plain_float},
 };
 
-use super::{ARCHITECTURE, LoopPlan};
+use super::{ARCHITECTURE, LoopPlan, reject};
 use crate::family::step::loop_shape::{LoopShape, RopePlan};
 
 pub(crate) struct LoopWeights {
@@ -403,9 +403,7 @@ fn f32_tensor(
         )));
     }
     let (ty, bytes) = weights.read_tensor(name)?;
-    let mut out = vec![0.0; tensor.element_count() as usize];
-    dequantize_into(ty, &bytes, &mut out)?;
-    Ok(out)
+    dequantize(ty, &bytes)
 }
 
 pub(super) fn matrix(
@@ -415,10 +413,6 @@ pub(super) fn matrix(
     cols: usize,
 ) -> Result<TensorRef, EngError> {
     TensorRef::new(weights.header(), name, rows, cols)
-}
-
-fn reject(message: impl Into<String>) -> EngError {
-    EngError::Checkpoint(format!("sensenova: {}", message.into()))
 }
 
 #[cfg(test)]
