@@ -1327,6 +1327,103 @@ fn read_static_hyper_site<M: Model>(
     quantize_site_if_needed(m, io, layer, half, sh.input, n)
 }
 
+#[cfg(feature = "native-cuda")]
+struct NormInput<'a> {
+    x: crate::kernels::cuda::DeviceRange<'a>,
+    delta: Option<crate::kernels::cuda::DeviceRange<'a>>,
+}
+
+#[cfg(feature = "native-cuda")]
+fn read_plain_or_post_norm<'a>(
+    core: &'a Core,
+    io: &StepIo<'_>,
+    layer: &Layer,
+    half: Half,
+    n: usize,
+    h: usize,
+    pending_delta: bool,
+) -> Result<Option<NormInput<'a>>, EngError> {
+    let cur_idx = core.cur.get();
+    // A plain site adds the mixer rows at the feed-forward's apply; a post-norm
+    // site added them at the mixer's. When a plain forward half deferred its residual
+    // add across layers, fold it into the mixer RMSNorm (`forward_out`) here.
+    let (x_buf, delta) = match half {
+        Half::Mixer if pending_delta => {
+            if layer.norms[0].is_some() {
+                (
+                    &core.resid[cur_idx],
+                    Some(core.forward_out.range(0, n * h * 4)?),
+                )
+            } else {
+                let len = n * h;
+                let next = 1 - cur_idx;
+                site::add(
+                    io,
+                    core.resid[next].range(0, len * 4)?,
+                    core.resid[cur_idx].range(0, len * 4)?,
+                    core.forward_out.range(0, len * 4)?,
+                    len,
+                )?;
+                core.cur.set(next);
+                (&core.resid[next], None)
+            }
+        }
+        Half::Mixer if matches!(layer.mixer, Mixer::None) => return Ok(None),
+        Half::Forward if matches!(layer.forward, Forward::None) => return Ok(None),
+        Half::Mixer => (&core.resid[cur_idx], None),
+        Half::Forward
+            if matches!(layer.site, Site::Plain) && matches!(layer.mixer, Mixer::None) =>
+        {
+            (&core.resid[cur_idx], None)
+        }
+        Half::Forward if matches!(layer.site, Site::Plain) => (
+            &core.resid[cur_idx],
+            Some(core.mix_out.range(0, n * h * 4)?),
+        ),
+        Half::Forward => (&core.resid[cur_idx], None),
+    };
+    Ok(Some(NormInput {
+        x: x_buf.range(0, n * h * 4)?,
+        delta,
+    }))
+}
+
+#[cfg(feature = "native-cuda")]
+fn read_depth_attention_site<'a, M: Model>(
+    m: &'a M,
+    io: &StepIo<'a>,
+    visit: usize,
+    half: Half,
+    n: usize,
+    query_name: Option<&str>,
+    seal: bool,
+) -> Result<Option<crate::kernels::cuda::DeviceRange<'a>>, EngError> {
+    if m.depth_custom_read(visit, half, n) {
+        return Ok(None);
+    }
+    let h = m.hidden();
+    let site = m.depth_site()?;
+    let (plane, blocks) = site_at(&site, visit)?;
+    // The forward half reads after the mixer half's seal.
+    let blocks = blocks + usize::from(seal && half == Half::Forward);
+    let query = match query_name {
+        // A query may hold several rows (one per role of a relative mixer): the walk
+        // mixes under the first, and batches any extra bank/role queries beside it.
+        Some(name) => Some(io.raw(name)?.slice(0, h * 4)?),
+        None => None,
+    };
+    let extra = m.depth_bank(visit, half)?;
+    site.depth.mix_read(
+        io.ctx,
+        io.stream,
+        (query, site.input.range(0, n * h * 4)?),
+        extra,
+        (plane, blocks),
+        n,
+    )?;
+    Ok(Some(site.input.range(0, n * h * 4)?))
+}
+
 /// Computes the element width of one residual row for `Walk::begin`.
 /// Multi-stream sites return `streams * hidden`.
 #[cfg(any(feature = "native-cuda", test))]
@@ -1506,50 +1603,12 @@ impl<M: Model> Visits for Walk<'_, M> {
         let pending_delta = core.pending_forward_delta.replace(false);
         let (x, delta) = match &layer.site {
             Site::Plain | Site::PostNorm { .. } => {
-                // A plain site adds the mixer rows at the feed-forward's apply; a post-norm
-                // site added them at the mixer's. When a plain forward half deferred its residual
-                // add across layers, fold it into the mixer RMSNorm (`forward_out`) here.
-                let (x_buf, branch) = match half {
-                    Half::Mixer if pending_delta => {
-                        if layer.norms[0].is_some() {
-                            (
-                                &core.resid[cur_idx],
-                                Some(core.forward_out.range(0, n * h * 4)?),
-                            )
-                        } else {
-                            let len = n * h;
-                            let next = 1 - cur_idx;
-                            site::add(
-                                &io,
-                                core.resid[next].range(0, len * 4)?,
-                                core.resid[cur_idx].range(0, len * 4)?,
-                                core.forward_out.range(0, len * 4)?,
-                                len,
-                            )?;
-                            core.cur.set(next);
-                            (&core.resid[next], None)
-                        }
-                    }
-                    Half::Mixer if matches!(layer.mixer, Mixer::None) => {
-                        return m.tap(visit, half, Stage::Read);
-                    }
-                    Half::Forward if matches!(layer.forward, Forward::None) => {
-                        return m.tap(visit, half, Stage::Read);
-                    }
-                    Half::Mixer => (&core.resid[cur_idx], None),
-                    Half::Forward
-                        if matches!(layer.site, Site::Plain)
-                            && matches!(layer.mixer, Mixer::None) =>
-                    {
-                        (&core.resid[cur_idx], None)
-                    }
-                    Half::Forward if matches!(layer.site, Site::Plain) => (
-                        &core.resid[cur_idx],
-                        Some(core.mix_out.range(0, n * h * 4)?),
-                    ),
-                    Half::Forward => (&core.resid[cur_idx], None),
+                let Some(input) =
+                    read_plain_or_post_norm(core, &io, layer, half, n, h, pending_delta)?
+                else {
+                    return m.tap(visit, half, Stage::Read);
                 };
-                (x_buf.range(0, n * h * 4)?, branch)
+                (input.x, input.delta)
             }
             Site::Routed { routers, fork } => {
                 let routed = m.routed_site()?;
@@ -1581,29 +1640,19 @@ impl<M: Model> Visits for Walk<'_, M> {
                 return m.tap(visit, half, Stage::Read);
             }
             Site::DepthAttention { queries, seal, .. } => {
-                if m.depth_custom_read(visit, half, n) {
-                    return m.tap(visit, half, Stage::Read);
-                }
-                let site = m.depth_site()?;
-                let (plane, blocks) = site_at(&site, visit)?;
-                // The forward half reads after the mixer half's seal.
-                let blocks = blocks + usize::from(*seal && half == Half::Forward);
-                let query = match &queries[half as usize] {
-                    // A query may hold several rows (one per role of a relative mixer): the walk
-                    // mixes under the first, and batches any extra bank/role queries beside it.
-                    Some(name) => Some(io.raw(name)?.slice(0, h * 4)?),
-                    None => None,
-                };
-                let extra = m.depth_bank(visit, half)?;
-                site.depth.mix_read(
-                    io.ctx,
-                    io.stream,
-                    (query, site.input.range(0, n * h * 4)?),
-                    extra,
-                    (plane, blocks),
+                let Some(x) = read_depth_attention_site(
+                    m,
+                    &io,
+                    visit,
+                    half,
                     n,
-                )?;
-                (site.input.range(0, n * h * 4)?, None)
+                    queries[half as usize].as_deref(),
+                    *seal,
+                )?
+                else {
+                    return m.tap(visit, half, Stage::Read);
+                };
+                (x, None)
             }
         };
         if let Some(weight) = &layer.norms[half as usize] {
