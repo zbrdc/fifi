@@ -271,33 +271,43 @@ fn assert_swiglu_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
     );
 }
 
-fn assert_quant_matvec_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
-    let rows = 37usize;
-    let cols = 512usize;
-    let n_tokens = 3usize;
-    let ld_y = 128usize;
-    let col_off = 19usize;
+#[allow(clippy::too_many_arguments)]
+fn assert_quant_matvec_shape(
+    ctx: &VulkanContext,
+    frame: &VulkanFrame,
+    rows: usize,
+    cols: usize,
+    n_tokens: usize,
+    ld_y: usize,
+    col_off: usize,
+    include_k_quants: bool,
+) {
     let x = lcg_values(n_tokens * cols, 31);
     let q8_bytes = encode_q8_0(rows, cols, 32);
-    let q4_bytes = encode_q4_k(rows, cols, 33);
-    let q6_bytes = encode_q6_k(rows, cols, 34);
-    let weights = VulkanWeights::from_host_tensors(
-        ctx,
-        &[],
-        &[
-            ("w_q8", VulkanWeightEncoding::Q80, rows, cols, &q8_bytes),
-            ("w_q4", VulkanWeightEncoding::Q4K, rows, cols, &q4_bytes),
-            ("w_q6", VulkanWeightEncoding::Q6K, rows, cols, &q6_bytes),
-        ],
-    )
-    .expect("quant weights");
+    let q4_bytes = if include_k_quants {
+        encode_q4_k(rows, cols, 33)
+    } else {
+        Vec::new()
+    };
+    let q6_bytes = if include_k_quants {
+        encode_q6_k(rows, cols, 34)
+    } else {
+        Vec::new()
+    };
+    let mut entries: Vec<(&str, VulkanWeightEncoding, usize, usize, &[u8])> =
+        vec![("w_q8", VulkanWeightEncoding::Q80, rows, cols, &q8_bytes)];
+    let mut checks: Vec<(&str, GgufType, &[u8])> = vec![("w_q8", GgufType::Q80, &q8_bytes)];
+    if include_k_quants {
+        entries.push(("w_q4", VulkanWeightEncoding::Q4K, rows, cols, &q4_bytes));
+        entries.push(("w_q6", VulkanWeightEncoding::Q6K, rows, cols, &q6_bytes));
+        checks.push(("w_q4", GgufType::Q4K, &q4_bytes));
+        checks.push(("w_q6", GgufType::Q6K, &q6_bytes));
+    }
+    let weights = VulkanWeights::from_host_tensors(ctx, &[], &entries).expect("quant weights");
     let x_buf = upload_f32(ctx, &x);
     let y_buf = VulkanBuffer::device_local(ctx, (n_tokens * ld_y * 4) as u64).expect("y");
-    for (name, ty, raw) in [
-        ("w_q8", GgufType::Q80, &q8_bytes),
-        ("w_q4", GgufType::Q4K, &q4_bytes),
-        ("w_q6", GgufType::Q6K, &q6_bytes),
-    ] {
+    for (name, ty, raw) in checks {
+        let label = format!("{name}({rows}x{cols}x{n_tokens})");
         y_buf.zero(frame).expect("zero y");
         let w = weights.native("test", name).expect("weight");
         let w_range = weights.weight_range(w).expect("w_range");
@@ -321,11 +331,11 @@ fn assert_quant_matvec_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
             let row_slice = &got[tok * ld_y..(tok + 1) * ld_y];
             assert!(
                 row_slice[..col_off].iter().all(|&v| v == 0.0),
-                "{name} prefix clobbered"
+                "{label} prefix clobbered"
             );
             assert!(
                 row_slice[col_off + rows..].iter().all(|&v| v == 0.0),
-                "{name} suffix clobbered"
+                "{label} suffix clobbered"
             );
             let want: Vec<f32> = (0..rows)
                 .map(|r| {
@@ -336,9 +346,23 @@ fn assert_quant_matvec_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
                     acc as f32
                 })
                 .collect();
-            assert_close(&row_slice[col_off..col_off + rows], &want, 2e-4, 2e-4, name);
+            assert_close(
+                &row_slice[col_off..col_off + rows],
+                &want,
+                2e-4,
+                2e-4,
+                &label,
+            );
         }
     }
+}
+
+fn assert_quant_matvec_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
+    assert_quant_matvec_shape(ctx, frame, 37, 512, 3, 128, 19, true);
+    assert_quant_matvec_shape(ctx, frame, 13, 256, 2, 32, 5, true);
+    assert_quant_matvec_shape(ctx, frame, 11, 768, 1, 16, 3, true);
+    assert_quant_matvec_shape(ctx, frame, 9, 32, 1, 16, 2, false);
+    assert_quant_matvec_shape(ctx, frame, 9, 288, 2, 16, 1, false);
 }
 
 #[allow(clippy::too_many_arguments)]
