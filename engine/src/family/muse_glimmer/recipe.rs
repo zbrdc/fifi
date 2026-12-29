@@ -1334,6 +1334,11 @@ mod cuda_tests {
         let piece = 16usize;
         let slack = 16usize;
         let requested = Some(4096usize);
+        spec.step_spec(slack, false)
+            .expect("step_spec")
+            .plan_spec
+            .check_kv_experimental()
+            .expect("kv experimental check");
         let swa_layers = spec.is_swa.iter().filter(|&&swa| swa).count();
         let reserve_bytes = swa_kv_device_reserve(
             ARCH,
@@ -1484,6 +1489,11 @@ mod cuda_tests {
         let piece = 256usize;
         let slack = piece.max(16);
         let requested = Some(4096usize);
+        spec.step_spec(slack, false)
+            .expect("step_spec")
+            .plan_spec
+            .check_kv_experimental()
+            .expect("kv experimental check");
         let swa_layers = spec.is_swa.iter().filter(|&&swa| swa).count();
         let reserve_bytes = swa_kv_device_reserve(
             ARCH,
@@ -1956,6 +1966,11 @@ mod cuda_tests {
         let piece = 16usize;
         let slack = piece.max(16);
         let requested = Some(4096usize);
+        spec.step_spec(slack, false)
+            .expect("step_spec")
+            .plan_spec
+            .check_kv_experimental()
+            .expect("kv experimental check");
         let swa_layers = spec.is_swa.iter().filter(|&&swa| swa).count();
         let reserve_bytes = swa_kv_device_reserve(
             ARCH,

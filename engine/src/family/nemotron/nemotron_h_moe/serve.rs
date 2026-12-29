@@ -452,6 +452,11 @@ mod tests {
         let limits = super::super::weights::LIMITS;
         let header = crate::weights::shared_header(&path, limits.max_header_bytes).unwrap();
         let spec = NemotronHMoeSpec::from_header_file(&header, &path).unwrap();
+        step_spec_from_nemotron_h_moe(&spec, false)
+            .unwrap()
+            .plan_spec
+            .check_kv_experimental()
+            .unwrap();
         let ctx = Rc::new(CudaContext::with_admission(&served_admission()).unwrap());
         let gguf = Arc::new(GgufWeights::open_any_type(&path, limits, None).unwrap());
         let model_layers = spec.recipe_layers();

@@ -569,6 +569,7 @@ pub(crate) fn start_loop_card(
     let trained = u32::try_from(desc.context).unwrap_or(u32::MAX);
     bounded_context("card", context_limit, trained)?;
     geometry.check_capacity(desc.hidden)?;
+    desc.init_plan_spec.check_kv_experimental()?;
     if crate::family::step::dormant_exec::DormantExecConfig::from_env()?.is_some() {
         desc.init_plan_spec.check_dormant_topology_support()?;
     }

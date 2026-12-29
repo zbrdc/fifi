@@ -8886,6 +8886,28 @@ impl StepPlanSpec {
         Ok(())
     }
 
+    /// Refuses a non-indexer plan that resolves an unqualified non-float KV format without
+    /// `FIFI_STEP_KV_EXPERIMENTAL=1`.
+    pub(crate) fn check_kv_experimental(&self) -> Result<(), EngError> {
+        self.check_kv_experimental_with(crate::family::step::step_kv_experimental_opt_in())
+    }
+
+    /// Pure core of [`Self::check_kv_experimental`] taking the opt-in flag explicitly.
+    pub(crate) fn check_kv_experimental_with(
+        &self,
+        experimental_opt_in: bool,
+    ) -> Result<(), EngError> {
+        if self.indexer.is_some() {
+            return Ok(());
+        }
+        crate::family::step::check_spec_kv_experimental(
+            self.kv_pair,
+            self.q8_default_on,
+            self.resolved_kv_pair()?,
+            experimental_opt_in,
+        )
+    }
+
     /// Declares explicit per-attention-visit K/V plane pairs (including per-visit transforms) for
     /// heterogeneous active-session cache precision.
     #[cfg_attr(
@@ -11396,14 +11418,7 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
 ) -> Result<PlannedStepRows, EngError> {
     let per_position = step_bytes_per_position(spec)?;
     let q8 = spec.q8_kv()?;
-    if spec.indexer.is_none() {
-        crate::family::step::check_spec_kv_experimental(
-            spec.kv_pair,
-            spec.q8_default_on,
-            spec.resolved_kv_pair()?,
-            crate::family::step::step_kv_experimental_opt_in(),
-        )?;
-    }
+    spec.check_kv_experimental()?;
     let dormant = DormantExecConfig::from_env()?;
     if dormant.is_some() {
         spec.check_dormant_topology_support()?;
@@ -17672,5 +17687,58 @@ mod tests {
             base.with_kv_pair(packed).kv_format_label(true),
             packed.spec_tag()
         );
+
+    fn check_kv_experimental_with_covers_explicit_default_f16_q8_and_indexer() {
+        use crate::family::kv_format::KvPlanePair;
+
+        let make = |q8_default_on: bool| {
+            StepPlanSpec::from_parts(
+                "kv_exp_test",
+                [0, 0, 0, 4],
+                [32, 2, 128],
+                q8_default_on,
+                (0, [0; 4], 10_000.0, 1.0, 4096),
+            )
+        };
+        let f16 = KvPlanePair::F16;
+        let q8 = KvPlanePair::INT8_G32;
+        let explicit_q8 = make(false).with_kv_pair(q8);
+        assert!(explicit_q8.check_kv_experimental_with(false).is_ok());
+
+        let qualified_q8 = make(true);
+        assert!(qualified_q8.check_kv_experimental_with(false).is_ok());
+
+        let f16_spec = make(false).with_kv_pair(f16);
+        assert!(f16_spec.check_kv_experimental_with(false).is_ok());
+
+        // Direct env-free check mirrors the unqualified Q8 branch inside check_kv_experimental_with.
+        let unqualified = make(false);
+        assert!(
+            crate::family::step::check_spec_kv_experimental(
+                unqualified.kv_pair,
+                unqualified.q8_default_on,
+                q8,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            crate::family::step::check_spec_kv_experimental(
+                unqualified.kv_pair,
+                unqualified.q8_default_on,
+                q8,
+                true
+            )
+            .is_ok()
+        );
+
+        let idx = QsaIndexerSpec::with_format(
+            64,
+            128,
+            crate::family::step::layout::QsaIndexFormat::Int8G32,
+        )
+        .unwrap();
+        let indexed = make(false).with_indexer(idx);
+        assert!(indexed.check_kv_experimental_with(false).is_ok());
     }
 }
