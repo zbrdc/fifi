@@ -2420,6 +2420,213 @@ pub(crate) fn open_evict_store_without_routed(
     Ok((loaded, store))
 }
 
+/// Inputs for [`load_planned_native_dense_or_compacted_store`].
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) struct DirectCompactedOpenSpec<'a> {
+    pub(crate) label: &'static str,
+    pub(crate) gguf_path: &'a Path,
+    pub(crate) layers: &'a [Layer],
+    pub(crate) loader_names: &'a [String],
+    pub(crate) dense_list: &'a [String],
+    pub(crate) fuses: &'a [crate::weights::query_gate::GateFuse],
+    pub(crate) dims: moe::Dims,
+    pub(crate) join: ffn::Join,
+    pub(crate) piece_rows: usize,
+    pub(crate) keep_free: u64,
+    pub(crate) override_bytes: u64,
+    pub(crate) step_floor_reserve_bytes: u64,
+    pub(crate) kv_bytes_per_cell: u64,
+    pub(crate) override_env_vars: &'a [&'a str],
+}
+
+/// Computes per-layer expert byte sizes, total routed bytes, and spillover eligibility for all
+/// routed expert stacks.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn routed_layer_expert_bytes(
+    gguf: &GgufWeights,
+    layers: &[Layer],
+    dims: moe::Dims,
+) -> Result<(Vec<u64>, u64, bool), EngError> {
+    let entries = routed_visit_entries(layers).1;
+    let mut layer_expert_bytes = Vec::with_capacity(entries.len());
+    let mut total_routed_bytes = 0u64;
+    let mut has_non_spillable = false;
+    for [gate_name, up_name, down_name] in entries {
+        let gate_t = gguf
+            .header()
+            .tensor(&gate_name)
+            .ok_or_else(|| EngError::Checkpoint(format!("expert_store: missing {gate_name}")))?;
+        let up_t = gguf
+            .header()
+            .tensor(&up_name)
+            .ok_or_else(|| EngError::Checkpoint(format!("expert_store: missing {up_name}")))?;
+        let down_t = gguf
+            .header()
+            .tensor(&down_name)
+            .ok_or_else(|| EngError::Checkpoint(format!("expert_store: missing {down_name}")))?;
+        let quant = [gate_t.ggml_type(), up_t.ggml_type(), down_t.ggml_type()];
+        if quant.iter().any(|ty| !ty.is_host_mapped_expert_quant()) {
+            has_non_spillable = true;
+        }
+        let geom = ExpertBankGeometry {
+            hidden: dims.hidden,
+            inter: dims.inner,
+            top_k: dims.used,
+            quant,
+        };
+        let [s0, s1, s2] = geom.slice_bytes()?;
+        let per_expert = (s0 as u64)
+            .checked_add(s1 as u64)
+            .and_then(|v| v.checked_add(s2 as u64))
+            .ok_or_else(|| {
+                EngError::MemoryPlan("expert_store: routed expert byte size overflows".into())
+            })?;
+        let layer_total = per_expert.checked_mul(dims.experts as u64).ok_or_else(|| {
+            EngError::MemoryPlan("expert_store: routed layer byte total overflows".into())
+        })?;
+        total_routed_bytes = total_routed_bytes.checked_add(layer_total).ok_or_else(|| {
+            EngError::MemoryPlan("expert_store: routed model byte total overflows".into())
+        })?;
+        layer_expert_bytes.push(per_expert);
+    }
+    Ok((layer_expert_bytes, total_routed_bytes, has_non_spillable))
+}
+
+/// Loads native weights on the dense path for VRAM-fitting or host-spillable routed stacks.
+/// Opens a direct-to-compacted [`CompactedExpertStore`] with `RawStagePool` for overflowing
+/// non-spillable routed stacks.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn load_planned_native_dense_or_compacted_store(
+    ctx: &std::rc::Rc<CudaContext>,
+    gguf: &Arc<GgufWeights>,
+    spec: &DirectCompactedOpenSpec<'_>,
+    stage_and_merge_raw: impl FnOnce(
+        &mut crate::family::project::cuda::CudaWeights,
+    ) -> Result<(), EngError>,
+) -> Result<
+    (
+        crate::family::project::cuda::CudaWeights,
+        Option<CompactedExpertStore>,
+    ),
+    EngError,
+> {
+    let routed_stacks = routed_stack_set(spec.layers);
+    let non_routed_names: Vec<String> = spec
+        .loader_names
+        .iter()
+        .filter(|name| !routed_stacks.contains(name.as_str()))
+        .cloned()
+        .collect();
+    let non_routed_dense: Vec<String> = spec
+        .dense_list
+        .iter()
+        .filter(|name| !routed_stacks.contains(name.as_str()))
+        .cloned()
+        .collect();
+    let name_refs: Vec<&str> = non_routed_names.iter().map(String::as_str).collect();
+    let dense_refs: Vec<&str> = non_routed_dense.iter().map(String::as_str).collect();
+    let non_routed_bytes =
+        crate::family::project::cuda::planned_native_sizes(gguf, &name_refs, &dense_refs, &[])?
+            .into_iter()
+            .fold(0u64, |acc, (_, bytes)| acc.saturating_add(bytes));
+    let (layer_expert_bytes, routed_total_bytes, has_non_spillable) =
+        routed_layer_expert_bytes(gguf, spec.layers, spec.dims)?;
+    let mut evict_cfg = MoeEvictConfig::from_env()?;
+    let free_before = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+    let reserve = spec.keep_free.saturating_add(spec.override_bytes);
+    let routing_reserve = spec
+        .step_floor_reserve_bytes
+        .saturating_add(spec.override_bytes)
+        .saturating_add(evict_cfg.staging_reserve_bytes);
+    let use_compacted = should_use_direct_compacted_store(
+        free_before,
+        routing_reserve,
+        non_routed_bytes,
+        routed_total_bytes,
+        has_non_spillable,
+        evict_cfg.enable_override == Some(true),
+    );
+    if !use_compacted {
+        let (mut loaded, _spill_plan) = load_planned_native_dense(
+            spec.label,
+            ctx,
+            gguf,
+            spec.layers,
+            spec.loader_names,
+            spec.dense_list,
+            spec.fuses,
+            reserve,
+            spec.override_env_vars,
+        )?;
+        stage_and_merge_raw(&mut loaded)?;
+        return Ok((loaded, None));
+    }
+    if evict_cfg.explicitly_disabled {
+        return Err(EngError::MemoryPlan(format!(
+            "{}: routed experts ({routed_total_bytes} B) exceed free VRAM ({free_before} B) and FIFI_MOE_EVICT=0 blocks direct compacted startup",
+            spec.label
+        )));
+    }
+    let (mut loaded, _spill_plan) = load_planned_native_dense(
+        spec.label,
+        ctx,
+        gguf,
+        spec.layers,
+        &non_routed_names,
+        &non_routed_dense,
+        spec.fuses,
+        reserve,
+        spec.override_env_vars,
+    )?;
+    stage_and_merge_raw(&mut loaded)?;
+    let free_after = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+    let step_reserve = spec
+        .step_floor_reserve_bytes
+        .saturating_add(evict_cfg.staging_reserve_bytes);
+    let vram_budget = free_after.saturating_sub(step_reserve);
+    let slots = crate::family::mem::moe_evict::plan_initial_compacted_slots(
+        &layer_expert_bytes,
+        spec.dims.experts,
+        spec.dims.used,
+        spec.dims.used + 1,
+        vram_budget,
+    )?;
+    if evict_cfg.use_mailbox {
+        eprintln!(
+            "{}: direct-compacted startup disables FIFI_MOE_EVICT_MAILBOX=1 (using GPU Q8_1 miss path)",
+            spec.label
+        );
+    }
+    evict_cfg.enabled = true;
+    evict_cfg.use_mailbox = false;
+    let first_slots = slots.first().copied().unwrap_or(0);
+    let layer_count = slots.len();
+    let store = CompactedExpertStore::from_gguf_with_options(
+        ctx,
+        Arc::clone(gguf),
+        Some(spec.gguf_path),
+        spec.layers,
+        spec.dims,
+        spec.join,
+        spec.piece_rows,
+        spec.kv_bytes_per_cell,
+        evict_cfg,
+        CompactedStoreOptions {
+            raw_stage_pool: true,
+            compacted_overlap: false,
+            pinned_host_cache: false,
+            vmm: VmmSwitchConfig::explicit_disabled(),
+            vmm_ledger: None,
+            initial_slots: Some(slots),
+        },
+    )?;
+    eprintln!(
+        "{}: direct-compacted expert store opened ({first_slots}/{} slots/layer across {layer_count} layers, raw_stage_pool=true, routed_total={routed_total_bytes} B, vram_budget={vram_budget} B)",
+        spec.label, spec.dims.experts
+    );
+    Ok((loaded, Some(store)))
+}
+
 // Test probe: the execution-path tags this thread emitted, in call order (the
 // `moe::take_dispatch_notes` pattern), so a device test can check each tag against the path
 // the store's counters prove ran.

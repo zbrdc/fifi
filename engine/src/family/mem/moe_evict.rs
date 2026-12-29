@@ -2602,10 +2602,10 @@ pub(crate) struct MoeEvictController {
 /// Full-fit budgets return `n_experts` per layer. Budgets below `min_slots` across all layers
 /// fail closed with [`EngError::MemoryPlan`].
 #[cfg_attr(
-    not(test),
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
     allow(
         dead_code,
-        reason = "wired into qwen4_loop_step cold-compacted opener in #451 Slice 2b"
+        reason = "called by CUDA CompactedExpertStore direct-compacted opener"
     )
 )]
 pub(crate) fn plan_initial_compacted_slots(

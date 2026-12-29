@@ -64,8 +64,12 @@ mod launch {
                 attend,
                 card_device::{CardDevice, acquire_card_guard, embed_table_keep_free},
                 delta::{self, GdnHeadsForm},
-                dormant_exec::StepPlanSpec,
-                expert_store::load_planned_native_dense,
+                dormant_exec::{StepPlanSpec, step_bytes_per_position, step_session_fixed_bytes},
+                expert_store::{
+                    DirectCompactedOpenSpec, direct_compacted_step_reserve_bytes,
+                    load_planned_native_dense_or_compacted_store,
+                },
+                ffn,
                 gated_cuda_load::{
                     partition_raw_overrides, plan_gated_raw_overrides, planned_raw_overrides_bytes,
                     stage_raw_cuda_weights,
@@ -74,6 +78,7 @@ mod launch {
                 layout::{PositionEncoding, QsaIndexFormat, QsaIndexerSpec},
                 loop_shape::LoopShape,
                 loop_step::step::{LoopStep, MAX_SPLITS, Routing, StepExtensions, StepSpec},
+                moe,
                 prefill_geometry::PrefillGeometry,
                 recipe::{Layer, gate_fuses, tensors as recipe_tensors},
                 site::GatedSpec,
@@ -397,32 +402,6 @@ mod launch {
                 let gguf = Arc::clone(&model.weights);
                 let (keep_free, _) = embed_table_keep_free(&gguf, true);
                 let fuses = gate_fuses(&plan.layers, d.head_dim as usize);
-                let reserve = keep_free.saturating_add(override_bytes);
-                let (mut loaded, _spill_plan) = load_planned_native_dense(
-                    FAMILY_LABEL,
-                    &ctx,
-                    &gguf,
-                    &plan.layers,
-                    &loader_names,
-                    &dense_list,
-                    &fuses,
-                    reserve,
-                    &["FIFI_HOST_EXPERT_BYTES"],
-                )?;
-                let raw_weights = stage_raw_cuda_weights(&ctx, &gguf, &deduped_overrides)?;
-                if let Some(ledger) =
-                    ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(&ctx))?
-                {
-                    loaded.merge_raw_funded(
-                        raw_weights,
-                        &ledger,
-                        ResourceCategory::DenseWeights,
-                    )?;
-                } else {
-                    loaded.merge_raw(raw_weights)?;
-                }
-                guard.commit();
-                let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
                 let init_spec = build_step_spec(
                     &model,
                     &plan.layers,
@@ -433,7 +412,60 @@ mod launch {
                     requested.unwrap_or(trained),
                     false,
                 )?;
-                let mut expert_store = None;
+                let kv_per_pos = step_bytes_per_position(&init_spec.plan_spec)?;
+                let q8_kv = init_spec.plan_spec.q8_kv()?;
+                let fixed_state = step_session_fixed_bytes(&init_spec.plan_spec, q8_kv)?;
+                let floor_rows = trained.min(piece_rows);
+                let workspace_floor = (vocab
+                    .saturating_add(64usize.saturating_mul(hidden).saturating_mul(floor_rows)))
+                .saturating_mul(4) as u64;
+                let step_floor_reserve_bytes = direct_compacted_step_reserve_bytes(
+                    keep_free,
+                    0,
+                    fixed_state,
+                    kv_per_pos,
+                    floor_rows,
+                    workspace_floor,
+                );
+                let open_spec = DirectCompactedOpenSpec {
+                    label: FAMILY_LABEL,
+                    gguf_path: &gguf_path,
+                    layers: &plan.layers,
+                    loader_names: &loader_names,
+                    dense_list: &dense_list,
+                    fuses: &fuses,
+                    dims: moe::Dims {
+                        hidden,
+                        inner: d.moe_inter as usize,
+                        experts: d.experts as usize,
+                        used: d.top_k as usize,
+                        gated_shared: true,
+                    },
+                    join: ffn::Join::Swiglu,
+                    piece_rows,
+                    keep_free,
+                    override_bytes,
+                    step_floor_reserve_bytes,
+                    kv_bytes_per_cell: kv_per_pos.max(1),
+                    override_env_vars: &["FIFI_HOST_EXPERT_BYTES"],
+                };
+                let (loaded, mut expert_store) =
+                    load_planned_native_dense_or_compacted_store(&ctx, &gguf, &open_spec, |dst| {
+                        let raw_weights = stage_raw_cuda_weights(&ctx, &gguf, &deduped_overrides)?;
+                        if let Some(ledger) =
+                            ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(&ctx))?
+                        {
+                            dst.merge_raw_funded(
+                                raw_weights,
+                                &ledger,
+                                ResourceCategory::DenseWeights,
+                            )
+                        } else {
+                            dst.merge_raw(raw_weights)
+                        }
+                    })?;
+                guard.commit();
+                let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
                 let mut step = LoopStep::open_spec_planned(
                     ctx,
                     loaded,

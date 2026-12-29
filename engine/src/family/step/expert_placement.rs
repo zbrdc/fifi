@@ -851,6 +851,61 @@ pub(crate) fn swa_kv_device_reserve(
     kv_device_reserve(label, base, kv_per_cell, target_cells)
 }
 
+/// Returns whether CUDA routed loading should switch to direct-to-compacted startup.
+///
+/// Full-fit checkpoints and models without routed layers stay on the dense loader. On overflow,
+/// non-spillable routed formats or an explicit eviction override select direct compaction.
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(
+        dead_code,
+        reason = "called by CUDA direct-compacted opener in expert_store"
+    )
+)]
+pub(crate) fn should_use_direct_compacted_store(
+    free_bytes: u64,
+    reserve_bytes: u64,
+    non_routed_bytes: u64,
+    routed_total_bytes: u64,
+    has_non_spillable_routed: bool,
+    force_evict: bool,
+) -> bool {
+    if routed_total_bytes == 0 {
+        return false;
+    }
+    let full_need = non_routed_bytes
+        .saturating_add(routed_total_bytes)
+        .saturating_add(reserve_bytes);
+    if full_need <= free_bytes {
+        return false;
+    }
+    has_non_spillable_routed || force_evict
+}
+
+/// Computes the minimum VRAM reserve kept free during direct-to-compacted expert startup.
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(
+        dead_code,
+        reason = "called by CUDA direct-compacted opener in expert_store"
+    )
+)]
+pub(crate) fn direct_compacted_step_reserve_bytes(
+    keep_free: u64,
+    staging_reserve_bytes: u64,
+    fixed_state_bytes: u64,
+    kv_bytes_per_position: u64,
+    floor_rows: usize,
+    workspace_floor_bytes: u64,
+) -> u64 {
+    let kv_floor = kv_bytes_per_position.saturating_mul(floor_rows as u64);
+    keep_free
+        .saturating_add(staging_reserve_bytes)
+        .saturating_add(fixed_state_bytes)
+        .saturating_add(kv_floor)
+        .saturating_add(workspace_floor_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1353,5 +1408,60 @@ mod tests {
         let unified_spill =
             PhysicalPlacementMetrics::for_loaded_weights("test-unified", 14 * GIB, 1, true);
         assert!(matches!(unified_spill, Err(EngError::MemoryPlan(_))));
+    }
+
+    #[test]
+    fn direct_compacted_store_routing_and_reserve_cover_overflow_and_fit() {
+        assert!(!should_use_direct_compacted_store(
+            24 * GIB,
+            2 * GIB,
+            4 * GIB,
+            10 * GIB,
+            true,
+            true,
+        ));
+        assert!(!should_use_direct_compacted_store(
+            24 * GIB,
+            2 * GIB,
+            4 * GIB,
+            0,
+            true,
+            true,
+        ));
+        assert!(should_use_direct_compacted_store(
+            22 * GIB,
+            2 * GIB,
+            4 * GIB,
+            47 * GIB,
+            true,
+            false,
+        ));
+        assert!(!should_use_direct_compacted_store(
+            22 * GIB,
+            2 * GIB,
+            4 * GIB,
+            47 * GIB,
+            false,
+            false,
+        ));
+        assert!(should_use_direct_compacted_store(
+            22 * GIB,
+            2 * GIB,
+            4 * GIB,
+            47 * GIB,
+            false,
+            true,
+        ));
+        let reserve = direct_compacted_step_reserve_bytes(
+            1_610_612_736,
+            64 * MIB,
+            64 * MIB,
+            12_288,
+            512,
+            336_537_600,
+        );
+        assert_eq!(reserve, 2_087_659_520);
+        let sat = direct_compacted_step_reserve_bytes(u64::MAX, 1, 1, u64::MAX, 4, 1);
+        assert_eq!(sat, u64::MAX);
     }
 }
