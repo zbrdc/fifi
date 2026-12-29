@@ -801,6 +801,10 @@ impl Model for LoopStep<'_> {
         self.shape.eps
     }
 
+    fn forward_steer(&self, visit: usize) -> Option<(&str, f32)> {
+        self.forward_steer.as_ref().and_then(|fs| fs.at(visit))
+    }
+
     /// A chunk of a few rows reads its first position from the step parameters; Mamba-2 steps
     /// clear `OFFSET_STATUS` once here so per-layer kernels perform zero `cudaMemsetAsync`.
     fn begin(&self, n: usize) -> Result<(), EngError> {

@@ -2636,6 +2636,7 @@ struct LatentMixedMetalModel {
     ffn_up: MetalBuffer,
     ffn_act: MetalBuffer,
     ffn_act_q8: MetalBuffer,
+    forward_steer: Option<super::recipe::ForwardSteerConfig>,
 }
 
 impl Model<Metal> for LatentMixedMetalModel {
@@ -2674,6 +2675,10 @@ impl Model<Metal> for LatentMixedMetalModel {
 
     fn eps(&self) -> f32 {
         self.eps
+    }
+
+    fn forward_steer(&self, visit: usize) -> Option<(&str, f32)> {
+        self.forward_steer.as_ref().and_then(|fs| fs.at(visit))
     }
 
     fn delta(&self) -> Result<(delta::Dims, Option<delta::ChannelRows<'_, Metal>>), EngError> {
@@ -2775,15 +2780,37 @@ fn f32_vec_gen(len: usize, seed: u32, scale: f32) -> Vec<f32> {
 
 #[test]
 fn metal_walk_mixed_site_channel_delta_and_latent_matches_decode() {
-    run_metal_walk_mixed_site_channel_delta_and_latent(false);
+    let _ = run_metal_walk_mixed_site_channel_delta_and_latent(false, None);
 }
 
 #[test]
 fn metal_walk_mixed_site_channel_delta_bf16_matches_decode() {
-    run_metal_walk_mixed_site_channel_delta_and_latent(true);
+    let _ = run_metal_walk_mixed_site_channel_delta_and_latent(true, None);
 }
 
-fn run_metal_walk_mixed_site_channel_delta_and_latent(use_bf16: bool) {
+#[test]
+fn metal_walk_forward_steer_shifts_and_zero_matches_unsteered() {
+    let base = run_metal_walk_mixed_site_channel_delta_and_latent(true, None);
+    let zero = run_metal_walk_mixed_site_channel_delta_and_latent(true, Some(0.0));
+    let steered = run_metal_walk_mixed_site_channel_delta_and_latent(true, Some(0.25));
+    for i in 0..base.len() {
+        assert_eq!(zero[i].to_bits(), base[i].to_bits());
+    }
+    let max_diff = base
+        .iter()
+        .zip(&steered)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff > 1e-4,
+        "expected forward_steer shift, got {max_diff}"
+    );
+}
+
+fn run_metal_walk_mixed_site_channel_delta_and_latent(
+    use_bf16: bool,
+    steer_scale: Option<f32>,
+) -> Vec<f32> {
     let half_bytes_gen = |len: usize, seed: u32, scale: f32| -> Vec<u8> {
         if use_bf16 {
             f32_vec_gen(len, seed, scale)
@@ -2900,6 +2927,17 @@ fn run_metal_walk_mixed_site_channel_delta_and_latent(use_bf16: bool) {
         ctx.upload(&f16_bytes_gen(hidden * 128, 3010, 0.25))
             .unwrap(),
     );
+    let forward_steer = steer_scale.map(|scale| {
+        weights.insert_raw(
+            "blk.0.ffn_effort_steer.weight",
+            ctx.upload(&f32_bytes(&f32_vec_gen(hidden, 3099, 0.5)))
+                .unwrap(),
+        );
+        super::recipe::ForwardSteerConfig {
+            tensors: vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
+            scale,
+        }
+    });
     weights.insert_raw_typed(
         "blk.0.ssm_f_a.weight",
         half_ty,
@@ -3144,6 +3182,7 @@ fn run_metal_walk_mixed_site_channel_delta_and_latent(use_bf16: bool) {
         ff,
         eps,
         cells,
+        forward_steer,
     };
 
     let io = model.io(false);
@@ -3227,6 +3266,7 @@ fn run_metal_walk_mixed_site_channel_delta_and_latent(use_bf16: bool) {
         max_change > 1.0e-3,
         "output unexpectedly identical to input embedding (max_change={max_change})"
     );
+    decode_row1
 }
 
 fn read_i32(buffer: &MetalBuffer, count: usize) -> Vec<i32> {

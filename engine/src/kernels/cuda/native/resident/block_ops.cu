@@ -991,6 +991,13 @@ __global__ void vec_add_kernel(const float *a, const float *b, float *out, long 
     out[i] = a[i] + b[i];
 }
 
+__global__ void rows_add_scaled_bias_kernel(float *x, const float *bias, int dim, float scale) {
+    const int d = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (d >= dim) return;
+    const long long row = (long long)blockIdx.y;
+    x[row * (long long)dim + (long long)d] += scale * bias[d];
+}
+
 /* ---- entry ------------------------------------------------------------------------- */
 
 bool aligned(const void *p, size_t a) { return (uintptr_t)p % a == 0; }
@@ -1799,6 +1806,18 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
             if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
             rms_plain_kernel<<<(unsigned)rows, kWideThreads, 0, s>>>(
                 (const float *)p[0], (const float *)p[1], (float *)p[2], (int)dim, f[0]);
+            return launch_status(out_stage);
+        }
+        case INFERENCE_CUDA_BLOCK_OP_ROWS_ADD_SCALED_BIAS: {
+            const long long rows = i[0], dim = i[1];
+            if (rows < 1 || rows > 65535 || dim < 1 || dim > 65536 || !isfinite(f[0]))
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            slots.use(0, rows * dim * 4, true);
+            slots.use(1, dim * 4, false);
+            if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            rows_add_scaled_bias_kernel<<<dim3((unsigned)((dim + 255) / 256), (unsigned)rows), 256,
+                                          0, s>>>((float *)p[0], (const float *)p[1], (int)dim,
+                                                  f[0]);
             return launch_status(out_stage);
         }
         default:

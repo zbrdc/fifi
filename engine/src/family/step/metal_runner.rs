@@ -128,6 +128,7 @@ pub(crate) struct MixedLatentMetalSpec {
     pub(crate) shared_ff: Option<usize>,
     pub(crate) max_ff: usize,
     pub(crate) position_encoding: PositionEncoding,
+    pub(crate) forward_steer: Option<crate::family::step::recipe::ForwardSteerConfig>,
 }
 
 struct MetalMixedSiteScratch {
@@ -763,6 +764,7 @@ pub(crate) struct MetalStepRunner {
     shared_ff: Option<usize>,
     ffn_scratch: Option<(MetalBuffer, MetalBuffer, MetalBuffer)>,
     ffn_join: Join,
+    forward_steer: Option<crate::family::step::recipe::ForwardSteerConfig>,
     mixed_site: Option<MetalMixedSiteScratch>,
     channel_delta: Option<MetalChannelDeltaScratch>,
     latent: Option<MetalLatentScratch>,
@@ -1256,6 +1258,7 @@ impl MetalStepRunner {
             shared_ff,
             ffn_scratch,
             ffn_join: Join::Swiglu,
+            forward_steer: None,
             mixed_site: None,
             channel_delta: None,
             latent: None,
@@ -1465,6 +1468,7 @@ impl MetalStepRunner {
             shared_ff,
             ffn_scratch,
             ffn_join: Join::Swiglu,
+            forward_steer: None,
             mixed_site: None,
             channel_delta: None,
             latent: None,
@@ -1676,6 +1680,7 @@ impl MetalStepRunner {
             shared_ff: spec.shared_ff,
             ffn_scratch,
             ffn_join: Join::Swiglu,
+            forward_steer: None,
             mixed_site: None,
             channel_delta: None,
             latent: None,
@@ -1798,6 +1803,22 @@ impl MetalStepRunner {
                 spec.factors.len()
             )));
         }
+        if let Some(fs) = &spec.forward_steer {
+            fs.validate(spec.family, spec.layers.len())?;
+            let need = spec.hidden.checked_mul(4).ok_or_else(|| {
+                EngError::BadRequest("forward_steer hidden bytes overflow".into())
+            })?;
+            for name in fs.tensors.iter().flatten() {
+                let range = weights.raw(spec.family, name)?;
+                if range.bytes() < need {
+                    return Err(EngError::Checkpoint(format!(
+                        "{}: forward_steer tensor {name} has {} bytes, expected at least {need}",
+                        spec.family,
+                        range.bytes()
+                    )));
+                }
+            }
+        }
         let alloc = Zeroed(OnMetal(&ctx));
         let delta_width = spec.delta_dims.value_heads * spec.delta_dims.value_dim;
         let latent_width = spec.latent_dims.heads * spec.latent_dims.head_dim;
@@ -1891,6 +1912,7 @@ impl MetalStepRunner {
             shared_ff: spec.shared_ff,
             ffn_scratch,
             ffn_join: spec.ffn_join,
+            forward_steer: spec.forward_steer,
             mixed_site: Some(mixed),
             channel_delta: Some(channel),
             latent: Some(latent),
@@ -2248,6 +2270,7 @@ impl MetalStepRunner {
             shared_ff: None,
             ffn_scratch: None,
             ffn_join: Join::Swiglu,
+            forward_steer: None,
             mixed_site: None,
             channel_delta: None,
             latent: None,
@@ -4366,6 +4389,10 @@ impl Model<Metal> for MetalStepRunner {
 
     fn eps(&self) -> f32 {
         self.eps
+    }
+
+    fn forward_steer(&self, visit: usize) -> Option<(&str, f32)> {
+        self.forward_steer.as_ref().and_then(|fs| fs.at(visit))
     }
 
     fn delta(&self) -> Result<(delta::Dims, Option<delta::ChannelRows<'_, Metal>>), EngError> {

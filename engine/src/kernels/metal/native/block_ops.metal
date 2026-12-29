@@ -11,6 +11,7 @@
 //   - `sigmoid_bias_route_rows`: radix-key sigmoid-bias top-k routing matching MistralLarge5.
 //   - `weighted_sum_rows`: weighted reduction `out[d] = sum_r weights[r] * rows[r * dim + d]`.
 //   - `vec_add`: elementwise vector sum `out[i] = a[i] + b[i]`.
+//   - `rows_add_scaled_bias`: in-place `x[r * dim + d] += scale * bias[d]`.
 //   - `rms_plain_rows`: arbitrary-dim weighted RMSNorm at 4-byte alignment.
 //
 // MSL lacks `fp64`, so `hc_static_read_rows` (with norm), `rms_plain_rows`, and `layer_norm_rows`
@@ -55,6 +56,12 @@ struct LayerNormParams {
 
 struct VecAddParams {
   uint count;
+};
+
+struct RowsAddScaledBiasParams {
+  uint rows;
+  uint dim;
+  float scale;
 };
 
 struct WeightedSumRowsParams {
@@ -370,6 +377,14 @@ kernel void vec_add(device const float *a [[buffer(0)]],
                     uint i [[thread_position_in_grid]]) {
   if (i >= p.count) return;
   out[i] = a[i] + b[i];
+}
+
+kernel void rows_add_scaled_bias(device float *x [[buffer(0)]],
+                                 device const float *bias [[buffer(1)]],
+                                 constant RowsAddScaledBiasParams &p [[buffer(2)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.dim || gid.y >= p.rows) return;
+  x[size_t(gid.y) * size_t(p.dim) + size_t(gid.x)] += p.scale * bias[gid.x];
 }
 
 kernel void weighted_sum_rows(device const float *rows [[buffer(0)]],

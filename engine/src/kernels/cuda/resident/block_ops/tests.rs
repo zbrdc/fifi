@@ -2742,3 +2742,80 @@ fn the_mixed_residual_read_bf16_matches_the_host_and_rejects_bad_dtype() {
     );
     assert!(r.ctx.ensure_usable().is_ok());
 }
+
+#[test]
+fn rows_add_scaled_bias_matches_host_and_rejects_bad_args() {
+    let Some(r) = rig("rows_add_scaled_bias") else {
+        return;
+    };
+    let rows = 5usize;
+    for dim in [512usize, 300usize] {
+        let init: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.03125)
+            .collect();
+        let bias: Vec<f32> = (0..dim)
+            .map(|d| ((d % 41) as f32 - 20.0) * 0.0625)
+            .collect();
+        let scale = 0.05f32;
+        let dx = r.upload(&init);
+        let db = r.upload(&bias);
+        r.ctx
+            .block_op(
+                &r.stream,
+                BlockOp::rows_add_scaled_bias(rows, dim, scale, whole(&dx), whole(&db))
+                    .expect("valid op"),
+            )
+            .expect("launch");
+        let got = r.read(&dx, rows * dim);
+        for row in 0..rows {
+            for d in 0..dim {
+                let want = init[row * dim + d] + scale * bias[d];
+                assert!(
+                    (got[row * dim + d] - want).abs() <= 1e-6,
+                    "dim={dim} row={row} d={d}: got={} want={want}",
+                    got[row * dim + d]
+                );
+            }
+        }
+        // scale == 0.0 leaves x bit-identical.
+        let dx0 = r.upload(&init);
+        r.ctx
+            .block_op(
+                &r.stream,
+                BlockOp::rows_add_scaled_bias(rows, dim, 0.0, whole(&dx0), whole(&db))
+                    .expect("zero scale op"),
+            )
+            .expect("launch zero scale");
+        let got0 = r.read(&dx0, rows * dim);
+        for i in 0..init.len() {
+            assert_eq!(got0[i].to_bits(), init[i].to_bits());
+        }
+    }
+    let dx = r.zeros(4 * 64);
+    let db = r.zeros(64);
+    for (rows, dim, scale) in [
+        (0, 64, 0.1f32),
+        (65_536, 64, 0.1),
+        (4, 0, 0.1),
+        (4, 65_537, 0.1),
+        (4, 64, f32::NAN),
+    ] {
+        assert!(matches!(
+            BlockOp::rows_add_scaled_bias(rows, dim, scale, whole(&dx), whole(&db)),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+    // Aliasing x and bias fails host-side without latching TERMINAL.
+    let err = r.ctx.block_op(
+        &r.stream,
+        BlockOp::rows_add_scaled_bias(1, 64, 0.5, whole(&db), whole(&db)).expect("alias op"),
+    );
+    assert!(matches!(err, Err(EngError::BadRequest(_))));
+    assert!(r.ctx.ensure_usable().is_ok());
+    // Mutated op 35 scalar fails in validate_block_op pre-launch_on without latching TERMINAL.
+    let mut bad = BlockOp::rows_add_scaled_bias(4, 64, 0.5, whole(&dx), whole(&db)).expect("op");
+    bad.floats[0] = f32::INFINITY;
+    let err = r.ctx.block_op(&r.stream, bad);
+    assert!(matches!(err, Err(EngError::BadRequest(_))));
+    assert!(r.ctx.ensure_usable().is_ok());
+}

@@ -136,6 +136,8 @@ extern "C" {
  *             [max_ctx * kv_heads * hd]; p2 v_cache f32 [max_ctx * kv_heads * hd]; p3 selected i32
  *             [dsa_topk]; p4 out f32 [heads * hd] (W). i0 pos; i1 max_ctx; i2 heads; i3 kv_heads;
  *             i4 hd; i5 dsa_topk. f0 attn_scale.
+ * 35 ROWS_ADD_SCALED_BIAS in-place x[r * dim + d] += scale * bias[d]. p0 x f32 [rows][dim] (RW);
+ *             p1 bias f32 [dim] (R). i0 rows (1..=65535); i1 dim (1..=65536); f0 scale (finite).
  */
 enum {
     INFERENCE_CUDA_BLOCK_OP_HC_READ = 1,
@@ -167,7 +169,8 @@ enum {
     INFERENCE_CUDA_BLOCK_OP_WEIGHTED_SUM_ROWS = 31,
     INFERENCE_CUDA_BLOCK_OP_VEC_ADD = 32,
     INFERENCE_CUDA_BLOCK_OP_RMS_PLAIN = 33,
-    INFERENCE_CUDA_BLOCK_OP_DSA_GQA = 34
+    INFERENCE_CUDA_BLOCK_OP_DSA_GQA = 34,
+    INFERENCE_CUDA_BLOCK_OP_ROWS_ADD_SCALED_BIAS = 35
 };
 
 typedef struct inference_cuda_block_ops_args {

@@ -47,6 +47,45 @@ pub(crate) struct Layer {
     pub(crate) forward: Forward,
 }
 
+/// Optional per-visit additive bias (`x[r, d] += scale * bias[d]`) applied after `Half::Forward`.
+#[derive(Clone, Debug)]
+pub(crate) struct ForwardSteerConfig {
+    pub(crate) tensors: Vec<Option<String>>,
+    pub(crate) scale: f32,
+}
+
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+impl ForwardSteerConfig {
+    pub(crate) fn validate(&self, family: &str, visits: usize) -> Result<(), EngError> {
+        if !self.scale.is_finite() || self.scale < 0.0 {
+            return Err(EngError::BadRequest(format!(
+                "{family}: forward_steer scale {} must be finite and non-negative",
+                self.scale
+            )));
+        }
+        if self.tensors.len() != visits {
+            return Err(EngError::BadRequest(format!(
+                "{family}: forward_steer tensors length {} does not match {visits} visits",
+                self.tensors.len()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn at(&self, visit: usize) -> Option<(&str, f32)> {
+        if self.scale == 0.0 {
+            return None;
+        }
+        self.tensors
+            .get(visit)
+            .and_then(|name| name.as_deref())
+            .map(|name| (name, self.scale))
+    }
+}
+
 /// How a layer joins its branches to the residual.
 pub(crate) enum Site {
     /// One stream: the branches add onto it.
@@ -1099,6 +1138,17 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn tap(&self, _visit: usize, _half: Half, _stage: Stage) -> Result<(), EngError> {
         Ok(())
     }
+    /// Optional per-visit `(tensor_name, scale)` added after `Half::Forward` before site apply.
+    #[cfg_attr(
+        not(any(
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(dead_code, reason = "consumed by CUDA and Metal branch walks")
+    )]
+    fn forward_steer(&self, _visit: usize) -> Option<(&str, f32)> {
+        None
+    }
     /// True when a plain forward half at `visit` may defer its residual add into the next layer's
     /// mixer RMSNorm. Callers that trace intermediate residuals or lack a plain next mixer norm must
     /// keep `false`.
@@ -1773,6 +1823,14 @@ impl<M: Model> Visits for Walk<'_, M> {
                 Forward::None => {}
             },
         }
+        if half == Half::Forward
+            && let Some((name, scale)) = m.forward_steer(visit)
+        {
+            let h = m.hidden();
+            let x = core.forward_out.range(0, n * h * 4)?;
+            let bias = io.raw(name)?.slice(0, h * 4)?;
+            super::rows::Cuda::rows_add_scaled_bias(&io, n, h, scale, x, bias)?;
+        }
         m.tap(visit, half, Stage::Branch)
     }
 
@@ -2213,6 +2271,14 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
                 Forward::None => {}
             },
+        }
+        if half == Half::Forward
+            && let Some((name, scale)) = m.forward_steer(visit)
+        {
+            let h = m.hidden();
+            let x = D::buffer_range(&core.forward_out, 0, n * h * 4)?;
+            let bias = D::range_slice(io.raw(name)?, 0, h * 4)?;
+            D::rows_add_scaled_bias(&io, n, h, scale, x, bias)?;
         }
         m.tap(visit, half, Stage::Branch)
     }

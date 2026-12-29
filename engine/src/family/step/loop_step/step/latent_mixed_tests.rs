@@ -588,3 +588,72 @@ fn latent_mixed_channel_delta_bf16_prefill_matches_decode() {
         "BF16 exact prefill(2) vs decode(1) max diff {diff} exceeded 2e-3"
     );
 }
+
+#[test]
+fn latent_mixed_forward_steer_shifts_logits_and_zero_is_bit_exact() {
+    if !device_present("latent_mixed_forward_steer_shifts_logits_and_zero_is_bit_exact") {
+        return;
+    }
+    let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+    let embed = vec_f32(2 * HIDDEN, 901, 0.25);
+    let steer_vec = vec_f32(HIDDEN, 902, 0.5);
+    let run =
+        |steer: Option<crate::family::step::recipe::ForwardSteerConfig>| -> (Vec<f32>, Vec<f32>) {
+            let (mut spec, mut weights) = build_fixture_with_half(Rc::clone(&ctx), true);
+            if steer.is_some() {
+                let bytes: Vec<u8> = steer_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let buf = ctx.upload(&bytes).expect("upload steer");
+                weights
+                    .merge_raw(vec![crate::family::project::cuda::CudaWeight::Raw {
+                        name: "blk.0.ffn_effort_steer.weight".to_owned(),
+                        ty: crate::weights::GgufType::F32,
+                        buffer: buf,
+                    }])
+                    .expect("merge steer raw");
+            }
+            spec.extensions.forward_steer = steer;
+            let mut store = None;
+            let mut step = LoopStep::open_spec_with(
+                Rc::clone(&ctx),
+                &weights,
+                spec,
+                CACHE_ROWS,
+                false,
+                None,
+                &mut store,
+                false,
+                CACHE_ROWS,
+                PREFILL_ROWS,
+                None,
+                (0, 0),
+            )
+            .expect("open steered LoopStep");
+            step.dq = true;
+            step.exact_chunks = true;
+            step.reset().expect("reset decode");
+            step.decode(&embed[..HIDDEN], 0).expect("decode 0");
+            step.decode(&embed[HIDDEN..2 * HIDDEN], 1)
+                .expect("decode 1");
+            let dec = read_logits(&step);
+            step.reset().expect("reset prefill");
+            step.prefill(&embed, 0).expect("prefill 2");
+            let pre = read_logits(&step);
+            (dec, pre)
+        };
+    let (base_dec, base_pre) = run(None);
+    let (zero_dec, zero_pre) = run(Some(crate::family::step::recipe::ForwardSteerConfig {
+        tensors: vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
+        scale: 0.0,
+    }));
+    for i in 0..VOCAB {
+        assert_eq!(zero_dec[i].to_bits(), base_dec[i].to_bits());
+        assert_eq!(zero_pre[i].to_bits(), base_pre[i].to_bits());
+    }
+    let (steered_dec, steered_pre) = run(Some(crate::family::step::recipe::ForwardSteerConfig {
+        tensors: vec![Some("blk.0.ffn_effort_steer.weight".to_owned()), None],
+        scale: 0.25,
+    }));
+    assert!(steered_dec.iter().all(|v| v.is_finite()));
+    assert!(max_abs_diff(&steered_dec, &base_dec) > 1e-4);
+    assert!(max_abs_diff(&steered_pre, &steered_dec) < 2e-3);
+}

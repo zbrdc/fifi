@@ -26,6 +26,7 @@ const KERNEL_SIGMOID_BIAS_ROUTE: &str = "sigmoid_bias_route_rows";
 const KERNEL_RMS_PLAIN: &str = "rms_plain_rows";
 const KERNEL_LAYER_NORM: &str = "layer_norm_rows";
 const KERNEL_VEC_ADD: &str = "vec_add";
+const KERNEL_ROWS_ADD_SCALED_BIAS: &str = "rows_add_scaled_bias";
 const KERNEL_WEIGHTED_SUM_ROWS: &str = "weighted_sum_rows";
 const KERNEL_HC_BROADCAST: &str = "hc_broadcast";
 const KERNEL_HC_MEAN_ROWS: &str = "hc_mean_rows";
@@ -119,6 +120,16 @@ pub(crate) struct VecAddCall<'b> {
     pub(crate) a: DeviceRange<'b>,
     pub(crate) b: DeviceRange<'b>,
     pub(crate) out: DeviceRange<'b>,
+}
+
+/// Arguments for in-place `x[r * dim + d] += scale * bias[d]`.
+#[derive(Clone, Copy)]
+pub(crate) struct RowsAddScaledBiasCall<'b> {
+    pub(crate) rows: usize,
+    pub(crate) dim: usize,
+    pub(crate) scale: f32,
+    pub(crate) x: DeviceRange<'b>,
+    pub(crate) bias: DeviceRange<'b>,
 }
 
 /// Arguments for weighted row reduction `out[d] = sum_r weights[r] * rows[r * dim + d]`.
@@ -299,6 +310,16 @@ struct VecAddParams {
 }
 
 const _: () = assert!(std::mem::size_of::<VecAddParams>() == 4);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RowsAddScaledBiasParams {
+    rows: u32,
+    dim: u32,
+    scale: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<RowsAddScaledBiasParams>() == 12);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -745,6 +766,36 @@ fn plan_vec_add(
     ))
 }
 
+fn plan_rows_add_scaled_bias(
+    shared: &Shared,
+    call: &RowsAddScaledBiasCall<'_>,
+) -> Result<([Binding; 2], [u8; 12]), EngError> {
+    if !(1..=MAX_ROWS).contains(&call.rows)
+        || !(1..=MAX_DIM).contains(&call.dim)
+        || !call.scale.is_finite()
+    {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal rows_add_scaled_bias geometry: rows={}, dim={}, scale={}",
+            call.rows, call.dim, call.scale
+        )));
+    }
+    let x_need = byte_len(&[call.rows, call.dim, VALUE_BYTES])?;
+    let bias_need = byte_len(&[call.dim, VALUE_BYTES])?;
+    require_range(shared, "x", &call.x, x_need, RANGE_ALIGN)?;
+    require_range(shared, "bias", &call.bias, bias_need, RANGE_ALIGN)?;
+    check_disjoint("x", &call.x, "bias", &call.bias)?;
+    let params = RowsAddScaledBiasParams {
+        rows: call.rows as u32,
+        dim: call.dim as u32,
+        scale: call.scale,
+    };
+    let mut bytes = [0u8; 12];
+    bytes[0..4].copy_from_slice(&params.rows.to_le_bytes());
+    bytes[4..8].copy_from_slice(&params.dim.to_le_bytes());
+    bytes[8..12].copy_from_slice(&params.scale.to_le_bytes());
+    Ok(([call.x.binding(), call.bias.binding()], bytes))
+}
+
 fn plan_weighted_sum_rows(
     shared: &Shared,
     call: &WeightedSumRowsCall<'_>,
@@ -1125,6 +1176,20 @@ impl MetalContext {
         frame.drain().map(|_| ())
     }
 
+    /// Runs one in-place scaled row bias dispatch and waits for completion.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "test helper matching Frame::rows_add_scaled_bias")
+    )]
+    pub(crate) fn rows_add_scaled_bias(
+        &self,
+        call: RowsAddScaledBiasCall<'_>,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.rows_add_scaled_bias(call)?;
+        frame.drain().map(|_| ())
+    }
+
     /// Runs one weighted row reduction dispatch and waits for completion.
     pub(crate) fn weighted_sum_rows(&self, call: WeightedSumRowsCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
@@ -1265,6 +1330,18 @@ impl Frame {
         let (bindings, params) = plan_vec_add(shared, &call)?;
         let kernel = shared.kernel(KERNEL_VEC_ADD, SOURCE)?;
         let grid: Grid = [call.count.div_ceil(WIDE_THREADS) * WIDE_THREADS, 1, 1];
+        self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
+    }
+
+    /// Encodes one in-place scaled row bias dispatch into the frame.
+    pub(crate) fn rows_add_scaled_bias(
+        &mut self,
+        call: RowsAddScaledBiasCall<'_>,
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, params) = plan_rows_add_scaled_bias(shared, &call)?;
+        let kernel = shared.kernel(KERNEL_ROWS_ADD_SCALED_BIAS, SOURCE)?;
+        let grid: Grid = [call.dim.div_ceil(WIDE_THREADS) * WIDE_THREADS, call.rows, 1];
         self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
     }
 

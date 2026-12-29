@@ -161,6 +161,7 @@ pub(crate) struct LoopStep<'a> {
     mixed_site: Option<MixedSiteConfig>,
     latent: Option<attend::latent::LatentExtension>,
     ffn_join: crate::family::step::ffn::Join,
+    forward_steer: Option<crate::family::step::recipe::ForwardSteerConfig>,
     derived_weights: Option<CudaWeights>,
     recurrence: Option<(crate::family::kv_disk::RecurrenceDescriptor, usize)>,
     default_session_park_mode: crate::family::session_park::SessionParkMode,
@@ -307,6 +308,7 @@ pub(crate) struct StepExtensions {
     pub(crate) dsa_dims: Option<attend::dsa::Dims>,
     pub(crate) latent: Option<attend::latent::LatentExtension>,
     pub(crate) derived_weights: Option<CudaWeights>,
+    pub(crate) forward_steer: Option<crate::family::step::recipe::ForwardSteerConfig>,
     pub(crate) recurrence: Option<(crate::family::kv_disk::RecurrenceDescriptor, usize)>,
 }
 
@@ -323,6 +325,7 @@ impl Default for StepExtensions {
             dsa_dims: None,
             latent: None,
             derived_weights: None,
+            forward_steer: None,
             recurrence: None,
         }
     }
@@ -420,6 +423,9 @@ fn validate_step_extensions_for_layers(
         .value_heads
         .checked_mul(delta_dims.value_dim)
         .ok_or_else(|| EngError::BadRequest(format!("{family}: delta width overflows")))?;
+    if let Some(fs) = &ext.forward_steer {
+        fs.validate(family, layers.len())?;
+    }
     for (idx, layer) in layers.iter().enumerate() {
         if matches!(layer.site, crate::family::step::recipe::Site::Mixed { .. })
             && ext.mixed_site.is_none()
@@ -2164,6 +2170,7 @@ impl<'a> LoopStep<'a> {
             latent: extensions.latent,
             ffn_join: extensions.ffn_join,
             derived_weights: extensions.derived_weights,
+            forward_steer: extensions.forward_steer,
             recurrence: extensions.recurrence,
             default_session_park_mode: crate::family::session_park::SessionParkMode::Off,
             headroom_bytes: crate::family::mem::DEVICE.runtime_overhead_floor,

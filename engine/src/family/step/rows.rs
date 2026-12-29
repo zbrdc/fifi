@@ -409,6 +409,21 @@ pub(crate) trait Device: Copy + 'static {
         len: usize,
     ) -> Result<(), EngError>;
 
+    /// Adds `scale * bias[d]` in place to every row of `x` (`[rows, dim]` f32).
+    fn rows_add_scaled_bias(
+        io: &StepIo<'_, Self>,
+        _rows: usize,
+        _dim: usize,
+        _scale: f32,
+        _x: Self::Range<'_>,
+        _bias: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement rows_add_scaled_bias",
+            io.family
+        )))
+    }
+
     fn swiglu_join(
         io: &StepIo<'_, Self>,
         n: usize,
@@ -3847,6 +3862,20 @@ impl Device for Cuda {
         Ok(())
     }
 
+    fn rows_add_scaled_bias(
+        io: &StepIo<'_, Cuda>,
+        rows: usize,
+        dim: usize,
+        scale: f32,
+        x: DeviceRange<'_>,
+        bias: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        io.ctx.block_op(
+            io.stream,
+            BlockOp::rows_add_scaled_bias(rows, dim, scale, x, bias)?,
+        )
+    }
+
     fn gelu_tanh_join(
         io: &StepIo<'_, Cuda>,
         n: usize,
@@ -5917,6 +5946,25 @@ impl Device for Metal {
             flag: None,
             fused: false,
         })
+    }
+
+    fn rows_add_scaled_bias(
+        io: &StepIo<'_, Metal>,
+        rows: usize,
+        dim: usize,
+        scale: f32,
+        x: MetalRange<'_>,
+        bias: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        io.stream.borrow_mut().rows_add_scaled_bias(
+            crate::kernels::metal::resident::block_ops::RowsAddScaledBiasCall {
+                rows,
+                dim,
+                scale,
+                x,
+                bias,
+            },
+        )
     }
 
     fn gelu_tanh_join(

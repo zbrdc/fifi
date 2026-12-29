@@ -29,7 +29,7 @@ use std::{
     time::SystemTime,
 };
 
-use super::gguf::{GgufHeader, GgufTensor, GgufType};
+use super::gguf::{ArrayMeta, GgufHeader, GgufTensor, GgufType, MetaValue};
 use super::gguf_split::shard_name_of;
 use super::host_backing::{
     HostBackingClass, LogicalBackingId, LogicalRegionKind, PARALLEL_COPY_MIN_BYTES,
@@ -1040,6 +1040,139 @@ impl GgufWeights {
             .read_exact_at(buf, offset)
             .map_err(|e| read_error("metadata array", &e))?;
         self.check_len(0)
+    }
+
+    fn meta_array(
+        &self,
+        key: &str,
+        elem_type: u32,
+        max_len: usize,
+    ) -> Result<Option<ArrayMeta>, EngError> {
+        let Some(value) = self.header.meta(key) else {
+            return Ok(None);
+        };
+        let MetaValue::Array(arr) = value else {
+            return Err(checkpoint(format!(
+                "metadata key {key} is not a GGUF array"
+            )));
+        };
+        if arr.elem_type != elem_type {
+            return Err(checkpoint(format!(
+                "metadata key {key} has array elem_type {}, expected {elem_type}",
+                arr.elem_type
+            )));
+        }
+        if arr.len > max_len as u64 {
+            return Err(checkpoint(format!(
+                "metadata key {key} has length {}, above limit {max_len}",
+                arr.len
+            )));
+        }
+        Ok(Some(arr.clone()))
+    }
+
+    /// Reads an optional GGUF `f32` metadata array with length bounded by `max_len`.
+    pub(crate) fn read_meta_f32_array(
+        &self,
+        key: &str,
+        max_len: usize,
+    ) -> Result<Option<Vec<f32>>, EngError> {
+        let Some(arr) = self.meta_array(key, 6, max_len)? else {
+            return Ok(None);
+        };
+        let need = (arr.len as usize)
+            .checked_mul(4)
+            .ok_or_else(|| checkpoint(format!("metadata key {key} byte length overflows")))?;
+        if arr.byte_range.end.saturating_sub(arr.byte_range.start) != need as u64 {
+            return Err(checkpoint(format!(
+                "metadata key {key} byte range disagrees with {} f32 elements",
+                arr.len
+            )));
+        }
+        let mut raw = vec![0u8; need];
+        self.read_header_range(arr.byte_range.start, &mut raw)?;
+        Ok(Some(
+            raw.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        ))
+    }
+
+    /// Reads an optional GGUF `u32` metadata array with length bounded by `max_len`.
+    pub(crate) fn read_meta_u32_array(
+        &self,
+        key: &str,
+        max_len: usize,
+    ) -> Result<Option<Vec<u32>>, EngError> {
+        let Some(arr) = self.meta_array(key, 4, max_len)? else {
+            return Ok(None);
+        };
+        let need = (arr.len as usize)
+            .checked_mul(4)
+            .ok_or_else(|| checkpoint(format!("metadata key {key} byte length overflows")))?;
+        if arr.byte_range.end.saturating_sub(arr.byte_range.start) != need as u64 {
+            return Err(checkpoint(format!(
+                "metadata key {key} byte range disagrees with {} u32 elements",
+                arr.len
+            )));
+        }
+        let mut raw = vec![0u8; need];
+        self.read_header_range(arr.byte_range.start, &mut raw)?;
+        Ok(Some(
+            raw.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        ))
+    }
+
+    /// Reads an optional GGUF string metadata array bounded by `max_len` items and `max_bytes`.
+    pub(crate) fn read_meta_string_array(
+        &self,
+        key: &str,
+        max_len: usize,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<String>>, EngError> {
+        let Some(arr) = self.meta_array(key, 8, max_len)? else {
+            return Ok(None);
+        };
+        let span = arr.byte_range.end.saturating_sub(arr.byte_range.start);
+        if span > max_bytes as u64 {
+            return Err(checkpoint(format!(
+                "metadata key {key} string array uses {span} bytes, above limit {max_bytes}"
+            )));
+        }
+        let mut raw = vec![0u8; span as usize];
+        self.read_header_range(arr.byte_range.start, &mut raw)?;
+        let mut out = Vec::with_capacity(arr.len as usize);
+        let mut at = 0usize;
+        for _ in 0..arr.len {
+            let Some(len_bytes) = raw.get(at..at + 8) else {
+                return Err(checkpoint(format!("metadata key {key} is truncated")));
+            };
+            let slen = u64::from_le_bytes(len_bytes.try_into().expect("8 bytes"));
+            at += 8;
+            let slen = usize::try_from(slen)
+                .map_err(|_| checkpoint(format!("metadata key {key} string length overflows")))?;
+            let end = at
+                .checked_add(slen)
+                .ok_or_else(|| checkpoint(format!("metadata key {key} string length overflows")))?;
+            let Some(bytes) = raw.get(at..end) else {
+                return Err(checkpoint(format!(
+                    "metadata key {key} string is truncated"
+                )));
+            };
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| checkpoint(format!("metadata key {key} contains invalid UTF-8")))?;
+            out.push(text.to_owned());
+            at = end;
+        }
+        if at != raw.len() {
+            return Err(checkpoint(format!(
+                "metadata key {key} has trailing bytes after {} strings",
+                arr.len
+            )));
+        }
+        Ok(Some(out))
     }
 
     fn tensor(&self, name: &str) -> Result<&GgufTensor, EngError> {
@@ -2352,5 +2485,62 @@ mod tests {
         weights.explicit_read_threads = false;
         weights.has_backing.store(true, Ordering::Release);
         assert_eq!(weights.effective_read_threads(4), 4);
+    }
+
+    #[test]
+    fn meta_array_readers_decode_and_fail_closed() {
+        let kv_arr = |key: &str, elem_type: u32, count: u64, payload: &[u8]| -> Vec<u8> {
+            let mut out = string(key);
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&elem_type.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(payload);
+            out
+        };
+        let mut f32_bytes = Vec::new();
+        for v in [0.3f32, 0.05, 0.0] {
+            f32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut u32_bytes = Vec::new();
+        for v in [12u32, 14, 16] {
+            u32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut str_bytes = Vec::new();
+        for s in ["low", "high"] {
+            str_bytes.extend_from_slice(&string(s));
+        }
+        let kvs = vec![
+            kv_arr("k.f32", 6, 3, &f32_bytes),
+            kv_arr("k.u32", 4, 3, &u32_bytes),
+            kv_arr("k.str", 8, 2, &str_bytes),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, &gguf(&kvs, &[]));
+        let weights = GgufWeights::open(&path, LIMITS, None).unwrap();
+        assert_eq!(
+            weights.read_meta_f32_array("k.f32", 4).unwrap(),
+            Some(vec![0.3, 0.05, 0.0])
+        );
+        assert_eq!(
+            weights.read_meta_u32_array("k.u32", 4).unwrap(),
+            Some(vec![12, 14, 16])
+        );
+        assert_eq!(
+            weights.read_meta_string_array("k.str", 4, 64).unwrap(),
+            Some(vec!["low".to_owned(), "high".to_owned()])
+        );
+        assert_eq!(weights.read_meta_f32_array("k.absent", 4).unwrap(), None);
+        assert!(matches!(
+            weights.read_meta_u32_array("k.f32", 4),
+            Err(EngError::Checkpoint(_))
+        ));
+        assert!(matches!(
+            weights.read_meta_f32_array("k.f32", 2),
+            Err(EngError::Checkpoint(_))
+        ));
+        assert!(matches!(
+            weights.read_meta_string_array("k.str", 4, 4),
+            Err(EngError::Checkpoint(_))
+        ));
     }
 }

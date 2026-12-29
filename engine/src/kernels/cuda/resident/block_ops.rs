@@ -91,6 +91,15 @@ fn validate_hc_read_raw(
     Ok(())
 }
 
+fn validate_rows_add_scaled_bias_raw(rows: i32, dim: i32, scale: f32) -> Result<(), EngError> {
+    if !(1..=65535).contains(&rows) || !(1..=65536).contains(&dim) || !scale.is_finite() {
+        return Err(EngError::BadRequest(format!(
+            "invalid rows_add_scaled_bias geometry: rows={rows}, dim={dim}, scale={scale}"
+        )));
+    }
+    Ok(())
+}
+
 impl<'b> BlockOp<'b> {
     fn new(op: i32, ints: &[usize], floats: &[f32]) -> Result<Self, EngError> {
         let mut packed_ints = [0i32; INTS];
@@ -1064,6 +1073,20 @@ impl<'b> BlockOp<'b> {
             .write(2, out, bytes(&[count, 4])?))
     }
 
+    /// Adds a scaled `[dim]` bias vector in place to every row of `[rows, dim]`.
+    pub(crate) fn rows_add_scaled_bias(
+        rows: usize,
+        dim: usize,
+        scale: f32,
+        x: DeviceRange<'b>,
+        bias: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
+        validate_rows_add_scaled_bias_raw(int(rows)?, int(dim)?, scale)?;
+        Ok(Self::new(35, &[rows, dim], &[scale])?
+            .write(0, x, bytes(&[rows, dim, 4])?)
+            .read(1, bias, bytes(&[dim, 4])?))
+    }
+
     /// Exact `f64` RMSNorm (`out[d] = x[d] * w[d] / sqrt(mean(x^2) + eps)`).
     #[cfg_attr(
         not(test),
@@ -1172,6 +1195,8 @@ impl CudaContext {
                 call.floats[0],
                 call.floats[1],
             )?;
+        } else if call.op == 35 {
+            validate_rows_add_scaled_bias_raw(call.ints[0], call.ints[1], call.floats[0])?;
         }
         let mut slots: [Option<SlotRaw<'_>>; PTRS] = std::array::from_fn(|_| None);
         for (index, range, need, written) in &call.slots {
