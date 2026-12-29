@@ -738,13 +738,7 @@ fn write_moe_heat_u64(
     let _ = writeln!(out, "# TYPE {name} {kind}");
     for r in armed {
         let h = r.snapshot.moe_heat.as_ref().expect("filtered");
-        let id = escape_label(&r.id);
-        let model = escape_label(&r.model);
-        let _ = writeln!(
-            out,
-            "{name}{{engine=\"{id}\",model=\"{model}\"}} {}",
-            value(h)
-        );
+        let _ = writeln!(out, "{name}{{{}}} {}", labels(&r.id, &r.model), value(h));
     }
 }
 
@@ -759,11 +753,10 @@ fn write_moe_heat_pct(
     let _ = writeln!(out, "# TYPE {name} gauge");
     for r in armed {
         let h = r.snapshot.moe_heat.as_ref().expect("filtered");
-        let id = escape_label(&r.id);
-        let model = escape_label(&r.model);
         let _ = writeln!(
             out,
-            "{name}{{engine=\"{id}\",model=\"{model}\"}} {:.2}",
+            "{name}{{{}}} {:.2}",
+            labels(&r.id, &r.model),
             bps(h) as f64 / 100.0
         );
     }
@@ -835,23 +828,26 @@ fn write_moe_heat_gpu_u64(
             .as_ref()
             .and_then(|h| h.gpu_stats.as_ref())
             .expect("filtered");
-        let id = escape_label(&r.id);
-        let model = escape_label(&r.model);
-        let _ = writeln!(
-            out,
-            "{name}{{engine=\"{id}\",model=\"{model}\"}} {}",
-            value(g)
-        );
+        let _ = writeln!(out, "{name}{{{}}} {}", labels(&r.id, &r.model), value(g));
     }
 }
 
-fn write_moe_heat_cmp_u64(
+/// Formats an `f64` with four decimal places for Prometheus exposition.
+struct Fixed4(f64);
+
+impl std::fmt::Display for Fixed4 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.4}", self.0)
+    }
+}
+
+fn write_moe_heat_cmp<T: std::fmt::Display>(
     out: &mut String,
     armed: &[&EngineRow],
     name: &str,
     help: &str,
     kind: &str,
-    value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> u64,
+    value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> T,
 ) {
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} {kind}");
@@ -862,70 +858,11 @@ fn write_moe_heat_cmp_u64(
             .as_ref()
             .and_then(|h| h.epoch_comparison.as_ref())
             .expect("filtered");
-        let id = escape_label(&r.id);
-        let model = escape_label(&r.model);
+        let base = labels(&r.id, &r.model);
         for t in tiers {
             let _ = writeln!(
                 out,
-                "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
-                t.evict_pct,
-                value(t)
-            );
-        }
-    }
-}
-
-fn write_moe_heat_cmp_i64(
-    out: &mut String,
-    armed: &[&EngineRow],
-    name: &str,
-    help: &str,
-    value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> i64,
-) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} gauge");
-    for r in armed {
-        let tiers = r
-            .snapshot
-            .moe_heat
-            .as_ref()
-            .and_then(|h| h.epoch_comparison.as_ref())
-            .expect("filtered");
-        let id = escape_label(&r.id);
-        let model = escape_label(&r.model);
-        for t in tiers {
-            let _ = writeln!(
-                out,
-                "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
-                t.evict_pct,
-                value(t)
-            );
-        }
-    }
-}
-
-fn write_moe_heat_cmp_f64(
-    out: &mut String,
-    armed: &[&EngineRow],
-    name: &str,
-    help: &str,
-    value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> f64,
-) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} gauge");
-    for r in armed {
-        let tiers = r
-            .snapshot
-            .moe_heat
-            .as_ref()
-            .and_then(|h| h.epoch_comparison.as_ref())
-            .expect("filtered");
-        let id = escape_label(&r.id);
-        let model = escape_label(&r.model);
-        for t in tiers {
-            let _ = writeln!(
-                out,
-                "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {:.4}",
+                "{name}{{{base},evict_pct=\"{}\"}} {}",
                 t.evict_pct,
                 value(t)
             );
@@ -1213,14 +1150,15 @@ fn render_moe_heat_epoch_comparison_metrics(out: &mut String, armed: &[&EngineRo
     if cmp_armed.is_empty() {
         return;
     }
-    write_moe_heat_cmp_f64(
+    write_moe_heat_cmp(
         out,
         &cmp_armed,
         "fifi_moe_heat_epoch_cold_overlap_pct",
         "Percent of exact-observer cold experts also evicted by epoch controller at evict_pct.",
-        |t| t.cold_overlap_bps as f64 / 100.0,
+        "gauge",
+        |t| Fixed4(t.cold_overlap_bps as f64 / 100.0),
     );
-    write_moe_heat_cmp_u64(
+    write_moe_heat_cmp(
         out,
         &cmp_armed,
         "fifi_moe_heat_epoch_false_cold_lookups_total",
@@ -1228,14 +1166,15 @@ fn render_moe_heat_epoch_comparison_metrics(out: &mut String, armed: &[&EngineRo
         "counter",
         |t| t.false_cold_decode_lookups,
     );
-    write_moe_heat_cmp_f64(
+    write_moe_heat_cmp(
         out,
         &cmp_armed,
         "fifi_moe_heat_epoch_false_cold_rate_pct",
         "Percent of decode lookups that were false-cold under epoch controller vs exact observer.",
-        |t| t.false_cold_rate_bps as f64 / 100.0,
+        "gauge",
+        |t| Fixed4(t.false_cold_rate_bps as f64 / 100.0),
     );
-    write_moe_heat_cmp_u64(
+    write_moe_heat_cmp(
         out,
         &cmp_armed,
         "fifi_moe_heat_epoch_decode_misses_total",
@@ -1243,7 +1182,7 @@ fn render_moe_heat_epoch_comparison_metrics(out: &mut String, armed: &[&EngineRo
         "counter",
         |t| t.epoch_decode_misses,
     );
-    write_moe_heat_cmp_u64(
+    write_moe_heat_cmp(
         out,
         &cmp_armed,
         "fifi_moe_heat_epoch_prefill_misses_total",
@@ -1251,32 +1190,36 @@ fn render_moe_heat_epoch_comparison_metrics(out: &mut String, armed: &[&EngineRo
         "counter",
         |t| t.epoch_prefill_misses,
     );
-    write_moe_heat_cmp_f64(
+    write_moe_heat_cmp(
         out,
         &cmp_armed,
         "fifi_moe_heat_epoch_decode_hit_rate_pct",
         "Decode hit rate under epoch-driven shadow eviction at evict_pct.",
-        |t| t.epoch_decode_hit_rate_bps as f64 / 100.0,
+        "gauge",
+        |t| Fixed4(t.epoch_decode_hit_rate_bps as f64 / 100.0),
     );
-    write_moe_heat_cmp_f64(
+    write_moe_heat_cmp(
         out,
         &cmp_armed,
         "fifi_moe_heat_epoch_est_reload_ms_per_token",
         "Projected decode reload milliseconds per token under epoch-driven shadow eviction.",
-        |t| t.epoch_est_decode_reload_us_per_token as f64 / 1_000.0,
+        "gauge",
+        |t| Fixed4(t.epoch_est_decode_reload_us_per_token as f64 / 1_000.0),
     );
-    write_moe_heat_cmp_i64(
+    write_moe_heat_cmp(
         out,
         &cmp_armed,
         "fifi_moe_heat_epoch_extra_decode_pcie_bytes",
         "Signed extra decode PCIe bytes caused by epoch vs exact eviction disagreements.",
+        "gauge",
         |t| t.extra_decode_pcie_bytes,
     );
-    write_moe_heat_cmp_i64(
+    write_moe_heat_cmp(
         out,
         &cmp_armed,
         "fifi_moe_heat_epoch_extra_prefill_pcie_bytes",
         "Signed extra prefill PCIe bytes caused by epoch vs exact eviction disagreements.",
+        "gauge",
         |t| t.extra_prefill_pcie_bytes,
     );
 }
@@ -1883,10 +1826,6 @@ fn render_kv_transform_metrics(out: &mut String, rows: &[EngineRow]) {
 }
 
 fn render_resource_ledger_metrics(out: &mut String, rows: &[EngineRow]) {
-    use crate::family::mem::resource_ledger::{
-        PhysicalMemoryDomain, ResourceCategory, ResourceLedgerSnapshot, ResourceMetrics,
-    };
-
     let active_rows: Vec<&EngineRow> = rows
         .iter()
         .filter(|r| r.snapshot.resource_ledger.is_some())
@@ -1895,12 +1834,19 @@ fn render_resource_ledger_metrics(out: &mut String, rows: &[EngineRow]) {
         return;
     }
 
+    render_resource_ledger_topology_metrics(out, &active_rows);
+    render_resource_ledger_scope_metrics(out, &active_rows);
+    render_resource_ledger_category_metrics(out, &active_rows);
+}
+
+/// Renders physical pool capacity and accelerator budget gauges by topology.
+fn render_resource_ledger_topology_metrics(out: &mut String, active_rows: &[&EngineRow]) {
     let _ = writeln!(
         out,
         "# HELP fifi_resource_ledger_pool_capacity_bytes Total physical memory pool capacity in bytes (single-pool on unified memory)."
     );
     let _ = writeln!(out, "# TYPE fifi_resource_ledger_pool_capacity_bytes gauge");
-    for row in &active_rows {
+    for row in active_rows {
         let snap = row.snapshot.resource_ledger.as_ref().expect("filtered");
         let _ = writeln!(
             out,
@@ -1919,7 +1865,7 @@ fn render_resource_ledger_metrics(out: &mut String, rows: &[EngineRow]) {
         out,
         "# TYPE fifi_resource_ledger_accelerator_budget_bytes gauge"
     );
-    for row in &active_rows {
+    for row in active_rows {
         let snap = row.snapshot.resource_ledger.as_ref().expect("filtered");
         let _ = writeln!(
             out,
@@ -1929,151 +1875,205 @@ fn render_resource_ledger_metrics(out: &mut String, rows: &[EngineRow]) {
             snap.topology.accelerator_budget_bytes()
         );
     }
+}
 
-    fn write_scope_metric(
-        out: &mut String,
-        name: &str,
-        help: &str,
-        rows: &[&EngineRow],
-        value: fn(&ResourceMetrics) -> u64,
-    ) {
-        let _ = writeln!(out, "# HELP {name} {help}");
-        let _ = writeln!(out, "# TYPE {name} gauge");
-        for row in rows {
-            let snap: &ResourceLedgerSnapshot =
-                row.snapshot.resource_ledger.as_ref().expect("filtered");
-            let base = labels(&row.id, &row.model);
-            let _ = writeln!(
-                out,
-                "{name}{{{base},scope=\"effective_physical\"}} {}",
-                value(&snap.effective_physical)
-            );
-            for dom in PhysicalMemoryDomain::ALL {
-                let dm = snap.domain(dom);
-                if !dm.is_zero() {
-                    let _ = writeln!(
-                        out,
-                        "{name}{{{base},scope=\"{}\"}} {}",
-                        dom.as_str(),
-                        value(&dm)
-                    );
-                }
+/// Writes one resource ledger gauge across effective physical and non-zero domains.
+fn write_resource_ledger_scope_metric(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    rows: &[&EngineRow],
+    value: fn(&crate::family::mem::resource_ledger::ResourceMetrics) -> u64,
+) {
+    use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceLedgerSnapshot};
+
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for row in rows {
+        let snap: &ResourceLedgerSnapshot =
+            row.snapshot.resource_ledger.as_ref().expect("filtered");
+        let base = labels(&row.id, &row.model);
+        let _ = writeln!(
+            out,
+            "{name}{{{base},scope=\"effective_physical\"}} {}",
+            value(&snap.effective_physical)
+        );
+        for dom in PhysicalMemoryDomain::ALL {
+            let dm = snap.domain(dom);
+            if !dm.is_zero() {
+                let _ = writeln!(
+                    out,
+                    "{name}{{{base},scope=\"{}\"}} {}",
+                    dom.as_str(),
+                    value(&dm)
+                );
             }
         }
     }
+}
 
-    write_scope_metric(
+/// Renders effective physical and per-domain resource ledger gauges.
+fn render_resource_ledger_scope_metrics(out: &mut String, active_rows: &[&EngineRow]) {
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_logical_bytes",
         "Logical resource capacity exposed to the workload in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.logical_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_backed_bytes",
         "Actual physical memory allocated or mapped in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.backed_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_occupied_bytes",
         "Physical storage containing valid, useful workload data in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.occupied_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_live_bytes",
         "Memory actively required by currently executing operations in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.live_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_peak_live_bytes",
         "High-water mark of simultaneous execution memory demand in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.peak_live_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_outstanding_credits",
         "Guaranteed future physical allocations promised via reservation credits in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.outstanding_credits,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_shared_bytes",
         "Physical storage referenced by multiple logical consumers (CoW KV, shared weights) in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.shared_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_reclaimable_bytes",
         "Backed physical capacity safely releasable without aborting live work in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.reclaimable_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_static_reserve_bytes",
         "Capacity withheld by admission policy (OS floor, VRAM headroom, static reserve) in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.static_reserve_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_transient_peak_bytes",
         "Additional temporary memory required during state or resize transitions in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.transient_peak_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_external_usage_bytes",
         "Driver context and unrelated process consumption on the physical pool in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.external_usage_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_pinned_bytes",
         "Explicitly pinned non-reclaimable host memory tracked in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.pinned_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_reserved_va_bytes",
         "Granularity-aligned virtual address space reserved without physical backing in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.reserved_va_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_quarantined_bytes",
         "Physical memory held under owner-independent fail-closed quarantine awaiting confirmed release in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.quarantined_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_sidecar_bytes",
         "Quantization scales, block exponents, and sparse-index sidecar metadata inside occupied storage in bytes.",
-        &active_rows,
+        active_rows,
         |m| m.sidecar_bytes,
     );
-    write_scope_metric(
+    write_resource_ledger_scope_metric(
         out,
         "fifi_resource_ledger_padding_bytes",
         "Alignment and granularity padding bytes beyond useful workload data.",
-        &active_rows,
+        active_rows,
         |m| m.padding_bytes,
     );
+}
+
+/// Writes non-zero domain and category samples for one engine row.
+fn write_resource_ledger_row_categories(
+    out: &mut String,
+    name: &str,
+    base: &str,
+    snap: &crate::family::mem::resource_ledger::ResourceLedgerSnapshot,
+    value: fn(&crate::family::mem::resource_ledger::ResourceMetrics) -> u64,
+) {
+    use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+
+    for dom in PhysicalMemoryDomain::ALL {
+        for cat in ResourceCategory::ALL {
+            let m = snap.category(dom, cat);
+            if !m.is_zero() {
+                let _ = writeln!(
+                    out,
+                    "{name}{{{base},domain=\"{}\",category=\"{}\"}} {}",
+                    dom.as_str(),
+                    cat.as_str(),
+                    value(&m)
+                );
+            }
+        }
+    }
+}
+
+/// Writes one per-category resource ledger gauge across non-zero entries.
+fn write_resource_ledger_category_metric(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    rows: &[&EngineRow],
+    value: fn(&crate::family::mem::resource_ledger::ResourceMetrics) -> u64,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for row in rows {
+        let snap = row.snapshot.resource_ledger.as_ref().expect("filtered");
+        let base = labels(&row.id, &row.model);
+        write_resource_ledger_row_categories(out, name, &base, snap, value);
+    }
+}
+
+/// Renders per-category resource ledger gauges for non-zero categories.
+fn render_resource_ledger_category_metrics(out: &mut String, active_rows: &[&EngineRow]) {
+    use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
 
     let has_categories = active_rows.iter().any(|row| {
         let snap = row.snapshot.resource_ledger.as_ref().expect("filtered");
@@ -2083,79 +2083,52 @@ fn render_resource_ledger_metrics(out: &mut String, rows: &[EngineRow]) {
                 .any(|&cat| !snap.category(dom, cat).is_zero())
         })
     });
-    if has_categories {
-        fn write_cat_metric(
-            out: &mut String,
-            name: &str,
-            help: &str,
-            rows: &[&EngineRow],
-            value: fn(&ResourceMetrics) -> u64,
-        ) {
-            let _ = writeln!(out, "# HELP {name} {help}");
-            let _ = writeln!(out, "# TYPE {name} gauge");
-            for row in rows {
-                let snap = row.snapshot.resource_ledger.as_ref().expect("filtered");
-                let base = labels(&row.id, &row.model);
-                for dom in PhysicalMemoryDomain::ALL {
-                    for cat in ResourceCategory::ALL {
-                        let m = snap.category(dom, cat);
-                        if !m.is_zero() {
-                            let _ = writeln!(
-                                out,
-                                "{name}{{{base},domain=\"{}\",category=\"{}\"}} {}",
-                                dom.as_str(),
-                                cat.as_str(),
-                                value(&m)
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        write_cat_metric(
-            out,
-            "fifi_resource_ledger_category_logical_bytes",
-            "Per-category logical capacity exposed to the workload in bytes.",
-            &active_rows,
-            |m| m.logical_bytes,
-        );
-        write_cat_metric(
-            out,
-            "fifi_resource_ledger_category_backed_bytes",
-            "Per-category actual physical allocation in bytes.",
-            &active_rows,
-            |m| m.backed_bytes,
-        );
-        write_cat_metric(
-            out,
-            "fifi_resource_ledger_category_occupied_bytes",
-            "Per-category physical storage containing valid data in bytes.",
-            &active_rows,
-            |m| m.occupied_bytes,
-        );
-        write_cat_metric(
-            out,
-            "fifi_resource_ledger_category_reclaimable_bytes",
-            "Per-category safely releasable physical backing in bytes.",
-            &active_rows,
-            |m| m.reclaimable_bytes,
-        );
-        write_cat_metric(
-            out,
-            "fifi_resource_ledger_category_reserved_va_bytes",
-            "Per-category virtual address reservation in bytes.",
-            &active_rows,
-            |m| m.reserved_va_bytes,
-        );
-        write_cat_metric(
-            out,
-            "fifi_resource_ledger_category_quarantined_bytes",
-            "Per-category quarantined physical backing awaiting confirmed release in bytes.",
-            &active_rows,
-            |m| m.quarantined_bytes,
-        );
+    if !has_categories {
+        return;
     }
+
+    write_resource_ledger_category_metric(
+        out,
+        "fifi_resource_ledger_category_logical_bytes",
+        "Per-category logical capacity exposed to the workload in bytes.",
+        active_rows,
+        |m| m.logical_bytes,
+    );
+    write_resource_ledger_category_metric(
+        out,
+        "fifi_resource_ledger_category_backed_bytes",
+        "Per-category actual physical allocation in bytes.",
+        active_rows,
+        |m| m.backed_bytes,
+    );
+    write_resource_ledger_category_metric(
+        out,
+        "fifi_resource_ledger_category_occupied_bytes",
+        "Per-category physical storage containing valid data in bytes.",
+        active_rows,
+        |m| m.occupied_bytes,
+    );
+    write_resource_ledger_category_metric(
+        out,
+        "fifi_resource_ledger_category_reclaimable_bytes",
+        "Per-category safely releasable physical backing in bytes.",
+        active_rows,
+        |m| m.reclaimable_bytes,
+    );
+    write_resource_ledger_category_metric(
+        out,
+        "fifi_resource_ledger_category_reserved_va_bytes",
+        "Per-category virtual address reservation in bytes.",
+        active_rows,
+        |m| m.reserved_va_bytes,
+    );
+    write_resource_ledger_category_metric(
+        out,
+        "fifi_resource_ledger_category_quarantined_bytes",
+        "Per-category quarantined physical backing awaiting confirmed release in bytes.",
+        active_rows,
+        |m| m.quarantined_bytes,
+    );
 }
 
 fn gpu_labels(id: &GpuIdentity) -> String {
