@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Extension, Path as UrlPath, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
+use super::auth::TenantId;
 use super::error::ServerError;
 use super::state::{AddRefused, AppState, MAX_RUNTIME_ENGINES, RemoveRefused, engine_error_info};
 use super::wire::state_name;
@@ -527,4 +529,71 @@ pub(crate) async fn remove(
             Err(EngError::BadRequest(format!("engine {id} is shutting down")).into())
         }
     }
+}
+
+/// POST /v1/engines/{id}/stage — proactively warms the OS page cache for a dormant managed
+/// engine ahead of an expected model switch. Requires the primary operator API key.
+pub(crate) async fn stage(
+    State(state): State<Arc<AppState>>,
+    UrlPath(id): UrlPath<String>,
+    tenant: Option<Extension<TenantId>>,
+) -> Response {
+    if !tenant.is_some_and(|t| t.as_str() == TenantId::DEFAULT_NAME) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": {
+                    "message": "primary operator API key required to stage a managed engine",
+                    "code": "forbidden"
+                }
+            })),
+        )
+            .into_response();
+    }
+    if !valid_engine_id(&id) {
+        return ServerError::from(EngError::BadRequest(
+            "engine id must be 1 to 64 characters of letters, digits, '.', '_' or '-'".into(),
+        ))
+        .into_response();
+    }
+    let Some(residency) = state.residency().cloned() else {
+        return ServerError::from(EngError::BadRequest(
+            "dynamic residency is not enabled on this server".into(),
+        ))
+        .into_response();
+    };
+    if !residency.contains(&id) {
+        return ServerError::NotFound(format!("unknown managed engine '{id}'")).into_response();
+    }
+    let enabled = residency.predictive_staging_enabled();
+    let selection_reason = residency.predictive_staging_selection_reason();
+    let target_id = id.clone();
+    let started =
+        match tokio::task::spawn_blocking(move || residency.start_predictive_stage(&target_id))
+            .await
+        {
+            Ok(started) => started,
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": {
+                            "message": "predictive stage task failed",
+                            "code": "internal"
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+        };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "id": id,
+            "started": started,
+            "predictive_staging_enabled": enabled,
+            "selection_reason": selection_reason,
+        })),
+    )
+        .into_response()
 }

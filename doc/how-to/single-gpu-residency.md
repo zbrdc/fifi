@@ -100,3 +100,14 @@ Send requests to any configured `model` (`fifi-q36`, `inkling2`, or `raon1`) on 
 - `drain_outcome`: persisted entry and byte counts, unwritten count, timeout/forced-kill flags, and worker exit code.
 
 For all configuration keys and bounds, see the [configuration reference](../reference/configuration.md#residency).
+
+## Proactive staging hint
+
+With predictive staging enabled, an operator can warm a dormant managed engine before the next request triggers a switch:
+
+```sh
+curl -X POST -H "Authorization: Bearer $ENGINESRV_API_KEY" \
+  http://127.0.0.1:18791/v1/engines/inkling2/stage
+```
+
+The endpoint requires the primary operator key and returns `{"id", "started", "predictive_staging_enabled", "selection_reason"}`. `started: true` means a warming job or immediate skip receipt (already warm, non-local storage, or tight headroom) is queued for adoption. It returns `started: false` for disabled predictive staging, an active switch, or a target engine that is not dormant. A later switch to that engine adopts the active staging job and records the result in the switch receipt.

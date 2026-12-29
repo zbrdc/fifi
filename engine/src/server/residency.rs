@@ -941,16 +941,19 @@ impl ResidencyManager {
             .to_headroom_input(domain, transient_peak_bytes, active_sessions)
     }
 
+    /// Returns whether opt-in predictive staging is enabled on this manager.
+    pub(crate) fn predictive_staging_enabled(&self) -> bool {
+        self.predictive_staging_enabled
+    }
+
+    /// Returns the selection reason recorded for predictive staging.
+    pub(crate) fn predictive_staging_selection_reason(&self) -> &'static str {
+        self.predictive_staging_selection_reason
+    }
+
     /// Starts opt-in advisory in-process page-cache warming for a dormant managed engine ahead of
     /// an expected model switch. Returns `false` for disabled predictive staging, an unknown
     /// target, or an already resident target.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "proactive caller hint surface paired with automatic drain-overlapped staging"
-        )
-    )]
     pub(crate) fn start_predictive_stage(&self, target_id: &str) -> bool {
         if !self.predictive_staging_enabled {
             return false;
@@ -4943,6 +4946,278 @@ httpd.serve_forever()
             .find(|s| s.spec.id == "beta")
             .expect("beta slot")
             .phase = SlotPhase::Dormant;
+    }
+
+    #[tokio::test]
+    async fn stage_route_enforces_operator_auth_validation_and_adopts_prewarmed_job() {
+        let assert_no_store = |headers: &axum::http::HeaderMap| {
+            assert_eq!(
+                headers
+                    .get(axum::http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+        };
+
+        // 1. Residency disabled: 401 unauth, 403 tenant (even with proxy keys), 400 invalid id,
+        //    400 residency disabled — all with Cache-Control: no-store.
+        let plain_state = Arc::new(
+            AppState::new(testkit::API_KEY, Vec::new())
+                .with_tenant_keys(vec![("alpha".to_string(), "sk-tenant-alpha".to_string())]),
+        );
+        let plain_app = router(plain_state);
+
+        let (status, headers, _) = testkit::send(
+            &plain_app,
+            testkit::request("POST", "/v1/engines/beta/stage", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_no_store(&headers);
+
+        let (status, headers, _) = testkit::send(
+            &plain_app,
+            testkit::request("POST", "/v1/engines/beta/stage", Some("wrong-key")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_no_store(&headers);
+
+        let (status, headers, body) = testkit::send(
+            &plain_app,
+            testkit::post_bytes(
+                "/v1/engines/beta/stage",
+                Some("sk-tenant-alpha"),
+                br#"{"x-engine":"alpha","model":"alpha"}"#.to_vec(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_no_store(&headers);
+        assert_eq!(testkit::json_of(&body)["error"]["code"], "forbidden");
+
+        let (status, headers, body) = testkit::send(
+            &plain_app,
+            testkit::request("POST", "/v1/engines/.bad/stage", Some(testkit::API_KEY)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_no_store(&headers);
+        assert_eq!(testkit::json_of(&body)["error"]["code"], "bad_request");
+
+        let (status, headers, body) = testkit::send(
+            &plain_app,
+            testkit::request("POST", "/v1/engines/beta/stage", Some(testkit::API_KEY)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_no_store(&headers);
+        assert_eq!(testkit::json_of(&body)["error"]["code"], "bad_request");
+
+        // 2. Residency enabled with predictive staging disabled: unknown id -> 404, known -> 200
+        //    with started=false and predictive_staging_enabled=false.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_a = dir.path().join("model-a");
+        let dir_b = dir.path().join("model-b");
+        std::fs::create_dir_all(&dir_a).expect("dir_a");
+        std::fs::create_dir_all(&dir_b).expect("dir_b");
+        std::fs::write(dir_a.join("alpha.gguf"), vec![0x11u8; 2 * 1024 * 1024]).expect("write a");
+        std::fs::write(dir_b.join("beta.gguf"), vec![0x22u8; 2 * 1024 * 1024]).expect("write b");
+
+        let cfg_path = dir.path().join("residency-http-stage.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "listen": "127.0.0.1:0",
+                "api_key_env": "ENGINESRV_KEY",
+                "residency": {
+                    "max_resident": 1,
+                    "drain_timeout_secs": 15,
+                    "load_timeout_secs": 30,
+                    "vram_tolerance_mib": 128
+                },
+                "engines": [
+                    {"id": "alpha", "family": "fake", "model": "alpha", "model_dir": dir_a, "tokenizer_dir": dir.path()},
+                    {"id": "beta", "family": "fake", "model": "beta", "model_dir": dir_b, "tokenizer_dir": dir.path()}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write cfg");
+        let config = Config::from_file(&cfg_path).expect("parse cfg");
+        let policy = config.residency.clone().expect("policy");
+        let probe: VramProbeFn = Arc::new(|| {
+            Some(VramReading {
+                used_mib: 1000,
+                total_mib: 24576,
+            })
+        });
+
+        let disabled_mgr = Arc::new(
+            ResidencyManager::from_config_with(&config, policy.clone(), None, Arc::clone(&probe))
+                .expect("disabled manager")
+                .with_predictive_staging(false),
+        );
+        let disabled_app = router(Arc::new(
+            AppState::new(testkit::API_KEY, Vec::new()).with_residency(disabled_mgr),
+        ));
+
+        let (status, headers, body) = testkit::send(
+            &disabled_app,
+            testkit::request("POST", "/v1/engines/missing/stage", Some(testkit::API_KEY)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_no_store(&headers);
+        assert_eq!(testkit::json_of(&body)["error"]["code"], "not_found");
+
+        let (status, headers, body) = testkit::send(
+            &disabled_app,
+            testkit::request("POST", "/v1/engines/beta/stage", Some(testkit::API_KEY)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_no_store(&headers);
+        assert_eq!(
+            testkit::json_of(&body),
+            json!({
+                "id": "beta",
+                "started": false,
+                "predictive_staging_enabled": false,
+                "selection_reason": "test_override_off",
+            })
+        );
+
+        // 3. Predictive staging enabled: dormant target -> started=true; resident target ->
+        //    started=false; subsequent switch adopts the prewarmed stage job without waste.
+        if !python3_available() {
+            eprintln!("SKIPPED stage_route adoption sub-check: no python3 in PATH");
+            return;
+        }
+        let script = dir.path().join("mock-worker-http-stage.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import http.server, json, os, signal, socketserver, sys, threading, time
+cfg = json.load(open(sys.argv[3]))
+eng = cfg["engines"][0]
+eid = eng["id"]
+model = eng.get("model", eid)
+key = os.environ["ENGINESRV_API_KEY"]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        if self.headers.get("authorization") != f"Bearer {{key}}":
+            self.send_response(401); self.end_headers(); return
+        body = json.dumps({{"engines": [{{"id": eid, "model": model, "state": "ready", "context_limit": 1024}}]}}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+port = httpd.server_address[1]
+def on_term(signum, frame):
+    time.sleep(0.05)
+    sys.stderr.write('{prefix}' + json.dumps({{
+        "label": eid, "complete": True, "persisted_entries": 0, "persisted_bytes": 0,
+        "disk_entries": 0, "unwritten": 0, "dropped": 0, "paused": False,
+        "timed_out": False, "hurried": False, "failed": 0, "elapsed_ms": 50
+    }}) + '\n')
+    sys.stderr.flush()
+    threading.Thread(target=httpd.shutdown, daemon=True).start()
+signal.signal(signal.SIGTERM, on_term)
+sys.stdout.write(f"fifisrv listening on 127.0.0.1:{{port}}\n")
+sys.stdout.flush()
+httpd.serve_forever()
+"#,
+                prefix = crate::family::kv_disk::DRAIN_OUTCOME_PREFIX
+            ),
+        )
+        .expect("write worker");
+        assert!(
+            Command::new("chmod")
+                .arg("+x")
+                .arg(&script)
+                .status()
+                .expect("chmod")
+                .success()
+        );
+
+        let enabled_mgr = Arc::new(
+            ResidencyManager::from_config_with(&config, policy, Some(script), probe)
+                .expect("enabled manager")
+                .with_predictive_staging(true),
+        );
+        let enabled_app = router(Arc::new(
+            AppState::new(testkit::API_KEY, Vec::new()).with_residency(Arc::clone(&enabled_mgr)),
+        ));
+
+        let lease_a = enabled_mgr
+            .ensure_resident("alpha")
+            .await
+            .expect("load alpha");
+        drop(lease_a);
+
+        let (status, headers, body) = testkit::send(
+            &enabled_app,
+            testkit::request("POST", "/v1/engines/alpha/stage", Some(testkit::API_KEY)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_no_store(&headers);
+        assert_eq!(
+            testkit::json_of(&body),
+            json!({
+                "id": "alpha",
+                "started": false,
+                "predictive_staging_enabled": true,
+                "selection_reason": "test_override_on",
+            })
+        );
+
+        let (status, headers, body) = testkit::send(
+            &enabled_app,
+            testkit::request("POST", "/v1/engines/beta/stage", Some(testkit::API_KEY)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_no_store(&headers);
+        assert_eq!(
+            testkit::json_of(&body),
+            json!({
+                "id": "beta",
+                "started": true,
+                "predictive_staging_enabled": true,
+                "selection_reason": "test_override_on",
+            })
+        );
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let lease_b = enabled_mgr
+            .ensure_resident("beta")
+            .await
+            .expect("swap to beta");
+        drop(lease_b);
+        let (_, summary) = enabled_mgr.snapshot();
+        let sw = summary.switches.last().expect("beta switch");
+        let stage = sw
+            .predictive_stage
+            .as_ref()
+            .expect("adopted predictive stage receipt");
+        assert!(stage.enabled && stage.advisory_only);
+        assert!(
+            stage.mode == "in_process_prewarmed"
+                || stage.mode == "skipped_already_warm"
+                || stage.mode == "skipped_pressure"
+                || stage.skip_reason == Some("unverified_cgroup_provenance")
+                || (!cfg!(target_os = "linux")
+                    && stage.skip_reason == Some("host_facts_unavailable")),
+            "{stage:?}"
+        );
+        assert_eq!(summary.wasted_stage_jobs, 0);
+        enabled_mgr.stop_all();
     }
 
     #[test]

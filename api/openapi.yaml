@@ -282,7 +282,7 @@ components:
           type: array
           items:
             type: string
-            enum: [cuda, mlx]
+            enum: [cuda, metal, mlx]
           description: Empty when no GPU backend is compiled in.
         capabilities:
           $ref: "#/components/schemas/ServerCapabilities"
@@ -4382,6 +4382,54 @@ paths:
             application/json:
               schema:
                 type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Primary operator API key required.
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/engines/{id}/stage:
+    post:
+      operationId: stageEngine
+      summary: Start advisory predictive page-cache staging for a dormant managed engine (server extension)
+      description: >-
+        Operator-only extension (primary API key required; tenant keys receive 403).
+        Queues an advisory in-process OS page-cache warming job (or immediate skip
+        receipt when already warm or over headroom) for a dormant managed engine
+        ahead of an expected model switch when dynamic residency and predictive
+        staging are enabled. Returns `started: true` when a job or skip receipt
+        is queued for adoption by the next switch, and `started: false` when
+        predictive staging is disabled, a switch is in flight, or the target is
+        already active.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Staging request outcome and predictive-staging policy state.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - id
+                  - started
+                  - predictive_staging_enabled
+                  - selection_reason
+                properties:
+                  id:
+                    type: string
+                  started:
+                    type: boolean
+                  predictive_staging_enabled:
+                    type: boolean
+                  selection_reason:
+                    type: string
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":

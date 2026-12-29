@@ -33,6 +33,7 @@ The full schema contract is in [`api/openapi.yaml`](../../api/openapi.yaml).
 | `PUT /v1/engines/{id}/slo`, `PATCH /v1/engines/{id}/slo` | operator key only | Replace or patch an engine's SLO mode, latency bounds, or prefill chunking at runtime. |
 | `GET /v1/engines` | yes | List configured and dynamically launched engines (plus residency switch receipts when `residency` is active). |
 | `POST /v1/engines`, `DELETE /v1/engines/{id}` | yes | Dynamically start or stop an engine (requires `supervised_engines: true`). |
+| `POST /v1/engines/{id}/stage` | operator key only | Start advisory page-cache warming for a dormant managed engine before a model switch. |
 | `GET /v1/hf/search`, `GET /v1/hf/tree` | yes | Search Hugging Face repositories and list repository files. |
 | `GET /v1/hf/cache`, `DELETE /v1/hf/cache` | yes | List or delete cached models in the local Hugging Face hub cache. |
 | `GET /v1/hf/downloads`, `POST /v1/hf/downloads`, `DELETE /v1/hf/downloads/{id}` | yes | List, start, or cancel Hugging Face model downloads. |
@@ -40,8 +41,8 @@ The full schema contract is in [`api/openapi.yaml`](../../api/openapi.yaml).
 ## Authentication and multi-tenancy
 
 Send the API key as `Authorization: Bearer <key>`.
-- **Primary operator key (`api_key_env`)**: Grants access to all authenticated routes, including `/v1/slo*` and `/v1/web-session`. On `fifisrv serve` with `ENGINESRV_API_KEY` unset, the server auto-provisions `~/.config/fifi/loopback-key`. When `ENGINESRV_API_KEY` is unset it first accepts `FIFI_API_KEY`, the variable the getting-started configuration names.
-- **Per-tenant keys (`tenant_keys_env`)**: Optional distinct bearer tokens per tenant. Tenant keys authenticate generation and read routes, isolate `/v1/sampler-trace` entries by tenant so one tenant cannot read another's traces, and receive `403 forbidden` on operator-only `/v1/slo*` routes.
+- **Primary operator key (`api_key_env`)**: Grants access to all authenticated routes, including `/v1/slo*`, `/v1/engines/{id}/stage`, and `/v1/web-session`. On `fifisrv serve` with `ENGINESRV_API_KEY` unset, the server auto-provisions `~/.config/fifi/loopback-key`. When `ENGINESRV_API_KEY` is unset it first accepts `FIFI_API_KEY`, the variable the getting-started configuration names.
+- **Per-tenant keys (`tenant_keys_env`)**: Optional distinct bearer tokens per tenant. Tenant keys authenticate generation and read routes, isolate `/v1/sampler-trace` entries by tenant so one tenant cannot read another's traces, and receive `403 forbidden` on operator-only `/v1/slo*` and `/v1/engines/{id}/stage` routes.
 - **Anthropic header (`x-api-key`)**: Accepted on `/v1/messages` and `/v1/messages/count_tokens` in place of `Authorization: Bearer` (when `x-api-key` is present, only that header is checked; `fifi_session` cookies are not accepted on `/v1/messages*`).
 - **Loopback web session (`fifi_session`)**: Same-origin loopback browser cookie minted by `POST /v1/web-session` when `web_dir` is enabled.
 

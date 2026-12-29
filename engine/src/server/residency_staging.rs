@@ -703,13 +703,6 @@ impl ActiveStageJob {
     ///
     /// Never fails serving: skips cleanly for a non-local checkpoint, one already warm in OS page
     /// cache, or host/cgroup headroom that does not admit warming.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "paired proactive caller hint surface behind opt-in predictive staging"
-        )
-    )]
     pub(crate) fn start(target_id: String, model_dir: PathBuf, mode: &'static str) -> Self {
         Self::start_with_probe(target_id, model_dir, mode, None)
     }
