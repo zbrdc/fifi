@@ -67,6 +67,7 @@ pub(crate) mod host_shape;
 #[cfg(any(
     test,
     all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 #[cfg_attr(

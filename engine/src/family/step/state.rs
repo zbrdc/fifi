@@ -11,7 +11,10 @@ use super::layout::{
     AttentionVisitLayout, PositionEncoding, QsaIndexerSpec, RecurrentKind, SlidingWindow,
     StepStateLayout, standalone_plane_subregions, visit_kv_bytes_per_position,
 };
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 use super::layout::{CheckpointPlan, ring_cell_runs};
 use super::rows::{DefaultBuffer, DefaultDevice, Device};
 use super::scratch::Alloc;

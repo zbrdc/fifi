@@ -171,6 +171,9 @@ impl ExecutorOps for MetalPartHost {
 
     fn set_tenant_scope(&mut self, scope: Option<&str>) {
         self.serial.set_tenant_scope(scope);
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.set_tenant_scope(scope);
+        }
     }
 
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
@@ -227,13 +230,6 @@ impl ExecutorOps for MetalPartHost {
 
     fn request_prefill_piece(&self, st: &Self::Session) -> Option<std::num::NonZeroUsize> {
         self.serial.request_prefill_piece(st)
-    }
-
-    fn set_tenant_scope(&mut self, scope: Option<&str>) {
-        self.serial.set_tenant_scope(scope);
-        if let Some(reuse) = self.reuse.as_mut() {
-            reuse.set_tenant_scope(scope);
-        }
     }
 
     fn prefix_limits(&self) -> StoreLimits {
@@ -1996,7 +1992,7 @@ mod tests {
 
         // 3. Mellum SWA + MoE
         let mellum_path = dir.path().join("mellum-fkv.gguf");
-        write_synthetic_mellum_gguf_with_arch_and_ctx(&mellum_path, "mellum2", ctx as u32);
+        write_synthetic_mellum_gguf_with_arch_and_ctx(&mellum_path, Some("mellum2"), ctx as u32);
         let runner =
             MetalStepRunner::open_gguf_mellum_with_kv_format(&mellum_path, ctx, 16, KvFormat::F16)
                 .expect("open mellum f16");
