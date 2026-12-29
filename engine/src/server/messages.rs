@@ -8,8 +8,41 @@
 
 use super::error::ServerError;
 use crate::EngError;
+use crate::family::media_input::{
+    MediaCapability, MediaContentPart, MediaLimits, parse_multimodal_parts,
+};
 use crate::tokenizer::{PromptMessage, Role, ToolCallSpec, ToolSpec};
 use serde_json::{Map, Value};
+
+/// Parsed chat message preserving structured multimodal parts alongside its text projection.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "wired into multimodal chat request validation in follow-up slice"
+    )
+)]
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedMultimodalMessage {
+    pub(crate) prompt: PromptMessage,
+    pub(crate) media_parts: Vec<MediaContentPart>,
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "wired into multimodal chat request validation in follow-up slice"
+    )
+)]
+impl ParsedMultimodalMessage {
+    /// Returns true for a message with at least one image or video part.
+    pub(crate) fn has_media(&self) -> bool {
+        self.media_parts
+            .iter()
+            .any(|part| !matches!(part, MediaContentPart::Text(_)))
+    }
+}
 
 pub(super) fn bad(message: impl Into<String>) -> ServerError {
     ServerError::Eng(EngError::BadRequest(message.into()))
@@ -35,7 +68,7 @@ pub(super) fn required_string(
     optional_string(object, field, at)?.ok_or_else(|| bad(format!("{at}{field} is required")))
 }
 
-pub(super) fn parse_messages(value: Option<&Value>) -> Result<Vec<PromptMessage>, ServerError> {
+fn parse_message_array(value: Option<&Value>) -> Result<&[Value], ServerError> {
     let items = value
         .ok_or_else(|| bad("messages is required"))?
         .as_array()
@@ -43,38 +76,29 @@ pub(super) fn parse_messages(value: Option<&Value>) -> Result<Vec<PromptMessage>
     if items.is_empty() {
         return Err(bad("messages must not be empty"));
     }
-    items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| parse_message(index, item))
-        .collect()
+    Ok(items)
 }
 
-fn parse_message(index: usize, item: &Value) -> Result<PromptMessage, ServerError> {
-    let at = format!("messages[{index}].");
-    let object = item
-        .as_object()
-        .ok_or_else(|| bad(format!("messages[{index}] must be an object")))?;
-    let role = match required_string(object, "role", &at)?.as_str() {
-        "system" => Role::System,
-        "developer" => Role::Developer,
-        "user" => Role::User,
-        "assistant" => Role::Assistant,
-        "tool" => Role::Tool,
-        _ => {
-            return Err(bad(format!(
-                "{at}role must be system, developer, user, assistant, or tool"
-            )));
-        }
-    };
-    let content = match object.get("content") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(text)) => Some(text.clone()),
-        Some(Value::Array(parts)) => Some(join_parts(parts, &at)?),
-        Some(_) => return Err(bad(format!("{at}content must be a string or an array"))),
-    };
-    let tool_calls = parse_tool_calls(object.get("tool_calls"), &at)?;
-    let tool_call_id = optional_string(object, "tool_call_id", &at)?;
+fn parse_role(object: &Map<String, Value>, at: &str) -> Result<Role, ServerError> {
+    match required_string(object, "role", at)?.as_str() {
+        "system" => Ok(Role::System),
+        "developer" => Ok(Role::Developer),
+        "user" => Ok(Role::User),
+        "assistant" => Ok(Role::Assistant),
+        "tool" => Ok(Role::Tool),
+        _ => Err(bad(format!(
+            "{at}role must be system, developer, user, assistant, or tool"
+        ))),
+    }
+}
+
+fn validate_role_content(
+    role: Role,
+    content: Option<&str>,
+    tool_call_id: Option<&str>,
+    object: &Map<String, Value>,
+    at: &str,
+) -> Result<(), ServerError> {
     match role {
         Role::Tool => {
             if tool_call_id.is_none() {
@@ -99,7 +123,17 @@ fn parse_message(index: usize, item: &Value) -> Result<PromptMessage, ServerErro
             }
         }
     }
-    Ok(PromptMessage {
+    Ok(())
+}
+
+fn build_prompt_message(
+    object: &Map<String, Value>,
+    role: Role,
+    content: Option<String>,
+    tool_call_id: Option<String>,
+    tool_calls: Vec<ToolCallSpec>,
+) -> PromptMessage {
+    PromptMessage {
         role,
         content,
         reasoning_content: object
@@ -112,6 +146,131 @@ fn parse_message(index: usize, item: &Value) -> Result<PromptMessage, ServerErro
             .map(str::to_string),
         tool_call_id,
         tool_calls,
+    }
+}
+
+pub(super) fn parse_messages(value: Option<&Value>) -> Result<Vec<PromptMessage>, ServerError> {
+    parse_message_array(value)?
+        .iter()
+        .enumerate()
+        .map(|(index, item)| parse_message(index, item))
+        .collect()
+}
+
+/// Parses chat messages with multimodal content gated by `capability` and `limits`.
+///
+/// Leaves `parse_messages` unchanged for the text-only OpenAPI request schema.
+/// Rejects image and video parts for non-user roles and unsupported capabilities.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "wired into multimodal chat request validation in follow-up slice"
+    )
+)]
+pub(crate) fn parse_messages_with_media(
+    value: Option<&Value>,
+    capability: MediaCapability,
+    limits: &MediaLimits,
+) -> Result<Vec<ParsedMultimodalMessage>, ServerError> {
+    limits.validate().map_err(ServerError::Eng)?;
+    parse_message_array(value)?
+        .iter()
+        .enumerate()
+        .map(|(index, item)| parse_message_with_media(index, item, capability, limits))
+        .collect()
+}
+
+fn parse_message(index: usize, item: &Value) -> Result<PromptMessage, ServerError> {
+    let at = format!("messages[{index}].");
+    let object = item
+        .as_object()
+        .ok_or_else(|| bad(format!("messages[{index}] must be an object")))?;
+    let role = parse_role(object, &at)?;
+    let content = match object.get("content") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Array(parts)) => Some(join_parts(parts, &at)?),
+        Some(_) => return Err(bad(format!("{at}content must be a string or an array"))),
+    };
+    let tool_calls = parse_tool_calls(object.get("tool_calls"), &at)?;
+    let tool_call_id = optional_string(object, "tool_call_id", &at)?;
+    validate_role_content(
+        role,
+        content.as_deref(),
+        tool_call_id.as_deref(),
+        object,
+        &at,
+    )?;
+    Ok(build_prompt_message(
+        object,
+        role,
+        content,
+        tool_call_id,
+        tool_calls,
+    ))
+}
+
+fn parse_content_with_media(
+    object: &Map<String, Value>,
+    role: Role,
+    at: &str,
+    capability: MediaCapability,
+    limits: &MediaLimits,
+) -> Result<(Option<String>, Vec<MediaContentPart>), ServerError> {
+    match object.get("content") {
+        None | Some(Value::Null) => Ok((None, Vec::new())),
+        Some(Value::String(text)) => Ok((Some(text.clone()), Vec::new())),
+        Some(Value::Array(parts)) => {
+            let media_parts =
+                parse_multimodal_parts(parts, capability, limits).map_err(|err| match err {
+                    EngError::BadRequest(msg) => bad(format!("{at}{msg}")),
+                    other => ServerError::Eng(other),
+                })?;
+            let has_non_text = media_parts
+                .iter()
+                .any(|part| !matches!(part, MediaContentPart::Text(_)));
+            if !matches!(role, Role::User) && has_non_text {
+                return Err(bad(format!(
+                    "{at}content: image and video parts are only supported for user messages"
+                )));
+            }
+            let mut joined = String::new();
+            for part in &media_parts {
+                if let MediaContentPart::Text(piece) = part {
+                    joined.push_str(piece);
+                }
+            }
+            Ok((Some(joined), media_parts))
+        }
+        Some(_) => Err(bad(format!("{at}content must be a string or an array"))),
+    }
+}
+
+fn parse_message_with_media(
+    index: usize,
+    item: &Value,
+    capability: MediaCapability,
+    limits: &MediaLimits,
+) -> Result<ParsedMultimodalMessage, ServerError> {
+    let at = format!("messages[{index}].");
+    let object = item
+        .as_object()
+        .ok_or_else(|| bad(format!("messages[{index}] must be an object")))?;
+    let role = parse_role(object, &at)?;
+    let (content, media_parts) = parse_content_with_media(object, role, &at, capability, limits)?;
+    let tool_calls = parse_tool_calls(object.get("tool_calls"), &at)?;
+    let tool_call_id = optional_string(object, "tool_call_id", &at)?;
+    validate_role_content(
+        role,
+        content.as_deref(),
+        tool_call_id.as_deref(),
+        object,
+        &at,
+    )?;
+    Ok(ParsedMultimodalMessage {
+        prompt: build_prompt_message(object, role, content, tool_call_id, tool_calls),
+        media_parts,
     })
 }
 
@@ -266,10 +425,12 @@ pub(super) fn parse_tool_choice(value: Option<&Value>) -> Result<bool, ServerErr
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_messages, parse_tool_choice, parse_tools};
+    use super::{parse_messages, parse_messages_with_media, parse_tool_choice, parse_tools};
     use crate::EngError;
+    use crate::family::media_input::{MediaCapability, MediaContentPart, MediaLimits};
     use crate::server::contract::matches_schema;
     use crate::server::error::ServerError;
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
     use serde_json::{Value, json};
 
     fn messages(value: Value) -> Result<Vec<crate::tokenizer::PromptMessage>, ServerError> {
@@ -708,5 +869,259 @@ mod tests {
             let error = parse_tool_choice(Some(&bad)).expect_err("must be rejected");
             assert!(message_of(error).contains("tool_choice"), "{bad}");
         }
+    }
+
+    fn ppm_data_uri(pixels: [u8; 3]) -> String {
+        let mut ppm = b"P6\n1 1\n255\n".to_vec();
+        ppm.extend_from_slice(&pixels);
+        format!(
+            "data:image/x-portable-pixmap;base64,{}",
+            BASE64_STD.encode(&ppm)
+        )
+    }
+
+    #[test]
+    fn parse_messages_with_media_rejects_media_on_text_only_capability() {
+        let uri = ppm_data_uri([1, 2, 3]);
+        let image_msg = json!([{"role": "user", "content": [
+            text_part("look"),
+            {"type": "image_url", "image_url": {"url": uri}}
+        ]}]);
+        let image_err = message_of(
+            parse_messages_with_media(
+                Some(&image_msg),
+                MediaCapability::TEXT_ONLY,
+                &MediaLimits::DEFAULT,
+            )
+            .expect_err("text-only rejects image_url"),
+        );
+        assert!(image_err.contains("messages[0].content[1]"), "{image_err}");
+        assert!(image_err.contains("does not accept image"), "{image_err}");
+
+        let video_msg = json!([{"role": "user", "content": [
+            {"type": "video_frames", "video_frames": [uri]}
+        ]}]);
+        let video_err = message_of(
+            parse_messages_with_media(
+                Some(&video_msg),
+                MediaCapability::TEXT_ONLY,
+                &MediaLimits::DEFAULT,
+            )
+            .expect_err("text-only rejects video_frames"),
+        );
+        assert!(video_err.contains("messages[0].content[0]"), "{video_err}");
+        assert!(video_err.contains("does not accept video"), "{video_err}");
+    }
+
+    #[test]
+    fn parse_messages_with_media_handles_image_only_and_rejects_video_or_remote() {
+        let uri = ppm_data_uri([10, 20, 30]);
+        let mixed = json!([
+            {"role": "user", "content": [
+                text_part("See "),
+                {"type": "image_url", "image_url": {"url": uri}},
+                text_part("now.")
+            ]},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": uri}}
+            ]}
+        ]);
+        let parsed = parse_messages_with_media(
+            Some(&mixed),
+            MediaCapability::IMAGE_ONLY,
+            &MediaLimits::DEFAULT,
+        )
+        .expect("image-only accepts inline ppm");
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].has_media());
+        assert_eq!(parsed[0].prompt.content.as_deref(), Some("See now."));
+        assert_eq!(parsed[0].media_parts.len(), 3);
+        assert!(matches!(
+            &parsed[0].media_parts[1],
+            MediaContentPart::Image(_)
+        ));
+        assert!(parsed[1].has_media());
+        assert_eq!(parsed[1].prompt.content.as_deref(), Some(""));
+
+        let video_msg = json!([{"role": "user", "content": [
+            {"type": "video_frames", "video_frames": [uri]}
+        ]}]);
+        let video_err = message_of(
+            parse_messages_with_media(
+                Some(&video_msg),
+                MediaCapability::IMAGE_ONLY,
+                &MediaLimits::DEFAULT,
+            )
+            .expect_err("image-only rejects video_frames"),
+        );
+        assert!(video_err.contains("does not accept video"), "{video_err}");
+
+        for remote in ["https://example.com/a.png", "file:///etc/passwd"] {
+            let msg = json!([{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": remote}}
+            ]}]);
+            let err = message_of(
+                parse_messages_with_media(
+                    Some(&msg),
+                    MediaCapability::IMAGE_ONLY,
+                    &MediaLimits::DEFAULT,
+                )
+                .expect_err("remote URI rejected"),
+            );
+            assert!(err.contains("messages[0]."), "{err}");
+            assert!(err.contains("refused"), "{err}");
+        }
+    }
+
+    #[test]
+    fn parse_messages_with_media_handles_video_frames_and_enforces_limits() {
+        let uri_a = ppm_data_uri([1, 2, 3]);
+        let uri_b = ppm_data_uri([4, 5, 6]);
+        let msg = json!([{"role": "user", "content": [
+            text_part("clip"),
+            {"type": "video_frames", "video_frames": [uri_a, uri_b]}
+        ]}]);
+        let parsed = parse_messages_with_media(
+            Some(&msg),
+            MediaCapability::IMAGE_AND_VIDEO,
+            &MediaLimits::DEFAULT,
+        )
+        .expect("image+video accepts video_frames");
+        assert!(parsed[0].has_media());
+        assert_eq!(parsed[0].prompt.content.as_deref(), Some("clip"));
+        assert!(matches!(
+            &parsed[0].media_parts[1],
+            MediaContentPart::VideoFrames(frames) if frames.len() == 2
+        ));
+
+        let one_frame = MediaLimits {
+            max_frames: 1,
+            ..MediaLimits::DEFAULT
+        };
+        let frame_err = message_of(
+            parse_messages_with_media(Some(&msg), MediaCapability::IMAGE_AND_VIDEO, &one_frame)
+                .expect_err("max_frames exceeded"),
+        );
+        assert!(frame_err.contains("exceeds limit 1"), "{frame_err}");
+
+        let tiny_bytes = MediaLimits {
+            max_encoded_bytes: 4,
+            ..MediaLimits::DEFAULT
+        };
+        let byte_err = message_of(
+            parse_messages_with_media(Some(&msg), MediaCapability::IMAGE_AND_VIDEO, &tiny_bytes)
+                .expect_err("max_encoded_bytes exceeded"),
+        );
+        assert!(byte_err.contains("exceeds limit 4 bytes"), "{byte_err}");
+    }
+
+    #[test]
+    fn parse_messages_with_media_restricts_media_to_user_role() {
+        let uri = ppm_data_uri([9, 8, 7]);
+        let text_only_roles = json!([
+            {"role": "system", "content": [text_part("s")]},
+            {"role": "developer", "content": [text_part("d")]},
+            {"role": "assistant", "content": [text_part("a")]},
+            {"role": "tool", "content": [text_part("t")], "tool_call_id": "c1"}
+        ]);
+        let ok = parse_messages_with_media(
+            Some(&text_only_roles),
+            MediaCapability::IMAGE_AND_VIDEO,
+            &MediaLimits::DEFAULT,
+        )
+        .expect("non-user text arrays allowed");
+        assert!(ok.iter().all(|m| !m.has_media()));
+
+        let image_part = json!({"type": "image_url", "image_url": {"url": uri}});
+        let video_part = json!({"type": "video_frames", "video_frames": [uri]});
+        let cases = [
+            json!([{"role": "system", "content": [image_part.clone()]}]),
+            json!([{"role": "developer", "content": [image_part.clone()]}]),
+            json!([{"role": "assistant", "content": [image_part.clone()]}]),
+            json!([{"role": "tool", "content": [video_part], "tool_call_id": "c1"}]),
+        ];
+        for case in cases {
+            let err = message_of(
+                parse_messages_with_media(
+                    Some(&case),
+                    MediaCapability::IMAGE_AND_VIDEO,
+                    &MediaLimits::DEFAULT,
+                )
+                .expect_err("non-user media must be rejected"),
+            );
+            assert!(err.contains("only supported for user messages"), "{err}");
+        }
+    }
+
+    #[test]
+    fn parse_messages_with_media_preserves_role_and_tool_validation() {
+        let cap = MediaCapability::IMAGE_AND_VIDEO;
+        let lim = &MediaLimits::DEFAULT;
+        assert!(
+            message_of(parse_messages_with_media(None, cap, lim).expect_err("missing"))
+                .contains("messages is required")
+        );
+        assert!(
+            message_of(parse_messages_with_media(Some(&json!([])), cap, lim).expect_err("empty"))
+                .contains("not be empty")
+        );
+        assert!(
+            message_of(
+                parse_messages_with_media(Some(&json!("hi")), cap, lim).expect_err("mistyped")
+            )
+            .contains("array")
+        );
+        assert!(
+            message_of(
+                parse_messages_with_media(
+                    Some(&json!([{"role": "robot", "content": "x"}])),
+                    cap,
+                    lim
+                )
+                .expect_err("bad role")
+            )
+            .contains("messages[0].role")
+        );
+        assert!(
+            message_of(
+                parse_messages_with_media(
+                    Some(&json!([{"role": "tool", "content": "42"}])),
+                    cap,
+                    lim
+                )
+                .expect_err("missing tool_call_id")
+            )
+            .contains("tool_call_id")
+        );
+        let assistant = parse_messages_with_media(
+            Some(&json!([{
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "add", "arguments": "{\"a\":1}"}
+                }]
+            }])),
+            cap,
+            lim,
+        )
+        .expect("assistant tool_calls with null content allowed");
+        assert!(assistant[0].prompt.content.is_none());
+        assert!(!assistant[0].has_media());
+        assert_eq!(assistant[0].prompt.tool_calls[0].name, "add");
+
+        let zero_limit = MediaLimits {
+            max_frames: 0,
+            ..MediaLimits::DEFAULT
+        };
+        assert!(
+            parse_messages_with_media(
+                Some(&json!([{"role": "user", "content": "hi"}])),
+                cap,
+                &zero_limit
+            )
+            .is_err()
+        );
     }
 }
