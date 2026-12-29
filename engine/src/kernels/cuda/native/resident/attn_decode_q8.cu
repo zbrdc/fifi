@@ -40,6 +40,7 @@
 #include "abi.h"
 #include "device.h"
 #include "quant_blocks.h"
+#include "resident/attn_decode_mma.cuh"
 #include "resident/attn_decode_q8.h"
 #include "resident/env_switch.cuh"
 #include "resident/multi_row.h"
@@ -1296,7 +1297,8 @@ __global__ void __launch_bounds__(256, 2) attn_q8_peak_part_k(Args a) {
     }
 }
 
-template <int D, bool kMany = false, bool kHadamard = false, int G = kGroup>
+template <int D, bool kMany = false, bool kHadamard = false, int G = kGroup,
+          bool kBatchSplit = false>
 __global__ void __launch_bounds__(D) attn_q8_combine_k(Args a) {
     __shared__ float s_w[kMaxSplits], s_l[kMaxSplits], s_red[D / 32];
     __shared__ __align__(16) float s_fwht[kHadamard ? D : 1];
@@ -1309,9 +1311,16 @@ __global__ void __launch_bounds__(D) attn_q8_combine_k(Args a) {
         *o = __int_as_float(0x7fc00000);  // NaN: the caller's non-finite check ends the job
         return;
     }
-    const int n_keys = kMany ? kv_len : kv_len + t;
-    int first, count;
-    visible(a, n_keys, first, count);
+    int count;
+    if constexpr (kBatchSplit && !kMany) {
+        int batch_first, dummy_cnt;
+        visible(a, kv_len, batch_first, dummy_cnt);
+        count = (kv_len + a.m - 1) - batch_first;
+    } else {
+        const int n_keys = kMany ? kv_len : kv_len + t;
+        int first;
+        visible(a, n_keys, first, count);
+    }
     int chunk, n_active;
     split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
     const size_t n_cells = (size_t)a.m * a.n_kv_head * a.max_splits;
@@ -1328,7 +1337,12 @@ __global__ void __launch_bounds__(D) attn_q8_combine_k(Args a) {
         M = fmaxf(M, a.sinks[h]);
     }
     if (d < n_active) {
-        s_w[d] = expf(ml[d * ml_step] - M);
+        const float ms = ml[d * ml_step];
+        if constexpr (kBatchSplit) {
+            s_w[d] = (ms == -INFINITY) ? 0.f : expf(ms - M);
+        } else {
+            s_w[d] = expf(ms - M);
+        }
     }
     __syncthreads();
     // The zero-value sink enters the denominator once, not once per split; no QK scaling.
@@ -2235,9 +2249,106 @@ __global__ void __launch_bounds__(256) attn_q8_short_k(Args a) {
     }
 }
 
+__device__ inline uint4 dequant8_q8_to_h16(uint2 codes, float scale) {
+    float f0[4], f1[4];
+    unpack4_f32_exact(codes.x, f0);
+    unpack4_f32_exact(codes.y, f1);
+    const __half2 h0 = __floats2half2_rn(f0[0] * scale, f0[1] * scale);
+    const __half2 h1 = __floats2half2_rn(f0[2] * scale, f0[3] * scale);
+    const __half2 h2 = __floats2half2_rn(f1[0] * scale, f1[1] * scale);
+    const __half2 h3 = __floats2half2_rn(f1[2] * scale, f1[3] * scale);
+    return make_uint4(*reinterpret_cast<const unsigned *>(&h0),
+                      *reinterpret_cast<const unsigned *>(&h1),
+                      *reinterpret_cast<const unsigned *>(&h2),
+                      *reinterpret_cast<const unsigned *>(&h3));
+}
+
+template <int D, int G>
+__global__ void __launch_bounds__(fifi_attn_mma::kMmaThreads, D == 128 ? 3 : 2)
+attn_q8_part_mma_k(Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int kv_len = *a.kv_len;
+    if (!kv_ok<false>(a, kv_len, a.cells)) {
+        return;
+    }
+    int batch_first, dummy_cnt;
+    visible(a, kv_len, batch_first, dummy_cnt);
+    const int batch_end = kv_len + a.m - 1;
+    int chunk, n_active;
+    split_plan(batch_end - batch_first, a.max_splits, a.min_keys, chunk, n_active);
+    const int kvh = (int)blockIdx.y;
+    constexpr int kGroups = D / kQuant;
+    const size_t code_stride = (size_t)a.cells * D;
+    const size_t scale_stride = (size_t)a.cells * kGroups;
+    const signed char *k_head = a.k_codes + (size_t)kvh * code_stride;
+    const unsigned short *ks_head = a.k_scales + (size_t)kvh * scale_stride;
+    const signed char *v_head = a.v_codes + (size_t)kvh * code_stride;
+    const unsigned short *vs_head = a.v_scales + (size_t)kvh * scale_stride;
+    const auto load_kv =
+        [&](__half (&ks)[fifi_attn_mma::kMmaChunk][fifi_attn_mma::DecodeMmaSmem<D>::kLD],
+            __half (&vs)[fifi_attn_mma::kMmaChunk][fifi_attn_mma::DecodeMmaSmem<D>::kLD],
+            int base, int p_end, int tid) {
+            constexpr int kVecsPerRow = D / 8;
+            constexpr int kTotalVecs = fifi_attn_mma::kMmaChunk * kVecsPerRow;
+            for (int idx = tid; idx < kTotalVecs; idx += fifi_attn_mma::kMmaThreads) {
+                const int cell = idx / kVecsPerRow;
+                const int d8 = (idx - cell * kVecsPerRow) * 8;
+                const int pos = base + cell;
+                uint4 kw = make_uint4(0u, 0u, 0u, 0u);
+                uint4 vw = make_uint4(0u, 0u, 0u, 0u);
+                if (pos < p_end) {
+                    const size_t row = (size_t)(a.ring > 0 ? (pos % a.ring) : pos);
+                    const int grp = d8 / kQuant;
+                    const uint2 kc = ld_cs_u2(k_head + row * D + d8);
+                    const uint2 vc = ld_cs_u2(v_head + row * D + d8);
+                    const float ksc = h2f(ld_cs_u16(ks_head + row * kGroups + grp));
+                    const float vsc = h2f(ld_cs_u16(vs_head + row * kGroups + grp));
+                    kw = dequant8_q8_to_h16(kc, ksc);
+                    vw = dequant8_q8_to_h16(vc, vsc);
+                }
+                *reinterpret_cast<uint4 *>(&ks[cell][d8]) = kw;
+                *reinterpret_cast<uint4 *>(&vs[cell][d8]) = vw;
+            }
+        };
+    fifi_attn_mma::attn_decode_mma_part_impl<D, G>(
+        a.q, a.part, a.m, a.n_head, a.n_kv_head, a.max_splits, kv_len, a.window,
+        batch_first, batch_end, chunk, n_active, a.scale, load_kv);
+#else
+    (void)a;
+    __trap();
+#endif /* defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 */
+}
+
+bool q8_mma_enabled() {
+    static const bool enabled = fifi_cuda_env::parse_default_off_named(
+        "FIFI_CUDA_ATTN_DECODE_Q8_MMA", std::getenv("FIFI_CUDA_ATTN_DECODE_Q8_MMA"));
+    return enabled;
+}
+
+template <int D, int G>
+struct AttnQ8MmaCarveTag {};
+
 template <int D, bool kMany = false, int G = kGroup>
 Failure enqueue(const Args &a, cudaStream_t s) {
     Failure failure;
+    if constexpr (!kMany && (G == 8 || G == 16)) {
+        if (a.m >= 2 && q8_mma_enabled() && fifi_attn_mma::device_supports_mma_sm80() &&
+            aligned_to(a.k_codes, 8) && aligned_to(a.v_codes, 8)) {
+            if constexpr (D == 256) {
+                fifi_attn_mma::ensure_mma_max_shared_carveout<AttnQ8MmaCarveTag<D, G>>(
+                    reinterpret_cast<const void *>(attn_q8_part_mma_k<D, G>), s);
+            }
+            const int n_tiles = (a.m * G + fifi_attn_mma::kMmaRows - 1) / fifi_attn_mma::kMmaRows;
+            attn_q8_part_mma_k<D, G><<<dim3(a.max_splits, a.n_kv_head, n_tiles),
+                                       fifi_attn_mma::kMmaThreads, 0, s>>>(a);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            if (failure.ok()) {
+                attn_q8_combine_k<D, false, false, G, true><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
+                failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            }
+            return failure;
+        }
+    }
     const bool use_peak = register_v_enabled() && v_prefetch_enabled() && peak_enabled();
     const bool peak_aligned =
         (D == 128) || kMany || (aligned_to(a.k_codes, 8) && aligned_to(a.v_codes, 8));
