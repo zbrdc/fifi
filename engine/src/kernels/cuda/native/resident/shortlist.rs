@@ -190,10 +190,8 @@ pub(in crate::kernels::cuda) fn launch(
     let bytes = io.n.checked_mul(4).ok_or_else(invalid_argument)?;
     let shape = Shape::of(io.k).ok_or_else(invalid_argument)?;
     if !(1..=MAX_LOGITS).contains(&io.n)
-        || io.logits.bytes < bytes
-        || !io.logits.offset.is_multiple_of(4)
-        || io.scratch.bytes < shape.scratch_bytes
-        || !io.scratch.offset.is_multiple_of(16)
+        || !io.logits.fits(bytes, 4)
+        || !io.scratch.fits(shape.scratch_bytes, 16)
         || !Span::of(&io.logits, bytes).apart(&Span::of(&io.scratch, shape.scratch_bytes))
     {
         return Err(invalid_argument());
@@ -249,15 +247,10 @@ pub(in crate::kernels::cuda) fn launch_rows(
         && io.ld >= io.n
         && io.scratch_stride >= shape.result_offset
         && io.scratch_stride.is_multiple_of(16)
-        && io.logits.bytes >= logits_bytes
-        && io.logits.offset.is_multiple_of(4)
-        && io.scratch.bytes >= scratch_bytes
-        && io.scratch.offset.is_multiple_of(16)
-        && io.out.bytes >= out_bytes
-        && io.out.offset.is_multiple_of(16)
-        && logits.apart(&scratch)
-        && logits.apart(&out)
-        && scratch.apart(&out))
+        && io.logits.fits(logits_bytes, 4)
+        && io.scratch.fits(scratch_bytes, 16)
+        && io.out.fits(out_bytes, 16)
+        && Span::written_apart(&[scratch, out], &[logits]))
     {
         return Err(invalid_argument());
     }
@@ -302,10 +295,8 @@ pub(in crate::kernels::cuda) fn launch_mass(
     if !(1..=MAX_LOGITS).contains(&io.n)
         || !io.inv_temperature.is_finite()
         || io.inv_temperature <= 0.0
-        || io.logits.bytes < bytes
-        || !io.logits.offset.is_multiple_of(4)
-        || io.scratch.bytes < shape.mass_scratch_bytes
-        || !io.scratch.offset.is_multiple_of(16)
+        || !io.logits.fits(bytes, 4)
+        || !io.scratch.fits(shape.mass_scratch_bytes, 16)
         || !Span::of(&io.logits, bytes).apart(&Span::of(&io.scratch, shape.mass_scratch_bytes))
     {
         return Err(invalid_argument());
@@ -347,12 +338,9 @@ pub(in crate::kernels::cuda) fn launch_masked(
     let shape = Shape::of(io.k).ok_or_else(invalid_argument)?;
     let scratch_span = Span::of(&io.scratch, shape.scratch_bytes);
     if !(1..=MAX_LOGITS).contains(&io.n)
-        || io.logits.bytes < bytes
-        || !io.logits.offset.is_multiple_of(4)
-        || io.bitmask.bytes < mask_bytes
-        || !io.bitmask.offset.is_multiple_of(4)
-        || io.scratch.bytes < shape.scratch_bytes
-        || !io.scratch.offset.is_multiple_of(16)
+        || !io.logits.fits(bytes, 4)
+        || !io.bitmask.fits(mask_bytes, 4)
+        || !io.scratch.fits(shape.scratch_bytes, 16)
         || !Span::of(&io.logits, bytes).apart(&scratch_span)
         || !Span::of(&io.bitmask, mask_bytes).apart(&scratch_span)
     {
@@ -396,12 +384,9 @@ pub(in crate::kernels::cuda) fn launch_mass_masked(
     if !(1..=MAX_LOGITS).contains(&io.n)
         || !io.inv_temperature.is_finite()
         || io.inv_temperature <= 0.0
-        || io.logits.bytes < bytes
-        || !io.logits.offset.is_multiple_of(4)
-        || io.bitmask.bytes < mask_bytes
-        || !io.bitmask.offset.is_multiple_of(4)
-        || io.scratch.bytes < shape.mass_scratch_bytes
-        || !io.scratch.offset.is_multiple_of(16)
+        || !io.logits.fits(bytes, 4)
+        || !io.bitmask.fits(mask_bytes, 4)
+        || !io.scratch.fits(shape.mass_scratch_bytes, 16)
         || !Span::of(&io.logits, bytes).apart(&scratch_span)
         || !Span::of(&io.bitmask, mask_bytes).apart(&scratch_span)
     {
@@ -435,10 +420,8 @@ pub(in crate::kernels::cuda) fn launch_with_mass(
     if !(1..=MAX_LOGITS).contains(&io.n)
         || !io.inv_temperature.is_finite()
         || io.inv_temperature <= 0.0
-        || io.logits.bytes < bytes
-        || !io.logits.offset.is_multiple_of(4)
-        || io.scratch.bytes < shape.mass_scratch_bytes
-        || !io.scratch.offset.is_multiple_of(16)
+        || !io.logits.fits(bytes, 4)
+        || !io.scratch.fits(shape.mass_scratch_bytes, 16)
         || !Span::of(&io.logits, bytes).apart(&Span::of(&io.scratch, shape.mass_scratch_bytes))
     {
         return Err(invalid_argument());
@@ -472,12 +455,9 @@ pub(in crate::kernels::cuda) fn launch_masked_with_mass(
     if !(1..=MAX_LOGITS).contains(&io.n)
         || !io.inv_temperature.is_finite()
         || io.inv_temperature <= 0.0
-        || io.logits.bytes < bytes
-        || !io.logits.offset.is_multiple_of(4)
-        || io.bitmask.bytes < mask_bytes
-        || !io.bitmask.offset.is_multiple_of(4)
-        || io.scratch.bytes < shape.mass_scratch_bytes
-        || !io.scratch.offset.is_multiple_of(16)
+        || !io.logits.fits(bytes, 4)
+        || !io.bitmask.fits(mask_bytes, 4)
+        || !io.scratch.fits(shape.mass_scratch_bytes, 16)
         || !Span::of(&io.logits, bytes).apart(&scratch_span)
         || !Span::of(&io.bitmask, mask_bytes).apart(&scratch_span)
     {

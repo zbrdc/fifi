@@ -25,10 +25,8 @@ pub(in crate::kernels::cuda) fn launch(
 ) -> Result<(), DeviceFailure> {
     let bytes = n.checked_mul(4).ok_or_else(invalid_argument)?;
     if !(5..=4_194_304).contains(&n)
-        || out.bytes < 44
-        || x.bytes < bytes
-        || !out.offset.is_multiple_of(4)
-        || !x.offset.is_multiple_of(4)
+        || !out.fits(44, 4)
+        || !x.fits(bytes, 4)
         || !Span::of(&out, 44).apart(&Span::of(&x, bytes))
     {
         return Err(invalid_argument());
@@ -71,10 +69,8 @@ pub(in crate::kernels::cuda) fn launch_score(
 ) -> Result<(), DeviceFailure> {
     let bytes = n.checked_mul(4).ok_or_else(invalid_argument)?;
     if !(2..=4_194_304).contains(&n)
-        || out.bytes < 60
-        || x.bytes < bytes
-        || !out.offset.is_multiple_of(4)
-        || !x.offset.is_multiple_of(4)
+        || !out.fits(60, 4)
+        || !x.fits(bytes, 4)
         || usize::try_from(selected).map_or(true, |selected| selected >= n)
         || !Span::of(&out, 60).apart(&Span::of(&x, bytes))
     {
@@ -139,10 +135,8 @@ pub(in crate::kernels::cuda) fn launch_score_batch(
         .and_then(|s| s.checked_add(n))
         .and_then(|e| e.checked_mul(4))
         .ok_or_else(invalid_argument)?;
-    if out.bytes < out_bytes
-        || x.bytes < in_bytes
-        || !out.offset.is_multiple_of(4)
-        || !x.offset.is_multiple_of(4)
+    if !out.fits(out_bytes, 4)
+        || !x.fits(in_bytes, 4)
         || !Span::of(&out, out_bytes).apart(&Span::of(&x, in_bytes))
     {
         return Err(invalid_argument());
@@ -234,19 +228,13 @@ pub(in crate::kernels::cuda) fn launch_score_batch_tile(
         .and_then(|s| s.checked_add(tile_n))
         .and_then(|e| e.checked_mul(4))
         .ok_or_else(invalid_argument)?;
-    if out.bytes < out_bytes
-        || accum.bytes < accum_bytes
-        || x.bytes < in_bytes
-        || !out.offset.is_multiple_of(4)
-        || !accum.offset.is_multiple_of(8)
-        || !x.offset.is_multiple_of(4)
-    {
+    if !out.fits(out_bytes, 4) || !accum.fits(accum_bytes, 8) || !x.fits(in_bytes, 4) {
         return Err(invalid_argument());
     }
     let out_span = Span::of(&out, out_bytes);
     let accum_span = Span::of(&accum, accum_bytes);
     let x_span = Span::of(&x, in_bytes);
-    if !out_span.apart(&x_span) || !out_span.apart(&accum_span) || !accum_span.apart(&x_span) {
+    if !Span::written_apart(&[out_span, accum_span], &[x_span]) {
         return Err(invalid_argument());
     }
     let mut ids = [0u32; ROW_SCORE_BATCH_MAX];
