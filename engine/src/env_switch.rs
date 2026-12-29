@@ -188,6 +188,62 @@ pub fn parse_auto_or_bool_env(name: &str) -> Result<Option<bool>, String> {
     parse_auto_or_bool(name, text)
 }
 
+/// Parsed tri-state override from a fail-closed rollback switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RollbackOverride {
+    Unset,
+    Explicit(bool),
+    InvalidFailClosed { warning: String },
+}
+
+/// Evaluates an optional `OsStr` rollback switch without reading the process environment.
+///
+/// - `None` returns [`RollbackOverride::Unset`].
+/// - Valid boolean words return [`RollbackOverride::Explicit`]. `accept_yes` enables `"yes"`
+///   via [`parse_bool_word_yes_no`], otherwise [`parse_bool_word`] (`accept_no = true`).
+/// - Unrecognized or non-UTF-8 values return [`RollbackOverride::InvalidFailClosed`] with a
+///   diagnostic warning naming `name`.
+pub fn eval_rollback_override_os(
+    name: &str,
+    value: Option<&std::ffi::OsStr>,
+    accept_yes: bool,
+) -> RollbackOverride {
+    let Some(raw) = value else {
+        return RollbackOverride::Unset;
+    };
+    let Some(text) = raw.to_str() else {
+        return RollbackOverride::InvalidFailClosed {
+            warning: format!("{name}: invalid non-UTF-8 switch value; disabling for safe rollback"),
+        };
+    };
+    let parsed = if accept_yes {
+        parse_bool_word_yes_no(text)
+    } else {
+        parse_bool_word(text, true)
+    };
+    match parsed {
+        Some(flag) => RollbackOverride::Explicit(flag),
+        None => {
+            let expected = if accept_yes {
+                "1/true/on/yes or 0/false/off/no"
+            } else {
+                "1/true/on or 0/false/off/no"
+            };
+            RollbackOverride::InvalidFailClosed {
+                warning: format!(
+                    "{name}: unrecognized switch value {text:?} (expected {expected}); disabling for safe rollback"
+                ),
+            }
+        }
+    }
+}
+
+/// Reads a tri-state rollback override from `std::env::var_os(name)`.
+pub fn read_rollback_override(name: &str, accept_yes: bool) -> RollbackOverride {
+    let raw = std::env::var_os(name);
+    eval_rollback_override_os(name, raw.as_deref(), accept_yes)
+}
+
 /// Evaluates a non-fallible default-on rollback switch from an optional `OsStr`:
 /// - Unset (`None`) preserves the default (`true`).
 /// - Recognized enable words (`1`, `true`, `on`, trimmed & case-folded) keep it enabled (`true`).
@@ -198,25 +254,10 @@ pub fn eval_rollback_default_on(
     name: &str,
     value: Option<&std::ffi::OsStr>,
 ) -> (bool, Option<String>) {
-    let Some(raw) = value else {
-        return (true, None);
-    };
-    let Some(text) = raw.to_str() else {
-        return (
-            false,
-            Some(format!(
-                "{name}: invalid non-UTF-8 switch value; disabling for safe rollback"
-            )),
-        );
-    };
-    match parse_bool_word(text, true) {
-        Some(flag) => (flag, None),
-        None => (
-            false,
-            Some(format!(
-                "{name}: unrecognized switch value {text:?} (expected 1/true/on or 0/false/off/no); disabling for safe rollback"
-            )),
-        ),
+    match eval_rollback_override_os(name, value, false) {
+        RollbackOverride::Unset => (true, None),
+        RollbackOverride::Explicit(flag) => (flag, None),
+        RollbackOverride::InvalidFailClosed { warning } => (false, Some(warning)),
     }
 }
 
@@ -574,6 +615,85 @@ mod tests {
         assert_eq!(parse_auto_or_bool("SW", Some("no")), Ok(Some(false)));
         let err = parse_auto_or_bool("SW", Some("force")).unwrap_err();
         assert!(err.contains("SW") && err.contains("auto"), "{err}");
+    }
+
+    #[test]
+    fn eval_rollback_override_os_respects_accept_yes_and_fails_closed() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            eval_rollback_override_os("TEST_RB", None, false),
+            RollbackOverride::Unset
+        );
+        assert_eq!(
+            eval_rollback_override_os("TEST_RB", None, true),
+            RollbackOverride::Unset
+        );
+        for on in ["1", "true", "ON", " True "] {
+            assert_eq!(
+                eval_rollback_override_os("TEST_RB", Some(OsStr::new(on)), false),
+                RollbackOverride::Explicit(true)
+            );
+            assert_eq!(
+                eval_rollback_override_os("TEST_RB", Some(OsStr::new(on)), true),
+                RollbackOverride::Explicit(true)
+            );
+        }
+        for off in ["0", "false", "OFF", " no "] {
+            assert_eq!(
+                eval_rollback_override_os("TEST_RB", Some(OsStr::new(off)), false),
+                RollbackOverride::Explicit(false)
+            );
+            assert_eq!(
+                eval_rollback_override_os("TEST_RB", Some(OsStr::new(off)), true),
+                RollbackOverride::Explicit(false)
+            );
+        }
+        // "yes" diverges cleanly based on accept_yes.
+        assert_eq!(
+            eval_rollback_override_os("TEST_RB", Some(OsStr::new("yes")), true),
+            RollbackOverride::Explicit(true)
+        );
+        match eval_rollback_override_os("TEST_RB", Some(OsStr::new("yes")), false) {
+            RollbackOverride::InvalidFailClosed { warning } => {
+                assert!(warning.contains("TEST_RB"), "{warning}");
+                assert!(warning.contains("1/true/on or 0/false/off/no"), "{warning}");
+            }
+            other => {
+                panic!("expected InvalidFailClosed for yes with accept_yes=false, got {other:?}")
+            }
+        }
+        for bad in ["", "maybe", "2"] {
+            match eval_rollback_override_os("TEST_RB", Some(OsStr::new(bad)), true) {
+                RollbackOverride::InvalidFailClosed { warning } => {
+                    assert!(warning.contains("TEST_RB"), "{warning}");
+                    assert!(
+                        warning.contains("1/true/on/yes or 0/false/off/no"),
+                        "{warning}"
+                    );
+                }
+                other => panic!("expected InvalidFailClosed for {bad:?}, got {other:?}"),
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            for accept_yes in [false, true] {
+                match eval_rollback_override_os(
+                    "TEST_RB",
+                    Some(OsStr::from_bytes(b"\xff")),
+                    accept_yes,
+                ) {
+                    RollbackOverride::InvalidFailClosed { warning } => {
+                        assert!(
+                            warning.contains("TEST_RB") && warning.contains("non-UTF-8"),
+                            "{warning}"
+                        );
+                    }
+                    other => panic!("expected InvalidFailClosed for non-UTF-8, got {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]

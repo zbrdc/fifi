@@ -48,6 +48,33 @@ pub(crate) struct PredictiveStageSelection {
     pub(crate) selection_reason: &'static str,
 }
 
+fn apply_predictive_stage_override(
+    override_val: crate::env_switch::RollbackOverride,
+    is_linux: bool,
+    is_integrated_uma: bool,
+) -> PredictiveStageSelection {
+    match override_val {
+        crate::env_switch::RollbackOverride::Unset => {
+            predictive_stage_qualified_default_for_host(is_linux, is_integrated_uma)
+        }
+        crate::env_switch::RollbackOverride::Explicit(flag) => PredictiveStageSelection {
+            enabled: flag,
+            selection_reason: if flag {
+                "explicit_env_on"
+            } else {
+                "explicit_env_off_rollback"
+            },
+        },
+        crate::env_switch::RollbackOverride::InvalidFailClosed { warning } => {
+            eprintln!("residency: {warning}");
+            PredictiveStageSelection {
+                enabled: false,
+                selection_reason: "invalid_env_fail_closed",
+            }
+        }
+    }
+}
+
 /// Evaluates an optional raw env value for `FIFI_RESIDENCY_PREDICTIVE_STAGE` against
 /// `qualified_default`, failing closed on malformed or non-UTF-8 rollback values.
 #[cfg(test)]
@@ -55,20 +82,18 @@ pub(crate) fn resolve_predictive_stage_os(
     env_value: Option<&std::ffi::OsStr>,
     qualified_default: bool,
 ) -> bool {
-    let Some(raw) = env_value else {
-        return qualified_default;
-    };
-    if let Some(text) = raw.to_str()
-        && let Some(parsed) = crate::env_switch::parse_bool_word_yes_no(text)
-    {
-        return parsed;
+    match crate::env_switch::eval_rollback_override_os(
+        "FIFI_RESIDENCY_PREDICTIVE_STAGE",
+        env_value,
+        true,
+    ) {
+        crate::env_switch::RollbackOverride::Unset => qualified_default,
+        crate::env_switch::RollbackOverride::Explicit(flag) => flag,
+        crate::env_switch::RollbackOverride::InvalidFailClosed { warning } => {
+            eprintln!("residency: {warning}");
+            false
+        }
     }
-    let (enabled, warning) =
-        crate::env_switch::eval_rollback_default_on("FIFI_RESIDENCY_PREDICTIVE_STAGE", Some(raw));
-    if let Some(msg) = warning {
-        eprintln!("residency: {msg}");
-    }
-    enabled
 }
 
 /// Evaluates `FIFI_RESIDENCY_PREDICTIVE_STAGE` against host capabilities (`is_linux`,
@@ -78,37 +103,21 @@ pub(crate) fn resolve_predictive_stage_os(
 /// per-switch local-storage (`storage_guard`) and verified `HostFacts` headroom admission still
 /// gate every warming job. Explicit `0`/`false`/`off`/`no` (and malformed/non-UTF-8 set values)
 /// fail closed to disabled for rollback.
+#[cfg(test)]
 pub(crate) fn resolve_predictive_stage_policy_os(
     env_value: Option<&std::ffi::OsStr>,
     is_linux: bool,
     is_integrated_uma: bool,
 ) -> PredictiveStageSelection {
-    if let Some(raw) = env_value {
-        if let Some(text) = raw.to_str()
-            && let Some(parsed) = crate::env_switch::parse_bool_word_yes_no(text)
-        {
-            return PredictiveStageSelection {
-                enabled: parsed,
-                selection_reason: if parsed {
-                    "explicit_env_on"
-                } else {
-                    "explicit_env_off_rollback"
-                },
-            };
-        }
-        let (enabled, warning) = crate::env_switch::eval_rollback_default_on(
+    apply_predictive_stage_override(
+        crate::env_switch::eval_rollback_override_os(
             "FIFI_RESIDENCY_PREDICTIVE_STAGE",
-            Some(raw),
-        );
-        if let Some(msg) = warning {
-            eprintln!("residency: {msg}");
-        }
-        return PredictiveStageSelection {
-            enabled,
-            selection_reason: "invalid_env_fail_closed",
-        };
-    }
-    predictive_stage_qualified_default_for_host(is_linux, is_integrated_uma)
+            env_value,
+            true,
+        ),
+        is_linux,
+        is_integrated_uma,
+    )
 }
 
 /// Qualified capability-scoped default for predictive staging.
@@ -149,9 +158,8 @@ pub(crate) fn resolve_predictive_stage(env_override: Option<bool>) -> bool {
 
 /// Effective runtime state and telemetry reason for `FIFI_RESIDENCY_PREDICTIVE_STAGE`.
 pub(crate) fn predictive_stage_selection() -> PredictiveStageSelection {
-    let raw = std::env::var_os("FIFI_RESIDENCY_PREDICTIVE_STAGE");
-    resolve_predictive_stage_policy_os(
-        raw.as_deref(),
+    apply_predictive_stage_override(
+        crate::env_switch::read_rollback_override("FIFI_RESIDENCY_PREDICTIVE_STAGE", true),
         cfg!(target_os = "linux"),
         is_integrated_uma_host(),
     )

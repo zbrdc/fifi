@@ -283,41 +283,39 @@ impl WeightRegionExtent {
     }
 }
 
-/// Parses an explicit switch token into `Some(true)` or `Some(false)`.
-pub(crate) fn parse_backing_switch_word(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "on" | "yes" => Some(true),
-        "0" | "false" | "off" | "no" => Some(false),
-        _ => None,
+fn apply_host_weight_backing_override(
+    override_val: crate::env_switch::RollbackOverride,
+    qualified_default: bool,
+) -> bool {
+    match override_val {
+        crate::env_switch::RollbackOverride::Unset => qualified_default,
+        crate::env_switch::RollbackOverride::Explicit(flag) => flag,
+        crate::env_switch::RollbackOverride::InvalidFailClosed { warning } => {
+            eprintln!("weights: {warning}");
+            false
+        }
     }
 }
 
 /// Evaluates an optional raw environment value for `FIFI_HOST_WEIGHT_BACKING` against
 /// `qualified_default`, failing closed on malformed or non-UTF-8 rollback values.
+#[cfg(test)]
 pub(crate) fn resolve_host_weight_backing_os(
     env_value: Option<&std::ffi::OsStr>,
     qualified_default: bool,
 ) -> bool {
-    let Some(raw) = env_value else {
-        return qualified_default;
-    };
-    if let Some(text) = raw.to_str()
-        && let Some(parsed) = parse_backing_switch_word(text)
-    {
-        return parsed;
-    }
-    let (enabled, warning) =
-        crate::env_switch::eval_rollback_default_on("FIFI_HOST_WEIGHT_BACKING", Some(raw));
-    if let Some(msg) = warning {
-        eprintln!("weights: {msg}");
-    }
-    enabled
+    apply_host_weight_backing_override(
+        crate::env_switch::eval_rollback_override_os("FIFI_HOST_WEIGHT_BACKING", env_value, true),
+        qualified_default,
+    )
 }
 
 /// Operator override from `FIFI_HOST_WEIGHT_BACKING`, or `None` for an unset environment value.
 pub(crate) fn host_weight_backing_env_override() -> Option<bool> {
-    let raw = std::env::var_os("FIFI_HOST_WEIGHT_BACKING")?;
-    Some(resolve_host_weight_backing_os(Some(&raw), false))
+    match crate::env_switch::read_rollback_override("FIFI_HOST_WEIGHT_BACKING", true) {
+        crate::env_switch::RollbackOverride::Unset => None,
+        other => Some(apply_host_weight_backing_override(other, false)),
+    }
 }
 
 /// Qualified default for shared immutable host-weight backing: opt-in until RTX 3090 warm-baseline

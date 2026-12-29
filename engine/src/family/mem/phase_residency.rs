@@ -1266,7 +1266,7 @@ impl ProgressiveKvRuntimePolicy {
         if let Some(raw) = lookup(ENV_PROGRESSIVE_KV)
             && !raw.trim().is_empty()
         {
-            policy.env_override = Some(parse_bool_env(ENV_PROGRESSIVE_KV, &raw)?);
+            policy.env_override = Some(parse_progressive_bool(ENV_PROGRESSIVE_KV, &raw)?);
         }
         if let Some(raw) = lookup(ENV_PROGRESSIVE_KV_INIT_TOKENS) {
             let v: usize = raw.trim().parse().map_err(|_| {
@@ -1285,7 +1285,8 @@ impl ProgressiveKvRuntimePolicy {
             policy.step_tokens = parse_step_tokens(&raw)?;
         }
         if let Some(raw) = lookup(ENV_PROGRESSIVE_KV_CONTRACT_ON_RESET) {
-            policy.contract_on_reset = parse_bool_env(ENV_PROGRESSIVE_KV_CONTRACT_ON_RESET, &raw)?;
+            policy.contract_on_reset =
+                parse_progressive_bool(ENV_PROGRESSIVE_KV_CONTRACT_ON_RESET, &raw)?;
         }
         Ok(policy)
     }
@@ -1351,12 +1352,17 @@ impl ProgressiveKvRuntimePolicy {
     }
 }
 
-fn parse_bool_env(name: &str, raw: &str) -> Result<bool, EngError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" | "" => Ok(false),
-        other => Err(bad_request(format!("{name}={other:?} is not a boolean"))),
+fn parse_progressive_bool(name: &str, raw: &str) -> Result<bool, EngError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
     }
+    crate::env_switch::parse_bool_word_yes_no(trimmed).ok_or_else(|| {
+        bad_request(format!(
+            "{name}={:?} is not a boolean",
+            trimmed.to_ascii_lowercase()
+        ))
+    })
 }
 
 /// Rather than reserving `logical_max_tokens` of physical KV VRAM at startup (which sacrifices
@@ -2272,6 +2278,25 @@ mod tests {
         assert_eq!(
             fine.next_rung_for(65_536, 66_000, 131_072).unwrap(),
             Some(81_920)
+        );
+        assert!(
+            !ProgressiveKvRuntimePolicy::from_lookup(|k| match k {
+                ENV_PROGRESSIVE_KV => Some("yes".into()),
+                ENV_PROGRESSIVE_KV_CONTRACT_ON_RESET => Some("".into()),
+                _ => None,
+            })
+            .unwrap()
+            .contract_on_reset
+        );
+        assert!(
+            matches!(
+                ProgressiveKvRuntimePolicy::from_lookup(|k| match k {
+                    ENV_PROGRESSIVE_KV_CONTRACT_ON_RESET => Some("maybe".into()),
+                    _ => None,
+                }),
+                Err(EngError::BadRequest(_))
+            ),
+            "invalid boolean must fail with BadRequest"
         );
     }
 

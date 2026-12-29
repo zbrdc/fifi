@@ -323,14 +323,11 @@ impl Shared {
     pub(super) fn apply_coalesce_default(&self, qualified_default: bool) {
         let mut guard = lock(&self.coalesce);
         if !guard.1 {
-            let resolved =
-                crate::sched::coalesce::CoalesceConfig::from_env_with_default(qualified_default);
+            let (resolved, source) =
+                crate::sched::coalesce::CoalesceConfig::from_env_with_default_and_source(
+                    qualified_default,
+                );
             if resolved.enabled {
-                let source = if std::env::var_os(crate::sched::coalesce::COALESCE_VAR).is_some() {
-                    "env"
-                } else {
-                    "default"
-                };
                 eprintln!(
                     "sched: honeycomb prefix coalescing ON (source={source}, min_tokens={})",
                     resolved.min_tokens

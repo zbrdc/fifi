@@ -13,6 +13,7 @@
 //! unqualified paths.
 
 use std::collections::VecDeque;
+#[cfg(test)]
 use std::ffi::OsStr;
 
 use crate::family::session::SaveKind;
@@ -56,17 +57,21 @@ impl CoalesceConfig {
     /// a diagnostic warning for a `true` `qualified_default` and an unrecognized
     /// or non-UTF-8 override.
     pub(crate) fn from_env_with_default(qualified_default: bool) -> Self {
-        let enabled_raw = std::env::var_os("FIFI_HONEYCOMB_COALESCE");
+        Self::from_env_with_default_and_source(qualified_default).0
+    }
+
+    /// Parses `FIFI_HONEYCOMB_COALESCE` once and returns `(config, "env" | "default")`.
+    pub(crate) fn from_env_with_default_and_source(
+        qualified_default: bool,
+    ) -> (Self, &'static str) {
+        let override_val = crate::env_switch::read_rollback_override(COALESCE_VAR, false);
         let min_tokens_raw = std::env::var("FIFI_HONEYCOMB_COALESCE_MIN_TOKENS").ok();
-        let (cfg, warning) = Self::from_os_with_default(
-            enabled_raw.as_deref(),
-            min_tokens_raw.as_deref(),
-            qualified_default,
-        );
+        let (cfg, warning, from_env) =
+            Self::from_override(override_val, min_tokens_raw.as_deref(), qualified_default);
         if let Some(msg) = warning {
             eprintln!("{msg}");
         }
-        cfg
+        (cfg, if from_env { "env" } else { "default" })
     }
 
     #[cfg(test)]
@@ -88,18 +93,37 @@ impl CoalesceConfig {
         .0
     }
 
+    #[cfg(test)]
     pub(crate) fn from_os_with_default(
         enabled_raw: Option<&OsStr>,
         min_tokens_raw: Option<&str>,
         qualified_default: bool,
     ) -> (Self, Option<String>) {
-        let (enabled, warning) = match enabled_raw {
-            None => (qualified_default, None),
-            Some(raw) => {
-                let (flag, warn) =
-                    crate::env_switch::eval_rollback_default_on(COALESCE_VAR, Some(raw));
-                (flag, if qualified_default { warn } else { None })
-            }
+        let (cfg, warning, _) = Self::from_override(
+            crate::env_switch::eval_rollback_override_os(COALESCE_VAR, enabled_raw, false),
+            min_tokens_raw,
+            qualified_default,
+        );
+        (cfg, warning)
+    }
+
+    fn from_override(
+        override_val: crate::env_switch::RollbackOverride,
+        min_tokens_raw: Option<&str>,
+        qualified_default: bool,
+    ) -> (Self, Option<String>, bool) {
+        let from_env = !matches!(override_val, crate::env_switch::RollbackOverride::Unset);
+        let (enabled, warning) = match override_val {
+            crate::env_switch::RollbackOverride::Unset => (qualified_default, None),
+            crate::env_switch::RollbackOverride::Explicit(flag) => (flag, None),
+            crate::env_switch::RollbackOverride::InvalidFailClosed { warning } => (
+                false,
+                if qualified_default {
+                    Some(warning)
+                } else {
+                    None
+                },
+            ),
         };
         let min_tokens = min_tokens_raw
             .and_then(|raw| raw.trim().parse::<usize>().ok())
@@ -112,6 +136,7 @@ impl CoalesceConfig {
                 min_tokens,
             },
             warning,
+            from_env,
         )
     }
 }
