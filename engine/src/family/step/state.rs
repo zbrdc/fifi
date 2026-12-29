@@ -1489,6 +1489,255 @@ impl State<crate::kernels::metal::DeviceBuffer> {
         }
         result
     }
+
+    /// Validates that this Metal state holds pure-attention two-plane `F16` or `KV_INT8_G32`
+    /// caches without recurrent buffers, derived rings, indexers, or KV transforms, and returns
+    /// `(visit_meta, heads_kv, head_dim, q8_kv, full_block_bytes)` for `SessionParkStore`.
+    pub(crate) fn metal_park_layout(
+        &self,
+        block_tokens: usize,
+    ) -> Result<
+        (
+            Vec<crate::family::session_park::AttentionVisitMeta>,
+            usize,
+            usize,
+            bool,
+            usize,
+        ),
+        EngError,
+    > {
+        use crate::family::session_park::{
+            AttentionVisitKind, AttentionVisitMeta, SessionParkStore,
+        };
+        if block_tokens == 0 {
+            return Err(EngError::BadRequest(
+                "metal session park: block_tokens must be positive".to_owned(),
+            ));
+        }
+        if !self.supports_metal_snapshot() {
+            return Err(EngError::BadRequest(
+                "metal session park: unsupported KV format, indexer, transform, or derived ring"
+                    .to_owned(),
+            ));
+        }
+        if self.running().next().is_some() {
+            return Err(EngError::BadRequest(
+                "metal session park: recurrent Metal states are not supported".to_owned(),
+            ));
+        }
+        let Some(first) = self.visit_meta.first() else {
+            return Err(EngError::BadRequest(
+                "metal session park: model has no attention visits".to_owned(),
+            ));
+        };
+        let fmt = first.k_format;
+        let q8_kv = fmt == super::layout::KV_INT8_G32;
+        if fmt != KvFormat::F16 && !q8_kv {
+            return Err(EngError::BadRequest(format!(
+                "metal session park: unsupported KV format {fmt:?}"
+            )));
+        }
+        let mut visit_meta = Vec::with_capacity(self.visit_meta.len());
+        let mut max_global_block_bytes = 0usize;
+        let mut heads_kv = first.row_shape.heads_kv as usize;
+        let mut head_dim = first.row_shape.head_dim as usize;
+        let mut saw_global = false;
+        for (slot, spec) in self.visit_meta.iter().enumerate() {
+            if spec.k_format != fmt || spec.v_format != Some(fmt) {
+                return Err(EngError::BadRequest(format!(
+                    "metal session park: visit {slot} requires uniform two-plane {fmt:?} KV"
+                )));
+            }
+            let row_bytes = snapshot_plane_bytes_with_transform(
+                1,
+                spec.row_shape,
+                spec.k_format,
+                spec.transform,
+            )?;
+            let kind = match spec.sliding {
+                Some(sw) => AttentionVisitKind::LocalWindow {
+                    window_rows: sw.window,
+                },
+                None => {
+                    let h = spec.row_shape.heads_kv as usize;
+                    let d = spec.row_shape.head_dim as usize;
+                    if saw_global && (h != heads_kv || d != head_dim) {
+                        return Err(EngError::BadRequest(format!(
+                            "metal session park: visit {slot} global shape ({h}, {d}) differs from ({heads_kv}, {head_dim})"
+                        )));
+                    }
+                    heads_kv = h;
+                    head_dim = d;
+                    saw_global = true;
+                    let blk =
+                        SessionParkStore::compute_block_bytes(block_tokens, h, d, q8_kv, false)?;
+                    max_global_block_bytes = max_global_block_bytes.max(blk);
+                    AttentionVisitKind::Global
+                }
+            };
+            visit_meta.push(AttentionVisitMeta { kind, row_bytes });
+        }
+        let full_block_bytes = if saw_global {
+            max_global_block_bytes
+        } else {
+            SessionParkStore::compute_block_bytes(block_tokens, heads_kv, head_dim, q8_kv, false)?
+        };
+        Ok((visit_meta, heads_kv, head_dim, q8_kv, full_block_bytes))
+    }
+
+    fn metal_visit_runs_and_bytes(
+        &self,
+        visit_idx: usize,
+        start_row: usize,
+        count: usize,
+    ) -> Result<MetalVisitTransferPlan, EngError> {
+        let spec = *self.visit_meta.get(visit_idx).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "metal session park: visit index {visit_idx} out of range ({})",
+                self.visit_meta.len()
+            ))
+        })?;
+        let runs = match spec.sliding {
+            Some(sw) => {
+                if count > sw.window {
+                    return Err(EngError::BadRequest(format!(
+                        "metal session park: local visit {visit_idx} count {count} exceeds window {}",
+                        sw.window
+                    )));
+                }
+                ring_cell_runs(start_row, count, sw.ring_capacity)
+            }
+            None => {
+                let end = start_row.checked_add(count).ok_or_else(|| {
+                    EngError::BadRequest("metal session park: row range overflows".to_owned())
+                })?;
+                if end > self.rows() {
+                    return Err(EngError::BadRequest(format!(
+                        "metal session park: visit {visit_idx} range {start_row}..{end} exceeds capacity {}",
+                        self.rows()
+                    )));
+                }
+                if count == 0 {
+                    Vec::new()
+                } else {
+                    vec![(start_row, count)]
+                }
+            }
+        };
+        let k_bytes = snapshot_plane_bytes_with_transform(
+            count,
+            spec.row_shape,
+            spec.k_format,
+            spec.transform,
+        )?;
+        let v_bytes = match spec.v_format {
+            Some(vf) => {
+                snapshot_plane_bytes_with_transform(count, spec.row_shape, vf, spec.transform)?
+            }
+            None => 0,
+        };
+        Ok(MetalVisitTransferPlan {
+            spec,
+            runs,
+            k_bytes,
+            v_bytes,
+        })
+    }
+
+    /// Exports `count` logical rows starting at `start_row` for one Metal attention visit in
+    /// canonical K+V split-plane layout. Caller must drain `frame` before invoking a batch.
+    pub(crate) fn export_metal_visit_rows(
+        &self,
+        visit_idx: usize,
+        start_row: usize,
+        count: usize,
+    ) -> Result<Vec<u8>, EngError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let plan = self.metal_visit_runs_and_bytes(visit_idx, start_row, count)?;
+        let total = plan.k_bytes.checked_add(plan.v_bytes).ok_or_else(|| {
+            EngError::BadRequest("metal session park: plane byte size overflows".to_owned())
+        })?;
+        let mut data = try_alloc_zeroed(total)?;
+        Self::export_metal_plane(
+            &self.keys[visit_idx],
+            plan.spec.row_shape,
+            plan.spec.k_format,
+            count,
+            0,
+            &plan.runs,
+            &mut data,
+            0,
+        )?;
+        if let (Some(vb), Some(vf)) = (&self.values[visit_idx], plan.spec.v_format) {
+            Self::export_metal_plane(
+                vb,
+                plan.spec.row_shape,
+                vf,
+                count,
+                0,
+                &plan.runs,
+                &mut data,
+                plan.k_bytes,
+            )?;
+        }
+        Ok(data)
+    }
+
+    /// Restores `count` logical rows starting at `start_row` for one Metal attention visit from
+    /// canonical K+V split-plane bytes. Caller must drain `frame` before invoking a batch.
+    pub(crate) fn import_metal_visit_rows(
+        &self,
+        visit_idx: usize,
+        start_row: usize,
+        count: usize,
+        data: &[u8],
+    ) -> Result<(), EngError> {
+        let plan = self.metal_visit_runs_and_bytes(visit_idx, start_row, count)?;
+        let expected = plan.k_bytes.checked_add(plan.v_bytes).ok_or_else(|| {
+            EngError::BadRequest("metal session park: plane byte size overflows".to_owned())
+        })?;
+        if data.len() != expected {
+            return Err(EngError::BadRequest(format!(
+                "metal session park: visit {visit_idx} payload {} bytes != expected {expected}",
+                data.len()
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        Self::import_metal_plane(
+            &self.keys[visit_idx],
+            plan.spec.row_shape,
+            plan.spec.k_format,
+            count,
+            0,
+            &plan.runs,
+            data,
+            0,
+        )?;
+        if let (Some(vb), Some(vf)) = (&self.values[visit_idx], plan.spec.v_format) {
+            Self::import_metal_plane(
+                vb,
+                plan.spec.row_shape,
+                vf,
+                count,
+                0,
+                &plan.runs,
+                data,
+                plan.k_bytes,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+struct MetalVisitTransferPlan {
+    spec: VisitStateSpec,
+    runs: Vec<(usize, usize)>,
+    k_bytes: usize,
+    v_bytes: usize,
 }
 
 #[cfg(any(

@@ -21,6 +21,7 @@ use crate::family::pooled_sessions::{PartHost, PooledSession, PooledSessions};
 use crate::family::sampler::Sampler;
 use crate::family::scoring::{CompactRow, ScoreOutput, ScoreRequest};
 use crate::family::session::{DecodeSession, Kept, SaveKind, StoreLimits, TokenStepper};
+use crate::family::session_park::{AnchorKind, SessionParkStore, SessionParkTelemetry};
 use crate::kernels::metal::DeviceBuffer as MetalBuffer;
 use crate::sched::job::{DormantReport, PrefixReport};
 use crate::sched::slo::PrefixCatalogEntry;
@@ -71,6 +72,12 @@ pub(crate) struct MetalPart {
     ngram: Option<MetalNgramState>,
 }
 
+/// Host-backed [`SessionParkStore`] paired with the chunk size it was opened under.
+pub(crate) struct MetalSessionPark {
+    pub(crate) store: SessionParkStore,
+    pub(crate) block_tokens: usize,
+}
+
 /// Shared [`PartHost`] over [`SerialDecode<MetalTokenStepper>`] using one [`MetalContext`] lease.
 pub(crate) struct MetalPartHost {
     serial: SerialDecode<MetalTokenStepper>,
@@ -80,6 +87,7 @@ pub(crate) struct MetalPartHost {
     ledger: Arc<ResourceLedger>,
     batched_window: bool,
     reuse: Option<HostSnapshotReuse>,
+    park: Option<MetalSessionPark>,
 }
 
 impl MetalPartHost {
@@ -99,6 +107,7 @@ impl MetalPartHost {
             ledger,
             batched_window: false,
             reuse: None,
+            park: None,
         }
     }
 
@@ -111,6 +120,12 @@ impl MetalPartHost {
     /// Attaches a full-KV [`HostSnapshotReuse`] store for pooled Metal prefix reuse.
     pub(crate) fn with_snapshot_reuse(mut self, reuse: HostSnapshotReuse) -> Self {
         self.reuse = Some(reuse);
+        self
+    }
+
+    /// Attaches a Honeycomb [`MetalSessionPark`] store for pooled Metal session parking.
+    pub(crate) fn with_session_park(mut self, park: MetalSessionPark) -> Self {
+        self.park = Some(park);
         self
     }
 
@@ -165,6 +180,9 @@ impl ExecutorOps for MetalPartHost {
         self.serial.set_tenant_scope(scope);
         if let Some(reuse) = self.reuse.as_mut() {
             reuse.set_tenant_scope(scope);
+        }
+        if let Some(park) = self.park.as_mut() {
+            park.store.set_tenant_scope(scope);
         }
     }
 
@@ -440,6 +458,11 @@ impl ExecutorOps for MetalPartHost {
         self.reuse
             .as_mut()
             .and_then(HostSnapshotReuse::shared_disk_budget)
+            .or_else(|| {
+                self.park
+                    .as_ref()
+                    .and_then(|p| p.store.shared_disk_budget())
+            })
     }
 
     fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {
@@ -695,6 +718,97 @@ impl PartHost for MetalPartHost {
         self.reuse
             .as_mut()
             .and_then(HostSnapshotReuse::shared_disk_budget)
+            .or_else(|| {
+                self.park
+                    .as_ref()
+                    .and_then(|p| p.store.shared_disk_budget())
+            })
+    }
+
+    fn session_parking_armed(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(|p| p.store.session_parking_armed())
+    }
+
+    fn semantic_anchors_armed(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(|p| p.store.semantic_anchors_armed())
+    }
+
+    fn pressure_demote_armed(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(|p| p.store.pressure_demote_armed())
+    }
+
+    fn peek_semantic_anchor_len(&self, prompt: &[u32], limit: usize) -> usize {
+        self.park
+            .as_ref()
+            .map_or(0, |p| p.store.longest_match_len(prompt, limit))
+    }
+
+    fn save_semantic_anchor(
+        &mut self,
+        _st: &DecodeSession,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        if self.serial.step().is_failed() {
+            return Err(EngError::BadRequest(
+                "cannot save semantic anchor on failed pooled Metal session".to_owned(),
+            ));
+        }
+        let Some(mut park) = self.park.take() else {
+            return Ok(false);
+        };
+        let fed = self.serial.step().fed();
+        let saved = if fed + 1 != key.len() {
+            let _ = park.store.telemetry_arc().take_save_hint();
+            Ok(false)
+        } else {
+            self.serial.step().runner().save_session_park_anchor(
+                &mut park.store,
+                park.block_tokens,
+                fed,
+                key,
+                kind,
+                cancel,
+            )
+        };
+        self.park = Some(park);
+        saved
+    }
+
+    fn restore_semantic_anchor(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        let Some(mut park) = self.park.take() else {
+            return Ok(0);
+        };
+        let res = self
+            .serial
+            .step_mut()
+            .runner_mut()
+            .restore_session_park_anchor(&mut park.store, park.block_tokens, prompt, limit);
+        self.park = Some(park);
+        let n = res.inspect_err(|_| {
+            let _ = self.serial.step_mut().reset();
+        })?;
+        if n > 0 {
+            self.serial.step_mut().set_restored_pos(n - 1);
+            st.apply_restored_prefix(&prompt[..n]);
+        }
+        Ok(n)
+    }
+
+    fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
+        self.park.as_ref().map(|p| p.store.telemetry_arc())
     }
 
     fn step_parts_logits(
@@ -4949,5 +5063,140 @@ mod tests {
             MetalStepRunner::open_gguf_flint_with_kv_format(&model, ctx, 1, KvFormat::F16)
                 .expect("open flint chunk=1");
         assert!(!one_runner.supports_batched_window());
+    }
+
+    fn verify_metal_session_park_round_trip(name: &str, fmt: KvFormat, ctx: usize) {
+        use crate::family::session_park::{ParkReason, SessionParkConfig};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let muse_path = dir.path().join("muse-park.gguf");
+        write_synthetic_muse_gguf_with_ctx(&muse_path, ctx as u32);
+        let runner = MetalStepRunner::open_gguf_muse_with_kv_format(&muse_path, ctx, 16, fmt)
+            .expect("open muse");
+        let mut ref_host = make_host(&muse_path, ctx, fmt);
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            block_tokens: 16,
+            gdn_budget_bytes: 4 * 1024 * 1024,
+            park_budget_bytes: 16 * 1024 * 1024,
+            nvme_dir: None,
+            ..SessionParkConfig::default()
+        };
+        let (store, block_tokens) = runner
+            .open_session_park_store(cfg)
+            .expect("open park store");
+        let tel = Arc::clone(store.telemetry_arc());
+        let host = wrap_runner(runner, ctx).with_session_park(MetalSessionPark {
+            store,
+            block_tokens,
+        });
+        let (mut pooled, mut s1) = open_metal_pooled_sessions(host, 2, false).expect("pooled 2");
+
+        // 42 tokens in vocab 0..30 => fed=41 (2 full 16-token Global blocks + 9 tail + SWA wrap).
+        let prefix: Vec<u32> = (0..42).map(|i| ((i * 5 + 1) % 30) as u32).collect();
+        let next_tok = 7u32;
+        let mut full_prompt = prefix.clone();
+        full_prompt.push(next_tok);
+        let ref_fed = full_prompt.len() - 1;
+        ref_host
+            .feed_rows(&full_prompt[..ref_fed])
+            .expect("ref prefill");
+        let ref_tok = argmax(
+            &ref_host
+                .logits(*full_prompt.last().unwrap())
+                .expect("ref logits"),
+        );
+
+        pooled
+            .reset_for_request(&mut s1, full_prompt.len(), Some(1), false)
+            .expect("reset s1");
+        pooled.prefill(&mut s1, &prefix).expect("prefill s1");
+        let cancel = AtomicBool::new(false);
+        pooled
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park s1");
+        let snap_parked = tel.snapshot();
+        assert!(snap_parked.armed, "{name}: expected telemetry armed");
+        assert_eq!(
+            snap_parked.park_idle_turn_end, 1,
+            "{name}: expected idle turn-end park"
+        );
+        assert!(
+            snap_parked.reclaimed_cells_total > 0,
+            "{name}: expected cell reclamation on park"
+        );
+
+        // Fresh session 2 restores prefix (strictly shorter than full prompt).
+        let mut s2 = pooled.new_session().expect("new session s2");
+        pooled
+            .reset_for_request(&mut s2, full_prompt.len(), Some(1), false)
+            .expect("reset s2");
+        let restored = pooled
+            .restore_prefix_under(&mut s2, &full_prompt, prefix.len())
+            .expect("restore s2");
+        assert_eq!(restored, prefix.len(), "{name}: expected full anchor hit");
+        let snap_restored = tel.snapshot();
+        assert!(
+            snap_restored.anchor_hits_post_decode > 0
+                || snap_restored.anchor_hits_turn_pre_think > 0
+                || snap_restored.anchor_hits_root > 0,
+            "{name}: expected park hit telemetry, got {snap_restored:?}"
+        );
+        pooled
+            .prefill(&mut s2, &full_prompt[restored..])
+            .expect("prefill s2 tail");
+        let tok = test_tokenizer(32);
+        let mut g2 =
+            GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(1);
+        let _ = pooled.decode(&mut s2, &mut g2).expect("decode s2");
+        assert_eq!(
+            pooled.history(&s2).last().copied(),
+            Some(ref_tok),
+            "{name}: restored session-park output must match solo reference"
+        );
+    }
+
+    #[test]
+    fn metal_pooled_session_park_f16_and_int8_hybrid_swa_round_trip_match_logits() {
+        let ctx = 2 * INITIAL_CELLS;
+        verify_metal_session_park_round_trip("muse_f16", KvFormat::F16, ctx);
+        verify_metal_session_park_round_trip("muse_int8_g32", KV_INT8_G32, ctx);
+    }
+
+    #[test]
+    fn metal_session_park_rejects_recurrent_and_derived_states_fail_closed() {
+        use crate::family::session_park::SessionParkConfig;
+
+        let ctx = INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 4,
+            block_tokens: 16,
+            gdn_budget_bytes: 4 * 1024 * 1024,
+            park_budget_bytes: 1024 * 1024,
+            nvme_dir: None,
+            ..SessionParkConfig::default()
+        };
+
+        let qwen_path = dir.path().join("qwen-park.gguf");
+        write_synthetic_qwen35moe_gguf_with_ctx(&qwen_path, ctx as u32);
+        let qwen =
+            MetalStepRunner::open_gguf_qwen_with_kv_format(&qwen_path, ctx, 16, KvFormat::F16)
+                .expect("open qwen");
+        assert!(!qwen.supports_session_park());
+        assert!(qwen.open_session_park_store(cfg.clone()).is_err());
+
+        let muse_path = dir.path().join("muse-park-derived.gguf");
+        write_synthetic_muse_gguf_with_ctx(&muse_path, ctx as u32);
+        let mut muse =
+            MetalStepRunner::open_gguf_muse_with_kv_format(&muse_path, ctx, 16, KvFormat::F16)
+                .expect("open muse");
+        muse.set_derived_ring_rows_for_test(Some(16));
+        assert!(!muse.supports_session_park());
+        assert!(muse.open_session_park_store(cfg).is_err());
     }
 }

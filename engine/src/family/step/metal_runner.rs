@@ -28,10 +28,17 @@ use super::state::State;
 use super::state_disk::{RowStreamingReassembler, SparseSlotParts, export_sparse_snapshot_slot};
 use super::walk::{self, Visits};
 use crate::EngError;
+use crate::digest::FastSha256;
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
+use crate::family::parking::{PARK_FORMAT_VERSION, ParkIdentity, ParkProfile};
 use crate::family::sampler::Sampler;
 use crate::family::scoring::CompactRow;
 use crate::family::session::{Kept, TokenStepper, sample_logits};
+use crate::family::session_park::{
+    AnchorKind, AttentionVisitKind, BlockTier, GdnSnapshot, RecurrentKind as ParkRecurrentKind,
+    SessionParkConfig, SessionParkStore,
+};
+use crate::family::step::chunk_identity::{CausalChunkNamespace, CausalNamespaceSpec};
 use crate::family::yarn_policy::{self, RopeScaleOverride, YarnPolicy};
 use crate::kernels::metal::resident::qsa_attn::QSA_ATTN_PART_STRIDE;
 use crate::kernels::metal::resident::tail_reduce::{SHORTLIST_K, TailScratch};
@@ -2563,6 +2570,283 @@ impl MetalStepRunner {
         }
         self.derived.reset();
         Ok(())
+    }
+
+    /// Reports whether this Metal runner supports host-backed pure-attention `SessionParkStore`.
+    pub(crate) fn supports_session_park(&self) -> bool {
+        self.ngram.is_none()
+            && !self.is_derived_enabled()
+            && self.state.supports_metal_snapshot()
+            && self.state.running().next().is_none()
+    }
+
+    /// Opens a host-backed [`SessionParkStore`] matching this runner's attention topology and KV
+    /// encoding, returning `(store, block_tokens)` so callers share exact chunking.
+    pub(crate) fn open_session_park_store(
+        &self,
+        config: SessionParkConfig,
+    ) -> Result<(SessionParkStore, usize), EngError> {
+        if self.ngram.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: session park is not supported with n-gram PLE state",
+                self.family
+            )));
+        }
+        if self.is_derived_enabled() {
+            return Err(EngError::BadRequest(format!(
+                "{}: session park is not supported with FIFI_KVQ_DERIVED_STATE=1",
+                self.family
+            )));
+        }
+        let block_tokens = config.block_tokens;
+        let (visit_meta, heads_kv, head_dim, q8_kv, full_block_bytes) =
+            self.state.metal_park_layout(block_tokens)?;
+        let mut model_h = FastSha256::new();
+        model_h.update(b"fifi.metal_park.model.v1\0");
+        model_h.update(self.family.as_bytes());
+        model_h.update(b"\0");
+        model_h.update(self.weights_hex.as_bytes());
+        let model_digest = model_h.finalize();
+
+        let mut layout_h = FastSha256::new();
+        layout_h.update(b"fifi.metal_park.layout.v1\0");
+        layout_h.update(self.family.as_bytes());
+        layout_h.update(self.kv_format_tag().as_bytes());
+        layout_h.update(&(block_tokens as u64).to_le_bytes());
+        layout_h.update(&(visit_meta.len() as u64).to_le_bytes());
+        for meta in &visit_meta {
+            match meta.kind {
+                AttentionVisitKind::Global => layout_h.update(&[0]),
+                AttentionVisitKind::MlaLatent => layout_h.update(&[1]),
+                AttentionVisitKind::LocalWindow { window_rows } => {
+                    layout_h.update(&[2]);
+                    layout_h.update(&(window_rows as u64).to_le_bytes());
+                }
+            }
+            layout_h.update(&(meta.row_bytes as u64).to_le_bytes());
+        }
+        let layout_digest = layout_h.finalize();
+
+        let ns_spec = CausalNamespaceSpec {
+            model_digest,
+            tokenizer_digest: [0u8; 32],
+            adapter_digest: [0u8; 32],
+            rope_and_layout_digest: layout_digest,
+            tenant_scope: [0u8; 32],
+        };
+        let identity = ParkIdentity {
+            model: model_digest,
+            template: [0u8; 32],
+            cache_config: layout_digest,
+            format: PARK_FORMAT_VERSION,
+            profile: if q8_kv {
+                ParkProfile::Q8
+            } else {
+                ParkProfile::F16
+            },
+            images: Vec::new(),
+        };
+        let store = SessionParkStore::new_host_mixed(
+            config,
+            CausalChunkNamespace::from_spec(&ns_spec),
+            identity,
+            visit_meta,
+            0,
+            ParkRecurrentKind::None,
+            heads_kv,
+            head_dim,
+            q8_kv,
+            false,
+            full_block_bytes,
+        )?;
+        Ok((store, block_tokens))
+    }
+
+    /// Exports content-addressed full blocks, global tail rows, and sliding-window rings into
+    /// `park` for pure-attention Metal states.
+    pub(crate) fn save_session_park_anchor(
+        &self,
+        park: &mut SessionParkStore,
+        block_tokens: usize,
+        fed: usize,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EngError> {
+        if !self.supports_session_park() {
+            return Err(EngError::BadRequest(format!(
+                "{}: session park save requires a pure-attention F16 or KV_INT8_G32 Metal state",
+                self.family
+            )));
+        }
+        if block_tokens == 0 || fed + 1 != key.len() {
+            return Ok(false);
+        }
+        self.frame.drain()?;
+        let global_slots: Vec<usize> = park
+            .visit_meta()
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, m)| matches!(m.kind, AttentionVisitKind::Global).then_some(slot))
+            .collect();
+        let local_slots: Vec<(usize, usize)> = park
+            .visit_meta()
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, m)| match m.kind {
+                AttentionVisitKind::LocalWindow { window_rows } => Some((slot, window_rows)),
+                _ => None,
+            })
+            .collect();
+        let full_blocks = fed / block_tokens;
+        let tail_rows = fed % block_tokens;
+        park.save_mixed_anchor_with_blocks(
+            key,
+            kind,
+            cancel,
+            |block_idx, visit_slot| {
+                let start = block_idx * block_tokens;
+                Ok(Some(self.state.export_metal_visit_rows(
+                    visit_slot,
+                    start,
+                    block_tokens,
+                )?))
+            },
+            || {
+                let mut tail_kv = Vec::with_capacity(global_slots.len());
+                if tail_rows > 0 {
+                    let tail_start = full_blocks * block_tokens;
+                    for &slot in &global_slots {
+                        tail_kv.push(
+                            self.state
+                                .export_metal_visit_rows(slot, tail_start, tail_rows)?,
+                        );
+                    }
+                }
+                let mut local_kv = Vec::with_capacity(local_slots.len());
+                for &(slot, window_rows) in &local_slots {
+                    let start = fed.saturating_sub(window_rows);
+                    let len = fed - start;
+                    local_kv.push(self.state.export_metal_visit_rows(slot, start, len)?);
+                }
+                Ok(Some((
+                    tail_kv,
+                    local_kv,
+                    GdnSnapshot {
+                        buffers: Vec::new(),
+                    },
+                )))
+            },
+        )
+    }
+
+    /// Restores the longest matching anchor from `park` into this Metal state and commits hit
+    /// telemetry. Resets runner state before returning any import error.
+    pub(crate) fn restore_session_park_anchor(
+        &mut self,
+        park: &mut SessionParkStore,
+        block_tokens: usize,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        if !self.supports_session_park() {
+            return Err(EngError::BadRequest(format!(
+                "{}: session park restore requires a pure-attention F16 or KV_INT8_G32 Metal state",
+                self.family
+            )));
+        }
+        if block_tokens == 0 {
+            return Err(EngError::BadRequest(
+                "metal session park: block_tokens must be positive".to_owned(),
+            ));
+        }
+        let eff_limit = limit.min(self.cache_rows().saturating_add(1));
+        let Some((anchor_idx, anchor, loaded)) = park.find_and_load_longest(prompt, eff_limit)?
+        else {
+            return Ok(0);
+        };
+        let fed = anchor.key.len() - 1;
+        let global_slots: Vec<usize> = park
+            .visit_meta()
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, m)| matches!(m.kind, AttentionVisitKind::Global).then_some(slot))
+            .collect();
+        let local_slots: Vec<(usize, usize)> = park
+            .visit_meta()
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, m)| match m.kind {
+                AttentionVisitKind::LocalWindow { window_rows } => Some((slot, window_rows)),
+                _ => None,
+            })
+            .collect();
+        let full_blocks = anchor.full_blocks;
+        let tail_rows = anchor.tail_rows;
+        if fed > self.cache_rows()
+            || (tail_rows > 0 && anchor.tail_kv.len() != global_slots.len())
+            || anchor.local_window_kv.len() != local_slots.len()
+        {
+            return Err(EngError::Checkpoint(format!(
+                "{}: session park anchor geometry mismatch (fed={fed}, cap={}, tail={}/{}, local={}/{})",
+                self.family,
+                self.cache_rows(),
+                anchor.tail_kv.len(),
+                global_slots.len(),
+                anchor.local_window_kv.len(),
+                local_slots.len()
+            )));
+        }
+        let mut timings: Vec<(BlockTier, u64, u64)> = Vec::with_capacity(loaded.len());
+        let res = (|| -> Result<(), EngError> {
+            self.frame.drain()?;
+            let gs = global_slots.len();
+            for b in 0..full_blocks {
+                for (g_ord, &visit_slot) in global_slots.iter().enumerate() {
+                    let (tier, ref bytes, io_ns) = loaded[b * gs + g_ord];
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let t0 = std::time::Instant::now();
+                    self.state.import_metal_visit_rows(
+                        visit_slot,
+                        b * block_tokens,
+                        block_tokens,
+                        bytes.as_slice(),
+                    )?;
+                    let h2d_ns = t0.elapsed().as_nanos() as u64;
+                    timings.push((tier, bytes.len() as u64, io_ns.saturating_add(h2d_ns)));
+                }
+            }
+            if tail_rows > 0 {
+                let tail_start = full_blocks * block_tokens;
+                for (&visit_slot, bytes) in global_slots.iter().zip(anchor.tail_kv.iter()) {
+                    self.state
+                        .import_metal_visit_rows(visit_slot, tail_start, tail_rows, bytes)?;
+                }
+            }
+            for (&(visit_slot, window_rows), bytes) in
+                local_slots.iter().zip(anchor.local_window_kv.iter())
+            {
+                let start = fed.saturating_sub(window_rows);
+                let len = fed - start;
+                self.state
+                    .import_metal_visit_rows(visit_slot, start, len, bytes)?;
+            }
+            self.streaming_restore = None;
+            self.attn_status.write(0, &0u32.to_le_bytes())?;
+            if let Some((_, scratch)) = &self.moe {
+                scratch.status.write(0, &0u32.to_le_bytes())?;
+            }
+            self.derived.reset();
+            Ok(())
+        })();
+        if let Err(err) = res {
+            let _ = self.reset();
+            return Err(err);
+        }
+        park.commit_loaded_restore(anchor_idx, &anchor, timings);
+        Ok(anchor.key.len())
     }
 
     pub(crate) fn position_encoding(&self) -> &PositionEncoding {
