@@ -13,7 +13,7 @@ use std::{
 use crate::{
     EngError,
     weights::{
-        ExpertTensorNames, GgufExpertIndex, GgufHeader, GgufLimits, GgufWeights, LocatorError,
+        ExpertTensorNames, GgufExpertIndex, GgufHeader, GgufLimits, GgufType, GgufWeights,
         MetaValue, dequantize_into,
     },
 };
@@ -487,20 +487,8 @@ impl Weights {
             &moe_blocks,
             geometry.experts,
             (geometry.latent, geometry.expert_ff),
-            None,
+            Some(&GgufType::native_types()),
         )?;
-        for layer in 0..moe_blocks.len() {
-            let slices = expert_index.slices(layer, 0)?;
-            for s in [&slices.up, &slices.down] {
-                if !s.ty.has_native_kernel() {
-                    return Err(LocatorError::BadTensor {
-                        name: s.name.to_owned(),
-                        why: format!("type {} has no native kernel", s.ty.name()),
-                    }
-                    .into());
-                }
-            }
-        }
         for tensor in header.tensors() {
             if !expected.contains(tensor.name()) {
                 return Err(reject(format!(
@@ -1122,13 +1110,13 @@ mod tests {
         for ty in supported {
             let header = header_with_matrix(name, rows as u64, cols as u64, ty);
             matrix(&header, name, rows, cols)
-                .unwrap_or_else(|err| panic!("matrix rejected {}: {err}", ty.name()));
+                .unwrap_or_else(|err| panic!("matrix rejected {}: {}", ty.name(), err.describe()));
         }
         for ty in [GgufType::Q41, GgufType::Nvfp4] {
             let header = header_with_matrix(name, rows as u64, cols as u64, ty);
             let err = matrix(&header, name, rows, cols)
                 .expect_err("matrix must reject unsupported type")
-                .to_string();
+                .describe();
             assert!(
                 err.contains("has unsupported matrix type"),
                 "unexpected error for {}: {err}",
