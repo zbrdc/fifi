@@ -3002,4 +3002,123 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn metal_batched_window_multitile_mellum_swa_and_grow_part_parity() {
+        let ctx = 3 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("mellum-multitile.gguf");
+        write_synthetic_mellum_gguf_with_arch_and_ctx(&model, Some("mellum"), ctx as u32);
+        let tok = test_tokenizer(64);
+        // `open_gguf_mellum_with_kv_format` uses linear masked SWA (`window=3`, `ring=0`).
+        let prompts: [Vec<u32>; 3] = [
+            (0..6).map(|i| ((i * 5 + 2) % 60) as u32).collect(),
+            (0..10).map(|i| ((i * 7 + 4) % 60) as u32).collect(),
+            (0..14).map(|i| ((i * 3 + 7) % 60) as u32).collect(),
+        ];
+        let tokens = [
+            *prompts[0].last().expect("p0 last"),
+            *prompts[1].last().expect("p1 last"),
+            *prompts[2].last().expect("p2 last"),
+        ];
+
+        for (fmt_label, fmt) in [("f16", KvFormat::F16), ("int8_g32", KV_INT8_G32)] {
+            let (solo_logits, expected_steps) = collect_solo_three(
+                || {
+                    MetalStepRunner::open_gguf_mellum_with_kv_format(&model, ctx, 16, fmt)
+                        .expect("open mellum solo")
+                },
+                &prompts,
+                3,
+            );
+            let mut untiled: Option<Vec<Vec<f32>>> = None;
+            for cap in [3usize, 2, 1] {
+                let mut host = make_mellum_host(&model, ctx, 16, fmt).with_batched_window(true);
+                let [p0, mut p1, mut p2] = prefill_three_parts(&mut host, &prompts);
+                let swa_cache = p0
+                    .state
+                    .cache_for::<super::super::rows::Metal>(0)
+                    .expect("mellum swa cache");
+                assert_eq!(swa_cache.ring, 0);
+                assert_eq!(
+                    crate::family::step::recipe::Model::attend_window(host.runner(), 0),
+                    Some(3)
+                );
+                host.grow_part(&mut p1, INITIAL_CELLS + 128)
+                    .expect("grow p1");
+                host.grow_part(&mut p2, INITIAL_CELLS + 256)
+                    .expect("grow p2");
+                assert_eq!(
+                    [
+                        MetalPartHost::part_cells(&p0),
+                        MetalPartHost::part_cells(&p1),
+                        MetalPartHost::part_cells(&p2),
+                    ],
+                    [INITIAL_CELLS, INITIAL_CELLS + 128, INITIAL_CELLS + 256]
+                );
+                let fed_before = [p0.fed, p1.fed, p2.fed];
+                let states = [&p0.state, &p1.state, &p2.state];
+                let got = host
+                    .serial
+                    .step_mut()
+                    .runner_mut()
+                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, cap)
+                    .expect("mellum tiled step_window_logits");
+                assert_logits_close(
+                    &format!("mellum_tile_{fmt_label}_cap{cap}_vs_solo"),
+                    &got,
+                    &solo_logits,
+                    1e-2,
+                );
+                if let Some(ref base) = untiled {
+                    assert_logits_close(
+                        &format!("mellum_tile_{fmt_label}_cap{cap}_vs_cap3"),
+                        &got,
+                        base,
+                        1e-5,
+                    );
+                } else {
+                    untiled = Some(got);
+                }
+                host.sync_for_reclaim().expect("mellum sync");
+            }
+
+            for batched in [false, true] {
+                let mode_host = make_mellum_host(&model, ctx, 16, fmt).with_batched_window(batched);
+                assert_eq!(mode_host.batched(), batched);
+                let (mut pooled, mut s0) =
+                    open_metal_pooled_sessions(mode_host, 3, false).expect("open mellum 3");
+                let mut s1 = pooled.new_session().expect("s1");
+                let mut s2 = pooled.new_session().expect("s2");
+                let mut sessions = [&mut s0, &mut s1, &mut s2];
+                for (s, prompt) in sessions.iter_mut().zip(&prompts) {
+                    pooled.reset(s).expect("reset");
+                    pooled.prefill(s, prompt).expect("prefill");
+                }
+                let mut g0 =
+                    GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+                let mut g1 =
+                    GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+                let mut g2 =
+                    GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+                for (step_i, expected_row) in expected_steps.iter().enumerate() {
+                    let mut gens = [&mut g0, &mut g1, &mut g2];
+                    let out = pooled
+                        .decode_window(&mut sessions, &mut gens)
+                        .expect("mellum decode_window");
+                    assert_eq!(out.len(), 3);
+                    for (row_idx, (row, &expected_tok)) in
+                        out.into_iter().zip(expected_row).enumerate()
+                    {
+                        let batch = row.expect("mellum window row ok");
+                        assert_eq!(
+                            batch.tokens,
+                            vec![expected_tok],
+                            "mellum_tile_{fmt_label} batched={batched} step={step_i} row={row_idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
