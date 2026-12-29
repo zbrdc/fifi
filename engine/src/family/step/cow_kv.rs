@@ -3265,6 +3265,7 @@ mod cuda {
     pub(crate) fn multi_row_attend_dispatch(
         ctx: &CudaContext,
         stream: &DeviceStream,
+        visit_spec: Option<super::super::state::VisitStateSpec>,
         q8_kv: bool,
         kv_pair: Option<crate::family::kv_format::KvPlanePair>,
         packed_slots: Option<&[DeviceRange<'_>]>,
@@ -3284,6 +3285,7 @@ mod cuda {
         part: &DeviceBuffer,
         kv_table: &KvRows<'_>,
     ) -> Result<(), EngError> {
+        let (q8_kv, kv_pair, tx) = super::resolve_window_visit_kv(visit_spec, q8_kv, kv_pair, tx);
         if window != 0 && (packed_slots.is_some() || cow_pool.is_some()) {
             return Err(EngError::BadRequest(
                 "batched window sliding attention requires the conventional cache".into(),
@@ -3978,9 +3980,6 @@ mod cuda {
         ) -> Result<Self, EngError> {
             let mut entries = Vec::new();
             let mut lookup = std::collections::BTreeMap::new();
-            if q8_kv {
-                return Ok(Self { entries, lookup });
-            }
             for slot in 0..spec.attend_slots {
                 for (part_idx, &(state, _, _)) in parts.iter().enumerate() {
                     if state.is_external_kv() {
@@ -3988,6 +3987,9 @@ mod cuda {
                     }
                     let cache = state.cache(slot)?;
                     let vspec = state.visit_spec(slot)?;
+                    if q8_kv && vspec.is_quantized() {
+                        continue;
+                    }
                     if let (Some(k_vmm), Some(v_vmm)) = (cache.k.vmm(), cache.v.vmm()) {
                         let f16_bytes = vspec
                             .physical_rows
@@ -4191,25 +4193,26 @@ mod cuda {
             for (part_idx, &(state, params, _)) in parts.iter().enumerate() {
                 let cache = state.cache(slot)?;
                 let vspec = state.visit_spec(slot)?;
-                let (k_codes, k_scales, v_codes, v_scales) = if q8_kv && !state.is_external_kv() {
-                    let k_so = vspec.k_scales_offset;
-                    let v_so = vspec.v_scales_offset;
-                    (
-                        cache.k.range(0, k_so)?,
-                        cache.k.range(k_so, cache.k.bytes() - k_so)?,
-                        cache.v.range(0, v_so)?,
-                        cache.v.range(v_so, cache.v.bytes() - v_so)?,
-                    )
-                } else if let Some((kl, vl)) = window_leases.leases_for(slot, part_idx) {
-                    let f16_bytes = vspec.physical_rows * spec.heads_kv * spec.head_dim * 2;
-                    let k = cache.k.leased_range(kl, 0, f16_bytes)?;
-                    let v = cache.v.leased_range(vl, 0, f16_bytes)?;
-                    (k, k, v, v)
-                } else {
-                    let k = cache.k.range(0, cache.k.bytes())?;
-                    let v = cache.v.range(0, cache.v.bytes())?;
-                    (k, k, v, v)
-                };
+                let (k_codes, k_scales, v_codes, v_scales) =
+                    if q8_kv && vspec.is_quantized() && !state.is_external_kv() {
+                        let k_so = vspec.k_scales_offset;
+                        let v_so = vspec.v_scales_offset;
+                        (
+                            cache.k.range(0, k_so)?,
+                            cache.k.range(k_so, cache.k.bytes() - k_so)?,
+                            cache.v.range(0, v_so)?,
+                            cache.v.range(v_so, cache.v.bytes() - v_so)?,
+                        )
+                    } else if let Some((kl, vl)) = window_leases.leases_for(slot, part_idx) {
+                        let f16_bytes = vspec.physical_rows * spec.heads_kv * spec.head_dim * 2;
+                        let k = cache.k.leased_range(kl, 0, f16_bytes)?;
+                        let v = cache.v.leased_range(vl, 0, f16_bytes)?;
+                        (k, k, v, v)
+                    } else {
+                        let k = cache.k.range(0, cache.k.bytes())?;
+                        let v = cache.v.range(0, cache.v.bytes())?;
+                        (k, k, v, v)
+                    };
                 rows.push(KvRow {
                     k_codes,
                     k_scales,
@@ -4704,6 +4707,28 @@ mod cuda {
     }
 }
 
+/// Resolves per-visit quantized KV dispatch flags for batched window attention.
+///
+/// A floating-point visit clears the plane pair and transform metadata so hybrid sliding-window
+/// rings keep their native F16 layout alongside quantized global visits.
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(dead_code, reason = "called by CUDA batched window attention dispatch")
+)]
+pub(crate) fn resolve_window_visit_kv(
+    visit_spec: Option<super::state::VisitStateSpec>,
+    default_q8: bool,
+    default_pair: Option<KvPlanePair>,
+    default_tx: KvTransformMeta,
+) -> (bool, Option<KvPlanePair>, KvTransformMeta) {
+    let visit_q8 = visit_spec.map_or(default_q8, |s| s.is_quantized());
+    if !visit_q8 {
+        return (false, None, KvTransformMeta::NONE);
+    }
+    let visit_tx = visit_spec.map_or(default_tx, |s| s.transform);
+    (true, default_pair, visit_tx)
+}
+
 #[cfg(feature = "native-cuda")]
 pub(crate) use crate::kernels::cuda::resident::gpu_kv_pool::GpuKvPoolStats;
 #[cfg(feature = "native-cuda")]
@@ -4722,6 +4747,66 @@ pub(crate) use cuda::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn visit_spec_with(
+        k_format: KvFormat,
+        v_format: Option<KvFormat>,
+        sliding: Option<super::super::layout::SlidingWindow>,
+        transform: KvTransformMeta,
+    ) -> super::super::state::VisitStateSpec {
+        super::super::state::VisitStateSpec {
+            row_shape: KvRowShape {
+                heads_kv: 2,
+                head_dim: 128,
+            },
+            physical_rows: 2064,
+            k_format,
+            v_format,
+            k_hi_offset: 0,
+            k_scales_offset: 0,
+            k_sink_offset: 0,
+            v_hi_offset: 0,
+            v_scales_offset: 0,
+            v_sink_offset: 0,
+            sliding,
+            indexer: None,
+            transform,
+        }
+    }
+
+    #[test]
+    fn resolve_window_visit_kv_keeps_hybrid_swa_f16_and_global_q8() {
+        let q8_pair = Some(KvPlanePair::uniform(
+            KvFormat::INT8_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+        ));
+        let swa = super::super::layout::SlidingWindow::new(2048, 16, 2064).expect("swa");
+        let f16_swa = visit_spec_with(KvFormat::F16, None, Some(swa), KvTransformMeta::NONE);
+        assert_eq!(
+            resolve_window_visit_kv(Some(f16_swa), true, q8_pair, KvTransformMeta::FWHT_Q8_D256),
+            (false, None, KvTransformMeta::NONE)
+        );
+
+        let q8_global = visit_spec_with(
+            KvFormat::INT8_G32,
+            Some(KvFormat::INT8_G32),
+            None,
+            KvTransformMeta::FWHT_Q8_D256,
+        );
+        assert_eq!(
+            resolve_window_visit_kv(Some(q8_global), true, q8_pair, KvTransformMeta::NONE),
+            (true, q8_pair, KvTransformMeta::FWHT_Q8_D256)
+        );
+
+        assert_eq!(
+            resolve_window_visit_kv(None, true, q8_pair, KvTransformMeta::FWHT_Q8_D256),
+            (true, q8_pair, KvTransformMeta::FWHT_Q8_D256)
+        );
+        assert_eq!(
+            resolve_window_visit_kv(None, false, q8_pair, KvTransformMeta::FWHT_Q8_D256),
+            (false, None, KvTransformMeta::NONE)
+        );
+    }
 
     #[test]
     fn variable_block_tokens_helpers_scale_without_fixed_128_assumptions() {
@@ -7924,6 +8009,7 @@ mod tests {
                 multi_row_attend_dispatch(
                     &ctx,
                     &stream,
+                    None,
                     true,
                     None,
                     None,

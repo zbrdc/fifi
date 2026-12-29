@@ -348,6 +348,7 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
         multi_row_attend_dispatch(
             &step.ctx,
             &step.stream,
+            step.state.visit_spec(slot).ok(),
             step.q8_kv,
             step.spec.kv_pair,
             self.1.packed_slots.as_deref(),
