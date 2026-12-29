@@ -769,7 +769,9 @@ fn server_refuses_a_bad_request_with_an_error_answer() {
 
 #[test]
 fn an_unarmed_server_serves_nothing_and_collect_reports_the_shortfall() {
-    let timeout = Duration::from_millis(50); // short: the shortfall wait stays ~1 s
+    // Generous: under host load a 50 ms pool wait reported `Pool(Timeout)` before the shortfall was
+    // visible (#314). The shortfall wait below is this timeout plus the server's 1 s slack.
+    let timeout = Duration::from_secs(2);
     let (bytes, region, row) = fixture(0x5EED_C0C5_0000_0008);
     let pool = CpuPool::new(2, SHAPE).unwrap();
     let (port, inner) = MockPort::new(row);
