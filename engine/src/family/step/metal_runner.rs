@@ -8913,7 +8913,7 @@ pub(super) mod tests {
         let mut q8_data = Vec::new();
         for row in 0..3u8 {
             q8_data.extend_from_slice(&f16::from_f32(1.0).to_bits().to_le_bytes());
-            q8_data.extend_from_slice(&vec![(row + 1) as i8 as u8; 32]);
+            q8_data.extend_from_slice(&[(row + 1) as i8 as u8; 32]);
         }
         let mut header = b"GGUF".to_vec();
         header.extend_from_slice(&3u32.to_le_bytes());
