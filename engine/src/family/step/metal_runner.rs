@@ -3211,13 +3211,23 @@ impl MetalStepRunner {
         }
     }
 
+    fn embed_row(&self, tok: u32) -> Result<Vec<f32>, EngError> {
+        let mut row =
+            self.weights
+                .dequantize_row(self.family, "token_embd.weight", tok as usize)?;
+        normalize_embed_row(&mut row, self.embed_norm_eps);
+        Ok(row)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn embed_row_for_test(&self, tok: u32) -> Result<Vec<f32>, EngError> {
+        self.embed_row(tok)
+    }
+
     fn prepare_chunk_inputs(&mut self, chunk: &[u32]) -> Result<(), EngError> {
         let mut host_rows = Vec::with_capacity(chunk.len() * self.streams * self.hidden);
         for &tok in chunk {
-            let mut row =
-                self.weights
-                    .dequantize_row(self.family, "token_embd.weight", tok as usize)?;
-            normalize_embed_row(&mut row, self.embed_norm_eps);
+            let row = self.embed_row(tok)?;
             for _ in 0..self.streams {
                 host_rows.extend_from_slice(&row);
             }
@@ -3311,6 +3321,138 @@ impl MetalStepRunner {
         })
     }
 
+    /// Reports whether this runner accepts precomputed embedding row feeds.
+    ///
+    /// Runners with token-conditioned n-gram PLE state refuse raw embedding rows.
+    pub(crate) fn supports_embed_rows(&self) -> bool {
+        self.ngram.is_none()
+    }
+
+    /// Validates a precomputed `[n_rows, hidden]` embedding slice at `p0` without mutating state.
+    pub(crate) fn validate_embed_rows(
+        &self,
+        rows: &[f32],
+        row_width: usize,
+        p0: usize,
+    ) -> Result<usize, EngError> {
+        if !self.supports_embed_rows() {
+            return Err(EngError::BadRequest(format!(
+                "{}: precomputed embedding row feeds are not supported",
+                self.family
+            )));
+        }
+        if row_width != self.hidden {
+            return Err(EngError::BadRequest(format!(
+                "{}: embed row width {row_width} does not match hidden {}",
+                self.family, self.hidden
+            )));
+        }
+        if !rows.len().is_multiple_of(row_width) {
+            return Err(EngError::BadRequest(format!(
+                "{}: embed_rows length {} is not a multiple of hidden {}",
+                self.family,
+                rows.len(),
+                self.hidden
+            )));
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        if let Some((idx, &val)) = rows.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(EngError::BadRequest(format!(
+                "{}: embed_rows contains non-finite value {val} at element {idx}",
+                self.family
+            )));
+        }
+        let total = rows.len() / row_width;
+        let end = p0.checked_add(total).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "{}: position overflow in feed_embed_rows",
+                self.family
+            ))
+        })?;
+        if end > self.cache_rows {
+            return Err(EngError::BadRequest(format!(
+                "{}: feed range {p0}..{end} exceeds cache_rows {}",
+                self.family, self.cache_rows
+            )));
+        }
+        Ok(total)
+    }
+
+    fn run_prepared_chunk(&mut self, n: usize, pos: usize) -> Result<(), EngError> {
+        if n == 1 {
+            self.pos_buf.write(0, &(pos as i32).to_le_bytes())?;
+            self.kv_len_buf
+                .write(0, &((pos + 1) as i32).to_le_bytes())?;
+        }
+        let _drv = self.derived.scope();
+        self.run_chunk_walk(n, pos)?;
+        drop(_drv);
+        self.frame.drain()?;
+        self.check_status_words()?;
+        self.derived.capture_sinks_if_needed(&self.state, pos, n)?;
+        self.derived.fold_captured_q_grams()?;
+        self.derived.seal_available(&self.ctx, &self.state, pos + n)
+    }
+
+    fn feed_embed_rows_validated(&mut self, rows: &[f32], p0: usize) -> Result<(), EngError> {
+        self.derived.truncate_to_committed(p0);
+        let chunk_elems = self
+            .max_chunk
+            .max(1)
+            .checked_mul(self.hidden)
+            .ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "{}: chunk size overflow in feed_embed_rows",
+                    self.family
+                ))
+            })?;
+        let mut host_rows = Vec::new();
+        let mut offset = 0usize;
+        for chunk in rows.chunks(chunk_elems) {
+            let n = chunk.len() / self.hidden;
+            let pos = p0 + offset;
+            if self.streams == 1 {
+                self.write_input_rows(chunk, n)?;
+            } else {
+                host_rows.clear();
+                host_rows.reserve(chunk.len() * self.streams);
+                for row in chunk.chunks_exact(self.hidden) {
+                    for _ in 0..self.streams {
+                        host_rows.extend_from_slice(row);
+                    }
+                }
+                self.write_input_rows(&host_rows, n)?;
+            }
+            self.run_prepared_chunk(n, pos)?;
+            offset += n;
+        }
+        Ok(())
+    }
+
+    /// Feeds precomputed `[n_rows, hidden]` `f32` embedding rows starting at `p0`.
+    ///
+    /// Does not run the output head and does not apply `embed_norm_eps`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "exercised via MetalTokenStepper and direct runner tests (#174)"
+        )
+    )]
+    pub(crate) fn feed_embed_rows(
+        &mut self,
+        rows: &[f32],
+        row_width: usize,
+        p0: usize,
+    ) -> Result<(), EngError> {
+        if self.validate_embed_rows(rows, row_width, p0)? == 0 {
+            return Ok(());
+        }
+        self.feed_embed_rows_validated(rows, p0)
+    }
+
     /// Feeds `tokens` starting at `p0` through the trunk in chunks of at most `max_chunk`,
     /// advancing recurrent and KV cache state without running the output head.
     ///
@@ -3336,20 +3478,7 @@ impl MetalStepRunner {
             let pos = p0 + offset;
             let n = chunk.len();
             self.prepare_chunk_inputs(chunk)?;
-            if n == 1 {
-                self.pos_buf.write(0, &(pos as i32).to_le_bytes())?;
-                self.kv_len_buf
-                    .write(0, &((pos + 1) as i32).to_le_bytes())?;
-            }
-            let _drv = self.derived.scope();
-            self.run_chunk_walk(n, pos)?;
-            drop(_drv);
-            self.frame.drain()?;
-            self.check_status_words()?;
-            self.derived.capture_sinks_if_needed(&self.state, pos, n)?;
-            self.derived.fold_captured_q_grams()?;
-            self.derived
-                .seal_available(&self.ctx, &self.state, pos + n)?;
+            self.run_prepared_chunk(n, pos)?;
             offset += n;
         }
         Ok(())
@@ -4541,6 +4670,22 @@ impl TokenStepper for MetalTokenStepper {
         let res = self.runner.feed_tokens(tokens, self.fed);
         self.checked(res)?;
         self.fed += tokens.len();
+        Ok(())
+    }
+
+    fn supports_embed_rows(&self) -> bool {
+        self.runner.supports_embed_rows()
+    }
+
+    fn feed_embed_rows(&mut self, rows: &[f32], row_width: usize) -> Result<(), EngError> {
+        let total = self.runner.validate_embed_rows(rows, row_width, self.fed)?;
+        if total == 0 {
+            return Ok(());
+        }
+        self.begin();
+        let res = self.runner.feed_embed_rows_validated(rows, self.fed);
+        self.checked(res)?;
+        self.fed += total;
         Ok(())
     }
 
@@ -7701,6 +7846,71 @@ pub(super) mod tests {
         );
         assert_eq!(argmax(&pre2), argmax(&dec2));
 
+        // 1b. feed_embed_rows matches feed_tokens and guards invalid inputs without poisoning.
+        assert!(runner.supports_embed_rows());
+        let hidden = runner.hidden();
+        let mut embed_rows = Vec::with_capacity(2 * hidden);
+        for &tok in &prompt[..2] {
+            embed_rows.extend_from_slice(&runner.embed_row_for_test(tok).expect("embed_row"));
+        }
+        runner.reset().expect("reset embed");
+        runner
+            .feed_embed_rows(&embed_rows, hidden, 0)
+            .expect("feed_embed_rows");
+        let emb2 = runner
+            .decode_logits(prompt[2], 2)
+            .expect("decode after embed");
+        let emb_diff = emb2
+            .iter()
+            .zip(&pre2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            emb_diff <= 1e-6,
+            "mixed-latent feed_embed_rows vs feed_tokens max_diff={emb_diff}"
+        );
+        assert_eq!(argmax(&emb2), argmax(&pre2));
+
+        let mut stepper = MetalTokenStepper::new(runner);
+        stepper.reset().expect("stepper reset");
+        assert!(stepper.supports_embed_rows());
+        assert!(stepper.feed_embed_rows(&[], hidden).is_ok());
+        assert_eq!(stepper.fed(), 0);
+        assert_eq!(stepper.generation, 0);
+        assert!(!stepper.failed);
+        let nan_row = vec![f32::NAN; hidden];
+        for bad in [
+            (&embed_rows[..hidden], hidden - 1),
+            (&embed_rows[..hidden - 1], hidden),
+            (nan_row.as_slice(), hidden),
+        ] {
+            assert!(
+                matches!(
+                    stepper.feed_embed_rows(bad.0, bad.1),
+                    Err(EngError::BadRequest(_))
+                ),
+                "expected BadRequest for invalid embed input"
+            );
+            assert_eq!(stepper.fed(), 0);
+            assert_eq!(stepper.generation, 0);
+            assert!(!stepper.failed);
+        }
+        let oob = vec![0.0f32; 17 * hidden];
+        assert!(matches!(
+            stepper.feed_embed_rows(&oob, hidden),
+            Err(EngError::BadRequest(_))
+        ));
+        assert_eq!(stepper.fed(), 0);
+        assert_eq!(stepper.generation, 0);
+        assert!(!stepper.failed);
+        stepper
+            .feed_embed_rows(&embed_rows, hidden)
+            .expect("stepper feed_embed_rows after rejected calls");
+        assert_eq!(stepper.fed(), 2);
+        let step_emb2 = stepper.logits(prompt[2]).expect("stepper decode");
+        assert_eq!(argmax(&step_emb2), argmax(&pre2));
+        runner = stepper.runner;
+
         // 2. Greedy device argmax matches host argmax.
         runner.reset().expect("reset greedy");
         runner.feed_tokens(&prompt[..2], 0).expect("feed greedy");
@@ -9590,6 +9800,11 @@ pub(super) mod tests {
         let mut runner = open_synthetic_qwen4_runner(&path, &r, cache_rows, max_chunk, false);
 
         // Fail-closed lifecycle checks for PLE n-gram and QSA sparse state.
+        assert!(!runner.supports_embed_rows());
+        assert!(matches!(
+            runner.feed_embed_rows(&vec![0.0f32; runner.hidden()], runner.hidden(), 0),
+            Err(EngError::BadRequest(ref msg)) if msg.contains("not supported")
+        ));
         match runner.keep(1) {
             Err(EngError::BadRequest(msg)) => assert!(msg.contains("n-gram PLE"), "got: {msg}"),
             Ok(_) => panic!("keep must refuse ngram PLE"),

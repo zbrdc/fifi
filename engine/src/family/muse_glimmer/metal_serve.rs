@@ -783,4 +783,169 @@ mod tests {
             drop((sess_a, sess_b, pooled, ledger));
         }
     }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "needs MUSE_GLIMMER_GGUF_FILE and MUSE_GLIMMER_TOKENIZER_DIR on Apple Silicon Metal"]
+    fn real_gguf_metal_feed_prompt_spans_parity() {
+        use super::hybrid_spec_from_mapped;
+        use crate::family::MUSE_GLIMMER_PROTOCOL;
+        use crate::family::executor::SerialDecode;
+        use crate::family::kv_format::KvFormat;
+        use crate::family::mem::resource_ledger::ResourceLedger;
+        use crate::family::mmproj::{PromptSpan, feed_prompt_spans};
+        use crate::family::session::TokenStepper;
+        use crate::family::step::metal_pooled::MetalPartHost;
+        use crate::family::step::metal_runner::{MetalStepRunner, MetalTokenStepper};
+        use crate::tokenizer::TokenizerBundle;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let ctx = 4096usize;
+        const CHUNK: usize = 128;
+        let path =
+            PathBuf::from(std::env::var("MUSE_GLIMMER_GGUF_FILE").expect("MUSE_GLIMMER_GGUF_FILE"));
+        let tok_dir = PathBuf::from(
+            std::env::var("MUSE_GLIMMER_TOKENIZER_DIR").expect("MUSE_GLIMMER_TOKENIZER_DIR"),
+        );
+        let bundle = TokenizerBundle::load_observed_for(&tok_dir, MUSE_GLIMMER_PROTOCOL)
+            .expect("load Muse Glimmer tokenizer");
+        let eos = bundle.eos_token_ids().to_vec();
+        let vocab = usize::try_from(bundle.vocab_size()).expect("vocab fits usize");
+        let prompt = bundle
+            .tokenizer()
+            .encode("Explain why sliding-window attention bounds KV memory growth in one sentence.")
+            .expect("encode prompt");
+        assert!(prompt.len() >= 6, "prompt too short: {}", prompt.len());
+        let last = *prompt.last().expect("last token");
+        let prefix = &prompt[..prompt.len() - 1];
+        let split_a = prefix.len() / 3;
+        let split_b = (prefix.len() * 2) / 3;
+        assert!(split_a >= 1 && split_b > split_a && split_b < prefix.len());
+
+        let t_open = Instant::now();
+        let runner = MetalStepRunner::open_gguf_hybrid_with_kv_format(
+            &path,
+            ctx,
+            CHUNK,
+            KvFormat::F16,
+            hybrid_spec_from_mapped,
+        )
+        .expect("open Muse Glimmer Metal F16");
+        let open_s = t_open.elapsed().as_secs_f64();
+        let live_bytes = runner.live_bytes() as u64;
+        let ws = runner.recommended_max_working_set_size().unwrap_or(0) as u64;
+        let hidden = runner.hidden();
+        let mut mid_rows = Vec::with_capacity((split_b - split_a) * hidden);
+        for &tok in &prefix[split_a..split_b] {
+            mid_rows.extend_from_slice(&runner.embed_row_for_test(tok).expect("embed_row"));
+        }
+
+        let mut stepper = MetalTokenStepper::new(runner);
+        stepper.reset().expect("reset ref");
+        stepper.feed_rows(prefix).expect("feed_rows ref");
+        let ref_logits = stepper.logits(last).expect("ref logits");
+
+        let argmax = |v: &[f32]| -> usize {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+
+        // Guard checks must reject invalid spans without poisoning stepper state.
+        stepper.reset().expect("reset splice");
+        let bad_nan = vec![f32::NAN; hidden];
+        let err = feed_prompt_spans(
+            &mut stepper,
+            &[
+                PromptSpan::Tokens(&prefix[..split_a]),
+                PromptSpan::Embeds {
+                    rows: &bad_nan,
+                    n_rows: 1,
+                    row_width: hidden,
+                    content_digest: [0x11; 32],
+                },
+            ],
+            Some([0x22; 32]),
+        )
+        .expect_err("NaN embed span must fail");
+        assert!(matches!(err, crate::EngError::BadRequest(_)));
+        assert_eq!(stepper.fed(), 0);
+
+        // Live spliced feed via TokenStepper + feed_prompt_spans.
+        let spans_a = [
+            PromptSpan::Tokens(&prefix[..split_a]),
+            PromptSpan::Embeds {
+                rows: &mid_rows,
+                n_rows: split_b - split_a,
+                row_width: hidden,
+                content_digest: [0x11; 32],
+            },
+            PromptSpan::Tokens(&prefix[split_b..]),
+        ];
+        let summary_a =
+            feed_prompt_spans(&mut stepper, &spans_a, Some([0x22; 32])).expect("feed_prompt_spans");
+        assert!(summary_a.has_embeds);
+        assert!(!summary_a.allow_token_only_prefix_reuse);
+        assert_eq!(summary_a.token_rows, split_a + (prefix.len() - split_b));
+        assert_eq!(summary_a.embed_rows, split_b - split_a);
+        assert_eq!(summary_a.total_rows, prefix.len());
+        let key_a = summary_a.prefix_cache_key.expect("prefix_cache_key");
+        let splice_logits = stepper.logits(last).expect("splice logits");
+        let max_abs = splice_logits
+            .iter()
+            .zip(&ref_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs <= 2e-3,
+            "spliced feed_prompt_spans vs feed_rows max_abs={max_abs}"
+        );
+        assert_eq!(argmax(&splice_logits), argmax(&ref_logits));
+
+        // Verify distinct content digest produces a distinct cache key and MetalPartHost delegates.
+        let spans_b = [
+            PromptSpan::Tokens(&prefix[..split_a]),
+            PromptSpan::Embeds {
+                rows: &mid_rows,
+                n_rows: split_b - split_a,
+                row_width: hidden,
+                content_digest: [0x33; 32],
+            },
+            PromptSpan::Tokens(&prefix[split_b..]),
+        ];
+        let ledger =
+            ResourceLedger::from_current_mac((ws > 0).then_some(ws), live_bytes, None, false, 0, 0);
+        let serial =
+            SerialDecode::new(stepper, eos, vocab, ctx).with_resource_ledger(Arc::clone(&ledger));
+        let mut host =
+            MetalPartHost::new(serial, bundle.eos_token_ids().to_vec(), vocab, ctx, ledger);
+        host.reset().expect("host reset");
+        assert!(host.supports_embed_rows());
+        let summary_b = feed_prompt_spans(&mut host, &spans_b, Some([0x22; 32]))
+            .expect("host feed_prompt_spans");
+        let key_b = summary_b.prefix_cache_key.expect("key_b");
+        assert_ne!(key_a, key_b, "distinct media digest must isolate cache key");
+        let host_logits = host.logits(last).expect("host logits");
+        let host_max_abs = host_logits
+            .iter()
+            .zip(&ref_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            host_max_abs <= 2e-3,
+            "MetalPartHost feed_prompt_spans vs feed_rows max_abs={host_max_abs}"
+        );
+        assert_eq!(argmax(&host_logits), argmax(&ref_logits));
+
+        eprintln!(
+            "MUSE_METAL_FEED_PROMPT_SPANS_OK open_s={open_s:.2} prefix_len={} mid_embed={} hidden={hidden} max_abs={max_abs:.6} host_max_abs={host_max_abs:.6} argmax={}",
+            prefix.len(),
+            split_b - split_a,
+            argmax(&splice_logits)
+        );
+    }
 }

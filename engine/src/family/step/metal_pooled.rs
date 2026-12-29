@@ -446,6 +446,14 @@ impl TokenStepper for MetalPartHost {
         self.serial.step_mut().feed_rows(tokens)
     }
 
+    fn supports_embed_rows(&self) -> bool {
+        self.serial.step().supports_embed_rows()
+    }
+
+    fn feed_embed_rows(&mut self, rows: &[f32], row_width: usize) -> Result<(), EngError> {
+        self.serial.step_mut().feed_embed_rows(rows, row_width)
+    }
+
     fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
         self.serial.step_mut().logits(token)
     }
