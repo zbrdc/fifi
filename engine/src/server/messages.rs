@@ -211,6 +211,22 @@ fn parse_message(index: usize, item: &Value) -> Result<PromptMessage, ServerErro
     ))
 }
 
+fn reject_non_user_media_parts(parts: &[Value], at: &str) -> Result<(), ServerError> {
+    for part in parts {
+        if matches!(
+            part.as_object()
+                .and_then(|o| o.get("type"))
+                .and_then(Value::as_str),
+            Some("image_url" | "video_frames")
+        ) {
+            return Err(bad(format!(
+                "{at}content: image and video parts are only supported for user messages"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parse_content_with_media(
     object: &Map<String, Value>,
     role: Role,
@@ -222,6 +238,9 @@ fn parse_content_with_media(
         None | Some(Value::Null) => Ok((None, Vec::new())),
         Some(Value::String(text)) => Ok((Some(text.clone()), Vec::new())),
         Some(Value::Array(parts)) => {
+            if !matches!(role, Role::User) {
+                reject_non_user_media_parts(parts, at)?;
+            }
             let media_parts =
                 parse_multimodal_parts(parts, capability, limits).map_err(|err| match err {
                     EngError::BadRequest(msg) => bad(format!("{at}{msg}")),
@@ -1048,6 +1067,26 @@ mod tests {
                     &MediaLimits::DEFAULT,
                 )
                 .expect_err("non-user media must be rejected"),
+            );
+            assert!(err.contains("only supported for user messages"), "{err}");
+        }
+
+        let bad_payload_cases = [
+            json!([{"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}]}]),
+            json!([{"role": "system", "content": [{"type": "video_frames", "video_frames": "not-an-array"}]}]),
+        ];
+        let tiny_limits = MediaLimits {
+            max_encoded_bytes: 1,
+            ..MediaLimits::DEFAULT
+        };
+        for case in bad_payload_cases {
+            let err = message_of(
+                parse_messages_with_media(
+                    Some(&case),
+                    MediaCapability::IMAGE_AND_VIDEO,
+                    &tiny_limits,
+                )
+                .expect_err("non-user media must fail before URI or limit validation"),
             );
             assert!(err.contains("only supported for user messages"), "{err}");
         }

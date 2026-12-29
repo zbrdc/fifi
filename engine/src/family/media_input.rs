@@ -16,7 +16,7 @@ const RGB8_DIGEST_DOMAIN: &[u8] = b"fifi.media_input.rgb8.v1\0";
 const IMAGE_PATCH_DOMAIN: &[u8] = b"fifi.media_input.patch.v1\0";
 const VIDEO_PATCH_DOMAIN: &[u8] = b"fifi.media_input.video.v1\0";
 const MAX_ASPECT_RATIO: u64 = 200;
-const MAX_VIDEO_PREPROCESS_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_VIDEO_PREPROCESS_BYTES: u64 = 512 * 1024 * 1024;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const JPEG_MAGIC: &[u8; 3] = b"\xFF\xD8\xFF";
 
@@ -509,8 +509,10 @@ fn parse_ppm_u32(token: &[u8], field: &str) -> Result<u32, EngError> {
         .map_err(|_| EngError::BadRequest(format!("ppm-p6 {field} overflows u32")))
 }
 
-/// Decodes a binary `P6` PPM image with `maxval == 255` within `limits`.
-pub(crate) fn decode_ppm_p6(bytes: &[u8], limits: &MediaLimits) -> Result<RgbImage, EngError> {
+fn parse_ppm_p6_header(
+    bytes: &[u8],
+    limits: &MediaLimits,
+) -> Result<(u32, u32, usize, usize), EngError> {
     let mut cursor = 0usize;
     let magic = next_ppm_token(bytes, &mut cursor)?;
     if magic != b"P6" {
@@ -544,7 +546,13 @@ pub(crate) fn decode_ppm_p6(bytes: &[u8], limits: &MediaLimits) -> Result<RgbIma
             body.len()
         )));
     }
-    RgbImage::from_rgb8(width, height, body.to_vec())
+    Ok((width, height, cursor, expected))
+}
+
+/// Decodes a binary `P6` PPM image with `maxval == 255` within `limits`.
+pub(crate) fn decode_ppm_p6(bytes: &[u8], limits: &MediaLimits) -> Result<RgbImage, EngError> {
+    let (width, height, pixel_offset, _expected) = parse_ppm_p6_header(bytes, limits)?;
+    RgbImage::from_rgb8(width, height, bytes[pixel_offset..].to_vec())
 }
 
 fn validate_container_mime(declared: MediaMime, bytes: &[u8]) -> Result<ImageContainer, EngError> {
@@ -560,18 +568,20 @@ fn validate_container_mime(declared: MediaMime, bytes: &[u8]) -> Result<ImageCon
 }
 
 /// Verifies that sniffed container magic matches the declared MIME type of a [`DataUri`].
+#[cfg(test)]
 pub(crate) fn validate_data_uri_container(uri: &DataUri) -> Result<ImageContainer, EngError> {
     validate_container_mime(uri.mime, &uri.bytes)
 }
 
-/// Validates container magic against `declared` and decodes `P6` PPM payloads.
+/// Validates limits, container MIME, and header geometry before allocating decoded pixels.
 ///
-/// Compressed formats (`PNG`, `JPEG`, `WebP`) fail closed with an explicit unsupported-codec error.
-pub(crate) fn decode_image_bytes(
+/// Returns the expected decoded RGB8 byte count for supported `P6` PPM inputs.
+/// Compressed formats (`PNG`, `JPEG`, `WebP`) fail closed without allocating pixel buffers.
+pub(crate) fn precheck_image_bytes(
     declared: MediaMime,
     bytes: &[u8],
     limits: &MediaLimits,
-) -> Result<RgbImage, EngError> {
+) -> Result<u64, EngError> {
     limits.validate()?;
     if bytes.len() > limits.max_encoded_bytes {
         return Err(EngError::BadRequest(format!(
@@ -582,7 +592,7 @@ pub(crate) fn decode_image_bytes(
     }
     let sniffed = validate_container_mime(declared, bytes)?;
     match sniffed {
-        ImageContainer::PpmP6 => decode_ppm_p6(bytes, limits),
+        ImageContainer::PpmP6 => Ok(parse_ppm_p6_header(bytes, limits)?.3 as u64),
         ImageContainer::Png => {
             validate_png_ihdr(bytes, limits)?;
             Err(EngError::BadRequest(
@@ -596,6 +606,18 @@ pub(crate) fn decode_image_bytes(
             "webp decoding is not compiled in this build".to_owned(),
         )),
     }
+}
+
+/// Validates container magic against `declared` and decodes `P6` PPM payloads.
+///
+/// Compressed formats (`PNG`, `JPEG`, `WebP`) fail closed with an explicit unsupported-codec error.
+pub(crate) fn decode_image_bytes(
+    declared: MediaMime,
+    bytes: &[u8],
+    limits: &MediaLimits,
+) -> Result<RgbImage, EngError> {
+    let _ = precheck_image_bytes(declared, bytes, limits)?;
+    decode_ppm_p6(bytes, limits)
 }
 
 fn round_to_factor(value: u64, factor: u64) -> u64 {
@@ -1472,6 +1494,59 @@ mod tests {
         assert!(
             limit_err.describe().contains("exceeds limit 1"),
             "{limit_err:?}"
+        );
+    }
+
+    #[test]
+    fn precheck_image_bytes_validates_geometry_limits_and_codecs() {
+        let ppm = b"P6\n2 1\n255\n\x01\x02\x03\x04\x05\x06";
+        assert_eq!(
+            precheck_image_bytes(MediaMime::Ppm, ppm, &MediaLimits::DEFAULT).expect("valid ppm"),
+            6
+        );
+
+        let tiny = MediaLimits {
+            max_encoded_bytes: 8,
+            ..MediaLimits::DEFAULT
+        };
+        let size_err =
+            precheck_image_bytes(MediaMime::Ppm, ppm, &tiny).expect_err("encoded byte cap");
+        assert!(size_err.describe().contains("exceeds limit 8 bytes"));
+
+        let short_ppm = b"P6\n2 1\n255\n\x01\x02";
+        let len_err = precheck_image_bytes(MediaMime::Ppm, short_ppm, &MediaLimits::DEFAULT)
+            .expect_err("truncated payload");
+        assert!(len_err.describe().contains("does not match expected 6"));
+
+        let mut png = Vec::new();
+        png.extend_from_slice(PNG_MAGIC);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&2u32.to_be_bytes());
+        let png_err = precheck_image_bytes(MediaMime::Png, &png, &MediaLimits::DEFAULT)
+            .expect_err("png codec absent");
+        assert!(png_err.describe().contains("png decoding is not compiled"));
+
+        let jpeg_err =
+            precheck_image_bytes(MediaMime::Jpeg, b"\xFF\xD8\xFF\xE0", &MediaLimits::DEFAULT)
+                .expect_err("jpeg codec absent");
+        assert!(
+            jpeg_err
+                .describe()
+                .contains("jpeg decoding is not compiled")
+        );
+
+        let webp_err = precheck_image_bytes(
+            MediaMime::Webp,
+            b"RIFF\x04\x00\x00\x00WEBP",
+            &MediaLimits::DEFAULT,
+        )
+        .expect_err("webp codec absent");
+        assert!(
+            webp_err
+                .describe()
+                .contains("webp decoding is not compiled")
         );
     }
 }

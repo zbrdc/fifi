@@ -10,8 +10,8 @@ use crate::EngError;
 use crate::digest::FastSha256;
 use crate::family::gguf_model::expect_architecture;
 use crate::family::media_input::{
-    FrameSource, ImageFrameSequence, MediaCapability, MediaContentPart, MediaLimits,
-    decode_image_bytes, validate_data_uri_container,
+    FrameSource, ImageFrameSequence, MAX_VIDEO_PREPROCESS_BYTES, MediaCapability, MediaContentPart,
+    MediaLimits, decode_image_bytes, precheck_image_bytes,
 };
 use crate::family::mem::resource_ledger::{
     CommittedAllocation, LedgerReservation, PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
@@ -875,6 +875,26 @@ fn push_tokens(spans: &mut Vec<OwnedPromptSpan>, tokens: &[u32]) {
     }
 }
 
+fn check_video_decoded_rgb_budget(
+    idx: usize,
+    acc: &mut u64,
+    frame_rgb_bytes: u64,
+    max_bytes: u64,
+) -> Result<(), EngError> {
+    let next = acc.checked_add(frame_rgb_bytes).ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "content[{idx}].video_frames cumulative decoded RGB byte size overflows"
+        ))
+    })?;
+    if next > max_bytes {
+        return Err(EngError::BadRequest(format!(
+            "content[{idx}].video_frames cumulative decoded RGB size {next} bytes exceeds limit {max_bytes} bytes"
+        )));
+    }
+    *acc = next;
+    Ok(())
+}
+
 fn precheck_multimodal_parts(
     parts: &[MediaContentPart],
     capability: MediaCapability,
@@ -891,7 +911,7 @@ fn precheck_multimodal_parts(
                         "content[{idx}]: model endpoint does not accept image inputs"
                     )));
                 }
-                let _ = validate_data_uri_container(uri)?;
+                let _ = precheck_image_bytes(uri.mime, &uri.bytes, limits)?;
                 if !has_spec || !has_encoder {
                     return Err(EngError::BadRequest(format!(
                         "content[{idx}]: image input requires a loaded mmproj spec and encoder"
@@ -916,8 +936,15 @@ fn precheck_multimodal_parts(
                         limits.max_frames
                     )));
                 }
+                let mut video_rgb_bytes = 0u64;
                 for frame in frames {
-                    let _ = validate_data_uri_container(frame)?;
+                    let frame_rgb_bytes = precheck_image_bytes(frame.mime, &frame.bytes, limits)?;
+                    check_video_decoded_rgb_budget(
+                        idx,
+                        &mut video_rgb_bytes,
+                        frame_rgb_bytes,
+                        MAX_VIDEO_PREPROCESS_BYTES,
+                    )?;
                 }
                 if !has_spec || !has_encoder {
                     return Err(EngError::BadRequest(format!(
@@ -1825,5 +1852,223 @@ mod tests {
         )
         .expect_err("unmapped video_start must fail");
         assert!(missing_vocab.describe().contains("<unknown_vid>"));
+    }
+
+    #[test]
+    fn assemble_prompt_spans_prechecks_codecs_limits_video_budget_and_tokenize_errors() {
+        use crate::family::media_input::{DataUri, MediaMime};
+        use std::cell::Cell;
+
+        let header = build_gguf_header(
+            &valid_clip_kvs(),
+            &[
+                ("v.patch_embd.weight", &[14, 14, 3, 64], 0),
+                ("v.blk.0.attn_qkv.weight", &[64, 192], 0),
+                ("v.blk.1.attn_qkv.weight", &[64, 192], 0),
+                ("mm.0.weight", &[64, 32], 0),
+            ],
+        );
+        let spec = MmprojSpec::from_header(&header).expect("spec");
+
+        struct VideoCountingEncoder {
+            calls: Cell<usize>,
+            width: usize,
+        }
+        impl MmprojEncoder for VideoCountingEncoder {
+            fn encode(
+                &self,
+                _spec: &MmprojSpec,
+                _modality: MediaModality,
+                _payload: &[u8],
+            ) -> Result<EncodedMedia, EngError> {
+                self.calls.set(self.calls.get() + 1);
+                EncodedMedia::new(
+                    vec![0.25f32; self.width],
+                    1,
+                    self.width,
+                    (1, 1, 1),
+                    [0x55u8; 32],
+                )
+            }
+
+            fn encode_video_frames(
+                &self,
+                _spec: &MmprojSpec,
+                frames: &ImageFrameSequence,
+            ) -> Result<EncodedMedia, EngError> {
+                self.calls.set(self.calls.get() + 1);
+                let n = frames.frame_count();
+                EncodedMedia::new(
+                    vec![0.5f32; n * self.width],
+                    n,
+                    self.width,
+                    (n, 1, 1),
+                    [n as u8; 32],
+                )
+            }
+        }
+
+        let ppm_ok = b"P6\n1 1\n255\n\x01\x02\x03".to_vec();
+        let ppm_bad = b"P6\n2 1\n255\n\x01".to_vec();
+        let mut png_bytes = Vec::new();
+        png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_bytes.extend_from_slice(&13u32.to_be_bytes());
+        png_bytes.extend_from_slice(b"IHDR");
+        png_bytes.extend_from_slice(&1u32.to_be_bytes());
+        png_bytes.extend_from_slice(&1u32.to_be_bytes());
+
+        let ok_uri = DataUri {
+            mime: MediaMime::Ppm,
+            bytes: ppm_ok,
+            digest: [0x11u8; 32],
+        };
+        let bad_ppm_uri = DataUri {
+            mime: MediaMime::Ppm,
+            bytes: ppm_bad,
+            digest: [0x22u8; 32],
+        };
+        let png_uri = DataUri {
+            mime: MediaMime::Png,
+            bytes: png_bytes,
+            digest: [0x33u8; 32],
+        };
+        let enc = VideoCountingEncoder {
+            calls: Cell::new(0),
+            width: spec.geometry.projection_dim,
+        };
+        let boundaries = MediaBoundaryTokens {
+            image_start: vec![10],
+            image_end: vec![11],
+            video_start: vec![20],
+            video_end: vec![21],
+        };
+
+        // Multi-video assembly produces video_count == 2 with boundary tokens around both spans.
+        let multi_video = vec![
+            MediaContentPart::Text("a".to_owned()),
+            MediaContentPart::VideoFrames(vec![ok_uri.clone()]),
+            MediaContentPart::VideoFrames(vec![ok_uri.clone(), ok_uri.clone()]),
+        ];
+        let assembled = assemble_prompt_spans(
+            &multi_video,
+            MediaCapability::IMAGE_AND_VIDEO,
+            &MediaLimits::DEFAULT,
+            Some(&spec),
+            Some(&enc),
+            &boundaries,
+            |_| Ok(vec![1]),
+        )
+        .expect("multi-video assembly");
+        assert_eq!(assembled.video_count, 2);
+        assert_eq!(assembled.image_count, 0);
+        assert!(assembled.has_media());
+        assert_eq!(assembled.mmproj_header_sha256, Some(spec.header_sha256));
+        assert_eq!(enc.calls.get(), 2);
+
+        // Precheck rejects PNG image, PNG frame, oversized payload, bad PPM frame, and max_frames
+        // before calling tokenize or encoder.
+        enc.calls.set(0);
+        let tok_calls = Cell::new(0usize);
+        let tight_bytes = MediaLimits {
+            max_encoded_bytes: 4,
+            ..MediaLimits::DEFAULT
+        };
+        let one_frame = MediaLimits {
+            max_frames: 1,
+            ..MediaLimits::DEFAULT
+        };
+        let fail_cases = [
+            (
+                vec![
+                    MediaContentPart::Text("x".to_owned()),
+                    MediaContentPart::Image(png_uri.clone()),
+                ],
+                MediaLimits::DEFAULT,
+                "png decoding is not compiled",
+            ),
+            (
+                vec![
+                    MediaContentPart::Text("x".to_owned()),
+                    MediaContentPart::VideoFrames(vec![png_uri]),
+                ],
+                MediaLimits::DEFAULT,
+                "png decoding is not compiled",
+            ),
+            (
+                vec![
+                    MediaContentPart::Text("x".to_owned()),
+                    MediaContentPart::Image(ok_uri.clone()),
+                ],
+                tight_bytes,
+                "exceeds limit 4 bytes",
+            ),
+            (
+                vec![
+                    MediaContentPart::Text("x".to_owned()),
+                    MediaContentPart::VideoFrames(vec![bad_ppm_uri]),
+                ],
+                MediaLimits::DEFAULT,
+                "does not match expected 6",
+            ),
+            (
+                vec![
+                    MediaContentPart::Text("x".to_owned()),
+                    MediaContentPart::VideoFrames(vec![ok_uri.clone(), ok_uri.clone()]),
+                ],
+                one_frame,
+                "exceeds limit 1",
+            ),
+        ];
+        for (parts, limits, expected) in fail_cases {
+            let err = assemble_prompt_spans(
+                &parts,
+                MediaCapability::IMAGE_AND_VIDEO,
+                &limits,
+                Some(&spec),
+                Some(&enc),
+                &boundaries,
+                |_| {
+                    tok_calls.set(tok_calls.get() + 1);
+                    Ok(vec![1])
+                },
+            )
+            .expect_err("upfront precheck must fail");
+            assert!(
+                err.describe().contains(expected),
+                "expected {expected:?}, got {:?}",
+                err.describe()
+            );
+        }
+        assert_eq!(tok_calls.get(), 0);
+        assert_eq!(enc.calls.get(), 0);
+
+        // tokenize error propagates before subsequent encoder calls run.
+        let tok_err = assemble_prompt_spans(
+            &[
+                MediaContentPart::Text("fail".to_owned()),
+                MediaContentPart::Image(ok_uri),
+            ],
+            MediaCapability::IMAGE_ONLY,
+            &MediaLimits::DEFAULT,
+            Some(&spec),
+            Some(&enc),
+            &boundaries,
+            |_| Err(EngError::BadRequest("tokenizer boom".to_owned())),
+        )
+        .expect_err("tokenize error must propagate");
+        assert!(tok_err.describe().contains("tokenizer boom"));
+        assert_eq!(enc.calls.get(), 0);
+
+        // Cumulative decoded RGB byte budget boundary and overflow checks.
+        let mut acc = 0u64;
+        check_video_decoded_rgb_budget(0, &mut acc, 100, 100).expect("exact cap ok");
+        assert_eq!(acc, 100);
+        let over =
+            check_video_decoded_rgb_budget(0, &mut acc, 1, 100).expect_err("cap + 1 must fail");
+        assert!(over.describe().contains("exceeds limit 100 bytes"));
+        let mut max_acc = u64::MAX - 2;
+        let ovf = check_video_decoded_rgb_budget(1, &mut max_acc, 10, u64::MAX)
+            .expect_err("overflow must fail");
+        assert!(ovf.describe().contains("overflows"));
     }
 }
