@@ -464,20 +464,7 @@ pub(crate) fn prompt_span_cache_key_digest(spans: &[PromptSpan<'_>]) -> Result<[
                 row_width,
                 content_digest,
             } => {
-                let expected = n_rows.checked_mul(row_width).ok_or_else(|| {
-                    EngError::BadRequest("mmproj: prompt span embed size overflow".into())
-                })?;
-                if n_rows == 0 || row_width == 0 || rows.len() != expected {
-                    return Err(EngError::BadRequest(format!(
-                        "mmproj: prompt span embed length {} does not match {n_rows}x{row_width}",
-                        rows.len()
-                    )));
-                }
-                if content_digest == [0u8; 32] {
-                    return Err(EngError::BadRequest(
-                        "mmproj: prompt span embed requires a non-zero content digest".to_owned(),
-                    ));
-                }
+                validate_embed_header(rows, n_rows, row_width, content_digest)?;
                 hasher.update(&[1u8]);
                 hasher.update(&(n_rows as u64).to_le_bytes());
                 hasher.update(&(row_width as u64).to_le_bytes());
@@ -526,7 +513,7 @@ pub(crate) fn prompt_span_cache_key_with_mmproj(
     Ok(hasher.finalize())
 }
 
-fn validate_embed_span(
+fn validate_embed_header(
     rows: &[f32],
     n_rows: usize,
     row_width: usize,
@@ -546,6 +533,16 @@ fn validate_embed_span(
             "mmproj: prompt span embed requires a non-zero content digest".to_owned(),
         ));
     }
+    Ok(())
+}
+
+fn validate_embed_span(
+    rows: &[f32],
+    n_rows: usize,
+    row_width: usize,
+    content_digest: [u8; 32],
+) -> Result<(), EngError> {
+    validate_embed_header(rows, n_rows, row_width, content_digest)?;
     if let Some((idx, &val)) = rows.iter().enumerate().find(|(_, v)| !v.is_finite()) {
         return Err(EngError::BadRequest(format!(
             "mmproj: prompt span embed contains non-finite value {val} at element {idx}"
@@ -556,8 +553,9 @@ fn validate_embed_span(
 
 /// Verifies all spans, digests, finite elements, and stepper support first.
 ///
-/// Rejected inputs leave `stepper` unchanged. With `allow_token_only_prefix_reuse == false`,
-/// callers disable token-ID-only prefix reuse and key reuse on `prefix_cache_key`.
+/// Pre-verification failures leave `stepper` unchanged. Runtime backend failures during the feed
+/// loop can leave earlier spans fed. With `allow_token_only_prefix_reuse == false`, callers
+/// disable token-ID-only prefix reuse and key reuse on `prefix_cache_key`.
 pub(crate) fn feed_prompt_spans(
     stepper: &mut impl TokenStepper,
     spans: &[PromptSpan<'_>],

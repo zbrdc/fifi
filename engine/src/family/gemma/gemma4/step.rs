@@ -1394,6 +1394,10 @@ impl crate::family::step::device_step::RowsStep for GemmaStep {
         GemmaStep::run(self, rows, pos0)
     }
 
+    fn supports_embed_rows(&self) -> bool {
+        self.ple.is_none()
+    }
+
     fn run_tokens(&mut self, tokens: &[u32], rows: &[f32], pos0: usize) -> Result<(), EngError> {
         GemmaStep::run_tokens(self, tokens, rows, pos0)
     }

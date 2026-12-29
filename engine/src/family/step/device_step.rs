@@ -73,6 +73,10 @@ pub(crate) trait RowsStep {
     /// every layer without the output head. The step refuses a span past `state().rows()`: a
     /// decoded row reaches it without the walk's check.
     fn run(&mut self, rows: &[f32], pos0: usize) -> Result<(), EngError>;
+    /// Reports whether [`Self::run`] accepts precomputed embedding rows directly.
+    fn supports_embed_rows(&self) -> bool {
+        true
+    }
     /// Runs 1..=`chunk_rows` token ids alongside their embedding rows starting at `pos0`.
     /// Steps with token-conditioned per-layer inputs override this to capture `tokens`.
     fn run_tokens(&mut self, _tokens: &[u32], rows: &[f32], pos0: usize) -> Result<(), EngError> {
@@ -238,7 +242,7 @@ impl<S: RowsStep, E: Embedding> DeviceStep for RowsDeviceStep<S, E> {
     }
 
     fn supports_embed_rows(&self) -> bool {
-        true
+        self.step.supports_embed_rows()
     }
 
     fn feed_embed_rows(
@@ -247,6 +251,12 @@ impl<S: RowsStep, E: Embedding> DeviceStep for RowsDeviceStep<S, E> {
         row_width: usize,
         pos: usize,
     ) -> Result<(), EngError> {
+        if !self.step.supports_embed_rows() {
+            return Err(EngError::BadRequest(format!(
+                "{}: precomputed embedding row feeds are not supported",
+                self.step.family()
+            )));
+        }
         let hidden = self.step.hidden();
         if row_width != hidden {
             return Err(EngError::BadRequest(format!(
@@ -263,6 +273,12 @@ impl<S: RowsStep, E: Embedding> DeviceStep for RowsDeviceStep<S, E> {
         }
         if rows.is_empty() {
             return Ok(());
+        }
+        if let Some((idx, &val)) = rows.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(EngError::BadRequest(format!(
+                "{}: embed_rows contains non-finite value {val} at element {idx}",
+                self.step.family()
+            )));
         }
         let total = rows.len() / row_width;
         let end = pos.checked_add(total).ok_or_else(|| {
@@ -298,6 +314,7 @@ impl<S: RowsStep, E: Embedding> DeviceStep for RowsDeviceStep<S, E> {
             self.step.check_status()?;
             cur_pos += n;
         }
+        self.step.stream().synchronize()?;
         Ok(())
     }
 
