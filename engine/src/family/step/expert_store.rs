@@ -2620,8 +2620,13 @@ pub(crate) fn load_planned_native_dense_or_compacted_store(
             initial_slots: Some(slots),
         },
     )?;
+    let free_after_store = ctx
+        .memory_info()
+        .ok()
+        .and_then(|i| u64::try_from(i.free).ok())
+        .unwrap_or(0);
     eprintln!(
-        "{}: direct-compacted expert store opened ({first_slots}/{} slots/layer across {layer_count} layers, raw_stage_pool=true, routed_total={routed_total_bytes} B, vram_budget={vram_budget} B)",
+        "{}: direct-compacted expert store opened ({first_slots}/{} slots/layer across {layer_count} layers, raw_stage_pool=true, routed_total={routed_total_bytes} B, vram_budget={vram_budget} B, free_after_store={free_after_store} B)",
         spec.label, spec.dims.experts
     );
     Ok((loaded, Some(store)))

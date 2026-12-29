@@ -472,7 +472,7 @@ mod launch {
                 let scratch_bytes =
                     init_spec.plan_scratch_bytes(&ctx, piece_rows, max_ceiling, q8_kv)?;
                 let workspace_floor =
-                    scratch_bytes.saturating_add(crate::family::mem::DEVICE.spare_min);
+                    scratch_bytes.saturating_add(crate::family::mem::DEVICE.admission_margin);
                 let step_floor_reserve_bytes = direct_compacted_step_reserve_bytes(
                     keep_free,
                     indexer_fixed,
