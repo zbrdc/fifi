@@ -8974,7 +8974,7 @@ pub(super) mod tests {
                 half_dtypes: [HyperDtype::Q80AndF16, HyperDtype::Q80AndF16],
             },
             sparse: SparseIndexerSpec {
-                dims: attend::IndexerDims::new(1, 32, 1, 1, 0, 10_000.0, 1e-6).expect("idx"),
+                dims: attend::IndexerDims::new(1, 32, 1, 1, 16, 10_000.0, 1e-6).expect("idx"),
                 format: QsaIndexFormat::Int8G32,
             },
             ngram: None,
