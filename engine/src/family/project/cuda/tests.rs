@@ -5141,15 +5141,16 @@ fn raw_bf16_opt_in_plans_and_uploads_while_unmarked_bf16_matrix_stays_rejected()
     let names = ["blk.0.hc_attn_fn.weight"];
     let empty_dense: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let empty_slices = std::collections::HashMap::new();
-    let err = super::plan_load_tensors(
+    let Err(err) = super::plan_load_tensors(
         &weights_unmarked,
         &names,
         WeightLayout::Native,
         &[],
         &empty_dense,
         &empty_slices,
-    )
-    .expect_err("unmarked 2D BF16 matrix must stay rejected");
+    ) else {
+        panic!("unmarked 2D BF16 matrix must stay rejected");
+    };
     assert!(
         format!("{err:?}").contains("is a BF16 matrix"),
         "unexpected error: {err:?}"
@@ -5177,7 +5178,7 @@ fn raw_bf16_opt_in_plans_and_uploads_while_unmarked_bf16_matrix_stays_rejected()
         "worker load must keep rejecting unencoded BF16 matrices"
     );
 
-    if !crate::kernels::cuda::testkit::device_present(
+    if !crate::kernels::cuda::device_present(
         "raw_bf16_opt_in_plans_and_uploads_while_unmarked_bf16_matrix_stays_rejected",
     ) {
         return;
@@ -5204,6 +5205,13 @@ fn raw_bf16_opt_in_plans_and_uploads_while_unmarked_bf16_matrix_stays_rejected()
                 .expect("download raw bf16");
             assert_eq!(got, bf16_bytes);
         }
-        other => panic!("expected CudaWeight::Raw BF16, got {other:?}"),
+        other => panic!(
+            "expected CudaWeight::Raw BF16, got {}",
+            if other.is_some() {
+                "another weight variant"
+            } else {
+                "None"
+            }
+        ),
     }
 }
