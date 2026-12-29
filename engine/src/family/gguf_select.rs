@@ -92,6 +92,51 @@ pub(crate) fn directory_of(model: &Path) -> PathBuf {
     model.to_path_buf()
 }
 
+/// Lists every `.gguf` candidate (or split set) inside directory `dir`, ranked largest first.
+fn dir_candidates(dir: &Path) -> Result<Vec<GgufFile>, EngError> {
+    let read = |error: std::io::Error, what: &Path| {
+        EngError::Checkpoint(format!("model path {}: {error}", what.display()))
+    };
+    let mut files = Vec::new();
+    // Shards of one set, keyed by (stem, count): the lowest shard number seen and the bytes.
+    let mut sets: BTreeMap<(String, u32), (u32, GgufFile)> = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).map_err(|error| read(error, dir))? {
+        let path = entry.map_err(|error| read(error, dir))?.path();
+        if is_gguf(&path) && path.is_file() {
+            let bytes = std::fs::metadata(&path)
+                .map_err(|error| read(error, &path))?
+                .len();
+            match shard_name_of(&path) {
+                Some(name) => {
+                    let slot = sets.entry((name.stem, name.count)).or_insert_with(|| {
+                        (
+                            name.number,
+                            GgufFile {
+                                path: path.clone(),
+                                bytes: 0,
+                            },
+                        )
+                    });
+                    if name.number < slot.0 {
+                        *slot = (
+                            name.number,
+                            GgufFile {
+                                path,
+                                bytes: slot.1.bytes,
+                            },
+                        );
+                    }
+                    slot.1.bytes += bytes;
+                }
+                None => files.push(GgufFile { path, bytes }),
+            }
+        }
+    }
+    files.extend(sets.into_values().map(|(_, file)| file));
+    files.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    Ok(files)
+}
+
 /// The directory that holds the model's side files (configuration, tokenizer) and the weights
 /// candidates ranked from the highest precision down. A path to one `.gguf` file gives that file
 /// alone and its parent directory; a directory gives every `.gguf` file in it.
@@ -131,49 +176,13 @@ pub(crate) fn candidates(model: &Path) -> Result<(PathBuf, Vec<GgufFile>), EngEr
             }],
         ));
     }
-    let mut files = Vec::new();
-    // Shards of one set, keyed by (stem, count): the lowest shard number seen and the bytes.
-    let mut sets: BTreeMap<(String, u32), (u32, GgufFile)> = BTreeMap::new();
-    for entry in std::fs::read_dir(model).map_err(|error| read(error, model))? {
-        let path = entry.map_err(|error| read(error, model))?.path();
-        if is_gguf(&path) && path.is_file() {
-            let bytes = std::fs::metadata(&path)
-                .map_err(|error| read(error, &path))?
-                .len();
-            match shard_name_of(&path) {
-                Some(name) => {
-                    let slot = sets.entry((name.stem, name.count)).or_insert_with(|| {
-                        (
-                            name.number,
-                            GgufFile {
-                                path: path.clone(),
-                                bytes: 0,
-                            },
-                        )
-                    });
-                    if name.number < slot.0 {
-                        *slot = (
-                            name.number,
-                            GgufFile {
-                                path,
-                                bytes: slot.1.bytes,
-                            },
-                        );
-                    }
-                    slot.1.bytes += bytes;
-                }
-                None => files.push(GgufFile { path, bytes }),
-            }
-        }
-    }
-    files.extend(sets.into_values().map(|(_, file)| file));
+    let files = dir_candidates(model)?;
     if files.is_empty() {
         return Err(EngError::Checkpoint(format!(
             "no .gguf weights file in {}",
             model.display()
         )));
     }
-    files.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
     Ok((model.to_path_buf(), files))
 }
 
@@ -253,6 +262,76 @@ pub(crate) fn select_by_architecture(
         "{} has no {architecture} GGUF weights",
         model.display()
     )))
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+/// Finds the largest local sibling GGUF sidecar matching any architecture in `architectures`.
+///
+/// For a file path, the search excludes that primary file so it never returns itself.
+/// An empty `architectures` slice or a directory without GGUF files returns `Ok(None)`.
+/// The search skips candidates with unreadable, non-local, or oversized headers.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "wired to multimodal model load in follow-up slice (#174)"
+    )
+)]
+pub(crate) fn find_sidecar_by_architectures(
+    model: &Path,
+    architectures: &[&str],
+    max_header_bytes: u64,
+) -> Result<Option<PathBuf>, EngError> {
+    crate::storage_guard::require_local(model, "model path")?;
+    let dir = directory_of(model);
+    crate::storage_guard::require_local(&dir, "model directory")?;
+    if architectures.is_empty() {
+        return Ok(None);
+    }
+    let exclude = model.is_file().then(|| first_shard(model));
+    for file in dir_candidates(&dir)? {
+        if exclude
+            .as_deref()
+            .is_some_and(|primary| paths_equal(&file.path, primary))
+        {
+            continue;
+        }
+        let header = crate::storage_guard::require_local(&file.path, "sidecar weights")
+            .and_then(|()| crate::weights::shared_header(&file.path, max_header_bytes));
+        let Ok(header) = header else {
+            continue;
+        };
+        if header.header_len() > max_header_bytes {
+            continue;
+        }
+        if crate::family::gguf_model::read_architecture(&header, EngError::Checkpoint)
+            .is_ok_and(|arch| architectures.contains(&arch))
+        {
+            return Ok(Some(file.path));
+        }
+    }
+    Ok(None)
+}
+
+/// Finds the largest local `clip` multimodal projector sidecar beside `model`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "wired to multimodal model load in follow-up slice (#174)"
+    )
+)]
+pub(crate) fn find_mmproj_sidecar(
+    model: &Path,
+    max_header_bytes: u64,
+) -> Result<Option<PathBuf>, EngError> {
+    find_sidecar_by_architectures(model, &["clip"], max_header_bytes)
 }
 
 fn format_header_limit(max_header_bytes: u64) -> String {
@@ -571,5 +650,81 @@ mod tests {
             .describe();
         assert!(err.contains("exceeds 64 bytes"), "{err}");
         assert!(!err.contains("0 MiB"), "{err}");
+    }
+
+    fn write_tiny_arch(dir: &Path, name: &str, architecture: &str, min_bytes: usize) {
+        let mut bytes = crate::tokenizer::gguf::tests::tiny_gguf(architecture, "gpt2", "raon");
+        if bytes.len() < min_bytes {
+            bytes.resize(min_bytes, 0);
+        }
+        std::fs::write(dir.join(name), bytes).expect("write");
+    }
+
+    #[test]
+    fn find_mmproj_sidecar_returns_sibling_clip_for_model_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_tiny_arch(dir.path(), "model.gguf", "raon1", 1024);
+        write_tiny_arch(dir.path(), "mmproj-f16.gguf", "clip", 512);
+        let found = super::find_mmproj_sidecar(&dir.path().join("model.gguf"), 1 << 20)
+            .expect("sidecar lookup");
+        assert_eq!(found, Some(dir.path().join("mmproj-f16.gguf")));
+    }
+
+    #[test]
+    fn find_mmproj_sidecar_returns_sibling_clip_for_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_tiny_arch(dir.path(), "model.gguf", "raon1", 1024);
+        write_tiny_arch(dir.path(), "mmproj-f16.gguf", "clip", 512);
+        let found = super::find_mmproj_sidecar(dir.path(), 1 << 20).expect("sidecar lookup");
+        assert_eq!(found, Some(dir.path().join("mmproj-f16.gguf")));
+    }
+
+    #[test]
+    fn find_mmproj_sidecar_picks_largest_and_tie_breaks_by_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_tiny_arch(dir.path(), "model.gguf", "raon1", 2048);
+        write_tiny_arch(dir.path(), "mmproj-small.gguf", "clip", 512);
+        write_tiny_arch(dir.path(), "mmproj-z-big.gguf", "clip", 1024);
+        write_tiny_arch(dir.path(), "mmproj-a-big.gguf", "clip", 1024);
+        let found = super::find_mmproj_sidecar(dir.path(), 1 << 20).expect("sidecar lookup");
+        assert_eq!(found, Some(dir.path().join("mmproj-a-big.gguf")));
+    }
+
+    #[test]
+    fn find_mmproj_sidecar_returns_none_without_clip_or_in_empty_dir() {
+        let empty = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            super::find_mmproj_sidecar(empty.path(), 1 << 20).expect("empty dir"),
+            None
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_tiny_arch(dir.path(), "model.gguf", "raon1", 1024);
+        assert_eq!(
+            super::find_mmproj_sidecar(&dir.path().join("model.gguf"), 1 << 20).expect("no clip"),
+            None
+        );
+        assert_eq!(
+            super::find_sidecar_by_architectures(dir.path(), &[], 1 << 20).expect("empty archs"),
+            None
+        );
+    }
+
+    #[test]
+    fn find_mmproj_sidecar_skips_oversized_clip_header() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_tiny_arch(dir.path(), "model.gguf", "raon1", 1024);
+        write_tiny_arch(dir.path(), "mmproj-big-hdr.gguf", "clip", 1024);
+        let found = super::find_mmproj_sidecar(dir.path(), 64).expect("oversized header skipped");
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn find_mmproj_sidecar_excludes_primary_file_even_when_clip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_tiny_arch(dir.path(), "clip-only.gguf", "clip", 1024);
+        let found = super::find_mmproj_sidecar(&dir.path().join("clip-only.gguf"), 1 << 20)
+            .expect("self excluded");
+        assert_eq!(found, None);
     }
 }
