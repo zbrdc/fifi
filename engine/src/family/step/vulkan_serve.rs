@@ -353,7 +353,7 @@ mod tests {
             device_local_bytes: 16 * GIB,
             weights_bytes: 8 * GIB,
             kv_bytes: 2 * GIB,
-            workspace_bytes: 1 * GIB,
+            workspace_bytes: GIB,
             host_staging_bytes: 128 * 1024 * 1024,
         };
         check_vulkan_memory_admission("dense", &fits, &facts, 2048).expect("fits in 16 GiB");
@@ -374,7 +374,7 @@ mod tests {
             kind: VulkanMemoryKind::Unified,
             device_local_bytes: 12 * GIB,
             weights_bytes: 6 * GIB,
-            kv_bytes: 1 * GIB,
+            kv_bytes: GIB,
             workspace_bytes: 512 * 1024 * 1024,
             host_staging_bytes: 64 * 1024 * 1024,
         };
