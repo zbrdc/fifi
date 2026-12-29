@@ -1027,8 +1027,9 @@ fn batch_worker_preemption_and_step_mix_preserve_parity_on_cuda_loop_step() {
         .collect();
 
     // Chunked (prefill_chunk=8) CUDA baselines matching batch_worker's prefill slice size.
-    // TODO(#475): switch back to unchunked (31-row) parity once chunked LoopStep::prefill
-    // (7+8+8+8) matches unchunked prefill on this synthetic DeltaNet+Attn model (0.57-0.70 drift).
+    // Default routes split at MATVEC_ROWS=8 (m<=8: FIFI_CUDA_DECODE_DQ_ROLES FP32 mixer inputs
+    // plus FP16-scale block_q8_1; m>8: gemm_q with FP32-scale Q8_1). Exact chunk invariance is
+    // pinned by `cuda_loop_step_prefill_chunk_invariance_and_q8_dispatch_bounds`.
     let oracle_ctx = Rc::new(CudaContext::new().unwrap());
     let (oracle_model, oracle_routing, oracle_loaded, oracle_embeds) =
         build_synthetic_model(&oracle_ctx, CACHE_ROWS);
@@ -1211,4 +1212,472 @@ fn batch_worker_preemption_and_step_mix_preserve_parity_on_cuda_loop_step() {
         0,
         "all session cells must be released on shutdown"
     );
+}
+
+fn read_f32_buf(
+    buf: &crate::kernels::cuda::DeviceBuffer,
+    stream: &crate::kernels::cuda::DeviceStream,
+    floats: usize,
+) -> Vec<f32> {
+    let mut bytes = vec![0u8; floats * 4];
+    buf.read_at(stream, 0, &mut bytes).expect("read_at f32");
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b.iter())
+        .enumerate()
+        .map(|(i, (&x, &y))| {
+            assert!(x.is_finite(), "non-finite lhs at index {i}: {x}");
+            assert!(y.is_finite(), "non-finite rhs at index {i}: {y}");
+            (x - y).abs()
+        })
+        .fold(0.0_f32, f32::max)
+}
+
+fn max_abs_val(a: &[f32]) -> f32 {
+    a.iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            assert!(v.is_finite(), "non-finite value at index {i}: {v}");
+            v.abs()
+        })
+        .fold(0.0_f32, f32::max)
+}
+
+fn unit_rms_rows(rows: usize, k: usize, rng: &mut u64) -> Vec<f32> {
+    let mut out = vec![0.0_f32; rows * k];
+    for row in out.chunks_exact_mut(k) {
+        let mut ss = 0.0_f64;
+        for v in row.iter_mut() {
+            let s = lcg_f32(rng);
+            *v = s;
+            ss += f64::from(s) * f64::from(s);
+        }
+        let inv_rms = (1.0 / (ss / k as f64).sqrt()) as f32;
+        for v in row.iter_mut() {
+            *v *= inv_rms;
+        }
+    }
+    out
+}
+
+fn run_prefill_schedule(
+    step: &mut LoopStep<'_>,
+    embeds: &[f32],
+    prompt: &[u32],
+    schedule: &[usize],
+    exact_rows: bool,
+    exact_chunks: bool,
+) -> (Vec<f32>, usize) {
+    step.reset().expect("reset");
+    step.set_exact_routes(exact_rows, exact_chunks);
+    let mut pos = 0usize;
+    for &len in schedule {
+        let rows = gather_rows(embeds, &prompt[pos..pos + len]);
+        step.prefill(&rows, pos).expect("prefill chunk");
+        pos += len;
+    }
+    assert_eq!(pos, prompt.len() - 1);
+    let last_row = gather_rows(embeds, &prompt[pos..pos + 1]);
+    step.decode(&last_row, pos).expect("decode last token");
+    let logits = read_f32_buf(step.logits_row(), step.stream(), VOCAB);
+    assert!(
+        logits.iter().all(|v| v.is_finite()),
+        "non-finite logits in schedule {schedule:?}"
+    );
+    let argmax = logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .expect("non-empty logits")
+        .0;
+    (logits, argmax)
+}
+
+fn verify_one_q8_projection(
+    ctx: &CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    fixup: &crate::kernels::cuda::DeviceBuffer,
+    wname: &str,
+    w: &crate::kernels::cuda::NativeWeight,
+    (col_off, ld): (usize, usize),
+    rng: &mut u64,
+) {
+    use crate::kernels::cuda::prefill::gemm_q::{
+        GemmQDenseNativeCall, GemmQQuantizeCall, gemm_q_act_bytes,
+    };
+    use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
+
+    let (k, rows, m) = (w.k(), w.n_rows(), 9usize);
+    let x_host = unit_rms_rows(m, k, rng);
+    let x_f32 = ctx.upload(&le_f32(&x_host)).expect("upload x");
+
+    let y_one = ctx.allocate(rows * 4).expect("alloc y_one");
+    let q8_one_bytes = q8_1_bytes(k, 1).expect("q8_1 one");
+    let x_q8_one = ctx.allocate(q8_one_bytes).expect("alloc q8_1 one");
+    let mut exact_out = vec![0.0_f32; m * rows];
+    let mut mv1_out = vec![0.0_f32; m * rows];
+    for t in 0..m {
+        let xt = x_f32.range(t * k * 4, k * 4).expect("xt");
+        let yr = y_one.range(0, rows * 4).expect("yr");
+        ctx.matvec_dq_native(stream, w, xt, yr)
+            .expect("matvec_dq_native");
+        exact_out[t * rows..(t + 1) * rows].copy_from_slice(&read_f32_buf(&y_one, stream, rows));
+
+        let q8r = x_q8_one.range(0, q8_one_bytes).expect("q8r");
+        ctx.quantize_q8_1(
+            stream,
+            QuantizeCall {
+                x: xt,
+                y: q8r,
+                k,
+                ncols: 1,
+            },
+        )
+        .expect("quantize_q8_1 ncols=1");
+        ctx.matvec_native_invariant(stream, w, q8r, yr, 1)
+            .expect("matvec_native_invariant ncols=1");
+        mv1_out[t * rows..(t + 1) * rows].copy_from_slice(&read_f32_buf(&y_one, stream, rows));
+    }
+
+    let q8_8_bytes = q8_1_bytes(k, 8).expect("q8_1 8");
+    let x_q8_8 = ctx.allocate(q8_8_bytes).expect("alloc q8_1 8");
+    let y_mv8 = ctx.allocate(8 * rows * 4).expect("alloc y_mv8");
+    ctx.quantize_q8_1(
+        stream,
+        QuantizeCall {
+            x: x_f32.range(0, 8 * k * 4).expect("x8"),
+            y: x_q8_8.range(0, q8_8_bytes).expect("q8_8"),
+            k,
+            ncols: 8,
+        },
+    )
+    .expect("quantize_q8_1 ncols=8");
+    ctx.matvec_native_invariant(
+        stream,
+        w,
+        x_q8_8.range(0, q8_8_bytes).expect("q8_8"),
+        y_mv8.range(0, 8 * rows * 4).expect("y_mv8"),
+        8,
+    )
+    .expect("matvec_native_invariant ncols=8");
+    let mv8_out = read_f32_buf(&y_mv8, stream, 8 * rows);
+
+    let gq_q8_bytes = gemm_q_act_bytes(k, m).expect("gemm_q act");
+    let gq_q8 = ctx.allocate(gq_q8_bytes).expect("alloc gq_q8");
+    let y_gq = ctx.allocate(m * ld * 4).expect("alloc y_gq");
+    ctx.gemm_q_quantize(
+        stream,
+        GemmQQuantizeCall {
+            k,
+            row_stride: k,
+            m,
+            x: x_f32.range(0, m * k * 4).expect("xm"),
+            y: gq_q8.range(0, gq_q8_bytes).expect("gq_q8"),
+        },
+    )
+    .expect("gemm_q_quantize");
+    ctx.gemm_q_dense_native(
+        stream,
+        GemmQDenseNativeCall {
+            weight: w,
+            w_seg: None,
+            m,
+            q8_1: gq_q8.range(0, gq_q8_bytes).expect("gq_q8"),
+            dst: y_gq.range(0, m * ld * 4).expect("y_gq"),
+            ld,
+            col_off,
+            fixup: fixup.range(0, fixup.bytes()).expect("fixup"),
+        },
+    )
+    .expect("gemm_q_dense_native");
+    let gq_full = read_f32_buf(&y_gq, stream, m * ld);
+    let mut gq9_out = vec![0.0_f32; m * rows];
+    for t in 0..m {
+        gq9_out[t * rows..(t + 1) * rows]
+            .copy_from_slice(&gq_full[t * ld + col_off..t * ld + col_off + rows]);
+    }
+
+    let ex_max = max_abs_val(&exact_out);
+    assert!(ex_max > 0.0, "{wname}: exact_max must be positive");
+    let d_mv1_ex = max_abs_diff(&mv1_out, &exact_out);
+    let d_mv8_mv1 = max_abs_diff(&mv8_out, &mv1_out[..8 * rows]);
+    let d_gq9_ex = max_abs_diff(&gq9_out, &exact_out);
+    let d_gq9_mv1 = max_abs_diff(&gq9_out, &mv1_out);
+    eprintln!(
+        "  {wname:28} ({rows:4}x{k:3}, off={col_off:4}, ld={ld:4}): exact_max={ex_max:.4e} |mv1-ex|/max={:.4e} |mv8-mv1|={d_mv8_mv1:.4e} |gq9-ex|/max={:.4e} |gq9-mv1|/max={:.4e}",
+        d_mv1_ex / ex_max,
+        d_gq9_ex / ex_max,
+        d_gq9_mv1 / ex_max
+    );
+    assert_eq!(
+        d_mv8_mv1, 0.0,
+        "{wname}: matvec_q80 ncols=8 must match ncols=1"
+    );
+    assert!(
+        d_mv1_ex <= 0.015 * ex_max,
+        "{wname}: |mv1-ex|={d_mv1_ex:.4e} exceeds 1.5% of {ex_max:.4e}"
+    );
+    assert!(
+        d_gq9_ex <= 0.015 * ex_max,
+        "{wname}: |gq9-ex|={d_gq9_ex:.4e} exceeds 1.5% of {ex_max:.4e}"
+    );
+    assert!(
+        d_gq9_mv1 <= 0.005 * ex_max,
+        "{wname}: |gq9-mv1|={d_gq9_mv1:.4e} exceeds 0.5% of {ex_max:.4e}"
+    );
+}
+
+fn verify_swiglu_q8_vs_rows(
+    ctx: &CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    fixup: &crate::kernels::cuda::DeviceBuffer,
+    down_w: &crate::kernels::cuda::NativeWeight,
+    rng: &mut u64,
+) {
+    use crate::kernels::cuda::prefill::gemm_q::{
+        GemmQDenseNativeCall, GemmQQuantizeCall, gemm_q_act_bytes,
+    };
+    use crate::kernels::cuda::prefill::swiglu_rows::{SwigluRowsCall, SwigluRowsShape};
+    use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
+    use crate::kernels::cuda::resident::swiglu_q8::SwigluQ8Call;
+
+    let (m, n_ff, rows) = (9usize, FF, down_w.n_rows());
+    let ld_in = 2 * n_ff;
+    let gu_host = unit_rms_rows(m, ld_in, rng);
+    let mut act_ref = vec![0.0_f32; m * n_ff];
+    for t in 0..m {
+        for i in 0..n_ff {
+            let g = gu_host[t * ld_in + i];
+            let u = gu_host[t * ld_in + n_ff + i];
+            act_ref[t * n_ff + i] = (g / (1.0 + (-g).exp())) * u;
+        }
+    }
+    let gu_buf = ctx.upload(&le_f32(&gu_host)).expect("upload gu");
+    let act_ref_buf = ctx.upload(&le_f32(&act_ref)).expect("upload act_ref");
+    let y_one = ctx.allocate(rows * 4).expect("alloc y_one");
+    let q8_one_bytes = q8_1_bytes(n_ff, 1).expect("q8_1 one");
+    let q8_one = ctx.allocate(q8_one_bytes).expect("alloc q8_1 one");
+    let mut ex_down = vec![0.0_f32; m * rows];
+    let mut mv1_down = vec![0.0_f32; m * rows];
+    for t in 0..m {
+        let yr = y_one.range(0, rows * 4).expect("yr");
+        ctx.matvec_dq_native(
+            stream,
+            down_w,
+            act_ref_buf.range(t * n_ff * 4, n_ff * 4).expect("act_t"),
+            yr,
+        )
+        .expect("matvec_dq down");
+        ex_down[t * rows..(t + 1) * rows].copy_from_slice(&read_f32_buf(&y_one, stream, rows));
+
+        let q8r = q8_one.range(0, q8_one_bytes).expect("q8r");
+        ctx.swiglu_q8(
+            stream,
+            SwigluQ8Call {
+                gu: gu_buf.range(t * ld_in * 4, ld_in * 4).expect("gu_t"),
+                q8: q8r,
+                n_ff,
+                y_slot_stride: ld_in,
+                slots: 1,
+                glu_done: false,
+            },
+        )
+        .expect("swiglu_q8 slots=1");
+        ctx.matvec_native(stream, down_w, q8r, yr, 1)
+            .expect("matvec_native down");
+        mv1_down[t * rows..(t + 1) * rows].copy_from_slice(&read_f32_buf(&y_one, stream, rows));
+    }
+
+    let act_gpu = ctx.allocate(m * n_ff * 4).expect("alloc act_gpu");
+    ctx.swiglu_rows(
+        stream,
+        SwigluRowsCall {
+            shape: SwigluRowsShape {
+                rows: m,
+                n_ff,
+                up_off: n_ff,
+                ld_in,
+                ld_out: n_ff,
+            },
+            gu: gu_buf.range(0, m * ld_in * 4).expect("gu"),
+            act: act_gpu.range(0, m * n_ff * 4).expect("act_gpu"),
+        },
+    )
+    .expect("swiglu_rows");
+    let gq_q8_bytes = gemm_q_act_bytes(n_ff, m).expect("gq act bytes");
+    let gq_q8 = ctx.allocate(gq_q8_bytes).expect("alloc gq_q8");
+    let y_gq = ctx.allocate(m * rows * 4).expect("alloc y_gq");
+    ctx.gemm_q_quantize(
+        stream,
+        GemmQQuantizeCall {
+            k: n_ff,
+            row_stride: n_ff,
+            m,
+            x: act_gpu.range(0, m * n_ff * 4).expect("act_gpu"),
+            y: gq_q8.range(0, gq_q8_bytes).expect("gq_q8"),
+        },
+    )
+    .expect("gemm_q_quantize down");
+    ctx.gemm_q_dense_native(
+        stream,
+        GemmQDenseNativeCall {
+            weight: down_w,
+            w_seg: None,
+            m,
+            q8_1: gq_q8.range(0, gq_q8_bytes).expect("gq_q8"),
+            dst: y_gq.range(0, m * rows * 4).expect("y_gq"),
+            ld: rows,
+            col_off: 0,
+            fixup: fixup.range(0, fixup.bytes()).expect("fixup"),
+        },
+    )
+    .expect("gemm_q_dense_native down");
+    let gq9_down = read_f32_buf(&y_gq, stream, m * rows);
+
+    let ex_max = max_abs_val(&ex_down);
+    assert!(ex_max > 0.0, "swiglu+down: ex_down_max must be positive");
+    let d_mv1_ex = max_abs_diff(&mv1_down, &ex_down);
+    let d_gq9_ex = max_abs_diff(&gq9_down, &ex_down);
+    let d_gq9_mv1 = max_abs_diff(&gq9_down, &mv1_down);
+    eprintln!(
+        "  swiglu+down ({rows}x{n_ff}): ex_down_max={ex_max:.4e} |mv1_down-ex_down|/max={:.4e} |gq9_down-ex_down|/max={:.4e} |gq9_down-mv1_down|/max={:.4e}",
+        d_mv1_ex / ex_max,
+        d_gq9_ex / ex_max,
+        d_gq9_mv1 / ex_max
+    );
+    assert!(
+        d_mv1_ex <= 0.015 * ex_max,
+        "swiglu+down: |mv1_down-ex_down|={d_mv1_ex:.4e} exceeds 1.5% of {ex_max:.4e}"
+    );
+    assert!(
+        d_gq9_ex <= 0.015 * ex_max,
+        "swiglu+down: |gq9_down-ex_down|={d_gq9_ex:.4e} exceeds 1.5% of {ex_max:.4e}"
+    );
+    assert!(
+        d_gq9_mv1 <= 0.01 * ex_max,
+        "swiglu+down: |gq9_down-mv1_down|={d_gq9_mv1:.4e} exceeds 1% of {ex_max:.4e}"
+    );
+}
+
+fn verify_q8_single_projection_and_swiglu_parity(ctx: &CudaContext, loaded: &CudaWeights) {
+    let stream = ctx.stream().expect("stream");
+    let fixup = ctx
+        .allocate(ctx.gemm_q_fixup_bytes().expect("fixup bytes"))
+        .expect("alloc fixup");
+    let cases: &[(&str, usize, usize)] = &[
+        ("blk.0.ffn_gate.weight", 0, 1024),
+        ("blk.0.ffn_up.weight", 512, 1024),
+        ("blk.0.ffn_down.weight", 0, 256),
+        ("blk.0.attn_qkv_gate.weight", 0, 1544),
+        ("blk.0.ssm_beta_alpha.weight", 1536, 1544),
+    ];
+    let mut rng = 0xfeed_face_1234_5678_u64;
+    for &(wname, col_off, ld) in cases {
+        let w = match loaded.get(wname).expect("weight exists") {
+            CudaWeight::Native { weight, .. } => weight,
+            _ => panic!("{wname} is not Native"),
+        };
+        verify_one_q8_projection(ctx, &stream, &fixup, wname, w, (col_off, ld), &mut rng);
+    }
+    let down_w = match loaded.get("blk.0.ffn_down.weight").expect("down weight") {
+        CudaWeight::Native { weight, .. } => weight,
+        _ => panic!("blk.0.ffn_down.weight is not Native"),
+    };
+    verify_swiglu_q8_vs_rows(ctx, &stream, &fixup, down_w, &mut rng);
+}
+
+#[test]
+fn cuda_loop_step_prefill_chunk_invariance_and_q8_dispatch_bounds() {
+    if !device_present("cuda_loop_step_prefill_chunk_invariance_and_q8_dispatch_bounds") {
+        return;
+    }
+
+    let ctx = Rc::new(CudaContext::new().expect("cuda context"));
+    let (model, routing, loaded, embeds) = build_synthetic_model(&ctx, 128);
+    let is_ampere = ctx.is_ampere().unwrap_or(false);
+    if is_ampere {
+        verify_q8_single_projection_and_swiglu_parity(&ctx, &loaded);
+    } else {
+        eprintln!(
+            "cuda_loop_step_prefill_chunk_invariance_and_q8_dispatch_bounds: skipped gemm_q micro-checks (requires Ampere+)"
+        );
+    }
+
+    // Pins default CUDA switches (FIFI_CUDA_EXACT_TRANSCENDENTALS=1, FIFI_CUDA_Q8_1_ROUNDED=1,
+    // default FIFI_CUDA_DECODE_DQ_ROLES) across MATVEC_ROWS=8.
+    let mut step = LoopStep::open_model_with_dormant(
+        Rc::clone(&ctx),
+        &loaded,
+        &model,
+        routing,
+        128,
+        true,
+        None,
+    )
+    .expect("open step");
+    let prompt: Vec<u32> = (0..32u32)
+        .map(|i| (i * 7 + 3) % (VOCAB as u32 - 1))
+        .collect();
+    let seq1 = [1usize; 31];
+    let c4 = [4usize, 4, 4, 4, 4, 4, 4, 3];
+    let c7888 = [7usize, 8, 8, 8];
+    let c9913 = [9usize, 9, 13];
+    let c1516 = [15usize, 16];
+    let c1615 = [16usize, 15];
+    let c1714 = [17usize, 14];
+    let u31 = [31usize];
+
+    let (gt, gt_arg) = run_prefill_schedule(&mut step, &embeds, &prompt, &seq1, true, true);
+    for (name, sched) in [
+        ("chunks_7_8_8_8", &c7888[..]),
+        ("chunks_15_16", &c1516[..]),
+        ("unchunked_31", &u31[..]),
+    ] {
+        let (got, arg) = run_prefill_schedule(&mut step, &embeds, &prompt, sched, true, true);
+        let diff = max_abs_diff(&got, &gt);
+        assert_eq!(arg, gt_arg, "exact {name}: argmax diverged");
+        assert!(diff <= 5e-4, "exact {name}: diff={diff:.6e} > 5e-4");
+    }
+
+    let (def_seq, def_seq_arg) =
+        run_prefill_schedule(&mut step, &embeds, &prompt, &seq1, false, false);
+    assert_eq!(def_seq_arg, gt_arg, "default seq_1x31: argmax diverged");
+    for (name, sched) in [("chunks_4", &c4[..]), ("chunks_7_8_8_8", &c7888[..])] {
+        let (got, arg) = run_prefill_schedule(&mut step, &embeds, &prompt, sched, false, false);
+        assert_eq!(arg, gt_arg, "default {name}: argmax diverged");
+        assert_eq!(
+            max_abs_diff(&got, &def_seq),
+            0.0,
+            "default {name}: m<=8 schedule must match seq_1x31 bit-for-bit"
+        );
+    }
+
+    if is_ampere {
+        let (def_u31, def_u31_arg) =
+            run_prefill_schedule(&mut step, &embeds, &prompt, &u31, false, false);
+        assert_eq!(def_u31_arg, gt_arg, "default unchunked_31: argmax diverged");
+        for (name, sched) in [
+            ("chunks_9_9_13", &c9913[..]),
+            ("chunks_15_16", &c1516[..]),
+            ("chunks_16_15", &c1615[..]),
+            ("chunks_17_14", &c1714[..]),
+        ] {
+            let (got, arg) = run_prefill_schedule(&mut step, &embeds, &prompt, sched, false, false);
+            assert_eq!(arg, gt_arg, "default {name}: argmax diverged");
+            assert_eq!(
+                max_abs_diff(&got, &def_u31),
+                0.0,
+                "default {name}: m>=9 schedule must match unchunked_31 bit-for-bit"
+            );
+        }
+    }
 }
