@@ -4478,6 +4478,74 @@ paths:
           description: Primary operator API key required.
         "404":
           $ref: "#/components/responses/NotFound"
+  /v1/engines/{id}/moe-heat:
+    get:
+      operationId: getEngineMoeHeat
+      summary: Read cumulative per-(layer, expert) MoE routing-heat counts for one engine (server extension)
+      description: >-
+        Operator-only extension (primary API key required; tenant keys receive 403).
+        Mounted outside `proxy_to_worker` and decoupled from `FIFI_CASSETTES`.
+        Returns 503 when routing-heat telemetry is inactive on the engine.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cumulative per-(layer, expert) decode and prefill routing counts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - engine
+                  - model
+                  - layers
+                  - experts_per_layer
+                  - layer_map
+                  - decode_counts
+                  - prefill_counts
+                additionalProperties: false
+                properties:
+                  engine:
+                    type: string
+                  model:
+                    type: string
+                  layers:
+                    type: integer
+                    minimum: 0
+                  experts_per_layer:
+                    type: integer
+                    minimum: 0
+                  layer_map:
+                    type: array
+                    items:
+                      type: integer
+                      minimum: 0
+                  decode_counts:
+                    type: array
+                    items:
+                      type: integer
+                      minimum: 0
+                  prefill_counts:
+                    type: array
+                    items:
+                      type: integer
+                      minimum: 0
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Primary operator API key required.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          description: Engine failed natively before reading routing heat.
+        "503":
+          description: Routing-heat telemetry is inactive, engine failed to load or stopped, or queue is overloaded.
   /v1/cassettes:
     get:
       operationId: listAllCassettes
