@@ -4,7 +4,6 @@
 //! Shared Metal admission, prefill-chunk, GGUF selection, and runner-warming helpers remain in
 //! `crate::family::step::metal_serve`.
 
-#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use std::path::Path;
 
 use crate::EngError;
@@ -148,6 +147,43 @@ pub(crate) fn q36_metal_selection(
     )
 }
 
+/// Builds effective Qwen3.6 settings for native Metal without MLX-only `max_seqs` checks.
+pub(crate) fn metal_effective_settings(
+    gguf_path: &Path,
+    tokenizer_dir: &Path,
+    options: Option<&super::settings::Q36Options>,
+    context_limit: u32,
+    prefix_reuse: bool,
+    spec: crate::family::FamilySpec,
+) -> Result<super::settings::Q36Settings, EngError> {
+    use super::settings::{Backend, Q36Env, Q36Options, Q36Settings};
+    let mut opts = options.cloned().unwrap_or_else(Q36Options::default);
+    let (max_seqs_set, max_seqs) = (opts.max_seqs.is_some(), opts.max_seqs.unwrap_or(1));
+    if max_seqs == 0 {
+        return Err(EngError::BadRequest(
+            "engine config: max_seqs must be at least 1".to_owned(),
+        ));
+    }
+    if max_seqs > 1 && spec.feed_forward.is_some() {
+        return Err(EngError::BadRequest("engine config: max_seqs above 1 requires MoE device routing; the dense family runs one sequence at a time".to_owned()));
+    }
+    opts.context_limit = Some(context_limit);
+    opts.max_seqs = Some(1);
+    opts.cache_limit_bytes.get_or_insert(1);
+    let mut settings = Q36Settings::new_for_family(
+        gguf_path,
+        tokenizer_dir,
+        Some(&opts),
+        &Q36Env::default(),
+        Backend::Mlx,
+        spec,
+    )?;
+    settings.prefix_reuse = prefix_reuse;
+    settings.max_seqs = max_seqs;
+    settings.max_seqs_set = max_seqs_set;
+    Ok(settings)
+}
+
 /// Starts a Qwen3.6-35B-A3B engine on native Metal (`MetalStepRunner` + shared `SerialDecode`).
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn start_qwen36_entry(
@@ -165,9 +201,7 @@ pub(crate) fn start_qwen36_entry(
     ),
     EngError,
 > {
-    use super::settings::{
-        Backend, Q36Env, Q36Options, Q36Settings, plain_prefix_limits_of, tokenizer_pin,
-    };
+    use super::settings::{plain_prefix_limits_of, tokenizer_pin};
     use crate::family::executor::StartedEngine;
     use crate::family::step::metal_runner::MetalStepRunner;
     use crate::tokenizer::TokenizerBundle;
@@ -201,21 +235,14 @@ pub(crate) fn start_qwen36_entry(
         )?
     };
 
-    // Construct a minimal validated Q36Settings for server startup / effective-config reporting.
-    let mut effective_opts = options.cloned().unwrap_or_else(Q36Options::default);
-    effective_opts.context_limit = Some(context_limit);
-    if effective_opts.cache_limit_bytes.is_none() {
-        effective_opts.cache_limit_bytes = Some(1);
-    }
-    let mut settings = Q36Settings::new_for_family(
+    let settings = metal_effective_settings(
         &gguf_path,
         tokenizer_dir,
-        Some(&effective_opts),
-        &Q36Env::default(),
-        Backend::Mlx,
+        options,
+        context_limit,
+        prefix_reuse,
         spec,
     )?;
-    settings.prefix_reuse = prefix_reuse;
     let reuse_limits =
         plain_prefix_limits_of(prefix_reuse, options.and_then(|o| o.prefix_store_entries));
 
@@ -234,7 +261,7 @@ pub(crate) fn start_qwen36_entry(
             gguf_path,
             context_limit,
             max_chunk,
-            max_seqs: options.and_then(|o| o.max_seqs).unwrap_or(1),
+            max_seqs: settings.max_seqs,
             chunk_source,
             bundle: &bundle,
             kv_cache,

@@ -1,7 +1,7 @@
 //! Qwen3.6 Metal selection policy and context ceiling tests.
 
 use crate::family::qwen::qwen36::metal_serve::{
-    METAL_Q36_DEFAULT_CONTEXT_LIMIT, resolve_metal_q36_max_context_limit,
+    METAL_Q36_DEFAULT_CONTEXT_LIMIT, metal_effective_settings, resolve_metal_q36_max_context_limit,
     resolve_q36_metal_selection,
 };
 use crate::family::step::metal_profile::MetalSelection;
@@ -167,4 +167,83 @@ fn q36_metal_default_promotes_only_qualified_m4_max_through_256k_and_honors_mlx_
             "expected MLX fallback for {label}"
         );
     }
+}
+
+#[test]
+fn metal_effective_settings_allows_routed_max_seqs_above_one_without_mlx_compile() {
+    use crate::family::qwen::qwen36::{factory::descriptor, settings::Q36Options};
+    use std::path::Path;
+
+    let spec = descriptor("qwen3_6_35b_a3b").expect("qwen3_6_35b_a3b spec");
+    let opts = Q36Options {
+        max_seqs: Some(4),
+        ..Default::default()
+    };
+    let settings = metal_effective_settings(
+        Path::new("/nonexistent/model.gguf"),
+        Path::new(""),
+        Some(&opts),
+        4096,
+        false,
+        spec,
+    )
+    .expect("routed Metal max_seqs=4 without MLX compile");
+    assert_eq!(settings.max_seqs, 4);
+    assert!(settings.max_seqs_set);
+    assert_eq!(settings.context_limit, 4096);
+
+    let unset = metal_effective_settings(
+        Path::new("/nonexistent/model.gguf"),
+        Path::new(""),
+        None,
+        4096,
+        false,
+        spec,
+    )
+    .expect("unset max_seqs");
+    assert_eq!(unset.max_seqs, 1);
+    assert!(!unset.max_seqs_set);
+}
+
+#[test]
+fn metal_effective_settings_rejects_zero_and_dense_multi_seq() {
+    use crate::family::qwen::qwen36::{factory::descriptor, settings::Q36Options};
+    use std::path::Path;
+
+    let routed = descriptor("qwen3_6_35b_a3b").expect("qwen3_6_35b_a3b spec");
+    let dense = descriptor("qwen3_8_27b_dense").expect("qwen3_8_27b_dense spec");
+
+    let err_zero = metal_effective_settings(
+        Path::new("/nonexistent/model.gguf"),
+        Path::new(""),
+        Some(&Q36Options {
+            max_seqs: Some(0),
+            ..Default::default()
+        }),
+        4096,
+        false,
+        routed,
+    )
+    .expect_err("max_seqs=0 must fail closed");
+    assert!(
+        matches!(&err_zero, crate::EngError::BadRequest(msg) if msg.contains("at least 1")),
+        "unexpected error: {err_zero:?}"
+    );
+
+    let err_dense = metal_effective_settings(
+        Path::new("/nonexistent/model.gguf"),
+        Path::new(""),
+        Some(&Q36Options {
+            max_seqs: Some(2),
+            ..Default::default()
+        }),
+        4096,
+        false,
+        dense,
+    )
+    .expect_err("dense max_seqs=2 must fail closed");
+    assert!(
+        matches!(&err_dense, crate::EngError::BadRequest(msg) if msg.contains("dense")),
+        "unexpected error: {err_dense:?}"
+    );
 }
