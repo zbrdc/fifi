@@ -1424,7 +1424,11 @@ fn build_host_note(
         ),
         (
             "max_seqs",
-            max_seqs.to_string(),
+            if max_seqs == AUTO_MAX_SEQS {
+                "auto".into()
+            } else {
+                max_seqs.to_string()
+            },
             src(
                 "max_seqs",
                 options.max_seqs.is_some(),

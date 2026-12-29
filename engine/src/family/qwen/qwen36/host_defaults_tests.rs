@@ -72,6 +72,8 @@ fn a_36_gib_host_with_no_members_reproduces_the_shipped_profile() {
         "{line}"
     );
     assert!(line.contains("context_limit=262144 (default)"), "{line}");
+    assert!(line.contains("max_seqs=auto (derived"), "{line}");
+    assert!(!line.contains("18446744073709551615"), "{line}");
     assert!(line.contains("compile=true (derived"), "{line}");
     assert!(!line.contains('\n'));
 }
@@ -510,6 +512,8 @@ fn concurrent_sessions_derive_only_where_the_compiled_start_funds_them() {
         let got = resolve(Some(&options), &env(36)).expect("serves");
         assert_eq!(got.max_seqs, set);
         assert!(!got.max_seqs_derived());
+        let line = got.host_note.expect("other fields still derive");
+        assert!(line.contains(&format!("max_seqs={set} (set)")), "{line}");
     }
     // Without compiled decode the window cannot batch, so the start stays at one session.
     let options = Q36Options {
