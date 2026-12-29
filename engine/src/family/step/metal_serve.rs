@@ -386,8 +386,8 @@ where
     use crate::family::executor::ExecutorOps;
     use crate::family::session::DecodeSession;
     use crate::family::step::metal_pooled::{
-        MetalPartHost, metal_pooled_sessions_from_env, open_metal_pooled_sessions,
-        resolve_metal_pooled_max_seqs,
+        METAL_POOLED_SESSIONS_ENV, MetalPartHost, metal_pooled_sessions_from_env,
+        open_metal_pooled_sessions, resolve_metal_pooled_max_seqs,
     };
     use std::sync::Arc;
 
