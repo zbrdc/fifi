@@ -16308,7 +16308,7 @@ mod tests {
             return;
         }
         let (layers, n_experts, top_k, hidden, inter) =
-            (2usize, 16usize, 4usize, 256usize, 128usize);
+            (2usize, 16usize, 4usize, 256usize, 256usize);
         let tmp_dir = tempfile::tempdir().expect("tempdir");
         let tmp = tmp_dir.path().join("direct-compacted.gguf");
         let mut seed = 0x451C_0001u64;
@@ -16543,6 +16543,10 @@ mod tests {
                 );
             }
         }
+        assert!(
+            direct.stage_telemetry.get().raw_stage_batches > 0,
+            "layer 0 cold experts [12..16] must trigger RawStagePool cold staging"
+        );
         crate::kernels::cuda::record_device_test_passed(test_name);
     }
 }
