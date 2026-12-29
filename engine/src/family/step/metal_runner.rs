@@ -2273,6 +2273,11 @@ impl MetalStepRunner {
             || self.derived.is_enabled()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_derived_ring_rows_for_test(&mut self, rows: Option<usize>) {
+        self.derived_ring_rows = rows;
+    }
+
     pub(crate) fn layout_for_cells(&self, cells: usize) -> Result<StepStateLayout, EngError> {
         let mut builder = StepStateLayout::builder(cells);
         if let Some(pe) = self.state_layout.position_encoding() {

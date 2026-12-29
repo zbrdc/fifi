@@ -49,6 +49,17 @@ pub(crate) fn parse_metal_pooled_sessions(raw: Option<&str>) -> Result<Option<us
     }
 }
 
+/// Reads `FIFI_METAL_POOLED_SESSIONS` from the process environment.
+pub(crate) fn metal_pooled_sessions_from_env() -> Result<Option<usize>, EngError> {
+    match std::env::var(METAL_POOLED_SESSIONS_ENV) {
+        Ok(val) => parse_metal_pooled_sessions(Some(&val)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(EngError::BadRequest(format!(
+            "{METAL_POOLED_SESSIONS_ENV} must be valid UTF-8"
+        ))),
+    }
+}
+
 /// Returns the pooled session cap for `env_cap` and `requested_max_seqs`.
 pub(crate) fn resolve_metal_pooled_max_seqs(
     env_cap: Option<usize>,
@@ -682,6 +693,16 @@ mod tests {
             parse_metal_pooled_sessions(Some(" 8 ")).expect("eight"),
             Some(8)
         );
+        let max_str = usize::MAX.to_string();
+        assert_eq!(
+            parse_metal_pooled_sessions(Some(&max_str)).expect("usize max"),
+            Some(usize::MAX)
+        );
+        let overflow_str = (u128::try_from(usize::MAX).unwrap() + 1).to_string();
+        assert!(
+            parse_metal_pooled_sessions(Some(&overflow_str)).is_err(),
+            "expected overflow error for {overflow_str:?}"
+        );
         for bad in [
             "yes",
             "-1",
@@ -1276,6 +1297,7 @@ mod tests {
             );
             let (mut pooled, mut s0) =
                 open_metal_pooled_sessions(win_host, cap, false).expect("open pooled 4");
+            assert_eq!(pooled.max_seqs(), 4);
             let mut s1 = pooled.new_session().expect("s1");
             let mut s2 = pooled.new_session().expect("s2");
             let mut s3 = pooled.new_session().expect("s3");
@@ -1614,5 +1636,34 @@ mod tests {
         assert_eq!((m0.fed, m1.fed), (0, 0));
         mellum_host.sync_for_reclaim().expect("m sync");
         drop((m0, m1, mellum_host));
+    }
+
+    #[test]
+    fn metal_pooled_sessions_clamps_excess_cap_and_refuses_derived_state() {
+        let ctx = 4 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("muse-hardening.gguf");
+        write_synthetic_muse_gguf_with_ctx(&model, ctx as u32);
+
+        let host = make_host(&model, ctx, KvFormat::F16);
+        let (pooled, seed) =
+            open_metal_pooled_sessions(host, 100, false).expect("clamped pooled open");
+        assert_eq!(pooled.max_seqs(), 4);
+        drop((seed, pooled));
+
+        let mut derived_host = make_host(&model, ctx, KvFormat::F16);
+        derived_host
+            .serial
+            .step_mut()
+            .runner_mut()
+            .set_derived_ring_rows_for_test(Some(16));
+        let err = match open_metal_pooled_sessions(derived_host, 2, false) {
+            Ok(_) => panic!("derived state must fail closed with allow_single=false"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, EngError::BadRequest(ref msg) if msg.contains("FIFI_KVQ_DERIVED_STATE=1")),
+            "unexpected error: {err:?}"
+        );
     }
 }

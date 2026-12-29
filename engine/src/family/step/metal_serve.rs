@@ -357,8 +357,8 @@ where
     use crate::family::executor::ExecutorOps;
     use crate::family::session::DecodeSession;
     use crate::family::step::metal_pooled::{
-        METAL_POOLED_SESSIONS_ENV, MetalPartHost, open_metal_pooled_sessions,
-        parse_metal_pooled_sessions, resolve_metal_pooled_max_seqs,
+        MetalPartHost, metal_pooled_sessions_from_env, open_metal_pooled_sessions,
+        resolve_metal_pooled_max_seqs,
     };
 
     let MetalLaunchSpec {
@@ -379,8 +379,7 @@ where
         default_on,
         ready_note,
     } = spec;
-    let pooled_env = std::env::var(METAL_POOLED_SESSIONS_ENV).ok();
-    let pooled_cap = parse_metal_pooled_sessions(pooled_env.as_deref())?;
+    let pooled_cap = metal_pooled_sessions_from_env()?;
     let pooled_max_seqs = resolve_metal_pooled_max_seqs(pooled_cap, max_seqs);
     let text_identity = *bundle.identity();
     let eos = bundle.eos_token_ids().to_vec();
@@ -421,10 +420,11 @@ where
                 ))
             })?;
             let host = MetalPartHost::new(exec, eos, sampler_vocab, cache_rows, ledger);
-            let (pooled, seed) = open_metal_pooled_sessions(host, pooled_max_seqs, true)?;
+            let (pooled, seed) = open_metal_pooled_sessions(host, pooled_max_seqs, false)?;
             eprintln!(
-                "{label}: loaded {} in {load_s:.2}s ({selection_note}, kv={kv_tag}, pooled_max_seqs={pooled_max_seqs}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+                "{label}: loaded {} in {load_s:.2}s ({selection_note}, kv={kv_tag}, pooled_max_seqs={}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
                 gguf_path.display(),
+                pooled.max_seqs(),
                 live_bytes as f64 / (1024.0 * 1024.0),
             );
             announce(context_limit);
