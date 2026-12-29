@@ -1733,6 +1733,7 @@ impl State<crate::kernels::metal::DeviceBuffer> {
     }
 }
 
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 struct MetalVisitTransferPlan {
     spec: VisitStateSpec,
     runs: Vec<(usize, usize)>,
