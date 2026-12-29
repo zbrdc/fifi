@@ -189,17 +189,22 @@ mod tests {
         );
     }
 
-    /// Collects each `$ref` under `node` that names no node of the fixture.
-    /// Returns the number of references visited. The crate has no YAML parser,
-    /// so the check reads the fixture: an undefined component passes the hash
-    /// check and the route scan, and only the web validator reports it.
-    fn dangling_references(node: &Value, fixture: &Value, dangling: &mut Vec<String>) -> usize {
+    /// Collects each `$ref` under `node` that names no node of the fixture
+    /// (or is not a string). Returns the number of references visited. The
+    /// crate has no YAML parser, so the check reads the fixture: an undefined
+    /// component passes the hash check and the route scan, and only the web
+    /// validator reports it.
+    fn dangling_references(node: &Value, fixture: &Value, dangling: &mut Vec<Value>) -> usize {
         match node {
             Value::Object(map) => {
                 let mut visited = 0;
-                if let Some(Value::String(reference)) = map.get("$ref") {
+                if let Some(reference) = map.get("$ref") {
                     visited += 1;
-                    if fixture.pointer(reference.trim_start_matches('#')).is_none() {
+                    let resolves = reference
+                        .as_str()
+                        .and_then(|text| fixture.pointer(text.strip_prefix('#').unwrap_or(text)))
+                        .is_some();
+                    if !resolves {
                         dangling.push(reference.clone());
                     }
                 }
@@ -220,15 +225,16 @@ mod tests {
     fn every_reference_in_the_contract_resolves() {
         let fixture = super::fixture();
         let mut dangling = Vec::new();
-        let visited = dangling_references(&fixture["paths"], fixture, &mut dangling);
+        let visited = dangling_references(fixture, fixture, &mut dangling);
         // A silent scan gap (a moved subtree, a broken walk) cannot pass.
         assert!(
-            visited >= 100,
+            visited >= 200,
             "the reference scan visited {visited} references; the scan is broken"
         );
         assert!(
             dangling.is_empty(),
-            "references api/openapi.yaml does not define: {dangling:?}"
+            "references api/openapi.yaml does not define (define them under components \
+             and regenerate the fixture): {dangling:?}"
         );
     }
 
