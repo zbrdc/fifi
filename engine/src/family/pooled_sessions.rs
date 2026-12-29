@@ -6853,9 +6853,13 @@ pub(crate) fn format_pooled_sessions_refusal_notice(
     ) {
         return None;
     }
-    let target = crate::family::seq_plan::format_session_target(seqs, "unbounded");
+    let scope = if seqs == crate::family::seq_plan::GLOBAL_SESSION_TARGET {
+        "pooling=auto".to_owned()
+    } else {
+        format!("requested max_seqs={seqs}")
+    };
     Some(format!(
-        "fifi: pooled multi-session serving disabled (requested max_seqs={target}, reason={}). Running single-session executor.",
+        "fifi: pooled multi-session serving disabled ({scope}, reason={}). Running single-session executor.",
         refusal.reason(),
     ))
 }
@@ -6867,7 +6871,7 @@ pub(crate) fn resolve_pooled_with_speculation_notice(
 ) -> bool {
     if pooled_preferred && speculation_active {
         if let Some(msg) = format_pooled_sessions_refusal_notice(
-            Some(usize::MAX),
+            Some(crate::family::seq_plan::GLOBAL_SESSION_TARGET),
             PooledSessionsRefusal::SpeculationActive,
         ) {
             eprintln!("{msg}");
@@ -14534,13 +14538,14 @@ mod tests {
 
     #[test]
     fn pooled_sessions_refusal_notice_formats_unbounded_and_explicit_targets() {
-        let unbounded = format_pooled_sessions_refusal_notice(
-            Some(usize::MAX),
+        let auto_pooled = format_pooled_sessions_refusal_notice(
+            Some(crate::family::seq_plan::GLOBAL_SESSION_TARGET),
             PooledSessionsRefusal::Dflash2Active,
         )
-        .expect("unbounded DFlash-2 refusal emits notice");
-        assert!(unbounded.contains("requested max_seqs=unbounded"));
-        assert!(unbounded.contains("dflash2"));
+        .expect("auto-pooled DFlash-2 refusal emits notice");
+        assert!(auto_pooled.contains("pooling=auto"));
+        assert!(!auto_pooled.contains("requested max_seqs="));
+        assert!(auto_pooled.contains("dflash2"));
 
         let explicit =
             format_pooled_sessions_refusal_notice(Some(8), PooledSessionsRefusal::Dflash2Active)
@@ -14578,15 +14583,16 @@ mod tests {
             "speculative decoding is active"
         );
         let msg = format_pooled_sessions_refusal_notice(
-            Some(usize::MAX),
+            Some(crate::family::seq_plan::GLOBAL_SESSION_TARGET),
             PooledSessionsRefusal::SpeculationActive,
         )
-        .expect("unbounded speculation refusal emits notice");
-        assert!(msg.contains("requested max_seqs=unbounded"));
+        .expect("auto-pooled speculation refusal emits notice");
+        assert!(msg.contains("pooling=auto"));
+        assert!(!msg.contains("requested max_seqs="));
         assert!(msg.contains("reason=speculative decoding is active"));
         assert!(msg.contains("Running single-session executor."));
 
-        for inactive in [Some(1), None] {
+        for inactive in [Some(0), Some(1), None] {
             assert_eq!(
                 format_pooled_sessions_refusal_notice(
                     inactive,
