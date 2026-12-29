@@ -642,19 +642,41 @@ pub(crate) fn mix_multi_state<D: Device>(
     positions: &[usize],
     form: GdnHeadsForm,
 ) -> Result<(), EngError> {
-    let n = states.len();
-    if n == 0 || n != positions.len() {
+    if states.is_empty() || states.len() != positions.len() {
         return Err(EngError::BadRequest(format!(
             "{}: multi-state delta requires equal nonempty states and positions",
             io.family
         )));
     }
-    let Rule::Heads { inputs } = layer.rule else {
-        return Err(EngError::BadRequest(format!(
-            "{}: multi-state delta supports Rule::Heads only",
+    match layer.rule {
+        Rule::Heads { inputs } => {
+            mix_multi_state_heads(io, layer, inputs, rows, states, positions, form)
+        }
+        Rule::Channels(c) => mix_multi_state_channels(io, layer, c, rows, states, positions),
+        Rule::Householder(_) => Err(EngError::BadRequest(format!(
+            "{}: multi-state delta does not support Rule::Householder",
             io.family
-        )));
-    };
+        ))),
+    }
+}
+
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "shared multi-session delta mixer for unified-memory batched windows"
+    )
+)]
+fn mix_multi_state_heads<D: Device>(
+    io: &StepIo<'_, D>,
+    layer: &Delta<'_, D>,
+    inputs: [Option<&D::Weight>; 4],
+    rows: &DeltaRows<'_, D>,
+    states: &[DeltaState<'_, D>],
+    positions: &[usize],
+    form: GdnHeadsForm,
+) -> Result<(), EngError> {
+    let n = states.len();
     let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
     let (hidden, read_floats) = (D::weight_rows(layer.out), vh * vd);
     let read_f32 = f32_rows(io, rows.read.f32, "what it reads")?;
@@ -729,6 +751,91 @@ pub(crate) fn mix_multi_state<D: Device>(
     }
     if io.reads_q8(layer.out, rows.read, n) {
         D::quantize_q8_1_rows(io, read_all, rows.read.q8, read_floats, n)?;
+    }
+    io.project_role_into(
+        "ssm_out",
+        layer.out,
+        rows.read,
+        n,
+        Out::packed(rows.out, n, hidden)?,
+    )
+}
+
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "shared multi-session delta mixer for unified-memory batched windows"
+    )
+)]
+fn mix_multi_state_channels<D: Device>(
+    io: &StepIo<'_, D>,
+    layer: &Delta<'_, D>,
+    c: Channels<'_, D>,
+    rows: &DeltaRows<'_, D>,
+    states: &[DeltaState<'_, D>],
+    positions: &[usize],
+) -> Result<(), EngError> {
+    let n = states.len();
+    let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
+    let (hidden, read_floats) = (D::weight_rows(layer.out), vh * vd);
+    let read_f32 = f32_rows(io, rows.read.f32, "what it reads")?;
+    let x = f32_rows(io, rows.input.f32, "its low-rank projections")?;
+    let Some(channel_rows) = rows.channel else {
+        return Err(EngError::BadRequest(format!(
+            "{}: the per-channel delta rule has no rows to work in",
+            io.family
+        )));
+    };
+    let proj = floats::<D>(rows.proj, n * conv_dim)?;
+    let mut col_off = 0;
+    for weight in [c.q, c.k, c.v] {
+        let out = Out {
+            dst: proj,
+            ld: conv_dim,
+            col_off,
+        };
+        io.project_role_into("attn_qkv", weight, rows.input, n, out)?;
+        col_off += D::weight_rows(weight);
+    }
+    let taps = D::range_slice(layer.conv, 0, conv_dim * layer.conv_kernel * F32)?;
+    let conv_all = floats::<D>(rows.conv_out, n * conv_dim)?;
+    let read_all = floats::<D>(read_f32, n * read_floats)?;
+    let (a, norm_w) = (
+        D::range_slice(layer.a, 0, vh * F32)?,
+        D::range_slice(layer.norm, 0, vd * F32)?,
+    );
+    for (r, state) in states.iter().enumerate() {
+        conv::strided_rows::<D>(
+            io.ctx,
+            io.stream,
+            ConvVariant::Silu,
+            ConvRing::<D>::oldest_first(state.ring, conv_dim, layer.conv_kernel),
+            StridedRows {
+                input: D::range_slice(proj, r * conv_dim * F32, conv_dim * F32)?,
+                taps,
+                out: D::range_slice(conv_all, r * conv_dim * F32, conv_dim * F32)?,
+                rows: 1,
+                ld: conv_dim,
+            },
+        )?;
+    }
+    D::gdn_delta_channels_multi_state(
+        io,
+        layer,
+        c,
+        rows.input,
+        x,
+        channel_rows,
+        conv_all,
+        a,
+        norm_w,
+        states,
+        positions,
+        read_all,
+    )?;
+    if io.reads_q8(layer.out, rows.read, n) {
+        D::quantize_gated_q8(io, n, read_floats, read_f32, rows.read.q8)?;
     }
     io.project_role_into(
         "ssm_out",

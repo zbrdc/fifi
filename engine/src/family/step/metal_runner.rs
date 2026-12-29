@@ -2452,28 +2452,31 @@ impl MetalStepRunner {
         }
         let supported_fmt = |f: KvFormat| f == KvFormat::F16 || f == KV_INT8_G32;
         for (slot, visit) in self.state_layout.attention().iter().enumerate() {
-            let Some(vf) = visit.v_format else {
-                return Err(EngError::BadRequest(format!(
-                    "{}: pooled Metal state requires K+V attention planes",
-                    self.family
-                )));
-            };
             if visit.indexer.is_some()
                 || visit.transform != KvTransformMeta::NONE
                 || !supported_fmt(visit.k_format)
-                || !supported_fmt(vf)
+                || visit.v_format.is_some_and(|vf| !supported_fmt(vf))
             {
                 return Err(EngError::BadRequest(format!(
                     "{}: pooled Metal state visit {slot} uses unsupported format, transform, or indexer",
                     self.family
                 )));
             }
-            builder = builder.push_attention(AttentionSpec::asymmetric(
-                visit.k_format,
-                vf,
-                visit.row_shape,
-                visit.sliding,
-            ));
+            let spec = match visit.v_format {
+                Some(vf) => {
+                    AttentionSpec::asymmetric(visit.k_format, vf, visit.row_shape, visit.sliding)
+                }
+                None if visit.k_format == KvFormat::F16 => {
+                    AttentionSpec::single_plane(visit.k_format, visit.row_shape, visit.sliding)
+                }
+                None => {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: pooled Metal single-plane state visit {slot} requires F16 (got {:?})",
+                        self.family, visit.k_format
+                    )));
+                }
+            };
+            builder = builder.push_attention(spec);
         }
         builder.finalize()
     }
@@ -2560,15 +2563,35 @@ impl MetalStepRunner {
     }
 
     pub(super) fn supports_batched_window(&self) -> bool {
+        let has_mixed = self
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.site, Site::Mixed { .. }));
+        let has_latent = self.layers.iter().any(|layer| {
+            matches!(
+                layer.mixer,
+                Mixer::Attend {
+                    scoring: attend::Scoring::Latent(_),
+                    ..
+                }
+            )
+        });
+        let has_channel_delta = self.layers.iter().any(|layer| {
+            matches!(
+                layer.mixer,
+                Mixer::Delta { ref names, .. }
+                    if matches!(names.rule, delta::RuleNames::Channels { .. })
+            )
+        });
         super::metal_window::supports_batched_window(
             self.max_chunk,
             self.is_derived_enabled(),
             self.ngram.is_none()
                 && self.gated.is_none()
-                && self.mixed_site.is_none()
-                && self.latent.is_none()
-                && self.channel_delta.is_none()
-                && self.indexer_scratch.is_none(),
+                && self.indexer_scratch.is_none()
+                && (!has_mixed || self.mixed_site.is_some())
+                && (!has_latent || self.latent.is_some())
+                && (!has_channel_delta || self.channel_delta.is_some()),
             &self.layers,
         )
     }
@@ -2613,8 +2636,22 @@ impl MetalStepRunner {
                     .tail
                     .batch_logits()
                     .expect("allocated batch logits scratch");
-                let x = self.core.resid[cur]
-                    .range(offset * self.hidden * 4, tile_n * self.hidden * 4)?;
+                let x = if let Some(ms) = &self.mixed_site {
+                    let row_stride = site::MIXED * self.hidden * 4;
+                    let copy_bytes = tile_n * self.hidden * 4;
+                    self.frame.borrow_mut().hc_mean_rows(HcMeanRowsCall {
+                        rows: tile_n,
+                        streams: site::MIXED,
+                        dim: self.hidden,
+                        resid: self.core.resid[cur]
+                            .range(offset * row_stride, tile_n * row_stride)?,
+                        out: ms.branch.range(0, copy_bytes)?,
+                    })?;
+                    ms.branch.range(0, copy_bytes)?
+                } else {
+                    self.core.resid[cur]
+                        .range(offset * self.hidden * 4, tile_n * self.hidden * 4)?
+                };
                 let normed_f32 = self.core.normed.range(0, tile_n * self.hidden * 4)?;
                 let normed_q8 = self.core.normed_q8.range(0, q8(self.hidden, tile_n))?;
                 let io = self.io(false);
@@ -7281,7 +7318,7 @@ pub(super) mod tests {
         }
     }
 
-    fn write_synthetic_mixed_latent_gguf(path: &Path) {
+    pub(crate) fn write_synthetic_mixed_latent_gguf(path: &Path) {
         let hidden = 64usize;
         let ff = 64usize;
         let moe_ff = 64usize;
@@ -7634,13 +7671,17 @@ pub(super) mod tests {
         file.flush().expect("flush synthetic mixed-latent gguf");
     }
 
-    #[test]
-    fn metal_runner_opens_synthetic_mixed_latent_gguf_and_matches_decode_prefill() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("tiny-mixed-latent.gguf");
-        write_synthetic_mixed_latent_gguf(&path);
-
-        let build = |_p: &Path, ctx: &MetalContext, _w: &mut MetalWeights, _c: usize, _m: usize| {
+    pub(crate) fn open_synthetic_mixed_latent_runner(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+    ) -> Result<MetalStepRunner, EngError> {
+        let context = cache_rows.max(32);
+        let build = move |_p: &Path,
+                          ctx: &MetalContext,
+                          _w: &mut MetalWeights,
+                          _c: usize,
+                          _m: usize| {
             let gen_vec = |len: usize, seed: u64, scale: f32| -> Vec<f32> {
                 let mut s = seed;
                 (0..len)
@@ -7726,7 +7767,7 @@ pub(super) mod tests {
                 family: "mixed_latent_test",
                 hidden: 64,
                 vocab: 32,
-                context: 32,
+                context,
                 eps: 1e-5,
                 ffn_join: Join::Situ {
                     beta: 4.0,
@@ -7769,9 +7810,17 @@ pub(super) mod tests {
                 position_encoding: PositionEncoding::rotary(64, 10_000.0, 1.0, 0, [0, 0, 0], None),
             })
         };
+        MetalStepRunner::open_gguf_mixed_latent(path, cache_rows, max_chunk, build)
+    }
 
-        let mut runner = MetalStepRunner::open_gguf_mixed_latent(&path, 16, 4, build)
-            .expect("open_gguf_mixed_latent");
+    #[test]
+    fn metal_runner_opens_synthetic_mixed_latent_gguf_and_matches_decode_prefill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-mixed-latent.gguf");
+        write_synthetic_mixed_latent_gguf(&path);
+
+        let mut runner =
+            open_synthetic_mixed_latent_runner(&path, 16, 4).expect("open_gguf_mixed_latent");
         let vocab = runner.vocab();
         let prompt = [3u32, 11, 7];
 

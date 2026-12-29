@@ -732,7 +732,8 @@ mod tests {
     use crate::family::kv_format::KvFormat;
     use crate::family::step::layout::KV_INT8_G32;
     use crate::family::step::metal_runner::tests::{
-        write_synthetic_mellum_gguf_with_arch_and_ctx, write_synthetic_muse_gguf_with_ctx,
+        open_synthetic_mixed_latent_runner, write_synthetic_mellum_gguf_with_arch_and_ctx,
+        write_synthetic_mixed_latent_gguf, write_synthetic_muse_gguf_with_ctx,
         write_synthetic_qwen35moe_gguf_with_ctx,
     };
     use crate::tokenizer::{IncrementalDecoder, Tokenizer};
@@ -1538,6 +1539,40 @@ mod tests {
                 },
             ),
             layer(Site::Plain, rotary(), Forward::None),
+            layer(
+                Site::Mixed {
+                    halves: [[s("a"), s("b"), s("c")], [s("d"), s("e"), s("f")]],
+                },
+                delta_names(RuleNames::Channels {
+                    inputs: [s("q"), s("k"), s("v"), s("g")],
+                    decay_a: s("da"),
+                    decay_b: s("db"),
+                    rank: 4,
+                    beta: s("b"),
+                    delta: s("d"),
+                    lower_bound: -4.0,
+                    norm_eps: 1e-5,
+                }),
+                dense(),
+            ),
+            layer(
+                Site::Mixed {
+                    halves: [[s("a"), s("b"), s("c")], [s("d"), s("e"), s("f")]],
+                },
+                Mixer::Attend {
+                    scoring: Scoring::Latent(Box::new(latent::Names {
+                        query_low: s("ql"),
+                        query_norm: s("qn"),
+                        query: s("q"),
+                        latent: s("l"),
+                        latent_norm: s("ln"),
+                        gate: s("g"),
+                        out: s("o"),
+                    })),
+                    slot: 0,
+                },
+                routed(),
+            ),
         ];
         assert!(supports_batched_window(4, false, true, &eligible));
 
@@ -1554,9 +1589,6 @@ mod tests {
                 post: [s("p0"), s("p1")],
                 scale: Some(s("sc")),
                 eps: None,
-            },
-            Site::Mixed {
-                halves: [[s("a"), s("b"), s("c")], [s("d"), s("e"), s("f")]],
             },
             Site::Gated {
                 halves: [
@@ -1606,16 +1638,6 @@ mod tests {
                 }),
                 slot: 0,
             },
-            delta_names(RuleNames::Channels {
-                inputs: [s("q"), s("k"), s("v"), s("g")],
-                decay_a: s("da"),
-                decay_b: s("db"),
-                rank: 4,
-                beta: s("b"),
-                delta: s("d"),
-                lower_bound: -4.0,
-                norm_eps: 1e-5,
-            }),
             delta_names(RuleNames::Householder {
                 inputs: [s("q"), s("k"), s("v"), s("g"), s("a"), s("b")],
                 householders: 2,
@@ -1624,18 +1646,6 @@ mod tests {
             }),
             Mixer::Attend {
                 scoring: Scoring::Relative,
-                slot: 0,
-            },
-            Mixer::Attend {
-                scoring: Scoring::Latent(Box::new(latent::Names {
-                    query_low: s("ql"),
-                    query_norm: s("qn"),
-                    query: s("q"),
-                    latent: s("l"),
-                    latent_norm: s("ln"),
-                    gate: s("g"),
-                    out: s("o"),
-                })),
                 slot: 0,
             },
             Mixer::Attend {
@@ -2085,5 +2095,209 @@ mod tests {
                 .expect("open qwen int8");
         let mut ref_host = make_qwen_host(&qwen_path, ctx, 16, KV_INT8_G32);
         verify_full_kv_prefix_reuse_case("qwen_int8", runner, &mut ref_host, ctx);
+    }
+
+    #[test]
+    fn metal_batched_window_matches_solo_mixed_latent_channel_delta_and_mla() {
+        let ctx = 3 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("mixed-latent-window.gguf");
+        write_synthetic_mixed_latent_gguf(&model);
+        let tok = test_tokenizer(32);
+        let prompts: [Vec<u32>; 3] = [vec![3, 11], vec![5, 9, 17, 2], vec![1, 14, 7, 23, 6, 19]];
+
+        let mut c1_host = wrap_runner(
+            open_synthetic_mixed_latent_runner(&model, ctx, 1).expect("open mixed-latent c1"),
+            ctx,
+        )
+        .with_batched_window(true);
+        assert!(
+            !c1_host.batched(),
+            "mixed-latent max_chunk=1 runner must fail closed"
+        );
+        c1_host.sync_for_reclaim().expect("c1 sync");
+        drop(c1_host);
+
+        let mut off_host = wrap_runner(
+            open_synthetic_mixed_latent_runner(&model, ctx, 4).expect("open mixed-latent off"),
+            ctx,
+        );
+        assert!(
+            !off_host.batched(),
+            "mixed-latent default-off host must stay unbatched"
+        );
+        let mut o0 = off_host.new_part(INITIAL_CELLS).expect("o0");
+        let mut o1 = off_host.new_part(INITIAL_CELLS).expect("o1");
+        let err = off_host
+            .step_parts_logits(&mut [&mut o0, &mut o1], &[1, 2])
+            .expect_err("default-off mixed-latent must refuse step_parts_logits");
+        assert!(
+            matches!(err, EngError::BadRequest(_)),
+            "unexpected err: {err:?}"
+        );
+        off_host.sync_for_reclaim().expect("off sync");
+        drop((o0, o1, off_host));
+
+        // Verify single-plane MLA grow_state_for_cells copies latent KV rows faithfully.
+        let mut solo_grow_ref =
+            open_synthetic_mixed_latent_runner(&model, ctx, 4).expect("open solo grow ref");
+        solo_grow_ref
+            .feed_tokens(&prompts[1][..prompts[1].len() - 1], 0)
+            .expect("solo grow feed");
+        let solo_grow_logits = solo_grow_ref
+            .decode_logits(*prompts[1].last().unwrap(), prompts[1].len() - 1)
+            .expect("solo grow logits");
+        drop(solo_grow_ref);
+
+        let mut grow_host = wrap_runner(
+            open_synthetic_mixed_latent_runner(&model, ctx, 4).expect("open mixed-latent grow"),
+            ctx,
+        );
+        let mut gp = grow_host.new_part(INITIAL_CELLS).expect("gp");
+        grow_host.swap_part(&mut gp);
+        grow_host
+            .feed_rows(&prompts[1][..prompts[1].len() - 1])
+            .expect("grow prefill");
+        grow_host.swap_part(&mut gp);
+        grow_host
+            .grow_part(&mut gp, INITIAL_CELLS + 8)
+            .expect("single-plane MLA grow_part");
+        assert_eq!(MetalPartHost::part_cells(&gp), INITIAL_CELLS + 8);
+        grow_host.swap_part(&mut gp);
+        let grown_logits = grow_host
+            .logits(*prompts[1].last().unwrap())
+            .expect("grown logits");
+        let grow_max_abs = grown_logits
+            .iter()
+            .zip(&solo_grow_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("metal_mixed_latent_grow_part max_abs={grow_max_abs:.4e}");
+        assert!(
+            grow_max_abs <= 1e-3,
+            "mixed-latent grow_part diverged: max_abs={grow_max_abs:.4e}"
+        );
+        assert_eq!(argmax(&grown_logits), argmax(&solo_grow_logits));
+        grow_host.swap_part(&mut gp);
+        grow_host.sync_for_reclaim().expect("grow sync");
+        drop((gp, grow_host));
+
+        let mut solo_toks = Vec::with_capacity(3);
+        let mut solo_first_logits = Vec::with_capacity(3);
+        for prompt in &prompts {
+            let mut r = open_synthetic_mixed_latent_runner(&model, ctx, 4).expect("open solo");
+            r.feed_tokens(&prompt[..prompt.len() - 1], 0)
+                .expect("solo feed");
+            let mut next = *prompt.last().unwrap();
+            let mut emitted = Vec::with_capacity(3);
+            for step_i in 0..3 {
+                let pos = prompt.len() - 1 + step_i;
+                let logits = r.decode_logits(next, pos).expect("solo decode_logits");
+                if step_i == 0 {
+                    solo_first_logits.push(logits.clone());
+                }
+                next = argmax(&logits);
+                emitted.push(next);
+            }
+            solo_toks.push(emitted);
+            drop(r);
+        }
+
+        let mut host = wrap_runner(
+            open_synthetic_mixed_latent_runner(&model, ctx, 4).expect("open mixed-latent logits"),
+            ctx,
+        )
+        .with_batched_window(true);
+        assert!(host.batched(), "mixed-latent host must report batched");
+        assert!(!host.draws_on_device());
+        let mut p0 = host.new_part(INITIAL_CELLS).expect("p0");
+        let mut p1 = host.new_part(INITIAL_CELLS).expect("p1");
+        let mut p2 = host.new_part(INITIAL_CELLS).expect("p2");
+        for (p, prompt) in [
+            (&mut p0, &prompts[0]),
+            (&mut p1, &prompts[1]),
+            (&mut p2, &prompts[2]),
+        ] {
+            host.swap_part(p);
+            host.feed_rows(&prompt[..prompt.len() - 1])
+                .expect("mixed-latent prefill");
+            host.swap_part(p);
+        }
+        let got = host
+            .step_parts_logits(
+                &mut [&mut p0, &mut p1, &mut p2],
+                &[
+                    *prompts[0].last().unwrap(),
+                    *prompts[1].last().unwrap(),
+                    *prompts[2].last().unwrap(),
+                ],
+            )
+            .expect("mixed-latent step_parts_logits");
+        assert_eq!(got.len(), 3);
+        for (row_idx, (g, w)) in got.iter().zip(&solo_first_logits).enumerate() {
+            let max_abs = g
+                .iter()
+                .zip(w)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("metal_batched_window_mixed_latent row={row_idx} max_abs={max_abs:.4e}");
+            assert!(
+                max_abs <= 1e-3,
+                "mixed-latent row={row_idx} diverged: max_abs={max_abs:.4e}"
+            );
+            assert_eq!(
+                argmax(g),
+                solo_toks[row_idx][0],
+                "mixed-latent row={row_idx}"
+            );
+        }
+        assert_eq!(p0.fed, prompts[0].len());
+        assert_eq!(p1.fed, prompts[1].len());
+        assert_eq!(p2.fed, prompts[2].len());
+        host.sync_for_reclaim().expect("sync reclaim");
+        drop((p0, p1, p2, host));
+
+        let expected_steps: Vec<[u32; 3]> = (0..3)
+            .map(|s| [solo_toks[0][s], solo_toks[1][s], solo_toks[2][s]])
+            .collect();
+        for batched in [false, true] {
+            let mode_host = wrap_runner(
+                open_synthetic_mixed_latent_runner(&model, ctx, 4).expect("open pooled mode"),
+                ctx,
+            )
+            .with_batched_window(batched);
+            assert_eq!(mode_host.batched(), batched);
+            let (mut pooled, mut s0) =
+                open_metal_pooled_sessions(mode_host, 3, false).expect("open pooled 3");
+            let mut s1 = pooled.new_session().expect("s1");
+            let mut s2 = pooled.new_session().expect("s2");
+            let mut sessions = [&mut s0, &mut s1, &mut s2];
+            for (s, prompt) in sessions.iter_mut().zip(&prompts) {
+                pooled.reset(s).expect("reset");
+                pooled.prefill(s, prompt).expect("prefill");
+            }
+            let mut g0 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g1 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g2 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            for (step_i, expected_row) in expected_steps.iter().enumerate() {
+                let mut gens = [&mut g0, &mut g1, &mut g2];
+                let out = pooled
+                    .decode_window(&mut sessions, &mut gens)
+                    .expect("decode_window");
+                assert_eq!(out.len(), 3);
+                for (row_idx, (row, &expected_tok)) in out.into_iter().zip(expected_row).enumerate()
+                {
+                    let batch = row.expect("window row ok");
+                    assert_eq!(
+                        batch.tokens,
+                        vec![expected_tok],
+                        "mixed-latent batched={batched} step={step_i} row={row_idx}"
+                    );
+                }
+            }
+        }
     }
 }

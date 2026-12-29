@@ -277,6 +277,89 @@ pub(crate) fn mix<D: Device>(
     io.mv_role("attn_output", &names.out, rows.gated, rows.out, n)
 }
 
+/// One session's single-plane latent KV cache slice and capacity.
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "shared multi-session latent cache descriptor for unified-memory batched windows"
+    )
+)]
+pub(crate) struct LatentCache<'a, D: Device = DefaultDevice> {
+    pub(crate) cache: D::Range<'a>,
+    pub(crate) cells: usize,
+}
+
+/// Runs batched latent-attention projections and per-slot KV prep and attention.
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "shared multi-session latent attention mixer for unified-memory batched windows"
+    )
+)]
+pub(crate) fn mix_multi_cache<D: Device>(
+    io: &StepIo<'_, D>,
+    names: &Names,
+    d: Dims,
+    rows: &LatentRows<'_, D>,
+    caches: &[LatentCache<'_, D>],
+    positions: &[usize],
+) -> Result<(), EngError> {
+    let n = caches.len();
+    if n == 0 || n != positions.len() {
+        return Err(EngError::BadRequest(format!(
+            "{}: multi-cache latent attention requires equal nonempty caches and positions",
+            io.family
+        )));
+    }
+    if rows.step_pos.is_some() {
+        return Err(EngError::BadRequest(format!(
+            "{}: multi-cache latent attention does not accept step_pos",
+            io.family
+        )));
+    }
+    let (row, width) = (d.rank + d.rot_dims, d.heads * d.head_dim);
+    io.mv_role("attn_q", &names.query_low, rows.input, rows.query_low, n)?;
+    io.norm_rows(
+        n,
+        d.query_rank,
+        d.eps,
+        rows.query_low,
+        io.raw(&names.query_norm)?,
+        rows.out,
+        rows.query_low_q8,
+    )?;
+    io.mv_role(
+        "attn_q",
+        &names.query,
+        Rows::both(rows.query_low_q8, rows.out),
+        rows.query,
+        n,
+    )?;
+    io.mv_role("attn_k", &names.latent, rows.input, rows.latent, n)?;
+    let latent_norm = io.raw(&names.latent_norm)?;
+    for (r, (c, &pos)) in caches.iter().zip(positions).enumerate() {
+        D::mla_kv_prep(
+            io,
+            1,
+            d.rank,
+            d.rot_dims,
+            pos,
+            c.cells,
+            d.eps,
+            D::buffer_range(rows.latent, r * row * 4, row * 4)?,
+            latent_norm,
+            c.cache,
+            None,
+        )?;
+    }
+    D::mla_attend_multi_cache(io, d, rows, caches, positions)?;
+    io.mv_role("attn_gate", &names.gate, rows.input, rows.gate, n)?;
+    D::gated_mul_rows(io, n, width, rows.attended, rows.gate, rows.gated)?;
+    io.mv_role("attn_output", &names.out, rows.gated, rows.out, n)
+}
+
 /// Keys per tile for unabsorbed chunk attention, or 0 when the geometry or scratch declines it.
 #[cfg(any(test, feature = "native-cuda"))]
 fn unabsorbed_tile_keys(

@@ -839,6 +839,27 @@ pub(crate) trait Device: Copy + 'static {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn gdn_delta_channels_multi_state(
+        io: &StepIo<'_, Self>,
+        _layer: &delta::Delta<'_, Self>,
+        _c: delta::Channels<'_, Self>,
+        _input: Rows<'_, Self>,
+        _x_f32: &Self::Buffer,
+        _rows: delta::ChannelRows<'_, Self>,
+        _conv: Self::Range<'_>,
+        _a: Self::Range<'_>,
+        _norm_w: Self::Range<'_>,
+        _states: &[delta::DeltaState<'_, Self>],
+        _positions: &[usize],
+        _read: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement multi-state per-channel delta rule",
+            io.family
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn gdn_delta_householder(
         io: &StepIo<'_, Self>,
         _dims: (usize, usize, usize, usize),
@@ -1066,6 +1087,19 @@ pub(crate) trait Device: Copy + 'static {
     ) -> Result<(), EngError> {
         Err(EngError::BadRequest(format!(
             "{}: this backend does not implement absorbed latent attention",
+            io.family
+        )))
+    }
+
+    fn mla_attend_multi_cache(
+        io: &StepIo<'_, Self>,
+        _d: attend::latent::Dims,
+        _rows: &attend::latent::LatentRows<'_, Self>,
+        _caches: &[attend::latent::LatentCache<'_, Self>],
+        _positions: &[usize],
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement multi-cache absorbed latent attention",
             io.family
         )))
     }
@@ -6836,84 +6870,88 @@ impl Device for Metal {
         n: usize,
         _p0: usize,
     ) -> Result<(), EngError> {
-        let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
-        if vd != METAL_GDN_HEAD_DIM {
+        let (vh, conv_dim) = (layer.value_heads, layer.conv_dim);
+        let width = vh * layer.value_dim;
+        let (decay, strengths) =
+            metal_gdn_channels_prepare(io, layer, c, input, x_f32, r, conv, a, n)?;
+        io.stream
+            .borrow_mut()
+            .gdn_delta_channels(MetalGdnDeltaChannelCall {
+                shape: MetalGdnDeltaChannelShape {
+                    m: n,
+                    n_k_heads: layer.key_heads,
+                    n_v_heads: vh,
+                    conv_ld: conv_dim,
+                    ld: width + vh,
+                    z_off: 0,
+                    beta_off: width,
+                    grouped_key_heads: false,
+                    l2: MetalGdnDeltaL2::Ggml,
+                    gate: MetalGdnDeltaGate::Sigmoid,
+                },
+                eps: METAL_GDN_EPS,
+                norm_eps: c.norm_eps,
+                conv,
+                proj: strengths,
+                decay,
+                norm_w,
+                state: record,
+                out: read,
+            })
+    }
+
+    fn gdn_delta_channels_multi_state(
+        io: &StepIo<'_, Metal>,
+        layer: &delta::Delta<'_, Metal>,
+        c: delta::Channels<'_, Metal>,
+        input: Rows<'_, Metal>,
+        x_f32: &MetalBuffer,
+        r: delta::ChannelRows<'_, Metal>,
+        conv: MetalRange<'_>,
+        a: MetalRange<'_>,
+        norm_w: MetalRange<'_>,
+        states: &[delta::DeltaState<'_, Metal>],
+        positions: &[usize],
+        read: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        let n = states.len();
+        if n == 0 || n != positions.len() {
             return Err(EngError::BadRequest(format!(
-                "{}: Metal gdn_delta_channels requires value_dim == {METAL_GDN_HEAD_DIM}, got {vd}",
+                "{}: Metal multi-state per-channel delta requires equal nonempty states and positions",
                 io.family
             )));
         }
-        let (width, in_dim) = (vh * vd, c.q.k());
-        if conv_dim != 3 * width {
-            return Err(EngError::BadRequest(format!(
-                "{}: Metal gdn_delta_channels requires conv_dim == 3 * width ({}), got {conv_dim}",
-                io.family,
-                3 * width
-            )));
-        }
-        io.project(c.gate, input, r.gate_in, n)?;
-        let half_proj = |(w, dtype): (MetalRange<'_>, HalfDtype),
-                         x: &MetalBuffer,
-                         y: &MetalBuffer,
-                         rows: usize,
-                         cols: usize|
-         -> Result<(), EngError> {
-            let metal_dtype = match dtype {
-                HalfDtype::F16 => MetalDenseDtype::F16,
-                HalfDtype::Bf16 => MetalDenseDtype::Bf16,
-            };
-            io.stream.borrow_mut().dense_gemv(MetalDenseGemvCall {
-                shape: MetalDenseGemvShape::packed(n, rows, cols),
-                dtype: metal_dtype,
-                w,
-                x: x.range(0, n * cols * 4)?,
-                y: y.range(0, n * rows * 4)?,
-            })
-        };
-        half_proj(c.decay_a, x_f32, r.low, c.rank, in_dim)?;
-        half_proj(c.decay_b, r.low, r.decay_in, width, c.rank)?;
-        half_proj(c.beta, x_f32, r.beta, vh, in_dim)?;
-        half_proj(c.delta, x_f32, r.delta, vh, in_dim)?;
-        let decay = r.decay.range(0, n * width * 4)?;
-        let strengths = r.strengths.range(0, n * (width + vh) * 4)?;
+        let (vh, conv_dim) = (layer.value_heads, layer.conv_dim);
+        let width = vh * layer.value_dim;
+        let proj_ld = width + vh;
+        let (decay, strengths) =
+            metal_gdn_channels_prepare(io, layer, c, input, x_f32, r, conv, a, n)?;
         let mut frame = io.stream.borrow_mut();
-        frame.rda_pack_rows(MetalRdaPackCall {
-            rows: n,
-            heads: vh,
-            head_dim: vd,
-            lower_bound: c.lower_bound,
-            g1: r.decay_in.range(0, n * width * 4)?,
-            dt_bias: layer.dt_bias.slice(0, width * 4)?,
-            a,
-            beta: r.beta.range(0, n * vh * 4)?,
-            delta: r.delta.range(0, n * vh * 4)?,
-            g2: r.gate_in.range(0, n * width * 4)?,
-            qkv: conv,
-            decay,
-            proj: strengths,
-        })?;
-        frame.gdn_delta_channels(MetalGdnDeltaChannelCall {
-            shape: MetalGdnDeltaChannelShape {
-                m: n,
-                n_k_heads: layer.key_heads,
-                n_v_heads: vh,
-                conv_ld: conv_dim,
-                ld: width + vh,
-                z_off: 0,
-                beta_off: width,
-                grouped_key_heads: false,
-                l2: MetalGdnDeltaL2::Ggml,
-                gate: MetalGdnDeltaGate::Sigmoid,
-            },
-            eps: METAL_GDN_EPS,
-            norm_eps: c.norm_eps,
-            conv,
-            proj: strengths,
-            decay,
-            norm_w,
-            state: record,
-            out: read,
-        })
+        for (r_idx, state) in states.iter().enumerate() {
+            frame.gdn_delta_channels(MetalGdnDeltaChannelCall {
+                shape: MetalGdnDeltaChannelShape {
+                    m: 1,
+                    n_k_heads: layer.key_heads,
+                    n_v_heads: vh,
+                    conv_ld: conv_dim,
+                    ld: proj_ld,
+                    z_off: 0,
+                    beta_off: width,
+                    grouped_key_heads: false,
+                    l2: MetalGdnDeltaL2::Ggml,
+                    gate: MetalGdnDeltaGate::Sigmoid,
+                },
+                eps: METAL_GDN_EPS,
+                norm_eps: c.norm_eps,
+                conv: conv.slice(r_idx * conv_dim * 4, conv_dim * 4)?,
+                proj: strengths.slice(r_idx * proj_ld * 4, proj_ld * 4)?,
+                decay: decay.slice(r_idx * width * 4, width * 4)?,
+                norm_w,
+                state: state.record,
+                out: read.slice(r_idx * width * 4, width * 4)?,
+            })?;
+        }
+        Ok(())
     }
 
     fn hc_read(
@@ -7072,6 +7110,16 @@ impl Device for Metal {
         p0: usize,
     ) -> Result<(), EngError> {
         metal_mla_attend(io, d, rows, n, p0)
+    }
+
+    fn mla_attend_multi_cache(
+        io: &StepIo<'_, Metal>,
+        d: attend::latent::Dims,
+        rows: &attend::latent::LatentRows<'_, Metal>,
+        caches: &[attend::latent::LatentCache<'_, Metal>],
+        positions: &[usize],
+    ) -> Result<(), EngError> {
+        metal_mla_attend_multi_cache(io, d, rows, caches, positions)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7341,6 +7389,94 @@ impl Device for Metal {
 }
 
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+fn metal_gdn_channels_prepare<'a>(
+    io: &StepIo<'_, Metal>,
+    layer: &delta::Delta<'_, Metal>,
+    c: delta::Channels<'_, Metal>,
+    input: Rows<'_, Metal>,
+    x_f32: &MetalBuffer,
+    r: delta::ChannelRows<'a, Metal>,
+    conv: MetalRange<'_>,
+    a: MetalRange<'_>,
+    n: usize,
+) -> Result<(MetalRange<'a>, MetalRange<'a>), EngError> {
+    let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
+    if vd != METAL_GDN_HEAD_DIM {
+        return Err(EngError::BadRequest(format!(
+            "{}: Metal gdn_delta_channels requires value_dim == {METAL_GDN_HEAD_DIM}, got {vd}",
+            io.family
+        )));
+    }
+    let (width, in_dim) = (vh * vd, c.q.k());
+    if conv_dim != 3 * width {
+        return Err(EngError::BadRequest(format!(
+            "{}: Metal gdn_delta_channels requires conv_dim == 3 * width ({}), got {conv_dim}",
+            io.family,
+            3 * width
+        )));
+    }
+    io.project(c.gate, input, r.gate_in, n)?;
+    let half_proj = |(w, dtype): (MetalRange<'_>, HalfDtype),
+                     x: &MetalBuffer,
+                     y: &MetalBuffer,
+                     rows: usize,
+                     cols: usize|
+     -> Result<(), EngError> {
+        let metal_dtype = match dtype {
+            HalfDtype::F16 => MetalDenseDtype::F16,
+            HalfDtype::Bf16 => MetalDenseDtype::Bf16,
+        };
+        io.stream.borrow_mut().dense_gemv(MetalDenseGemvCall {
+            shape: MetalDenseGemvShape::packed(n, rows, cols),
+            dtype: metal_dtype,
+            w,
+            x: x.range(0, n * cols * 4)?,
+            y: y.range(0, n * rows * 4)?,
+        })
+    };
+    half_proj(c.decay_a, x_f32, r.low, c.rank, in_dim)?;
+    half_proj(c.decay_b, r.low, r.decay_in, width, c.rank)?;
+    half_proj(c.beta, x_f32, r.beta, vh, in_dim)?;
+    half_proj(c.delta, x_f32, r.delta, vh, in_dim)?;
+    let decay = r.decay.range(0, n * width * 4)?;
+    let strengths = r.strengths.range(0, n * (width + vh) * 4)?;
+    io.stream.borrow_mut().rda_pack_rows(MetalRdaPackCall {
+        rows: n,
+        heads: vh,
+        head_dim: vd,
+        lower_bound: c.lower_bound,
+        g1: r.decay_in.range(0, n * width * 4)?,
+        dt_bias: layer.dt_bias.slice(0, width * 4)?,
+        a,
+        beta: r.beta.range(0, n * vh * 4)?,
+        delta: r.delta.range(0, n * vh * 4)?,
+        g2: r.gate_in.range(0, n * width * 4)?,
+        qkv: conv,
+        decay,
+        proj: strengths,
+    })?;
+    Ok((decay, strengths))
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+fn validate_metal_mla_dims(family: &str, d: attend::latent::Dims) -> Result<(), EngError> {
+    if d.heads == 0
+        || d.heads > 256
+        || !d.heads.is_multiple_of(METAL_MLA_GROUP)
+        || d.rank != 512
+        || d.rot_dims != 64
+        || !(1..=512).contains(&d.key_dim)
+        || !(1..=1024).contains(&d.head_dim)
+    {
+        return Err(EngError::BadRequest(format!(
+            "{family}: Metal mla_attend requires non-zero heads<=256 multiple of {METAL_MLA_GROUP}, rank=512, rope=64, key_dim in 1..=512, head_dim in 1..=1024"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 fn metal_mla_attend(
     io: &StepIo<'_, Metal>,
     d: attend::latent::Dims,
@@ -7354,19 +7490,7 @@ fn metal_mla_attend(
             io.family
         )));
     }
-    if d.heads == 0
-        || d.heads > 256
-        || !d.heads.is_multiple_of(METAL_MLA_GROUP)
-        || d.rank != 512
-        || d.rot_dims != 64
-        || !(1..=512).contains(&d.key_dim)
-        || !(1..=1024).contains(&d.head_dim)
-    {
-        return Err(EngError::BadRequest(format!(
-            "{}: Metal mla_attend requires non-zero heads<=256 multiple of {METAL_MLA_GROUP}, rank=512, rope=64, key_dim in 1..=512, head_dim in 1..=1024",
-            io.family
-        )));
-    }
+    validate_metal_mla_dims(io.family, d)?;
     let max_rows = attend::latent::absorbed_row_cap(
         d,
         rows.absorbed.bytes(),
@@ -7447,6 +7571,111 @@ fn metal_mla_attend(
                 .range(done * out_row_bytes, piece * out_row_bytes)?,
         })?;
         done += piece;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+fn metal_mla_attend_multi_cache(
+    io: &StepIo<'_, Metal>,
+    d: attend::latent::Dims,
+    rows: &attend::latent::LatentRows<'_, Metal>,
+    caches: &[attend::latent::LatentCache<'_, Metal>],
+    positions: &[usize],
+) -> Result<(), EngError> {
+    let n = caches.len();
+    if n == 0 || n != positions.len() {
+        return Err(EngError::BadRequest(format!(
+            "{}: Metal multi-cache mla_attend requires equal nonempty caches and positions",
+            io.family
+        )));
+    }
+    if rows.step_pos.is_some() {
+        return Err(EngError::BadRequest(format!(
+            "{}: Metal multi-cache mla_attend does not accept device step_pos",
+            io.family
+        )));
+    }
+    validate_metal_mla_dims(io.family, d)?;
+    if attend::latent::absorbed_row_cap(
+        d,
+        rows.absorbed.bytes(),
+        rows.mixed.bytes(),
+        rows.part.bytes(),
+    ) == 0
+    {
+        return Err(EngError::BadRequest(format!(
+            "{}: absorbed latent scratch cannot hold one row",
+            io.family
+        )));
+    }
+    let (row, query_row, width) = (
+        d.rank + d.rot_dims,
+        d.key_dim + d.rot_dims,
+        d.heads * d.head_dim,
+    );
+    let q_row_bytes = d.heads * query_row * 4;
+    let out_row_bytes = width * 4;
+    let single_part = metal_mla_part_bytes(1, d.heads, 1)?;
+    let cap = (rows.part.bytes() / single_part).clamp(1, 128);
+    let absorbed_1 = rows.absorbed.range(0, d.heads * row * 4)?;
+    let mixed_1 = rows.mixed.range(0, d.heads * d.rank * 4)?;
+    for (r_idx, (c, &pos)) in caches.iter().zip(positions).enumerate() {
+        if pos >= c.cells {
+            return Err(EngError::ContextLimit(format!(
+                "{}: latent window slot {r_idx} position {pos} exceeds cells {}",
+                io.family, c.cells
+            )));
+        }
+    }
+    let mut frame = io.stream.borrow_mut();
+    for (r_idx, (c, &pos)) in caches.iter().zip(positions).enumerate() {
+        let keys = pos + 1;
+        let splits = keys.div_ceil(METAL_MLA_TILE).clamp(1, cap);
+        let keys_per_split = keys.div_ceil(splits).div_ceil(METAL_MLA_TILE) * METAL_MLA_TILE;
+        let part_range = rows
+            .part
+            .range(0, metal_mla_part_bytes(1, d.heads, splits)?)?;
+        frame.mla_q_absorb(MetalMlaQAbsorbCall {
+            n: 1,
+            heads: d.heads,
+            nope: d.key_dim,
+            rope: d.rot_dims,
+            rank: d.rank,
+            qb: rows.query.range(r_idx * q_row_bytes, q_row_bytes)?,
+            wk_b: rows.key_factor,
+            qeff: absorbed_1,
+        })?;
+        frame.mla_attn(MetalMlaAttnCall {
+            n: 1,
+            heads: d.heads,
+            rank: d.rank,
+            rope: d.rot_dims,
+            pos0: pos,
+            splits,
+            keys_per_split,
+            scale: d.scale,
+            qeff: absorbed_1,
+            cache: c.cache.slice(0, keys * row * 2)?,
+            part: part_range,
+        })?;
+        frame.mla_reduce(MetalMlaReduceCall {
+            n: 1,
+            heads: d.heads,
+            rank: d.rank,
+            splits,
+            part: part_range,
+            mix: mixed_1,
+        })?;
+        frame.mla_project(MetalMlaProjectCall {
+            n: 1,
+            heads: d.heads,
+            rank: d.rank,
+            v: d.head_dim,
+            mix: mixed_1,
+            wv_b: rows.value_factor,
+            out: rows.attended.range(r_idx * out_row_bytes, out_row_bytes)?,
+        })?;
     }
     Ok(())
 }

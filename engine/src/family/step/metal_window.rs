@@ -46,23 +46,24 @@ pub(super) fn supports_batched_window(
         return false;
     }
     layers.iter().all(|layer| {
-        matches!(layer.site, Site::Plain | Site::PostNorm { scale: None, .. })
-            && match &layer.mixer {
-                Mixer::Attend {
-                    scoring: attend::Scoring::Rotary { .. },
-                    ..
-                }
-                | Mixer::None => true,
-                Mixer::Delta { names, .. } => matches!(names.rule, delta::RuleNames::Heads { .. }),
-                _ => false,
+        matches!(
+            layer.site,
+            Site::Plain | Site::PostNorm { scale: None, .. } | Site::Mixed { .. }
+        ) && match &layer.mixer {
+            Mixer::Attend {
+                scoring: attend::Scoring::Rotary { .. } | attend::Scoring::Latent(_),
+                ..
             }
-            && matches!(
-                layer.forward,
-                Forward::Dense(_)
-                    | Forward::DenseUngated { .. }
-                    | Forward::Routed(_)
-                    | Forward::None
-            )
+            | Mixer::None => true,
+            Mixer::Delta { names, .. } => matches!(
+                names.rule,
+                delta::RuleNames::Heads { .. } | delta::RuleNames::Channels { .. }
+            ),
+            _ => false,
+        } && matches!(
+            layer.forward,
+            Forward::Dense(_) | Forward::DenseUngated { .. } | Forward::Routed(_) | Forward::None
+        )
     })
 }
 
@@ -225,6 +226,29 @@ impl Visits for MetalWindowWalk<'_> {
                     caches.push(cache);
                 }
                 attend::mix_multi_cache(&io, &resolved, &rows, &caches, self.positions)
+            }
+            Mixer::Attend {
+                scoring: attend::Scoring::Latent(names),
+                slot,
+            } => {
+                let (dims, rows) = self.runner.latent(*slot, n)?;
+                let row = dims.rank + dims.rot_dims;
+                let mut caches = Vec::with_capacity(self.states.len());
+                for state in self.states {
+                    let cells = state.rows();
+                    let cache_bytes = cells
+                        .checked_mul(row)
+                        .and_then(|v| v.checked_mul(2))
+                        .ok_or_else(|| {
+                            EngError::BadRequest(format!(
+                                "{}: latent cache bytes overflow for slot {slot}",
+                                self.runner.family()
+                            ))
+                        })?;
+                    let cache = state.key_buffer(*slot)?.range(0, cache_bytes)?;
+                    caches.push(attend::latent::LatentCache { cache, cells });
+                }
+                attend::latent::mix_multi_cache(&io, names, dims, &rows, &caches, self.positions)
             }
             Mixer::Delta { names, slot } => {
                 let (dims, channel) = self.runner.delta()?;
