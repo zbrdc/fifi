@@ -360,6 +360,7 @@ where
         MetalPartHost, metal_pooled_sessions_from_env, open_metal_pooled_sessions,
         resolve_metal_pooled_max_seqs,
     };
+    use std::sync::Arc;
 
     let MetalLaunchSpec {
         label,
@@ -391,13 +392,20 @@ where
         let t0 = std::time::Instant::now();
         let runner = open_runner(&gguf_path, cache_rows, max_chunk)?;
         stages.begin("warming Metal pipelines");
-        let pooled_reuse_disabled = pooled_max_seqs.is_some() && reuse_limits.is_some();
+        let pooled_meta = pooled_max_seqs.map(|_| {
+            (
+                runner.state_layout().clone(),
+                runner.weights_hex().to_owned(),
+                runner.kv_format_tag(),
+                runner.is_derived_enabled(),
+            )
+        });
         let serial_reuse_limits = if pooled_max_seqs.is_some() {
             None
         } else {
             reuse_limits
         };
-        let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
+        let (exec, live_bytes, mut prefix_note) = warm_and_build_metal_step_executor(
             runner,
             eos.clone(),
             sampler_vocab,
@@ -410,7 +418,7 @@ where
                 adapter,
                 kv_cache: kv_cache.as_ref(),
                 text_identity: &text_identity,
-                numeric_path,
+                numeric_path: numeric_path.clone(),
                 default_on,
             },
         )?;
@@ -420,17 +428,39 @@ where
             None => "f16".to_owned(),
         };
         if let Some(pooled_max_seqs) = pooled_max_seqs {
-            if pooled_reuse_disabled {
-                eprintln!(
-                    "{label}: prefix reuse disabled on pooled Metal (full-KV snapshots not yet wired)"
-                );
-            }
             let ledger = exec.resource_ledger_arc().ok_or_else(|| {
                 EngError::BadRequest(format!(
                     "{label}: pooled Metal executor requires an authoritative ResourceLedger"
                 ))
             })?;
-            let host = MetalPartHost::new(exec, eos, sampler_vocab, cache_rows, ledger);
+            let mut host =
+                MetalPartHost::new(exec, eos, sampler_vocab, cache_rows, Arc::clone(&ledger));
+            if let Some(limits) = reuse_limits
+                && let Some((state_layout, weights_hex, kv_fmt_tag, is_derived)) = pooled_meta
+                && !is_derived
+            {
+                let full_numeric = metal_numeric_path_with_kv(&numeric_path, kv_fmt_tag);
+                let mut reuse = crate::family::step::state_disk::HostSnapshotReuse::open_explicit(
+                    label,
+                    family_dir,
+                    adapter,
+                    "metal",
+                    kv_cache.as_ref(),
+                    true,
+                    weights_hex,
+                    &text_identity,
+                    &state_layout,
+                    full_numeric,
+                    limits,
+                )?;
+                reuse.attach_resource_ledger(&ledger);
+                prefix_note = if reuse.has_disk_tier() {
+                    ", prefix_reuse=true (full-kv+disk)".to_owned()
+                } else {
+                    ", prefix_reuse=true (full-kv)".to_owned()
+                };
+                host = host.with_snapshot_reuse(reuse);
+            }
             let (pooled, seed) = open_metal_pooled_sessions(host, pooled_max_seqs, false)?;
             eprintln!(
                 "{label}: loaded {} in {load_s:.2}s ({selection_note}, kv={kv_tag}, pooled_max_seqs={}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",

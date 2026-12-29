@@ -22,7 +22,7 @@ use super::recipe::{Forward, Layer, Mixer, Model, Scoring, Site, Walk, gate_fuse
 use super::rows::{Device, HyperDtype, Metal, Out, Rows, StepIo, q8};
 use super::scratch::{Core, OnMetal, Widths, Zeroed};
 use super::site::{self, Gated, GatedWeights};
-use super::snapshot::SnapshotShape;
+use super::snapshot::{SnapshotShape, StateSnapshot};
 use super::state::State;
 use super::state_disk::{RowStreamingReassembler, SparseSlotParts, export_sparse_snapshot_slot};
 use super::walk::{self, Visits};
@@ -2259,6 +2259,50 @@ impl MetalStepRunner {
         &self.snapshot_shape
     }
 
+    pub(crate) fn state_layout(&self) -> &StepStateLayout {
+        &self.state_layout
+    }
+
+    pub(crate) fn export_snapshot(&self, fed: usize) -> Result<StateSnapshot, EngError> {
+        if self.ngram.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: full-KV snapshot export is not supported with n-gram PLE state",
+                self.family
+            )));
+        }
+        if self.is_derived_enabled() {
+            return Err(EngError::BadRequest(format!(
+                "{}: full-KV snapshot export is not supported with FIFI_KVQ_DERIVED_STATE=1",
+                self.family
+            )));
+        }
+        self.state.export_metal_snapshot(&self.frame, fed)
+    }
+
+    pub(crate) fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<(), EngError> {
+        if self.ngram.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: full-KV snapshot import is not supported with n-gram PLE state",
+                self.family
+            )));
+        }
+        if self.is_derived_enabled() {
+            return Err(EngError::BadRequest(format!(
+                "{}: full-KV snapshot import is not supported with FIFI_KVQ_DERIVED_STATE=1",
+                self.family
+            )));
+        }
+        self.state
+            .import_metal_snapshot_at(&self.frame, snap, snap.fed())?;
+        self.streaming_restore = None;
+        self.attn_status.write(0, &0u32.to_le_bytes())?;
+        if let Some((_, scratch)) = &self.moe {
+            scratch.status.write(0, &0u32.to_le_bytes())?;
+        }
+        self.derived.reset();
+        Ok(())
+    }
+
     pub(crate) fn position_encoding(&self) -> &PositionEncoding {
         &self.position_encoding
     }
@@ -3800,6 +3844,16 @@ impl MetalTokenStepper {
 
     pub(crate) fn runner_mut(&mut self) -> &mut MetalStepRunner {
         &mut self.runner
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    pub(crate) fn set_restored_pos(&mut self, fed: usize) {
+        self.fed = fed;
+        self.failed = false;
+        self.generation = self.generation.saturating_add(1);
     }
 
     pub(crate) fn swap_part_state(

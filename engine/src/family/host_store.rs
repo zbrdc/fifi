@@ -55,7 +55,13 @@ pub(crate) fn admit_entry(
 /// Computes the live host-memory budget for a budgeted prefix save (`held_bytes + payload_spare`)
 /// against [`HostFacts`], preserving the OS memory reserve floor. Returns `(limit, Some(spare))`
 /// when host facts are readable, or `(u64::MAX, None)` when unavailable (matching [`admit_entry`]).
-#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn live_snapshot_budget(what: &'static str, held_bytes: u64) -> (u64, Option<u64>) {
     match HostFacts::read(what, what) {
         Ok(facts) => {

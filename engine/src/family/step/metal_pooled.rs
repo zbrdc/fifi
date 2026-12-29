@@ -9,12 +9,13 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use super::metal_runner::{MetalStepRunner, MetalTokenStepper};
 use super::state::State;
-use super::state_disk::RowStreamingReassembler;
+use super::state_disk::{HostSnapshotReuse, RowStreamingReassembler};
 use crate::EngError;
 use crate::family::executor::{
     AsyncDiskPromoteStart, BackgroundPhase, ExecutorOps, GenerationState, PrefillPairOutcome,
     SerialDecode, SessionCapacityBounds,
 };
+use crate::family::kv_disk::SharedDiskBudget;
 use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::pooled_sessions::{PartHost, PooledSession, PooledSessions};
 use crate::family::sampler::Sampler;
@@ -22,6 +23,7 @@ use crate::family::scoring::{CompactRow, ScoreOutput, ScoreRequest};
 use crate::family::session::{DecodeSession, Kept, SaveKind, StoreLimits, TokenStepper};
 use crate::kernels::metal::DeviceBuffer as MetalBuffer;
 use crate::sched::job::{DormantReport, PrefixReport};
+use crate::sched::slo::PrefixCatalogEntry;
 use crate::tokenizer::DecodeBatch;
 
 type Result<T, E = EngError> = std::result::Result<T, E>;
@@ -85,6 +87,7 @@ pub(crate) struct MetalPartHost {
     sampler_vocab: usize,
     ledger: Arc<ResourceLedger>,
     batched_window: bool,
+    reuse: Option<HostSnapshotReuse>,
 }
 
 impl MetalPartHost {
@@ -103,12 +106,19 @@ impl MetalPartHost {
             sampler_vocab,
             ledger,
             batched_window: false,
+            reuse: None,
         }
     }
 
     /// Opts this pooled host into multi-row batched Metal decode windows.
     pub(crate) fn with_batched_window(mut self, enabled: bool) -> Self {
         self.batched_window = enabled;
+        self
+    }
+
+    /// Attaches a full-KV [`HostSnapshotReuse`] store for pooled Metal prefix reuse.
+    pub(crate) fn with_snapshot_reuse(mut self, reuse: HostSnapshotReuse) -> Self {
+        self.reuse = Some(reuse);
         self
     }
 
@@ -219,41 +229,86 @@ impl ExecutorOps for MetalPartHost {
         self.serial.request_prefill_piece(st)
     }
 
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        self.serial.set_tenant_scope(scope);
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.set_tenant_scope(scope);
+        }
+    }
+
     fn prefix_limits(&self) -> StoreLimits {
-        StoreLimits::NONE
+        self.reuse
+            .as_ref()
+            .map_or(StoreLimits::NONE, HostSnapshotReuse::prefix_limits)
     }
 
     fn prefix_store_active(&self) -> bool {
-        false
+        self.reuse
+            .as_ref()
+            .is_some_and(HostSnapshotReuse::has_prefix)
     }
 
     fn prefix_block_spacing(&self) -> Option<usize> {
-        None
+        self.prefix_store_active()
+            .then(crate::family::session::prefix_block_spacing)
+            .flatten()
     }
 
-    fn save_prefix(&mut self, _st: &Self::Session, _key: &[u32], _kind: SaveKind) -> Result<bool> {
-        Ok(false)
+    fn save_prefix(&mut self, st: &Self::Session, key: &[u32], kind: SaveKind) -> Result<bool> {
+        if !self.prefix_store_active() || self.serial.step().is_failed() {
+            return Ok(false);
+        }
+        let Some(mut reuse) = self.reuse.take() else {
+            return Ok(false);
+        };
+        let fed = self.serial.step().fed();
+        let saved = reuse.save(st, fed, key, kind, MetalPartHost::LABEL, || {
+            self.serial.step().runner().export_snapshot(fed)
+        });
+        self.reuse = Some(reuse);
+        saved
     }
 
-    fn restore_prefix(&mut self, _st: &mut Self::Session, _prompt: &[u32]) -> Result<usize> {
-        Ok(0)
+    fn restore_prefix(&mut self, st: &mut Self::Session, prompt: &[u32]) -> Result<usize> {
+        if !self.prefix_store_active() {
+            return Ok(0);
+        }
+        let Some(mut reuse) = self.reuse.take() else {
+            return Ok(0);
+        };
+        let covered = reuse.restore(st, prompt, |snap| {
+            let fed = snap.fed();
+            self.serial.step_mut().runner_mut().import_snapshot(snap)?;
+            self.serial.step_mut().set_restored_pos(fed);
+            Ok(())
+        });
+        self.reuse = Some(reuse);
+        covered
     }
 
     fn restore_prefix_under(
         &mut self,
-        _st: &mut Self::Session,
-        _prompt: &[u32],
+        st: &mut Self::Session,
+        prompt: &[u32],
         _tip: usize,
     ) -> Result<usize> {
-        Ok(0)
+        self.restore_prefix(st, prompt)
     }
 
     fn prefix_report(&self) -> Option<PrefixReport> {
-        None
+        self.reuse
+            .as_ref()
+            .and_then(HostSnapshotReuse::prefix_report)
+    }
+
+    fn prefix_catalog(&self) -> Vec<PrefixCatalogEntry> {
+        self.reuse
+            .as_ref()
+            .map_or_else(Vec::new, HostSnapshotReuse::prefix_catalog)
     }
 
     fn dormant_report(&self) -> Option<DormantReport> {
-        self.serial.dormant_report()
+        None
     }
 
     fn kv_dtype_label(&self) -> Option<String> {
@@ -264,8 +319,10 @@ impl ExecutorOps for MetalPartHost {
         self.serial.kv_transform()
     }
 
-    fn evict_one_prefix_entry(&mut self, _protect: Option<u64>) -> Option<u64> {
-        None
+    fn evict_one_prefix_entry(&mut self, protect: Option<u64>) -> Option<u64> {
+        self.reuse
+            .as_mut()
+            .and_then(|reuse| reuse.evict_one_prefix_entry(protect))
     }
 
     fn restored_anchor_of(&self, _st: &Self::Session) -> Option<u64> {
@@ -277,52 +334,74 @@ impl ExecutorOps for MetalPartHost {
     }
 
     fn background_pending(&self) -> bool {
-        self.serial.background_pending()
+        self.reuse
+            .as_ref()
+            .is_some_and(HostSnapshotReuse::background_pending)
     }
 
     fn background_step(&mut self) {
-        self.serial.background_step();
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.background_step();
+        }
     }
 
     fn background_step_phase(&mut self, phase: BackgroundPhase) {
-        self.serial.background_step_phase(phase);
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.background_step_phase(phase);
+        }
     }
 
     fn background_drain(&mut self) {
-        self.serial.background_drain();
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.background_drain();
+        }
     }
 
     fn has_disk_tier(&self) -> bool {
-        false
+        self.reuse
+            .as_ref()
+            .is_some_and(HostSnapshotReuse::has_disk_tier)
     }
 
     fn start_async_disk_promote(
         &mut self,
-        _prompt: &[u32],
+        prompt: &[u32],
         _tip: Option<usize>,
-        _cancel: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
     ) -> AsyncDiskPromoteStart {
-        AsyncDiskPromoteStart::NotNeeded
+        self.reuse
+            .as_mut()
+            .map_or(AsyncDiskPromoteStart::NotNeeded, |reuse| {
+                reuse.start_async_disk_promote(prompt, cancel)
+            })
     }
 
     fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
-        self.serial.poll_async_disk_promotes()
+        self.reuse
+            .as_mut()
+            .map_or_else(Vec::new, HostSnapshotReuse::poll_async_disk_promotes)
     }
 
     fn cancel_async_disk_promote_id(&mut self, id: u64) {
-        self.serial.cancel_async_disk_promote_id(id);
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.cancel_async_disk_promote_id(id);
+        }
     }
 
     fn cancel_async_disk_promote(&mut self) {
-        self.serial.cancel_async_disk_promote();
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.cancel_async_disk_promote();
+        }
     }
 
     fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
         Some(Arc::clone(&self.ledger))
     }
 
-    fn shared_disk_budget(&mut self) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
-        self.serial.shared_disk_budget()
+    fn shared_disk_budget(&mut self) -> Option<Arc<SharedDiskBudget>> {
+        self.reuse
+            .as_mut()
+            .and_then(HostSnapshotReuse::shared_disk_budget)
     }
 
     fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {
@@ -531,6 +610,24 @@ impl PartHost for MetalPartHost {
 
     fn direct_window_rows(&self) -> usize {
         self.runner().direct_window_rows()
+    }
+
+    fn prefix_store_match_len(&self, prompt: &[u32]) -> usize {
+        self.reuse
+            .as_ref()
+            .map_or(0, |reuse| reuse.prefix_store_match_len(prompt))
+    }
+
+    fn disk_match_len(&self, prompt: &[u32]) -> usize {
+        self.reuse
+            .as_ref()
+            .map_or(0, |reuse| reuse.disk_match_len(prompt))
+    }
+
+    fn shared_disk_budget(&mut self) -> Option<Arc<SharedDiskBudget>> {
+        self.reuse
+            .as_mut()
+            .and_then(HostSnapshotReuse::shared_disk_budget)
     }
 
     fn step_parts_logits(
@@ -1755,5 +1852,165 @@ mod tests {
         let _ = pooled.decode(&mut s1, &mut g1).expect("decode s1");
         assert_eq!(pooled.history(&s0).last().copied(), Some(ref_tok_a));
         assert_eq!(pooled.history(&s1).last().copied(), Some(ref_tok_b));
+    }
+
+    fn verify_full_kv_prefix_reuse_case(
+        name: &str,
+        model: &std::path::Path,
+        runner: MetalStepRunner,
+        ref_host: &mut MetalPartHost,
+        ctx: usize,
+    ) {
+        let shape = runner.snapshot_shape().clone();
+        let reuse = HostSnapshotReuse::new(
+            StoreLimits {
+                roots: 4,
+                entries: 8,
+            },
+            None,
+            shape,
+            ctx,
+        );
+        let host = wrap_runner(runner, ctx).with_snapshot_reuse(reuse);
+        let (mut pooled, mut s0) = open_metal_pooled_sessions(host, 2, false).expect("open pooled");
+        let mut s1 = pooled.new_session().expect("s1");
+        assert!(pooled.prefix_store_active(), "{name}: prefix store active");
+        assert!(
+            pooled.prefix_limits().entries >= 8,
+            "{name}: prefix limits active"
+        );
+        assert_eq!(
+            pooled.prefix_block_spacing(),
+            crate::family::session::prefix_block_spacing(),
+            "{name}: prefix_block_spacing forwarded"
+        );
+        assert!(!pooled.has_disk_tier(), "{name}: disk tier off");
+
+        let prompt_a_prefix: Vec<u32> = (0..17).map(|i| ((i * 5 + 1) % 30) as u32).collect();
+        let mut prompt_a_ext = prompt_a_prefix.clone();
+        prompt_a_ext.extend_from_slice(&[9, 14, 3, 21]);
+        let prompt_b: Vec<u32> = (0..20).map(|i| ((i * 7 + 3) % 30) as u32).collect();
+
+        ref_host
+            .feed_rows(&prompt_a_ext[..prompt_a_ext.len() - 1])
+            .expect("ref prefill");
+        let ref_tok = argmax(
+            &ref_host
+                .logits(*prompt_a_ext.last().unwrap())
+                .expect("ref logits"),
+        );
+
+        let tok = test_tokenizer(32);
+        pooled.set_tenant_scope(Some("tenant-a"));
+        pooled.reset(&mut s0).expect("reset s0");
+        pooled
+            .prefill(&mut s0, &prompt_a_prefix)
+            .expect("prefill s0 prefix");
+        assert!(
+            pooled
+                .save_prefix(&s0, &prompt_a_prefix, SaveKind::Periodic)
+                .expect("save_prefix"),
+            "{name}: expected snapshot save"
+        );
+        assert_eq!(
+            pooled.prefix_report().expect("report").entries,
+            1,
+            "{name}: expected 1 entry"
+        );
+
+        // Poison s1's MetalPart with a completely different prompt before restoring tenant-a's snapshot.
+        pooled.reset(&mut s1).expect("reset s1 poison");
+        pooled
+            .prefill(&mut s1, &prompt_b)
+            .expect("prefill s1 poison");
+        pooled.reset(&mut s1).expect("reset s1 restore");
+        let covered = pooled
+            .restore_prefix(&mut s1, &prompt_a_ext)
+            .expect("restore s1");
+        assert_eq!(covered, prompt_a_prefix.len(), "{name}: expected full hit");
+        pooled
+            .prefill(&mut s1, &prompt_a_ext[covered..])
+            .expect("prefill s1 tail");
+        let mut g1 =
+            GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(1);
+        let _ = pooled.decode(&mut s1, &mut g1).expect("decode s1");
+        assert_eq!(
+            pooled.history(&s1).last().copied(),
+            Some(ref_tok),
+            "{name}: restored full-KV output must match solo reference"
+        );
+
+        // Cross-tenant isolation: tenant-b must miss tenant-a's saved prefix; tenant-a still hits.
+        pooled.set_tenant_scope(Some("tenant-b"));
+        pooled.reset(&mut s1).expect("reset s1 tenant-b");
+        assert_eq!(
+            pooled
+                .restore_prefix(&mut s1, &prompt_a_ext)
+                .expect("restore tenant-b"),
+            0,
+            "{name}: tenant-b must not see tenant-a prefix"
+        );
+        pooled.set_tenant_scope(Some("tenant-a"));
+        pooled.reset(&mut s1).expect("reset s1 tenant-a");
+        assert_eq!(
+            pooled
+                .restore_prefix(&mut s1, &prompt_a_ext)
+                .expect("restore tenant-a"),
+            prompt_a_prefix.len(),
+            "{name}: tenant-a must still hit"
+        );
+        assert!(
+            pooled.evict_one_prefix_entry(None).is_some(),
+            "{name}: evict should free saved entry"
+        );
+        assert_eq!(
+            pooled.prefix_report().expect("report after evict").entries,
+            0,
+            "{name}: store should be empty after eviction"
+        );
+        let _ = model;
+    }
+
+    #[test]
+    fn metal_pooled_sessions_full_kv_prefix_reuse_isolates_parts_and_tenants() {
+        let ctx = 2 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Muse F16
+        let muse_path = dir.path().join("muse-fkv.gguf");
+        write_synthetic_muse_gguf_with_ctx(&muse_path, ctx as u32);
+        let runner =
+            MetalStepRunner::open_gguf_muse_with_kv_format(&muse_path, ctx, 16, KvFormat::F16)
+                .expect("open muse f16");
+        let mut ref_host = make_host(&muse_path, ctx, KvFormat::F16);
+        verify_full_kv_prefix_reuse_case("muse_f16", &muse_path, runner, &mut ref_host, ctx);
+        drop(ref_host);
+
+        // 2. Muse KV_INT8_G32
+        let runner =
+            MetalStepRunner::open_gguf_muse_with_kv_format(&muse_path, ctx, 16, KV_INT8_G32)
+                .expect("open muse int8");
+        let mut ref_host = make_host(&muse_path, ctx, KV_INT8_G32);
+        verify_full_kv_prefix_reuse_case("muse_int8", &muse_path, runner, &mut ref_host, ctx);
+        drop(ref_host);
+
+        // 3. Mellum SWA + MoE
+        let mellum_path = dir.path().join("mellum-fkv.gguf");
+        write_synthetic_mellum_gguf_with_arch_and_ctx(&mellum_path, "mellum2", ctx as u32);
+        let runner =
+            MetalStepRunner::open_gguf_mellum_with_kv_format(&mellum_path, ctx, 16, KvFormat::F16)
+                .expect("open mellum f16");
+        let mut ref_host = make_mellum_host(&mellum_path, ctx, 16, KvFormat::F16);
+        verify_full_kv_prefix_reuse_case("mellum_f16", &mellum_path, runner, &mut ref_host, ctx);
+        drop(ref_host);
+
+        // 4. Qwen35MoE DeltaNet + MoE
+        let qwen_path = dir.path().join("qwen-fkv.gguf");
+        write_synthetic_qwen35moe_gguf_with_ctx(&qwen_path, ctx as u32);
+        let runner =
+            MetalStepRunner::open_gguf_qwen_with_kv_format(&qwen_path, ctx, 16, KvFormat::F16)
+                .expect("open qwen f16");
+        let mut ref_host = make_qwen_host(&qwen_path, ctx, 16, KvFormat::F16);
+        verify_full_kv_prefix_reuse_case("qwen_f16", &qwen_path, runner, &mut ref_host, ctx);
     }
 }

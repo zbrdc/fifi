@@ -17,7 +17,10 @@ use super::rows::{DefaultBuffer, DefaultDevice, Device};
 use super::scratch::Alloc;
 #[cfg(all(test, feature = "native-cuda"))]
 use super::snapshot::{PartKind, SnapshotPart};
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 pub(crate) use super::snapshot::{
     SnapshotShape, StateSnapshot, VisitSnapshotShape, WindowSnapshotSpec,
     check_snapshot_plane_format, snapshot_plane_bytes_with_transform,
@@ -1094,6 +1097,476 @@ impl State<crate::kernels::metal::DeviceBuffer> {
         f.drain()?;
         Ok(grown)
     }
+
+    /// Exports carried recurrent buffers and the kept rows of every attention plane on Metal into
+    /// a canonical host [`StateSnapshot`], draining pending GPU work before CPU reads.
+    pub(crate) fn export_metal_snapshot(
+        &self,
+        frame: &crate::kernels::metal::MetalFrame,
+        fed: usize,
+    ) -> Result<StateSnapshot, EngError> {
+        self.check_snapshot(fed, 0)?;
+        frame.drain()?;
+        let shape = self.snapshot_shape();
+        let mut data = try_alloc_zeroed(shape.bytes(fed)?)?;
+        let spans = self.collect_owned_snapshot_spans(&shape, fed, fed)?;
+        for span in &spans {
+            let buf = self.span_buffer(span.target)?;
+            let bytes = buf.read(span.dev_off, span.len)?;
+            data[span.host_off..span.host_off + span.len].copy_from_slice(&bytes);
+        }
+        StateSnapshot::from_parts(shape, fed, data)
+    }
+
+    /// Restores a canonical host [`StateSnapshot`] into this Metal state at `target_fed`
+    /// (`<= snap.fed()`). Validates layout before writing and clears state on any write error.
+    pub(crate) fn import_metal_snapshot_at(
+        &self,
+        frame: &crate::kernels::metal::MetalFrame,
+        snap: &StateSnapshot,
+        target_fed: usize,
+    ) -> Result<(), EngError> {
+        self.validate_import(snap, target_fed)?;
+        frame.drain()?;
+        let spans = self.collect_owned_snapshot_spans(&snap.shape, snap.fed, target_fed)?;
+        self.lifecycle(StateTransition::Restore);
+        let result = (|| -> Result<(), EngError> {
+            for span in &spans {
+                let buf = self.span_buffer(span.target)?;
+                buf.write(
+                    span.dev_off,
+                    &snap.data[span.host_off..span.host_off + span.len],
+                )?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.reset_on::<super::rows::Metal>(frame);
+            let _ = frame.drain();
+        }
+        result
+    }
+}
+
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+trait SnapshotBuf {
+    fn snapshot_bytes(&self) -> usize;
+    fn snapshot_physical_bytes(&self) -> Option<usize> {
+        None
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+impl SnapshotBuf for DefaultBuffer {
+    fn snapshot_bytes(&self) -> usize {
+        self.bytes()
+    }
+
+    fn snapshot_physical_bytes(&self) -> Option<usize> {
+        self.vmm().map(|_| self.physical_device_bytes())
+    }
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+impl SnapshotBuf for crate::kernels::metal::DeviceBuffer {
+    fn snapshot_bytes(&self) -> usize {
+        self.bytes()
+    }
+}
+
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+impl<B: SnapshotBuf> State<B> {
+    /// The parts of a snapshot of this state, in the order its buffer holds them (see
+    /// [`SnapshotShape`]), with zero rollback slack on windowed visits.
+    pub(crate) fn snapshot_shape(&self) -> SnapshotShape {
+        self.snapshot_shape_for_slack(0)
+    }
+
+    /// Snapshot shape carrying `rollback_slack` extra positions per windowed visit for shortened
+    /// restores. Refuses `rollback_slack` exceeding any windowed visit's configured ring slack.
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn snapshot_shape_with_slack(
+        &self,
+        rollback_slack: usize,
+    ) -> Result<SnapshotShape, EngError> {
+        for (slot, spec) in self.visit_meta.iter().enumerate() {
+            if let Some(sw) = spec.sliding
+                && rollback_slack > sw.slack
+            {
+                return Err(EngError::BadRequest(format!(
+                    "step state snapshot: visit {slot} rollback slack {rollback_slack} exceeds ring slack {}",
+                    sw.slack
+                )));
+            }
+        }
+        Ok(self.snapshot_shape_for_slack(rollback_slack))
+    }
+
+    fn snapshot_shape_for_slack(&self, rollback_slack: usize) -> SnapshotShape {
+        SnapshotShape {
+            recurrent_kind: self.recurrent_kind,
+            ring: self.ring.as_ref().map(SnapshotBuf::snapshot_bytes),
+            record: self.record.as_ref().map(SnapshotBuf::snapshot_bytes),
+            extra_fixed: self.raw_rings.as_ref().map(SnapshotBuf::snapshot_bytes),
+            visits: self
+                .visit_meta
+                .iter()
+                .map(|spec| VisitSnapshotShape {
+                    row_shape: spec.row_shape,
+                    k_format: spec.k_format,
+                    v_format: spec.v_format,
+                    window: spec.sliding.map(|sw| WindowSnapshotSpec {
+                        window: sw.window,
+                        rollback_slack,
+                    }),
+                    indexer: spec.indexer,
+                })
+                .collect(),
+            visit_transforms: SnapshotShape::normalize_visit_transforms(
+                self.visit_meta.iter().map(|spec| spec.transform),
+            ),
+            position_encoding: self.position_encoding.clone(),
+            recurrence: crate::family::kv_disk::RecurrenceDescriptor::stock(),
+        }
+    }
+
+    /// Refuses a snapshot of `fed` positions that this state cannot give: derived-ring KV
+    /// backing, more positions than it holds, unsupported KV formats, invalid sliding-window
+    /// slack, or internal metadata drift.
+    fn check_snapshot(&self, fed: usize, rollback_slack: usize) -> Result<(), EngError> {
+        if self.derived_ring {
+            return Err(EngError::BadRequest(
+                "step state snapshot: derived_ring KV backing is unsupported".into(),
+            ));
+        }
+        if fed > self.rows {
+            return Err(EngError::BadRequest(format!(
+                "step state snapshot: fed {fed} exceeds capacity {} rows",
+                self.rows
+            )));
+        }
+        if self.keys.len() != self.values.len()
+            || self.keys.len() != self.visit_meta.len()
+            || self.keys.len() != self.index_keys.len()
+        {
+            return Err(EngError::BadRequest(
+                "step state snapshot: attention visit count mismatch".into(),
+            ));
+        }
+        for (slot, (spec, (k_buf, v_buf))) in self
+            .visit_meta
+            .iter()
+            .zip(self.keys.iter().zip(&self.values))
+            .enumerate()
+        {
+            check_snapshot_plane_layout(
+                slot,
+                "key",
+                spec,
+                spec.k_format,
+                (spec.k_hi_offset, spec.k_scales_offset, spec.k_sink_offset),
+                k_buf,
+            )?;
+            match (spec.v_format, v_buf) {
+                (Some(vf), Some(vb)) => check_snapshot_plane_layout(
+                    slot,
+                    "value",
+                    spec,
+                    vf,
+                    (spec.v_hi_offset, spec.v_scales_offset, spec.v_sink_offset),
+                    vb,
+                )?,
+                (None, None) => {}
+                _ => {
+                    return Err(EngError::BadRequest(format!(
+                        "step state snapshot: visit {slot} value plane presence mismatch"
+                    )));
+                }
+            }
+            match (spec.indexer, self.index_keys.get(slot)) {
+                (Some(indexer), Some(Some(ib))) => {
+                    let i_bytes = indexer.index_key_bytes(spec.physical_rows)?;
+                    if ib.snapshot_bytes() != i_bytes {
+                        return Err(EngError::BadRequest(format!(
+                            "step state snapshot: visit {slot} indexer key plane layout drift"
+                        )));
+                    }
+                }
+                (None, None | Some(None)) => {}
+                _ => {
+                    return Err(EngError::BadRequest(format!(
+                        "step state snapshot: visit {slot} indexer key plane presence mismatch"
+                    )));
+                }
+            }
+            if let Some(sw) = spec.sliding {
+                sw.validate()?;
+                if spec.physical_rows != sw.ring_capacity {
+                    return Err(EngError::BadRequest(format!(
+                        "step state snapshot: visit {slot} physical rows {} != ring capacity {}",
+                        spec.physical_rows, sw.ring_capacity
+                    )));
+                }
+                let _ = sw.stored_range(fed, rollback_slack)?;
+            } else if fed > spec.physical_rows {
+                return Err(EngError::BadRequest(format!(
+                    "step state snapshot: visit {slot} fed {fed} exceeds physical capacity {} rows",
+                    spec.physical_rows
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates that `snap` can be restored into `self` at `target_fed` (`<= snap.fed`),
+    /// explicitly refusing derived-ring KV backing and any mismatch in recurrent kind, ring/record
+    /// byte size, position encoding, visit count, head geometry, KV format, window length, ring
+    /// capacity, or uncovered shortened restore.
+    fn validate_import(&self, snap: &StateSnapshot, target_fed: usize) -> Result<(), EngError> {
+        if self.derived_ring {
+            return Err(EngError::BadRequest(
+                "step state restore: derived_ring KV backing is unsupported".into(),
+            ));
+        }
+        if target_fed > snap.fed {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: target fed {target_fed} exceeds snapshot fed {}",
+                snap.fed
+            )));
+        }
+        if target_fed > self.rows {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: target fed {target_fed} exceeds session capacity {} rows",
+                self.rows
+            )));
+        }
+        if snap.first_stored_rows.len() != snap.shape.visits.len() {
+            return Err(EngError::BadRequest(
+                "step state restore: snapshot first_stored_rows count does not match visits".into(),
+            ));
+        }
+        let has_recurrent = self.ring.is_some() || self.record.is_some();
+        if snap.shape.recurrent_kind != self.recurrent_kind
+            || snap.shape.ring != self.ring.as_ref().map(SnapshotBuf::snapshot_bytes)
+            || snap.shape.record != self.record.as_ref().map(SnapshotBuf::snapshot_bytes)
+        {
+            return Err(EngError::BadRequest(
+                "step state restore: recurrent state kind or size mismatch".into(),
+            ));
+        }
+        if snap.shape.extra_fixed != self.raw_rings.as_ref().map(SnapshotBuf::snapshot_bytes) {
+            return Err(EngError::BadRequest(
+                "step state restore: auxiliary fixed rings mismatch".into(),
+            ));
+        }
+        if target_fed < snap.fed && self.raw_rings.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: indexer keys require exact restore at {} (got {target_fed})",
+                snap.fed
+            )));
+        }
+        if snap.shape.position_encoding != self.position_encoding {
+            return Err(EngError::BadRequest(
+                "step state restore: position encoding mismatch".into(),
+            ));
+        }
+        if snap.shape.visits.len() != self.visit_meta.len() {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: attention visit count mismatch (snapshot {}, session {})",
+                snap.shape.visits.len(),
+                self.visit_meta.len()
+            )));
+        }
+        if target_fed < snap.fed && has_recurrent {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: recurrent state requires exact restore at {} (got {target_fed})",
+                snap.fed
+            )));
+        }
+        self.check_snapshot(target_fed, 0)?;
+
+        for (slot, dst_spec) in self.visit_meta.iter().enumerate() {
+            validate_import_visit(slot, snap, target_fed, has_recurrent, dst_spec)?;
+        }
+        let expected_bytes = snap.shape.bytes(snap.fed)?;
+        if snap.data.len() != expected_bytes {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: snapshot holds {} B, expected {expected_bytes} B",
+                snap.data.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Collects the ordered `(buffer, dev_offset, host_offset, byte_len)` spans matching `shape`'s
+    /// exact canonical buffer layout for `snap_fed` stored positions and `target_fed`
+    /// (`<= snap_fed`) active positions.
+    fn collect_owned_snapshot_spans(
+        &self,
+        shape: &SnapshotShape,
+        snap_fed: usize,
+        target_fed: usize,
+    ) -> Result<Vec<OwnedSnapshotSpan>, EngError> {
+        let mut spans = Vec::new();
+        let mut host_off = 0usize;
+        if let Some(buf) = &self.ring {
+            let len = buf.snapshot_bytes();
+            if len > 0 {
+                spans.push(OwnedSnapshotSpan {
+                    target: SpanTarget::Ring,
+                    dev_off: 0,
+                    host_off,
+                    len,
+                });
+                host_off += len;
+            }
+        }
+        if let Some(buf) = &self.record {
+            let len = buf.snapshot_bytes();
+            if len > 0 {
+                spans.push(OwnedSnapshotSpan {
+                    target: SpanTarget::Record,
+                    dev_off: 0,
+                    host_off,
+                    len,
+                });
+                host_off += len;
+            }
+        }
+        if let Some(buf) = &self.raw_rings
+            && buf.snapshot_bytes() > 0
+        {
+            let len = buf.snapshot_bytes();
+            spans.push(OwnedSnapshotSpan {
+                target: SpanTarget::ExtraFixed,
+                dev_off: 0,
+                host_off,
+                len,
+            });
+            host_off += len;
+        }
+        for (visit, ((spec, snap_v), (_, v_buf))) in self
+            .visit_meta
+            .iter()
+            .zip(&shape.visits)
+            .zip(self.keys.iter().zip(&self.values))
+            .enumerate()
+        {
+            let snap_range = snap_v.stored_range(snap_fed);
+            let snap_rows = snap_range.len();
+            let (copy_start, copy_rows, runs) = match spec.sliding {
+                Some(sw) => {
+                    let (start, len) = if target_fed == snap_fed {
+                        (snap_range.start, snap_rows)
+                    } else {
+                        let need_start = target_fed.saturating_sub(sw.window);
+                        (need_start, target_fed - need_start)
+                    };
+                    (start, len, ring_cell_runs(start, len, sw.ring_capacity))
+                }
+                None => {
+                    let runs = if target_fed == 0 {
+                        Vec::new()
+                    } else {
+                        vec![(0, target_fed)]
+                    };
+                    (0, target_fed, runs)
+                }
+            };
+            let src_row_skip = copy_start.checked_sub(snap_range.start).ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "step state snapshot: copy start {copy_start} precedes stored row {}",
+                    snap_range.start
+                ))
+            })?;
+            debug_assert!(src_row_skip + copy_rows <= snap_rows);
+            push_plane_spans(
+                SpanTarget::Key(visit),
+                spec.physical_rows,
+                (spec.k_hi_offset, spec.k_scales_offset, spec.k_sink_offset),
+                spec.row_shape,
+                spec.k_format,
+                spec.transform,
+                snap_rows,
+                src_row_skip,
+                &runs,
+                &mut host_off,
+                &mut spans,
+            )?;
+            if v_buf.is_some()
+                && let Some(vf) = spec.v_format
+            {
+                push_plane_spans(
+                    SpanTarget::Value(visit),
+                    spec.physical_rows,
+                    (spec.v_hi_offset, spec.v_scales_offset, spec.v_sink_offset),
+                    spec.row_shape,
+                    vf,
+                    spec.transform,
+                    snap_rows,
+                    src_row_skip,
+                    &runs,
+                    &mut host_off,
+                    &mut spans,
+                )?;
+            }
+            if let Some(indexer) = spec.indexer {
+                let len = indexer.index_key_bytes(target_fed)?;
+                if len > 0 {
+                    spans.push(OwnedSnapshotSpan {
+                        target: SpanTarget::IndexKeys(visit),
+                        dev_off: 0,
+                        host_off,
+                        len,
+                    });
+                }
+                host_off += indexer.index_key_bytes(snap_rows)?;
+            }
+        }
+        Ok(spans)
+    }
+
+    fn span_buffer(&self, target: SpanTarget) -> Result<&B, EngError> {
+        match target {
+            SpanTarget::Ring => self.ring.as_ref().ok_or_else(|| {
+                EngError::BadRequest("step state restore: missing ring buffer".into())
+            }),
+            SpanTarget::Record => self.record.as_ref().ok_or_else(|| {
+                EngError::BadRequest("step state restore: missing record buffer".into())
+            }),
+            SpanTarget::ExtraFixed => self.raw_rings.as_ref().ok_or_else(|| {
+                EngError::BadRequest("step state restore: missing auxiliary rings".into())
+            }),
+            SpanTarget::IndexKeys(visit) => self
+                .index_keys
+                .get(visit)
+                .and_then(|keys| keys.as_ref())
+                .ok_or_else(|| {
+                    EngError::BadRequest(format!(
+                        "step state restore: missing indexer key plane {visit}"
+                    ))
+                }),
+            SpanTarget::Key(visit) => self.keys.get(visit).ok_or_else(|| {
+                EngError::BadRequest(format!("step state restore: missing key plane {visit}"))
+            }),
+            SpanTarget::Value(visit) => {
+                self.values
+                    .get(visit)
+                    .and_then(|v| v.as_ref())
+                    .ok_or_else(|| {
+                        EngError::BadRequest(format!(
+                            "step state restore: missing value plane {visit}"
+                        ))
+                    })
+            }
+        }
+    }
 }
 
 impl State<DefaultBuffer> {
@@ -2084,224 +2557,6 @@ impl State<DefaultBuffer> {
         Ok(())
     }
 
-    /// The parts of a snapshot of this state, in the order its buffer holds them (see
-    /// [`SnapshotShape`]), with zero rollback slack on windowed visits.
-    #[cfg(feature = "native-cuda")]
-    pub(crate) fn snapshot_shape(&self) -> SnapshotShape {
-        self.snapshot_shape_for_slack(0)
-    }
-
-    /// Snapshot shape carrying `rollback_slack` extra positions per windowed visit for shortened
-    /// restores. Refuses `rollback_slack` exceeding any windowed visit's configured ring slack.
-    #[cfg(feature = "native-cuda")]
-    pub(crate) fn snapshot_shape_with_slack(
-        &self,
-        rollback_slack: usize,
-    ) -> Result<SnapshotShape, EngError> {
-        for (slot, spec) in self.visit_meta.iter().enumerate() {
-            if let Some(sw) = spec.sliding
-                && rollback_slack > sw.slack
-            {
-                return Err(EngError::BadRequest(format!(
-                    "step state snapshot: visit {slot} rollback slack {rollback_slack} exceeds ring slack {}",
-                    sw.slack
-                )));
-            }
-        }
-        Ok(self.snapshot_shape_for_slack(rollback_slack))
-    }
-
-    #[cfg(feature = "native-cuda")]
-    fn snapshot_shape_for_slack(&self, rollback_slack: usize) -> SnapshotShape {
-        SnapshotShape {
-            recurrent_kind: self.recurrent_kind,
-            ring: self.ring.as_ref().map(|buffer| buffer.bytes()),
-            record: self.record.as_ref().map(|buffer| buffer.bytes()),
-            extra_fixed: self.raw_rings.as_ref().map(|buffer| buffer.bytes()),
-            visits: self
-                .visit_meta
-                .iter()
-                .map(|spec| VisitSnapshotShape {
-                    row_shape: spec.row_shape,
-                    k_format: spec.k_format,
-                    v_format: spec.v_format,
-                    window: spec.sliding.map(|sw| WindowSnapshotSpec {
-                        window: sw.window,
-                        rollback_slack,
-                    }),
-                    indexer: spec.indexer,
-                })
-                .collect(),
-            visit_transforms: SnapshotShape::normalize_visit_transforms(
-                self.visit_meta.iter().map(|spec| spec.transform),
-            ),
-            position_encoding: self.position_encoding.clone(),
-            recurrence: crate::family::kv_disk::RecurrenceDescriptor::stock(),
-        }
-    }
-
-    /// Refuses a snapshot of `fed` positions that this state cannot give: more positions than it
-    /// holds, unsupported KV formats, invalid sliding-window slack, or internal metadata drift.
-    #[cfg(feature = "native-cuda")]
-    fn check_snapshot(&self, fed: usize, rollback_slack: usize) -> Result<(), EngError> {
-        if fed > self.rows {
-            return Err(EngError::BadRequest(format!(
-                "step state snapshot: fed {fed} exceeds capacity {} rows",
-                self.rows
-            )));
-        }
-        if self.keys.len() != self.values.len()
-            || self.keys.len() != self.visit_meta.len()
-            || self.keys.len() != self.index_keys.len()
-        {
-            return Err(EngError::BadRequest(
-                "step state snapshot: attention visit count mismatch".into(),
-            ));
-        }
-        for (slot, (spec, (k_buf, v_buf))) in self
-            .visit_meta
-            .iter()
-            .zip(self.keys.iter().zip(&self.values))
-            .enumerate()
-        {
-            check_snapshot_plane_layout(
-                slot,
-                "key",
-                spec,
-                spec.k_format,
-                (spec.k_hi_offset, spec.k_scales_offset, spec.k_sink_offset),
-                k_buf,
-            )?;
-            match (spec.v_format, v_buf) {
-                (Some(vf), Some(vb)) => check_snapshot_plane_layout(
-                    slot,
-                    "value",
-                    spec,
-                    vf,
-                    (spec.v_hi_offset, spec.v_scales_offset, spec.v_sink_offset),
-                    vb,
-                )?,
-                (None, None) => {}
-                _ => {
-                    return Err(EngError::BadRequest(format!(
-                        "step state snapshot: visit {slot} value plane presence mismatch"
-                    )));
-                }
-            }
-            match (spec.indexer, self.index_keys.get(slot)) {
-                (Some(indexer), Some(Some(ib))) => {
-                    let i_bytes = indexer.index_key_bytes(spec.physical_rows)?;
-                    if ib.bytes() != i_bytes {
-                        return Err(EngError::BadRequest(format!(
-                            "step state snapshot: visit {slot} indexer key plane layout drift"
-                        )));
-                    }
-                }
-                (None, None | Some(None)) => {}
-                _ => {
-                    return Err(EngError::BadRequest(format!(
-                        "step state snapshot: visit {slot} indexer key plane presence mismatch"
-                    )));
-                }
-            }
-            if let Some(sw) = spec.sliding {
-                sw.validate()?;
-                if spec.physical_rows != sw.ring_capacity {
-                    return Err(EngError::BadRequest(format!(
-                        "step state snapshot: visit {slot} physical rows {} != ring capacity {}",
-                        spec.physical_rows, sw.ring_capacity
-                    )));
-                }
-                let _ = sw.stored_range(fed, rollback_slack)?;
-            } else if fed > spec.physical_rows {
-                return Err(EngError::BadRequest(format!(
-                    "step state snapshot: visit {slot} fed {fed} exceeds physical capacity {} rows",
-                    spec.physical_rows
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Validates that `snap` can be restored into `self` at `target_fed` (`<= snap.fed`),
-    /// explicitly refusing any mismatch in recurrent kind, ring/record byte size, position
-    /// encoding, visit count, head geometry, KV format, window length, ring capacity, or
-    /// uncovered shortened restore.
-    #[cfg(feature = "native-cuda")]
-    fn validate_import(&self, snap: &StateSnapshot, target_fed: usize) -> Result<(), EngError> {
-        if target_fed > snap.fed {
-            return Err(EngError::BadRequest(format!(
-                "step state restore: target fed {target_fed} exceeds snapshot fed {}",
-                snap.fed
-            )));
-        }
-        if target_fed > self.rows {
-            return Err(EngError::BadRequest(format!(
-                "step state restore: target fed {target_fed} exceeds session capacity {} rows",
-                self.rows
-            )));
-        }
-        if snap.first_stored_rows.len() != snap.shape.visits.len() {
-            return Err(EngError::BadRequest(
-                "step state restore: snapshot first_stored_rows count does not match visits".into(),
-            ));
-        }
-        let has_recurrent = self.ring.is_some() || self.record.is_some();
-        if snap.shape.recurrent_kind != self.recurrent_kind
-            || snap.shape.ring != self.ring.as_ref().map(|b| b.bytes())
-            || snap.shape.record != self.record.as_ref().map(|b| b.bytes())
-        {
-            return Err(EngError::BadRequest(
-                "step state restore: recurrent state kind or size mismatch".into(),
-            ));
-        }
-        if snap.shape.extra_fixed != self.raw_rings.as_ref().map(|b| b.bytes()) {
-            return Err(EngError::BadRequest(
-                "step state restore: auxiliary fixed rings mismatch".into(),
-            ));
-        }
-        // A shortened restore would leave the open block's raw ring and the pooled key of the
-        // block holding `target_fed` describing positions beyond it; re-pooling is not offered.
-        if target_fed < snap.fed && self.raw_rings.is_some() {
-            return Err(EngError::BadRequest(format!(
-                "step state restore: indexer keys require exact restore at {} (got {target_fed})",
-                snap.fed
-            )));
-        }
-        if snap.shape.position_encoding != self.position_encoding {
-            return Err(EngError::BadRequest(
-                "step state restore: position encoding mismatch".into(),
-            ));
-        }
-        if snap.shape.visits.len() != self.visit_meta.len() {
-            return Err(EngError::BadRequest(format!(
-                "step state restore: attention visit count mismatch (snapshot {}, session {})",
-                snap.shape.visits.len(),
-                self.visit_meta.len()
-            )));
-        }
-        if target_fed < snap.fed && has_recurrent {
-            return Err(EngError::BadRequest(format!(
-                "step state restore: recurrent state requires exact restore at {} (got {target_fed})",
-                snap.fed
-            )));
-        }
-        // Validate self buffers at `target_fed` (with rollback_slack=0 for basic buffer checks).
-        self.check_snapshot(target_fed, 0)?;
-
-        for (slot, dst_spec) in self.visit_meta.iter().enumerate() {
-            validate_import_visit(slot, snap, target_fed, has_recurrent, dst_spec)?;
-        }
-        let expected_bytes = snap.shape.bytes(snap.fed)?;
-        if snap.data.len() != expected_bytes {
-            return Err(EngError::BadRequest(format!(
-                "step state restore: snapshot holds {} B, expected {expected_bytes} B",
-                snap.data.len()
-            )));
-        }
-        Ok(())
-    }
-
     /// Exact host byte size of a full CUDA state snapshot (delta-rule buffers plus the kept
     /// positions of every attention key/value plane).
     #[cfg(feature = "native-cuda")]
@@ -2469,22 +2724,24 @@ impl State<DefaultBuffer> {
 }
 
 /// Checks one KV plane buffer's format, sub-region offsets, and physical or logical byte size.
-#[cfg(feature = "native-cuda")]
-fn check_snapshot_plane_layout(
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+fn check_snapshot_plane_layout<B: SnapshotBuf>(
     slot: usize,
     label: &str,
     spec: &VisitStateSpec,
     format: KvFormat,
     offsets: (usize, usize, usize),
-    buf: &DefaultBuffer,
+    buf: &B,
 ) -> Result<(), EngError> {
     check_snapshot_plane_format(format, spec.row_shape)?;
     let sub =
         standalone_plane_subregions(format, spec.transform, spec.row_shape, spec.physical_rows)?;
-    let size_ok = if buf.vmm().is_some() {
-        buf.bytes() >= sub.total_bytes && buf.physical_device_bytes() >= sub.total_bytes
-    } else {
-        buf.bytes() == sub.total_bytes
+    let size_ok = match buf.snapshot_physical_bytes() {
+        Some(phys) => buf.snapshot_bytes() >= sub.total_bytes && phys >= sub.total_bytes,
+        None => buf.snapshot_bytes() == sub.total_bytes,
     };
     let (hi_offset, scales_offset, sink_offset) = offsets;
     if hi_offset != sub.hi_offset
@@ -2500,7 +2757,10 @@ fn check_snapshot_plane_layout(
 }
 
 /// Checks compatibility of one snapshot visit against `dst_spec` before restore.
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 fn validate_import_visit(
     slot: usize,
     snap: &StateSnapshot,
@@ -2873,139 +3133,6 @@ impl<'b> SnapshotSink<'b> for SnapshotSpanSink<'_, 'b> {
 }
 
 impl State {
-    /// Collects the ordered `(device_buffer, dev_offset, host_offset, byte_len)` spans matching
-    /// `shape`'s exact canonical buffer layout for `snap_fed` stored positions and `target_fed`
-    /// (`<= snap_fed`) active positions, so sync and staged export/import walk identical byte
-    /// ranges (including sliding-window ring wrap-around and different destination ring
-    /// capacities).
-    #[cfg(feature = "native-cuda")]
-    fn collect_owned_snapshot_spans(
-        &self,
-        shape: &SnapshotShape,
-        snap_fed: usize,
-        target_fed: usize,
-    ) -> Result<Vec<OwnedSnapshotSpan>, EngError> {
-        let mut spans = Vec::new();
-        let mut host_off = 0usize;
-        if let Some(buf) = &self.ring {
-            let len = buf.bytes();
-            if len > 0 {
-                spans.push(OwnedSnapshotSpan {
-                    target: SpanTarget::Ring,
-                    dev_off: 0,
-                    host_off,
-                    len,
-                });
-                host_off += len;
-            }
-        }
-        if let Some(buf) = &self.record {
-            let len = buf.bytes();
-            if len > 0 {
-                spans.push(OwnedSnapshotSpan {
-                    target: SpanTarget::Record,
-                    dev_off: 0,
-                    host_off,
-                    len,
-                });
-                host_off += len;
-            }
-        }
-        if let Some(buf) = &self.raw_rings
-            && buf.bytes() > 0
-        {
-            spans.push(OwnedSnapshotSpan {
-                target: SpanTarget::ExtraFixed,
-                dev_off: 0,
-                host_off,
-                len: buf.bytes(),
-            });
-            host_off += buf.bytes();
-        }
-        for (visit, ((spec, snap_v), (_, v_buf))) in self
-            .visit_meta
-            .iter()
-            .zip(&shape.visits)
-            .zip(self.keys.iter().zip(&self.values))
-            .enumerate()
-        {
-            let snap_range = snap_v.stored_range(snap_fed);
-            let snap_rows = snap_range.len();
-            let (copy_start, copy_rows, runs) = match spec.sliding {
-                Some(sw) => {
-                    let (start, len) = if target_fed == snap_fed {
-                        (snap_range.start, snap_rows)
-                    } else {
-                        let need_start = target_fed.saturating_sub(sw.window);
-                        (need_start, target_fed - need_start)
-                    };
-                    (start, len, ring_cell_runs(start, len, sw.ring_capacity))
-                }
-                None => {
-                    let runs = if target_fed == 0 {
-                        Vec::new()
-                    } else {
-                        vec![(0, target_fed)]
-                    };
-                    (0, target_fed, runs)
-                }
-            };
-            let src_row_skip = copy_start.checked_sub(snap_range.start).ok_or_else(|| {
-                EngError::BadRequest(format!(
-                    "step state snapshot: copy start {copy_start} precedes stored row {}",
-                    snap_range.start
-                ))
-            })?;
-            debug_assert!(src_row_skip + copy_rows <= snap_rows);
-            push_plane_spans(
-                SpanTarget::Key(visit),
-                spec.physical_rows,
-                (spec.k_hi_offset, spec.k_scales_offset, spec.k_sink_offset),
-                spec.row_shape,
-                spec.k_format,
-                spec.transform,
-                snap_rows,
-                src_row_skip,
-                &runs,
-                &mut host_off,
-                &mut spans,
-            )?;
-            if v_buf.is_some()
-                && let Some(vf) = spec.v_format
-            {
-                push_plane_spans(
-                    SpanTarget::Value(visit),
-                    spec.physical_rows,
-                    (spec.v_hi_offset, spec.v_scales_offset, spec.v_sink_offset),
-                    spec.row_shape,
-                    vf,
-                    spec.transform,
-                    snap_rows,
-                    src_row_skip,
-                    &runs,
-                    &mut host_off,
-                    &mut spans,
-                )?;
-            }
-            if let Some(indexer) = spec.indexer {
-                // The snapshot keeps the pooled keys of the blocks covering `0..fed`; a restore
-                // at an earlier position takes the prefix covering that position, while the host
-                // layout advances by the stored rows' full span (the writer's layout).
-                let len = indexer.index_key_bytes(target_fed)?;
-                if len > 0 {
-                    spans.push(OwnedSnapshotSpan {
-                        target: SpanTarget::IndexKeys(visit),
-                        dev_off: 0,
-                        host_off,
-                        len,
-                    });
-                }
-                host_off += indexer.index_key_bytes(snap_rows)?;
-            }
-        }
-        Ok(spans)
-    }
-
     #[cfg(feature = "native-cuda")]
     fn collect_snapshot_spans(
         &self,
@@ -3206,46 +3333,12 @@ impl State {
             backing: self.backing_generation(),
         })
     }
-
-    #[cfg(feature = "native-cuda")]
-    fn span_buffer(&self, target: SpanTarget) -> Result<&DefaultBuffer, EngError> {
-        match target {
-            SpanTarget::Ring => self.ring.as_ref().ok_or_else(|| {
-                EngError::BadRequest("step state restore: missing ring buffer".into())
-            }),
-            SpanTarget::Record => self.record.as_ref().ok_or_else(|| {
-                EngError::BadRequest("step state restore: missing record buffer".into())
-            }),
-            SpanTarget::ExtraFixed => self.raw_rings.as_ref().ok_or_else(|| {
-                EngError::BadRequest("step state restore: missing auxiliary rings".into())
-            }),
-            SpanTarget::IndexKeys(visit) => self
-                .index_keys
-                .get(visit)
-                .and_then(|keys| keys.as_ref())
-                .ok_or_else(|| {
-                    EngError::BadRequest(format!(
-                        "step state restore: missing indexer key plane {visit}"
-                    ))
-                }),
-            SpanTarget::Key(visit) => self.keys.get(visit).ok_or_else(|| {
-                EngError::BadRequest(format!("step state restore: missing key plane {visit}"))
-            }),
-            SpanTarget::Value(visit) => {
-                self.values
-                    .get(visit)
-                    .and_then(|v| v.as_ref())
-                    .ok_or_else(|| {
-                        EngError::BadRequest(format!(
-                            "step state restore: missing value plane {visit}"
-                        ))
-                    })
-            }
-        }
-    }
 }
 
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 #[derive(Clone, Copy)]
 enum SpanTarget {
     Ring,
@@ -3256,7 +3349,10 @@ enum SpanTarget {
     Value(usize),
 }
 
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 struct OwnedSnapshotSpan {
     target: SpanTarget,
     dev_off: usize,
@@ -3666,7 +3762,10 @@ impl AsyncStageOwner {
     }
 }
 
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 #[allow(clippy::too_many_arguments)]
 fn push_plane_spans(
     target: SpanTarget,
@@ -3769,7 +3868,10 @@ fn push_plane_spans(
     Ok(())
 }
 
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 pub(crate) fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
     crate::alloc_zeroed_bytes("prefix state snapshot", len)
 }

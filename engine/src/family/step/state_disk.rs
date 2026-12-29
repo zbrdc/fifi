@@ -3269,6 +3269,33 @@ impl HostSnapshotReuse {
         })
     }
 
+    pub(crate) fn prefix_store_match_len(&self, prompt: &[u32]) -> usize {
+        self.prefix.longest_candidate_len(prompt, &()).unwrap_or(0)
+    }
+
+    pub(crate) fn disk_match_len(&self, prompt: &[u32]) -> usize {
+        self.disk
+            .as_ref()
+            .map_or(0, |d| d.longest_disk_candidate_len(prompt))
+    }
+
+    pub(crate) fn evict_one_prefix_entry(&mut self, protect: Option<u64>) -> Option<u64> {
+        let before: u64 = self
+            .prefix
+            .snapshots()
+            .map(StateSnapshot::payload_bytes)
+            .sum();
+        if !self.prefix.evict_lru_one(protect) {
+            return None;
+        }
+        let after: u64 = self
+            .prefix
+            .snapshots()
+            .map(StateSnapshot::payload_bytes)
+            .sum();
+        Some(before.saturating_sub(after))
+    }
+
     pub(crate) fn prefix_catalog(&self) -> Vec<PrefixCatalogEntry> {
         if !self.has_prefix() {
             return Vec::new();
@@ -3302,6 +3329,7 @@ impl HostSnapshotReuse {
         #[cfg(any(
             test,
             all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
             all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
         ))]
         let (live_budget, live_spare) =
@@ -3309,6 +3337,7 @@ impl HostSnapshotReuse {
         #[cfg(not(any(
             test,
             all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
             all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
         )))]
         let (live_budget, live_spare): (u64, Option<u64>) = (u64::MAX, None);
