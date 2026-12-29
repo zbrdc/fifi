@@ -41,6 +41,8 @@ pub(crate) struct VitGgufMeta {
     pub(crate) spec: MmprojSpec,
     pub(crate) rope_theta: Option<f64>,
     pub(crate) use_rms_norm: Option<bool>,
+    pub(crate) image_mean: Option<[f32; 3]>,
+    pub(crate) image_std: Option<[f32; 3]>,
 }
 
 impl VitGgufMeta {
@@ -103,14 +105,26 @@ impl VitGgufMeta {
     }
 
     /// Parses and validates `clip` vision encoder metadata via [`MmprojSpec::from_header`].
-    pub(crate) fn from_header(header: &GgufHeader) -> Result<Self, EngError> {
+    ///
+    /// Reads optional `clip.vision.image_mean` and `clip.vision.image_std` arrays from `weights`.
+    pub(crate) fn from_weights(weights: &GgufWeights) -> Result<Self, EngError> {
+        let header = weights.header();
         let spec = MmprojSpec::from_header(header)?;
         let rope_theta = read_opt_positive_f32(header, "clip.vision.attention.rope_theta")?;
         let use_rms_norm = read_opt_bool(header, "clip.vision.use_rms_norm")?;
+        let image_mean = read_opt_f32_triple(weights, "clip.vision.image_mean", false)?;
+        let image_std = read_opt_f32_triple(weights, "clip.vision.image_std", true)?;
+        if image_mean.is_some() != image_std.is_some() {
+            return Err(EngError::Checkpoint(
+                "vit gguf: clip.vision.image_mean and clip.vision.image_std must both be present or both omitted".to_owned(),
+            ));
+        }
         let meta = Self {
             spec,
             rope_theta,
             use_rms_norm,
+            image_mean,
+            image_std,
         };
         let _ = meta.patch_dim()?;
         let _ = meta.merged_dim()?;
@@ -118,6 +132,8 @@ impl VitGgufMeta {
     }
 
     /// Derives default preprocessing settings bounded by `limits` and encoder metadata.
+    ///
+    /// Unknown projector variants require explicit `image_mean` and `image_std` metadata.
     pub(crate) fn default_preprocess_config(
         &self,
         limits: &MediaLimits,
@@ -136,14 +152,21 @@ impl VitGgufMeta {
         let side = u64::try_from(self.image_size()).unwrap_or(u64::MAX);
         let image_pixels = side.saturating_mul(side);
         let max_pixels = limits.max_pixels.min(image_pixels);
-        let (mean, std) = match self.spec.projector {
-            MmprojProjector::Clip => (CLIP_MEAN, CLIP_STD),
-            MmprojProjector::Siglip
-            | MmprojProjector::Qwen2Vl
-            | MmprojProjector::Qwen25Vl
-            | MmprojProjector::Pixtral
-            | MmprojProjector::Gemma3
-            | MmprojProjector::Unknown(_) => (SIGLIP_MEAN, SIGLIP_STD),
+        let (mean, std) = match (self.image_mean, self.image_std) {
+            (Some(mean), Some(std)) => (mean, std),
+            _ => match self.spec.projector {
+                MmprojProjector::Clip => (CLIP_MEAN, CLIP_STD),
+                MmprojProjector::Siglip
+                | MmprojProjector::Qwen2Vl
+                | MmprojProjector::Qwen25Vl
+                | MmprojProjector::Pixtral
+                | MmprojProjector::Gemma3 => (SIGLIP_MEAN, SIGLIP_STD),
+                MmprojProjector::Unknown(ref name) => {
+                    return Err(EngError::Checkpoint(format!(
+                        "mmproj: unknown projector '{name}' requires explicit clip.vision.image_mean and clip.vision.image_std"
+                    )));
+                }
+            },
         };
         let cfg = PreprocessConfig {
             patch_size,
@@ -289,7 +312,7 @@ pub(crate) fn load_vit_gguf(
 ) -> Result<LoadedVitWeights, EngError> {
     let weights = GgufWeights::open_any_type(path, LOADER_LIMITS, header_sha256)?;
     weights.require_single_file("the GGUF vision projector loader")?;
-    let meta = VitGgufMeta::from_header(weights.header())?;
+    let meta = VitGgufMeta::from_weights(&weights)?;
     load_vit_gguf_from_weights(&weights, meta, budget)
 }
 
@@ -306,6 +329,53 @@ fn read_opt_positive_f32(header: &GgufHeader, key: &str) -> Result<Option<f64>, 
             "vit gguf: {key} is not a positive finite f32"
         ))),
     }
+}
+
+fn read_opt_f32_triple(
+    weights: &GgufWeights,
+    key: &str,
+    require_positive: bool,
+) -> Result<Option<[f32; 3]>, EngError> {
+    let Some(val) = weights.header().meta(key) else {
+        return Ok(None);
+    };
+    let MetaValue::Array(arr) = val else {
+        return Err(EngError::Checkpoint(format!(
+            "vit gguf: {key} must be an f32[3] array"
+        )));
+    };
+    // GGUF element type 6 is IEEE-754 little-endian f32.
+    if arr.elem_type != 6 || arr.len != 3 {
+        return Err(EngError::Checkpoint(format!(
+            "vit gguf: {key} must be an f32[3] array (got elem_type={}, len={})",
+            arr.elem_type, arr.len
+        )));
+    }
+    let byte_len = arr.byte_range.end.checked_sub(arr.byte_range.start);
+    if byte_len != Some(12) {
+        return Err(EngError::Checkpoint(format!(
+            "vit gguf: {key} byte range length must be 12"
+        )));
+    }
+    let mut raw = [0u8; 12];
+    weights.read_header_range(arr.byte_range.start, &mut raw)?;
+    let mut out = [0.0f32; 3];
+    for (idx, dst) in out.iter_mut().enumerate() {
+        let start = idx * 4;
+        let v = f32::from_le_bytes([raw[start], raw[start + 1], raw[start + 2], raw[start + 3]]);
+        if !v.is_finite() || (require_positive && v <= 0.0) {
+            let rule = if require_positive {
+                "positive finite"
+            } else {
+                "finite"
+            };
+            return Err(EngError::Checkpoint(format!(
+                "vit gguf: {key}[{idx}] must be {rule} f32"
+            )));
+        }
+        *dst = v;
+    }
+    Ok(Some(out))
 }
 
 fn read_opt_bool(header: &GgufHeader, key: &str) -> Result<Option<bool>, EngError> {
@@ -1008,18 +1078,19 @@ fn validate_preprocess_for_meta(
 impl GgufMmprojEncoder {
     /// Opens a single-file GGUF `mmproj` checkpoint and validates compatibility before decoding.
     ///
-    /// Rejects mismatched `text_hidden` or invalid `preprocess` before reserving weight bytes.
+    /// Rejects mismatched `header_sha256`, `text_hidden`, or `preprocess` before reserving weights.
     pub(crate) fn open_path(
         path: &Path,
         text_hidden: usize,
+        header_sha256: Option<&str>,
         limits: MediaLimits,
         preprocess: Option<PreprocessConfig>,
         budget: Option<VitLedgerBudget<'_>>,
     ) -> Result<Self, EngError> {
         limits.validate()?;
-        let gguf = GgufWeights::open_any_type(path, LOADER_LIMITS, None)?;
+        let gguf = GgufWeights::open_any_type(path, LOADER_LIMITS, header_sha256)?;
         gguf.require_single_file("the GGUF vision projector loader")?;
-        let meta = VitGgufMeta::from_header(gguf.header())?;
+        let meta = VitGgufMeta::from_weights(&gguf)?;
         meta.spec.validate_text_hidden(text_hidden)?;
         let resolved_preprocess = match preprocess {
             Some(cfg) => cfg,
@@ -1215,6 +1286,8 @@ mod tests {
         U32(u32),
         F32(f32),
         Bool(bool),
+        F32Arr(&'a [f32]),
+        U32Arr(&'a [u32]),
     }
 
     struct TensorSpec {
@@ -1288,6 +1361,22 @@ mod tests {
                 KvVal::Str(s) => {
                     header.extend_from_slice(&8u32.to_le_bytes());
                     push_str(&mut header, s);
+                }
+                KvVal::F32Arr(vals) => {
+                    header.extend_from_slice(&9u32.to_le_bytes());
+                    header.extend_from_slice(&6u32.to_le_bytes());
+                    header.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+                    for v in vals {
+                        header.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                KvVal::U32Arr(vals) => {
+                    header.extend_from_slice(&9u32.to_le_bytes());
+                    header.extend_from_slice(&4u32.to_le_bytes());
+                    header.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+                    for v in vals {
+                        header.extend_from_slice(&v.to_le_bytes());
+                    }
                 }
             }
         }
@@ -2027,6 +2116,7 @@ mod tests {
         let mismatch = GgufMmprojEncoder::open_path(
             file.path(),
             999,
+            None,
             MediaLimits::default(),
             None,
             Some(VitLedgerBudget {
@@ -2047,6 +2137,7 @@ mod tests {
         let encoder = GgufMmprojEncoder::open_path(
             file.path(),
             16,
+            None,
             MediaLimits::default(),
             None,
             Some(VitLedgerBudget {
@@ -2115,5 +2206,164 @@ mod tests {
         let snap_after = ledger.owner_snapshot(owner).expect("owner snap after");
         assert!(snap_after.backed_bytes > 0);
         assert_eq!(snap_after.backed_bytes, encoder.weights().host_f32_bytes);
+    }
+
+    #[test]
+    fn open_path_preprocess_meta_and_sha_pinning_fail_closed() {
+        let assert_zero = |ledger: &Arc<ResourceLedger>, owner: ResourceOwnerId| {
+            let snap = ledger.owner_snapshot(owner).expect("owner snap");
+            assert_eq!(snap.reserved_credits_bytes, 0);
+            assert_eq!(snap.backed_bytes, 0);
+        };
+        let budget = |ledger: &Arc<ResourceLedger>, owner: ResourceOwnerId| {
+            Some(VitLedgerBudget {
+                ledger,
+                owner,
+                domain: PhysicalMemoryDomain::DiscreteDevice,
+            })
+        };
+
+        let custom_mean = [0.1f32, 0.2, 0.3];
+        let custom_std = [0.4f32, 0.5, 0.6];
+
+        // Unknown projector without explicit mean/std must fail closed before reserving.
+        let (mut kvs, tensors) = siglip_fixture();
+        kvs[2] = ("clip.projector_type", KvVal::Str("custom_vit"));
+        let unknown_bare = write_gguf(&kvs, &tensors);
+        let (ledger, owner) = make_ledger(64 * 1024 * 1024);
+        assert!(
+            GgufMmprojEncoder::open_path(
+                unknown_bare.path(),
+                4,
+                None,
+                MediaLimits::default(),
+                None,
+                budget(&ledger, owner),
+            )
+            .is_err()
+        );
+        assert_zero(&ledger, owner);
+
+        // Unknown projector with explicit valid mean/std succeeds and preserves values.
+        let mut with_stats = kvs.clone();
+        with_stats.push(("clip.vision.image_mean", KvVal::F32Arr(&custom_mean)));
+        with_stats.push(("clip.vision.image_std", KvVal::F32Arr(&custom_std)));
+        let unknown_ok = write_gguf(&with_stats, &tensors);
+        let (ledger, owner) = make_ledger(64 * 1024 * 1024);
+        let enc = GgufMmprojEncoder::open_path(
+            unknown_ok.path(),
+            4,
+            None,
+            MediaLimits::default(),
+            None,
+            budget(&ledger, owner),
+        )
+        .expect("unknown projector with explicit stats");
+        assert_eq!(enc.preprocess.mean, custom_mean);
+        assert_eq!(enc.preprocess.std, custom_std);
+        let expected_sha = sha256_hex(&enc.weights().header_sha256);
+
+        // Header SHA-256 pinning accepts matching digest and rejects mismatch before reservation.
+        let (ledger_ok, owner_ok) = make_ledger(64 * 1024 * 1024);
+        assert!(
+            GgufMmprojEncoder::open_path(
+                unknown_ok.path(),
+                4,
+                Some(expected_sha.as_str()),
+                MediaLimits::default(),
+                None,
+                budget(&ledger_ok, owner_ok),
+            )
+            .is_ok()
+        );
+        let (ledger_bad, owner_bad) = make_ledger(64 * 1024 * 1024);
+        let wrong_sha = "0".repeat(64);
+        assert!(
+            GgufMmprojEncoder::open_path(
+                unknown_ok.path(),
+                4,
+                Some(wrong_sha.as_str()),
+                MediaLimits::default(),
+                None,
+                budget(&ledger_bad, owner_bad),
+            )
+            .is_err()
+        );
+        assert_zero(&ledger_bad, owner_bad);
+
+        // Bad explicit preprocess fails closed before reserving weights.
+        let (ledger_pre, owner_pre) = make_ledger(64 * 1024 * 1024);
+        let bad_cfg = PreprocessConfig {
+            patch_size: 4,
+            spatial_merge_size: 1,
+            min_pixels: 16,
+            max_pixels: 16,
+            mean: custom_mean,
+            std: custom_std,
+        };
+        assert!(
+            GgufMmprojEncoder::open_path(
+                unknown_ok.path(),
+                4,
+                None,
+                MediaLimits::default(),
+                Some(bad_cfg),
+                budget(&ledger_pre, owner_pre),
+            )
+            .is_err()
+        );
+        assert_zero(&ledger_pre, owner_pre);
+
+        // Half-specified, wrong length, wrong elem_type, NaN mean, and zero std all fail closed.
+        let bad_cases: Vec<Vec<(&str, KvVal<'_>)>> = vec![
+            {
+                let mut v = kvs.clone();
+                v.push(("clip.vision.image_mean", KvVal::F32Arr(&custom_mean)));
+                v
+            },
+            {
+                let mut v = kvs.clone();
+                v.push(("clip.vision.image_mean", KvVal::F32Arr(&[0.5, 0.5])));
+                v.push(("clip.vision.image_std", KvVal::F32Arr(&custom_std)));
+                v
+            },
+            {
+                let mut v = kvs.clone();
+                v.push(("clip.vision.image_mean", KvVal::U32Arr(&[1, 2, 3])));
+                v.push(("clip.vision.image_std", KvVal::F32Arr(&custom_std)));
+                v
+            },
+            {
+                let mut v = kvs.clone();
+                v.push((
+                    "clip.vision.image_mean",
+                    KvVal::F32Arr(&[f32::NAN, 0.5, 0.5]),
+                ));
+                v.push(("clip.vision.image_std", KvVal::F32Arr(&custom_std)));
+                v
+            },
+            {
+                let mut v = kvs.clone();
+                v.push(("clip.vision.image_mean", KvVal::F32Arr(&custom_mean)));
+                v.push(("clip.vision.image_std", KvVal::F32Arr(&[0.5, 0.0, 0.5])));
+                v
+            },
+        ];
+        for case_kvs in bad_cases {
+            let file = write_gguf(&case_kvs, &tensors);
+            let (l, o) = make_ledger(64 * 1024 * 1024);
+            assert!(
+                GgufMmprojEncoder::open_path(
+                    file.path(),
+                    4,
+                    None,
+                    MediaLimits::default(),
+                    None,
+                    budget(&l, o),
+                )
+                .is_err()
+            );
+            assert_zero(&l, o);
+        }
     }
 }
