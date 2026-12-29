@@ -7823,6 +7823,7 @@ pub(super) mod tests {
                     beta: 4.0,
                     linear_beta: 25.0,
                 },
+                forward_steer: None,
                 layers,
                 delta_dims: delta::Dims {
                     key_heads: 1,

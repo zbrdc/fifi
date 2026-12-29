@@ -1736,6 +1736,12 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
     neg_a.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
     assert!(rejection(open(&neg_a, &with_steer, spec)).contains("non-negative"));
 
+    let mut nan_a = base_kvs.clone();
+    nan_a.push(f32_arr("raon1.reasoning_effort.alpha", &[f32::NAN]));
+    nan_a.push(str_arr("raon1.reasoning_effort.names", &["low"]));
+    nan_a.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    assert!(rejection(open(&nan_a, &with_steer, spec)).contains("finite"));
+
     let mut dense_l = base_kvs.clone();
     dense_l.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
     dense_l.push(str_arr("raon1.reasoning_effort.names", &["low"]));

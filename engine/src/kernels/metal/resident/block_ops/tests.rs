@@ -1,8 +1,8 @@
 use super::super::super::{DeviceBuffer, MetalContext};
 use super::{
     ClampedRelu2Call, GatedMulCall, HcBroadcastCall, HcMeanRowsCall, HcReadCall, HcStaticReadCall,
-    LayerNormCall, RdaPackCall, RmsPlainCall, SigmoidBiasRouteCall, SituRowsCall, VecAddCall,
-    WeightedSumRowsCall,
+    LayerNormCall, RdaPackCall, RmsPlainCall, RowsAddScaledBiasCall, SigmoidBiasRouteCall,
+    SituRowsCall, VecAddCall, WeightedSumRowsCall,
 };
 use crate::EngError;
 
@@ -1564,9 +1564,7 @@ fn rda_pack_rows_matches_cpu_and_rejects_invalid() {
 
 #[test]
 fn rows_add_scaled_bias_matches_host_and_rejects_bad_args() {
-    let Some(ctx) = device("rows_add_scaled_bias") else {
-        return;
-    };
+    let ctx = MetalContext::new().expect("Metal context");
     let rows = 5usize;
     for dim in [512usize, 300usize] {
         let init: Vec<f32> = (0..rows * dim)
@@ -1576,8 +1574,8 @@ fn rows_add_scaled_bias_matches_host_and_rejects_bad_args() {
             .map(|d| ((d % 41) as f32 - 20.0) * 0.0625)
             .collect();
         let scale = 0.05f32;
-        let x_buf = ctx.upload(&f32_bytes(&init)).unwrap();
-        let b_buf = ctx.upload(&f32_bytes(&bias)).unwrap();
+        let x_buf = upload_f32s(&ctx, &init);
+        let b_buf = upload_f32s(&ctx, &bias);
         ctx.rows_add_scaled_bias(RowsAddScaledBiasCall {
             rows,
             dim,
@@ -1586,7 +1584,7 @@ fn rows_add_scaled_bias_matches_host_and_rejects_bad_args() {
             bias: b_buf.range(0, b_buf.bytes()).unwrap(),
         })
         .expect("rows_add_scaled_bias");
-        let got = read_f32(&ctx, &x_buf, rows * dim);
+        let got = read_f32s(&x_buf, rows * dim);
         for row in 0..rows {
             for d in 0..dim {
                 let want = init[row * dim + d] + scale * bias[d];
@@ -1597,7 +1595,7 @@ fn rows_add_scaled_bias_matches_host_and_rejects_bad_args() {
                 );
             }
         }
-        let x0_buf = ctx.upload(&f32_bytes(&init)).unwrap();
+        let x0_buf = upload_f32s(&ctx, &init);
         ctx.rows_add_scaled_bias(RowsAddScaledBiasCall {
             rows,
             dim,
@@ -1606,13 +1604,13 @@ fn rows_add_scaled_bias_matches_host_and_rejects_bad_args() {
             bias: b_buf.range(0, b_buf.bytes()).unwrap(),
         })
         .expect("zero scale");
-        let got0 = read_f32(&ctx, &x0_buf, rows * dim);
+        let got0 = read_f32s(&x0_buf, rows * dim);
         for i in 0..init.len() {
             assert_eq!(got0[i].to_bits(), init[i].to_bits());
         }
     }
-    let x_buf = ctx.upload(&f32_bytes(&vec![0.0f32; 4 * 64])).unwrap();
-    let b_buf = ctx.upload(&f32_bytes(&vec![0.0f32; 64])).unwrap();
+    let x_buf = upload_f32s(&ctx, &vec![0.0f32; 4 * 64]);
+    let b_buf = upload_f32s(&ctx, &vec![0.0f32; 64]);
     for (rows, dim, scale) in [(0, 64, 0.1f32), (4, 0, 0.1), (4, 64, f32::NAN)] {
         assert!(matches!(
             ctx.rows_add_scaled_bias(RowsAddScaledBiasCall {
