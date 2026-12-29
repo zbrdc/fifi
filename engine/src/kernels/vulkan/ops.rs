@@ -425,11 +425,15 @@ pub fn matvec_gguf(
     let caps = context.capabilities();
     let grid_x = rows_u32.div_ceil(MATVEC_ROW_TILE);
     let grid_y = n_tokens_u32.div_ceil(MATVEC_TOK_TILE);
-    checked_grid_y(grid_x, caps.max_compute_workgroup_count[0], "matvec rows")?;
+    checked_grid_y(
+        grid_x,
+        caps.max_compute_workgroup_count[0],
+        "matvec row tiles",
+    )?;
     checked_grid_y(
         grid_y,
         caps.max_compute_workgroup_count[1],
-        "matvec n_tokens",
+        "matvec token tiles",
     )?;
     check_bindings(
         context,

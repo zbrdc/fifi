@@ -176,10 +176,7 @@ void main() {
                 }
             }
         }
-        s_acc[0][tid] = vec4(acc0, 0.0, 0.0, 0.0);
-        s_acc[1][tid] = vec4(acc1, 0.0, 0.0, 0.0);
-        s_acc[2][tid] = vec4(acc2, 0.0, 0.0, 0.0);
-        s_acc[3][tid] = vec4(acc3, 0.0, 0.0, 0.0);
+        s_acc[0][tid] = vec4(acc0, acc1, acc2, acc3);
     } else {
         uint x_row0 = tok0 * pc.cols;
         uint x_row1 = x_row0 + ((t_cnt > 1u) ? pc.cols : 0u);
@@ -228,20 +225,35 @@ void main() {
     for (uint stride = 32u; stride > 1u; stride >>= 1u) {
         if (tid < stride) {
             s_acc[0][tid] += s_acc[0][tid + stride];
-            s_acc[1][tid] += s_acc[1][tid + stride];
-            s_acc[2][tid] += s_acc[2][tid + stride];
-            s_acc[3][tid] += s_acc[3][tid + stride];
+            if (t_cnt > 1u) {
+                s_acc[1][tid] += s_acc[1][tid + stride];
+                s_acc[2][tid] += s_acc[2][tid + stride];
+                s_acc[3][tid] += s_acc[3][tid + stride];
+            }
         }
         barrier();
     }
 
-    if (tid < r_cnt) {
+    if (t_cnt == 1u) {
+        if (tid == 0u) {
+            vec4 sum = s_acc[0][0] + s_acc[0][1];
+            uint base_y = tok0 * pc.ld_y + pc.col_off + row0;
+            y[base_y] = sum.x;
+            if (r_cnt > 1u) {
+                y[base_y + 1u] = sum.y;
+            }
+            if (r_cnt > 2u) {
+                y[base_y + 2u] = sum.z;
+            }
+            if (r_cnt > 3u) {
+                y[base_y + 3u] = sum.w;
+            }
+        }
+    } else if (tid < r_cnt) {
         vec4 sum = s_acc[tid][0] + s_acc[tid][1];
         uint col = pc.col_off + row0 + tid;
         y[tok0 * pc.ld_y + col] = sum.x;
-        if (t_cnt > 1u) {
-            y[(tok0 + 1u) * pc.ld_y + col] = sum.y;
-        }
+        y[(tok0 + 1u) * pc.ld_y + col] = sum.y;
         if (t_cnt > 2u) {
             y[(tok0 + 2u) * pc.ld_y + col] = sum.z;
         }

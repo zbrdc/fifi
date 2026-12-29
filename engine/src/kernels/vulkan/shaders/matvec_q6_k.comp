@@ -26,12 +26,8 @@ uint rd_u8(uint byte_off) {
     return (w_words[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffu;
 }
 
-uint rd_u16(uint byte_off) {
-    return rd_u8(byte_off) | (rd_u8(byte_off + 1u) << 8u);
-}
-
-float rd_f16(uint byte_off) {
-    return unpackHalf2x16(rd_u16(byte_off)).x;
+float rd_f16_even(uint byte_off) {
+    return unpackHalf2x16((w_words[byte_off >> 2u] >> ((byte_off & 2u) * 8u)) & 0xffffu).x;
 }
 
 float rd_i8(uint byte_off) {
@@ -40,6 +36,7 @@ float rd_i8(uint byte_off) {
 
 float dot_q6_k_half_1(
     uint base,
+    float d,
     uint half_idx,
     uint l,
     uint is_idx,
@@ -48,7 +45,6 @@ float dot_q6_k_half_1(
     float x2,
     float x3
 ) {
-    float d = rd_f16(base + 208u);
     uint ql_base = base + 64u * half_idx;
     uint qh_base = base + 128u + 32u * half_idx;
     uint sc_base = base + 192u + 8u * half_idx;
@@ -69,6 +65,7 @@ float dot_q6_k_half_1(
 
 vec4 dot_q6_k_half_4(
     uint base,
+    float d,
     uint half_idx,
     uint l,
     uint is_idx,
@@ -77,7 +74,6 @@ vec4 dot_q6_k_half_4(
     vec4 xv2,
     vec4 xv3
 ) {
-    float d = rd_f16(base + 208u);
     uint ql_base = base + 64u * half_idx;
     uint qh_base = base + 128u + 32u * half_idx;
     uint sc_base = base + 192u + 8u * half_idx;
@@ -123,6 +119,19 @@ void main() {
             uint blk = blk_base + blk_slot;
             if (blk < blocks_per_row) {
                 uint base0 = row0_byte + blk * 210u;
+                float d0 = rd_f16_even(base0 + 208u);
+                float d1 = 0.0;
+                float d2 = 0.0;
+                float d3 = 0.0;
+                if (r_cnt > 1u) {
+                    d1 = rd_f16_even(base0 + row_bytes + 208u);
+                }
+                if (r_cnt > 2u) {
+                    d2 = rd_f16_even(base0 + 2u * row_bytes + 208u);
+                }
+                if (r_cnt > 3u) {
+                    d3 = rd_f16_even(base0 + 3u * row_bytes + 208u);
+                }
                 uint xb = x_row_off + (blk << 8u);
                 for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
                     uint xh = xb + 128u * half_idx + l;
@@ -130,23 +139,20 @@ void main() {
                     float x1 = x[xh + 32u];
                     float x2 = x[xh + 64u];
                     float x3 = x[xh + 96u];
-                    acc0 += dot_q6_k_half_1(base0, half_idx, l, is_idx, x0, x1, x2, x3);
+                    acc0 += dot_q6_k_half_1(base0, d0, half_idx, l, is_idx, x0, x1, x2, x3);
                     if (r_cnt > 1u) {
-                        acc1 += dot_q6_k_half_1(base0 + row_bytes, half_idx, l, is_idx, x0, x1, x2, x3);
+                        acc1 += dot_q6_k_half_1(base0 + row_bytes, d1, half_idx, l, is_idx, x0, x1, x2, x3);
                     }
                     if (r_cnt > 2u) {
-                        acc2 += dot_q6_k_half_1(base0 + 2u * row_bytes, half_idx, l, is_idx, x0, x1, x2, x3);
+                        acc2 += dot_q6_k_half_1(base0 + 2u * row_bytes, d2, half_idx, l, is_idx, x0, x1, x2, x3);
                     }
                     if (r_cnt > 3u) {
-                        acc3 += dot_q6_k_half_1(base0 + 3u * row_bytes, half_idx, l, is_idx, x0, x1, x2, x3);
+                        acc3 += dot_q6_k_half_1(base0 + 3u * row_bytes, d3, half_idx, l, is_idx, x0, x1, x2, x3);
                     }
                 }
             }
         }
-        s_acc[0][tid] = vec4(acc0, 0.0, 0.0, 0.0);
-        s_acc[1][tid] = vec4(acc1, 0.0, 0.0, 0.0);
-        s_acc[2][tid] = vec4(acc2, 0.0, 0.0, 0.0);
-        s_acc[3][tid] = vec4(acc3, 0.0, 0.0, 0.0);
+        s_acc[0][tid] = vec4(acc0, acc1, acc2, acc3);
     } else {
         uint x_row0 = tok0 * pc.cols;
         uint x_row1 = x_row0 + ((t_cnt > 1u) ? pc.cols : 0u);
@@ -160,6 +166,19 @@ void main() {
             uint blk = blk_base + blk_slot;
             if (blk < blocks_per_row) {
                 uint base0 = row0_byte + blk * 210u;
+                float d0 = rd_f16_even(base0 + 208u);
+                float d1 = 0.0;
+                float d2 = 0.0;
+                float d3 = 0.0;
+                if (r_cnt > 1u) {
+                    d1 = rd_f16_even(base0 + row_bytes + 208u);
+                }
+                if (r_cnt > 2u) {
+                    d2 = rd_f16_even(base0 + 2u * row_bytes + 208u);
+                }
+                if (r_cnt > 3u) {
+                    d3 = rd_f16_even(base0 + 3u * row_bytes + 208u);
+                }
                 uint boff = blk << 8u;
                 for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
                     uint hoff = boff + 128u * half_idx + l;
@@ -171,15 +190,15 @@ void main() {
                     vec4 xv1 = vec4(x[xh0 + 32u], x[xh1 + 32u], x[xh2 + 32u], x[xh3 + 32u]);
                     vec4 xv2 = vec4(x[xh0 + 64u], x[xh1 + 64u], x[xh2 + 64u], x[xh3 + 64u]);
                     vec4 xv3 = vec4(x[xh0 + 96u], x[xh1 + 96u], x[xh2 + 96u], x[xh3 + 96u]);
-                    acc0 += dot_q6_k_half_4(base0, half_idx, l, is_idx, xv0, xv1, xv2, xv3);
+                    acc0 += dot_q6_k_half_4(base0, d0, half_idx, l, is_idx, xv0, xv1, xv2, xv3);
                     if (r_cnt > 1u) {
-                        acc1 += dot_q6_k_half_4(base0 + row_bytes, half_idx, l, is_idx, xv0, xv1, xv2, xv3);
+                        acc1 += dot_q6_k_half_4(base0 + row_bytes, d1, half_idx, l, is_idx, xv0, xv1, xv2, xv3);
                     }
                     if (r_cnt > 2u) {
-                        acc2 += dot_q6_k_half_4(base0 + 2u * row_bytes, half_idx, l, is_idx, xv0, xv1, xv2, xv3);
+                        acc2 += dot_q6_k_half_4(base0 + 2u * row_bytes, d2, half_idx, l, is_idx, xv0, xv1, xv2, xv3);
                     }
                     if (r_cnt > 3u) {
-                        acc3 += dot_q6_k_half_4(base0 + 3u * row_bytes, half_idx, l, is_idx, xv0, xv1, xv2, xv3);
+                        acc3 += dot_q6_k_half_4(base0 + 3u * row_bytes, d3, half_idx, l, is_idx, xv0, xv1, xv2, xv3);
                     }
                 }
             }
@@ -194,20 +213,35 @@ void main() {
     for (uint stride = 32u; stride > 1u; stride >>= 1u) {
         if (tid < stride) {
             s_acc[0][tid] += s_acc[0][tid + stride];
-            s_acc[1][tid] += s_acc[1][tid + stride];
-            s_acc[2][tid] += s_acc[2][tid + stride];
-            s_acc[3][tid] += s_acc[3][tid + stride];
+            if (t_cnt > 1u) {
+                s_acc[1][tid] += s_acc[1][tid + stride];
+                s_acc[2][tid] += s_acc[2][tid + stride];
+                s_acc[3][tid] += s_acc[3][tid + stride];
+            }
         }
         barrier();
     }
 
-    if (tid < r_cnt) {
+    if (t_cnt == 1u) {
+        if (tid == 0u) {
+            vec4 sum = s_acc[0][0] + s_acc[0][1];
+            uint base_y = tok0 * pc.ld_y + pc.col_off + row0;
+            y[base_y] = sum.x;
+            if (r_cnt > 1u) {
+                y[base_y + 1u] = sum.y;
+            }
+            if (r_cnt > 2u) {
+                y[base_y + 2u] = sum.z;
+            }
+            if (r_cnt > 3u) {
+                y[base_y + 3u] = sum.w;
+            }
+        }
+    } else if (tid < r_cnt) {
         vec4 sum = s_acc[tid][0] + s_acc[tid][1];
         uint col = pc.col_off + row0 + tid;
         y[tok0 * pc.ld_y + col] = sum.x;
-        if (t_cnt > 1u) {
-            y[(tok0 + 1u) * pc.ld_y + col] = sum.y;
-        }
+        y[(tok0 + 1u) * pc.ld_y + col] = sum.y;
         if (t_cnt > 2u) {
             y[(tok0 + 2u) * pc.ld_y + col] = sum.z;
         }
