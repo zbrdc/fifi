@@ -3432,30 +3432,38 @@ impl MetalStepRunner {
 
     /// Byte size of one kept recurrent running-state snapshot (`0` for pure-attention models).
     pub(crate) fn kept_bytes(&self) -> u64 {
-        self.state
+        let base: u64 = self
+            .state
             .running()
             .map(|buffer| buffer.bytes() as u64)
-            .sum()
+            .sum();
+        let ple = self.ngram.as_ref().map_or(0, |ng| {
+            super::snapshot::host_ple_tail_bytes(ng.ring.bytes() / 4).unwrap_or(0) as u64
+        });
+        base.saturating_add(ple)
     }
 
     /// Captures the carried recurrent running state after `rows` committed positions while leaving
     /// position-addressed KV cache planes resident on Metal.
     pub(crate) fn keep(&self, rows: usize) -> Result<Kept, EngError> {
-        if self.ngram.is_some() {
-            return Err(EngError::BadRequest(format!(
-                "{}: keep is not supported with n-gram PLE state",
-                self.family
-            )));
-        }
         if rows > self.cache_rows {
             return Err(EngError::BadRequest(format!(
                 "{}: kept row count {rows} exceeds cache capacity {}",
                 self.family, self.cache_rows
             )));
         }
+        self.frame.drain()?;
         let mut parts = Vec::new();
         for buffer in self.state.running() {
             parts.push(buffer.read(0, buffer.bytes())?);
+        }
+        if let Some(ng) = &self.ngram {
+            let raw = ng.ring.read(0, ng.ring.bytes())?;
+            parts.push(super::input_rows::pack_kept_ngram_tail(
+                &ng.history,
+                &raw,
+                ng.spec.ngram,
+            )?);
         }
         Ok(Kept { rows, parts })
     }
@@ -3463,34 +3471,55 @@ impl MetalStepRunner {
     /// Restores a kept recurrent running state onto Metal. Rejects mismatched depth or shape
     /// before mutating any buffer; zeroes running state if a write fails mid-way.
     pub(crate) fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
-        if self.ngram.is_some() {
-            return Err(EngError::BadRequest(format!(
-                "{}: put_back is not supported with n-gram PLE state",
-                self.family
-            )));
-        }
         if kept.rows > self.cache_rows {
             return Err(EngError::BadRequest(format!(
                 "{}: kept step state at {} rows exceeds cache capacity {}",
                 self.family, kept.rows, self.cache_rows
             )));
         }
+        self.frame.drain()?;
+        let (base_parts, ng_part) = if self.ngram.is_some() {
+            let Some((ng_part, base_parts)) = kept.parts.split_last() else {
+                return Err(EngError::BadRequest(format!(
+                    "{}: kept state is missing its n-gram PLE trailer",
+                    self.family
+                )));
+            };
+            (base_parts, Some(ng_part.as_slice()))
+        } else {
+            (kept.parts.as_slice(), None)
+        };
         let sizes = self.state.running().map(MetalBuffer::bytes);
-        if !sizes.eq(kept.parts.iter().map(Vec::len)) {
+        if !sizes.eq(base_parts.iter().map(Vec::len)) {
             return Err(EngError::BadRequest(format!(
                 "{}: kept step state has another shape than the runner",
                 self.family
             )));
         }
+        let unpacked_ng = match (&self.ngram, ng_part) {
+            (Some(ng), Some(raw)) => Some(super::input_rows::unpack_kept_ngram_tail(
+                raw,
+                ng.ring.bytes() / 4,
+                ng.spec.ngram,
+            )?),
+            _ => None,
+        };
         self.state.lifecycle(super::state::StateTransition::Rewind);
         let write_res = self
             .state
             .running()
-            .zip(&kept.parts)
+            .zip(base_parts)
             .try_for_each(|(buffer, part)| buffer.write(0, part));
         if write_res.is_err() {
             let _ = self.reset_running();
             return write_res;
+        }
+        if let (Some(ng), Some((history, ring_bytes))) = (&mut self.ngram, unpacked_ng) {
+            if let Err(err) = ng.ring.write(0, &ring_bytes) {
+                let _ = self.reset_running();
+                return Err(err);
+            }
+            ng.history = history;
         }
         self.attn_status.write(0, &0u32.to_le_bytes())?;
         if let Some((_, scratch)) = &self.moe {
@@ -10468,19 +10497,6 @@ pub(super) mod tests {
             runner.feed_embed_rows(&vec![0.0f32; runner.hidden()], runner.hidden(), 0),
             Err(EngError::BadRequest(ref msg)) if msg.contains("not supported")
         ));
-        match runner.keep(1) {
-            Err(EngError::BadRequest(msg)) => assert!(msg.contains("n-gram PLE"), "got: {msg}"),
-            Ok(_) => panic!("keep must refuse ngram PLE"),
-            Err(other) => panic!("expected BadRequest for keep, got {other:?}"),
-        }
-        let dummy_kept = Kept {
-            rows: 1,
-            parts: Vec::new(),
-        };
-        let put_err = runner
-            .put_back(&dummy_kept)
-            .expect_err("put_back must refuse ngram PLE");
-        assert!(matches!(put_err, EngError::BadRequest(ref msg) if msg.contains("n-gram PLE")));
         assert!(matches!(
             runner.export_sparse_slot(4, 0),
             Err(EngError::BadRequest(ref msg)) if msg.contains("extra fixed")
@@ -10509,6 +10525,7 @@ pub(super) mod tests {
             idx_keys: Vec::new(),
         };
         let mut seq_last = Vec::new();
+        let mut kept_at_4 = None;
 
         for (pos, &tok) in tokens.iter().enumerate() {
             let got = runner.decode_logits(tok, pos).expect("decode_logits");
@@ -10522,8 +10539,61 @@ pub(super) mod tests {
             }
             assert!(max_mag > 1e-4, "trivial logits at pos {pos}: {max_mag}");
             assert!(max_abs <= 5e-3, "pos {pos} decode max_abs={max_abs} > 5e-3");
+            if pos == 3 {
+                let kept = runner.keep(4).expect("keep at 4");
+                assert_eq!(kept.bytes(), runner.kept_bytes());
+                kept_at_4 = Some(kept);
+            }
             if pos + 1 == tokens.len() {
                 seq_last = got;
+            }
+        }
+
+        // Fail-closed negative put_back checks leave live state untouched.
+        let kept_at_4 = kept_at_4.expect("kept_at_4 captured");
+        let clone_kept = |k: &Kept| Kept {
+            rows: k.rows,
+            parts: k.parts.clone(),
+        };
+        let empty_kept = Kept {
+            rows: 4,
+            parts: Vec::new(),
+        };
+        assert!(runner.put_back(&empty_kept).is_err());
+        let mut trunc_kept = clone_kept(&kept_at_4);
+        trunc_kept.parts.last_mut().expect("ng part").pop();
+        assert!(runner.put_back(&trunc_kept).is_err());
+        let mut bad_hist = clone_kept(&kept_at_4);
+        bad_hist.parts.last_mut().expect("ng part")[..4].copy_from_slice(&3u32.to_le_bytes());
+        assert!(runner.put_back(&bad_hist).is_err());
+        let mut nan_ring = clone_kept(&kept_at_4);
+        let hdr = crate::family::step::snapshot::HOST_PLE_HEADER_BYTES;
+        nan_ring.parts.last_mut().expect("ng part")[hdr..hdr + 4]
+            .copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(runner.put_back(&nan_ring).is_err());
+        let mut inf_ring = clone_kept(&kept_at_4);
+        inf_ring.parts.last_mut().expect("ng part")[hdr..hdr + 4]
+            .copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(runner.put_back(&inf_ring).is_err());
+        let mut over_rows = clone_kept(&kept_at_4);
+        over_rows.rows = cache_rows + 1;
+        assert!(runner.put_back(&over_rows).is_err());
+        assert!(runner.keep(cache_rows + 1).is_err());
+
+        // Restore kept state at pos 4 and verify replay through pos 9 matches sequential decode.
+        runner.put_back(&kept_at_4).expect("put_back kept_at_4");
+        for (pos, &tok) in tokens.iter().enumerate().skip(4) {
+            let got = runner.decode_logits(tok, pos).expect("replay decode");
+            if pos + 1 == tokens.len() {
+                let replay_diff = got
+                    .iter()
+                    .zip(&seq_last)
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    replay_diff <= 1e-5,
+                    "keep/put_back replay max_abs={replay_diff} > 1e-5"
+                );
             }
         }
 

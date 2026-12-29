@@ -22,6 +22,12 @@ pub(crate) fn bytes(state: &State) -> u64 {
 
 /// The running state after `rows` positions, read back once the work queued on `stream` ran.
 pub(crate) fn keep(state: &State, stream: &DeviceStream, rows: usize) -> Result<Kept, EngError> {
+    if rows > state.rows() {
+        return Err(EngError::BadRequest(format!(
+            "a kept step state at {rows} rows exceeds the step capacity of {}",
+            state.rows()
+        )));
+    }
     let mut parts = Vec::new();
     for buffer in state.running() {
         let mut part = crate::alloc_zeroed_bytes("kept step state", buffer.bytes())?;
@@ -31,36 +37,126 @@ pub(crate) fn keep(state: &State, stream: &DeviceStream, rows: usize) -> Result<
     Ok(Kept { rows, parts })
 }
 
-/// Writes a kept state back. One of another shape or depth is refused before the first write.
-/// Copies enqueue directly from the host's pageable `Vec<u8>` (consumed before return, no host
-/// staging allocation); if a write fails mid-way, the running state is zeroed again so a fallback
-/// cold start never sees partial bytes.
-pub(crate) fn put_back(state: &State, stream: &DeviceStream, kept: &Kept) -> Result<(), EngError> {
-    if kept.rows > state.rows() {
+/// Validates `rows` and running-buffer byte lengths without mutating `state` or its epoch.
+pub(crate) fn validate_parts(
+    state: &State,
+    rows: usize,
+    parts: &[Vec<u8>],
+) -> Result<(), EngError> {
+    if rows > state.rows() {
         return Err(EngError::BadRequest(format!(
-            "a kept step state at {} rows exceeds the step capacity of {}",
-            kept.rows,
+            "a kept step state at {rows} rows exceeds the step capacity of {}",
             state.rows()
         )));
     }
     let sizes = state.running().map(|buffer| buffer.bytes());
-    if !sizes.eq(kept.parts.iter().map(Vec::len)) {
+    if !sizes.eq(parts.iter().map(Vec::len)) {
         return Err(EngError::BadRequest(
             "a kept step state has another shape than the step".to_owned(),
         ));
     }
+    Ok(())
+}
+
+/// Writes validated running-state `parts` back onto `state`. A write failure mid-way zeros the
+/// running state so a cold fallback never reads partial bytes.
+pub(crate) fn put_back_parts(
+    state: &State,
+    stream: &DeviceStream,
+    rows: usize,
+    parts: &[Vec<u8>],
+) -> Result<(), EngError> {
+    validate_parts(state, rows, parts)?;
     // Contract 4: the gate passes at write start, after the two checks above refused a stale or
     // misshapen snapshot without touching the state. A write-back that fails part-way zeros the
     // running state, and that reset records its own transition.
     state.lifecycle(StateTransition::Rewind);
     let result = state
         .running()
-        .zip(&kept.parts)
+        .zip(parts)
         .try_for_each(|(buffer, part)| buffer.write_at_enqueue(stream, 0, part));
     if result.is_err() {
         let _ = reset_running(state, stream);
     }
     result
+}
+
+/// Validated base and optional n-gram PLE state ready to write back onto a device step.
+pub(crate) struct PreparedPutBack<'a> {
+    base_parts: &'a [Vec<u8>],
+    ngram: Option<(Vec<u32>, Vec<u8>)>,
+}
+
+/// Byte size of one kept state including an optional n-gram PLE trailer.
+pub(crate) fn bytes_with_ngram(
+    state: &State,
+    ngram: Option<&super::input_rows::LoopStepNgramRuntime>,
+) -> u64 {
+    bytes(state)
+        .saturating_add(ngram.map_or(0, super::input_rows::LoopStepNgramRuntime::kept_bytes))
+}
+
+/// Captures the running state plus an optional n-gram PLE trailer after `rows` positions.
+pub(crate) fn keep_with_ngram(
+    state: &State,
+    stream: &DeviceStream,
+    rows: usize,
+    ngram: Option<&super::input_rows::LoopStepNgramRuntime>,
+) -> Result<Kept, EngError> {
+    let mut kept = keep(state, stream, rows)?;
+    if let Some(ng) = ngram {
+        kept.parts.push(ng.keep(stream)?);
+    }
+    Ok(kept)
+}
+
+/// Validates base buffers and an optional n-gram PLE trailer before mutating step state.
+pub(crate) fn prepare_put_back<'a>(
+    state: &State,
+    kept: &'a Kept,
+    ngram: Option<&super::input_rows::LoopStepNgramRuntime>,
+    family: &str,
+) -> Result<PreparedPutBack<'a>, EngError> {
+    let Some(ng) = ngram else {
+        validate_parts(state, kept.rows, &kept.parts)?;
+        return Ok(PreparedPutBack {
+            base_parts: &kept.parts,
+            ngram: None,
+        });
+    };
+    let Some((ng_part, base_parts)) = kept.parts.split_last() else {
+        return Err(EngError::BadRequest(format!(
+            "{family}: kept state is missing its n-gram PLE trailer"
+        )));
+    };
+    validate_parts(state, kept.rows, base_parts)?;
+    Ok(PreparedPutBack {
+        base_parts,
+        ngram: Some(ng.unpack_kept(ng_part)?),
+    })
+}
+
+/// Writes a prepared state back to `state` and an optional n-gram PLE runtime.
+pub(crate) fn write_put_back(
+    state: &State,
+    stream: &DeviceStream,
+    rows: usize,
+    prepared: PreparedPutBack<'_>,
+    ngram: Option<&super::input_rows::LoopStepNgramRuntime>,
+) -> Result<(), EngError> {
+    put_back_parts(state, stream, rows, prepared.base_parts)?;
+    if let (Some(ng), Some((history, ring_bytes))) = (ngram, prepared.ngram) {
+        ng.put_back_unpacked(stream, history, &ring_bytes)?;
+    }
+    Ok(())
+}
+
+/// Writes a kept state back. One of another shape or depth is refused before the first write.
+/// Copies enqueue directly from the host's pageable `Vec<u8>` (consumed before return, no host
+/// staging allocation); if a write fails mid-way, the running state is zeroed again so a fallback
+/// cold start never sees partial bytes.
+pub(crate) fn put_back(state: &State, stream: &DeviceStream, kept: &Kept) -> Result<(), EngError> {
+    put_back_parts(state, stream, kept.rows, &kept.parts)
 }
 
 /// Queues the zeros of a new sequence for the running state alone. The cache planes keep their

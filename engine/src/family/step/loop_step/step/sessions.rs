@@ -1129,6 +1129,7 @@ impl LoopStep<'_> {
     /// Exports the active sequence's delta-rule buffers and first `fed` KV positions into a
     /// self-contained host [`StateSnapshot`], using bounded pinned async staging when available.
     pub(crate) fn export_snapshot(&self, fed: usize) -> Result<StateSnapshot, EngError> {
+        input_rows::reject_ngram_snapshot(self.ngram.is_some(), self.family, "export")?;
         export_step_snapshot(
             &self.ctx,
             &self.stream,
@@ -1148,6 +1149,7 @@ impl LoopStep<'_> {
         snap: &StateSnapshot,
         tokens: Option<&[u32]>,
     ) -> Result<(), EngError> {
+        input_rows::reject_ngram_snapshot(self.ngram.is_some(), self.family, "import")?;
         if self.derived.reset() {
             self.forget_records();
         }
@@ -1183,8 +1185,8 @@ impl LoopStep<'_> {
     /// Exposes `(state, stream)` for shared `PooledStepHost` parking/anchors unless dormant KV
     /// recall splits state outside the resident planes.
     pub(crate) fn step_state_if_hot(&self) -> Option<(&State, &DeviceStream)> {
-        (self.dormant.is_none() && self.cow_pool.is_none() && !self.state.is_derived_ring())
-            .then_some((&self.state, &self.stream))
+        let hot = self.dormant.is_none() && self.cow_pool.is_none() && self.ngram.is_none();
+        (hot && !self.state.is_derived_ring()).then_some((&self.state, &self.stream))
     }
 
     pub(crate) fn has_hot_resident_state(&self) -> bool {

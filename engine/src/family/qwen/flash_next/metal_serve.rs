@@ -498,12 +498,7 @@ mod launch {
         let gguf_path = model.first_path().to_path_buf();
         let bundle = load_tokenizer(&gguf_path, tokenizer_dir, &model)?;
         // Validate the spec synchronously so dtype/layout mismatches fail before spawning.
-        let has_ngram = gated_sparse_spec_from_gguf(&model)?.ngram.is_some();
-        if prefix_reuse && has_ngram {
-            eprintln!(
-                "flash-next metal: prefix reuse disabled for n-gram PLE checkpoint (keep/put_back unsupported)"
-            );
-        }
+        let _ = gated_sparse_spec_from_gguf(&model)?;
         let (engine, context_limit) = spawn_metal_step_engine(
             MetalLaunchSpec {
                 label: "flash-next metal",
@@ -518,7 +513,7 @@ mod launch {
                 chunk_source,
                 bundle: &bundle,
                 kv_cache: None,
-                reuse_limits: None,
+                reuse_limits: prefix_reuse.then_some(crate::family::executor::KEPT_LIMITS),
                 numeric_path: "MetalStepRunner(Gated,QSA,PLE)".to_owned(),
                 default_on: false,
                 ready_note,

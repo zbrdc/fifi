@@ -264,7 +264,7 @@ fn open_metal_disk_tier(
 ) -> Result<(Option<super::state_disk::StepDiskTier>, String), EngError> {
     use super::state_disk::{framed_layout_rows, open_serial_disk_tier_framed_row_major};
 
-    if reuse_limits.is_none() {
+    if reuse_limits.is_none() || !runner.supports_full_kv_snapshot() {
         return Ok((None, String::new()));
     }
     let kv_tag = runner.kv_format_tag();

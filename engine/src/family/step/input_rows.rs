@@ -440,6 +440,84 @@ fn ngram_expected_bytes(
     ])
 }
 
+/// Rejects full-KV snapshot export or import for active n-gram PLE state.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn reject_ngram_snapshot(
+    has_ngram: bool,
+    family: &str,
+    op: &str,
+) -> Result<(), EngError> {
+    if has_ngram {
+        return Err(EngError::BadRequest(format!(
+            "{family}: full-KV snapshot {op} is not supported with n-gram PLE state"
+        )));
+    }
+    Ok(())
+}
+
+/// Packs `history` and a raw little-endian `f32` ring buffer into the shared PLE snapshot trailer.
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn pack_kept_ngram_tail(
+    history: &[u32],
+    raw_ring: &[u8],
+    ngram_order: usize,
+) -> Result<Vec<u8>, EngError> {
+    let max_history = ngram_order.saturating_sub(1);
+    if max_history > super::snapshot::HOST_PLE_MAX_HISTORY {
+        return Err(EngError::BadRequest(format!(
+            "kept n-gram history limit {max_history} exceeds trailer cap {}",
+            super::snapshot::HOST_PLE_MAX_HISTORY
+        )));
+    }
+    if !raw_ring.len().is_multiple_of(4) {
+        return Err(EngError::Checkpoint(
+            "kept n-gram ring bytes are not 4-byte aligned".to_owned(),
+        ));
+    }
+    let ring_f32: Vec<f32> = raw_ring
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect();
+    super::snapshot::pack_host_ple_tail(history, &ring_f32)
+}
+
+/// Unpacks a kept PLE trailer and validates length, history bound, and finite ring values.
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn unpack_kept_ngram_tail(
+    bytes: &[u8],
+    ring_len: usize,
+    ngram_order: usize,
+) -> Result<(Vec<u32>, Vec<u8>), EngError> {
+    let max_history = ngram_order.saturating_sub(1);
+    if max_history > super::snapshot::HOST_PLE_MAX_HISTORY {
+        return Err(EngError::BadRequest(format!(
+            "kept n-gram history limit {max_history} exceeds trailer cap {}",
+            super::snapshot::HOST_PLE_MAX_HISTORY
+        )));
+    }
+    let (history, ring_f32) = super::snapshot::unpack_host_ple_tail(bytes, ring_len)?;
+    if history.len() > max_history {
+        return Err(EngError::Checkpoint(format!(
+            "kept n-gram history length {} exceeds maximum {max_history}",
+            history.len()
+        )));
+    }
+    let mut raw = Vec::with_capacity(ring_f32.len() * 4);
+    for val in ring_f32 {
+        raw.extend_from_slice(&val.to_le_bytes());
+    }
+    Ok((history, raw))
+}
+
 /// Owned runtime state of a CUDA n-gram PLE input-row block inside a shared step.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct LoopStepNgramRuntime {
@@ -451,6 +529,36 @@ pub(crate) struct LoopStepNgramRuntime {
 
 #[cfg(feature = "native-cuda")]
 impl LoopStepNgramRuntime {
+    /// Byte length of one kept n-gram PLE trailer.
+    pub(crate) fn kept_bytes(&self) -> u64 {
+        super::snapshot::host_ple_tail_bytes(self.ring.bytes() / F32).unwrap_or(0) as u64
+    }
+
+    /// Reads the convolution ring from `stream` and packs `(history, ring)`.
+    pub(crate) fn keep(&self, stream: &DeviceStream) -> Result<Vec<u8>, EngError> {
+        let mut raw = crate::alloc_zeroed_bytes("kept n-gram ring", self.ring.bytes())?;
+        self.ring.read_at(stream, 0, &mut raw)?;
+        pack_kept_ngram_tail(&self.history.borrow(), &raw, self.spec.ngram)
+    }
+
+    /// Validates a kept PLE trailer on the host without touching device state.
+    pub(crate) fn unpack_kept(&self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<u8>), EngError> {
+        unpack_kept_ngram_tail(bytes, self.ring.bytes() / F32, self.spec.ngram)
+    }
+
+    /// Uploads a validated ring image, replaces `history`, and clears staged tokens.
+    pub(crate) fn put_back_unpacked(
+        &self,
+        stream: &DeviceStream,
+        history: Vec<u32>,
+        ring_bytes: &[u8],
+    ) -> Result<(), EngError> {
+        self.ring.write_at_enqueue(stream, 0, ring_bytes)?;
+        *self.history.borrow_mut() = history;
+        self.pending_tokens.borrow_mut().clear();
+        Ok(())
+    }
+
     /// Validates `spec`, verifies all six raw tensors in `map`, and allocates the zeroed ring.
     pub(crate) fn open(
         ctx: &CudaContext,

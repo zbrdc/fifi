@@ -373,12 +373,6 @@ mod launch {
             }
             _ => None,
         };
-        let has_ngram = ngram_meta.is_some();
-        if prefix_reuse && has_ngram {
-            eprintln!(
-                "qwen4 loop_step: prefix reuse disabled for n-gram PLE checkpoint (keep/put_back unsupported)"
-            );
-        }
         let gguf_path = model.first_path().to_path_buf();
         let bundle = load_tokenizer(&gguf_path, tokenizer_dir, &model)?;
         let eos = bundle.eos_token_ids().to_vec();
@@ -561,7 +555,7 @@ mod launch {
                     "flash_next",
                     "flash_next.loop_step",
                     None,
-                    prefix_reuse && !has_ngram,
+                    prefix_reuse,
                     &gguf_path,
                     gguf.header(),
                     &text_identity,

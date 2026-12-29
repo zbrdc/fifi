@@ -1129,7 +1129,6 @@ fn loop_step_qwen4_gated_sparse_ngram_matches_host_reference() {
     assert!(step.check_sessions().is_err());
     assert!(step.decode(&embeds[..WIDTH], 0).is_err());
     assert!(step.prefill(&embeds[..8 * WIDTH], 0).is_err());
-    assert!(step.keep(0).is_err());
     assert!(step.enable_verify_spec(1).is_err());
     let dummy_kept = crate::family::session::Kept {
         rows: 0,
@@ -1187,6 +1186,7 @@ fn loop_step_qwen4_gated_sparse_ngram_matches_host_reference() {
 
     // 3b. reset_running zeros n-gram ring/history + GDN/QSA rings for bit-exact re-run.
     step.reset_running().expect("reset_running");
+    let mut kept_at_4 = None;
     for (pos, &tok) in tokens.iter().enumerate() {
         let row = &embeds[pos * WIDTH..(pos + 1) * WIDTH];
         step.decode_with_ngram_token(row, pos, tok)
@@ -1199,6 +1199,69 @@ fn loop_step_qwen4_gated_sparse_ngram_matches_host_reference() {
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>(),
             "reset_running did not produce bit-identical logits at pos {pos}"
+        );
+        if pos == 3 {
+            let kept = step.keep(4).expect("keep at 4");
+            assert_eq!(kept.bytes(), step.kept_bytes());
+            kept_at_4 = Some(kept);
+        }
+    }
+
+    // 3c. Fail-closed negative put_back checks followed by bit-exact keep/put_back replay.
+    let kept_at_4 = kept_at_4.expect("kept_at_4 captured");
+    let clone_kept = |k: &crate::family::session::Kept| crate::family::session::Kept {
+        rows: k.rows,
+        parts: k.parts.clone(),
+    };
+    let epoch_before = step.state.epoch();
+    let empty_kept = crate::family::session::Kept {
+        rows: 4,
+        parts: Vec::new(),
+    };
+    assert!(step.put_back(&empty_kept).is_err());
+    let mut trunc_kept = clone_kept(&kept_at_4);
+    trunc_kept.parts.last_mut().expect("ng part").pop();
+    assert!(step.put_back(&trunc_kept).is_err());
+    let mut bad_hist = clone_kept(&kept_at_4);
+    bad_hist.parts.last_mut().expect("ng part")[..4].copy_from_slice(&3u32.to_le_bytes());
+    assert!(step.put_back(&bad_hist).is_err());
+    let mut nan_ring = clone_kept(&kept_at_4);
+    let hdr = crate::family::step::snapshot::HOST_PLE_HEADER_BYTES;
+    nan_ring.parts.last_mut().expect("ng part")[hdr..hdr + 4]
+        .copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(step.put_back(&nan_ring).is_err());
+    let mut inf_ring = clone_kept(&kept_at_4);
+    inf_ring.parts.last_mut().expect("ng part")[hdr..hdr + 4]
+        .copy_from_slice(&f32::INFINITY.to_le_bytes());
+    assert!(step.put_back(&inf_ring).is_err());
+    let mut over_rows = clone_kept(&kept_at_4);
+    over_rows.rows = CACHE_ROWS + 1;
+    assert!(step.put_back(&over_rows).is_err());
+    assert!(step.keep(CACHE_ROWS + 1).is_err());
+    assert!(step.step_state_if_hot().is_none());
+    assert!(step.export_snapshot(4).is_err());
+    assert_eq!(
+        step.state.epoch(),
+        epoch_before,
+        "rejected put_back must not advance state epoch"
+    );
+
+    if let Some(ng) = &step.ngram {
+        ng.stage_tokens(&[99]);
+    }
+    step.put_back(&kept_at_4).expect("put_back kept_at_4");
+    for (pos, &tok) in tokens.iter().enumerate().skip(4) {
+        let row = &embeds[pos * WIDTH..(pos + 1) * WIDTH];
+        step.decode_with_ngram_token(row, pos, tok)
+            .expect("decode after put_back");
+        let got = read_logits(&step);
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            seq_logits[pos]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "keep/put_back replay did not produce bit-identical logits at pos {pos}"
         );
     }
 

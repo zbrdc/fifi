@@ -2686,16 +2686,6 @@ impl<'a> LoopStep<'a> {
         Ok(())
     }
 
-    pub(super) fn reject_ngram(&self, op: &str) -> Result<(), EngError> {
-        if self.ngram.is_some() {
-            return Err(EngError::BadRequest(format!(
-                "{}: {op} is unsupported on n-gram steps",
-                self.family
-            )));
-        }
-        Ok(())
-    }
-
     pub(crate) fn set_embedding(&mut self, table: EmbedTable) -> Result<(), EngError> {
         self.reject_gated_or_ngram("device embedding tail")?;
         let cap = self.rows.piece_rows.max(1);
@@ -3350,29 +3340,30 @@ impl<'a> LoopStep<'a> {
         if let (Some(pool), Some(cow)) = (&self.cow_pool, &mut self.active_cow) {
             cow.reset_in_place(&self.stream, pool.active_namespace())?;
         }
-        keep::reset_running(&self.state, &self.stream)?;
-        if let Some(ng) = &self.ngram {
-            ng.reset(&self.stream)?;
-        }
+        let base_res = keep::reset_running(&self.state, &self.stream);
+        let ng_res = self
+            .ngram
+            .as_ref()
+            .map_or(Ok(()), |n| n.reset(&self.stream));
+        base_res.and(ng_res)?;
         self.rows.core.cur.set(0);
         Ok(())
     }
 
     /// The bytes of one [`Kept`] of this step.
     pub(crate) fn kept_bytes(&self) -> u64 {
-        keep::bytes(&self.state)
+        keep::bytes_with_ngram(&self.state, self.ngram.as_ref())
     }
 
     /// The GDN state and the conv rings after `rows` positions, once the queued steps ran.
     pub(crate) fn keep(&self, rows: usize) -> Result<Kept, EngError> {
-        self.reject_ngram("keep")?;
-        keep::keep(&self.state, &self.stream, rows)
+        keep::keep_with_ngram(&self.state, &self.stream, rows, self.ngram.as_ref())
     }
 
     /// Returns to a kept state. The copies land in the buffers the recorded steps name, so both
     /// records stay valid: the next decode step replays.
     pub(crate) fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
-        self.reject_ngram("put_back")?;
+        let prepared = keep::prepare_put_back(&self.state, kept, self.ngram.as_ref(), self.family)?;
         if self.derived.reset() {
             self.forget_records();
         }
@@ -3380,7 +3371,12 @@ impl<'a> LoopStep<'a> {
         if put_back_with_cow_dormant(c, d, &self.ctx, &self.stream, &mut self.state, kept.rows)? {
             self.forget_records();
         }
-        keep::put_back(&self.state, &self.stream, kept)?;
+        let (s, st, ng) = (&self.state, &self.stream, self.ngram.as_ref());
+        let res = keep::write_put_back(s, st, kept.rows, prepared, ng);
+        if res.is_err() && self.ngram.is_some() {
+            let _ = self.reset_running();
+        }
+        res?;
         self.rows.core.cur.set(0);
         Ok(())
     }
