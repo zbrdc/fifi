@@ -2,8 +2,8 @@
 
 // GGUF Q8_0 matrix-vector / multi-row product: y[tok, col_off + row] = dot(W[row], x[tok]).
 // Block layout: 34 bytes per 32 elements (+0..2 f16 d, +2..34 i8[32]).
-// 8 lanes cooperate per block (8 blocks per uniform step), reading 4 consecutive i8 weights each.
-// Core Vulkan 1.3 only.
+// Tiles 4 output rows x 4 tokens per workgroup (8 lanes/block, 8 blocks/step) to reuse x in
+// registers across rows and dequantized weights across tokens. Core Vulkan 1.3 only.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -19,69 +19,153 @@ layout(push_constant) uniform Push {
     uint col_off;
 } pc;
 
-shared float s_acc[64];
+shared vec4 s_acc[4][64];
 
-uint rd_u8(uint byte_off) {
-    return (w_words[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffu;
+float rd_f16_even(uint byte_off) {
+    return unpackHalf2x16((w_words[byte_off >> 2u] >> ((byte_off & 2u) * 8u)) & 0xffffu).x;
 }
 
-uint rd_u16(uint byte_off) {
-    return rd_u8(byte_off) | (rd_u8(byte_off + 1u) << 8u);
+uint rd_q4_even(uint q_addr) {
+    uint w_idx = q_addr >> 2u;
+    uint w0 = w_words[w_idx];
+    if ((q_addr & 2u) == 0u) {
+        return w0;
+    }
+    return (w0 >> 16u) | (w_words[w_idx + 1u] << 16u);
 }
 
-float rd_f16(uint byte_off) {
-    return unpackHalf2x16(rd_u16(byte_off)).x;
+float dot_q8_0_row_1(uint base, uint lane, float x0, float x1, float x2, float x3) {
+    float d = rd_f16_even(base);
+    uint q4 = rd_q4_even(base + 2u + (lane << 2u));
+    float s = 0.0;
+    s += float(bitfieldExtract(int(q4), 0, 8)) * x0;
+    s += float(bitfieldExtract(int(q4), 8, 8)) * x1;
+    s += float(bitfieldExtract(int(q4), 16, 8)) * x2;
+    s += float(bitfieldExtract(int(q4), 24, 8)) * x3;
+    return d * s;
+}
+
+vec4 dot_q8_0_row_4(uint base, uint lane, vec4 xv0, vec4 xv1, vec4 xv2, vec4 xv3) {
+    float d = rd_f16_even(base);
+    uint q4 = rd_q4_even(base + 2u + (lane << 2u));
+    vec4 s = vec4(0.0);
+    s += float(bitfieldExtract(int(q4), 0, 8)) * xv0;
+    s += float(bitfieldExtract(int(q4), 8, 8)) * xv1;
+    s += float(bitfieldExtract(int(q4), 16, 8)) * xv2;
+    s += float(bitfieldExtract(int(q4), 24, 8)) * xv3;
+    return d * s;
 }
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint row = gl_WorkGroupID.x;
-    uint tok = gl_WorkGroupID.y;
-    if (row >= pc.rows || tok >= pc.n_tokens) {
+    uint row0 = gl_WorkGroupID.x * 4u;
+    uint tok0 = gl_WorkGroupID.y * 4u;
+    if (row0 >= pc.rows || tok0 >= pc.n_tokens) {
         return;
     }
 
+    uint r_cnt = min(4u, pc.rows - row0);
+    uint t_cnt = min(4u, pc.n_tokens - tok0);
     uint blocks_per_row = pc.cols >> 5u;
-    uint row_byte_off = row * blocks_per_row * 34u;
-    uint x_row_off = tok * pc.cols;
+    uint row_bytes = blocks_per_row * 34u;
+    uint row0_byte = row0 * row_bytes;
     uint blk_slot = tid >> 3u;
     uint lane = tid & 7u;
 
-    float acc = 0.0;
-    for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 8u) {
-        uint blk = blk_base + blk_slot;
-        if (blk < blocks_per_row) {
-            uint base = row_byte_off + blk * 34u;
-            float d = rd_f16(base);
-            uint q_addr = base + 2u + (lane << 2u);
-            uint w_idx = q_addr >> 2u;
-            uint w0 = w_words[w_idx];
-            uint q4;
-            if ((q_addr & 2u) == 0u) {
-                q4 = w0;
-            } else {
-                q4 = (w0 >> 16u) | (w_words[w_idx + 1u] << 16u);
+    if (t_cnt == 1u) {
+        uint x_row_off = tok0 * pc.cols;
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        float acc2 = 0.0;
+        float acc3 = 0.0;
+        for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 8u) {
+            uint blk = blk_base + blk_slot;
+            if (blk < blocks_per_row) {
+                uint xb = x_row_off + (blk << 5u) + (lane << 2u);
+                float x0 = x[xb];
+                float x1 = x[xb + 1u];
+                float x2 = x[xb + 2u];
+                float x3 = x[xb + 3u];
+                uint base0 = row0_byte + blk * 34u;
+                acc0 += dot_q8_0_row_1(base0, lane, x0, x1, x2, x3);
+                if (r_cnt > 1u) {
+                    acc1 += dot_q8_0_row_1(base0 + row_bytes, lane, x0, x1, x2, x3);
+                }
+                if (r_cnt > 2u) {
+                    acc2 += dot_q8_0_row_1(base0 + 2u * row_bytes, lane, x0, x1, x2, x3);
+                }
+                if (r_cnt > 3u) {
+                    acc3 += dot_q8_0_row_1(base0 + 3u * row_bytes, lane, x0, x1, x2, x3);
+                }
             }
-            uint xb = x_row_off + (blk << 5u) + (lane << 2u);
-            float s = 0.0;
-            s += float(bitfieldExtract(int(q4), 0, 8)) * x[xb];
-            s += float(bitfieldExtract(int(q4), 8, 8)) * x[xb + 1u];
-            s += float(bitfieldExtract(int(q4), 16, 8)) * x[xb + 2u];
-            s += float(bitfieldExtract(int(q4), 24, 8)) * x[xb + 3u];
-            acc += d * s;
         }
+        s_acc[0][tid] = vec4(acc0, 0.0, 0.0, 0.0);
+        s_acc[1][tid] = vec4(acc1, 0.0, 0.0, 0.0);
+        s_acc[2][tid] = vec4(acc2, 0.0, 0.0, 0.0);
+        s_acc[3][tid] = vec4(acc3, 0.0, 0.0, 0.0);
+    } else {
+        uint x_row0 = tok0 * pc.cols;
+        uint x_row1 = x_row0 + ((t_cnt > 1u) ? pc.cols : 0u);
+        uint x_row2 = x_row0 + ((t_cnt > 2u) ? (2u * pc.cols) : 0u);
+        uint x_row3 = x_row0 + ((t_cnt > 3u) ? (3u * pc.cols) : 0u);
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        vec4 acc2 = vec4(0.0);
+        vec4 acc3 = vec4(0.0);
+        for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 8u) {
+            uint blk = blk_base + blk_slot;
+            if (blk < blocks_per_row) {
+                uint boff = (blk << 5u) + (lane << 2u);
+                uint xb0 = x_row0 + boff;
+                uint xb1 = x_row1 + boff;
+                uint xb2 = x_row2 + boff;
+                uint xb3 = x_row3 + boff;
+                vec4 xv0 = vec4(x[xb0], x[xb1], x[xb2], x[xb3]);
+                vec4 xv1 = vec4(x[xb0 + 1u], x[xb1 + 1u], x[xb2 + 1u], x[xb3 + 1u]);
+                vec4 xv2 = vec4(x[xb0 + 2u], x[xb1 + 2u], x[xb2 + 2u], x[xb3 + 2u]);
+                vec4 xv3 = vec4(x[xb0 + 3u], x[xb1 + 3u], x[xb2 + 3u], x[xb3 + 3u]);
+                uint base0 = row0_byte + blk * 34u;
+                acc0 += dot_q8_0_row_4(base0, lane, xv0, xv1, xv2, xv3);
+                if (r_cnt > 1u) {
+                    acc1 += dot_q8_0_row_4(base0 + row_bytes, lane, xv0, xv1, xv2, xv3);
+                }
+                if (r_cnt > 2u) {
+                    acc2 += dot_q8_0_row_4(base0 + 2u * row_bytes, lane, xv0, xv1, xv2, xv3);
+                }
+                if (r_cnt > 3u) {
+                    acc3 += dot_q8_0_row_4(base0 + 3u * row_bytes, lane, xv0, xv1, xv2, xv3);
+                }
+            }
+        }
+        s_acc[0][tid] = acc0;
+        s_acc[1][tid] = acc1;
+        s_acc[2][tid] = acc2;
+        s_acc[3][tid] = acc3;
     }
 
-    s_acc[tid] = acc;
     barrier();
-    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    for (uint stride = 32u; stride > 1u; stride >>= 1u) {
         if (tid < stride) {
-            s_acc[tid] += s_acc[tid + stride];
+            s_acc[0][tid] += s_acc[0][tid + stride];
+            s_acc[1][tid] += s_acc[1][tid + stride];
+            s_acc[2][tid] += s_acc[2][tid + stride];
+            s_acc[3][tid] += s_acc[3][tid + stride];
         }
         barrier();
     }
 
-    if (tid == 0u) {
-        y[tok * pc.ld_y + pc.col_off + row] = s_acc[0];
+    if (tid < r_cnt) {
+        vec4 sum = s_acc[tid][0] + s_acc[tid][1];
+        uint col = pc.col_off + row0 + tid;
+        y[tok0 * pc.ld_y + col] = sum.x;
+        if (t_cnt > 1u) {
+            y[(tok0 + 1u) * pc.ld_y + col] = sum.y;
+        }
+        if (t_cnt > 2u) {
+            y[(tok0 + 2u) * pc.ld_y + col] = sum.z;
+        }
+        if (t_cnt > 3u) {
+            y[(tok0 + 3u) * pc.ld_y + col] = sum.w;
+        }
     }
 }

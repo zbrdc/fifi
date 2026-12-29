@@ -3,8 +3,8 @@
 // GGUF Q6_K matrix-vector / multi-row product: y[tok, col_off + row] = dot(W[row], x[tok]).
 // Block layout: 210 bytes per 256 elements (+0..128 ql, +128..192 qh, +192..208 sc, +208..210 d).
 // Matches engine/src/weights/gguf_dequant.rs q6_k() exactly.
-// 32 lanes cooperate per block (2 blocks per uniform step) for coalesced byte and x reads.
-// Core Vulkan 1.3 only.
+// Tiles 4 output rows x 4 tokens per workgroup (32 lanes/block, 2 blocks/step) to reuse x in
+// registers across rows and dequantized weights across tokens. Core Vulkan 1.3 only.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -20,7 +20,7 @@ layout(push_constant) uniform Push {
     uint col_off;
 } pc;
 
-shared float s_acc[64];
+shared vec4 s_acc[4][64];
 
 uint rd_u8(uint byte_off) {
     return (w_words[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffu;
@@ -38,62 +38,181 @@ float rd_i8(uint byte_off) {
     return float((int(rd_u8(byte_off)) << 24) >> 24);
 }
 
+float dot_q6_k_half_1(
+    uint base,
+    uint half_idx,
+    uint l,
+    uint is_idx,
+    float x0,
+    float x1,
+    float x2,
+    float x3
+) {
+    float d = rd_f16(base + 208u);
+    uint ql_base = base + 64u * half_idx;
+    uint qh_base = base + 128u + 32u * half_idx;
+    uint sc_base = base + 192u + 8u * half_idx;
+    uint ql0 = rd_u8(ql_base + l);
+    uint ql1 = rd_u8(ql_base + l + 32u);
+    uint h = rd_u8(qh_base + l);
+    int q1 = int((ql0 & 0x0fu) | ((h & 3u) << 4u)) - 32;
+    int q2 = int((ql1 & 0x0fu) | (((h >> 2u) & 3u) << 4u)) - 32;
+    int q3 = int((ql0 >> 4u) | (((h >> 4u) & 3u) << 4u)) - 32;
+    int q4 = int((ql1 >> 4u) | (((h >> 6u) & 3u) << 4u)) - 32;
+    float s = 0.0;
+    s += (d * rd_i8(sc_base + is_idx) * float(q1)) * x0;
+    s += (d * rd_i8(sc_base + is_idx + 2u) * float(q2)) * x1;
+    s += (d * rd_i8(sc_base + is_idx + 4u) * float(q3)) * x2;
+    s += (d * rd_i8(sc_base + is_idx + 6u) * float(q4)) * x3;
+    return s;
+}
+
+vec4 dot_q6_k_half_4(
+    uint base,
+    uint half_idx,
+    uint l,
+    uint is_idx,
+    vec4 xv0,
+    vec4 xv1,
+    vec4 xv2,
+    vec4 xv3
+) {
+    float d = rd_f16(base + 208u);
+    uint ql_base = base + 64u * half_idx;
+    uint qh_base = base + 128u + 32u * half_idx;
+    uint sc_base = base + 192u + 8u * half_idx;
+    uint ql0 = rd_u8(ql_base + l);
+    uint ql1 = rd_u8(ql_base + l + 32u);
+    uint h = rd_u8(qh_base + l);
+    int q1 = int((ql0 & 0x0fu) | ((h & 3u) << 4u)) - 32;
+    int q2 = int((ql1 & 0x0fu) | (((h >> 2u) & 3u) << 4u)) - 32;
+    int q3 = int((ql0 >> 4u) | (((h >> 4u) & 3u) << 4u)) - 32;
+    int q4 = int((ql1 >> 4u) | (((h >> 6u) & 3u) << 4u)) - 32;
+    vec4 s = vec4(0.0);
+    s += (d * rd_i8(sc_base + is_idx) * float(q1)) * xv0;
+    s += (d * rd_i8(sc_base + is_idx + 2u) * float(q2)) * xv1;
+    s += (d * rd_i8(sc_base + is_idx + 4u) * float(q3)) * xv2;
+    s += (d * rd_i8(sc_base + is_idx + 6u) * float(q4)) * xv3;
+    return s;
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint row = gl_WorkGroupID.x;
-    uint tok = gl_WorkGroupID.y;
-    if (row >= pc.rows || tok >= pc.n_tokens) {
+    uint row0 = gl_WorkGroupID.x * 4u;
+    uint tok0 = gl_WorkGroupID.y * 4u;
+    if (row0 >= pc.rows || tok0 >= pc.n_tokens) {
         return;
     }
 
+    uint r_cnt = min(4u, pc.rows - row0);
+    uint t_cnt = min(4u, pc.n_tokens - tok0);
     uint blocks_per_row = pc.cols >> 8u;
-    uint row_byte_off = row * blocks_per_row * 210u;
-    uint x_row_off = tok * pc.cols;
+    uint row_bytes = blocks_per_row * 210u;
+    uint row0_byte = row0 * row_bytes;
     uint blk_slot = tid >> 5u;
     uint l = tid & 31u;
     uint is_idx = l >> 4u;
 
-    float acc = 0.0;
-    for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 2u) {
-        uint blk = blk_base + blk_slot;
-        if (blk < blocks_per_row) {
-            uint base = row_byte_off + blk * 210u;
-            float d = rd_f16(base + 208u);
-            uint xb = x_row_off + (blk << 8u);
-
-            for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
-                uint ql_base = base + 64u * half_idx;
-                uint qh_base = base + 128u + 32u * half_idx;
-                uint sc_base = base + 192u + 8u * half_idx;
-                uint x_half = xb + 128u * half_idx;
-
-                uint ql0 = rd_u8(ql_base + l);
-                uint ql1 = rd_u8(ql_base + l + 32u);
-                uint h = rd_u8(qh_base + l);
-
-                int q1 = int((ql0 & 0x0fu) | ((h & 3u) << 4u)) - 32;
-                int q2 = int((ql1 & 0x0fu) | (((h >> 2u) & 3u) << 4u)) - 32;
-                int q3 = int((ql0 >> 4u) | (((h >> 4u) & 3u) << 4u)) - 32;
-                int q4 = int((ql1 >> 4u) | (((h >> 6u) & 3u) << 4u)) - 32;
-
-                acc += (d * rd_i8(sc_base + is_idx) * float(q1)) * x[x_half + l];
-                acc += (d * rd_i8(sc_base + is_idx + 2u) * float(q2)) * x[x_half + l + 32u];
-                acc += (d * rd_i8(sc_base + is_idx + 4u) * float(q3)) * x[x_half + l + 64u];
-                acc += (d * rd_i8(sc_base + is_idx + 6u) * float(q4)) * x[x_half + l + 96u];
+    if (t_cnt == 1u) {
+        uint x_row_off = tok0 * pc.cols;
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        float acc2 = 0.0;
+        float acc3 = 0.0;
+        for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 2u) {
+            uint blk = blk_base + blk_slot;
+            if (blk < blocks_per_row) {
+                uint base0 = row0_byte + blk * 210u;
+                uint xb = x_row_off + (blk << 8u);
+                for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+                    uint xh = xb + 128u * half_idx + l;
+                    float x0 = x[xh];
+                    float x1 = x[xh + 32u];
+                    float x2 = x[xh + 64u];
+                    float x3 = x[xh + 96u];
+                    acc0 += dot_q6_k_half_1(base0, half_idx, l, is_idx, x0, x1, x2, x3);
+                    if (r_cnt > 1u) {
+                        acc1 += dot_q6_k_half_1(base0 + row_bytes, half_idx, l, is_idx, x0, x1, x2, x3);
+                    }
+                    if (r_cnt > 2u) {
+                        acc2 += dot_q6_k_half_1(base0 + 2u * row_bytes, half_idx, l, is_idx, x0, x1, x2, x3);
+                    }
+                    if (r_cnt > 3u) {
+                        acc3 += dot_q6_k_half_1(base0 + 3u * row_bytes, half_idx, l, is_idx, x0, x1, x2, x3);
+                    }
+                }
             }
         }
+        s_acc[0][tid] = vec4(acc0, 0.0, 0.0, 0.0);
+        s_acc[1][tid] = vec4(acc1, 0.0, 0.0, 0.0);
+        s_acc[2][tid] = vec4(acc2, 0.0, 0.0, 0.0);
+        s_acc[3][tid] = vec4(acc3, 0.0, 0.0, 0.0);
+    } else {
+        uint x_row0 = tok0 * pc.cols;
+        uint x_row1 = x_row0 + ((t_cnt > 1u) ? pc.cols : 0u);
+        uint x_row2 = x_row0 + ((t_cnt > 2u) ? (2u * pc.cols) : 0u);
+        uint x_row3 = x_row0 + ((t_cnt > 3u) ? (3u * pc.cols) : 0u);
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        vec4 acc2 = vec4(0.0);
+        vec4 acc3 = vec4(0.0);
+        for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 2u) {
+            uint blk = blk_base + blk_slot;
+            if (blk < blocks_per_row) {
+                uint base0 = row0_byte + blk * 210u;
+                uint boff = blk << 8u;
+                for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+                    uint hoff = boff + 128u * half_idx + l;
+                    uint xh0 = x_row0 + hoff;
+                    uint xh1 = x_row1 + hoff;
+                    uint xh2 = x_row2 + hoff;
+                    uint xh3 = x_row3 + hoff;
+                    vec4 xv0 = vec4(x[xh0], x[xh1], x[xh2], x[xh3]);
+                    vec4 xv1 = vec4(x[xh0 + 32u], x[xh1 + 32u], x[xh2 + 32u], x[xh3 + 32u]);
+                    vec4 xv2 = vec4(x[xh0 + 64u], x[xh1 + 64u], x[xh2 + 64u], x[xh3 + 64u]);
+                    vec4 xv3 = vec4(x[xh0 + 96u], x[xh1 + 96u], x[xh2 + 96u], x[xh3 + 96u]);
+                    acc0 += dot_q6_k_half_4(base0, half_idx, l, is_idx, xv0, xv1, xv2, xv3);
+                    if (r_cnt > 1u) {
+                        acc1 += dot_q6_k_half_4(base0 + row_bytes, half_idx, l, is_idx, xv0, xv1, xv2, xv3);
+                    }
+                    if (r_cnt > 2u) {
+                        acc2 += dot_q6_k_half_4(base0 + 2u * row_bytes, half_idx, l, is_idx, xv0, xv1, xv2, xv3);
+                    }
+                    if (r_cnt > 3u) {
+                        acc3 += dot_q6_k_half_4(base0 + 3u * row_bytes, half_idx, l, is_idx, xv0, xv1, xv2, xv3);
+                    }
+                }
+            }
+        }
+        s_acc[0][tid] = acc0;
+        s_acc[1][tid] = acc1;
+        s_acc[2][tid] = acc2;
+        s_acc[3][tid] = acc3;
     }
 
-    s_acc[tid] = acc;
     barrier();
-    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    for (uint stride = 32u; stride > 1u; stride >>= 1u) {
         if (tid < stride) {
-            s_acc[tid] += s_acc[tid + stride];
+            s_acc[0][tid] += s_acc[0][tid + stride];
+            s_acc[1][tid] += s_acc[1][tid + stride];
+            s_acc[2][tid] += s_acc[2][tid + stride];
+            s_acc[3][tid] += s_acc[3][tid + stride];
         }
         barrier();
     }
 
-    if (tid == 0u) {
-        y[tok * pc.ld_y + pc.col_off + row] = s_acc[0];
+    if (tid < r_cnt) {
+        vec4 sum = s_acc[tid][0] + s_acc[tid][1];
+        uint col = pc.col_off + row0 + tid;
+        y[tok0 * pc.ld_y + col] = sum.x;
+        if (t_cnt > 1u) {
+            y[(tok0 + 1u) * pc.ld_y + col] = sum.y;
+        }
+        if (t_cnt > 2u) {
+            y[(tok0 + 2u) * pc.ld_y + col] = sum.z;
+        }
+        if (t_cnt > 3u) {
+            y[(tok0 + 3u) * pc.ld_y + col] = sum.w;
+        }
     }
 }

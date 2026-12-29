@@ -357,6 +357,9 @@ pub fn swiglu_f32(
     )
 }
 
+const MATVEC_ROW_TILE: u32 = 4;
+const MATVEC_TOK_TILE: u32 = 4;
+
 /// Dispatches a quantized GGUF (`Q8_0`, `Q4_K`, `Q6_K`) matrix-vector or multi-row product into
 /// strided `y`.
 ///
@@ -420,9 +423,11 @@ pub fn matvec_gguf(
     let ld_y_u32 = checked_u32(call.ld_y, "matvec ld_y")?;
     let col_off_u32 = checked_u32(call.col_off, "matvec col_off")?;
     let caps = context.capabilities();
-    checked_grid_y(rows_u32, caps.max_compute_workgroup_count[0], "matvec rows")?;
+    let grid_x = rows_u32.div_ceil(MATVEC_ROW_TILE);
+    let grid_y = n_tokens_u32.div_ceil(MATVEC_TOK_TILE);
+    checked_grid_y(grid_x, caps.max_compute_workgroup_count[0], "matvec rows")?;
     checked_grid_y(
-        n_tokens_u32,
+        grid_y,
         caps.max_compute_workgroup_count[1],
         "matvec n_tokens",
     )?;
@@ -445,7 +450,7 @@ pub fn matvec_gguf(
         pipeline,
         &[call.w_range, call.x, call.y],
         &push,
-        [rows_u32, n_tokens_u32, 1],
+        [grid_x, grid_y, 1],
     )
 }
 

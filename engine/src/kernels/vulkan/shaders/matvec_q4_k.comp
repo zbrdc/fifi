@@ -3,8 +3,8 @@
 // GGUF Q4_K matrix-vector / multi-row product: y[tok, col_off + row] = dot(W[row], x[tok]).
 // Block layout: 144 bytes (36 u32 words) per 256 elements.
 // Matches engine/src/weights/gguf_dequant.rs scale_min_k4 and uncontracted d*q - m order.
-// 32 lanes cooperate per block (2 blocks per uniform step) with aligned 128B warp reads.
-// Weight range must bind at a 4-byte-aligned offset. Core Vulkan 1.3 only.
+// Tiles 4 output rows x 4 tokens per workgroup (32 lanes/block, 2 blocks/step) to reuse x in
+// registers across rows and dequantized weights across tokens. Core Vulkan 1.3 only.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -20,84 +20,233 @@ layout(push_constant) uniform Push {
     uint col_off;
 } pc;
 
-shared float s_acc[64];
+shared vec4 s_acc[4][64];
 
-uint rd_u8(uint byte_off) {
-    return (w_words[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffu;
+uint reg_u8(uint w, uint idx) {
+    return (w >> (idx * 8u)) & 0xffu;
 }
 
-void scale_min_k4(uint j, uint sc_base, out uint sc, out uint mn) {
+void scale_min_k4_reg(uint j, uint w0, uint w1, uint w2, out uint sc, out uint mn) {
     if (j < 4u) {
-        sc = rd_u8(sc_base + j) & 63u;
-        mn = rd_u8(sc_base + j + 4u) & 63u;
+        sc = reg_u8(w0, j) & 63u;
+        mn = reg_u8(w1, j) & 63u;
     } else {
-        uint q_hi = rd_u8(sc_base + j + 4u);
-        uint q_sc = rd_u8(sc_base + j - 4u);
-        uint q_mn = rd_u8(sc_base + j);
+        uint k = j - 4u;
+        uint q_hi = reg_u8(w2, k);
+        uint q_sc = reg_u8(w0, k);
+        uint q_mn = reg_u8(w1, k);
         sc = (q_hi & 0x0fu) | ((q_sc >> 6u) << 4u);
         mn = (q_hi >> 4u) | ((q_mn >> 6u) << 4u);
     }
 }
 
+float dot_q4_k_row_1(
+    uint base_word,
+    uint lane,
+    uint chunk,
+    float x0,
+    float x1,
+    float x2,
+    float x3,
+    float x4,
+    float x5,
+    float x6,
+    float x7
+) {
+    vec2 dd = unpackHalf2x16(w_words[base_word]);
+    uint sw0 = w_words[base_word + 1u];
+    uint sw1 = w_words[base_word + 2u];
+    uint sw2 = w_words[base_word + 3u];
+    uint sc1, m1, sc2, m2;
+    scale_min_k4_reg(2u * chunk, sw0, sw1, sw2, sc1, m1);
+    scale_min_k4_reg(2u * chunk + 1u, sw0, sw1, sw2, sc2, m2);
+    float d1 = dd.x * float(sc1);
+    float min1 = dd.y * float(m1);
+    float d2 = dd.x * float(sc2);
+    float min2 = dd.y * float(m2);
+    uint q4 = w_words[base_word + 4u + lane];
+    uint b0 = q4 & 0xffu;
+    uint b1 = (q4 >> 8u) & 0xffu;
+    uint b2 = (q4 >> 16u) & 0xffu;
+    uint b3 = (q4 >> 24u) & 0xffu;
+    float s = 0.0;
+    precise float p;
+    precise float w;
+    p = d1 * float(b0 & 0x0fu); w = p - min1; s += w * x0;
+    p = d2 * float(b0 >> 4u);   w = p - min2; s += w * x4;
+    p = d1 * float(b1 & 0x0fu); w = p - min1; s += w * x1;
+    p = d2 * float(b1 >> 4u);   w = p - min2; s += w * x5;
+    p = d1 * float(b2 & 0x0fu); w = p - min1; s += w * x2;
+    p = d2 * float(b2 >> 4u);   w = p - min2; s += w * x6;
+    p = d1 * float(b3 & 0x0fu); w = p - min1; s += w * x3;
+    p = d2 * float(b3 >> 4u);   w = p - min2; s += w * x7;
+    return s;
+}
+
+vec4 dot_q4_k_row_4(
+    uint base_word,
+    uint lane,
+    uint chunk,
+    vec4 xv0,
+    vec4 xv1,
+    vec4 xv2,
+    vec4 xv3,
+    vec4 xv4,
+    vec4 xv5,
+    vec4 xv6,
+    vec4 xv7
+) {
+    vec2 dd = unpackHalf2x16(w_words[base_word]);
+    uint sw0 = w_words[base_word + 1u];
+    uint sw1 = w_words[base_word + 2u];
+    uint sw2 = w_words[base_word + 3u];
+    uint sc1, m1, sc2, m2;
+    scale_min_k4_reg(2u * chunk, sw0, sw1, sw2, sc1, m1);
+    scale_min_k4_reg(2u * chunk + 1u, sw0, sw1, sw2, sc2, m2);
+    float d1 = dd.x * float(sc1);
+    float min1 = dd.y * float(m1);
+    float d2 = dd.x * float(sc2);
+    float min2 = dd.y * float(m2);
+    uint q4 = w_words[base_word + 4u + lane];
+    uint b0 = q4 & 0xffu;
+    uint b1 = (q4 >> 8u) & 0xffu;
+    uint b2 = (q4 >> 16u) & 0xffu;
+    uint b3 = (q4 >> 24u) & 0xffu;
+    vec4 s = vec4(0.0);
+    precise float p;
+    precise float w;
+    p = d1 * float(b0 & 0x0fu); w = p - min1; s += w * xv0;
+    p = d2 * float(b0 >> 4u);   w = p - min2; s += w * xv4;
+    p = d1 * float(b1 & 0x0fu); w = p - min1; s += w * xv1;
+    p = d2 * float(b1 >> 4u);   w = p - min2; s += w * xv5;
+    p = d1 * float(b2 & 0x0fu); w = p - min1; s += w * xv2;
+    p = d2 * float(b2 >> 4u);   w = p - min2; s += w * xv6;
+    p = d1 * float(b3 & 0x0fu); w = p - min1; s += w * xv3;
+    p = d2 * float(b3 >> 4u);   w = p - min2; s += w * xv7;
+    return s;
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint row = gl_WorkGroupID.x;
-    uint tok = gl_WorkGroupID.y;
-    if (row >= pc.rows || tok >= pc.n_tokens) {
+    uint row0 = gl_WorkGroupID.x * 4u;
+    uint tok0 = gl_WorkGroupID.y * 4u;
+    if (row0 >= pc.rows || tok0 >= pc.n_tokens) {
         return;
     }
 
+    uint r_cnt = min(4u, pc.rows - row0);
+    uint t_cnt = min(4u, pc.n_tokens - tok0);
     uint blocks_per_row = pc.cols >> 8u;
-    uint row_word_off = row * blocks_per_row * 36u;
-    uint x_row_off = tok * pc.cols;
+    uint row_words = blocks_per_row * 36u;
+    uint row0_word = row0 * row_words;
     uint blk_slot = tid >> 5u;
     uint lane = tid & 31u;
     uint chunk = lane >> 3u;
     uint word_in_chunk = lane & 7u;
+    uint x_lane_off = (chunk << 6u) + (word_in_chunk << 2u);
 
-    float acc = 0.0;
-    for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 2u) {
-        uint blk = blk_base + blk_slot;
-        if (blk < blocks_per_row) {
-            uint base_word = row_word_off + blk * 36u;
-            vec2 dd = unpackHalf2x16(w_words[base_word]);
-            float d = dd.x;
-            float dmin = dd.y;
-            uint sc_base = (base_word << 2u) + 4u;
-
-            uint sc1, m1, sc2, m2;
-            scale_min_k4(2u * chunk, sc_base, sc1, m1);
-            scale_min_k4(2u * chunk + 1u, sc_base, sc2, m2);
-            float d1 = d * float(sc1);
-            float min1 = dmin * float(m1);
-            float d2 = d * float(sc2);
-            float min2 = dmin * float(m2);
-
-            uint q4 = w_words[base_word + 4u + lane];
-            uint x_base = x_row_off + (blk << 8u) + (chunk << 6u) + (word_in_chunk << 2u);
-
-            for (uint b = 0u; b < 4u; ++b) {
-                uint qb = (q4 >> (b * 8u)) & 0xffu;
-                precise float p1 = d1 * float(qb & 0x0fu);
-                precise float w1 = p1 - min1;
-                precise float p2 = d2 * float(qb >> 4u);
-                precise float w2 = p2 - min2;
-                acc += w1 * x[x_base + b];
-                acc += w2 * x[x_base + 32u + b];
+    if (t_cnt == 1u) {
+        uint x_row_off = tok0 * pc.cols;
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        float acc2 = 0.0;
+        float acc3 = 0.0;
+        for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 2u) {
+            uint blk = blk_base + blk_slot;
+            if (blk < blocks_per_row) {
+                uint xb = x_row_off + (blk << 8u) + x_lane_off;
+                float x0 = x[xb];
+                float x1 = x[xb + 1u];
+                float x2 = x[xb + 2u];
+                float x3 = x[xb + 3u];
+                float x4 = x[xb + 32u];
+                float x5 = x[xb + 33u];
+                float x6 = x[xb + 34u];
+                float x7 = x[xb + 35u];
+                uint bw = row0_word + blk * 36u;
+                acc0 += dot_q4_k_row_1(bw, lane, chunk, x0, x1, x2, x3, x4, x5, x6, x7);
+                if (r_cnt > 1u) {
+                    acc1 += dot_q4_k_row_1(bw + row_words, lane, chunk, x0, x1, x2, x3, x4, x5, x6, x7);
+                }
+                if (r_cnt > 2u) {
+                    acc2 += dot_q4_k_row_1(bw + 2u * row_words, lane, chunk, x0, x1, x2, x3, x4, x5, x6, x7);
+                }
+                if (r_cnt > 3u) {
+                    acc3 += dot_q4_k_row_1(bw + 3u * row_words, lane, chunk, x0, x1, x2, x3, x4, x5, x6, x7);
+                }
             }
         }
+        s_acc[0][tid] = vec4(acc0, 0.0, 0.0, 0.0);
+        s_acc[1][tid] = vec4(acc1, 0.0, 0.0, 0.0);
+        s_acc[2][tid] = vec4(acc2, 0.0, 0.0, 0.0);
+        s_acc[3][tid] = vec4(acc3, 0.0, 0.0, 0.0);
+    } else {
+        uint x_row0 = tok0 * pc.cols;
+        uint x_row1 = x_row0 + ((t_cnt > 1u) ? pc.cols : 0u);
+        uint x_row2 = x_row0 + ((t_cnt > 2u) ? (2u * pc.cols) : 0u);
+        uint x_row3 = x_row0 + ((t_cnt > 3u) ? (3u * pc.cols) : 0u);
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        vec4 acc2 = vec4(0.0);
+        vec4 acc3 = vec4(0.0);
+        for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 2u) {
+            uint blk = blk_base + blk_slot;
+            if (blk < blocks_per_row) {
+                uint boff = (blk << 8u) + x_lane_off;
+                uint xb0 = x_row0 + boff;
+                uint xb1 = x_row1 + boff;
+                uint xb2 = x_row2 + boff;
+                uint xb3 = x_row3 + boff;
+                vec4 xv0 = vec4(x[xb0], x[xb1], x[xb2], x[xb3]);
+                vec4 xv1 = vec4(x[xb0 + 1u], x[xb1 + 1u], x[xb2 + 1u], x[xb3 + 1u]);
+                vec4 xv2 = vec4(x[xb0 + 2u], x[xb1 + 2u], x[xb2 + 2u], x[xb3 + 2u]);
+                vec4 xv3 = vec4(x[xb0 + 3u], x[xb1 + 3u], x[xb2 + 3u], x[xb3 + 3u]);
+                vec4 xv4 = vec4(x[xb0 + 32u], x[xb1 + 32u], x[xb2 + 32u], x[xb3 + 32u]);
+                vec4 xv5 = vec4(x[xb0 + 33u], x[xb1 + 33u], x[xb2 + 33u], x[xb3 + 33u]);
+                vec4 xv6 = vec4(x[xb0 + 34u], x[xb1 + 34u], x[xb2 + 34u], x[xb3 + 34u]);
+                vec4 xv7 = vec4(x[xb0 + 35u], x[xb1 + 35u], x[xb2 + 35u], x[xb3 + 35u]);
+                uint bw = row0_word + blk * 36u;
+                acc0 += dot_q4_k_row_4(bw, lane, chunk, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7);
+                if (r_cnt > 1u) {
+                    acc1 += dot_q4_k_row_4(bw + row_words, lane, chunk, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7);
+                }
+                if (r_cnt > 2u) {
+                    acc2 += dot_q4_k_row_4(bw + 2u * row_words, lane, chunk, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7);
+                }
+                if (r_cnt > 3u) {
+                    acc3 += dot_q4_k_row_4(bw + 3u * row_words, lane, chunk, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7);
+                }
+            }
+        }
+        s_acc[0][tid] = acc0;
+        s_acc[1][tid] = acc1;
+        s_acc[2][tid] = acc2;
+        s_acc[3][tid] = acc3;
     }
 
-    s_acc[tid] = acc;
     barrier();
-    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    for (uint stride = 32u; stride > 1u; stride >>= 1u) {
         if (tid < stride) {
-            s_acc[tid] += s_acc[tid + stride];
+            s_acc[0][tid] += s_acc[0][tid + stride];
+            s_acc[1][tid] += s_acc[1][tid + stride];
+            s_acc[2][tid] += s_acc[2][tid + stride];
+            s_acc[3][tid] += s_acc[3][tid + stride];
         }
         barrier();
     }
 
-    if (tid == 0u) {
-        y[tok * pc.ld_y + pc.col_off + row] = s_acc[0];
+    if (tid < r_cnt) {
+        vec4 sum = s_acc[tid][0] + s_acc[tid][1];
+        uint col = pc.col_off + row0 + tid;
+        y[tok0 * pc.ld_y + col] = sum.x;
+        if (t_cnt > 1u) {
+            y[(tok0 + 1u) * pc.ld_y + col] = sum.y;
+        }
+        if (t_cnt > 2u) {
+            y[(tok0 + 2u) * pc.ld_y + col] = sum.z;
+        }
+        if (t_cnt > 3u) {
+            y[(tok0 + 3u) * pc.ld_y + col] = sum.w;
+        }
     }
 }

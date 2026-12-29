@@ -363,6 +363,7 @@ fn assert_quant_matvec_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
     assert_quant_matvec_shape(ctx, frame, 11, 768, 1, 16, 3, true);
     assert_quant_matvec_shape(ctx, frame, 9, 32, 1, 16, 2, false);
     assert_quant_matvec_shape(ctx, frame, 9, 288, 2, 16, 1, false);
+    assert_quant_matvec_shape(ctx, frame, 8, 512, 5, 10, 2, true);
 }
 
 #[allow(clippy::too_many_arguments)]
