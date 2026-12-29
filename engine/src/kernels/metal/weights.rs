@@ -569,7 +569,9 @@ impl MetalWeights {
     }
 
     pub(crate) fn insert_raw(&mut self, name: impl Into<String>, buffer: DeviceBuffer) {
-        self.raw.insert(name.into(), buffer);
+        let name = name.into();
+        self.raw_types.remove(&name);
+        self.raw.insert(name, buffer);
     }
 
     /// Inserts an uploaded raw tensor with its explicit GGUF element type.
@@ -846,7 +848,11 @@ impl MetalWeights {
                         .as_ref()
                         .and_then(|map| map.header().tensor(name).map(|t| t.ggml_type()))
                 })
-                .unwrap_or(GgufType::F16);
+                .ok_or_else(|| {
+                    EngError::Checkpoint(format!(
+                        "{family}: tensor {name} has no recorded raw element type"
+                    ))
+                })?;
             if !matches!(ty, GgufType::F16 | GgufType::Bf16) {
                 return Err(EngError::Checkpoint(format!(
                     "{family}: tensor {name} has raw type {ty:?}, expected F16 or BF16"

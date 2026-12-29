@@ -2682,7 +2682,13 @@ fn the_mixed_residual_read_bf16_matches_the_host_and_rejects_bad_dtype() {
     // Host validation rejects bad geometry before launch without latching TERMINAL.
     let ib = r.zeros(hc * h);
     let (branch, post, comb) = (r.zeros(h), r.zeros(hc), r.zeros(16));
-    for (n, hh, eps) in [(0usize, h, 1e-5f32), (1, 63, 1e-5), (1, h, 0.0)] {
+    for (n, hh, eps) in [
+        (0usize, h, 1e-5f32),
+        (1, 63, 1e-5),
+        (1, 65, 1e-5),
+        (1, h, 0.0),
+        (1, h, f32::NAN),
+    ] {
         assert!(matches!(
             BlockOp::hc_read(
                 n,
@@ -2701,7 +2707,7 @@ fn the_mixed_residual_read_bf16_matches_the_host_and_rejects_bad_dtype() {
             Err(EngError::BadRequest(_))
         ));
     }
-    // C adapter also refuses fn_dtype == 2 without latching TERMINAL.
+    // C adapter also refuses fn_dtype == 2 and non-positive eps without latching TERMINAL.
     let mut bad = BlockOp::hc_read(
         1,
         h,
@@ -2720,5 +2726,10 @@ fn the_mixed_residual_read_bf16_matches_the_host_and_rejects_bad_dtype() {
     bad.ints[2] = 2;
     let err = r.ctx.block_op(&r.stream, &bad);
     assert!(err.is_err(), "expected C refusal for fn_dtype=2");
+    assert!(r.ctx.ensure_usable().is_ok());
+    bad.ints[2] = HcFnDtype::Bf16 as i32;
+    bad.floats[0] = 0.0;
+    let err = r.ctx.block_op(&r.stream, &bad);
+    assert!(err.is_err(), "expected C refusal for eps=0");
     assert!(r.ctx.ensure_usable().is_ok());
 }

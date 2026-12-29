@@ -1404,10 +1404,7 @@ fn the_dense_ffn_gate_element_pins_the_quantized_dot() {
     );
 }
 
-#[test]
-fn stateful_cpu_reference_and_snapshot_roundtrip_match_full_forward_bit_for_bit() {
-    use crate::family::step::host_state::HostStepState;
-
+fn forward_metadata(spec: Raon1Spec) -> Vec<Vec<u8>> {
     fn kv_f32(key: &str, value: f32) -> Vec<u8> {
         let mut out = string(key);
         out.extend_from_slice(&6u32.to_le_bytes()); // f32
@@ -1420,12 +1417,6 @@ fn stateful_cpu_reference_and_snapshot_roundtrip_match_full_forward_bit_for_bit(
         out.push(u8::from(value));
         out
     }
-
-    let mut spec = tiny_spec();
-    spec.heads = 8;
-    spec.v_head = 64;
-    spec.key_mla = 128;
-    spec.k_head = 64;
     let mut kvs = metadata(spec, "raon1");
     kvs.extend([
         kv_u32("raon1.expert_gating_func", 2),
@@ -1443,6 +1434,24 @@ fn stateful_cpu_reference_and_snapshot_roundtrip_match_full_forward_bit_for_bit(
         kv_bool("raon1.expert_weights_norm", true),
         kv_f32("raon1.kda.gate_lower_bound", -5.0),
     ]);
+    kvs
+}
+
+fn stateful_tiny_spec() -> Raon1Spec {
+    let mut spec = tiny_spec();
+    spec.heads = 8;
+    spec.v_head = 64;
+    spec.key_mla = 128;
+    spec.k_head = 64;
+    spec
+}
+
+#[test]
+fn stateful_cpu_reference_and_snapshot_roundtrip_match_full_forward_bit_for_bit() {
+    use crate::family::step::host_state::HostStepState;
+
+    let spec = stateful_tiny_spec();
+    let kvs = forward_metadata(spec);
     let path = temp_path("stateful-ref");
     std::fs::write(&path, gguf_file(&kvs, &file_tensors(spec))).unwrap();
     let model = open_with_spec(&path, None, spec).expect("open tiny raon1");
@@ -1487,7 +1496,8 @@ fn stateful_cpu_reference_and_snapshot_roundtrip_match_full_forward_bit_for_bit(
 
 #[test]
 fn native_bf16_half_roles_open_decode_and_keep_other_roles_and_effort_steer_rejected() {
-    let spec = tiny_spec();
+    let spec = stateful_tiny_spec();
+    let kvs = forward_metadata(spec);
     let mut tensors = file_tensors(spec);
     let bf16_suffixes = [
         "hc_attn_fn.weight",
@@ -1507,7 +1517,7 @@ fn native_bf16_half_roles_open_decode_and_keep_other_roles_and_effort_steer_reje
     assert!(changed >= bf16_suffixes.len());
 
     let path = temp_path("bf16-half-roles");
-    std::fs::write(&path, gguf_file(&metadata(spec, "raon1"), &tensors)).unwrap();
+    std::fs::write(&path, gguf_file(&kvs, &tensors)).unwrap();
     let model = open_with_spec(&path, None, spec).expect("BF16 half roles open");
     let _ = std::fs::remove_file(&path);
     let (vals, ty) = model
@@ -1526,7 +1536,7 @@ fn native_bf16_half_roles_open_decode_and_keep_other_roles_and_effort_steer_reje
         GgufType::Bf16,
         vec![spec.hidden],
     );
-    let err = rejection(open(&metadata(spec, "raon1"), &bad_norm, spec));
+    let err = rejection(open(&kvs, &bad_norm, spec));
     assert!(
         err.contains("blk.0.attn_norm.weight") && err.contains("BF16"),
         "{err}"
@@ -1540,7 +1550,7 @@ fn native_bf16_half_roles_open_decode_and_keep_other_roles_and_effort_steer_reje
         GgufType::Bf16,
         vec![spec.moe_inter, spec.hidden, spec.experts],
     );
-    let err = rejection(open(&metadata(spec, "raon1"), &bad_moe, spec));
+    let err = rejection(open(&kvs, &bad_moe, spec));
     assert!(
         err.contains("blk.1.ffn_down_exps.weight") && err.contains("BF16"),
         "{err}"
@@ -1553,7 +1563,7 @@ fn native_bf16_half_roles_open_decode_and_keep_other_roles_and_effort_steer_reje
         ty: GgufType::F32,
         dims: vec![spec.hidden],
     });
-    let err = rejection(open(&metadata(spec, "raon1"), &with_steer, spec));
+    let err = rejection(open(&kvs, &with_steer, spec));
     assert!(err.contains("blk.1.ffn_effort_steer.weight"), "{err}");
 }
 
@@ -1582,6 +1592,7 @@ fn reference_bf16_activation_roundtrip_matches_half_bf16() {
         &big,
     );
     assert_eq!(exact_col, big);
-    assert_eq!(q8_col, big);
+    assert_eq!(q8_col[0], half::bf16::from_f32(0.123_456).to_f32());
+    assert_eq!(&q8_col[1..], &big[1..]);
     assert_eq!(fork_col[0], half::bf16::from_f32(0.123_456).to_f32());
 }

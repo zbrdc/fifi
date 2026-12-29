@@ -13,6 +13,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "abi.h"
 #include "device.h"
@@ -129,7 +130,8 @@ __device__ void hc_read_solve(const float *tot, const float *base, const float *
 template <bool kBf16>
 __device__ __forceinline__ float2 hc_load_pair(const uint16_t *p) {
     if constexpr (kBf16) {
-        const uint32_t bits = *reinterpret_cast<const uint32_t *>(p);
+        uint32_t bits;
+        memcpy(&bits, p, sizeof(bits));
         return make_float2(__uint_as_float((bits & 0xFFFFu) << 16),
                            __uint_as_float(bits & 0xFFFF0000u));
     } else {
@@ -1114,7 +1116,8 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
             const long long n = i[0], h = i[1], w = 4LL * h;
             const int fn_dtype = i[2];
             if (n < 1 || n > 65536 || h < 64 || h > 8192 || h % 2 != 0 ||
-                (fn_dtype != 0 && fn_dtype != 1))
+                (fn_dtype != 0 && fn_dtype != 1) || !isfinite(f[0]) || f[0] <= 0.0f ||
+                !isfinite(f[1]) || f[1] <= 0.0f)
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             slots.use(0, n * w * 4, false);
             slots.use(1, 17 * w * 2, false);

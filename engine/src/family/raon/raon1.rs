@@ -478,9 +478,10 @@ const NATIVE_BF16_SUFFIXES: [&str; 6] = [
 ];
 
 fn allows_native_bf16(name: &str) -> bool {
-    NATIVE_BF16_SUFFIXES
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
+    NATIVE_BF16_SUFFIXES.iter().any(|suffix| {
+        name.strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+    })
 }
 
 fn open_with_spec(

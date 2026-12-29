@@ -5171,6 +5171,11 @@ fn raw_bf16_opt_in_plans_and_uploads_while_unmarked_bf16_matrix_stays_rejected()
     assert_eq!(planned.len(), 1);
     assert!(!planned[0].encode);
     assert_eq!(planned[0].bytes, bf16_bytes.len() as u64);
+    assert!(
+        super::validate_worker_load(WeightLayout::Native, 0, &weights_marked, false, &planned)
+            .is_err(),
+        "worker load must keep rejecting unencoded BF16 matrices"
+    );
 
     if !crate::kernels::cuda::testkit::device_present(
         "raw_bf16_opt_in_plans_and_uploads_while_unmarked_bf16_matrix_stays_rejected",
