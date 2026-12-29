@@ -321,6 +321,19 @@ impl MmprojSpec {
         }
         Ok(())
     }
+
+    /// Derives accepted modalities from projector type and temporal patch geometry.
+    pub(crate) fn media_capability(&self) -> MediaCapability {
+        let accepts_video = self.geometry.temporal_patch_size.is_some_and(|t| t > 1)
+            || matches!(
+                self.projector,
+                MmprojProjector::Qwen2Vl | MmprojProjector::Qwen25Vl
+            );
+        MediaCapability {
+            accepts_images: true,
+            accepts_video,
+        }
+    }
 }
 
 /// Supported media input modalities for multimodal encoding.
@@ -734,6 +747,15 @@ pub(crate) trait MmprojEncoder {
     }
 }
 
+/// Family-supplied delimiter token strings placed around encoded image or video spans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MediaBoundaryNames<'a> {
+    pub(crate) image_start: Option<&'a str>,
+    pub(crate) image_end: Option<&'a str>,
+    pub(crate) video_start: Option<&'a str>,
+    pub(crate) video_end: Option<&'a str>,
+}
+
 /// Family-supplied delimiter tokens placed around each encoded image or video span.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MediaBoundaryTokens {
@@ -741,6 +763,62 @@ pub(crate) struct MediaBoundaryTokens {
     pub(crate) image_end: Vec<u32>,
     pub(crate) video_start: Vec<u32>,
     pub(crate) video_end: Vec<u32>,
+}
+
+fn resolve_required_boundary_token<F>(
+    field: &str,
+    name: Option<&str>,
+    lookup: &mut F,
+) -> Result<Vec<u32>, EngError>
+where
+    F: FnMut(&str) -> Option<u32>,
+{
+    let token = name.filter(|s| !s.is_empty()).ok_or_else(|| {
+        EngError::BadRequest(format!("mmproj: missing boundary token name '{field}'"))
+    })?;
+    let id = lookup(token).ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "mmproj: boundary token '{token}' for '{field}' is absent from vocabulary"
+        ))
+    })?;
+    Ok(vec![id])
+}
+
+impl MediaBoundaryTokens {
+    /// Resolves required delimiter tokens for each modality accepted by `capability`.
+    ///
+    /// Returns `BadRequest` for missing names or unmapped tokens on an accepted modality.
+    pub(crate) fn resolve_with<F>(
+        names: &MediaBoundaryNames<'_>,
+        capability: MediaCapability,
+        mut lookup: F,
+    ) -> Result<Self, EngError>
+    where
+        F: FnMut(&str) -> Option<u32>,
+    {
+        let (image_start, image_end) = if capability.accepts_images {
+            (
+                resolve_required_boundary_token("image_start", names.image_start, &mut lookup)?,
+                resolve_required_boundary_token("image_end", names.image_end, &mut lookup)?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let (video_start, video_end) = if capability.accepts_video {
+            (
+                resolve_required_boundary_token("video_start", names.video_start, &mut lookup)?,
+                resolve_required_boundary_token("video_end", names.video_end, &mut lookup)?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Ok(Self {
+            image_start,
+            image_end,
+            video_start,
+            video_end,
+        })
+    }
 }
 
 /// One owned contiguous span of token IDs or encoded multimodal embedding rows.
@@ -1642,5 +1720,110 @@ mod tests {
                 .describe()
                 .contains("does not match projection_dim")
         );
+    }
+
+    #[test]
+    fn media_capability_derives_video_support_from_temporal_patch_or_projector() {
+        let base_header = |projector: &'static str, temporal: Option<u32>| {
+            let mut kvs = valid_clip_kvs();
+            kvs[2] = ("clip.projector_type", KvVal::Str(projector));
+            if let Some(t) = temporal {
+                kvs.push(("clip.vision.temporal_patch_size", KvVal::U32(t)));
+            }
+            MmprojSpec::from_header(&build_gguf_header(&kvs, &valid_clip_tensors())).expect("spec")
+        };
+
+        assert_eq!(
+            base_header("siglip", None).media_capability(),
+            MediaCapability::IMAGE_ONLY
+        );
+        assert_eq!(
+            base_header("clip", Some(1)).media_capability(),
+            MediaCapability::IMAGE_ONLY
+        );
+        assert_eq!(
+            base_header("siglip", Some(2)).media_capability(),
+            MediaCapability::IMAGE_AND_VIDEO
+        );
+        assert_eq!(
+            base_header("qwen2vl_merger", None).media_capability(),
+            MediaCapability::IMAGE_AND_VIDEO
+        );
+        assert_eq!(
+            base_header("qwen2.5vl_merger", None).media_capability(),
+            MediaCapability::IMAGE_AND_VIDEO
+        );
+    }
+
+    #[test]
+    fn media_boundary_tokens_resolve_with_checks_accepted_modalities() {
+        let lookup = |token: &str| match token {
+            "<img_start>" => Some(10),
+            "<img_end>" => Some(11),
+            "<vid_start>" => Some(20),
+            "<vid_end>" => Some(21),
+            _ => None,
+        };
+        let names = MediaBoundaryNames {
+            image_start: Some("<img_start>"),
+            image_end: Some("<img_end>"),
+            video_start: Some("<vid_start>"),
+            video_end: Some("<vid_end>"),
+        };
+
+        let text_only = MediaBoundaryTokens::resolve_with(
+            &MediaBoundaryNames::default(),
+            MediaCapability::TEXT_ONLY,
+            lookup,
+        )
+        .expect("text-only needs no delimiters");
+        assert_eq!(text_only, MediaBoundaryTokens::default());
+
+        let img_only = MediaBoundaryTokens::resolve_with(
+            &MediaBoundaryNames {
+                image_start: Some("<img_start>"),
+                image_end: Some("<img_end>"),
+                video_start: None,
+                video_end: None,
+            },
+            MediaCapability::IMAGE_ONLY,
+            lookup,
+        )
+        .expect("image-only resolves image tokens");
+        assert_eq!(img_only.image_start, vec![10]);
+        assert_eq!(img_only.image_end, vec![11]);
+        assert!(img_only.video_start.is_empty());
+        assert!(img_only.video_end.is_empty());
+
+        let both =
+            MediaBoundaryTokens::resolve_with(&names, MediaCapability::IMAGE_AND_VIDEO, lookup)
+                .expect("image+video resolves all tokens");
+        assert_eq!(both.video_start, vec![20]);
+        assert_eq!(both.video_end, vec![21]);
+
+        let missing_name = MediaBoundaryTokens::resolve_with(
+            &MediaBoundaryNames {
+                image_start: Some("<img_start>"),
+                image_end: Some(""),
+                ..MediaBoundaryNames::default()
+            },
+            MediaCapability::IMAGE_ONLY,
+            lookup,
+        )
+        .expect_err("empty image_end must fail");
+        assert!(missing_name.describe().contains("image_end"));
+
+        let missing_vocab = MediaBoundaryTokens::resolve_with(
+            &MediaBoundaryNames {
+                image_start: Some("<img_start>"),
+                image_end: Some("<img_end>"),
+                video_start: Some("<unknown_vid>"),
+                video_end: Some("<vid_end>"),
+            },
+            MediaCapability::IMAGE_AND_VIDEO,
+            lookup,
+        )
+        .expect_err("unmapped video_start must fail");
+        assert!(missing_vocab.describe().contains("<unknown_vid>"));
     }
 }

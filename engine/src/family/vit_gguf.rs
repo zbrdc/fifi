@@ -11,14 +11,16 @@ use std::sync::Arc;
 
 use crate::EngError;
 use crate::family::media_input::{
-    FrameSource, ImageContainer, ImageFrameSequence, MediaLimits, MediaMime, PatchTensor,
-    PreprocessConfig, RgbImage, decode_image_bytes, preprocess_image, preprocess_video,
-    sniff_container,
+    CLIP_MEAN, CLIP_STD, FrameSource, ImageContainer, ImageFrameSequence, MediaLimits, MediaMime,
+    PatchTensor, PreprocessConfig, RgbImage, SIGLIP_MEAN, SIGLIP_STD, decode_image_bytes,
+    preprocess_image, preprocess_video, sniff_container,
 };
 use crate::family::mem::resource_ledger::{
     CommittedAllocation, PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerId,
 };
-use crate::family::mmproj::{EncodedMedia, MediaModality, MmprojEncoder, MmprojSpec};
+use crate::family::mmproj::{
+    EncodedMedia, MediaModality, MmprojEncoder, MmprojProjector, MmprojSpec,
+};
 use crate::family::vit_ref::{
     AttentionSpan, LinearRef, MergeProjectorWeights, MlpWeights, NormKind, NormWeights,
     VitAttentionWeights, VitBlockWeights, VitEncoderWeights, build_rotary_2d_merge_order,
@@ -113,6 +115,46 @@ impl VitGgufMeta {
         let _ = meta.patch_dim()?;
         let _ = meta.merged_dim()?;
         Ok(meta)
+    }
+
+    /// Derives default preprocessing settings bounded by `limits` and encoder metadata.
+    pub(crate) fn default_preprocess_config(
+        &self,
+        limits: &MediaLimits,
+    ) -> Result<PreprocessConfig, EngError> {
+        limits.validate()?;
+        let patch_size = u32::try_from(self.patch_size()).map_err(|_| {
+            EngError::BadRequest("mmproj: patch_size does not fit in u32".to_owned())
+        })?;
+        let spatial_merge_size = u32::try_from(self.spatial_merge_size()).map_err(|_| {
+            EngError::BadRequest("mmproj: spatial_merge_size does not fit in u32".to_owned())
+        })?;
+        let factor = patch_size.checked_mul(spatial_merge_size).ok_or_else(|| {
+            EngError::BadRequest("mmproj: preprocess factor overflows u32".to_owned())
+        })?;
+        let min_pixels = u64::from(factor) * u64::from(factor);
+        let side = u64::try_from(self.image_size()).unwrap_or(u64::MAX);
+        let image_pixels = side.saturating_mul(side);
+        let max_pixels = limits.max_pixels.min(image_pixels);
+        let (mean, std) = match self.spec.projector {
+            MmprojProjector::Clip => (CLIP_MEAN, CLIP_STD),
+            MmprojProjector::Siglip
+            | MmprojProjector::Qwen2Vl
+            | MmprojProjector::Qwen25Vl
+            | MmprojProjector::Pixtral
+            | MmprojProjector::Gemma3
+            | MmprojProjector::Unknown(_) => (SIGLIP_MEAN, SIGLIP_STD),
+        };
+        let cfg = PreprocessConfig {
+            patch_size,
+            spatial_merge_size,
+            min_pixels,
+            max_pixels,
+            mean,
+            std,
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 }
 
@@ -216,6 +258,25 @@ impl fmt::Debug for LoadedVitWeights {
     }
 }
 
+fn load_vit_gguf_from_weights(
+    weights: &GgufWeights,
+    meta: VitGgufMeta,
+    budget: Option<VitLedgerBudget<'_>>,
+) -> Result<LoadedVitWeights, EngError> {
+    let plan = build_load_plan(weights.header(), &meta)?;
+    let host_f32_bytes = plan
+        .total_elems
+        .checked_mul(size_of::<f32>() as u64)
+        .ok_or_else(|| EngError::Checkpoint("vit gguf: host f32 byte count overflows".into()))?;
+    let reservation = reserve_budget(budget, host_f32_bytes)?;
+    let loaded = decode_planned_weights(weights, meta, plan, host_f32_bytes)?;
+    let allocation = reservation.map(|res| res.commit());
+    Ok(LoadedVitWeights {
+        _allocation: allocation,
+        ..loaded
+    })
+}
+
 /// Opens a single-file GGUF `mmproj` checkpoint and validates all tensors.
 /// Reserves optional `f32` budget bytes in `budget`, then decodes finite weights.
 ///
@@ -228,20 +289,8 @@ pub(crate) fn load_vit_gguf(
 ) -> Result<LoadedVitWeights, EngError> {
     let weights = GgufWeights::open_any_type(path, LOADER_LIMITS, header_sha256)?;
     weights.require_single_file("the GGUF vision projector loader")?;
-    let header = weights.header();
-    let meta = VitGgufMeta::from_header(header)?;
-    let plan = build_load_plan(header, &meta)?;
-    let host_f32_bytes = plan
-        .total_elems
-        .checked_mul(size_of::<f32>() as u64)
-        .ok_or_else(|| EngError::Checkpoint("vit gguf: host f32 byte count overflows".into()))?;
-    let reservation = reserve_budget(budget, host_f32_bytes)?;
-    let loaded = decode_planned_weights(&weights, meta, plan, host_f32_bytes)?;
-    let allocation = reservation.map(|res| res.commit());
-    Ok(LoadedVitWeights {
-        _allocation: allocation,
-        ..loaded
-    })
+    let meta = VitGgufMeta::from_header(weights.header())?;
+    load_vit_gguf_from_weights(&weights, meta, budget)
 }
 
 fn checked_mul(a: usize, b: usize, label: &str) -> Result<usize, EngError> {
@@ -931,7 +980,60 @@ pub(crate) struct GgufMmprojEncoder {
     limits: MediaLimits,
 }
 
+fn validate_preprocess_for_meta(
+    meta: &VitGgufMeta,
+    preprocess: &PreprocessConfig,
+) -> Result<(), EngError> {
+    preprocess.validate()?;
+    let expected_patch = u32::try_from(meta.patch_size())
+        .map_err(|_| EngError::BadRequest("mmproj: patch_size does not fit in u32".to_owned()))?;
+    let expected_merge = u32::try_from(meta.spatial_merge_size()).map_err(|_| {
+        EngError::BadRequest("mmproj: spatial_merge_size does not fit in u32".to_owned())
+    })?;
+    if preprocess.patch_size != expected_patch {
+        return Err(EngError::BadRequest(format!(
+            "mmproj: preprocess patch_size {} does not match weights patch_size {expected_patch}",
+            preprocess.patch_size
+        )));
+    }
+    if preprocess.spatial_merge_size != expected_merge {
+        return Err(EngError::BadRequest(format!(
+            "mmproj: preprocess spatial_merge_size {} does not match weights spatial_merge_size {expected_merge}",
+            preprocess.spatial_merge_size
+        )));
+    }
+    Ok(())
+}
+
 impl GgufMmprojEncoder {
+    /// Opens a single-file GGUF `mmproj` checkpoint and validates compatibility before decoding.
+    ///
+    /// Rejects mismatched `text_hidden` or invalid `preprocess` before reserving weight bytes.
+    pub(crate) fn open_path(
+        path: &Path,
+        text_hidden: usize,
+        limits: MediaLimits,
+        preprocess: Option<PreprocessConfig>,
+        budget: Option<VitLedgerBudget<'_>>,
+    ) -> Result<Self, EngError> {
+        limits.validate()?;
+        let gguf = GgufWeights::open_any_type(path, LOADER_LIMITS, None)?;
+        gguf.require_single_file("the GGUF vision projector loader")?;
+        let meta = VitGgufMeta::from_header(gguf.header())?;
+        meta.spec.validate_text_hidden(text_hidden)?;
+        let resolved_preprocess = match preprocess {
+            Some(cfg) => cfg,
+            None => meta.default_preprocess_config(&limits)?,
+        };
+        validate_preprocess_for_meta(&meta, &resolved_preprocess)?;
+        let weights = load_vit_gguf_from_weights(&gguf, meta, budget)?;
+        Ok(Self {
+            weights,
+            preprocess: resolved_preprocess,
+            limits,
+        })
+    }
+
     /// Validates `preprocess` and `limits` against `weights` geometry before constructing.
     pub(crate) fn new(
         weights: LoadedVitWeights,
@@ -939,25 +1041,7 @@ impl GgufMmprojEncoder {
         limits: MediaLimits,
     ) -> Result<Self, EngError> {
         limits.validate()?;
-        preprocess.validate()?;
-        let expected_patch = u32::try_from(weights.meta.patch_size()).map_err(|_| {
-            EngError::BadRequest("mmproj: patch_size does not fit in u32".to_owned())
-        })?;
-        let expected_merge = u32::try_from(weights.meta.spatial_merge_size()).map_err(|_| {
-            EngError::BadRequest("mmproj: spatial_merge_size does not fit in u32".to_owned())
-        })?;
-        if preprocess.patch_size != expected_patch {
-            return Err(EngError::BadRequest(format!(
-                "mmproj: preprocess patch_size {} does not match weights patch_size {expected_patch}",
-                preprocess.patch_size
-            )));
-        }
-        if preprocess.spatial_merge_size != expected_merge {
-            return Err(EngError::BadRequest(format!(
-                "mmproj: preprocess spatial_merge_size {} does not match weights spatial_merge_size {expected_merge}",
-                preprocess.spatial_merge_size
-            )));
-        }
+        validate_preprocess_for_meta(&weights.meta, &preprocess)?;
         Ok(Self {
             weights,
             preprocess,
@@ -1924,5 +2008,112 @@ mod tests {
         )
         .expect("alt sha key");
         assert_ne!(key_orig, key_sha_alt);
+    }
+
+    #[test]
+    fn open_path_validates_text_hidden_before_allocating_and_assembles_image_video() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
+        use serde_json::json;
+
+        use crate::family::media_input::{MediaCapability, parse_multimodal_parts};
+        use crate::family::mmproj::{
+            MediaBoundaryNames, MediaBoundaryTokens, assemble_prompt_spans,
+        };
+
+        let (kvs, tensors) = qwen_muse_fixture();
+        let file = write_gguf(&kvs, &tensors);
+        let (ledger, owner) = make_ledger(64 * 1024 * 1024);
+
+        let mismatch = GgufMmprojEncoder::open_path(
+            file.path(),
+            999,
+            MediaLimits::default(),
+            None,
+            Some(VitLedgerBudget {
+                ledger: &ledger,
+                owner,
+                domain: PhysicalMemoryDomain::DiscreteDevice,
+            }),
+        );
+        let err = match mismatch {
+            Ok(_) => panic!("mismatched text_hidden must fail"),
+            Err(err) => err,
+        };
+        assert!(err.describe().contains("does not match text hidden width"));
+        let snap = ledger.owner_snapshot(owner).expect("owner snap");
+        assert_eq!(snap.reserved_credits_bytes, 0);
+        assert_eq!(snap.backed_bytes, 0);
+
+        let encoder = GgufMmprojEncoder::open_path(
+            file.path(),
+            16,
+            MediaLimits::default(),
+            None,
+            Some(VitLedgerBudget {
+                ledger: &ledger,
+                owner,
+                domain: PhysicalMemoryDomain::DiscreteDevice,
+            }),
+        )
+        .expect("open_path valid");
+        let spec = encoder.weights().meta.spec.clone();
+        let capability = spec.media_capability();
+        assert_eq!(capability, MediaCapability::IMAGE_AND_VIDEO);
+
+        let boundaries = MediaBoundaryTokens::resolve_with(
+            &MediaBoundaryNames {
+                image_start: Some("<img_s>"),
+                image_end: Some("<img_e>"),
+                video_start: Some("<vid_s>"),
+                video_end: Some("<vid_e>"),
+            },
+            capability,
+            |tok| match tok {
+                "<img_s>" => Some(101),
+                "<img_e>" => Some(102),
+                "<vid_s>" => Some(201),
+                "<vid_e>" => Some(202),
+                _ => None,
+            },
+        )
+        .expect("resolve boundaries");
+
+        let data_uri = |bytes: &[u8]| {
+            format!(
+                "data:image/x-portable-pixmap;base64,{}",
+                BASE64_STD.encode(bytes)
+            )
+        };
+        let img = make_ppm_p6(4, 4, 13);
+        let v1 = make_ppm_p6(4, 4, 21);
+        let v2 = make_ppm_p6(4, 4, 34);
+        let parts = parse_multimodal_parts(
+            &[
+                json!({"type": "text", "text": "go"}),
+                json!({"type": "image_url", "image_url": {"url": data_uri(&img)}}),
+                json!({"type": "video_frames", "video_frames": [data_uri(&v1), data_uri(&v2)]}),
+            ],
+            capability,
+            &MediaLimits::default(),
+        )
+        .expect("parse multimodal parts");
+        let assembled = assemble_prompt_spans(
+            &parts,
+            capability,
+            &MediaLimits::default(),
+            Some(&spec),
+            Some(&encoder),
+            &boundaries,
+            |_| Ok(vec![7]),
+        )
+        .expect("assemble via open_path encoder");
+        assert_eq!(assembled.image_count, 1);
+        assert_eq!(assembled.video_count, 1);
+        assert!(assembled.has_media());
+        assert_eq!(assembled.mmproj_header_sha256, Some(spec.header_sha256));
+
+        let snap_after = ledger.owner_snapshot(owner).expect("owner snap after");
+        assert!(snap_after.backed_bytes > 0);
+        assert_eq!(snap_after.backed_bytes, encoder.weights().host_f32_bytes);
     }
 }
