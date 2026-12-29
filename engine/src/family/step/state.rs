@@ -120,15 +120,24 @@ pub(crate) struct State<B = DefaultBuffer> {
     )]
     recurrent_slots: usize,
     #[cfg_attr(
-        not(feature = "native-cuda"),
-        expect(dead_code, reason = "recurrent kind metadata used by CUDA snapshots")
+        not(any(
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(
+            dead_code,
+            reason = "recurrent kind metadata used by CUDA and Metal snapshots"
+        )
     )]
     recurrent_kind: Option<RecurrentKind>,
     #[cfg_attr(
-        not(feature = "native-cuda"),
+        not(any(
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
         expect(
             dead_code,
-            reason = "position encoding metadata used by CUDA snapshots"
+            reason = "position encoding metadata used by CUDA and Metal snapshots"
         )
     )]
     position_encoding: Option<PositionEncoding>,
