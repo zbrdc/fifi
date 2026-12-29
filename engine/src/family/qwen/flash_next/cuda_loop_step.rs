@@ -59,10 +59,10 @@ mod launch {
             executor::StartedEngine,
             kv_disk::KvCacheSettings,
             mem::{ResourceCategory, ResourceLedger},
-            project::cuda::{CudaWeights, served_admission},
+            project::cuda::served_admission,
             step::{
                 attend,
-                card_device::{CardDevice, acquire_card_guard, embed_table_keep_free},
+                card_device::{CardDevice, embed_table_keep_free},
                 delta::{self, GdnHeadsForm},
                 dormant_exec::{
                     StepPlanSpec, step_bytes_per_position, step_indexer_fixed_bytes,
@@ -413,7 +413,6 @@ mod launch {
         let used = d.top_k as usize;
         let ple_embed = d.ple_embed as usize;
         let ple_heads = d.ple_heads as usize;
-        let mut guard = acquire_card_guard()?;
         let (engine, context_limit) =
             spawn_planned_engine(piece_rows, ready_note, "the card", move |_, announce| {
                 let began = Instant::now();
@@ -512,8 +511,7 @@ mod launch {
                             dst.merge_raw(raw_weights)
                         }
                     })?;
-                guard.commit();
-                let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+                let loaded = Rc::new(loaded);
                 let mut step = LoopStep::open_spec_planned(
                     ctx,
                     loaded,
