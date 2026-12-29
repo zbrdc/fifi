@@ -64,7 +64,10 @@ mod launch {
                 attend,
                 card_device::{CardDevice, acquire_card_guard, embed_table_keep_free},
                 delta::{self, GdnHeadsForm},
-                dormant_exec::{StepPlanSpec, step_bytes_per_position, step_session_fixed_bytes},
+                dormant_exec::{
+                    StepPlanSpec, step_bytes_per_position, step_indexer_fixed_bytes,
+                    step_session_fixed_bytes,
+                },
                 expert_store::{
                     DirectCompactedOpenSpec, direct_compacted_step_reserve_bytes,
                     load_planned_native_dense_or_compacted_store,
@@ -445,7 +448,7 @@ mod launch {
                     }
                     None => None,
                 };
-                let (keep_free, _) = embed_table_keep_free(&gguf, true);
+                let (keep_free, _) = embed_table_keep_free(&gguf, false);
                 let fuses = gate_fuses(&plan.layers, head_dim);
                 let init_spec = build_step_spec(
                     &model,
@@ -462,16 +465,20 @@ mod launch {
                 let kv_per_pos = step_bytes_per_position(&init_spec.plan_spec)?;
                 let q8_kv = init_spec.plan_spec.q8_kv()?;
                 let fixed_state = step_session_fixed_bytes(&init_spec.plan_spec, q8_kv)?;
+                let indexer_fixed = step_indexer_fixed_bytes(&init_spec.plan_spec, q8_kv)?;
                 let floor_rows = trained.min(piece_rows);
-                let workspace_floor = (vocab
-                    .saturating_add(64usize.saturating_mul(hidden).saturating_mul(floor_rows)))
-                .saturating_mul(4) as u64;
+                let reserve_rows = requested.map_or(floor_rows, |r| r.min(trained).max(floor_rows));
+                let max_ceiling = requested.map_or(trained, |r| r.min(trained));
+                let scratch_bytes =
+                    init_spec.plan_scratch_bytes(&ctx, piece_rows, max_ceiling, q8_kv)?;
+                let workspace_floor =
+                    scratch_bytes.saturating_add(crate::family::mem::DEVICE.spare_min);
                 let step_floor_reserve_bytes = direct_compacted_step_reserve_bytes(
                     keep_free,
-                    0,
+                    indexer_fixed,
                     fixed_state,
                     kv_per_pos,
-                    floor_rows,
+                    reserve_rows,
                     workspace_floor,
                 );
                 let open_spec = DirectCompactedOpenSpec {

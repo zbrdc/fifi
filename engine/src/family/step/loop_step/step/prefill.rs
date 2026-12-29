@@ -19,6 +19,7 @@ use crate::family::step::rows::{FEW_ROWS, Out as StepOut, Rows as StepRows, Step
 use crate::family::step::scratch::{
     Core, LoopStepDsaDims, LoopStepGatedDims, LoopStepIndexerDims as IndexerScratch,
     LoopStepNgramDims, LoopStepScratch, LoopStepScratchSpec, open_loop_step_scratch,
+    plan_loop_step_scratch_bytes,
 };
 use crate::family::step::spec_host::{
     StepModelHost, TappedStep, VerifySpecState, can_run_verify_spec_host,
@@ -117,11 +118,8 @@ impl Rows {
     }
 }
 
-/// Allocates the shared lifetime-aliased `LoopArena` scratch for a step of `shape` (prefill rows
-/// plus optional MoE scratch) with prefill pieces of `piece_rows` rows.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn open_rows_and_moe(
-    ctx: &CudaContext,
+fn build_scratch_spec(
     shape: &LoopShape,
     dense_ff: usize,
     shared_ff: usize,
@@ -137,7 +135,7 @@ pub(super) fn open_rows_and_moe(
     ext: &super::StepExtensions,
     gated: Option<LoopStepGatedDims>,
     ngram: Option<LoopStepNgramDims>,
-) -> Result<(Rows, Option<(moe::Dims, moe::Scratch)>), EngError> {
+) -> Result<LoopStepScratchSpec, EngError> {
     let h = shape.hidden;
     let ff = shape.feed_forward.max(dense_ff).max(shared_ff);
     let value_width = (shape.delta_value_heads * shape.delta_value_dim)
@@ -170,7 +168,7 @@ pub(super) fn open_rows_and_moe(
         .max(mamba_dims.map_or(0, |d| d.proj_dim()))
         .max(1);
     let fixup = crate::kernels::cuda::prefill::gemm_q::gemm_q_fixup_bytes_for_sm(nsm)?;
-    let spec = LoopStepScratchSpec {
+    Ok(LoopStepScratchSpec {
         rows: piece_rows,
         hidden: h,
         streams: ext.streams,
@@ -197,7 +195,61 @@ pub(super) fn open_rows_and_moe(
         moe: moe_dims,
         gated,
         ngram,
-    };
+    })
+}
+
+/// Computes the exact packed `LoopArena` scratch bytes required by [`open_rows_and_moe`].
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_rows_and_moe_bytes(
+    shape: &LoopShape,
+    dense_ff: usize,
+    shared_ff: usize,
+    has_gate: bool,
+    layers: &[Layer],
+    nsm: usize,
+    q8_kv: bool,
+    piece_rows: usize,
+    indexer: Option<IndexerScratch>,
+    dsa: Option<LoopStepDsaDims>,
+    moe_dims: Option<moe::Dims>,
+    mamba_dims: Option<crate::family::step::mamba::MambaDims>,
+    ext: &super::StepExtensions,
+    gated: Option<LoopStepGatedDims>,
+    ngram: Option<LoopStepNgramDims>,
+) -> Result<u64, EngError> {
+    let spec = build_scratch_spec(
+        shape, dense_ff, shared_ff, has_gate, layers, nsm, q8_kv, piece_rows, indexer, dsa,
+        moe_dims, mamba_dims, ext, gated, ngram,
+    )?;
+    plan_loop_step_scratch_bytes(&spec)
+}
+
+/// Allocates the shared lifetime-aliased `LoopArena` scratch for a step of `shape` (prefill rows
+/// plus optional MoE scratch) with prefill pieces of `piece_rows` rows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_rows_and_moe(
+    ctx: &CudaContext,
+    shape: &LoopShape,
+    dense_ff: usize,
+    shared_ff: usize,
+    has_gate: bool,
+    layers: &[Layer],
+    nsm: usize,
+    q8_kv: bool,
+    piece_rows: usize,
+    indexer: Option<IndexerScratch>,
+    dsa: Option<LoopStepDsaDims>,
+    moe_dims: Option<moe::Dims>,
+    mamba_dims: Option<crate::family::step::mamba::MambaDims>,
+    ext: &super::StepExtensions,
+    gated: Option<LoopStepGatedDims>,
+    ngram: Option<LoopStepNgramDims>,
+) -> Result<(Rows, Option<(moe::Dims, moe::Scratch)>), EngError> {
+    let spec = build_scratch_spec(
+        shape, dense_ff, shared_ff, has_gate, layers, nsm, q8_kv, piece_rows, indexer, dsa,
+        moe_dims, mamba_dims, ext, gated, ngram,
+    )?;
     let (mut sc, _) = open_loop_step_scratch(ctx, &spec)?;
     let moe = moe_dims.zip(sc.moe.take());
     Ok((

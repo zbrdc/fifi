@@ -9283,7 +9283,7 @@ pub(crate) fn step_pooled_session_reserve_with_policy(
 /// without the indexer — so the alignment padding the layout charges is counted too, and a plan
 /// without a sparse visit costs nothing. These bytes do not grow with the row count: the ring
 /// backs the open block at every capacity, and the block overhang is one block per visit.
-fn step_indexer_fixed_bytes(spec: &StepPlanSpec, q8_kv: bool) -> Result<u64, EngError> {
+pub(crate) fn step_indexer_fixed_bytes(spec: &StepPlanSpec, q8_kv: bool) -> Result<u64, EngError> {
     if spec.indexer.is_none() {
         return Ok(0);
     }

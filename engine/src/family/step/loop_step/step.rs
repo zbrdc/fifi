@@ -706,6 +706,61 @@ pub(crate) struct StepSpec {
 }
 
 impl StepSpec {
+    /// Exact packed `LoopArena` scratch bytes required to open this `StepSpec` for
+    /// `prefill_rows` with KV quantization `q8_kv` and context ceiling `max_rows`.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn plan_scratch_bytes(
+        &self,
+        ctx: &CudaContext,
+        prefill_rows: usize,
+        max_rows: usize,
+        q8_kv: bool,
+    ) -> Result<u64, EngError> {
+        let moe_dims = self.experts.map(|(experts, used)| moe::Dims {
+            hidden: self.shape.hidden,
+            inner: self.shape.feed_forward,
+            experts,
+            used,
+            gated_shared: self.gated_shared,
+        });
+        let gated_dims = self.extensions.gated_site.as_ref().map(|g| {
+            crate::family::step::scratch::LoopStepGatedDims {
+                branches: g.branches,
+                rank: g.rank,
+            }
+        });
+        let ngram_dims = self.extensions.ngram.as_ref().map(|n| {
+            crate::family::step::scratch::LoopStepNgramDims {
+                branches: n.branches,
+                embed: n.embed,
+                rows_per_token: n.rows_per_token,
+                row_bytes: n.row_bytes,
+            }
+        });
+        let cache_rows = self.shape.context.max(1);
+        let ceiling = max_rows.max(cache_rows);
+        prefill::plan_rows_and_moe_bytes(
+            &self.shape,
+            self.dense_ff,
+            self.shared_ff,
+            self.has_gate,
+            &self.layers,
+            ctx.device_multiprocessors()?,
+            q8_kv,
+            prefill_rows,
+            prefill::indexer_scratch(&self.layers, cache_rows, ceiling),
+            crate::family::step::scratch::LoopStepDsaDims::from_dsa(
+                self.extensions.dsa_dims,
+                cache_rows,
+            ),
+            moe_dims,
+            self.mamba_dims,
+            &self.extensions,
+            gated_dims,
+            ngram_dims,
+        )
+    }
+
     fn from_qwen(model: &Model, routing: Routing, q8_kv: bool) -> Result<Self, EngError> {
         let (shape, rope, family) = (&model.shape, &model.rope, model.family);
         let (layers, _) = layers(&model.visits, model.blocks);
