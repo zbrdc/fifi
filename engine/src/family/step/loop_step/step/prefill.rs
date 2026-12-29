@@ -347,7 +347,7 @@ impl LoopStep<'_> {
     }
 
     /// Feeds precomputed `[m][stream_width]` embedding rows starting at `p0` through the trunk
-    /// without running the output head.
+    /// without running the output head or applying `embed_norm_eps`.
     pub(crate) fn prefill_no_head(
         &mut self,
         embed_rows: &[f32],

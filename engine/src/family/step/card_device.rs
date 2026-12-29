@@ -618,6 +618,8 @@ impl DeviceStep for CardDevice {
         !self.step.stream_shape().2 && !self.step.dormant_recall()
     }
 
+    /// Feeds precomputed, already-normalized `[n_rows, hidden]` embedding rows starting at `pos`
+    /// without running the output head or applying `embed_norm_eps`.
     fn feed_embed_rows(
         &mut self,
         rows: &[f32],
@@ -653,7 +655,7 @@ impl DeviceStep for CardDevice {
         for chunk in rows.chunks(chunk_elems) {
             let n = chunk.len() / row_width;
             if expand {
-                let expanded = super::embed_norm::expand_embed_streams(chunk.to_vec(), n, streams);
+                let expanded = super::embed_norm::expand_embed_streams(chunk.to_vec(), n, streams)?;
                 self.step.prefill_no_head(&expanded, cursor)?;
             } else {
                 self.step.prefill_no_head(chunk, cursor)?;
