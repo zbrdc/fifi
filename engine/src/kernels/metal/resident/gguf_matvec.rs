@@ -72,9 +72,9 @@ fn prefill_mma_enabled() -> bool {
 
 /// Decode matvec kernel variant, controlled via `FIFI_METAL_MATVEC_MODE` for A/B isolation:
 /// - `scalar`: baseline scalar byte loads, 1 row/simdgroup (`256` threads/TG)
-/// - `vec1`: vectorized block/activation loads, 1 row/simdgroup (`256` threads/TG)
+/// - `vec1` (default): vectorized block/activation loads, 1 row/simdgroup (`256` threads/TG)
 /// - `vec2`: vectorized loads, 2 rows/simdgroup (`128` threads/TG)
-/// - `vec4` (default): vectorized loads, 4 rows/simdgroup (`64` threads/TG)
+/// - `vec4`: vectorized loads, 4 rows/simdgroup (`64` threads/TG)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MatvecDecodeMode {
     Scalar,

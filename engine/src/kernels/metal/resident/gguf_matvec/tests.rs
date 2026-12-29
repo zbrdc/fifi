@@ -2336,3 +2336,234 @@ fn gguf_moe_group_ids_scatter_is_deterministic_slot_ascending() {
         assert_eq!(dsts, ref_dst, "edge ids_dst ({edge_nt}, {edge_tk})");
     }
 }
+
+fn compute_l1_norms(w_ref: &[f32], x: &[f32], max_m: usize, rows: usize, cols: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; max_m * rows];
+    for t in 0..max_m {
+        let xrow = &x[t * cols..(t + 1) * cols];
+        for r in 0..rows {
+            let wrow = &w_ref[r * cols..(r + 1) * cols];
+            out[t * rows + r] = wrow
+                .iter()
+                .zip(xrow)
+                .map(|(&wv, &xv)| (f64::from(wv) * f64::from(xv)).abs())
+                .sum();
+        }
+    }
+    out
+}
+
+struct SplitTailRefs<'a> {
+    vec1: &'a [f32],
+    scalar: Option<&'a [f32]>,
+    l1: &'a [f64],
+}
+
+fn check_split_tail_non_mma(
+    quant: MetalQuantType,
+    mode: MatvecDecodeMode,
+    m: usize,
+    rows: usize,
+    got: &[f32],
+    refs: SplitTailRefs<'_>,
+) {
+    let use_vec1_exact =
+        (m <= 4 && !matches!(mode, MatvecDecodeMode::Scalar)) || quant.block_size() == 32;
+    let exact_ref = if use_vec1_exact {
+        refs.vec1
+    } else {
+        refs.scalar.expect("Q4K scalar reference")
+    };
+    for (i, (&g, &w)) in got.iter().zip(exact_ref).enumerate() {
+        assert_eq!(
+            g.to_bits(),
+            w.to_bits(),
+            "{quant:?} {mode:?} non-MMA m={m} t={} r={}: got={g} ({:#x}) vs ref={w} ({:#x})",
+            i / rows,
+            i % rows,
+            g.to_bits(),
+            w.to_bits()
+        );
+    }
+    if !use_vec1_exact {
+        for (i, (&g, &w)) in got.iter().zip(refs.vec1).enumerate() {
+            let tol = (5e-6 * refs.l1[i]).max(1e-5);
+            let diff = (f64::from(g) - f64::from(w)).abs();
+            assert!(
+                diff <= tol,
+                "{quant:?} {mode:?} non-MMA m={m} t={} r={}: got={g} vs vec1={w} (diff={diff} > tol={tol}, l1={})",
+                i / rows,
+                i % rows,
+                refs.l1[i]
+            );
+        }
+    }
+}
+
+fn check_split_tail_mma(
+    quant: MetalQuantType,
+    m: usize,
+    rows: usize,
+    got: &[f32],
+    ref_vec1: &[f32],
+    l1: &[f64],
+) {
+    for (i, (&g, &w)) in got.iter().zip(ref_vec1).enumerate() {
+        assert!(
+            g.is_finite(),
+            "{quant:?} MMA m={m} t={} r={} non-finite: {g}",
+            i / rows,
+            i % rows
+        );
+        let tol = (5e-6 * l1[i]).max(1e-5);
+        let diff = (f64::from(g) - f64::from(w)).abs();
+        assert!(
+            diff <= tol,
+            "{quant:?} MMA m={m} t={} r={}: got={g} vs vec1={w} (diff={diff} > tol={tol}, l1={})",
+            i / rows,
+            i % rows,
+            l1[i]
+        );
+    }
+}
+
+#[test]
+fn gguf_matvec_mma_disabled_matches_single_row_across_split_tail_widths() {
+    let ctx = MetalContext::new().expect("Metal context");
+    // rows=1280, cols=256 crosses mma64 (M=54/56: 40 tiles) and mma64x64 (M=128: 40 tiles).
+    let rows = 1280usize;
+    let cols = 256usize;
+    let max_m = 128usize;
+    let x: Vec<f32> = (0..max_m * cols)
+        .map(|i| (((i * 29 + 11) % 37) as f32 - 18.0) * 0.05)
+        .collect();
+    let x_buf = upload_f32s(&ctx, &x);
+    let formats = [
+        MetalQuantType::Q80,
+        MetalQuantType::Q4K,
+        MetalQuantType::Mxfp4,
+    ];
+    let out_bytes = max_m * rows * 4;
+    let y_ref_vec1_buf = ctx.allocate(out_bytes).unwrap();
+    let y_ref_scalar_buf = ctx.allocate(out_bytes).unwrap();
+    let y_out_buf = ctx.allocate(out_bytes).unwrap();
+
+    for (idx, &quant) in formats.iter().enumerate() {
+        let w_bytes = make_blocks(quant, rows, cols, 51_001 + idx as u64 * 173);
+        let w_ref = dequant_matrix(quant, &w_bytes, rows, cols);
+        let l1 = compute_l1_norms(&w_ref, &x, max_m, rows, cols);
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+
+        {
+            let mut f_vec1 = ctx.frame();
+            for t in 0..max_m {
+                f_vec1
+                    .gguf_matvec_mode_with_mma(
+                        GgufMatvecCall {
+                            shape: DenseGemvShape::packed(1, rows, cols),
+                            quant,
+                            w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                            x: x_buf.range(t * cols * 4, cols * 4).unwrap(),
+                            y: y_ref_vec1_buf.range(t * rows * 4, rows * 4).unwrap(),
+                        },
+                        MatvecDecodeMode::Vec1,
+                        false,
+                    )
+                    .expect("encode ref vec1");
+            }
+            f_vec1.drain().expect("drain ref vec1");
+        }
+        let ref_vec1 = read_f32s(&y_ref_vec1_buf, max_m * rows);
+
+        let ref_scalar = if quant.block_size() == 256 {
+            {
+                let mut f_scalar = ctx.frame();
+                for t in 0..max_m {
+                    f_scalar
+                        .gguf_matvec_mode_with_mma(
+                            GgufMatvecCall {
+                                shape: DenseGemvShape::packed(1, rows, cols),
+                                quant,
+                                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                                x: x_buf.range(t * cols * 4, cols * 4).unwrap(),
+                                y: y_ref_scalar_buf.range(t * rows * 4, rows * 4).unwrap(),
+                            },
+                            MatvecDecodeMode::Scalar,
+                            false,
+                        )
+                        .expect("encode ref scalar");
+                }
+                f_scalar.drain().expect("drain ref scalar");
+            }
+            Some(read_f32s(&y_ref_scalar_buf, max_m * rows))
+        } else {
+            None
+        };
+
+        let non_mma_cases = [
+            (4usize, MatvecDecodeMode::Vec1),
+            (4, MatvecDecodeMode::Scalar), // exercises gemm4
+            (8, MatvecDecodeMode::Vec1),
+            (16, MatvecDecodeMode::Vec1),
+            (48, MatvecDecodeMode::Vec1),
+            (54, MatvecDecodeMode::Vec1),
+            (56, MatvecDecodeMode::Vec1),
+            (64, MatvecDecodeMode::Vec1),
+            (128, MatvecDecodeMode::Vec1),
+        ];
+        for (m, mode) in non_mma_cases {
+            let span = m * rows;
+            {
+                let mut f = ctx.frame();
+                f.gguf_matvec_mode_with_mma(
+                    GgufMatvecCall {
+                        shape: DenseGemvShape::packed(m, rows, cols),
+                        quant,
+                        w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                        x: x_buf.range(0, m * cols * 4).unwrap(),
+                        y: y_out_buf.range(0, span * 4).unwrap(),
+                    },
+                    mode,
+                    false,
+                )
+                .expect("encode non-mma");
+                f.drain().expect("drain non-mma");
+            }
+            let got = read_f32s(&y_out_buf, span);
+            check_split_tail_non_mma(
+                quant,
+                mode,
+                m,
+                rows,
+                &got,
+                SplitTailRefs {
+                    vec1: &ref_vec1[..span],
+                    scalar: ref_scalar.as_deref().map(|s| &s[..span]),
+                    l1: &l1[..span],
+                },
+            );
+        }
+
+        for m in [48usize, 54, 56, 64, 128] {
+            let span = m * rows;
+            {
+                let mut f = ctx.frame();
+                f.gguf_matvec_mode_with_mma(
+                    GgufMatvecCall {
+                        shape: DenseGemvShape::packed(m, rows, cols),
+                        quant,
+                        w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                        x: x_buf.range(0, m * cols * 4).unwrap(),
+                        y: y_out_buf.range(0, span * 4).unwrap(),
+                    },
+                    MatvecDecodeMode::Vec1,
+                    true,
+                )
+                .expect("encode mma");
+                f.drain().expect("drain mma");
+            }
+            let got = read_f32s(&y_out_buf, span);
+            check_split_tail_mma(quant, m, rows, &got, &ref_vec1[..span], &l1[..span]);
+        }
+    }
+}
