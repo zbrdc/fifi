@@ -56,6 +56,7 @@ use crate::family::mem::resource_ledger::{
     ExpertResidencyLedgerInput, ResourceCategory, ResourceLedger, ResourceLedgerVmmHooks,
     ResourceOwnerId, ResourceOwnerKind,
 };
+use crate::family::step::cassette::CassetteEntry;
 use crate::family::step::ffn;
 use crate::family::step::moe::{
     self, CombineDims, ExpertInput, ExpertResidency, ExpertStep, MoeDispatchQuery, Names,
@@ -74,7 +75,7 @@ use crate::kernels::cuda::resident::tiered_classify::{
 };
 use crate::kernels::cuda::resident::tiered_wait_add::WaitAddCall;
 use crate::kernels::cuda::{
-    CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream,
+    BufferBacking, CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream,
     DeviceVmmBuffer, ExpertBank, ExpertBankGeometry, Mailbox, MailboxPort, NativeWeight, PinnedBuf,
     PinnedUploader, QuantTensor, TimingEvent,
 };
@@ -93,6 +94,69 @@ use virtual_expert_pool::{
 
 /// Opt-in switch for GPU bank-hit scatter and early batch-0 H2D overlap.
 pub(crate) const ENV_COMPACTED_OVERLAP: &str = "FIFI_STEP_COMPACTED_OVERLAP";
+
+type CassetteOverrideKey = (usize, usize, usize);
+pub(super) type CassetteOverrideMap = BTreeMap<CassetteOverrideKey, Vec<u8>>;
+
+fn overlay_expert_slice(
+    overrides: &CassetteOverrideMap,
+    routed_idx: usize,
+    which: usize,
+    expert: u16,
+    dst: &mut [u8],
+) {
+    if overrides.is_empty() {
+        return;
+    }
+    if let Some(patch) = overrides.get(&(routed_idx, which, usize::from(expert))) {
+        let len = dst.len().min(patch.len());
+        dst[..len].copy_from_slice(&patch[..len]);
+    }
+}
+
+fn overlay_stack_range(
+    overrides: &CassetteOverrideMap,
+    routed_idx: usize,
+    which: usize,
+    slice_bytes: usize,
+    offset: u64,
+    out: &mut [u8],
+) {
+    if overrides.is_empty() || out.is_empty() || slice_bytes == 0 {
+        return;
+    }
+    let slice_u64 = slice_bytes as u64;
+    let Some(end) = offset.checked_add(out.len() as u64) else {
+        return;
+    };
+    let first_exp = (offset / slice_u64) as usize;
+    let last_exp = ((end - 1) / slice_u64) as usize;
+    for (&(_, _, exp), patch) in
+        overrides.range((routed_idx, which, first_exp)..=(routed_idx, which, last_exp))
+    {
+        let exp_start = (exp as u64).saturating_mul(slice_u64);
+        let exp_end = exp_start.saturating_add(patch.len() as u64);
+        let ov_start = offset.max(exp_start);
+        let ov_end = end.min(exp_end);
+        if ov_start < ov_end {
+            let dst_off = (ov_start - offset) as usize;
+            let src_off = (ov_start - exp_start) as usize;
+            let len = (ov_end - ov_start) as usize;
+            out[dst_off..dst_off + len].copy_from_slice(&patch[src_off..src_off + len]);
+        }
+    }
+}
+
+fn bank_stack_buffer(bank: &ExpertBank, which: usize) -> Result<&DeviceBuffer, EngError> {
+    match which {
+        0 => Ok(bank.gate().buffer()),
+        1 => Ok(bank.up().buffer()),
+        2 => Ok(bank.down().buffer()),
+        _ => Err(EngError::BadRequest(format!(
+            "expert_store: invalid stack index {which}"
+        ))),
+    }
+}
 
 /// Resolves whether [`ENV_COMPACTED_OVERLAP`] is enabled (`false` when unset or invalid).
 pub(crate) fn compacted_overlap_enabled() -> bool {
@@ -620,6 +684,7 @@ impl ColdStageBank {
         region: Option<&Arc<dyn MappedRegion>>,
         shared_cost: Option<&Arc<SharedResourceCost>>,
         host_cache: Option<&mut PinnedHostExpertCache>,
+        overrides: &CassetteOverrideMap,
         sync_drain: bool,
     ) -> Result<StagedBatch, EngError> {
         if experts.is_empty() || stacks.is_empty() {
@@ -664,6 +729,7 @@ impl ColdStageBank {
             region,
             shared_cost,
             host_cache,
+            overrides,
             sync_drain,
         ) {
             Ok((total_bytes, host_read_us)) => {
@@ -708,6 +774,7 @@ fn stage_from_host_cache(
     gguf: &GgufWeights,
     region: Option<&Arc<dyn MappedRegion>>,
     shared_cost: Option<&Arc<SharedResourceCost>>,
+    overrides: &CassetteOverrideMap,
     st: &mut StageTimingState<'_>,
     fallback: &mut Vec<(usize, u16)>,
 ) -> Result<(), EngError> {
@@ -726,6 +793,18 @@ fn stage_from_host_cache(
                 let _nvme_guard = shared_cost.map(|s| s.begin_transfer(TransferChannel::NvmeRead));
                 let read_started = Instant::now();
                 let res = layer.read_full_record_into(expert, gguf, region, buf);
+                if res.is_ok() && !overrides.is_empty() {
+                    let [s0, s1, s2] = layer.slice_bytes;
+                    overlay_expert_slice(overrides, routed_idx, 0, expert, &mut buf[..s0]);
+                    overlay_expert_slice(overrides, routed_idx, 1, expert, &mut buf[s0..s0 + s1]);
+                    overlay_expert_slice(
+                        overrides,
+                        routed_idx,
+                        2,
+                        expert,
+                        &mut buf[s0 + s1..s0 + s1 + s2],
+                    );
+                }
                 st.host_read_dur = st.host_read_dur.saturating_add(read_started.elapsed());
                 res
             },
@@ -789,6 +868,25 @@ fn fill_mapped_runs(
     Ok(())
 }
 
+fn overlay_ring_batch(
+    slot: &mut RingSlot,
+    overrides: &CassetteOverrideMap,
+    routed_idx: usize,
+    which: usize,
+    slice_bytes: usize,
+    batch_ids: &[u16],
+) -> Result<(), EngError> {
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    for (i, &expert) in batch_ids.iter().enumerate() {
+        if let Some(patch) = overrides.get(&(routed_idx, which, usize::from(expert))) {
+            slot.buf.write(i * slice_bytes, patch)?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_fallback_runs(
     ctx: &CudaContext,
@@ -796,12 +894,14 @@ fn stage_fallback_runs(
     ring: &mut [RingSlot],
     ring_cursor: &mut usize,
     dsts: [(&DeviceBuffer, usize); 3],
+    routed_idx: usize,
     layer: &LayerEntry,
     fallback: &[(usize, u16)],
     stacks: &[usize],
     gguf: &GgufWeights,
     region: Option<&Arc<dyn MappedRegion>>,
     shared_cost: Option<&Arc<SharedResourceCost>>,
+    overrides: &CassetteOverrideMap,
     st: &mut StageTimingState<'_>,
 ) -> Result<(), EngError> {
     let mut run_start = 0usize;
@@ -840,6 +940,7 @@ fn stage_fallback_runs(
                             gguf.read_tensor_runs(&layer.names[which], slice_bytes, batch_ids, dst)
                         })?;
                     }
+                    overlay_ring_batch(slot, overrides, routed_idx, which, slice_bytes, batch_ids)?;
                 }
                 st.host_read_dur = st.host_read_dur.saturating_add(host_read_started.elapsed());
                 let dst = dst_buf.range(dst_base + first_chan * slice_bytes, batch_bytes)?;
@@ -885,6 +986,7 @@ fn stage_stacks_common(
     region: Option<&Arc<dyn MappedRegion>>,
     shared_cost: Option<&Arc<SharedResourceCost>>,
     mut host_cache: Option<&mut PinnedHostExpertCache>,
+    overrides: &CassetteOverrideMap,
     sync_drain: bool,
 ) -> Result<(u64, u64), EngError> {
     for &which in stacks {
@@ -922,6 +1024,7 @@ fn stage_stacks_common(
             gguf,
             region,
             shared_cost,
+            overrides,
             &mut st,
             &mut fallback,
         )?;
@@ -935,12 +1038,14 @@ fn stage_stacks_common(
             ring,
             ring_cursor,
             dsts,
+            routed_idx,
             layer,
             &fallback,
             stacks,
             gguf,
             region,
             shared_cost,
+            overrides,
             &mut st,
         )?;
     }
@@ -1006,6 +1111,7 @@ enum LayerResidency {
 }
 
 struct LayerEntry {
+    routed_idx: usize,
     names: [String; 3],
     /// Absolute byte offset of each stack tensor in shard 0 (when single-file mapped).
     file_abs_offsets: [Option<u64>; 3],
@@ -1365,6 +1471,7 @@ pub(crate) struct CompactedExpertStore {
     compacted_overlap: bool,
     pinned_host_cache: RefCell<Option<PinnedHostExpertCache>>,
     pinned_host_expert_bytes_cached: Cell<u64>,
+    cassette_overrides: RefCell<CassetteOverrideMap>,
     coalescer: RefCell<RouteCoalescer>,
     stage_telemetry: Cell<StagePoolTelemetry>,
     controller: RefCell<MoeEvictController>,
@@ -2988,6 +3095,7 @@ impl CompactedExpertStore {
                 [None, None, None]
             };
             let entry = LayerEntry {
+                routed_idx: layer_idx,
                 names,
                 file_abs_offsets,
                 geometry,
@@ -3087,6 +3195,7 @@ impl CompactedExpertStore {
             compacted_overlap: opts.compacted_overlap,
             pinned_host_cache: RefCell::new(pinned_host_cache),
             pinned_host_expert_bytes_cached: Cell::new(0),
+            cassette_overrides: RefCell::new(BTreeMap::new()),
             coalescer: RefCell::new(RouteCoalescer::default()),
             stage_telemetry: Cell::new(StagePoolTelemetry::default()),
             controller: RefCell::new(controller),
@@ -3147,21 +3256,210 @@ impl CompactedExpertStore {
         self.vmm_backed
     }
 
-    /// Refuses any stacked expert tensor managed by [`CompactedExpertStore`] so later eviction,
-    /// compaction, or cold reload can never silently overwrite active cassette slices. Returns
-    /// `Ok(None)` for tensors outside this store.
-    pub(crate) fn cassette_buffer(
+    /// Reports whether any runtime MoE cassette override is active inside this store.
+    pub(crate) fn has_cassette_overrides(&self) -> bool {
+        !self.cassette_overrides.borrow().is_empty()
+    }
+
+    fn resident_cassette_slice<'a>(
+        layer: &'a LayerEntry,
+        which: usize,
+        expert: usize,
+    ) -> Result<Option<(&'a DeviceBuffer, usize)>, EngError> {
+        let slice_bytes = layer.slice_bytes[which];
+        match &layer.residency {
+            LayerResidency::Full(stacks) => {
+                let offset = expert.checked_mul(slice_bytes).ok_or_else(|| {
+                    EngError::BadRequest("cassette expert offset overflows usize".into())
+                })?;
+                Ok(Some((stacks[which].buffer(), offset)))
+            }
+            LayerResidency::Compacted {
+                bank, block_table, ..
+            } => {
+                let table = block_table.borrow();
+                let b2s = table.block_to_slot().ok_or_else(|| {
+                    EngError::BadRequest("expert_store: compacted table missing slot map".into())
+                })?;
+                let slot = b2s.get(expert).copied().unwrap_or(-1);
+                if slot < 0 {
+                    return Ok(None);
+                }
+                let offset = (slot as usize).checked_mul(slice_bytes).ok_or_else(|| {
+                    EngError::BadRequest("cassette compacted slot offset overflows usize".into())
+                })?;
+                Ok(Some((bank_stack_buffer(bank, which)?, offset)))
+            }
+            LayerResidency::Empty => Err(EngError::BadRequest(format!(
+                "cassette tensor {} is unavailable while layer {} is empty",
+                layer.names[which], layer.routed_idx
+            ))),
+        }
+    }
+
+    fn lookup_cassette_target(
         &self,
-        tensor_name: &str,
-    ) -> Result<Option<&DeviceBuffer>, EngError> {
-        for layer in &self.layers {
-            if layer.names.iter().any(|name| name == tensor_name) {
+        entry: &CassetteEntry,
+    ) -> Result<Option<(usize, usize, usize)>, EngError> {
+        let mut found: Option<(usize, usize)> = None;
+        for (routed_idx, layer) in self.layers.iter().enumerate() {
+            if let Some(which) = layer.names.iter().position(|name| name == &entry.tensor) {
+                found = Some((routed_idx, which));
+                break;
+            }
+        }
+        let Some((routed_idx, which)) = found else {
+            return Ok(None);
+        };
+        if self.vmm_backed {
+            return Err(EngError::BadRequest(format!(
+                "cassette tensor {} uses CUDA VMM backing in CompactedExpertStore; VMM cassette IO is not supported yet",
+                entry.tensor
+            )));
+        }
+        let layer = &self.layers[routed_idx];
+        if matches!(layer.residency, LayerResidency::Empty) {
+            return Err(EngError::BadRequest(format!(
+                "cassette tensor {} is unavailable while layer {routed_idx} is empty",
+                entry.tensor
+            )));
+        }
+        if entry.slot >= layer.n_experts {
+            return Err(EngError::BadRequest(format!(
+                "cassette slice {}[{}] exceeds expert_count {}",
+                entry.tensor, entry.slot, layer.n_experts
+            )));
+        }
+        let expected_len = layer.slice_bytes[which];
+        if entry.byte_len == 0 || entry.byte_len != expected_len {
+            return Err(EngError::BadRequest(format!(
+                "cassette slice {} byte_len {} does not match expert slice length {expected_len}",
+                entry.tensor, entry.byte_len
+            )));
+        }
+        let weight_type = layer.geometry.quant[which].name();
+        if !weight_type.eq_ignore_ascii_case(&entry.tensor_type) {
+            return Err(EngError::BadRequest(format!(
+                "cassette tensor {} dtype mismatch: manifest says {}, engine holds {weight_type}",
+                entry.tensor, entry.tensor_type
+            )));
+        }
+        if let Some((buf, offset)) = Self::resident_cassette_slice(layer, which, entry.slot)? {
+            if !matches!(
+                buf.backing(),
+                BufferBacking::Device | BufferBacking::HostMapped
+            ) {
                 return Err(EngError::BadRequest(format!(
-                    "cassette tensor {tensor_name} is managed by CompactedExpertStore (FIFI_MOE_EVICT); disable FIFI_MOE_EVICT=0 for runtime cassettes"
+                    "cassette slice IO over {} buffers is not supported yet for {}",
+                    buf.backing().label(),
+                    entry.tensor
+                )));
+            }
+            let end = offset.checked_add(entry.byte_len).ok_or_else(|| {
+                EngError::BadRequest("cassette resident slice end overflows".into())
+            })?;
+            if end > buf.bytes() {
+                return Err(EngError::BadRequest(format!(
+                    "cassette slice {}[{}] ({offset}..{end}) exceeds resident buffer length {}",
+                    entry.tensor,
+                    entry.slot,
+                    buf.bytes()
                 )));
             }
         }
-        Ok(None)
+        Ok(Some((routed_idx, which, entry.slot)))
+    }
+
+    /// Reads one expert slice managed by this store (override -> resident VRAM -> base backing).
+    /// Returns `Ok(false)` for tensors outside this store.
+    pub(crate) fn read_cassette_slice(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        entry: &CassetteEntry,
+        out: &mut [u8],
+        stream_synced: &mut bool,
+    ) -> Result<bool, EngError> {
+        let Some((routed_idx, which, expert)) = self.lookup_cassette_target(entry)? else {
+            return Ok(false);
+        };
+        if out.len() != entry.byte_len {
+            return Err(EngError::BadRequest(format!(
+                "cassette read buffer length {} != slice length {}",
+                out.len(),
+                entry.byte_len
+            )));
+        }
+        if let Some(patch) = self
+            .cassette_overrides
+            .borrow()
+            .get(&(routed_idx, which, expert))
+        {
+            out.copy_from_slice(patch);
+            return Ok(true);
+        }
+        let layer = &self.layers[routed_idx];
+        if let Some((buf, offset)) = Self::resident_cassette_slice(layer, which, expert)? {
+            stream.synchronize()?;
+            *stream_synced = true;
+            self.drain_cold_stages();
+            ctx.download_range(buf.range(offset, entry.byte_len)?, out)?;
+            return Ok(true);
+        }
+        let expert_u16 = u16::try_from(expert)
+            .map_err(|_| EngError::BadRequest("cassette expert index overflows u16".into()))?;
+        layer.read_slice_into(which, expert_u16, &self.gguf, self.region.as_ref(), out)?;
+        Ok(true)
+    }
+
+    /// Writes one expert slice managed by this store while preserving eviction/cold-reload parity.
+    /// Returns `Ok(false)` for tensors outside this store.
+    pub(crate) fn write_cassette_slice(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        entry: &CassetteEntry,
+        data: &[u8],
+    ) -> Result<bool, EngError> {
+        let Some((routed_idx, which, expert)) = self.lookup_cassette_target(entry)? else {
+            return Ok(false);
+        };
+        if data.len() != entry.byte_len {
+            return Err(EngError::BadRequest(format!(
+                "cassette write buffer length {} != slice length {}",
+                data.len(),
+                entry.byte_len
+            )));
+        }
+        let expert_u16 = u16::try_from(expert)
+            .map_err(|_| EngError::BadRequest("cassette expert index overflows u16".into()))?;
+        let expert_u32 = u32::try_from(expert)
+            .map_err(|_| EngError::BadRequest("cassette expert index overflows u32".into()))?;
+        let layer = &self.layers[routed_idx];
+        // Read base bytes before mutating VRAM, host cache, or overrides so I/O failures fail clean.
+        let mut base_buf = vec![0u8; entry.byte_len];
+        layer.read_slice_into(
+            which,
+            expert_u16,
+            &self.gguf,
+            self.region.as_ref(),
+            &mut base_buf,
+        )?;
+        stream.synchronize()?;
+        self.drain_cold_stages();
+        if let Some(cache) = self.pinned_host_cache.borrow_mut().as_mut() {
+            cache.invalidate_expert(routed_idx, expert_u32);
+        }
+        if let Some((buf, offset)) = Self::resident_cassette_slice(layer, which, expert)? {
+            ctx.upload_at(buf, offset, data)?;
+        }
+        let mut overrides = self.cassette_overrides.borrow_mut();
+        if base_buf.as_slice() == data {
+            overrides.remove(&(routed_idx, which, expert));
+        } else {
+            overrides.insert((routed_idx, which, expert), data.to_vec());
+        }
+        Ok(true)
     }
 
     /// Point-in-time telemetry snapshot of VMM expert backing, physical granules, and in-place
@@ -3461,6 +3759,7 @@ impl CompactedExpertStore {
         (self.any_compacted() && self.mailbox.is_none())
             || self.slot_row_sync_failed.get()
             || self.swap_backing_unusable.get()
+            || self.has_cassette_overrides()
     }
 
     pub(crate) fn report(&self) -> MoeEvictReport {
@@ -5054,6 +5353,7 @@ impl CompactedExpertStore {
     /// least one layer is compacted. No-op when all layers are full.
     pub(crate) fn prepare_decode_step(&self) {
         if self.any_compacted()
+            && !self.has_cassette_overrides()
             && !self.swap_backing_unusable.get()
             && !self.slot_row_sync_failed.get()
             && !self.mailbox_armed.get()
@@ -5409,15 +5709,23 @@ impl CompactedExpertStore {
             layer.mapped_slice(&self.gguf, self.region.as_ref(), which, offset, out.len())?
         {
             out.copy_from_slice(src);
-            Ok(())
         } else {
             self.gguf.read_range_parallel(
                 &layer.names[which],
                 offset,
                 out,
                 crate::family::project::cuda::load_read_threads(),
-            )
+            )?;
         }
+        overlay_stack_range(
+            &self.cassette_overrides.borrow(),
+            layer.routed_idx,
+            which,
+            layer.slice_bytes[which],
+            offset,
+            out,
+        );
+        Ok(())
     }
 
     fn read_expert_slice_range(
@@ -7389,13 +7697,15 @@ impl CompactedExpertStore {
                 // always names the path actually taken. The mailbox fast path is single-token
                 // decode (`n == 1`) gated on `mailbox_armed` so non-armed single-token calls
                 // (e.g. 1-token prefill chunks) never deadlock on a disarmed `LayerServer`.
+                // Bypass `MailboxCpuCold` while cassette overrides are active because `LayerServer`
+                // reads raw `shard_regions` mmap directly without applying `cassette_overrides`.
                 let path = moe::ExpertExecPath::compacted(
                     n,
                     allow_mailbox_graph,
                     io.exact,
                     self.slot_row_sync_failed.get(),
                     self.mailbox_armed.get(),
-                    self.mailbox.is_some(),
+                    self.mailbox.is_some() && !self.has_cassette_overrides(),
                 );
                 Self::trace_expert_path(path, io, routed_idx, n);
                 if path == moe::ExpertExecPath::MailboxCpuCold
@@ -8092,6 +8402,7 @@ impl CompactedExpertStore {
         let mut raw_opt = self.raw_pool.borrow_mut();
         let mut stage = StageBackend::select(&mut stages, raw_opt.as_mut(), layer.geometry.quant)?;
         let mut host_cache_guard = self.pinned_host_cache.borrow_mut();
+        let cassette_overrides = self.cassette_overrides.borrow();
         let is_raw = stage.is_raw();
         let stage_cap = stage.cap_for_layer(layer)?;
         let base_bank = stage.base_bank();
@@ -8147,6 +8458,7 @@ impl CompactedExpertStore {
                     self.region.as_ref(),
                     shared_cost.as_ref(),
                     host_cache_guard.as_mut(),
+                    &cassette_overrides,
                     false,
                 )?;
                 record_reload(staged);
@@ -8166,6 +8478,7 @@ impl CompactedExpertStore {
                         self.region.as_ref(),
                         shared_cost.as_ref(),
                         host_cache_guard.as_mut(),
+                        &cassette_overrides,
                         false,
                     )?;
                     record_reload(staged);
@@ -8195,6 +8508,7 @@ impl CompactedExpertStore {
                         self.region.as_ref(),
                         shared_cost.as_ref(),
                         host_cache_guard.as_mut(),
+                        &cassette_overrides,
                         true,
                     )?;
                     record_reload(staged);
@@ -8237,6 +8551,7 @@ impl CompactedExpertStore {
                             self.region.as_ref(),
                             shared_cost.as_ref(),
                             host_cache_guard.as_mut(),
+                            &cassette_overrides,
                             false,
                         )?;
                         record_reload(staged);
@@ -8324,6 +8639,7 @@ impl CompactedExpertStore {
         let mut raw_opt = self.raw_pool.borrow_mut();
         let mut stage = StageBackend::select(&mut stages, raw_opt.as_mut(), layer.geometry.quant)?;
         let mut host_cache_guard = self.pinned_host_cache.borrow_mut();
+        let cassette_overrides = self.cassette_overrides.borrow();
         let is_raw = stage.is_raw();
         let stage_cap = stage.cap_for_layer(layer)?;
         let base_bank = stage.base_bank();
@@ -8481,6 +8797,7 @@ impl CompactedExpertStore {
                     self.region.as_ref(),
                     shared_cost.as_ref(),
                     host_cache_guard.as_mut(),
+                    &cassette_overrides,
                     false,
                 )?;
                 record_reload(staged);
@@ -8510,6 +8827,7 @@ impl CompactedExpertStore {
                         self.region.as_ref(),
                         shared_cost.as_ref(),
                         host_cache_guard.as_mut(),
+                        &cassette_overrides,
                         true,
                     )?;
                     record_reload(staged);
@@ -8538,6 +8856,7 @@ impl CompactedExpertStore {
                             self.region.as_ref(),
                             shared_cost.as_ref(),
                             host_cache_guard.as_mut(),
+                            &cassette_overrides,
                             false,
                         )?;
                         record_reload(staged);
@@ -8634,6 +8953,7 @@ impl CompactedExpertStore {
                         self.region.as_ref(),
                         shared_cost.as_ref(),
                         host_cache_guard.as_mut(),
+                        &cassette_overrides,
                         false,
                     )?;
                     record_reload(staged);
@@ -8662,6 +8982,7 @@ impl CompactedExpertStore {
                             self.region.as_ref(),
                             shared_cost.as_ref(),
                             host_cache_guard.as_mut(),
+                            &cassette_overrides,
                             true,
                         )?;
                         record_reload(staged);
@@ -8691,6 +9012,7 @@ impl CompactedExpertStore {
                                 self.region.as_ref(),
                                 shared_cost.as_ref(),
                                 host_cache_guard.as_mut(),
+                                &cassette_overrides,
                                 false,
                             )?;
                             record_reload(staged);
@@ -16052,6 +16374,7 @@ mod tests {
                     store.region.as_ref(),
                     Some(&shared),
                     None,
+                    &CassetteOverrideMap::new(),
                     false,
                 )
                 .expect("async raw stage_into");
@@ -16089,6 +16412,7 @@ mod tests {
                     store.region.as_ref(),
                     Some(&shared),
                     None,
+                    &CassetteOverrideMap::new(),
                     false,
                 )
                 .expect("second async raw stage_into");
@@ -16927,6 +17251,523 @@ mod tests {
             direct.stage_telemetry.get().raw_stage_batches > 0,
             "layer 0 cold experts [12..16] must trigger RawStagePool cold staging"
         );
+        crate::kernels::cuda::record_device_test_passed(test_name);
+    }
+
+    #[test]
+    fn overlay_stack_range_applies_unaligned_partial_and_multi_expert_patches() {
+        let mut overrides = CassetteOverrideMap::new();
+        overrides.insert((2, 1, 1), vec![10, 11, 12, 13]);
+        overrides.insert((2, 1, 3), vec![30, 31, 32, 33]);
+        // Unrelated layer/stack/expert stay untouched.
+        overrides.insert((0, 1, 1), vec![99, 99, 99, 99]);
+
+        let mut buf: Vec<u8> = (0u8..16).collect();
+        // Range [2..14) spans tail of expert 0, all of 1, all of 2, and head of 3.
+        overlay_stack_range(&overrides, 2, 1, 4, 2, &mut buf[2..14]);
+        assert_eq!(
+            buf,
+            vec![0, 1, 2, 3, 10, 11, 12, 13, 8, 9, 10, 11, 30, 31, 14, 15]
+        );
+
+        let mut sliced = vec![0u8; 3];
+        overlay_stack_range(&overrides, 2, 1, 4, 5, &mut sliced);
+        assert_eq!(sliced, vec![11, 12, 13]);
+
+        let mut empty_ov = vec![7u8; 4];
+        overlay_stack_range(&CassetteOverrideMap::new(), 2, 1, 4, 0, &mut empty_ov);
+        assert_eq!(empty_ov, vec![7, 7, 7, 7]);
+    }
+
+    #[test]
+    #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
+    fn compacted_store_cassette_patches_hot_cold_bypasses_mailbox_and_reverts() {
+        use crate::family::project::cuda::BorrowedLoader;
+        use crate::family::step::cassette::{
+            CASSETTE_SCHEMA_VERSION, CassetteBundle, CassetteManifest, CassetteRegistry,
+            CassetteSelectOp, CassetteTargetMetadata, execute_cuda_cassette_op,
+        };
+        use crate::family::step::scratch::{Alloc, OnDevice};
+        use sha2::{Digest, Sha256};
+        use std::rc::Rc;
+        use std::sync::Mutex;
+
+        let sha = |bytes: &[u8]| -> String {
+            let d = Sha256::digest(bytes);
+            d.iter().map(|b| format!("{b:02x}")).collect()
+        };
+
+        let test_name = "compacted_store_cassette_patches_hot_cold_bypasses_mailbox_and_reverts";
+        if !device_present(test_name) {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "fifi_b_cassette_compacted_test_{}.gguf",
+            std::process::id()
+        ));
+        let (n_layers, n_experts, hidden, inter, top_k) =
+            (1usize, 16usize, 256usize, 256usize, 4usize);
+        let mut seed = 0xCA55_E77Eu64;
+        let g = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let u = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let d = random_q4k_weight(n_experts * hidden, inter, &mut seed);
+        let mut router_f32 = vec![0.0f32; n_experts * hidden];
+        for (e, bias) in [(0usize, 3.0f32), (1, 2.5), (12, 2.8), (13, 2.2)] {
+            for j in 0..hidden {
+                router_f32[e * hidden + j] = bias / (hidden as f32).sqrt();
+            }
+        }
+        let entries = vec![
+            (
+                "blk.0.ffn_gate_exps.weight".to_owned(),
+                vec![hidden as u64, inter as u64, n_experts as u64],
+                12u32,
+                g,
+            ),
+            (
+                "blk.0.ffn_up_exps.weight".to_owned(),
+                vec![hidden as u64, inter as u64, n_experts as u64],
+                12u32,
+                u,
+            ),
+            (
+                "blk.0.ffn_down_exps.weight".to_owned(),
+                vec![inter as u64, hidden as u64, n_experts as u64],
+                12u32,
+                d.clone(),
+            ),
+            (
+                "blk.0.ffn_gate_inp.weight".to_owned(),
+                vec![hidden as u64, n_experts as u64],
+                0u32,
+                encode_f32s(&router_f32),
+            ),
+        ];
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut cursor = 0u64;
+        for (_, _, _, payload) in &entries {
+            offsets.push(cursor);
+            cursor = (cursor + payload.len() as u64).div_ceil(32) * 32;
+        }
+        let mut raw_gguf = Vec::new();
+        raw_gguf.extend_from_slice(b"GGUF");
+        raw_gguf.extend_from_slice(&3u32.to_le_bytes());
+        raw_gguf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        raw_gguf.extend_from_slice(&0u64.to_le_bytes());
+        for ((name, dm, ty, _), &off) in entries.iter().zip(&offsets) {
+            raw_gguf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            raw_gguf.extend_from_slice(name.as_bytes());
+            raw_gguf.extend_from_slice(&(dm.len() as u32).to_le_bytes());
+            for &dim in dm {
+                raw_gguf.extend_from_slice(&dim.to_le_bytes());
+            }
+            raw_gguf.extend_from_slice(&ty.to_le_bytes());
+            raw_gguf.extend_from_slice(&off.to_le_bytes());
+        }
+        while raw_gguf.len() % 32 != 0 {
+            raw_gguf.push(0);
+        }
+        let data_start = raw_gguf.len();
+        for ((_, _, _, payload), &off) in entries.iter().zip(&offsets) {
+            let at = data_start + off as usize;
+            if raw_gguf.len() < at + payload.len() {
+                raw_gguf.resize(at + payload.len(), 0);
+            }
+            raw_gguf[at..at + payload.len()].copy_from_slice(payload);
+        }
+        let file_size = raw_gguf.len() as u64;
+        std::fs::write(&tmp, raw_gguf).expect("write cassette gguf");
+
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let stream = ctx.stream().expect("stream");
+        let router_names = vec!["blk.0.ffn_gate_inp.weight".to_owned()];
+        let weights = BorrowedLoader::load_native_dense(&ctx, &gguf, &router_names, &[], &[])
+            .expect("routers");
+        let names = Names {
+            router: "blk.0.ffn_gate_inp.weight".to_owned(),
+            rule: moe::Router::SoftmaxOnly,
+            stacks: [
+                "blk.0.ffn_gate_exps.weight".to_owned(),
+                "blk.0.ffn_up_exps.weight".to_owned(),
+                "blk.0.ffn_down_exps.weight".to_owned(),
+            ],
+            shared: [String::new(), String::new(), String::new()],
+        };
+        let model_layers: Vec<Layer> = (0..n_layers)
+            .map(|l| Layer {
+                norms: [None, None],
+                site: crate::family::step::recipe::Site::Plain,
+                mixer: crate::family::step::recipe::Mixer::Attend {
+                    scoring: crate::family::step::attend::Scoring::Rotary {
+                        stem: format!("blk.{l}"),
+                        norms: true,
+                        gate: None,
+                        sinks: None,
+                    },
+                    slot: l,
+                },
+                forward: Forward::Routed(names.clone()),
+            })
+            .collect();
+        let dims = moe::Dims {
+            hidden,
+            inner: inter,
+            experts: n_experts,
+            used: top_k,
+            gated_shared: false,
+        };
+        let max_rows = 8usize;
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            use_mailbox: true,
+            staging_reserve_bytes: 8 << 20,
+            ..MoeEvictConfig::default()
+        };
+        let mut store = CompactedExpertStore::from_gguf_with_options(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(&tmp),
+            &model_layers,
+            dims,
+            ffn::Join::Swiglu,
+            max_rows,
+            10_880,
+            cfg,
+            CompactedStoreOptions {
+                pinned_host_cache: true,
+                initial_slots: Some(vec![6]),
+                ..CompactedStoreOptions::default()
+            },
+        )
+        .expect("compacted store");
+        // Ensure cold host cache admits slabs during this test regardless of OS headroom helper.
+        let rec_bytes: Vec<usize> = store
+            .layers
+            .iter()
+            .map(|l| l.expert_bytes() as usize)
+            .collect();
+        *store.pinned_host_cache.borrow_mut() =
+            Some(PinnedHostExpertCache::new(&rec_bytes, n_experts, 16 << 20));
+
+        let alloc = OnDevice(&ctx);
+        let sc = moe::Scratch::new(&alloc, dims, max_rows).expect("moe scratch");
+        let product_q8 = alloc
+            .zeroed(product_q8_bytes(hidden.max(inter), max_rows * top_k).expect("pq8"))
+            .expect("product_q8");
+        let fixup = alloc
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes").max(256))
+            .expect("fixup");
+        let io = StepIo {
+            family: "test_cassette_compacted",
+            ctx: ctx.as_ref(),
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+        let run_step = |st: &CompactedExpertStore, n: usize, use_mailbox: bool| -> Vec<f32> {
+            let mut x_host = vec![0.0f32; n * hidden];
+            for r in 0..n {
+                for j in 0..hidden {
+                    x_host[r * hidden + j] = 0.05 + 0.002 * ((r * 13 + j * 7) % 17) as f32;
+                }
+            }
+            let x_f32 = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
+            let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
+            CudaDev::quantize_q8_1_rows(
+                &io,
+                x_f32.range(0, n * hidden * 4).unwrap(),
+                &x_q8,
+                hidden,
+                n,
+            )
+            .expect("quantize x");
+            let out_buf = alloc.floats(n * hidden).expect("out");
+            if use_mailbox {
+                st.prepare_decode_step();
+            }
+            st.forward_routed(
+                &io,
+                0,
+                &names,
+                (dims, ffn::Join::Swiglu),
+                &sc,
+                None,
+                Rows::both(&x_q8, &x_f32),
+                n,
+                &out_buf,
+                use_mailbox,
+            )
+            .expect("forward_routed");
+            stream.synchronize().expect("sync");
+            if use_mailbox {
+                st.finish_decode_after_sync(&ctx, &stream)
+                    .expect("finish mailbox");
+            }
+            let mut raw = vec![0u8; n * hidden * 4];
+            out_buf.read_at(&stream, 0, &mut raw).expect("read out");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+
+        // 1. Prime baseline + cold host cache for expert 12.
+        let _ = take_path_notes();
+        let base_n1_mb = run_step(&store, 1, true);
+        if store.mailbox.is_some() {
+            assert_eq!(
+                take_path_notes(),
+                vec![(moe::ExpertExecPath::MailboxCpuCold, 0)]
+            );
+        }
+        let base_n1_staged = run_step(&store, 1, false);
+        let base_n4 = run_step(&store, 4, false);
+
+        // 2. Build valid Q4_K cassette patching hot expert 0 and cold expert 12.
+        let slice_len = store.layers[0].slice_bytes[2];
+        let down_abs = data_start as u64 + offsets[2];
+        let orig_0 = &d[0..slice_len];
+        let new_0 = &d[4 * slice_len..5 * slice_len];
+        let orig_12 = &d[12 * slice_len..13 * slice_len];
+        let new_12 = &d[5 * slice_len..6 * slice_len];
+        assert_ne!(orig_0, new_0);
+        assert_ne!(orig_12, new_12);
+        let mut payload = Vec::with_capacity(slice_len * 4);
+        let o0 = payload.len() as u64;
+        payload.extend_from_slice(orig_0);
+        let n0 = payload.len() as u64;
+        payload.extend_from_slice(new_0);
+        let o12 = payload.len() as u64;
+        payload.extend_from_slice(orig_12);
+        let n12 = payload.len() as u64;
+        payload.extend_from_slice(new_12);
+        let bundle = CassetteBundle::from_parts(
+            CassetteManifest {
+                schema: CASSETTE_SCHEMA_VERSION,
+                kind: "patch".to_owned(),
+                arch: "test_moe".to_owned(),
+                source_file_size: file_size,
+                expert_count: n_experts,
+                payload_file: "patch.bin".to_owned(),
+                payload_bytes: payload.len() as u64,
+                entries: vec![
+                    CassetteEntry {
+                        layer: 0,
+                        slot: 0,
+                        tensor: "blk.0.ffn_down_exps.weight".to_owned(),
+                        tensor_type: "Q4_K".to_owned(),
+                        abs_offset: down_abs,
+                        byte_len: slice_len,
+                        orig_sha256: sha(orig_0),
+                        new_sha256: sha(new_0),
+                        orig_payload_offset: o0,
+                        new_payload_offset: n0,
+                    },
+                    CassetteEntry {
+                        layer: 0,
+                        slot: 12,
+                        tensor: "blk.0.ffn_down_exps.weight".to_owned(),
+                        tensor_type: "Q4_K".to_owned(),
+                        abs_offset: down_abs + (12 * slice_len) as u64,
+                        byte_len: slice_len,
+                        orig_sha256: sha(orig_12),
+                        new_sha256: sha(new_12),
+                        orig_payload_offset: o12,
+                        new_payload_offset: n12,
+                    },
+                ],
+            },
+            payload,
+        )
+        .expect("bundle");
+        let reg = Arc::new(Mutex::new(CassetteRegistry::new()));
+        reg.lock()
+            .unwrap()
+            .register("p1", bundle)
+            .expect("register");
+        let target = CassetteTargetMetadata {
+            arch: Some("test_moe".to_owned()),
+            expert_count: Some(n_experts),
+            source_file_size: Some(file_size),
+        };
+        let apply_op = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: Some("p1".to_owned()),
+        };
+        let revert_op = CassetteSelectOp {
+            registry: Arc::clone(&reg),
+            target_id: None,
+        };
+
+        // 3. Apply while compacted: MailboxCpuCold bypassed, graphs disabled, host cache invalidated.
+        let out = execute_cuda_cassette_op(
+            &ctx,
+            &stream,
+            &weights,
+            Some(&store),
+            target.clone(),
+            &apply_op,
+        );
+        assert!(out.result.is_ok(), "apply failed: {:?}", out.result);
+        assert!(out.invalidated);
+        assert!(store.has_cassette_overrides());
+        assert!(store.disables_graph());
+
+        let _ = take_path_notes();
+        let patched_n1_mb = run_step(&store, 1, true);
+        assert_eq!(
+            take_path_notes(),
+            vec![(moe::ExpertExecPath::StagedGpu, 0)],
+            "active cassette overrides must bypass MailboxCpuCold"
+        );
+        assert_ne!(patched_n1_mb, base_n1_staged);
+        let patched_n4_miss = run_step(&store, 4, false);
+        let patched_n4_hit = run_step(&store, 4, false);
+        assert_ne!(patched_n4_miss, base_n4);
+        assert_eq!(
+            patched_n4_miss, patched_n4_hit,
+            "PinnedHostExpertCache hit must return patched expert bytes"
+        );
+
+        // 4. Negative controls leave overrides untouched and keep CUDA stream usable.
+        let bad_dtype = CassetteEntry {
+            layer: 0,
+            slot: 0,
+            tensor: "blk.0.ffn_down_exps.weight".to_owned(),
+            tensor_type: "F32".to_owned(),
+            abs_offset: down_abs,
+            byte_len: slice_len,
+            orig_sha256: sha(orig_0),
+            new_sha256: sha(new_0),
+            orig_payload_offset: 0,
+            new_payload_offset: 0,
+        };
+        let mut bad_buf = vec![0u8; slice_len];
+        assert!(matches!(
+            store.write_cassette_slice(&ctx, &stream, &bad_dtype, &bad_buf),
+            Err(EngError::BadRequest(_))
+        ));
+        let mut bad_len = bad_dtype.clone();
+        bad_len.tensor_type = "Q4_K".to_owned();
+        bad_len.byte_len = slice_len - 1;
+        let mut bad_synced = false;
+        assert!(matches!(
+            store.read_cassette_slice(
+                &ctx,
+                &stream,
+                &bad_len,
+                &mut bad_buf[..slice_len - 1],
+                &mut bad_synced,
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(!bad_synced);
+        let mut bad_slot = bad_dtype;
+        bad_slot.tensor_type = "Q4_K".to_owned();
+        bad_slot.slot = n_experts;
+        assert!(matches!(
+            store.write_cassette_slice(&ctx, &stream, &bad_slot, &bad_buf),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(store.has_cassette_overrides());
+
+        // 5. Revert while compacted clears overrides, restores bit-exact outputs, resumes Mailbox.
+        let rev = execute_cuda_cassette_op(
+            &ctx,
+            &stream,
+            &weights,
+            Some(&store),
+            target.clone(),
+            &revert_op,
+        );
+        assert!(rev.result.is_ok() && rev.invalidated && !rev.active_after);
+        assert!(!store.has_cassette_overrides());
+        assert!(!reg.lock().unwrap().is_dirty());
+        assert_eq!(run_step(&store, 1, false), base_n1_staged);
+        assert_eq!(run_step(&store, 4, false), base_n4);
+        if store.mailbox.is_some() {
+            let _ = take_path_notes();
+            let rev_mb = run_step(&store, 1, true);
+            assert_eq!(
+                take_path_notes(),
+                vec![(moe::ExpertExecPath::MailboxCpuCold, 0)]
+            );
+            assert_eq!(rev_mb, base_n1_mb);
+        }
+
+        // 6. Re-apply while compacted, then full-restore back to VRAM: overlays must survive restore!
+        let re_apply = execute_cuda_cassette_op(
+            &ctx,
+            &stream,
+            &weights,
+            Some(&store),
+            target.clone(),
+            &apply_op,
+        );
+        assert!(re_apply.result.is_ok());
+        let e_bytes = store.layers[0].expert_bytes();
+        let geom =
+            MoeHeatGeometry::with_default_granule(n_layers, n_experts, top_k, e_bytes, 10_880);
+        let heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                staging_reserve_bytes: 0,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        let restore_plan = EvictPlan {
+            reason: crate::family::mem::moe_evict::EvictPlanReason::ForceRestoreAll,
+            epoch: 1,
+            gross_evict_bytes: 0,
+            restore_bytes: (n_experts - 6) as u64 * e_bytes,
+            to_evict: Vec::new(),
+            to_restore: (6..n_experts)
+                .map(|expert| crate::family::mem::moe_evict::ExpertMigration {
+                    layer: 0,
+                    expert,
+                    bytes: e_bytes,
+                    marginal_decode_us_per_tok_x1000: 100,
+                })
+                .collect(),
+            resulting_net_reclaimed_bytes: 0,
+            projected_decode_reload_us_per_tok: 0.0,
+            projected_prefill_bytes_per_k_tok: 0,
+        };
+        let (_mig, partial_err) = store
+            .apply_plan(&ctx, &stream, &heat, &restore_plan)
+            .expect("full restore");
+        assert!(partial_err.is_none());
+        assert!(!store.any_compacted());
+        assert!(store.has_cassette_overrides());
+        let restored_patched_n4 = run_step(&store, 4, false);
+        let max_abs_restore = restored_patched_n4
+            .iter()
+            .zip(&patched_n4_miss)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs_restore <= 1e-4,
+            "full restore must apply active cassette overrides onto restored VRAM stacks (max_abs={max_abs_restore})"
+        );
+
+        // 7. Revert after full restore restores base output bit-for-bit.
+        let final_rev =
+            execute_cuda_cassette_op(&ctx, &stream, &weights, Some(&store), target, &revert_op);
+        assert!(final_rev.result.is_ok() && !store.has_cassette_overrides());
+        assert_eq!(run_step(&store, 4, false), base_n4);
+
+        let _ = std::fs::remove_file(&tmp);
         crate::kernels::cuda::record_device_test_passed(test_name);
     }
 }

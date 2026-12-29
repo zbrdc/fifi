@@ -34,7 +34,8 @@ use crate::kernels::vmm_core::VmmSwitchConfig;
 use crate::weights::{GgufType, GgufWeights};
 
 use super::{
-    CalibTiming, ColdStageBank, LayerEntry, RING_DEPTH, RingSlot, StagedBatch, stage_stacks_common,
+    CalibTiming, CassetteOverrideMap, ColdStageBank, LayerEntry, RING_DEPTH, RingSlot, StagedBatch,
+    stage_stacks_common,
 };
 
 /// Options controlling [`super::CompactedExpertStore`] cold-staging, overlap, host cache, and
@@ -291,6 +292,7 @@ impl RawStagePool {
         region: Option<&Arc<dyn MappedRegion>>,
         shared_cost: Option<&Arc<SharedResourceCost>>,
         host_cache: Option<&mut PinnedHostExpertCache>,
+        overrides: &CassetteOverrideMap,
         sync_drain: bool,
     ) -> Result<StagedBatch, EngError> {
         if experts.is_empty() || stacks.is_empty() || bank_idx >= self.banks.len() {
@@ -332,6 +334,7 @@ impl RawStagePool {
             region,
             shared_cost,
             host_cache,
+            overrides,
             sync_drain,
         ) {
             Ok((bytes, host_read_us)) => {
@@ -516,6 +519,7 @@ impl<'a> StageBackend<'a> {
         region: Option<&Arc<dyn MappedRegion>>,
         shared_cost: Option<&Arc<SharedResourceCost>>,
         host_cache: Option<&mut PinnedHostExpertCache>,
+        overrides: &CassetteOverrideMap,
         sync_drain: bool,
     ) -> Result<StagedBatch, EngError> {
         match self {
@@ -531,6 +535,7 @@ impl<'a> StageBackend<'a> {
                 region,
                 shared_cost,
                 host_cache,
+                overrides,
                 sync_drain,
             ),
             Self::Raw(pool) => pool.stage_into(
@@ -545,6 +550,7 @@ impl<'a> StageBackend<'a> {
                 region,
                 shared_cost,
                 host_cache,
+                overrides,
                 sync_drain,
             ),
         }

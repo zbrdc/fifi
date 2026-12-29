@@ -320,11 +320,10 @@ pub(crate) fn validate_manifest_against_target(
     Ok(())
 }
 
-/// Shared CUDA [`CassetteBackend`] operating on native or raw resident weight buffers.
+/// Shared CUDA [`CassetteBackend`] for resident weight buffers and [`CompactedExpertStore`].
 ///
-/// Refuses tiled weights, compacted/evicted expert layers, and CUDA VMM buffers before issuing
-/// any device transfer so invalid cassette requests return host errors without latching
-/// `TERMINAL`.
+/// Refuses tiled weights, VMM buffers, and empty layers before issuing any device transfer so
+/// invalid cassette requests return host errors without latching `TERMINAL`.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) struct CudaCassetteBackend<'a> {
     ctx: &'a CudaContext,
@@ -366,34 +365,24 @@ impl<'a> CudaCassetteBackend<'a> {
     }
 
     fn resolve_buffer(&self, entry: &CassetteEntry) -> Result<(&'a DeviceBuffer, usize), EngError> {
-        let (buf, weight_type_name, weight_experts) = if let Some(store) = self.expert_store
-            && let Some(buf) = store.cassette_buffer(&entry.tensor)?
-        {
-            return Err(bad(format!(
-                "cassette tensor {} is managed by CompactedExpertStore ({} bytes)",
-                entry.tensor,
-                buf.bytes()
-            )));
-        } else {
-            match self.weights.get(&entry.tensor) {
-                Some(CudaWeight::Native { weight, .. }) => (
-                    weight.buffer(),
-                    weight.quant().gguf().name(),
-                    weight.experts(),
-                ),
-                Some(CudaWeight::Raw { ty, buffer, .. }) => (buffer, ty.name(), None),
-                Some(CudaWeight::Tiled { .. }) => {
-                    return Err(bad(format!(
-                        "cassette tensor {} uses tiled layout; native block layout required",
-                        entry.tensor
-                    )));
-                }
-                None => {
-                    return Err(bad(format!(
-                        "cassette tensor {} not loaded on this engine",
-                        entry.tensor
-                    )));
-                }
+        let (buf, weight_type_name, weight_experts) = match self.weights.get(&entry.tensor) {
+            Some(CudaWeight::Native { weight, .. }) => (
+                weight.buffer(),
+                weight.quant().gguf().name(),
+                weight.experts(),
+            ),
+            Some(CudaWeight::Raw { ty, buffer, .. }) => (buffer, ty.name(), None),
+            Some(CudaWeight::Tiled { .. }) => {
+                return Err(bad(format!(
+                    "cassette tensor {} uses tiled layout; native block layout required",
+                    entry.tensor
+                )));
+            }
+            None => {
+                return Err(bad(format!(
+                    "cassette tensor {} not loaded on this engine",
+                    entry.tensor
+                )));
             }
         };
         if !matches!(
@@ -440,6 +429,11 @@ impl CassetteBackend for CudaCassetteBackend<'_> {
     }
 
     fn read_slice(&mut self, entry: &CassetteEntry, out: &mut [u8]) -> Result<(), EngError> {
+        if let Some(store) = self.expert_store
+            && store.read_cassette_slice(self.ctx, self.stream, entry, out, &mut self.synced)?
+        {
+            return Ok(());
+        }
         let (buf, offset) = self.resolve_buffer(entry)?;
         self.ensure_synced()?;
         self.ctx
@@ -447,6 +441,12 @@ impl CassetteBackend for CudaCassetteBackend<'_> {
     }
 
     fn write_slice(&mut self, entry: &CassetteEntry, data: &[u8]) -> Result<(), EngError> {
+        if let Some(store) = self.expert_store
+            && store.write_cassette_slice(self.ctx, self.stream, entry, data)?
+        {
+            self.synced = true;
+            return Ok(());
+        }
         let (buf, offset) = self.resolve_buffer(entry)?;
         self.ensure_synced()?;
         self.ctx.upload_at(buf, offset, data)

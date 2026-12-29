@@ -1055,6 +1055,28 @@ impl PinnedHostExpertCache {
         self.allocated_bytes
     }
 
+    /// Drops a cached expert record so the next fetch reloads bytes from the backing source.
+    ///
+    /// Safe no-op for out-of-bounds or uncached inputs. Ensure pending slab DMA completes before
+    /// reusing the recycled slot.
+    pub(crate) fn invalidate_expert(&mut self, layer_idx: usize, expert: u32) {
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return;
+        };
+        let exp = expert as usize;
+        let Some(&existing) = layer.expert_to_slot.get(exp) else {
+            return;
+        };
+        if existing < 0 {
+            return;
+        }
+        let slot = existing as usize;
+        layer.expert_to_slot[exp] = -1;
+        layer.slot_expert[slot] = None;
+        layer.referenced[slot] = false;
+        layer.free_slots.push(slot);
+    }
+
     /// Completes any pending asynchronous DMA copies across cached host slabs on `stream`.
     pub(crate) fn complete_all(
         &mut self,
@@ -1361,5 +1383,31 @@ mod tests {
         // Overflow in slab allocation size or zero headroom fails closed cleanly.
         let overflow_cache = super::PinnedHostExpertCache::new(&[usize::MAX], 4, u64::MAX);
         assert!(overflow_cache.admit_lazy_slab(0));
+    }
+
+    #[test]
+    fn invalidate_expert_clears_mapping_recycles_slot_and_ignores_missing() {
+        let mut cache = super::PinnedHostExpertCache::new(&[64], 4, 1024);
+        // Safe no-op for out-of-bounds layer/expert and uncached entries.
+        cache.invalidate_expert(99, 0);
+        cache.invalidate_expert(0, 99);
+        cache.invalidate_expert(0, 1);
+
+        // Populate synthetic cached slot without requiring a CUDA device.
+        let layer = &mut cache.layers[0];
+        layer.slot_expert.push(Some(2));
+        layer.referenced.push(true);
+        layer.expert_to_slot[2] = 0;
+
+        cache.invalidate_expert(0, 2);
+        let layer = &cache.layers[0];
+        assert_eq!(layer.expert_to_slot[2], -1);
+        assert_eq!(layer.slot_expert[0], None);
+        assert!(!layer.referenced[0]);
+        assert_eq!(layer.free_slots, vec![0]);
+
+        // Second invalidation is a no-op and does not duplicate the recycled slot.
+        cache.invalidate_expert(0, 2);
+        assert_eq!(cache.layers[0].free_slots, vec![0]);
     }
 }
