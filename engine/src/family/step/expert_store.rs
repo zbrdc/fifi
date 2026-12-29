@@ -5774,14 +5774,8 @@ impl CompactedExpertStore {
         (cand, target_kept)
     }
 
-    /// Executes a planned physical migration on the device, protecting current `ResourceLedger`
-    /// commitments.
-    ///
-    /// CONTRACT: caller MUST have invalidated every CUDA Graph referencing this store (active step
-    /// AND every inactive `LoopPart`) and synchronized `stream` before calling `apply_plan`.
-    ///
-    /// Returns `Ok((migration, partial_err))` after layer iteration so callers ALWAYS reconcile
-    /// `CellPool` against any layers committed before a partial failure (`partial_err.is_some()`).
+    /// Test wrapper: reads the outstanding ledger commitments and calls
+    /// `apply_plan_with_protected`, which holds the contract.
     #[cfg(test)]
     pub(crate) fn apply_plan(
         &mut self,
@@ -5795,6 +5789,16 @@ impl CompactedExpertStore {
         self.apply_plan_with_protected(ctx, stream, heat, plan, protected)
     }
 
+    /// Executes a planned physical migration on the device, protecting `protected_commitments`
+    /// bytes of current `ResourceLedger` commitments.
+    ///
+    /// CONTRACT: caller MUST have invalidated every CUDA Graph referencing this store (active step
+    /// AND every inactive `LoopPart`) and synchronized `stream` before calling this method.
+    /// `protected_commitments` MUST be the outstanding commitment in bytes that the migration
+    /// must leave free.
+    ///
+    /// Returns `Ok((migration, partial_err))` after layer iteration so callers ALWAYS reconcile
+    /// `CellPool` against any layers committed before a partial failure (`partial_err.is_some()`).
     pub(crate) fn apply_plan_with_protected(
         &mut self,
         ctx: &CudaContext,
