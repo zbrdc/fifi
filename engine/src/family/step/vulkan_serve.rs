@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::EngError;
 use crate::family::mem::DEVICE;
-use crate::family::mem::host::HostFacts;
+use crate::family::mem::HostFacts;
 use crate::family::mem::resource_ledger::{
     CommittedAllocation, PhysicalMemoryDomain, ProductionLedgerTopology, ResourceCategory,
     ResourceLedger, ResourceOwnerId, ResourceOwnerKind, StepLayoutLedgerInput,
