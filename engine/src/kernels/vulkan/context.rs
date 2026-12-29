@@ -21,7 +21,7 @@ use crate::EngError;
 const OPERATION: &str = "vulkan context";
 
 /// The number of pipeline slots of a context. It equals the number of [`PipelineId`] values.
-const PIPELINE_SLOTS: usize = 12;
+const PIPELINE_SLOTS: usize = 15;
 const _: () = assert!(PipelineId::ALL.len() == PIPELINE_SLOTS);
 
 /// Builds the `Backend` failure of this module.
@@ -76,6 +76,8 @@ pub struct VulkanCapabilities {
     pub max_subgroup_size: u32,
     /// Whether compute shaders support basic and arithmetic subgroup operations.
     pub subgroup_arithmetic: bool,
+    /// Whether compute pipelines can request a fixed subgroup size of 32 with full subgroups.
+    pub subgroup_size_32_control: bool,
     /// The largest number of memory allocations that the device supports at once.
     pub max_memory_allocation_count: u32,
     /// The queue family of the compute queue.
@@ -91,7 +93,7 @@ impl VulkanCapabilities {
             "{} type={:?} api={maj}.{min}.{patch} vendor=0x{:04x} device=0x{:04x} \
              device_local_bytes={} host_visible_bytes={} min_ssbo_align={} max_ssbo_range={} \
              max_shmem={} max_wg_inv={} max_wg_count=[{gx},{gy},{gz}] max_push={} \
-             subgroup={}/{}/{} subgroup_arith={} max_allocs={} queue_family={}",
+             subgroup={}/{}/{} subgroup_arith={} sub32_ctrl={} max_allocs={} queue_family={}",
             self.device_name,
             self.device_type,
             self.vendor_id,
@@ -107,6 +109,7 @@ impl VulkanCapabilities {
             self.subgroup_size,
             self.max_subgroup_size,
             self.subgroup_arithmetic,
+            self.subgroup_size_32_control,
             self.max_memory_allocation_count,
             self.queue_family,
         )
@@ -157,7 +160,8 @@ impl VulkanContext {
     fn open_with(
         opener: impl FnOnce(
             &ash::Instance,
-        ) -> Result<(vk::PhysicalDevice, String, u32, ash::Device), EngError>,
+        )
+            -> Result<(vk::PhysicalDevice, String, u32, ash::Device, bool), EngError>,
     ) -> Result<Self, EngError> {
         // SAFETY: the call reads the Vulkan loader of the platform and returns an entry whose
         // functions are valid until its library is unloaded. The context keeps the entry as a
@@ -175,15 +179,16 @@ impl VulkanContext {
             )
         }
         .map_err(|error| fail(format!("create the instance: {error}")))?;
-        let (physical_device, name, queue_family, device) = match opener(&instance) {
-            Ok(opened) => opened,
-            Err(error) => {
-                // SAFETY: the instance is valid, the failed step created no device, and no
-                // object of the instance is in use.
-                unsafe { instance.destroy_instance(None) };
-                return Err(error);
-            }
-        };
+        let (physical_device, name, queue_family, device, subgroup_size_control_enabled) =
+            match opener(&instance) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    // SAFETY: the instance is valid, the failed step created no device, and no
+                    // object of the instance is in use.
+                    unsafe { instance.destroy_instance(None) };
+                    return Err(error);
+                }
+            };
         // SAFETY: the device was created with one queue at index zero of `queue_family`.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         // SAFETY: the physical device comes from the instance.
@@ -195,6 +200,7 @@ impl VulkanContext {
             name,
             queue_family,
             &memory_properties,
+            subgroup_size_control_enabled,
         );
         Ok(Self {
             pipelines: [const { OnceLock::new() }; PIPELINE_SLOTS],
@@ -400,7 +406,7 @@ fn create_device_for_physical(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     name: String,
-) -> Result<(vk::PhysicalDevice, String, u32, ash::Device), EngError> {
+) -> Result<(vk::PhysicalDevice, String, u32, ash::Device, bool), EngError> {
     // SAFETY: the physical device comes from the enumeration of `instance`, and the call reads
     // its properties.
     let version = unsafe { instance.get_physical_device_properties(physical_device) }.api_version;
@@ -413,27 +419,34 @@ fn create_device_for_physical(
     }
     let queue_family = compute_queue_family(instance, physical_device)
         .ok_or_else(|| fail(format!("device {name} has no compute queue family")))?;
-    // SAFETY: the device comes from the instance, and the queue create info outlives the call.
-    let device = unsafe {
-        instance.create_device(
-            physical_device,
-            &vk::DeviceCreateInfo::default().queue_create_infos(&[
-                vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(queue_family)
-                    .queue_priorities(&[1.0]),
-            ]),
-            None,
-        )
+    let mut supported_v13 = vk::PhysicalDeviceVulkan13Features::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported_v13);
+    // SAFETY: `physical_device` is valid and the feature chain outlives the call.
+    unsafe { instance.get_physical_device_features2(physical_device, &mut features2) };
+    let enable_sub_ctrl =
+        supported_v13.subgroup_size_control != 0 && supported_v13.compute_full_subgroups != 0;
+    let mut enabled_v13 = vk::PhysicalDeviceVulkan13Features::default()
+        .subgroup_size_control(true)
+        .compute_full_subgroups(true);
+    let queues = [vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(queue_family)
+        .queue_priorities(&[1.0])];
+    let mut create_info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+    if enable_sub_ctrl {
+        create_info = create_info.push_next(&mut enabled_v13);
     }
-    .map_err(|error| fail(format!("create the device {name}: {error}")))?;
-    Ok((physical_device, name, queue_family, device))
+    // SAFETY: the device comes from the instance, and `create_info` plus any chained feature
+    // struct outlive the call.
+    let device = unsafe { instance.create_device(physical_device, &create_info, None) }
+        .map_err(|error| fail(format!("create the device {name}: {error}")))?;
+    Ok((physical_device, name, queue_family, device, enable_sub_ctrl))
 }
 
 /// Selects the compute device of `instance` that `selector` names and opens it with one queue.
 fn open_device(
     instance: &ash::Instance,
     selector: Option<&str>,
-) -> Result<(vk::PhysicalDevice, String, u32, ash::Device), EngError> {
+) -> Result<(vk::PhysicalDevice, String, u32, ash::Device, bool), EngError> {
     let (physical_device, name) = select_device(instance, selector)?;
     create_device_for_physical(instance, physical_device, name)
 }
@@ -442,7 +455,7 @@ fn open_device(
 fn open_device_index(
     instance: &ash::Instance,
     index: usize,
-) -> Result<(vk::PhysicalDevice, String, u32, ash::Device), EngError> {
+) -> Result<(vk::PhysicalDevice, String, u32, ash::Device, bool), EngError> {
     // SAFETY: `instance` is a valid instance, and the call reads the device list.
     let devices = unsafe { instance.enumerate_physical_devices() }
         .map_err(|error| fail(format!("enumerate the physical devices: {error}")))?;
@@ -602,6 +615,7 @@ fn read_capabilities(
     name: String,
     queue_family: u32,
     memory_properties: &vk::PhysicalDeviceMemoryProperties,
+    subgroup_size_control_enabled: bool,
 ) -> VulkanCapabilities {
     let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
     let mut size_control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
@@ -620,6 +634,12 @@ fn read_capabilities(
         && subgroup
             .supported_operations
             .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC);
+    let subgroup_size_32_control = subgroup_size_control_enabled
+        && size_control
+            .required_subgroup_size_stages
+            .contains(vk::ShaderStageFlags::COMPUTE)
+        && size_control.min_subgroup_size <= 32
+        && size_control.max_subgroup_size >= 32;
     VulkanCapabilities {
         device_name: name,
         device_type: device.device_type,
@@ -642,6 +662,7 @@ fn read_capabilities(
         min_subgroup_size: size_control.min_subgroup_size,
         max_subgroup_size: size_control.max_subgroup_size,
         subgroup_arithmetic,
+        subgroup_size_32_control,
         max_memory_allocation_count: limits.max_memory_allocation_count,
         queue_family,
     }
@@ -741,6 +762,7 @@ mod tests {
             min_subgroup_size: 32,
             max_subgroup_size: 32,
             subgroup_arithmetic: true,
+            subgroup_size_32_control: true,
             max_memory_allocation_count: 4294,
             queue_family: 2,
         };
@@ -757,6 +779,8 @@ mod tests {
             "{summary}"
         );
         assert!(summary.contains("subgroup=32/32/32"), "{summary}");
+        assert!(summary.contains("subgroup_arith=true"), "{summary}");
+        assert!(summary.contains("sub32_ctrl=true"), "{summary}");
     }
 
     #[test]

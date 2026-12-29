@@ -1,0 +1,106 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Zero-barrier Wave32 single-token GGUF Q4_K matvec: 1 subgroup per output row, 4 rows/WG.
+// Block layout: 144 bytes (36 u32 words) per 256 elements.
+// Matches engine/src/weights/gguf_dequant.rs scale_min_k4 and uncontracted d*q - m order.
+// 16 lanes/block, 2 blocks/warp/iter, vec4 x4[] loads, zero shared memory, zero barriers.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer XBuf { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint n_tokens;
+    uint ld_y;
+    uint col_off;
+} pc;
+
+uint reg_u8(uint w, uint idx) {
+    return (w >> (idx * 8u)) & 0xffu;
+}
+
+void scale_min_k4_reg(uint j, uint w0, uint w1, uint w2, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = reg_u8(w0, j) & 63u;
+        mn = reg_u8(w1, j) & 63u;
+    } else {
+        uint k = j - 4u;
+        uint q_hi = reg_u8(w2, k);
+        uint q_sc = reg_u8(w0, k);
+        uint q_mn = reg_u8(w1, k);
+        sc = (q_hi & 0x0fu) | ((q_sc >> 6u) << 4u);
+        mn = (q_hi >> 4u) | ((q_mn >> 6u) << 4u);
+    }
+}
+
+float dot_q4_word(uint q4, float d1, float min1, float d2, float min2, vec4 xlo, vec4 xhi) {
+    uint b0 = q4 & 0xffu;
+    uint b1 = (q4 >> 8u) & 0xffu;
+    uint b2 = (q4 >> 16u) & 0xffu;
+    uint b3 = (q4 >> 24u) & 0xffu;
+    float s = 0.0;
+    precise float p;
+    precise float w;
+    p = d1 * float(b0 & 0x0fu); w = p - min1; s += w * xlo.x;
+    p = d2 * float(b0 >> 4u);   w = p - min2; s += w * xhi.x;
+    p = d1 * float(b1 & 0x0fu); w = p - min1; s += w * xlo.y;
+    p = d2 * float(b1 >> 4u);   w = p - min2; s += w * xhi.y;
+    p = d1 * float(b2 & 0x0fu); w = p - min1; s += w * xlo.z;
+    p = d2 * float(b2 >> 4u);   w = p - min2; s += w * xhi.z;
+    p = d1 * float(b3 & 0x0fu); w = p - min1; s += w * xlo.w;
+    p = d2 * float(b3 >> 4u);   w = p - min2; s += w * xhi.w;
+    return s;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + warp;
+    if (row >= pc.rows) {
+        return;
+    }
+
+    uint blocks_per_row = pc.cols >> 8u;
+    uint row_word = row * blocks_per_row * 36u;
+    uint blk_slot = lane >> 4u;
+    uint tid16 = lane & 15u;
+    uint chunk = tid16 >> 2u;
+    uint pair = tid16 & 3u;
+    uint qw_off = 4u + (chunk << 3u) + (pair << 1u);
+    uint x_lane_v4 = (chunk << 4u) + (pair << 1u);
+
+    float acc = 0.0;
+    for (uint blk = blk_slot; blk < blocks_per_row; blk += 2u) {
+        uint bw = row_word + blk * 36u;
+        vec2 dd = unpackHalf2x16(w_words[bw]);
+        uint sw0 = w_words[bw + 1u];
+        uint sw1 = w_words[bw + 2u];
+        uint sw2 = w_words[bw + 3u];
+        uint sc1, m1, sc2, m2;
+        scale_min_k4_reg(2u * chunk, sw0, sw1, sw2, sc1, m1);
+        scale_min_k4_reg(2u * chunk + 1u, sw0, sw1, sw2, sc2, m2);
+        precise float d1 = dd.x * float(sc1);
+        precise float min1 = dd.y * float(m1);
+        precise float d2 = dd.x * float(sc2);
+        precise float min2 = dd.y * float(m2);
+        uint xb4 = (blk << 6u) + x_lane_v4;
+        vec4 xlo0 = x4[xb4];
+        vec4 xlo1 = x4[xb4 + 1u];
+        vec4 xhi0 = x4[xb4 + 8u];
+        vec4 xhi1 = x4[xb4 + 9u];
+        acc += dot_q4_word(w_words[bw + qw_off], d1, min1, d2, min2, xlo0, xhi0);
+        acc += dot_q4_word(w_words[bw + qw_off + 1u], d1, min1, d2, min2, xlo1, xhi1);
+    }
+
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) {
+        y[pc.col_off + row] = sum;
+    }
+}

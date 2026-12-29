@@ -1,0 +1,94 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Zero-barrier Wave32 single-token GGUF Q6_K matvec: 1 subgroup per output row, 4 rows/WG.
+// Block layout: 210 bytes per 256 elements (+0..128 ql, +128..192 qh, +192..208 sc, +208..210 d).
+// Matches engine/src/weights/gguf_dequant.rs q6_k().
+// 32 lanes/block, contiguous 128-byte ql and 64-byte qh reads, vec4 x4[], zero barriers.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer XBuf { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint n_tokens;
+    uint ld_y;
+    uint col_off;
+} pc;
+
+uint rd_u8(uint byte_off) {
+    return (w_words[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffu;
+}
+
+float rd_i8(uint byte_off) {
+    return float((int(rd_u8(byte_off)) << 24) >> 24);
+}
+
+float rd_f16_even(uint byte_off) {
+    return unpackHalf2x16((w_words[byte_off >> 2u] >> ((byte_off & 2u) * 8u)) & 0xffffu).x;
+}
+
+uint rd_u32_even(uint byte_off) {
+    uint w_idx = byte_off >> 2u;
+    uint w0 = w_words[w_idx];
+    if ((byte_off & 2u) == 0u) {
+        return w0;
+    }
+    return (w0 >> 16u) | (w_words[w_idx + 1u] << 16u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + warp;
+    if (row >= pc.rows) {
+        return;
+    }
+
+    uint blocks_per_row = pc.cols >> 8u;
+    uint row_byte = row * blocks_per_row * 210u;
+    uint half_idx = lane >> 4u;
+    uint q_bit = (lane >> 3u) & 1u;
+    uint word = lane & 7u;
+    uint qh_shift = q_bit << 1u;
+    uint ql_off = lane << 2u;
+    uint qh_off = 128u + (half_idx << 5u) + (word << 2u);
+    uint sc_off = 192u + (half_idx << 3u) + (q_bit << 1u) + (word >> 2u);
+    uint x_lane_v4 = (half_idx << 5u) + (q_bit << 3u) + word;
+
+    float acc = 0.0;
+    for (uint blk = 0u; blk < blocks_per_row; ++blk) {
+        uint base = row_byte + blk * 210u;
+        uint vl = rd_u32_even(base + ql_off);
+        uint vh = rd_u32_even(base + qh_off) >> qh_shift;
+        float d = rd_f16_even(base + 208u);
+        float ds0 = d * rd_i8(base + sc_off);
+        float ds1 = d * rd_i8(base + sc_off + 4u);
+        uint xb4 = (blk << 6u) + x_lane_v4;
+        vec4 x0 = x4[xb4];
+        vec4 x1 = x4[xb4 + 16u];
+        float s0 = 0.0;
+        float s1 = 0.0;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint bit = k * 8u;
+            uint ql = (vl >> bit) & 0xffu;
+            uint h = (vh >> bit) & 0xffu;
+            int q0 = int((ql & 0x0fu) | ((h & 3u) << 4u)) - 32;
+            int q1 = int((ql >> 4u) | (((h >> 4u) & 3u) << 4u)) - 32;
+            s0 += float(q0) * x0[k];
+            s1 += float(q1) * x1[k];
+        }
+        acc += ds0 * s0 + ds1 * s1;
+    }
+
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) {
+        y[pc.col_off + row] = sum;
+    }
+}

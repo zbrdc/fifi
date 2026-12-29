@@ -367,6 +367,40 @@ fn assert_quant_matvec_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
     assert_quant_matvec_shape(ctx, frame, 6, 768, 3, 10, 2, true);
     assert_quant_matvec_shape(ctx, frame, 6, 512, 1, 10, 2, true);
     assert_quant_matvec_shape(ctx, frame, 5, 256, 1, 8, 1, true);
+    let q8_bytes = encode_q8_0(1, 32, 32);
+    let weights = VulkanWeights::from_host_tensors(
+        ctx,
+        &[],
+        &[("w_q8", VulkanWeightEncoding::Q80, 1, 32, &q8_bytes)],
+    )
+    .expect("q8 weight");
+    let w = weights.native("test", "w_q8").expect("weight");
+    let w_range = weights.weight_range(w).expect("w_range");
+    let x_buf = upload_f32(ctx, &[1.0f32; 33]);
+    let y_buf = VulkanBuffer::device_local(ctx, 4).expect("y");
+    let unaligned_x = VulkanRange::whole(&x_buf)
+        .slice(4, 32 * 4)
+        .expect("unaligned x slice");
+    let err = matvec_gguf(
+        ctx,
+        frame,
+        GgufMatvecCall {
+            weight: w,
+            w_range,
+            x: unaligned_x,
+            y: VulkanRange::whole(&y_buf),
+            n_tokens: 1,
+            ld_y: 1,
+            col_off: 0,
+        },
+    )
+    .expect_err("unaligned x offset must fail");
+    match err {
+        EngError::BadRequest(msg) => {
+            assert!(msg.contains("16-byte aligned"), "{msg}");
+        }
+        other => panic!("expected BadRequest, got {other:?}"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

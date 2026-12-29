@@ -379,20 +379,30 @@ pub fn matvec_gguf(
     }
     let encoding = call.weight.encoding();
     let caps = context.capabilities();
+    let use_decode_w32 = call.n_tokens == 1
+        && caps.subgroup_arithmetic
+        && (caps.subgroup_size_32_control
+            || (caps.subgroup_size == 32
+                && caps.min_subgroup_size == 32
+                && caps.max_subgroup_size == 32));
     let min_sub = if caps.min_subgroup_size > 0 {
         caps.min_subgroup_size
     } else {
         caps.subgroup_size
     };
-    let use_decode_subgroup = call.n_tokens == 1 && caps.subgroup_arithmetic && min_sub >= 4;
-    let pipeline = match (encoding, use_decode_subgroup) {
-        (VulkanWeightEncoding::Q80, true) => PipelineId::MatvecQ8_0Decode,
-        (VulkanWeightEncoding::Q4K, true) => PipelineId::MatvecQ4KDecode,
-        (VulkanWeightEncoding::Q6K, true) => PipelineId::MatvecQ6KDecode,
-        (VulkanWeightEncoding::Q80, false) => PipelineId::MatvecQ8_0,
-        (VulkanWeightEncoding::Q4K, false) => PipelineId::MatvecQ4K,
-        (VulkanWeightEncoding::Q6K, false) => PipelineId::MatvecQ6K,
-        (VulkanWeightEncoding::F32, _) => {
+    let use_decode_subgroup =
+        !use_decode_w32 && call.n_tokens == 1 && caps.subgroup_arithmetic && min_sub >= 4;
+    let pipeline = match (encoding, use_decode_w32, use_decode_subgroup) {
+        (VulkanWeightEncoding::Q80, true, _) => PipelineId::MatvecQ8_0Wave32,
+        (VulkanWeightEncoding::Q4K, true, _) => PipelineId::MatvecQ4KWave32,
+        (VulkanWeightEncoding::Q6K, true, _) => PipelineId::MatvecQ6KWave32,
+        (VulkanWeightEncoding::Q80, false, true) => PipelineId::MatvecQ8_0Decode,
+        (VulkanWeightEncoding::Q4K, false, true) => PipelineId::MatvecQ4KDecode,
+        (VulkanWeightEncoding::Q6K, false, true) => PipelineId::MatvecQ6KDecode,
+        (VulkanWeightEncoding::Q80, false, false) => PipelineId::MatvecQ8_0,
+        (VulkanWeightEncoding::Q4K, false, false) => PipelineId::MatvecQ4K,
+        (VulkanWeightEncoding::Q6K, false, false) => PipelineId::MatvecQ6K,
+        (VulkanWeightEncoding::F32, _, _) => {
             return Err(EngError::BadRequest(
                 "matvec_gguf handles quantized matrices; use dense_matvec_f32_on for F32"
                     .to_owned(),

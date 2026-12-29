@@ -10,8 +10,9 @@ use ash::vk;
 use super::context::VulkanContext;
 use super::device::VulkanRange;
 use super::shader::{
-    ATTN_DECODE_GQA, ATTN_PREP_ROPE, DENSE_MATVEC_F32, MATVEC_Q4_K, MATVEC_Q4_K_1, MATVEC_Q6_K,
-    MATVEC_Q6_K_1, MATVEC_Q8_0, MATVEC_Q8_0_1, RMS_NORM_F32, ROW_ADD_F32, SWIGLU_F32, Shader,
+    ATTN_DECODE_GQA, ATTN_PREP_ROPE, DENSE_MATVEC_F32, MATVEC_Q4_K, MATVEC_Q4_K_1, MATVEC_Q4_K_W32,
+    MATVEC_Q6_K, MATVEC_Q6_K_1, MATVEC_Q6_K_W32, MATVEC_Q8_0, MATVEC_Q8_0_1, MATVEC_Q8_0_W32,
+    RMS_NORM_F32, ROW_ADD_F32, SWIGLU_F32, Shader,
 };
 use crate::EngError;
 
@@ -107,10 +108,21 @@ impl ComputePipeline {
             )
         }
         .map_err(|error| fail(format!("create the pipeline cache: {error}")))?;
-        let stage = vk::PipelineShaderStageCreateInfo::default()
+        let mut req_sub = shader.required_subgroup_size.map(|size| {
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(size)
+        });
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .module(pipeline.module)
             .name(c"main")
             .stage(vk::ShaderStageFlags::COMPUTE);
+        if context.capabilities().subgroup_size_32_control
+            && let Some(ref mut req) = req_sub
+        {
+            stage = stage
+                .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
+                .push_next(req);
+        }
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(pipeline.layout);
@@ -303,6 +315,12 @@ pub enum PipelineId {
     MatvecQ4KDecode,
     /// GGUF `Q6_K` single-token decode matrix-vector product using subgroup reductions.
     MatvecQ6KDecode,
+    /// GGUF `Q8_0` single-token decode matrix-vector product using Wave32 subgroups.
+    MatvecQ8_0Wave32,
+    /// GGUF `Q4_K` single-token decode matrix-vector product using Wave32 subgroups.
+    MatvecQ4KWave32,
+    /// GGUF `Q6_K` single-token decode matrix-vector product using Wave32 subgroups.
+    MatvecQ6KWave32,
     /// Per-head Q/K RMSNorm, NeoX half-split RoPE, and packed fp16 KV write.
     AttnPrepRope,
     /// Causal GQA attention over packed fp16 KV cache.
@@ -311,7 +329,7 @@ pub enum PipelineId {
 
 impl PipelineId {
     /// Every pipeline of a context, in slot order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::RowAddF32,
         Self::DenseMatvecF32,
         Self::RmsNormF32,
@@ -322,6 +340,9 @@ impl PipelineId {
         Self::MatvecQ8_0Decode,
         Self::MatvecQ4KDecode,
         Self::MatvecQ6KDecode,
+        Self::MatvecQ8_0Wave32,
+        Self::MatvecQ4KWave32,
+        Self::MatvecQ6KWave32,
         Self::AttnPrepRope,
         Self::AttnDecodeGqa,
     ];
@@ -339,6 +360,9 @@ impl PipelineId {
             Self::MatvecQ8_0Decode => &MATVEC_Q8_0_1,
             Self::MatvecQ4KDecode => &MATVEC_Q4_K_1,
             Self::MatvecQ6KDecode => &MATVEC_Q6_K_1,
+            Self::MatvecQ8_0Wave32 => &MATVEC_Q8_0_W32,
+            Self::MatvecQ4KWave32 => &MATVEC_Q4_K_W32,
+            Self::MatvecQ6KWave32 => &MATVEC_Q6_K_W32,
             Self::AttnPrepRope => &ATTN_PREP_ROPE,
             Self::AttnDecodeGqa => &ATTN_DECODE_GQA,
         }

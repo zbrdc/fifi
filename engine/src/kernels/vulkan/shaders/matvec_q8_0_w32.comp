@@ -1,0 +1,71 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Zero-barrier Wave32 single-token GGUF Q8_0 matvec: 1 subgroup per output row, 4 rows/WG.
+// Block layout: 34 bytes per 32 elements (+0..2 f16 d, +2..34 i8[32]).
+// 8 lanes/block, 4 blocks/warp/iter, vec4 x4[] loads, zero shared memory, zero barriers.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer XBuf { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint n_tokens;
+    uint ld_y;
+    uint col_off;
+} pc;
+
+float rd_f16_even(uint byte_off) {
+    return unpackHalf2x16((w_words[byte_off >> 2u] >> ((byte_off & 2u) * 8u)) & 0xffffu).x;
+}
+
+uint rd_q4_even(uint q_addr) {
+    uint w_idx = q_addr >> 2u;
+    uint w0 = w_words[w_idx];
+    if ((q_addr & 2u) == 0u) {
+        return w0;
+    }
+    return (w0 >> 16u) | (w_words[w_idx + 1u] << 16u);
+}
+
+float dot_q8_0_row_1(uint base, uint lane, vec4 xv) {
+    float d = rd_f16_even(base);
+    uint q4 = rd_q4_even(base + 2u + (lane << 2u));
+    float s = 0.0;
+    s += float(bitfieldExtract(int(q4), 0, 8)) * xv.x;
+    s += float(bitfieldExtract(int(q4), 8, 8)) * xv.y;
+    s += float(bitfieldExtract(int(q4), 16, 8)) * xv.z;
+    s += float(bitfieldExtract(int(q4), 24, 8)) * xv.w;
+    return d * s;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + warp;
+    if (row >= pc.rows) {
+        return;
+    }
+
+    uint blocks_per_row = pc.cols >> 5u;
+    uint row_byte = row * blocks_per_row * 34u;
+    uint blk_slot = lane >> 3u;
+    uint l = lane & 7u;
+
+    float acc = 0.0;
+    for (uint blk = blk_slot; blk < blocks_per_row; blk += 4u) {
+        vec4 xv = x4[(blk << 3u) + l];
+        acc += dot_q8_0_row_1(row_byte + blk * 34u, l, xv);
+    }
+
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) {
+        y[pc.col_off + row] = sum;
+    }
+}
