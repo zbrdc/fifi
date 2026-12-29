@@ -303,27 +303,15 @@ fn needs(ints: &AttnQ8Ints, with_proj: bool) -> Result<Needs, DeviceFailure> {
 
 fn check_attn(io: &AttnDecodeQ8Raw<'_>) -> Result<(), DeviceFailure> {
     let need = needs(&io.ints, io.proj.is_some())?;
-    let sized = io.q.bytes >= need.q
-        && io.k_codes.bytes >= need.codes
-        && io.k_scales.bytes >= need.scales
-        && io.v_codes.bytes >= need.codes
-        && io.v_scales.bytes >= need.scales
-        && io.kv_len.bytes >= 4
-        && io.part.bytes >= need.part
-        && io.out.bytes >= need.out
-        && io.proj.as_ref().is_none_or(|proj| proj.bytes >= need.proj);
-    let aligned = io.q.offset.is_multiple_of(16)
-        && io.k_codes.offset.is_multiple_of(4)
-        && io.k_scales.offset.is_multiple_of(4)
-        && io.v_codes.offset.is_multiple_of(4)
-        && io.v_scales.offset.is_multiple_of(4)
-        && io.kv_len.offset.is_multiple_of(4)
-        && io.part.offset.is_multiple_of(16)
-        && io.out.offset.is_multiple_of(4)
-        && io
-            .proj
-            .as_ref()
-            .is_none_or(|proj| proj.offset.is_multiple_of(4));
+    let fitted = io.q.fits(need.q, 16)
+        && io.k_codes.fits(need.codes, 4)
+        && io.k_scales.fits(need.scales, 4)
+        && io.v_codes.fits(need.codes, 4)
+        && io.v_scales.fits(need.scales, 4)
+        && io.kv_len.fits(4, 4)
+        && io.part.fits(need.part, 16)
+        && io.out.fits(need.out, 4)
+        && io.proj.as_ref().is_none_or(|proj| proj.fits(need.proj, 4));
     let out = Span::of(&io.out, need.out);
     let part = Span::of(&io.part, need.part);
     let mut reads = vec![
@@ -338,7 +326,7 @@ fn check_attn(io: &AttnDecodeQ8Raw<'_>) -> Result<(), DeviceFailure> {
         reads.push(Span::of(proj, need.proj));
     }
     let apart = out.apart(&part) && reads.iter().all(|read| out.apart(read) && part.apart(read));
-    if !(sized && aligned && apart) {
+    if !(fitted && apart) {
         return Err(invalid_argument());
     }
     Ok(())
@@ -405,8 +393,7 @@ fn launch_inner(
                 .proj
                 .as_ref()
                 .is_none_or(|p| Span::of(p, need.proj).apart(&q8_span));
-        if q8.bytes < q8_need
-            || !q8.offset.is_multiple_of(4)
+        if !q8.fits(q8_need, 4)
             || !Span::of(&io.out, need.out).apart(&q8_span)
             || !Span::of(&io.part, need.part).apart(&q8_span)
             || !apart_reads
@@ -417,8 +404,7 @@ fn launch_inner(
     if let Some(sinks) = &sinks {
         let bytes = product(&[size(io.ints.n_head)?, 4])?;
         let read = Span::of(sinks, bytes);
-        if sinks.bytes < bytes
-            || !sinks.offset.is_multiple_of(4)
+        if !sinks.fits(bytes, 4)
             || !Span::of(&io.out, need.out).apart(&read)
             || !Span::of(&io.part, need.part).apart(&read)
             || out_q8.as_ref().is_some_and(|q8| {
@@ -695,15 +681,12 @@ pub(in crate::kernels::cuda) fn attn_q8_combine_launch(
     let output = Span::of(&io.out, need.out);
     let scratch = Span::of(&io.part, need.part);
     let gate_ok = io.proj.as_ref().is_none_or(|r| {
-        r.bytes >= need.proj
-            && r.offset.is_multiple_of(4)
+        r.fits(need.proj, 4)
             && output.apart(&Span::of(r, need.proj))
             && scratch.apart(&Span::of(r, need.proj))
     });
-    if io.part.bytes < need.part
-        || !io.part.offset.is_multiple_of(16)
-        || io.out.bytes < need.out
-        || !io.out.offset.is_multiple_of(4)
+    if !io.part.fits(need.part, 16)
+        || !io.out.fits(need.out, 4)
         || !output.apart(&scratch)
         || !gate_ok
     {
@@ -809,15 +792,12 @@ pub(in crate::kernels::cuda) fn attn_q8_combine_groups_launch(
     let output = Span::of(&io.out, need.out);
     let scratch = Span::of(&io.part, need.part);
     let gate_ok = io.proj.as_ref().is_none_or(|r| {
-        r.bytes >= need.proj
-            && r.offset.is_multiple_of(4)
+        r.fits(need.proj, 4)
             && output.apart(&Span::of(r, need.proj))
             && scratch.apart(&Span::of(r, need.proj))
     });
-    if io.part.bytes < need.part
-        || !io.part.offset.is_multiple_of(16)
-        || io.out.bytes < need.out
-        || !io.out.offset.is_multiple_of(4)
+    if !io.part.fits(need.part, 16)
+        || !io.out.fits(need.out, 4)
         || !output.apart(&scratch)
         || !gate_ok
     {

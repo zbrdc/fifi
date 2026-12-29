@@ -112,10 +112,6 @@ fn needs(call: &CombineRaw<'_>) -> Option<Need> {
     })
 }
 
-fn fits_if_given(range: Option<&RawRange<'_>>, need: usize, align: usize) -> bool {
-    range.is_none_or(|range| range.fits(need, align))
-}
-
 fn out_apart(call: &CombineRaw<'_>, need: &Need) -> bool {
     let out = Span::of(&call.out, need.rows);
     let in_place = call.out.same_allocation(&call.res) && call.out.offset == call.res.offset;
@@ -139,8 +135,11 @@ fn check_combine(call: &CombineRaw<'_>) -> Result<(), DeviceFailure> {
     let sized = call.res.fits(need.rows, 16)
         && call.down.fits(need.down, 16)
         && call.weights.fits(need.weights, 4)
-        && fits_if_given(call.shared_gate.as_ref(), need.gate, 4)
-        && fits_if_given(call.shared.as_ref(), need.rows, 16)
+        && call
+            .shared_gate
+            .as_ref()
+            .is_none_or(|r| r.fits(need.gate, 4))
+        && call.shared.as_ref().is_none_or(|r| r.fits(need.rows, 16))
         && call.out.fits(need.rows, 16);
     if !(paired && sized && out_apart(call, &need)) {
         return Err(invalid_argument());

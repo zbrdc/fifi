@@ -227,10 +227,6 @@ fn to_i32(v: usize) -> Result<c_int, DeviceFailure> {
     c_int::try_from(v).map_err(|_| invalid_argument())
 }
 
-fn fit4(r: &RawRange<'_>, bytes: usize) -> bool {
-    r.offset.is_multiple_of(F32) && r.bytes >= bytes
-}
-
 pub(in crate::kernels::cuda) struct Dflash2RmsNormRaw<'a> {
     pub(in crate::kernels::cuda) x: RawRange<'a>,
     pub(in crate::kernels::cuda) w: RawRange<'a>,
@@ -265,9 +261,9 @@ pub(in crate::kernels::cuda) fn rmsnorm_launch(
         .ok_or_else(invalid_argument)?;
     let same = call.x.address() == call.y.address();
     let y_span = Span::of(&call.y, xy_bytes);
-    if !fit4(&call.x, xy_bytes)
-        || !fit4(&call.w, w_bytes)
-        || !fit4(&call.y, xy_bytes)
+    if !call.x.fits(xy_bytes, F32)
+        || !call.w.fits(w_bytes, F32)
+        || !call.y.fits(xy_bytes, F32)
         || !y_span.apart(&Span::of(&call.w, w_bytes))
         || (!same && !y_span.apart(&Span::of(&call.x, xy_bytes)))
     {
@@ -317,7 +313,7 @@ pub(in crate::kernels::cuda) fn rope_launch(
         .and_then(|n| n.checked_mul(call.head_dim))
         .and_then(|n| n.checked_mul(F32))
         .ok_or_else(invalid_argument)?;
-    if !fit4(&call.x, bytes) {
+    if !call.x.fits(bytes, F32) {
         return Err(invalid_argument());
     }
     let args = RopeArgsRepr {
@@ -379,10 +375,10 @@ pub(in crate::kernels::cuda) fn conv_launch(
         .and_then(|n| n.checked_mul(F32))
         .ok_or_else(invalid_argument)?;
     let out_span = Span::of(&call.out, x_bytes);
-    if !fit4(&call.x, x_bytes)
-        || !fit4(&call.d, d_bytes)
-        || !fit4(&call.base, base_bytes)
-        || !fit4(&call.out, x_bytes)
+    if !call.x.fits(x_bytes, F32)
+        || !call.d.fits(d_bytes, F32)
+        || !call.base.fits(base_bytes, F32)
+        || !call.out.fits(x_bytes, F32)
         || !out_span.apart(&Span::of(&call.x, x_bytes))
         || !out_span.apart(&Span::of(&call.d, d_bytes))
         || !out_span.apart(&Span::of(&call.base, base_bytes))
@@ -438,8 +434,8 @@ pub(in crate::kernels::cuda) fn kv_append_launch(
         .checked_mul(call.kv_width)
         .and_then(|n| n.checked_mul(F32))
         .ok_or_else(invalid_argument)?;
-    if !fit4(&call.src, src_bytes)
-        || !fit4(&call.ring, ring_bytes)
+    if !call.src.fits(src_bytes, F32)
+        || !call.ring.fits(ring_bytes, F32)
         || !Span::of(&call.ring, ring_bytes).apart(&Span::of(&call.src, src_bytes))
     {
         return Err(invalid_argument());
@@ -513,12 +509,12 @@ pub(in crate::kernels::cuda) fn attend_launch(
         .and_then(|n| n.checked_mul(F32))
         .ok_or_else(invalid_argument)?;
     let out_span = Span::of(&call.out, q_bytes);
-    if !fit4(&call.q, q_bytes)
-        || !fit4(&call.ctx_k, ctx_bytes)
-        || !fit4(&call.ctx_v, ctx_bytes)
-        || !fit4(&call.draft_k, dkv_bytes)
-        || !fit4(&call.draft_v, dkv_bytes)
-        || !fit4(&call.out, q_bytes)
+    if !call.q.fits(q_bytes, F32)
+        || !call.ctx_k.fits(ctx_bytes, F32)
+        || !call.ctx_v.fits(ctx_bytes, F32)
+        || !call.draft_k.fits(dkv_bytes, F32)
+        || !call.draft_v.fits(dkv_bytes, F32)
+        || !call.out.fits(q_bytes, F32)
         || !out_span.apart(&Span::of(&call.q, q_bytes))
         || !out_span.apart(&Span::of(&call.ctx_k, ctx_bytes))
         || !out_span.apart(&Span::of(&call.ctx_v, ctx_bytes))
@@ -565,8 +561,8 @@ pub(in crate::kernels::cuda) fn swiglu_launch(
         return Err(invalid_argument());
     }
     let bytes = call.n.checked_mul(F32).ok_or_else(invalid_argument)?;
-    if !fit4(&call.gate, bytes)
-        || !fit4(&call.up, bytes)
+    if !call.gate.fits(bytes, F32)
+        || !call.up.fits(bytes, F32)
         || !Span::of(&call.gate, bytes).apart(&Span::of(&call.up, bytes))
     {
         return Err(invalid_argument());
@@ -615,8 +611,8 @@ pub(in crate::kernels::cuda) fn slice_cols_launch(
         .checked_mul(call.chunk_cols)
         .and_then(|n| n.checked_mul(F32))
         .ok_or_else(invalid_argument)?;
-    if !fit4(&call.src, src_bytes)
-        || !fit4(&call.dst, dst_bytes)
+    if !call.src.fits(src_bytes, F32)
+        || !call.dst.fits(dst_bytes, F32)
         || !Span::of(&call.dst, dst_bytes).apart(&Span::of(&call.src, src_bytes))
     {
         return Err(invalid_argument());
@@ -649,8 +645,8 @@ pub(in crate::kernels::cuda) fn add_inplace_launch(
         return Err(invalid_argument());
     }
     let bytes = call.n.checked_mul(F32).ok_or_else(invalid_argument)?;
-    if !fit4(&call.dst, bytes)
-        || !fit4(&call.src, bytes)
+    if !call.dst.fits(bytes, F32)
+        || !call.src.fits(bytes, F32)
         || !Span::of(&call.dst, bytes).apart(&Span::of(&call.src, bytes))
     {
         return Err(invalid_argument());

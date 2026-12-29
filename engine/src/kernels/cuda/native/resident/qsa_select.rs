@@ -20,7 +20,7 @@ use std::mem::{offset_of, size_of};
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 use crate::kernels::cuda::native::resident::qsa_index::{
-    QSA_MAX_CAP_BLOCKS, QSA_MAX_M, QSA_MAX_RATIO, all_apart, optional,
+    QSA_MAX_CAP_BLOCKS, QSA_MAX_M, QSA_MAX_RATIO, optional, word_fits,
 };
 
 const WORD: usize = 4;
@@ -101,8 +101,6 @@ fn check_select(call: &QsaSelectRaw<'_>) -> bool {
         dims.m * dims.cap_blocks * WORD,
         dims.m * dims.budget_blocks * WORD,
     );
-    let word_fits =
-        |range: &Option<RawRange<'_>>| range.as_ref().is_none_or(|r| r.fits(WORD, WORD));
     let sized = call.scores.fits(scores, WORD)
         && call.blocks.fits(blocks, WORD)
         && word_fits(&call.pos)
@@ -111,7 +109,7 @@ fn check_select(call: &QsaSelectRaw<'_>) -> bool {
     written.extend(call.status.as_ref().map(|range| Span::of(range, WORD)));
     let mut read = vec![Span::of(&call.scores, scores)];
     read.extend(call.pos.as_ref().map(|range| Span::of(range, WORD)));
-    sized && all_apart(&written, &read)
+    sized && Span::written_apart(&written, &read)
 }
 
 fn qsa_select_impl(

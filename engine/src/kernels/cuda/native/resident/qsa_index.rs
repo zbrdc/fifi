@@ -267,7 +267,8 @@ pub(in crate::kernels::cuda) struct QsaScoreRaw<'a> {
     pub(in crate::kernels::cuda) status: Option<RawRange<'a>>,
 }
 
-fn word_fits(range: &Option<RawRange<'_>>) -> bool {
+/// Checks that an optional word range holds at least one 4-byte aligned word.
+pub(super) fn word_fits(range: &Option<RawRange<'_>>) -> bool {
     range.as_ref().is_none_or(|range| range.fits(FLOAT, FLOAT))
 }
 
@@ -276,12 +277,6 @@ pub(super) fn optional(range: &Option<RawRange<'_>>) -> *mut c_void {
     range
         .as_ref()
         .map_or(ptr::null_mut(), |range| range.address())
-}
-
-/// Every written span is apart from the other written spans and from every read span; read
-/// spans may share bytes.
-pub(super) fn all_apart(written: &[Span<'_>], read: &[Span<'_>]) -> bool {
-    Span::written_apart(written, read)
 }
 
 fn check_index(
@@ -319,7 +314,7 @@ fn check_index(
             .as_ref()
             .map(|range| Span::of(range, inv_freq_need)),
     );
-    if !(sized && call.rope.valid_for(call.dims.dim) && all_apart(&written, &read)) {
+    if !(sized && call.rope.valid_for(call.dims.dim) && Span::written_apart(&written, &read)) {
         return Err(invalid_argument());
     }
     Ok(need)
@@ -402,7 +397,7 @@ pub(in crate::kernels::cuda) fn qsa_score_launch_for(
         && call.scores.fits(scores, FLOAT)
         && word_fits(&call.pos)
         && word_fits(&call.status)
-        && all_apart(&written, &read);
+        && Span::written_apart(&written, &read);
     if !ok {
         return Err(invalid_argument());
     }

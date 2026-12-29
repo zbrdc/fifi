@@ -57,14 +57,11 @@ pub(in crate::kernels::cuda) struct RowAddRaw<'a> {
 
 fn check_row_add(call: &RowAddRaw<'_>) -> Result<(), DeviceFailure> {
     let bytes = call.n.checked_mul(4).ok_or_else(invalid_argument)?;
-    let sized = call.out.bytes >= bytes && call.x.bytes >= bytes && call.y.bytes >= bytes;
-    let aligned = call.out.offset.is_multiple_of(4)
-        && call.x.offset.is_multiple_of(4)
-        && call.y.offset.is_multiple_of(4);
+    let fitted = call.out.fits(bytes, 4) && call.x.fits(bytes, 4) && call.y.fits(bytes, 4);
     let out = Span::of(&call.out, bytes);
     let apart = out.apart(&Span::of(&call.x, bytes)) && out.apart(&Span::of(&call.y, bytes));
     let dims = (32..=4_194_304).contains(&call.n) && call.n.is_multiple_of(32);
-    if !(sized && aligned && apart && dims) {
+    if !(fitted && apart && dims) {
         return Err(invalid_argument());
     }
     Ok(())

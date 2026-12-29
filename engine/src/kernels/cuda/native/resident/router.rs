@@ -89,10 +89,6 @@ fn needs(ints: &RouterInts) -> Option<Need> {
     })
 }
 
-fn fits_if_given(range: Option<&RawRange<'_>>, need: usize, align: usize) -> bool {
-    range.is_none_or(|range| range.fits(need, align))
-}
-
 fn outputs_apart(io: &RouterRaw<'_>, need: &Need) -> bool {
     let mut outputs = vec![
         Span::of(&io.logits, need.logits),
@@ -115,11 +111,14 @@ fn check_router(io: &RouterRaw<'_>) -> Result<(), DeviceFailure> {
     let paired = io.w_shared.is_some() == io.shared_gate.is_some();
     let sized = io.x.fits(need.x, 16)
         && io.w.fits(need.w, 16)
-        && fits_if_given(io.w_shared.as_ref(), need.w_shared, 16)
+        && io
+            .w_shared
+            .as_ref()
+            .is_none_or(|r| r.fits(need.w_shared, 16))
         && io.logits.fits(need.logits, 4)
         && io.ids.fits(need.picks, 4)
         && io.weights.fits(need.picks, 4)
-        && fits_if_given(io.shared_gate.as_ref(), need.gate, 4)
+        && io.shared_gate.as_ref().is_none_or(|r| r.fits(need.gate, 4))
         && io.status.fits(4, 4);
     if !(paired && sized && outputs_apart(io, &need)) {
         return Err(invalid_argument());

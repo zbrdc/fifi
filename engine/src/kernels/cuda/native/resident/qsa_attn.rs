@@ -19,7 +19,7 @@ use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
-use crate::kernels::cuda::native::resident::qsa_index::{QSA_MAX_M, all_apart, optional};
+use crate::kernels::cuda::native::resident::qsa_index::{QSA_MAX_M, optional, word_fits};
 
 /// Limits of `qsa_attn.h`.
 pub(crate) const QSA_ATTN_HEAD: usize = 256;
@@ -186,7 +186,6 @@ fn check_attn(call: &QsaAttnRaw<'_>) -> Result<QsaAttnBytes, DeviceFailure> {
         })
         .ok_or_else(invalid_argument)?;
     let proj = call.dims.proj_bytes(call.ld).ok_or_else(invalid_argument)?;
-    let word_fits = |r: &Option<RawRange<'_>>| r.as_ref().is_none_or(|r| r.fits(FLOAT, FLOAT));
     let sized = call.q.fits(need.q, WIDE)
         && call.proj.fits(proj, FLOAT)
         && call.k_cache.fits(need.cache, WIDE)
@@ -209,7 +208,7 @@ fn check_attn(call: &QsaAttnRaw<'_>) -> Result<QsaAttnBytes, DeviceFailure> {
         Span::of(&call.chosen, need.chosen),
     ];
     read.extend(call.pos.as_ref().map(|range| Span::of(range, FLOAT)));
-    if !(call.scale.is_finite() && sized && all_apart(&written, &read)) {
+    if !(call.scale.is_finite() && sized && Span::written_apart(&written, &read)) {
         return Err(invalid_argument());
     }
     Ok(need)
