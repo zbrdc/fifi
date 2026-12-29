@@ -710,6 +710,306 @@ pub(crate) fn vit_encode_patches(
     Ok(out)
 }
 
+/// Bilinear coordinate mapping convention for dynamic 2D position-embedding resizing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PosInterpMode {
+    AlignCorners,
+    HalfPixel,
+}
+
+fn sample_bilinear_coord(
+    idx: usize,
+    dst: usize,
+    src: usize,
+    mode: PosInterpMode,
+) -> (usize, usize, f64) {
+    let pos = match mode {
+        PosInterpMode::AlignCorners => {
+            if src == 1 || dst == 1 {
+                return (0, 0, 0.0);
+            }
+            (idx as f64) * ((src - 1) as f64) / ((dst - 1) as f64)
+        }
+        PosInterpMode::HalfPixel => {
+            if src == 1 {
+                return (0, 0, 0.0);
+            }
+            (((idx as f64 + 0.5) * src as f64) / dst as f64 - 0.5).clamp(0.0, (src - 1) as f64)
+        }
+    };
+    let lo = (pos.floor() as usize).min(src - 1);
+    let hi = (lo + 1).min(src - 1);
+    (lo, hi, pos - lo as f64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_bilinear_row(
+    out: &mut Vec<f32>,
+    table: &[f32],
+    src_w: usize,
+    hidden: usize,
+    y0: usize,
+    y1: usize,
+    wy: f64,
+    x0: usize,
+    x1: usize,
+    wx: f64,
+) {
+    let r00 = (y0 * src_w + x0) * hidden;
+    let r01 = (y0 * src_w + x1) * hidden;
+    let r10 = (y1 * src_w + x0) * hidden;
+    let r11 = (y1 * src_w + x1) * hidden;
+    for c in 0..hidden {
+        let p00 = f64::from(table[r00 + c]);
+        let p01 = f64::from(table[r01 + c]);
+        let p10 = f64::from(table[r10 + c]);
+        let p11 = f64::from(table[r11 + c]);
+        let top = p00 + (p01 - p00) * wx;
+        let bot = p10 + (p11 - p10) * wx;
+        out.push((top + (bot - top) * wy) as f32);
+    }
+}
+
+/// Resizes a row-major `[src_h, src_w, hidden]` 2D position table into merge-grouped order
+/// and tiles that spatial frame `grid_t` times.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn interpolate_pos_embed_2d(
+    table: &[f32],
+    src_h: usize,
+    src_w: usize,
+    grid_t: usize,
+    grid_h: usize,
+    grid_w: usize,
+    spatial_merge_size: usize,
+    hidden: usize,
+    mode: PosInterpMode,
+) -> Result<Vec<f32>, EngError> {
+    if src_h == 0
+        || src_w == 0
+        || grid_t == 0
+        || grid_h == 0
+        || grid_w == 0
+        || spatial_merge_size == 0
+        || hidden == 0
+    {
+        return Err(EngError::BadRequest(
+            "vit pos_embed interpolation dimensions must all be positive".to_owned(),
+        ));
+    }
+    if !grid_h.is_multiple_of(spatial_merge_size) || !grid_w.is_multiple_of(spatial_merge_size) {
+        return Err(EngError::BadRequest(format!(
+            "vit pos_embed grid {grid_h}x{grid_w} is not divisible by merge size {spatial_merge_size}"
+        )));
+    }
+    let src_tokens = checked_elems(src_h, src_w, "vit pos_embed source")?;
+    let expected_src = checked_elems(src_tokens, hidden, "vit pos_embed table")?;
+    if table.len() != expected_src {
+        return Err(EngError::BadRequest(format!(
+            "vit pos_embed table length {} does not match {src_h}x{src_w}x{hidden}",
+            table.len()
+        )));
+    }
+    check_finite_slice(table, "vit pos_embed table")?;
+    let dst_spatial = checked_elems(grid_h, grid_w, "vit pos_embed target spatial")?;
+    let frame_len = checked_elems(dst_spatial, hidden, "vit pos_embed frame")?;
+    let total_len = checked_elems(grid_t, frame_len, "vit pos_embed output")?;
+    let y_coords: Vec<(usize, usize, f64)> = (0..grid_h)
+        .map(|y| sample_bilinear_coord(y, grid_h, src_h, mode))
+        .collect();
+    let x_coords: Vec<(usize, usize, f64)> = (0..grid_w)
+        .map(|x| sample_bilinear_coord(x, grid_w, src_w, mode))
+        .collect();
+    let merged_h = grid_h / spatial_merge_size;
+    let merged_w = grid_w / spatial_merge_size;
+    let mut frame = Vec::with_capacity(frame_len);
+    for mh in 0..merged_h {
+        for mw in 0..merged_w {
+            for sy in 0..spatial_merge_size {
+                let (y0, y1, wy) = y_coords[mh * spatial_merge_size + sy];
+                for sx in 0..spatial_merge_size {
+                    let (x0, x1, wx) = x_coords[mw * spatial_merge_size + sx];
+                    push_bilinear_row(&mut frame, table, src_w, hidden, y0, y1, wy, x0, x1, wx);
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(total_len);
+    for _ in 0..grid_t {
+        out.extend_from_slice(&frame);
+    }
+    Ok(out)
+}
+
+/// Token permutation, inverse map, and contiguous window lengths for 2D windowed attention.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowPartition {
+    pub(crate) order: Vec<usize>,
+    pub(crate) inverse: Vec<usize>,
+    pub(crate) segment_lens: Vec<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_window_tile(
+    order: &mut Vec<usize>,
+    t: usize,
+    merged_h: usize,
+    merged_w: usize,
+    merge_area: usize,
+    wh0: usize,
+    wh_end: usize,
+    ww0: usize,
+    ww_end: usize,
+) -> usize {
+    for mh in wh0..wh_end {
+        for mw in ww0..ww_end {
+            let base = ((t * merged_h + mh) * merged_w + mw) * merge_area;
+            for sub in 0..merge_area {
+                order.push(base + sub);
+            }
+        }
+    }
+    (wh_end - wh0) * (ww_end - ww0) * merge_area
+}
+
+/// Builds a 2D spatial window partition over merge-grouped `[grid_t, grid_h, grid_w]` tokens.
+///
+/// Partial edge windows remain contiguous segments without padding.
+pub(crate) fn build_window_partition(
+    grid_t: usize,
+    grid_h: usize,
+    grid_w: usize,
+    spatial_merge_size: usize,
+    window_merged_h: usize,
+    window_merged_w: usize,
+) -> Result<WindowPartition, EngError> {
+    if grid_t == 0
+        || grid_h == 0
+        || grid_w == 0
+        || spatial_merge_size == 0
+        || window_merged_h == 0
+        || window_merged_w == 0
+    {
+        return Err(EngError::BadRequest(
+            "vit window partition dimensions must all be positive".to_owned(),
+        ));
+    }
+    if !grid_h.is_multiple_of(spatial_merge_size) || !grid_w.is_multiple_of(spatial_merge_size) {
+        return Err(EngError::BadRequest(format!(
+            "vit window partition grid {grid_h}x{grid_w} is not divisible by merge size {spatial_merge_size}"
+        )));
+    }
+    let merged_h = grid_h / spatial_merge_size;
+    let merged_w = grid_w / spatial_merge_size;
+    let merge_area = checked_elems(
+        spatial_merge_size,
+        spatial_merge_size,
+        "vit window merge area",
+    )?;
+    let spatial = checked_elems(grid_h, grid_w, "vit window spatial")?;
+    let tokens = checked_elems(grid_t, spatial, "vit window tokens")?;
+    let mut order = Vec::with_capacity(tokens);
+    let mut segment_lens = Vec::new();
+    for t in 0..grid_t {
+        let mut wh0 = 0usize;
+        while wh0 < merged_h {
+            let wh_end = (wh0 + window_merged_h).min(merged_h);
+            let mut ww0 = 0usize;
+            while ww0 < merged_w {
+                let ww_end = (ww0 + window_merged_w).min(merged_w);
+                segment_lens.push(push_window_tile(
+                    &mut order, t, merged_h, merged_w, merge_area, wh0, wh_end, ww0, ww_end,
+                ));
+                ww0 = ww_end;
+            }
+            wh0 = wh_end;
+        }
+    }
+    let mut inverse = vec![0usize; tokens];
+    for (win_pos, &orig) in order.iter().enumerate() {
+        inverse[orig] = win_pos;
+    }
+    Ok(WindowPartition {
+        order,
+        inverse,
+        segment_lens,
+    })
+}
+
+fn validate_permutation(order: &[usize], label: &str) -> Result<(), EngError> {
+    if order.is_empty() {
+        return Err(EngError::BadRequest(format!(
+            "{label}: permutation must not be empty"
+        )));
+    }
+    let mut seen = vec![false; order.len()];
+    for (pos, &idx) in order.iter().enumerate() {
+        let Some(slot) = seen.get_mut(idx) else {
+            return Err(EngError::BadRequest(format!(
+                "{label}: permutation index {idx} at position {pos} exceeds length {}",
+                order.len()
+            )));
+        };
+        if *slot {
+            return Err(EngError::BadRequest(format!(
+                "{label}: duplicate permutation index {idx} at position {pos}"
+            )));
+        }
+        *slot = true;
+    }
+    Ok(())
+}
+
+/// Reorders contiguous `[order.len(), row_width]` rows so output row `dst` equals input row `order[dst]`.
+pub(crate) fn permute_rows(
+    rows: &[f32],
+    row_width: usize,
+    order: &[usize],
+) -> Result<Vec<f32>, EngError> {
+    if row_width == 0 {
+        return Err(EngError::BadRequest(
+            "permute rows: row_width must be positive".to_owned(),
+        ));
+    }
+    validate_permutation(order, "permute rows")?;
+    let expected = checked_elems(order.len(), row_width, "permute rows")?;
+    if rows.len() != expected {
+        return Err(EngError::BadRequest(format!(
+            "permute rows: length {} does not match {}x{row_width}",
+            rows.len(),
+            order.len()
+        )));
+    }
+    let mut out = vec![0.0_f32; expected];
+    for (dst, &src) in order.iter().enumerate() {
+        out[dst * row_width..(dst + 1) * row_width]
+            .copy_from_slice(&rows[src * row_width..(src + 1) * row_width]);
+    }
+    Ok(out)
+}
+
+/// Reorders a [`Rotary2DTable`] according to a token permutation matching [`permute_rows`].
+pub(crate) fn permute_rotary_2d(
+    table: &Rotary2DTable,
+    order: &[usize],
+) -> Result<Rotary2DTable, EngError> {
+    if order.len() != table.tokens {
+        return Err(EngError::BadRequest(format!(
+            "permute rotary 2D: permutation length {} does not match table tokens {}",
+            order.len(),
+            table.tokens
+        )));
+    }
+    let pair_count = table.head_dim / 2;
+    let cos = permute_rows(&table.cos, pair_count, order)?;
+    let sin = permute_rows(&table.sin, pair_count, order)?;
+    Ok(Rotary2DTable {
+        tokens: table.tokens,
+        head_dim: table.head_dim,
+        cos,
+        sin,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1124,5 +1424,159 @@ mod tests {
         };
         let out = lin.forward_rows(&input, 1, "cancel test").expect("forward");
         assert_eq!(out, vec![1.0_f32]);
+    }
+
+    #[test]
+    fn interpolate_pos_embed_2d_preserves_identity_interpolates_both_modes_and_tiles_time() {
+        // Row-major 2x2 table with hidden=2: (row, col) -> [col, row].
+        let table = vec![0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        for mode in [PosInterpMode::AlignCorners, PosInterpMode::HalfPixel] {
+            let ident = interpolate_pos_embed_2d(&table, 2, 2, 1, 2, 2, 2, 2, mode)
+                .expect("identity interpolation");
+            assert_eq!(ident, table);
+        }
+
+        // Upsample 2x2 -> 4x4 with spatial_merge_size=2 and grid_t=2.
+        let align =
+            interpolate_pos_embed_2d(&table, 2, 2, 2, 4, 4, 2, 2, PosInterpMode::AlignCorners)
+                .expect("align_corners");
+        let half = interpolate_pos_embed_2d(&table, 2, 2, 2, 4, 4, 2, 2, PosInterpMode::HalfPixel)
+            .expect("half_pixel");
+        let frame_len = 16 * 2;
+        assert_eq!(align.len(), frame_len * 2);
+        assert_eq!(&align[..frame_len], &align[frame_len..]);
+        assert_eq!(&half[..frame_len], &half[frame_len..]);
+
+        // Merged tile (0,0) holds (0,0), (0,1), (1,0), (1,1).
+        let expect_pair = |got: &[f32], want: [f32; 2], label: &str| {
+            assert!((got[0] - want[0]).abs() < 1e-6, "{label}[0]: {}", got[0]);
+            assert!((got[1] - want[1]).abs() < 1e-6, "{label}[1]: {}", got[1]);
+        };
+        expect_pair(&align[0..2], [0.0, 0.0], "align (0,0)");
+        expect_pair(&align[2..4], [1.0 / 3.0, 0.0], "align (0,1)");
+        expect_pair(&align[4..6], [0.0, 1.0 / 3.0], "align (1,0)");
+        expect_pair(&align[6..8], [1.0 / 3.0, 1.0 / 3.0], "align (1,1)");
+        // Merged tile (1,1) last sub-patch is (3,3).
+        expect_pair(&align[frame_len - 2..frame_len], [1.0, 1.0], "align (3,3)");
+
+        expect_pair(&half[0..2], [0.0, 0.0], "half (0,0)");
+        expect_pair(&half[2..4], [0.25, 0.0], "half (0,1)");
+        expect_pair(&half[4..6], [0.0, 0.25], "half (1,0)");
+        expect_pair(&half[6..8], [0.25, 0.25], "half (1,1)");
+        // Merged tile (0,1) holds (0,2), (0,3), (1,2), (1,3).
+        expect_pair(&half[8..10], [0.75, 0.0], "half (0,2)");
+        expect_pair(&half[10..12], [1.0, 0.0], "half (0,3)");
+        expect_pair(&half[frame_len - 2..frame_len], [1.0, 1.0], "half (3,3)");
+
+        assert!(
+            interpolate_pos_embed_2d(&table, 0, 2, 1, 2, 2, 2, 2, PosInterpMode::AlignCorners)
+                .is_err()
+        );
+        assert!(
+            interpolate_pos_embed_2d(&table, 2, 2, 1, 3, 2, 2, 2, PosInterpMode::AlignCorners)
+                .is_err()
+        );
+        assert!(
+            interpolate_pos_embed_2d(
+                &table[..6],
+                2,
+                2,
+                1,
+                2,
+                2,
+                2,
+                2,
+                PosInterpMode::AlignCorners
+            )
+            .is_err()
+        );
+        let mut nan_table = table;
+        nan_table[0] = f32::NAN;
+        assert!(
+            interpolate_pos_embed_2d(&nan_table, 2, 2, 1, 2, 2, 2, 2, PosInterpMode::HalfPixel)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn window_partition_groups_edge_tiles_roundtrips_rows_and_isolates_windowed_block() {
+        let part = build_window_partition(1, 6, 6, 2, 2, 2).expect("3x3 merged tiles");
+        assert_eq!(part.segment_lens, vec![16, 8, 8, 4]);
+        assert_eq!(part.segment_lens.iter().sum::<usize>(), 36);
+        assert_eq!(part.order.len(), 36);
+        let rows: Vec<f32> = (0..72).map(|i| i as f32).collect();
+        let win_rows = permute_rows(&rows, 2, &part.order).expect("to window order");
+        let restored = permute_rows(&win_rows, 2, &part.inverse).expect("back to merge order");
+        assert_eq!(restored, rows);
+
+        let rope = build_rotary_2d_merge_order(1, 6, 6, 2, 4, 10000.0).expect("rope 6x6");
+        let win_rope = permute_rotary_2d(&rope, &part.order).expect("rope to window");
+        let rope_back = permute_rotary_2d(&win_rope, &part.inverse).expect("rope back");
+        assert_eq!(rope_back.cos, rope.cos);
+        assert_eq!(rope_back.sin, rope.sin);
+
+        assert!(build_window_partition(1, 6, 6, 2, 0, 2).is_err());
+        assert!(permute_rows(&rows[..4], 2, &[0, 0]).is_err());
+        assert!(permute_rows(&rows[..4], 2, &[0, 2]).is_err());
+        assert!(permute_rotary_2d(&rope, &[0, 1]).is_err());
+
+        // Hybrid isolation check: merged 1x2 grid partitioned into two 4-token windows.
+        let iso_part = build_window_partition(1, 2, 4, 2, 1, 1).expect("two windows");
+        assert_eq!(iso_part.segment_lens, vec![4, 4]);
+        let iso_rope = build_rotary_2d_merge_order(1, 2, 4, 2, 4, 10000.0).expect("iso rope");
+        let iso_win_rope = permute_rotary_2d(&iso_rope, &iso_part.order).expect("iso win rope");
+        let eye = identity_linear(4);
+        let lin = LinearRef {
+            weight: &eye,
+            bias: None,
+            in_dim: 4,
+            out_dim: 4,
+        };
+        let ones = [1.0_f32; 4];
+        let zeros = [0.0_f32; 4];
+        let norm = NormWeights {
+            kind: NormKind::Layer,
+            weight: &ones,
+            bias: Some(&zeros),
+            eps: 1e-6,
+        };
+        let win_block = VitBlockWeights {
+            norm1: norm,
+            attn: VitAttentionWeights {
+                heads: 1,
+                q: lin,
+                k: lin,
+                v: lin,
+                out: lin,
+            },
+            norm2: norm,
+            mlp: MlpWeights::Gelu { fc1: lin, fc2: lin },
+            span: AttentionSpan::Windowed {
+                segment_lens: &iso_part.segment_lens,
+            },
+        };
+        let full_block = VitBlockWeights {
+            span: AttentionSpan::Full,
+            ..win_block
+        };
+        let x: Vec<f32> = (0..32).map(|i| (i as f32) * 0.1 - 1.5).collect();
+        let mut x_pert = x.clone();
+        x_pert[5 * 4] += 3.0;
+
+        let run_win = |input: &[f32]| -> Vec<f32> {
+            let reordered = permute_rows(input, 4, &iso_part.order).expect("reorder");
+            let out = vit_block_forward(&reordered, 8, 4, &win_block, Some(&iso_win_rope))
+                .expect("windowed block");
+            permute_rows(&out, 4, &iso_part.inverse).expect("unreorder")
+        };
+        let w_base = run_win(&x);
+        let w_pert = run_win(&x_pert);
+        assert_eq!(&w_base[..16], &w_pert[..16]);
+        assert_ne!(&w_base[16..], &w_pert[16..]);
+
+        let f_base = vit_block_forward(&x, 8, 4, &full_block, Some(&iso_rope)).expect("full base");
+        let f_pert =
+            vit_block_forward(&x_pert, 8, 4, &full_block, Some(&iso_rope)).expect("full pert");
+        assert_ne!(&f_base[..16], &f_pert[..16]);
     }
 }
