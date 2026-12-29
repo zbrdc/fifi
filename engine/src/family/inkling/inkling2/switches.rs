@@ -120,23 +120,16 @@ pub(crate) fn numerical_switch_snapshot(
         ),
         format!("q8_activations={}", Switch::Q8Activations.on()),
         format!("vocab_softcap={}", Switch::VocabSoftcap.on()),
-        crate::kernels::cuda::numeric_switches(),
-        format!(
-            "fp_tc={}",
-            crate::kernels::cuda::resident::dense_gemv::fp_tc_enabled()
-        ),
     ];
     if let Some(ctx) = ctx {
+        crate::family::execution_identity::push_cuda_gemm_switches(&mut out, ctx);
+    } else {
+        out.push(crate::kernels::cuda::numeric_switches());
         out.push(format!(
-            "fp_wmma={}",
-            crate::kernels::cuda::resident::dense_gemv::fp_wmma_enabled(ctx)
-        ));
-        out.push(format!(
-            "sub256={}",
-            crate::kernels::cuda::prefill::gemm_q::sub256_prefill_enabled(ctx)
+            "fp_tc={}",
+            crate::kernels::cuda::resident::dense_gemv::fp_tc_enabled()
         ));
     }
-    out.sort();
     out
 }
 

@@ -1086,7 +1086,11 @@ where
 {
     driver: TokenDriver<D, F>,
     shape: SnapshotShape,
-    load_identity: Option<(String, crate::family::step::layout::QsaIndexFormat, [u8; 32])>,
+    load_identity: Option<(
+        String,
+        crate::family::step::layout::QsaIndexFormat,
+        [u8; 32],
+    )>,
     slot_tags: std::cell::RefCell<Vec<StateSlot>>,
     /// True after `decode_to_logits` queues `HeadRequest::Resident` until drained.
     pending_health: std::cell::Cell<bool>,
