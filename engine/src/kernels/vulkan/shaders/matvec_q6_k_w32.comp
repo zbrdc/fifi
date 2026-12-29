@@ -43,9 +43,8 @@ uint rd_u32_even(uint byte_off) {
 }
 
 void main() {
-    uint tid = gl_LocalInvocationID.x;
-    uint warp = tid >> 5u;
-    uint lane = tid & 31u;
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
     uint row = gl_WorkGroupID.x * 4u + warp;
     if (row >= pc.rows) {
         return;

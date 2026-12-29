@@ -118,6 +118,7 @@ impl ComputePipeline {
             .stage(vk::ShaderStageFlags::COMPUTE);
         if context.capabilities().subgroup_size_32_control
             && let Some(ref mut req) = req_sub
+            && req.required_subgroup_size == 32
         {
             stage = stage
                 .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)

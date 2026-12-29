@@ -59,9 +59,8 @@ float dot_q4_word(uint q4, float d1, float min1, float d2, float min2, vec4 xlo,
 }
 
 void main() {
-    uint tid = gl_LocalInvocationID.x;
-    uint warp = tid >> 5u;
-    uint lane = tid & 31u;
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
     uint row = gl_WorkGroupID.x * 4u + warp;
     if (row >= pc.rows) {
         return;

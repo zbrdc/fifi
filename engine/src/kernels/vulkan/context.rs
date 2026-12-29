@@ -639,7 +639,8 @@ fn read_capabilities(
             .required_subgroup_size_stages
             .contains(vk::ShaderStageFlags::COMPUTE)
         && size_control.min_subgroup_size <= 32
-        && size_control.max_subgroup_size >= 32;
+        && size_control.max_subgroup_size >= 32
+        && size_control.max_compute_workgroup_subgroups >= 4;
     VulkanCapabilities {
         device_name: name,
         device_type: device.device_type,
