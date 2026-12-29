@@ -138,6 +138,13 @@ pub fn parse_bool_with_default(
     parsed.ok_or_else(|| format!("invalid {name}={v:?}"))
 }
 
+/// Reads an optional boolean environment variable via [`read_env_opt`] and
+/// [`parse_bool_with_default`] (`accept_yes_no = false`).
+pub fn parse_bool_env(name: &str, default: bool) -> Result<bool, String> {
+    let raw = read_env_opt(name, std::env::var(name))?;
+    parse_bool_with_default(name, raw.as_deref(), default, false)
+}
+
 /// Parses a tri-state boolean environment string (`None` for unset or blank, `Some(bool)` on an
 /// explicit override, or an error on unrecognized spellings).
 pub fn parse_tri_state_bool(

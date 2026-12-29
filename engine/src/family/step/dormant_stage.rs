@@ -192,9 +192,15 @@ impl HoneycombStorageConfig {
 }
 
 /// Whether shared dormant KV block residency and recall is armed. Default off; read once.
+///
+/// Parses via [`crate::env_switch::parse_bool_env`] to match `DormantExecConfig::from_env()` on
+/// `"1"`, `"true"`, `"on"`, `"0"`, `"false"`, `"off"` (trimmed, ASCII case-folded), and unset.
+/// Fails safe to `false` on invalid or non-UTF-8 values.
 pub(crate) fn dormant_recall_armed() -> bool {
     static ARMED: OnceLock<bool> = OnceLock::new();
-    *ARMED.get_or_init(|| std::env::var("FIFI_KV_DORMANT_RECALL").as_deref() == Ok("1"))
+    *ARMED.get_or_init(|| {
+        crate::env_switch::parse_bool_env("FIFI_KV_DORMANT_RECALL", false).unwrap_or(false)
+    })
 }
 
 /// Role of one contiguous device KV plane `[n_kv_head][capacity][cell_bytes]`.
@@ -6002,6 +6008,57 @@ mod tests {
             super::super::peer_tier::PeerTierConfig::from_env().unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn dormant_recall_armed_parses_env_switch_tokens_and_fails_safe() {
+        const NAME: &str = "FIFI_KV_DORMANT_RECALL";
+        const CHILD_FLAG: &str = "DORMANT_RECALL_ARMED_CHILD";
+        const CHILD: &str = "family::step::dormant_stage::tests::dormant_recall_armed_parses_env_switch_tokens_and_fails_safe";
+        if std::env::var_os(CHILD_FLAG).is_none() {
+            let run_child = |val: Option<&std::ffi::OsStr>, expected: bool| {
+                let mut command =
+                    std::process::Command::new(std::env::current_exe().expect("test binary"));
+                command
+                    .args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
+                    .env(CHILD_FLAG, "1")
+                    .env_remove(NAME);
+                if let Some(v) = val {
+                    command.env(NAME, v);
+                }
+                let output = command.output().expect("spawn dormant_recall_armed child");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success()
+                        && stdout.contains(&format!("dormant_recall_armed={expected}")),
+                    "value={val:?} status={} stdout:\n{stdout}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            for &(value, expected) in &[
+                ("1", true),
+                ("true", true),
+                ("on", true),
+                (" TRUE ", true),
+                ("0", false),
+                ("false", false),
+                ("off", false),
+                ("", false),
+                ("yes", false),
+                ("maybe", false),
+            ] {
+                run_child(Some(std::ffi::OsStr::new(value)), expected);
+            }
+            run_child(None, false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                run_child(Some(std::ffi::OsStr::from_bytes(b"\xff")), false);
+            }
+            return;
+        }
+        println!("dormant_recall_armed={}", dormant_recall_armed());
     }
 
     #[test]
