@@ -1092,8 +1092,10 @@ impl GgufWeights {
         let mut raw = vec![0u8; need];
         self.read_header_range(arr.byte_range.start, &mut raw)?;
         Ok(Some(
-            raw.chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
                 .collect(),
         ))
     }
@@ -1119,8 +1121,10 @@ impl GgufWeights {
         let mut raw = vec![0u8; need];
         self.read_header_range(arr.byte_range.start, &mut raw)?;
         Ok(Some(
-            raw.chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
                 .collect(),
         ))
     }
@@ -1146,11 +1150,14 @@ impl GgufWeights {
         let mut out = Vec::with_capacity(arr.len as usize);
         let mut at = 0usize;
         for _ in 0..arr.len {
-            let Some(len_bytes) = raw.get(at..at + 8) else {
+            let len_end = at
+                .checked_add(8)
+                .ok_or_else(|| checkpoint(format!("metadata key {key} is truncated")))?;
+            let Some(len_bytes) = raw.get(at..len_end) else {
                 return Err(checkpoint(format!("metadata key {key} is truncated")));
             };
             let slen = u64::from_le_bytes(len_bytes.try_into().expect("8 bytes"));
-            at += 8;
+            at = len_end;
             let slen = usize::try_from(slen)
                 .map_err(|_| checkpoint(format!("metadata key {key} string length overflows")))?;
             let end = at

@@ -1699,8 +1699,8 @@ fn effort_steering_parses_validates_and_shifts_cpu_reference() {
         .unwrap();
     let off = (header_only.header().data_start() + t_info.data_offset()) as usize;
     let len = t_info.byte_len() as usize;
-    for chunk in raw[off..off + len].chunks_exact_mut(4) {
-        chunk.copy_from_slice(&1.5f32.to_le_bytes());
+    for chunk in raw[off..off + len].as_chunks_mut::<4>().0 {
+        *chunk = 1.5f32.to_le_bytes();
     }
     std::fs::write(&p_pos, &raw).unwrap();
     let m_pos = open_with_spec(&p_pos, None, spec).expect("reopen pos");
