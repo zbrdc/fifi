@@ -3,8 +3,9 @@
 //! and nothing persists between passes. A pass takes the token embedding rows from the host and
 //! returns the hidden row of every token, the input of the host readout.
 //!
-//! `DecisionDevice::open` stages every weight once, with the bytes of the file as stored. The
-//! dense matvec reads `F32`, `F16` and `BF16` itself, so no quantization sits in between.
+//! `DecisionDevice::open` stages every weight once, reading `F32`, `F16` and `BF16` directly.
+//! On `sm_7x` with `FIFI_CUDA_GEMM_FP_WMMA=1` at load time, `open` converts `BF16` weights to
+//! saturated `F16` in place so all projections (including `m < 16` fallbacks) read `F16`.
 //! A recurrent block runs the conv kernel and the sequential scan over zeroed states. An
 //! attention block runs the chunked-prefill preparation, the full-row attention over every
 //! key and its output gate. Each norm is the fused residual-add and RMSNorm kernel, so a
@@ -35,11 +36,14 @@ use crate::{
         resident::{
             add_norm_pack::AddNormCall,
             attn_prep::{RopeParams, SlotMode},
-            dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape},
+            dense_gemv::{
+                DenseDtype, DenseGemvCall, DenseGemvShape, fp_wmma_enabled,
+                upload_gguf_dense_matrix,
+            },
             gdn_conv::{ConvCall, ConvShape, conv_bytes},
         },
     },
-    weights::{GgufType, GgufWeights},
+    weights::GgufWeights,
 };
 
 use std::sync::{
@@ -385,7 +389,7 @@ fn f32_buffer(ctx: &CudaContext, values: &[f32]) -> Result<DeviceBuffer, EngErro
     ctx.upload(&bytes)
 }
 
-/// A weight matrix on the device with the bytes of the file as stored.
+/// A weight matrix staged on the device (`BF16` converts to saturated `F16` under `stage_bf16_as_f16`).
 struct Matrix {
     buffer: DeviceBuffer,
     dtype: DenseDtype,
@@ -394,35 +398,25 @@ struct Matrix {
 }
 
 impl Matrix {
-    /// Reads tensor `matrix` and uploads it. The dense matvec reads `F32`, `F16` and `BF16` as
-    /// stored. Every other type is a refusal.
+    /// Reads tensor `matrix` and uploads it as `F32`, `F16`, or `BF16`.
+    /// Converts `BF16` weights to saturated `F16` in place under `stage_bf16_as_f16`.
     fn upload(
         gguf: &GgufWeights,
         ctx: &CudaContext,
         matrix: &GgufMatrix,
+        stage_bf16_as_f16: bool,
     ) -> Result<Self, EngError> {
-        let name = matrix.name();
         let (rows, cols) = matrix.shape();
-        let tensor = gguf
-            .header()
-            .tensor(name)
-            .ok_or_else(|| unsupported(&format!("tensor {name} is missing")))?;
-        let dtype = match tensor.ggml_type() {
-            GgufType::F32 => DenseDtype::F32,
-            GgufType::F16 => DenseDtype::F16,
-            GgufType::Bf16 => DenseDtype::Bf16,
-            other => {
-                return Err(unsupported(&format!(
-                    "tensor {name} has type {other:?}; the trunk reads F32, F16 and BF16"
-                )));
-            }
-        };
-        let bytes = usize::try_from(tensor.byte_len())
-            .map_err(|_| unsupported(&format!("tensor {name} does not fit the address space")))?;
-        let mut host = vec![0u8; bytes];
-        gguf.read_range_parallel(name, 0, &mut host, READ_THREADS)?;
+        let (buffer, dtype) = upload_gguf_dense_matrix(
+            gguf,
+            ctx,
+            matrix.name(),
+            READ_THREADS,
+            stage_bf16_as_f16,
+            unsupported,
+        )?;
         Ok(Self {
-            buffer: ctx.upload(&host)?,
+            buffer,
             dtype,
             rows,
             cols,
@@ -493,8 +487,13 @@ struct Block {
 
 impl Block {
     /// Reads and uploads every weight of `layer`.
-    fn stage(gguf: &GgufWeights, ctx: &CudaContext, layer: &Layer) -> Result<Self, EngError> {
-        let matrix = |matrix: &GgufMatrix| Matrix::upload(gguf, ctx, matrix);
+    fn stage(
+        gguf: &GgufWeights,
+        ctx: &CudaContext,
+        layer: &Layer,
+        stage_bf16_as_f16: bool,
+    ) -> Result<Self, EngError> {
+        let matrix = |matrix: &GgufMatrix| Matrix::upload(gguf, ctx, matrix, stage_bf16_as_f16);
         let mixer = match &layer.mixer {
             Mixer::Delta {
                 qkvz,
@@ -674,16 +673,17 @@ impl DecisionDevice {
             )
             .map_err(|err| EngError::MemoryPlan(format!("sensenova-decision: {err}")))?;
         let stream = ctx.stream()?;
+        let stage_bf16_as_f16 = fp_wmma_enabled(&ctx);
         let started = std::time::Instant::now();
         let blocks = weights
             .layers
             .iter()
-            .map(|layer| Block::stage(&weights.gguf, &ctx, layer))
+            .map(|layer| Block::stage(&weights.gguf, &ctx, layer, stage_bf16_as_f16))
             .collect::<Result<Vec<_>, EngError>>()?;
         let output_norm = f32_buffer(&ctx, &weights.output_norm)?;
         let weights_alloc = reservation.commit();
         eprintln!(
-            "sensenova-decision: {} blocks ({staged_bytes} B) staged on the device in {:.1} s",
+            "sensenova-decision: {} blocks ({staged_bytes} B, bf16_as_f16={stage_bf16_as_f16}) staged on the device in {:.1} s",
             blocks.len(),
             started.elapsed().as_secs_f32()
         );

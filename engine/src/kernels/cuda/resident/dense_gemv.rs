@@ -512,6 +512,67 @@ pub(crate) fn fp_wmma_enabled(ctx: &CudaContext) -> bool {
     fp_wmma_enabled_for(attrs.compute_capability, env.as_deref())
 }
 
+/// Converts little-endian BF16 values to saturated FP16 values in place.
+pub(crate) fn convert_bf16_to_f16_saturated_in_place(bytes: &mut [u8]) {
+    debug_assert_eq!(bytes.len() % 2, 0, "BF16 buffer byte length must be even");
+    for pair in bytes.as_chunks_mut::<2>().0 {
+        let raw = u16::from_le_bytes([pair[0], pair[1]]);
+        let value = half::bf16::from_bits(raw).to_f32();
+        let clamped = if value.is_nan() {
+            value
+        } else {
+            value.clamp(-65_504.0, 65_504.0)
+        };
+        pair.copy_from_slice(&half::f16::from_f32(clamped).to_bits().to_le_bytes());
+    }
+}
+
+/// Returns the staged dense dtype, mapping BF16 to saturated F16 under `stage_bf16_as_f16`.
+pub(crate) fn prepare_staged_dense_bytes(
+    raw: DenseDtype,
+    stage_bf16_as_f16: bool,
+    bytes: &mut [u8],
+) -> DenseDtype {
+    if raw == DenseDtype::Bf16 && stage_bf16_as_f16 {
+        convert_bf16_to_f16_saturated_in_place(bytes);
+        DenseDtype::F16
+    } else {
+        raw
+    }
+}
+
+/// Reads a GGUF `F32`, `F16`, or `BF16` tensor, converts `BF16` to saturated `F16` under
+/// `stage_bf16_as_f16`, and uploads the bytes to `ctx`.
+pub(crate) fn upload_gguf_dense_matrix(
+    gguf: &crate::weights::GgufWeights,
+    ctx: &CudaContext,
+    name: &str,
+    read_threads: usize,
+    stage_bf16_as_f16: bool,
+    on_unsupported: impl Fn(&str) -> EngError,
+) -> Result<(crate::kernels::cuda::DeviceBuffer, DenseDtype), EngError> {
+    let tensor = gguf
+        .header()
+        .tensor(name)
+        .ok_or_else(|| on_unsupported(&format!("tensor {name} is missing")))?;
+    let raw_dtype = match tensor.ggml_type() {
+        GgufType::F32 => DenseDtype::F32,
+        GgufType::F16 => DenseDtype::F16,
+        GgufType::Bf16 => DenseDtype::Bf16,
+        other => {
+            return Err(on_unsupported(&format!(
+                "tensor {name} has type {other:?}; the trunk reads F32, F16 and BF16"
+            )));
+        }
+    };
+    let bytes = usize::try_from(tensor.byte_len())
+        .map_err(|_| on_unsupported(&format!("tensor {name} does not fit the address space")))?;
+    let mut host = vec![0u8; bytes];
+    gguf.read_range_parallel(name, 0, &mut host, read_threads)?;
+    let dtype = prepare_staged_dense_bytes(raw_dtype, stage_bf16_as_f16, &mut host);
+    Ok((ctx.upload(&host)?, dtype))
+}
+
 mod moe;
 pub(crate) use crate::kernels::cuda::native::resident::dense_gemv::moe::{
     GgufGate, GgufMoeSchedule,
@@ -841,5 +902,84 @@ mod group_tests {
                 "expected FIFI_CUDA_GEMM_FP_WMMA to stay off outside sm_7x on {cc:?}"
             );
         }
+    }
+
+    #[test]
+    fn prepare_staged_dense_bytes_maps_bf16_to_f16_only_when_enabled() {
+        let mut buf = half::bf16::from_f32(1.0).to_bits().to_le_bytes().to_vec();
+        assert_eq!(
+            prepare_staged_dense_bytes(DenseDtype::F32, false, &mut buf),
+            DenseDtype::F32
+        );
+        assert_eq!(
+            prepare_staged_dense_bytes(DenseDtype::F32, true, &mut buf),
+            DenseDtype::F32
+        );
+        assert_eq!(
+            prepare_staged_dense_bytes(DenseDtype::F16, false, &mut buf),
+            DenseDtype::F16
+        );
+        assert_eq!(
+            prepare_staged_dense_bytes(DenseDtype::F16, true, &mut buf),
+            DenseDtype::F16
+        );
+        assert_eq!(
+            prepare_staged_dense_bytes(DenseDtype::Bf16, false, &mut buf),
+            DenseDtype::Bf16
+        );
+        assert_eq!(
+            prepare_staged_dense_bytes(DenseDtype::Bf16, true, &mut buf),
+            DenseDtype::F16
+        );
+        assert_eq!(buf, half::f16::from_f32(1.0).to_bits().to_le_bytes());
+    }
+
+    #[test]
+    fn convert_bf16_to_f16_saturated_clamps_overflow_and_preserves_nan() {
+        let bf16_inputs = [
+            half::bf16::from_f32(0.0).to_bits(),
+            half::bf16::from_f32(-0.0).to_bits(),
+            half::bf16::from_f32(1.0).to_bits(),
+            half::bf16::from_f32(-1.5).to_bits(),
+            half::bf16::from_f32(6.103_515_6e-5).to_bits(), // 2^-14 smallest normal FP16
+            half::bf16::from_f32(1.0e-6).to_bits(),         // FP16 subnormal
+            half::bf16::from_f32(2.980_232_2e-8).to_bits(), // 2^-25 tie-to-even -> +0.0
+            0x0001u16,                                      // smallest positive BF16 subnormal
+            0x8001u16,                                      // smallest negative BF16 subnormal
+            half::bf16::from_f32(65_280.0).to_bits(),       // largest BF16 <= 65504.0
+            half::bf16::from_f32(65_536.0).to_bits(),       // smallest BF16 > 65504.0
+            half::bf16::from_f32(-70_000.0).to_bits(),
+            half::bf16::from_f32(f32::INFINITY).to_bits(),
+            half::bf16::from_f32(f32::NEG_INFINITY).to_bits(),
+            half::bf16::from_f32(f32::NAN).to_bits(),
+            0xffc0u16, // negative quiet NaN
+        ];
+        let mut bytes: Vec<u8> = bf16_inputs.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let orig_len = bytes.len();
+        convert_bf16_to_f16_saturated_in_place(&mut bytes);
+        assert_eq!(bytes.len(), orig_len);
+        let out: Vec<half::f16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| half::f16::from_bits(u16::from_le_bytes([p[0], p[1]])))
+            .collect();
+        let expected_sub = half::f16::from_f32(half::bf16::from_bits(bf16_inputs[5]).to_f32());
+        assert_eq!(out[0].to_bits(), half::f16::from_f32(0.0).to_bits());
+        assert_eq!(out[1].to_bits(), half::f16::from_f32(-0.0).to_bits());
+        assert_eq!(out[2].to_f32(), 1.0);
+        assert_eq!(out[3].to_f32(), -1.5);
+        assert_eq!(out[4].to_f32(), 6.103_515_6e-5);
+        assert_eq!(out[5].to_bits(), expected_sub.to_bits());
+        assert_eq!(out[6].to_bits(), half::f16::from_f32(0.0).to_bits());
+        assert_eq!(out[7].to_bits(), half::f16::from_f32(0.0).to_bits());
+        assert_eq!(out[8].to_bits(), half::f16::from_f32(-0.0).to_bits());
+        assert_eq!(out[9].to_f32(), 65_280.0);
+        assert_eq!(out[10].to_f32(), 65_504.0);
+        assert_eq!(out[11].to_f32(), -65_504.0);
+        assert_eq!(out[12].to_f32(), 65_504.0);
+        assert_eq!(out[13].to_f32(), -65_504.0);
+        assert!(out[14].is_nan());
+        assert!(out[15].is_nan());
     }
 }
