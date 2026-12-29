@@ -941,6 +941,13 @@ fn defaults_line(
 }
 
 fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
+    if config.backend.as_deref() == Some("vulkan")
+        && !crate::capability::probe::CompiledBackends::of_this_build().vulkan
+    {
+        return Err(EngError::BadRequest(
+            "engine config: backend \"vulkan\" requires --features native-vulkan".into(),
+        ));
+    }
     match config.family.as_str() {
         muse_glimmer::FAMILY => {
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -981,6 +988,9 @@ fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
         }
         crate::family::mellum::FAMILY => {
             crate::family::mellum::check_mellum_backend(config.context_limit).map(|_| ())
+        }
+        crate::family::step::vulkan_serve::FAMILY => {
+            crate::family::step::vulkan_serve::check_vulkan_dense_backend(config.context_limit)
         }
         _ => Ok(()),
     }
@@ -2318,6 +2328,43 @@ fn start_mellum(
     })
 }
 
+fn start_vulkan_dense(
+    config: &EngineConfig,
+    _prefix_reuse: bool,
+    ready_note: ReadyNote,
+) -> Result<StartedEngine, EngError> {
+    let (engine, bundle, context_limit) =
+        crate::family::step::vulkan_serve::start_vulkan_dense_entry(
+            &config.model_dir,
+            &config.tokenizer_dir,
+            config.context_limit,
+            ready_note,
+        )?;
+    let backend_origin = if config.backend.is_some() {
+        crate::capability::effective::Origin::ConfigFile
+    } else {
+        crate::capability::effective::Origin::Default
+    };
+    let effective = shared_served_effective(
+        "vulkan",
+        backend_origin,
+        "gguf",
+        &config.model_dir,
+        context_limit,
+        context_origin_of(config),
+        false,
+        prefix_reuse_origin_of(config, true),
+        false,
+        None,
+    );
+    Ok(StartedEngine {
+        engine,
+        bundle: Arc::new(bundle),
+        context_limit,
+        effective,
+    })
+}
+
 /// Starter dispatch for recognized families, not a list of usable backends.
 /// The config gate owns the unknown-family rejection text.
 /// Per-family policy flags live in `crate::family::registry::FAMILY_METADATA`.
@@ -2338,6 +2385,10 @@ const FAMILY_STARTERS: &[(&str, Starter)] = &[
     (minicpm5::serve::FAMILY, start_minicpm5),
     (crate::family::inkling::inkling2::FAMILY, start_inkling2),
     (crate::family::mellum::FAMILY, start_mellum),
+    (
+        crate::family::step::vulkan_serve::FAMILY,
+        start_vulkan_dense,
+    ),
     (fake::FAMILY, start_fake),
 ];
 
@@ -2689,6 +2740,7 @@ mod tests {
             tokenizer_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("src/server/testdata/tokenizer"),
             family: "fake".to_string(),
+            backend: None,
             think_replay: None,
             notice_toolwrap: None,
             spell_check: None,
@@ -2829,6 +2881,7 @@ mod tests {
             model_dir: std::env::temp_dir().join("resolver-test"),
             tokenizer_dir: std::env::temp_dir().join("resolver-test"),
             family: family.to_string(),
+            backend: None,
             think_replay: None,
             notice_toolwrap: None,
             spell_check: None,

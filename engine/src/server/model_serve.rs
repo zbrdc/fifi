@@ -871,6 +871,7 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
                 .clone()
                 .unwrap_or_else(|| args.model_dir.clone()),
             family: family.to_string(),
+            backend: None,
             model: None,
             context_limit: (!uses_qwen36_options(family) && supports_runtime_context_limit(family))
                 .then_some(args.context_limit)

@@ -37,6 +37,10 @@ pub struct EngineConfig {
     #[serde(default, deserialize_with = "deserialize_tokenizer_dir")]
     pub tokenizer_dir: PathBuf,
     pub family: String,
+    /// Explicit backend override. Omit to keep the family default. Accepted values are
+    /// `"auto"`, `"cuda"`, `"metal"`, `"mlx"`, and `"vulkan"`.
+    #[serde(default)]
+    pub backend: Option<String>,
     pub model: Option<String>,
     /// Context limit for families that size runtime KV caches dynamically.
     pub context_limit: Option<u32>,
@@ -295,10 +299,12 @@ pub fn collect_engine_family_errors(index: usize, engine: &EngineConfig, errors:
         && !crate::family::registry::accepts_context_limit(engine.family.as_str())
     {
         errors.push(format!(
-            "engines[{index}] sets context_limit, which only the {FAKE_FAMILY} family and the {INKLING_FAMILY}, {INKLING2_FAMILY}, {RAON1_FAMILY}, {MINICPM5_FAMILY}, {SENSENOVA_FAMILY}, {NEMOCHONK_FAMILY}, {MELLUM_FAMILY}, {FLINT_FAMILY}, and {} families take",
-            crate::family::muse_glimmer::FAMILY
+            "engines[{index}] sets context_limit, which only the {FAKE_FAMILY} family and the {INKLING_FAMILY}, {INKLING2_FAMILY}, {RAON1_FAMILY}, {MINICPM5_FAMILY}, {SENSENOVA_FAMILY}, {NEMOCHONK_FAMILY}, {MELLUM_FAMILY}, {FLINT_FAMILY}, {}, and {} families take",
+            crate::family::muse_glimmer::FAMILY,
+            crate::family::step::vulkan_serve::FAMILY,
         ));
     }
+    check_backend_override(index, engine, errors);
     if engine.family == INKLING_FAMILY
         && let Err(error) =
             crate::family::inkling::inkling2_mini::factory::context_limit(engine.context_limit)
@@ -316,6 +322,31 @@ pub fn collect_engine_family_errors(index: usize, engine: &EngineConfig, errors:
             engine.id,
             engine.family,
             crate::family::registry::family_names_joined()
+        ));
+    }
+}
+
+fn check_backend_override(index: usize, engine: &EngineConfig, errors: &mut Vec<String>) {
+    let Some(raw) = engine.backend.as_deref() else {
+        return;
+    };
+    if !matches!(raw, "auto" | "cuda" | "metal" | "mlx" | "vulkan") {
+        errors.push(format!(
+            "engines[{index}].backend {raw:?} is invalid; expected auto, cuda, metal, mlx, or vulkan"
+        ));
+        return;
+    }
+    if raw == "vulkan" && !cfg!(feature = "native-vulkan") {
+        errors.push(format!(
+            "engines[{index}].backend \"vulkan\" requires --features native-vulkan"
+        ));
+    }
+    if engine.family == crate::family::step::vulkan_serve::FAMILY
+        && matches!(raw, "cuda" | "metal" | "mlx")
+    {
+        errors.push(format!(
+            "engines[{index}].backend {raw:?} is incompatible with family {}",
+            crate::family::step::vulkan_serve::FAMILY
         ));
     }
 }
@@ -611,5 +642,85 @@ mod tests {
             .try_to_slo_config()
             .is_err()
         );
+    }
+
+    fn sample_engine_config(family: &str, backend: Option<&str>) -> EngineConfig {
+        EngineConfig {
+            id: "test".to_string(),
+            model_dir: PathBuf::from("/tmp/model"),
+            tokenizer_dir: PathBuf::new(),
+            family: family.to_string(),
+            backend: backend.map(str::to_owned),
+            model: None,
+            context_limit: None,
+            fake: None,
+            flash_next: None,
+            qwen36: None,
+            nemotron: None,
+            gemma4: None,
+            think_replay: None,
+            notice_toolwrap: None,
+            spell_check: None,
+            spell_check_terms: None,
+            prefix_reuse: None,
+            kv_cache: None,
+            slo: None,
+        }
+    }
+
+    #[test]
+    fn backend_override_validates_known_values_and_feature_gates() {
+        for value in [None, Some("auto"), Some("cuda"), Some("metal"), Some("mlx")] {
+            let mut errors = Vec::new();
+            collect_engine_family_errors(0, &sample_engine_config(FAKE_FAMILY, value), &mut errors);
+            assert!(
+                errors.is_empty(),
+                "unexpected errors for {value:?}: {errors:?}"
+            );
+        }
+
+        let mut bad = Vec::new();
+        collect_engine_family_errors(
+            0,
+            &sample_engine_config(FAKE_FAMILY, Some("rocm")),
+            &mut bad,
+        );
+        assert!(
+            bad.iter().any(|e| e.contains("rocm")),
+            "expected invalid backend error, got {bad:?}"
+        );
+
+        let mut vk_err = Vec::new();
+        collect_engine_family_errors(
+            0,
+            &sample_engine_config(crate::family::step::vulkan_serve::FAMILY, Some("vulkan")),
+            &mut vk_err,
+        );
+        if cfg!(feature = "native-vulkan") {
+            assert!(vk_err.is_empty(), "unexpected errors: {vk_err:?}");
+        } else {
+            assert!(
+                vk_err
+                    .iter()
+                    .any(|e| e.contains("--features native-vulkan")),
+                "expected missing feature error, got {vk_err:?}"
+            );
+        }
+
+        for incompatible in ["cuda", "metal", "mlx"] {
+            let mut errors = Vec::new();
+            collect_engine_family_errors(
+                0,
+                &sample_engine_config(
+                    crate::family::step::vulkan_serve::FAMILY,
+                    Some(incompatible),
+                ),
+                &mut errors,
+            );
+            assert!(
+                errors.iter().any(|e| e.contains("incompatible")),
+                "expected incompatible backend error for {incompatible}: {errors:?}"
+            );
+        }
     }
 }

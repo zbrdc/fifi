@@ -16,6 +16,7 @@ use crate::family::{
     qwen::qwen36,
     qwen::sensenova,
     raon::raon1,
+    step::vulkan_serve,
 };
 
 const Q36_KV_DTYPES: &[&str] = &["f32", "bf16", "q8"];
@@ -83,7 +84,7 @@ pub struct FamilyMeta {
     pub kv_cache_slot: KvCacheSlot,
 }
 
-/// Authoritative registration metadata for all 17 families recognized by this build.
+/// Authoritative registration metadata for all 18 families recognized by this build.
 pub const FAMILY_METADATA: &[FamilyMeta] = &[
     FamilyMeta {
         // `server::fake` owns this name. The literal keeps the family tree free of a reference
@@ -339,6 +340,20 @@ pub const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_launchable: true,
         supports_route_trace: false,
         kv_cache_slot: KvCacheSlot::TopLevel(nemotron_h_moe::FAMILY),
+    },
+    FamilyMeta {
+        name: vulkan_serve::FAMILY,
+        preflight: PreflightKind::Shallow,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: None,
+        model_types: None,
+        accepts_context_limit: true,
+        runtime_context_limit: false,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: false,
+        supports_route_trace: false,
+        kv_cache_slot: KvCacheSlot::None,
     },
 ];
 

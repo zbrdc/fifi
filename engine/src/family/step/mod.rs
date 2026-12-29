@@ -482,7 +482,7 @@ pub(crate) mod verify;
 pub(crate) mod vulkan_runner;
 #[allow(
     dead_code,
-    reason = "staged Vulkan serving helpers verified by host contract tests before server wiring"
+    reason = "helpers used by native-vulkan serving and host contract tests"
 )]
 pub(crate) mod vulkan_serve;
 #[cfg(any(

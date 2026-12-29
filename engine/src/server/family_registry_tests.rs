@@ -334,6 +334,7 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
                 "nemotron_h_moe",
                 registry::KvCacheSlot::TopLevel("nemotron_h_moe")
             ),
+            ("vulkan_dense", registry::KvCacheSlot::None),
         ]
     );
     assert_eq!(
@@ -377,6 +378,7 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
             ("muse_glimmer", registry::PreflightKind::MuseGlimmer),
             ("nemochonk", registry::PreflightKind::NemoChonk),
             ("nemotron_h_moe", registry::PreflightKind::Shallow),
+            ("vulkan_dense", registry::PreflightKind::Shallow),
         ]
     );
     assert_eq!(
@@ -410,6 +412,7 @@ fn all_registered_families_have_admission_planners() {
             model_dir: missing_dir.path().to_path_buf(),
             tokenizer_dir: missing_dir.path().to_path_buf(),
             family: entry.name.to_string(),
+            backend: None,
             model: Some(entry.name.to_string()),
             context_limit: Some(4096),
             fake: None,

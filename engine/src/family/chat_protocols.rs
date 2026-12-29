@@ -489,6 +489,7 @@ pub fn protocols_for_family(family: &str) -> &'static [ChatProtocol] {
         "mellum2_1" => &[MELLUM_PROTOCOL],
         "nemochonk" => &[NEMOCHONK_PROTOCOL],
         "muse_glimmer" => &[MUSE_GLIMMER_PROTOCOL],
+        "vulkan_dense" => &[QWEN_PROTOCOL, ChatProtocol::GENERIC],
         "fake" => &[ChatProtocol::GENERIC],
         _ => &[],
     }

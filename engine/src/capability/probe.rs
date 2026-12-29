@@ -18,7 +18,7 @@ pub struct CompiledBackends {
     pub cuda: bool,
     pub metal: bool,
     pub mlx: bool,
-    /// The Vulkan kernel tree. No family selects it yet, so it serves nothing on its own.
+    /// The Vulkan backend for opt-in dense GGUF serving.
     pub vulkan: bool,
 }
 
@@ -52,14 +52,15 @@ impl CompiledBackends {
         if self.mlx {
             names.push("mlx");
         }
+        if self.vulkan {
+            names.push("vulkan");
+        }
         names
     }
 
-    /// True with no family backend compiled in: this binary can serve only the
-    /// `fake` family, whatever the machine holds. The Vulkan tree is not a
-    /// family backend.
+    /// True with no family backend compiled in. This binary serves only the `fake` family.
     pub fn none(&self) -> bool {
-        !self.cuda && !self.metal && !self.mlx
+        !self.cuda && !self.metal && !self.mlx && !self.vulkan
     }
 }
 
@@ -515,20 +516,29 @@ mod tests {
         assert_eq!(backends.vulkan, cfg!(feature = "native-vulkan"));
         assert_eq!(
             backends.none(),
-            !backends.cuda && !backends.metal && !backends.mlx
+            !backends.cuda && !backends.metal && !backends.mlx && !backends.vulkan
         );
     }
 
     #[test]
-    fn compiled_backends_names_and_none_cover_metal() {
+    fn compiled_backends_names_and_none_cover_metal_and_vulkan() {
         let none = CompiledBackends {
+            cuda: false,
+            metal: false,
+            mlx: false,
+            vulkan: false,
+        };
+        assert!(none.none());
+        assert!(none.compiled_names().is_empty());
+
+        let vulkan_only = CompiledBackends {
             cuda: false,
             metal: false,
             mlx: false,
             vulkan: true,
         };
-        assert!(none.none());
-        assert!(none.compiled_names().is_empty());
+        assert!(!vulkan_only.none());
+        assert_eq!(vulkan_only.compiled_names(), vec!["vulkan"]);
 
         let metal_only = CompiledBackends {
             cuda: false,
@@ -546,7 +556,7 @@ mod tests {
             vulkan: true,
         };
         assert!(!all.none());
-        assert_eq!(all.compiled_names(), vec!["cuda", "metal", "mlx"]);
+        assert_eq!(all.compiled_names(), vec!["cuda", "metal", "mlx", "vulkan"]);
     }
 
     #[test]

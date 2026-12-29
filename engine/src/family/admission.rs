@@ -423,6 +423,7 @@ pub fn plan_runtime_memory_demand_for_budget(
         f if f == nemochonk::FAMILY => plan_nemochonk_demand(engine, budget),
         f if f == crate::family::mellum::FAMILY => plan_mellum_demand(engine),
         f if f == muse_glimmer::FAMILY => plan_muse_glimmer_demand(engine),
+        f if f == crate::family::step::vulkan_serve::FAMILY => plan_vulkan_dense_demand(engine),
         other => Err(refuse_plan(
             engine,
             format!("unrecognized family {other:?}"),
@@ -2710,6 +2711,39 @@ fn plan_mellum_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, Stri
     })
 }
 
+fn plan_vulkan_dense_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String> {
+    if !cfg!(feature = "native-vulkan") {
+        return Err(refuse_plan(
+            engine,
+            "vulkan_dense requires --features native-vulkan",
+        ));
+    }
+    let candidates =
+        gguf_select::candidates(&engine.model_dir).map_err(|e| map_eng_err(engine, e))?;
+    let selected = candidates
+        .1
+        .first()
+        .ok_or_else(|| refuse_plan(engine, "no GGUF checkpoint resolved for vulkan_dense"))?;
+    let (weights, files) = resolve_single_or_split_gguf(&selected.path, default_gguf_limits())
+        .map_err(|e| map_eng_err(engine, e))?;
+    require_nonempty_files(engine, &files)?;
+    let (device_bytes, expansion) = sum_non_expert_gguf_bytes(weights.header());
+    Ok(RuntimeMemoryDemand {
+        family: engine.family.clone(),
+        referenced_files: files.unique_files.clone(),
+        unique_file_bytes: files.unique_bytes,
+        deduplicated_links: files.deduplicated_links,
+        weights_device_bytes: device_bytes,
+        expansion_and_repack_bytes: expansion,
+        inference_state_bytes: 0,
+        workspace_and_peak_bytes: DEVICE.spare_min,
+        persistent_and_staging_bytes: DEVICE.load_unplanned,
+        host_pinned_and_staging_bytes: files.unique_bytes.min(DEVICE.part_charge),
+        host_persistent_bytes: 0,
+        headroom_bytes: DEVICE.load_headroom,
+    })
+}
+
 fn plan_muse_glimmer_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String> {
     #[cfg(not(any(
         test,
@@ -2847,6 +2881,7 @@ mod tests {
             model_dir,
             tokenizer_dir: PathBuf::from("/tmp/tok"),
             family: family.to_string(),
+            backend: None,
             model: Some(id.to_string()),
             context_limit: Some(4096),
             fake: None,

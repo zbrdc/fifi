@@ -206,6 +206,7 @@ mod tests {
             model_dir: std::env::temp_dir().join("fake-model-dir"),
             tokenizer_dir: tokenizer_dir(),
             family: "fake".to_string(),
+            backend: None,
             think_replay: None,
             notice_toolwrap: None,
             spell_check: None,

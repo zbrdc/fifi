@@ -667,7 +667,7 @@ pub fn render_doctor(facts: &HardwareFacts) -> String {
         (facts.backends.cuda, "CUDA"),
         (facts.backends.metal, "Metal (Apple Silicon)"),
         (facts.backends.mlx, "MLX (Apple Silicon)"),
-        (facts.backends.vulkan, "Vulkan (kernel tree only)"),
+        (facts.backends.vulkan, "Vulkan (dense GGUF, opt-in)"),
     ]
     .into_iter()
     .filter_map(|(on, name)| on.then_some(name))
@@ -1150,6 +1150,17 @@ mod tests {
         let out = render_doctor(&facts);
         assert!(
             out.contains("backends compiled in: Metal (Apple Silicon)\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn render_doctor_names_compiled_vulkan_backend() {
+        let mut facts = no_backend_facts();
+        facts.backends.vulkan = true;
+        let out = render_doctor(&facts);
+        assert!(
+            out.contains("backends compiled in: Vulkan (dense GGUF, opt-in)\n"),
             "{out}"
         );
     }

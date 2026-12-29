@@ -5534,6 +5534,7 @@ httpd.serve_forever()
             model_dir,
             tokenizer_dir: PathBuf::from("/tmp/tok"),
             family: family.to_string(),
+            backend: None,
             model: Some(id.to_string()),
             context_limit: Some(4096),
             fake: None,

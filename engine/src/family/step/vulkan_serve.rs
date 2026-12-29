@@ -4,6 +4,7 @@
 //! All admission checks reuse [`crate::family::mem::DEVICE`] and [`HostFacts`]. No parallel
 //! resource ledger or server dependency exists in this module.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::EngError;
@@ -14,9 +15,8 @@ use crate::family::mem::resource_ledger::{
     ResourceLedger, ResourceOwnerId, ResourceOwnerKind, StepLayoutLedgerInput,
 };
 use crate::family::step::layout::StepStateLayout;
-
-#[cfg(feature = "native-vulkan")]
-use std::path::Path;
+use crate::sched::worker::{Engine, ReadyNote};
+use crate::tokenizer::TokenizerBundle;
 
 #[cfg(feature = "native-vulkan")]
 use crate::family::executor::SerialDecode;
@@ -26,6 +26,19 @@ use crate::family::mem::host_ledger::HostLedger;
 use crate::family::step::vulkan_runner::{VulkanStepRunner, VulkanTokenStepper};
 #[cfg(feature = "native-vulkan")]
 use crate::kernels::vulkan::VulkanContext;
+
+/// Canonical family name for opt-in dense GGUF serving on Vulkan.
+pub const FAMILY: &str = "vulkan_dense";
+
+/// Default context limit in tokens for `vulkan_dense` serving.
+pub const DEFAULT_CONTEXT_LIMIT: u32 = 4096;
+
+/// Maximum context limit in tokens accepted by `vulkan_dense` serving.
+pub const MAX_CONTEXT_LIMIT: u32 = 32_768;
+
+/// Maximum GGUF header bytes inspected for protocol detection (128 MiB).
+#[cfg(feature = "native-vulkan")]
+const GGUF_HEADER_LIMIT_BYTES: u64 = 128 << 20;
 
 /// Default prompt prefill chunk size in tokens for dense Vulkan serving.
 pub(crate) const VULKAN_DEFAULT_PREFILL_CHUNK: usize = 64;
@@ -310,6 +323,116 @@ pub(crate) fn open_vulkan_serial_decode(
     Ok(SerialDecode::new(stepper, eos, sampler_vocab, context_limit).with_resource_ledger(ledger))
 }
 
+/// Checks build feature and context bounds for `vulkan_dense`.
+///
+/// # Errors
+///
+/// Returns [`EngError::BadRequest`] for builds without `native-vulkan` or invalid context limits.
+pub fn check_vulkan_dense_backend(context_limit: Option<u32>) -> Result<(), EngError> {
+    if !cfg!(feature = "native-vulkan") {
+        return Err(EngError::BadRequest(
+            "engine config: vulkan_dense requires --features native-vulkan".to_owned(),
+        ));
+    }
+    if let Some(limit) = context_limit
+        && !(2..=MAX_CONTEXT_LIMIT).contains(&limit)
+    {
+        return Err(EngError::BadRequest(format!(
+            "engine config: vulkan_dense context_limit must be between 2 and {MAX_CONTEXT_LIMIT}, found {limit}"
+        )));
+    }
+    Ok(())
+}
+
+/// Starts an opt-in dense GGUF Vulkan engine over [`open_vulkan_serial_decode`] and
+/// [`crate::family::engine_announce::spawn_planned_engine`].
+///
+/// Concurrency is currently one session (`SerialDecode`) pending pooled Vulkan session support.
+///
+/// # Errors
+///
+/// Returns [`EngError`] for missing features, invalid model or tokenizer paths, admission
+/// failures, or Vulkan initialization errors.
+#[cfg(feature = "native-vulkan")]
+pub fn start_vulkan_dense_entry(
+    model_dir: &Path,
+    tokenizer_dir: &Path,
+    context_limit: Option<u32>,
+    ready_note: ReadyNote,
+) -> Result<(Engine, TokenizerBundle, u32), EngError> {
+    use crate::family::engine_announce::spawn_planned_engine;
+    use crate::family::gguf_model::read_architecture;
+    use crate::family::gguf_select;
+    use crate::family::session::DecodeSession;
+    use crate::tokenizer::protocol::ChatProtocol;
+
+    check_vulkan_dense_backend(context_limit)?;
+    let gguf_path = if gguf_select::is_gguf_file(model_dir) {
+        model_dir.to_path_buf()
+    } else {
+        let (_, files) = gguf_select::candidates(model_dir)?;
+        files
+            .into_iter()
+            .next()
+            .map(|file| file.path)
+            .ok_or_else(|| {
+                EngError::Checkpoint(format!(
+                    "no GGUF checkpoint found for vulkan_dense in {}",
+                    model_dir.display()
+                ))
+            })?
+    };
+    let header = crate::weights::shared_header(&gguf_path, GGUF_HEADER_LIMIT_BYTES)?;
+    let arch = read_architecture(&header, EngError::Checkpoint)?;
+    let protocol = match arch {
+        "qwen2" | "qwen3" | "qwen3vl" => crate::family::QWEN_PROTOCOL,
+        _ => ChatProtocol::GENERIC,
+    };
+    let bundle = if tokenizer_dir.as_os_str().is_empty() || gguf_select::is_gguf_file(tokenizer_dir)
+    {
+        crate::tokenizer::gguf::bundle_from_lone_gguf_for(&gguf_path, protocol)?
+    } else {
+        TokenizerBundle::load_observed_for(tokenizer_dir, protocol)?
+    };
+    let resolved_ctx = context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT);
+    let eos = bundle.eos_token_ids().to_vec();
+    let sampler_vocab = usize::try_from(bundle.vocab_size())
+        .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".to_owned()))?;
+    let chunk = resolve_vulkan_prefill_chunk(None, resolved_ctx as usize)?;
+    let (engine, announced_ctx) =
+        spawn_planned_engine(chunk, ready_note, FAMILY, move |stages, announce| {
+            stages.begin("opening Vulkan dense GGUF");
+            let ctx = VulkanContext::from_env()?;
+            let executor = open_vulkan_serial_decode(
+                ctx,
+                &gguf_path,
+                eos,
+                sampler_vocab,
+                resolved_ctx as usize,
+                Some(chunk),
+            )?;
+            announce(resolved_ctx);
+            Ok((executor, DecodeSession::default()))
+        })?;
+    Ok((engine, bundle, announced_ctx))
+}
+
+/// Refuses `vulkan_dense` startup on builds without `native-vulkan`.
+///
+/// # Errors
+///
+/// Returns [`EngError::BadRequest`] naming the required feature flag.
+#[cfg(not(feature = "native-vulkan"))]
+pub fn start_vulkan_dense_entry(
+    _model_dir: &Path,
+    _tokenizer_dir: &Path,
+    context_limit: Option<u32>,
+    _ready_note: ReadyNote,
+) -> Result<(Engine, TokenizerBundle, u32), EngError> {
+    check_vulkan_dense_backend(context_limit)?;
+    unreachable!("non-Vulkan vulkan_dense start is rejected by check_vulkan_dense_backend")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,5 +667,26 @@ mod tests {
                 .backed_bytes,
             0
         );
+    }
+
+    #[test]
+    fn check_vulkan_dense_backend_enforces_feature_and_context_bounds() {
+        if cfg!(feature = "native-vulkan") {
+            check_vulkan_dense_backend(None).expect("default context accepted");
+            check_vulkan_dense_backend(Some(2)).expect("minimum context accepted");
+            check_vulkan_dense_backend(Some(MAX_CONTEXT_LIMIT)).expect("maximum context accepted");
+            for bad in [0, 1, MAX_CONTEXT_LIMIT + 1] {
+                assert!(
+                    matches!(
+                        check_vulkan_dense_backend(Some(bad)),
+                        Err(EngError::BadRequest(_))
+                    ),
+                    "expected BadRequest for context_limit={bad}"
+                );
+            }
+        } else {
+            let err = check_vulkan_dense_backend(Some(128)).expect_err("feature required");
+            assert!(matches!(err, EngError::BadRequest(msg) if msg.contains("native-vulkan")));
+        }
     }
 }
