@@ -2538,12 +2538,29 @@ pub(crate) fn load_planned_native_dense_or_compacted_store(
         .step_floor_reserve_bytes
         .saturating_add(spec.override_bytes)
         .saturating_add(evict_cfg.staging_reserve_bytes);
+    let all_name_refs: Vec<&str> = spec.loader_names.iter().map(String::as_str).collect();
+    let all_dense_refs: Vec<&str> = spec.dense_list.iter().map(String::as_str).collect();
+    let spill_fits_host = match plan_device_routed_spill(
+        spec.label,
+        ctx,
+        gguf,
+        Some(spec.layers),
+        &all_name_refs,
+        &all_dense_refs,
+        &[],
+        routing_reserve,
+        spec.override_env_vars,
+    ) {
+        Ok(_) => true,
+        Err(EngError::MemoryPlan(_)) => false,
+        Err(other) => return Err(other),
+    };
     let use_compacted = should_use_direct_compacted_store(
         free_before,
         routing_reserve,
         non_routed_bytes,
         routed_total_bytes,
-        has_non_spillable,
+        has_non_spillable || !spill_fits_host,
         evict_cfg.enable_override == Some(true),
     );
     if !use_compacted {
