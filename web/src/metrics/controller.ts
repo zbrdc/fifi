@@ -86,6 +86,18 @@ const WATCHED = [
   "fifi_gpu_clock_graphics_mhz",
   "fifi_gpu_power_limit_watts",
   "fifi_gpu_energy_joules_total",
+  "fifi_decision_requests_total",
+  "fifi_decision_succeeded_total",
+  "fifi_decision_failed_total",
+  "fifi_decision_cancelled_total",
+  "fifi_decision_questions_total",
+  "fifi_decision_prompt_tokens_total",
+  "fifi_decision_max_exec_ns",
+  "fifi_decision_max_queue_wait_ns",
+  "fifi_decision_queue_depth_max",
+  "fifi_decision_burst_reorders_total",
+  "fifi_decision_burst_starvation_promotions_total",
+  "fifi_decision_burst_sched_enabled",
 ];
 
 /** One hour of samples at the shortest interval, plus a small margin. */

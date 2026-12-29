@@ -160,6 +160,22 @@ function trendLabel(
     const empty = emptyNote ?? (trend.length > 0 ? "no complete samples" : "no samples yet");
     return label + " trend over the last " + range.label + ": " + empty + coverage;
   }
+  if (unit === "ns") {
+    return (
+      label +
+      " trend over the last " +
+      range.label +
+      ": " +
+      formatDurationNs(span.min) +
+      " to " +
+      formatDurationNs(span.max) +
+      coverage
+    );
+  }
+  if (unit === "toggle") {
+    const flag = (v: number) => (v >= 1 ? "on" : "off");
+    return label + " trend over the last " + range.label + ": " + flag(span.min) + " to " + flag(span.max) + coverage;
+  }
   const fmt = (v: number) => (v >= 1000 ? formatTokens(Math.round(v)) : v.toFixed(1));
   return (
     label +
@@ -543,7 +559,14 @@ function powerFact(input: StatusInput, range: RangeOption): StatusFact | null {
 }
 
 /** How a gauge fact writes its latest reading. */
-type GaugeUnit = "count" | "bytes" | "ratio" | "percent" | "us" | "mhz" | "celsius" | "watts";
+type GaugeUnit = "count" | "bytes" | "ratio" | "percent" | "ns" | "us" | "mhz" | "celsius" | "watts" | "toggle";
+
+function formatDurationNs(value: number): string {
+  if (value >= 999_950_000) return (value / 1_000_000_000).toFixed(1) + " s";
+  if (value >= 999_950) return (value / 1_000_000).toFixed(1) + " ms";
+  if (value >= 999.5) return (value / 1000).toFixed(1) + " µs";
+  return Math.round(value) + " ns";
+}
 
 function formatGauge(value: number, unit: GaugeUnit): string {
   switch (unit) {
@@ -553,6 +576,8 @@ function formatGauge(value: number, unit: GaugeUnit): string {
       return Math.round(value * 100) + "%";
     case "percent":
       return Math.round(value) + "%";
+    case "ns":
+      return formatDurationNs(value);
     case "us":
       return value >= 1000 ? (value / 1000).toFixed(1) + " ms" : Math.round(value) + " µs";
     case "mhz":
@@ -561,6 +586,8 @@ function formatGauge(value: number, unit: GaugeUnit): string {
       return Math.round(value) + " °C";
     case "watts":
       return Math.round(value) + " W";
+    case "toggle":
+      return value >= 1 ? "on" : "off";
     case "count":
       return String(Math.round(value));
   }
@@ -646,7 +673,8 @@ export interface EngineGroup {
 
 /**
  * The engine's own machinery as facts: scheduler pressure, KV residency,
- * MoE expert residency, the GPU beyond power, and dormant KV recall.
+ * MoE expert residency, the GPU beyond power, dormant KV recall,
+ * and decision engine.
  * A family the server does not publish omits its fact, so a build
  * without a feature shows no row for it rather than a zero.
  */
@@ -821,6 +849,48 @@ export function buildEngineGroups(input: StatusInput): EngineGroup[] {
       rate("promoted", "Blocks promoted", "fifi_dormant_blocks_promoted_total", "/s", "blocks recalled to hot"),
       rate("demoted", "Blocks demoted", "fifi_dormant_blocks_demoted_total", "/s", "blocks parked"),
       rate("nvme-read", "NVMe read", "fifi_dormant_nvme_read_bytes_total", "B/s", "bytes read from backing"),
+    ]),
+    group("decision", "Decision engine", [
+      rate("decision-requests", "Requests", "fifi_decision_requests_total", "/s", "decision requests finished"),
+      rate("decision-succeeded", "Succeeded", "fifi_decision_succeeded_total", "/s", "decision requests completed successfully"),
+      rate("decision-failed", "Failed", "fifi_decision_failed_total", "/s", "decision requests failed"),
+      rate("decision-cancelled", "Cancelled", "fifi_decision_cancelled_total", "/s", "decision requests cancelled"),
+      rate("decision-questions", "Questions", "fifi_decision_questions_total", "q/s", "decision questions evaluated"),
+      rate("decision-prompt-tokens", "Prompt tokens", "fifi_decision_prompt_tokens_total", "tok/s", "decision prompt tokens across succeeded jobs"),
+      gaugeFact(input, range, {
+        id: "decision-max-exec",
+        label: "Max exec",
+        family: "fifi_decision_max_exec_ns",
+        unit: "ns",
+        reduce: "max",
+        note: "longest completed decision execution since start",
+      }),
+      gaugeFact(input, range, {
+        id: "decision-max-wait",
+        label: "Max queue wait",
+        family: "fifi_decision_max_queue_wait_ns",
+        unit: "ns",
+        reduce: "max",
+        note: "longest decision queue wait since start",
+      }),
+      gaugeFact(input, range, {
+        id: "decision-queue-depth-max",
+        label: "Peak queue depth",
+        family: "fifi_decision_queue_depth_max",
+        unit: "count",
+        reduce: "max",
+        note: "highest observed decision queue depth since start",
+      }),
+      rate("decision-burst-reorders", "Burst reorders", "fifi_decision_burst_reorders_total", "/s", "decision jobs selected ahead of the FIFO head"),
+      rate("decision-burst-promotions", "Starvation promotions", "fifi_decision_burst_starvation_promotions_total", "/s", "waiting requests promoted past burst aging cap"),
+      gaugeFact(input, range, {
+        id: "decision-burst-sched",
+        label: "Burst scheduler",
+        family: "fifi_decision_burst_sched_enabled",
+        unit: "toggle",
+        reduce: "max",
+        note: "on when FIFI_DECISION_BURST_SCHED is active on any engine",
+      }),
     ]),
   ];
 }

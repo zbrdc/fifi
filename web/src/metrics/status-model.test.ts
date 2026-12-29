@@ -777,3 +777,171 @@ test("engine groups: expert bytes is one expert's size, not the sum over engines
     ?.facts.find((entry) => entry.id === "expert-bytes");
   strictEqual(fact?.value, formatBytes(8 * 2 ** 30));
 });
+
+test("engine groups: decision metrics omit when absent and format rates, durations, and toggle when present", () => {
+  const emptyStore = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 256 });
+  emptyStore.watch("fifi_decision_requests_total");
+  strictEqual(buildEngineGroups(input(emptyStore, 1000)).find((group) => group.id === "decision")?.facts.length, 0);
+
+  const decisionFamilies = [
+    "fifi_decision_requests_total",
+    "fifi_decision_succeeded_total",
+    "fifi_decision_failed_total",
+    "fifi_decision_cancelled_total",
+    "fifi_decision_questions_total",
+    "fifi_decision_prompt_tokens_total",
+    "fifi_decision_max_exec_ns",
+    "fifi_decision_max_queue_wait_ns",
+    "fifi_decision_queue_depth_max",
+    "fifi_decision_burst_reorders_total",
+    "fifi_decision_burst_starvation_promotions_total",
+    "fifi_decision_burst_sched_enabled",
+  ];
+  const s = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 256 });
+  for (const name of decisionFamilies) s.watch(name);
+
+  feed(
+    s,
+    scrape(
+      perEngine("fifi_decision_requests_total", "counter", { d1: 10 }),
+      perEngine("fifi_decision_succeeded_total", "counter", { d1: 7 }),
+      perEngine("fifi_decision_failed_total", "counter", { d1: 2 }),
+      perEngine("fifi_decision_cancelled_total", "counter", { d1: 1 }),
+      perEngine("fifi_decision_questions_total", "counter", { d1: 20 }),
+      perEngine("fifi_decision_prompt_tokens_total", "counter", { d1: 4000 }),
+      perEngine("fifi_decision_burst_reorders_total", "counter", { d1: 3 }),
+      perEngine("fifi_decision_burst_starvation_promotions_total", "counter", { d1: 1 }),
+      perEngine("fifi_decision_max_exec_ns", "gauge", { d1: 500, d2: 2_500_000_000 }),
+      perEngine("fifi_decision_max_queue_wait_ns", "gauge", { d1: 1500, d2: 4_500_000 }),
+      perEngine("fifi_decision_queue_depth_max", "gauge", { d1: 2, d2: 5 }),
+      perEngine("fifi_decision_burst_sched_enabled", "gauge", { d1: 0, d2: 1 })
+    ),
+    0
+  );
+  feed(
+    s,
+    scrape(
+      perEngine("fifi_decision_requests_total", "counter", { d1: 20 }),
+      perEngine("fifi_decision_succeeded_total", "counter", { d1: 15 }),
+      perEngine("fifi_decision_failed_total", "counter", { d1: 3 }),
+      perEngine("fifi_decision_cancelled_total", "counter", { d1: 2 }),
+      perEngine("fifi_decision_questions_total", "counter", { d1: 50 }),
+      perEngine("fifi_decision_prompt_tokens_total", "counter", { d1: 6000 }),
+      perEngine("fifi_decision_burst_reorders_total", "counter", { d1: 8 }),
+      perEngine("fifi_decision_burst_starvation_promotions_total", "counter", { d1: 3 }),
+      perEngine("fifi_decision_max_exec_ns", "gauge", { d1: 500, d2: 2_500_000_000 }),
+      perEngine("fifi_decision_max_queue_wait_ns", "gauge", { d1: 1500, d2: 4_500_000 }),
+      perEngine("fifi_decision_queue_depth_max", "gauge", { d1: 2, d2: 5 }),
+      perEngine("fifi_decision_burst_sched_enabled", "gauge", { d1: 0, d2: 1 })
+    ),
+    10_000
+  );
+
+  const decision = buildEngineGroups(input(s, 10_000)).find((group) => group.id === "decision")!;
+  strictEqual(decision.title, "Decision engine");
+  strictEqual(decision.facts.length, 12);
+  const byId = new Map(decision.facts.map((entry) => [entry.id, entry.value]));
+  strictEqual(byId.get("decision-requests"), "1.0 /s");
+  strictEqual(byId.get("decision-succeeded"), "0.8 /s");
+  strictEqual(byId.get("decision-failed"), "0.1 /s");
+  strictEqual(byId.get("decision-cancelled"), "0.1 /s");
+  strictEqual(byId.get("decision-questions"), "3.0 q/s");
+  strictEqual(byId.get("decision-prompt-tokens"), "200 tok/s");
+  strictEqual(byId.get("decision-burst-reorders"), "0.5 /s");
+  strictEqual(byId.get("decision-burst-promotions"), "0.2 /s");
+  strictEqual(byId.get("decision-max-exec"), "2.5 s");
+  strictEqual(byId.get("decision-max-wait"), "4.5 ms");
+  strictEqual(byId.get("decision-queue-depth-max"), "5");
+  strictEqual(byId.get("decision-burst-sched"), "on");
+
+  // Exercise sub-millisecond ns and µs formatting and off toggle.
+  const subMs = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 256 });
+  for (const name of ["fifi_decision_max_exec_ns", "fifi_decision_max_queue_wait_ns", "fifi_decision_burst_sched_enabled"]) {
+    subMs.watch(name);
+  }
+  feed(
+    subMs,
+    scrape(
+      perEngine("fifi_decision_max_exec_ns", "gauge", { d1: 850 }),
+      perEngine("fifi_decision_max_queue_wait_ns", "gauge", { d1: 2500 }),
+      perEngine("fifi_decision_burst_sched_enabled", "gauge", { d1: 0 })
+    ),
+    1000
+  );
+  const subFacts = new Map(
+    buildEngineGroups(input(subMs, 1000))
+      .find((group) => group.id === "decision")!
+      .facts.map((entry) => [entry.id, entry.value])
+  );
+  strictEqual(subFacts.get("decision-max-exec"), "850 ns");
+  strictEqual(subFacts.get("decision-max-wait"), "2.5 µs");
+  strictEqual(subFacts.get("decision-burst-sched"), "off");
+
+  // Exercise ns boundary rounding rollover and trendLabel formatting.
+  const bounds = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 256 });
+  for (const name of ["fifi_decision_max_exec_ns", "fifi_decision_max_queue_wait_ns", "fifi_decision_burst_sched_enabled"]) {
+    bounds.watch(name);
+  }
+  const readBounds = (at: number) =>
+    new Map(
+      buildEngineGroups(input(bounds, at))
+        .find((group) => group.id === "decision")!
+        .facts.map((entry) => [entry.id, entry])
+    );
+  feed(
+    bounds,
+    scrape(
+      perEngine("fifi_decision_max_exec_ns", "gauge", { d1: 0 }),
+      perEngine("fifi_decision_max_queue_wait_ns", "gauge", { d1: 999 }),
+      perEngine("fifi_decision_burst_sched_enabled", "gauge", { d1: 0 })
+    ),
+    1000
+  );
+  let boundFacts = readBounds(1000);
+  strictEqual(boundFacts.get("decision-max-exec")?.value, "0 ns");
+  strictEqual(boundFacts.get("decision-max-wait")?.value, "999 ns");
+  feed(
+    bounds,
+    scrape(
+      perEngine("fifi_decision_max_exec_ns", "gauge", { d1: 999_999 }),
+      perEngine("fifi_decision_max_queue_wait_ns", "gauge", { d1: 999_999_999 }),
+      perEngine("fifi_decision_burst_sched_enabled", "gauge", { d1: 1 })
+    ),
+    2000
+  );
+  boundFacts = readBounds(2000);
+  strictEqual(boundFacts.get("decision-max-exec")?.value, "1.0 ms");
+  strictEqual(boundFacts.get("decision-max-wait")?.value, "1.0 s");
+
+  const trends = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 256 });
+  trends.watch("fifi_decision_max_exec_ns");
+  trends.watch("fifi_decision_burst_sched_enabled");
+  feed(
+    trends,
+    scrape(
+      perEngine("fifi_decision_max_exec_ns", "gauge", { d1: 2_500 }),
+      perEngine("fifi_decision_burst_sched_enabled", "gauge", { d1: 0 })
+    ),
+    0
+  );
+  feed(
+    trends,
+    scrape(
+      perEngine("fifi_decision_max_exec_ns", "gauge", { d1: 2_500_000_000 }),
+      perEngine("fifi_decision_burst_sched_enabled", "gauge", { d1: 1 })
+    ),
+    10_000
+  );
+  const trendFacts = new Map(
+    buildEngineGroups(input(trends, 10_000))
+      .find((group) => group.id === "decision")!
+      .facts.map((entry) => [entry.id, entry.trendLabel])
+  );
+  strictEqual(trendFacts.get("decision-max-exec"), "Max exec trend over the last 10 min: 2.5 µs to 2.5 s");
+  strictEqual(trendFacts.get("decision-burst-sched"), "Burst scheduler trend over the last 10 min: off to on");
+
+  // Stopped polling blanks every value.
+  const stoppedDecision = buildEngineGroups(input(s, 10_000, { state: "unauthorized" }))
+    .find((group) => group.id === "decision")!;
+  for (const entry of stoppedDecision.facts) strictEqual(entry.value, "—");
+});
