@@ -4711,6 +4711,10 @@ mod cuda {
 ///
 /// A floating-point visit clears the plane pair and transform metadata so hybrid sliding-window
 /// rings keep their native F16 layout alongside quantized global visits.
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 #[cfg_attr(
     not(any(test, feature = "native-cuda")),
     allow(dead_code, reason = "called by CUDA batched window attention dispatch")
@@ -4748,6 +4752,10 @@ pub(crate) use cuda::{
 mod tests {
     use super::*;
 
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     fn visit_spec_with(
         k_format: KvFormat,
         v_format: Option<KvFormat>,
@@ -4774,6 +4782,10 @@ mod tests {
         }
     }
 
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     #[test]
     fn resolve_window_visit_kv_keeps_hybrid_swa_f16_and_global_q8() {
         let q8_pair = Some(KvPlanePair::uniform(
