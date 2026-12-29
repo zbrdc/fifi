@@ -2095,6 +2095,238 @@ mod tests {
                 .expect("open qwen int8");
         let mut ref_host = make_qwen_host(&qwen_path, ctx, 16, KV_INT8_G32);
         verify_full_kv_prefix_reuse_case("qwen_int8", runner, &mut ref_host, ctx);
+        drop(ref_host);
+
+        // 7. Mixed-latent (Site::Mixed + Rule::Channels DeltaNet + Scoring::Latent MLA) F16
+        assert!(State::<MetalBuffer>::metal_visit_formats_supported(
+            KvFormat::F16,
+            Some(KvFormat::F16)
+        ));
+        assert!(State::<MetalBuffer>::metal_visit_formats_supported(
+            KvFormat::F16,
+            Some(KV_INT8_G32)
+        ));
+        assert!(State::<MetalBuffer>::metal_visit_formats_supported(
+            KV_INT8_G32,
+            Some(KvFormat::F16)
+        ));
+        assert!(State::<MetalBuffer>::metal_visit_formats_supported(
+            KV_INT8_G32,
+            Some(KV_INT8_G32)
+        ));
+        assert!(State::<MetalBuffer>::metal_visit_formats_supported(
+            KvFormat::F16,
+            None
+        ));
+        assert!(!State::<MetalBuffer>::metal_visit_formats_supported(
+            KV_INT8_G32,
+            None
+        ));
+        assert!(!State::<MetalBuffer>::metal_visit_formats_supported(
+            KvFormat::F32,
+            None
+        ));
+        let ml_path = dir.path().join("mixed-latent-fkv.gguf");
+        write_synthetic_mixed_latent_gguf(&ml_path);
+        let runner = open_synthetic_mixed_latent_runner(&ml_path, ctx, 4).expect("open ml f16");
+        assert!(runner.supports_full_kv_snapshot());
+        let mut ref_host = wrap_runner(
+            open_synthetic_mixed_latent_runner(&ml_path, ctx, 4).expect("open ml f16 ref"),
+            ctx,
+        );
+        verify_full_kv_prefix_reuse_case("mixed_latent_f16", runner, &mut ref_host, ctx);
+    }
+
+    #[test]
+    fn metal_pooled_mixed_latent_disk_tier_restart_and_batched_window_parity() {
+        let ctx = 4 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ml_path = dir.path().join("mixed-latent-disk.gguf");
+        write_synthetic_mixed_latent_gguf(&ml_path);
+        // Leave `disk_dir` uncreated so `HostStoreDisk` creates it owner-only (0o700).
+        let disk_dir = dir.path().join("kv-disk");
+        let kv_cfg = crate::family::kv_disk::KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(disk_dir.clone()),
+            quota_bytes: Some(1 << 30),
+        };
+        let text_id = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [2u8; 32],
+            chat_template_jinja: [3u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+        let weights_hex = "deadbeef".repeat(8);
+        let limits = StoreLimits {
+            roots: 4,
+            entries: 34,
+        };
+        let prefix_len = crate::family::kv_disk::MIN_POSITIONS + 16;
+        let prompt_a_prefix: Vec<u32> =
+            (0..prefix_len).map(|i| ((i * 5 + 1) % 30) as u32).collect();
+        let mut prompt_a_ext = prompt_a_prefix.clone();
+        prompt_a_ext.extend_from_slice(&[9, 14, 3, 21]);
+        let prompt_b: Vec<u32> = (0..12).map(|i| ((i * 7 + 3) % 30) as u32).collect();
+        let prompt_c: Vec<u32> = (0..8).map(|i| ((i * 3 + 5) % 30) as u32).collect();
+        let prompts = [&prompt_a_ext, &prompt_b, &prompt_c];
+
+        // Compute solo reference greedy tokens across 3 decode steps for all 3 prompts.
+        let mut solo_toks = Vec::with_capacity(3);
+        for prompt in prompts {
+            let mut r = open_synthetic_mixed_latent_runner(&ml_path, ctx, 4).expect("open solo");
+            r.feed_tokens(&prompt[..prompt.len() - 1], 0)
+                .expect("solo feed");
+            let mut next = *prompt.last().unwrap();
+            let mut emitted = Vec::with_capacity(3);
+            for step_i in 0..3 {
+                let logits = r
+                    .decode_logits(next, prompt.len() - 1 + step_i)
+                    .expect("solo logits");
+                next = argmax(&logits);
+                emitted.push(next);
+            }
+            solo_toks.push(emitted);
+            drop(r);
+        }
+
+        let open_reuse = |layout: &crate::family::step::layout::StepStateLayout| {
+            crate::family::kv_disk::with_test_probe_rate(
+                crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+                || {
+                    HostSnapshotReuse::open_explicit_with_min_disk_entries(
+                        "mixed_latent_disk_test",
+                        "raon1",
+                        "step.raon1.metal",
+                        "metal",
+                        Some(&kv_cfg),
+                        true,
+                        weights_hex.clone(),
+                        &text_id,
+                        layout,
+                        "mixed-latent-f16".into(),
+                        limits,
+                        34,
+                    )
+                },
+            )
+            .expect("open disk reuse")
+        };
+
+        // First process: save prefix under tenant-a and flush `SaveKind::Tip` to disk tier.
+        {
+            let runner = open_synthetic_mixed_latent_runner(&ml_path, ctx, 4).expect("open writer");
+            assert!(runner.supports_full_kv_snapshot());
+            let reuse = open_reuse(runner.state_layout());
+            assert!(reuse.has_disk_tier(), "disk tier must be active");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&disk_dir)
+                    .expect("stat kv-disk")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "kv-disk must be owner-only");
+            }
+            let host = wrap_runner(runner, ctx).with_snapshot_reuse(reuse);
+            let (mut pooled, mut s0) = open_metal_pooled_sessions(host, 2, false).expect("writer");
+            assert!(pooled.has_disk_tier());
+            pooled.set_tenant_scope(Some("tenant-a"));
+            pooled.reset(&mut s0).expect("reset writer");
+            pooled.prefill(&mut s0, &prompt_a_prefix).expect("prefill");
+            assert!(
+                pooled
+                    .save_prefix(&s0, &prompt_a_prefix, SaveKind::Tip)
+                    .expect("save tip"),
+                "expected disk-backed tip snapshot save"
+            );
+            pooled.background_drain();
+            assert!(
+                !pooled.background_pending(),
+                "disk tier flush must complete before restart"
+            );
+        }
+        let persisted_files = std::fs::read_dir(&disk_dir)
+            .expect("read kv-disk")
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| entry.file_name() != "LOCK")
+            .count();
+        assert!(
+            persisted_files > 0,
+            "kv-disk directory must contain persisted manifest or object files beyond LOCK"
+        );
+
+        // Fresh process: restore from disk under tenant isolation and decode in batched window.
+        let tok = test_tokenizer(32);
+        let runner = open_synthetic_mixed_latent_runner(&ml_path, ctx, 4).expect("open reader");
+        let reuse = open_reuse(runner.state_layout());
+        assert!(reuse.has_disk_tier());
+        let host = wrap_runner(runner, ctx)
+            .with_snapshot_reuse(reuse)
+            .with_batched_window(true);
+        assert!(host.batched());
+        let (mut pooled, mut s0) = open_metal_pooled_sessions(host, 3, false).expect("reader");
+        let mut s1 = pooled.new_session().expect("s1");
+        let mut s2 = pooled.new_session().expect("s2");
+
+        pooled.set_tenant_scope(Some("tenant-b"));
+        pooled.reset(&mut s0).expect("reset tenant-b");
+        assert_eq!(
+            pooled
+                .restore_prefix(&mut s0, &prompt_a_ext)
+                .expect("tenant-b restore"),
+            0,
+            "tenant-b must miss tenant-a disk prefix"
+        );
+
+        pooled.set_tenant_scope(Some("tenant-a"));
+        pooled.reset(&mut s0).expect("reset tenant-a");
+        let covered = pooled
+            .restore_prefix(&mut s0, &prompt_a_ext)
+            .expect("tenant-a disk restore");
+        assert_eq!(
+            covered,
+            prompt_a_prefix.len(),
+            "tenant-a must restore saved mixed-latent prefix from disk"
+        );
+        assert_eq!(
+            pooled.prefix_report().expect("report").tier.source,
+            crate::sched::job::PrefixSource::Disk,
+            "restored prefix after full restart must come from disk tier"
+        );
+        pooled
+            .prefill(&mut s0, &prompt_a_ext[covered..])
+            .expect("prefill s0 tail");
+        pooled.reset(&mut s1).expect("reset s1");
+        pooled.prefill(&mut s1, &prompt_b).expect("prefill s1");
+        pooled.reset(&mut s2).expect("reset s2");
+        pooled.prefill(&mut s2, &prompt_c).expect("prefill s2");
+
+        let mut g0 =
+            GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+        let mut g1 =
+            GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+        let mut g2 =
+            GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+        let expected_steps: Vec<[u32; 3]> = (0..3)
+            .map(|s| [solo_toks[0][s], solo_toks[1][s], solo_toks[2][s]])
+            .collect();
+        let mut sessions = [&mut s0, &mut s1, &mut s2];
+        for (step_i, expected_row) in expected_steps.iter().enumerate() {
+            let mut gens = [&mut g0, &mut g1, &mut g2];
+            let out = pooled
+                .decode_window(&mut sessions, &mut gens)
+                .expect("decode_window after disk restore");
+            assert_eq!(out.len(), 3);
+            for (row_idx, (row, &expected_tok)) in out.into_iter().zip(expected_row).enumerate() {
+                let batch = row.expect("window row ok");
+                assert_eq!(
+                    batch.tokens,
+                    vec![expected_tok],
+                    "mixed-latent disk+window step={step_i} row={row_idx}"
+                );
+            }
+        }
     }
 
     #[test]

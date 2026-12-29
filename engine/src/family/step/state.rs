@@ -932,6 +932,17 @@ impl<B> State<B> {
 
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 impl State<crate::kernels::metal::DeviceBuffer> {
+    pub(super) fn metal_visit_formats_supported(
+        k_format: KvFormat,
+        v_format: Option<KvFormat>,
+    ) -> bool {
+        let supported_kv = |f: KvFormat| f == KvFormat::F16 || f == super::layout::KV_INT8_G32;
+        match v_format {
+            Some(vf) => supported_kv(k_format) && supported_kv(vf),
+            None => k_format == KvFormat::F16,
+        }
+    }
+
     fn validate_grow_metal(&self, layout: &StepStateLayout, fed: usize) -> Result<(), EngError> {
         let old_rows = self.rows;
         let new_rows = layout.rows();
@@ -952,7 +963,6 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                     .to_owned(),
             ));
         }
-        let supported_fmt = |f: KvFormat| f == KvFormat::F16 || f == super::layout::KV_INT8_G32;
         for (slot, (src_spec, dst_spec)) in self.visit_meta.iter().zip(target_visits).enumerate() {
             if src_spec.row_shape != dst_spec.row_shape
                 || src_spec.k_format != dst_spec.k_format
@@ -962,8 +972,7 @@ impl State<crate::kernels::metal::DeviceBuffer> {
                 || dst_spec.indexer.is_some()
                 || src_spec.transform != KvTransformMeta::NONE
                 || dst_spec.transform != KvTransformMeta::NONE
-                || !supported_fmt(src_spec.k_format)
-                || src_spec.v_format.is_some_and(|vf| !supported_fmt(vf))
+                || !Self::metal_visit_formats_supported(src_spec.k_format, src_spec.v_format)
             {
                 return Err(EngError::BadRequest(format!(
                     "metal step state grow: attention visit {slot} geometry mismatch or unsupported format"
@@ -1042,9 +1051,10 @@ impl State<crate::kernels::metal::DeviceBuffer> {
     }
 
     /// Reallocates carried state on Metal unified memory to `layout`. Keeps recurrent slots, full
-    /// sliding-window rings, and the first `fed` rows of each linear attention key and value plane
-    /// (`F16` or `Int8G32` row-major, with no transform or indexer). Leaves slack above `fed`
-    /// zeroed. Keeps the lifecycle epoch and advances the backing generation.
+    /// sliding-window rings, and the first `fed` rows of each linear attention plane (`F16` or
+    /// `Int8G32` row-major K+V planes, or `F16` single-plane states, with no transform or indexer).
+    /// Leaves slack above `fed` zeroed. Keeps the lifecycle epoch and advances the backing
+    /// generation.
     pub(crate) fn grow_metal(
         &self,
         ctx: &crate::kernels::metal::MetalContext,
@@ -1111,17 +1121,16 @@ impl State<crate::kernels::metal::DeviceBuffer> {
     }
 
     /// Reports whether this Metal state can round-trip canonical full-KV snapshots (`F16` and
-    /// `KV_INT8_G32` row-major planes without derived rings, indexers, or KV transforms).
+    /// `KV_INT8_G32` K+V planes, or `F16` single-plane states, without derived rings, indexers, or
+    /// KV transforms).
     pub(crate) fn supports_metal_snapshot(&self) -> bool {
         if self.derived_ring {
             return false;
         }
-        let supported_fmt = |f: KvFormat| f == KvFormat::F16 || f == super::layout::KV_INT8_G32;
         self.visit_meta.iter().all(|spec| {
             spec.indexer.is_none()
                 && spec.transform == KvTransformMeta::NONE
-                && supported_fmt(spec.k_format)
-                && spec.v_format.is_none_or(supported_fmt)
+                && Self::metal_visit_formats_supported(spec.k_format, spec.v_format)
         })
     }
 

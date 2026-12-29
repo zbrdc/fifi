@@ -2450,12 +2450,13 @@ impl MetalStepRunner {
                 rec.record_floats,
             );
         }
-        let supported_fmt = |f: KvFormat| f == KvFormat::F16 || f == KV_INT8_G32;
         for (slot, visit) in self.state_layout.attention().iter().enumerate() {
             if visit.indexer.is_some()
                 || visit.transform != KvTransformMeta::NONE
-                || !supported_fmt(visit.k_format)
-                || visit.v_format.is_some_and(|vf| !supported_fmt(vf))
+                || !State::<MetalBuffer>::metal_visit_formats_supported(
+                    visit.k_format,
+                    visit.v_format,
+                )
             {
                 return Err(EngError::BadRequest(format!(
                     "{}: pooled Metal state visit {slot} uses unsupported format, transform, or indexer",
@@ -2466,15 +2467,7 @@ impl MetalStepRunner {
                 Some(vf) => {
                     AttentionSpec::asymmetric(visit.k_format, vf, visit.row_shape, visit.sliding)
                 }
-                None if visit.k_format == KvFormat::F16 => {
-                    AttentionSpec::single_plane(visit.k_format, visit.row_shape, visit.sliding)
-                }
-                None => {
-                    return Err(EngError::BadRequest(format!(
-                        "{}: pooled Metal single-plane state visit {slot} requires F16 (got {:?})",
-                        self.family, visit.k_format
-                    )));
-                }
+                None => AttentionSpec::single_plane(visit.k_format, visit.row_shape, visit.sliding),
             };
             builder = builder.push_attention(spec);
         }
