@@ -23,7 +23,7 @@ use std::mem::offset_of;
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 use crate::kernels::cuda::resident::matvec_q::QuantType;
-use crate::weights::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID};
+use crate::weights::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
 
 const _: () = assert!(
     cfg!(target_endian = "little"),
@@ -36,7 +36,7 @@ pub(in crate::kernels::cuda) const MAX_USED: usize = 32;
 /// Bytes of one q8_1 block of 32 activation values.
 const Q8_1_BLOCK: usize = 36;
 
-/// Byte offsets and lengths of the four read-only lookup tables inside one device buffer.
+/// Byte offsets and lengths of the six read-only lookup tables inside one device buffer.
 const IQ1S_TABLE_OFFSET: usize = 0;
 const IQ1S_TABLE_BYTES: usize = 2048 * 4;
 const IQ2XXS_TABLE_OFFSET: usize = IQ1S_TABLE_OFFSET + IQ1S_TABLE_BYTES;
@@ -45,9 +45,13 @@ const IQ2XS_TABLE_OFFSET: usize = IQ2XXS_TABLE_OFFSET + IQ2XXS_TABLE_BYTES;
 const IQ2XS_TABLE_BYTES: usize = 512 * 8;
 const IQ2S_TABLE_OFFSET: usize = IQ2XS_TABLE_OFFSET + IQ2XS_TABLE_BYTES;
 const IQ2S_TABLE_BYTES: usize = 1024 * 8;
+const IQ3XXS_TABLE_OFFSET: usize = IQ2S_TABLE_OFFSET + IQ2S_TABLE_BYTES;
+const IQ3XXS_TABLE_BYTES: usize = 256 * 4;
+const IQ3S_TABLE_OFFSET: usize = IQ3XXS_TABLE_OFFSET + IQ3XXS_TABLE_BYTES;
+const IQ3S_TABLE_BYTES: usize = 512 * 4;
 
 /// Total byte size of the shared read-only IQ lookup table buffer uploaded once per context.
-pub(in crate::kernels::cuda) const IQ_TABLES_BYTES: usize = IQ2S_TABLE_OFFSET + IQ2S_TABLE_BYTES;
+pub(in crate::kernels::cuda) const IQ_TABLES_BYTES: usize = IQ3S_TABLE_OFFSET + IQ3S_TABLE_BYTES;
 
 /// Mirror of `inference_cuda_matvec_expert_q_args` (`matvec_expert_q.h`), field for field.
 #[repr(C)]
@@ -101,7 +105,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// True for the ten GGUF types implemented by `matvec_expert_q.cu`.
+/// True for the thirteen GGUF types implemented by `matvec_expert_q.cu`.
 pub(in crate::kernels::cuda) fn supports(ty: QuantType) -> bool {
     matches!(
         ty,
@@ -115,17 +119,22 @@ pub(in crate::kernels::cuda) fn supports(ty: QuantType) -> bool {
             | QuantType::Iq2Xxs
             | QuantType::Iq2Xs
             | QuantType::Iq2S
+            | QuantType::Iq3Xxs
+            | QuantType::Iq3S
+            | QuantType::Iq4Xs
     )
 }
 
 /// Byte `(offset, len, align)` of `ty`'s read-only lookup table inside the shared device buffer,
-/// or `None` for the six formats that require no device table.
+/// or `None` for the seven formats that require no device table.
 pub(in crate::kernels::cuda) fn table_layout(ty: QuantType) -> Option<(usize, usize, usize)> {
     match ty {
         QuantType::Iq1S => Some((IQ1S_TABLE_OFFSET, IQ1S_TABLE_BYTES, 4)),
         QuantType::Iq2Xxs => Some((IQ2XXS_TABLE_OFFSET, IQ2XXS_TABLE_BYTES, 8)),
         QuantType::Iq2Xs => Some((IQ2XS_TABLE_OFFSET, IQ2XS_TABLE_BYTES, 8)),
         QuantType::Iq2S => Some((IQ2S_TABLE_OFFSET, IQ2S_TABLE_BYTES, 8)),
+        QuantType::Iq3Xxs => Some((IQ3XXS_TABLE_OFFSET, IQ3XXS_TABLE_BYTES, 4)),
+        QuantType::Iq3S => Some((IQ3S_TABLE_OFFSET, IQ3S_TABLE_BYTES, 4)),
         _ => None,
     }
 }
@@ -146,7 +155,7 @@ fn pack_iq1s_word(point: u64) -> u32 {
     word
 }
 
-/// Builds the 22 KiB read-only table image from the single-source CPU constants in
+/// Builds the 25 KiB read-only table image from the single-source CPU constants in
 /// `weights/gguf_tables.rs`, ready to upload once per [`CudaContext`].
 pub(in crate::kernels::cuda) fn build_iq_tables() -> Vec<u8> {
     let mut out = Vec::with_capacity(IQ_TABLES_BYTES);
@@ -160,6 +169,12 @@ pub(in crate::kernels::cuda) fn build_iq_tables() -> Vec<u8> {
         out.extend_from_slice(&point.to_le_bytes());
     }
     for &point in &IQ2S_GRID {
+        out.extend_from_slice(&point.to_le_bytes());
+    }
+    for &point in &IQ3XXS_GRID {
+        out.extend_from_slice(&point.to_le_bytes());
+    }
+    for &point in &IQ3S_GRID {
         out.extend_from_slice(&point.to_le_bytes());
     }
     debug_assert_eq!(out.len(), IQ_TABLES_BYTES);
@@ -371,10 +386,13 @@ mod tests {
     fn iq_table_image_packs_cpu_constants_at_aligned_offsets() {
         let img = build_iq_tables();
         assert_eq!(img.len(), IQ_TABLES_BYTES);
+        assert_eq!(IQ_TABLES_BYTES, 25_600);
         assert_eq!(IQ1S_TABLE_OFFSET % 8, 0);
         assert_eq!(IQ2XXS_TABLE_OFFSET % 8, 0);
         assert_eq!(IQ2XS_TABLE_OFFSET % 8, 0);
         assert_eq!(IQ2S_TABLE_OFFSET % 8, 0);
+        assert_eq!(IQ3XXS_TABLE_OFFSET % 4, 0);
+        assert_eq!(IQ3S_TABLE_OFFSET % 4, 0);
         // Spot-check first and last entries of each sub-table.
         assert_eq!(
             u32::from_le_bytes(img[0..4].try_into().unwrap()),
@@ -411,6 +429,39 @@ mod tests {
                     .unwrap()
             ),
             IQ2S_GRID[0]
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                img[IQ3XXS_TABLE_OFFSET..IQ3XXS_TABLE_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            IQ3XXS_GRID[0]
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                img[IQ3XXS_TABLE_OFFSET + IQ3XXS_TABLE_BYTES - 4
+                    ..IQ3XXS_TABLE_OFFSET + IQ3XXS_TABLE_BYTES]
+                    .try_into()
+                    .unwrap()
+            ),
+            IQ3XXS_GRID[255]
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                img[IQ3S_TABLE_OFFSET..IQ3S_TABLE_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            IQ3S_GRID[0]
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                img[IQ3S_TABLE_OFFSET + IQ3S_TABLE_BYTES - 4..IQ3S_TABLE_OFFSET + IQ3S_TABLE_BYTES]
+                    .try_into()
+                    .unwrap()
+            ),
+            IQ3S_GRID[511]
         );
     }
 
@@ -504,6 +555,24 @@ mod tests {
         iq2s.table = Some((4 << 20, IQ2S_TABLE_BYTES));
         assert_eq!(verdict(&device, &iq2s), Ok(()));
 
+        // IQ3_XXS, IQ3_S (4-byte aligned tables), and IQ4_XS (no table) succeed.
+        let mut iq3xxs = VALID;
+        iq3xxs.ty = QuantType::Iq3Xxs;
+        iq3xxs.w_stack.1 = 16 * 65 * 3 * 98;
+        iq3xxs.table = Some((4 << 20, IQ3XXS_TABLE_BYTES));
+        assert_eq!(verdict(&device, &iq3xxs), Ok(()));
+
+        let mut iq3s = VALID;
+        iq3s.ty = QuantType::Iq3S;
+        iq3s.w_stack.1 = 16 * 65 * 3 * 110;
+        iq3s.table = Some((4 << 20, IQ3S_TABLE_BYTES));
+        assert_eq!(verdict(&device, &iq3s), Ok(()));
+
+        let mut iq4xs = VALID;
+        iq4xs.ty = QuantType::Iq4Xs;
+        iq4xs.w_stack.1 = 16 * 65 * 3 * 136;
+        assert_eq!(verdict(&device, &iq4xs), Ok(()));
+
         type Case = (&'static str, fn(&mut Layout));
         let cases: &[Case] = &[
             ("unsupported type", |l| l.ty = QuantType::Q3K),
@@ -547,6 +616,21 @@ mod tests {
                 l.w_stack.1 = 16 * 65 * 3 * 50;
                 l.table = None;
             }),
+            ("missing table on IQ3_XXS", |l| {
+                l.ty = QuantType::Iq3Xxs;
+                l.w_stack.1 = 16 * 65 * 3 * 98;
+                l.table = None;
+            }),
+            ("missing table on IQ3_S", |l| {
+                l.ty = QuantType::Iq3S;
+                l.w_stack.1 = 16 * 65 * 3 * 110;
+                l.table = None;
+            }),
+            ("unexpected table on IQ4_XS", |l| {
+                l.ty = QuantType::Iq4Xs;
+                l.w_stack.1 = 16 * 65 * 3 * 136;
+                l.table = Some((4 << 20, IQ3XXS_TABLE_BYTES));
+            }),
         ];
         for &(name, edit) in cases {
             let mut layout = VALID;
@@ -570,6 +654,19 @@ mod tests {
         let mut bad_overlap = iq2s;
         bad_overlap.y.0 = 4 << 20;
         assert_eq!(verdict(&device, &bad_overlap), Err(invalid_argument()));
+
+        // IQ3_XXS / IQ3_S table alignment (4B), exact size, and y overlap checks.
+        let mut bad_iq3xxs_align = iq3xxs;
+        bad_iq3xxs_align.table = Some(((4 << 20) + 2, IQ3XXS_TABLE_BYTES));
+        assert_eq!(verdict(&device, &bad_iq3xxs_align), Err(invalid_argument()));
+
+        let mut bad_iq3s_size = iq3s;
+        bad_iq3s_size.table = Some((4 << 20, IQ3S_TABLE_BYTES - 4));
+        assert_eq!(verdict(&device, &bad_iq3s_size), Err(invalid_argument()));
+
+        let mut bad_iq3s_overlap = iq3s;
+        bad_iq3s_overlap.y.0 = 4 << 20;
+        assert_eq!(verdict(&device, &bad_iq3s_overlap), Err(invalid_argument()));
 
         // out_slots bounds, alignment, and y overlap checks.
         let mut scattered = VALID;
@@ -700,6 +797,22 @@ mod tests {
                 a.ty = 42;
                 a.k = 96;
             }),
+            ("IQ3_XXS k off 256 grid", |a| {
+                a.ty = 18;
+                a.k = 384;
+                a.table = 0x200_0000;
+                a.table_bytes = IQ3XXS_TABLE_BYTES;
+            }),
+            ("IQ3_S k off 256 grid", |a| {
+                a.ty = 21;
+                a.k = 384;
+                a.table = 0x200_0000;
+                a.table_bytes = IQ3S_TABLE_BYTES;
+            }),
+            ("IQ4_XS k off 256 grid", |a| {
+                a.ty = 23;
+                a.k = 384;
+            }),
             ("rows 0", |a| a.rows = 0),
             ("n_expert 0", |a| a.n_expert = 0),
             ("n_used 0", |a| a.n_used = 0),
@@ -736,6 +849,26 @@ mod tests {
                 a.ty = 22;
                 a.table = 0x200_0004;
                 a.table_bytes = IQ2S_TABLE_BYTES;
+            }),
+            ("null table on IQ3_XXS", |a| {
+                a.ty = 18;
+                a.table = 0;
+                a.table_bytes = IQ3XXS_TABLE_BYTES;
+            }),
+            ("wrong table size on IQ3_S", |a| {
+                a.ty = 21;
+                a.table = 0x200_0000;
+                a.table_bytes = IQ3S_TABLE_BYTES - 4;
+            }),
+            ("misaligned table on IQ3_XXS", |a| {
+                a.ty = 18;
+                a.table = 0x200_0002;
+                a.table_bytes = IQ3XXS_TABLE_BYTES;
+            }),
+            ("non-null table on IQ4_XS", |a| {
+                a.ty = 23;
+                a.table = 0x200_0000;
+                a.table_bytes = IQ3XXS_TABLE_BYTES;
             }),
             ("y_slots without out_slots", |a| a.y_slots = 8),
             ("out_slots with short y_slots", |a| {

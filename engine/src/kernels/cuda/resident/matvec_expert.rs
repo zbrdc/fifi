@@ -2,12 +2,12 @@
 //! [`CudaContext::matvec_expert`] queues ONE launch for the used slots, with the per-slot expert
 //! ids read on the DEVICE when the kernel runs (the router's `ids` buffer), and returns when it
 //! is queued. It allocates nothing, copies nothing and never synchronizes — with one lazy
-//! exception on [`ExpertKernel::InHouse`] for the four table-backed codebook formats (`IQ1_S`,
-//! `IQ2_XXS`, `IQ2_XS`, `IQ2_S`): the first launch uploads a shared 22 KiB read-only lookup table
-//! buffer once per [`CudaContext`]. Call [`CudaContext::ensure_iq_expert_tables`] before opening a
-//! CUDA graph capture if any of those four formats will run on [`ExpertKernel::InHouse`] inside
-//! the capture without an earlier eager launch; every subsequent launch (and every non-table
-//! format) allocates and copies nothing.
+//! exception on [`ExpertKernel::InHouse`] for the six table-backed codebook formats (`IQ1_S`,
+//! `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`): the first launch uploads a shared 25 KiB
+//! read-only lookup table buffer once per [`CudaContext`]. Call
+//! [`CudaContext::ensure_iq_expert_tables`] before opening a CUDA graph capture if any of those
+//! six formats will run on [`ExpertKernel::InHouse`] inside the capture without an earlier eager
+//! launch; every subsequent launch (and every non-table format) allocates and copies nothing.
 //!
 //! `w_stack` holds `n_expert` experts of `rows` x `k` native blocks back to back; `x_q8` holds one
 //! shared padded activation row (`x_per_slot` false, the gate/up view: every slot reads row 0) or
@@ -27,9 +27,10 @@
 //! `ids`. A refused call changes nothing.
 //!
 //! [`ExpertKernel::of`] routes each [`QuantType`] ([`QuantType::expert_uses_window`]) to either
-//! the in-house sub-warp routed-expert kernel (`native/resident/matvec_expert_q.cu`, serving Q4_K,
-//! Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, and IQ2_S) or the in-house window
-//! kernel (`native/resident/matvec_gguf.cu`). [`CudaContext::matvec_expert_on`] names the kernel
+//! the in-house sub-warp routed-expert kernel (`native/resident/matvec_expert_q.cu`, implementing
+//! 13 formats: Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+//! and IQ4_XS. Default route currently covers the first 10) or the in-house window kernel
+//! (`native/resident/matvec_gguf.cu`). [`CudaContext::matvec_expert_on`] names the kernel
 //! explicitly for comparisons.
 
 use crate::EngError;
@@ -52,8 +53,9 @@ pub(crate) enum ExpertKernel {
     /// The in-house window kernel (`matvec_gguf.cu`): any row count, up to 32 used slots per launch.
     Window,
     /// The in-house sub-warp routed-expert kernel (`matvec_expert_q.cu`): any row count, up to
-    /// 32 used slots per launch, serving Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0, IQ1_S, IQ2_XXS,
-    /// IQ2_XS, and IQ2_S.
+    /// 32 used slots per launch, implementing 13 formats (Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0,
+    /// IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, and IQ4_XS). Default route currently covers
+    /// the first 10.
     InHouse,
 }
 

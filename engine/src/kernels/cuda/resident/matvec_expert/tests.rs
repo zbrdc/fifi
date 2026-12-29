@@ -1711,6 +1711,11 @@ const INHOUSE_TYPES: [QuantType; 10] = [
     QuantType::Iq2S,
 ];
 
+/// Implemented in `matvec_expert_q.cu` for explicit `ExpertKernel::InHouse` qualification before
+/// flipping default dispatch away from `ExpertKernel::Window`.
+const INHOUSE_CANDIDATE_TYPES: [QuantType; 3] =
+    [QuantType::Iq3Xxs, QuantType::Iq3S, QuantType::Iq4Xs];
+
 const WINDOW_EXPERT_TYPES: [QuantType; 8] = [
     QuantType::Q40,
     QuantType::Q5K,
@@ -2353,7 +2358,7 @@ fn inhouse_expert_bench() {
     let ctx = CudaContext::new().expect("context");
     let stream = ctx.stream().expect("stream");
     type BenchCase<'a> = (&'a str, QuantType, usize, usize, usize, usize, bool, bool);
-    let cases: [BenchCase<'_>; 14] = [
+    let cases: [BenchCase<'_>; 20] = [
         (
             "gu_512x2048",
             QuantType::Q4K,
@@ -2494,6 +2499,66 @@ fn inhouse_expert_bench() {
             false,
             false,
         ),
+        (
+            "gu_2304x2304",
+            QuantType::Iq3Xxs,
+            128,
+            8,
+            2304,
+            2304,
+            false,
+            false,
+        ),
+        (
+            "gu_glu_2304x2304",
+            QuantType::Iq3Xxs,
+            128,
+            8,
+            2304,
+            2304,
+            false,
+            true,
+        ),
+        (
+            "gu_2304x2304",
+            QuantType::Iq3S,
+            128,
+            8,
+            2304,
+            2304,
+            false,
+            false,
+        ),
+        (
+            "gu_glu_2304x2304",
+            QuantType::Iq3S,
+            128,
+            8,
+            2304,
+            2304,
+            false,
+            true,
+        ),
+        (
+            "gu_2304x2304",
+            QuantType::Iq4Xs,
+            128,
+            8,
+            2304,
+            2304,
+            false,
+            false,
+        ),
+        (
+            "gu_glu_2304x2304",
+            QuantType::Iq4Xs,
+            128,
+            8,
+            2304,
+            2304,
+            false,
+            true,
+        ),
     ];
     for (label, ty, n_expert, n_used, rows, k, x_per_slot, has_gate) in cases {
         let w_bytes = ty.weight_bytes(rows * n_expert, k).expect("w");
@@ -2539,6 +2604,9 @@ fn inhouse_expert_bench() {
                 | QuantType::Iq2Xxs
                 | QuantType::Iq2Xs
                 | QuantType::Iq2S
+                | QuantType::Iq3Xxs
+                | QuantType::Iq3S
+                | QuantType::Iq4Xs
         ) {
             let win_us = bench(&ctx, &stream, 200, &|| launch(ExpertKernel::Window));
             println!(
@@ -2978,4 +3046,348 @@ fn routed_out_slots_scatter_and_miss_skip_match_dense_across_window_and_inhouse(
         testkit::read_bytes(&ctx, &guard_y, y_bytes),
         vec![0xA5; y_bytes]
     );
+}
+
+fn verify_candidate_modes_and_id_guard(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    ty: QuantType,
+    seed_base: u32,
+) {
+    use crate::kernels::cuda::resident::matvec_gguf_f32::tests::fixture;
+    assert_eq!(ExpertKernel::of(ty), ExpertKernel::Window);
+    let (k, rows, stride) = (512_usize, 65_usize, 88_usize);
+    let (w_bytes, _) = fixture(ty, rows * N_EXPERT, k, 0, seed_base);
+    let (g_bytes, _) = fixture(ty, rows * N_EXPERT, k, 0, seed_base + 0x100);
+    let w_stack = testkit::upload_bytes(ctx, &w_bytes);
+    let g_stack = testkit::upload_bytes(ctx, &g_bytes);
+    let x_shared_f32: Vec<f32> = (0..k)
+        .map(|i| ((i * 7 % 29) as f32 - 14.0) * 0.01)
+        .collect();
+    let x_slot_f32: Vec<f32> = (0..N_USED * k)
+        .map(|i| ((i * 11 % 31) as f32 - 15.0) * 0.01)
+        .collect();
+    let (x_shared, x_shared_bytes) = quantize_test_rows(ctx, stream, &x_shared_f32, k, 1);
+    let (x_slot, x_slot_bytes) = quantize_test_rows(ctx, stream, &x_slot_f32, k, N_USED);
+    let x_shared_host = testkit::read_bytes(ctx, &x_shared, x_shared_bytes);
+    let x_slot_host = testkit::read_bytes(ctx, &x_slot, x_slot_bytes);
+    let ids = ids_buffer(ctx, &IDS);
+    let y_total = stride * N_USED * 4;
+    let y_active = (stride * (N_USED - 1) + rows) * 4;
+
+    for (tag, x_per_slot, has_gate, fill) in [
+        ("shared", false, false, 0xAA_u8),
+        ("per_slot", true, false, 0x55_u8),
+        ("glu", false, true, 0xCC_u8),
+    ] {
+        let (x_buf, x_len, x_host) = if x_per_slot {
+            (&x_slot, x_slot_bytes, &x_slot_host)
+        } else {
+            (&x_shared, x_shared_bytes, &x_shared_host)
+        };
+        let y = testkit::upload_filled(ctx, fill, y_total);
+        ctx.matvec_expert_on(
+            stream,
+            ExpertMatvecCall {
+                ty,
+                w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
+                ids: ids.range(0, N_USED * 4).expect("ids"),
+                x_q8: x_buf.range(0, x_len).expect("x"),
+                x_per_slot,
+                y: y.range(0, y_active).expect("y"),
+                y_slot_stride: stride,
+                k,
+                rows,
+                n_expert: N_EXPERT,
+                n_used: N_USED,
+                glu_gate: has_gate.then(|| g_stack.range(0, g_bytes.len()).expect("g")),
+            },
+            ExpertKernel::InHouse,
+        )
+        .unwrap_or_else(|err| panic!("candidate {ty:?} {tag}: {err:?}"));
+        stream.synchronize().expect("drain");
+        let ours = testkit::read_bytes(ctx, &y, y_total);
+        for slot in 0..N_USED {
+            for &b in &ours[slot * stride * 4 + rows * 4..(slot + 1) * stride * 4] {
+                assert_eq!(b, fill, "candidate {ty:?} {tag} slot {slot}: gap modified");
+            }
+        }
+        let want = host_expert_reference(
+            ty,
+            &w_bytes,
+            has_gate.then_some(g_bytes.as_slice()),
+            x_host,
+            &IDS,
+            x_per_slot,
+            k,
+            rows,
+            stride,
+        );
+        check_rel_rms(
+            &format!("candidate {ty:?} {tag}"),
+            &bytes_to_f32(&ours),
+            &want,
+            stride,
+            rows,
+            N_USED,
+        );
+    }
+
+    let bad_ids_vec: [i32; 4] = [-1, 0, N_EXPERT as i32, 3];
+    let bad_ids = ids_buffer(ctx, &bad_ids_vec);
+    let bad_y_bytes = 4 * stride * 4;
+    let bad_y = testkit::upload_filled(ctx, 0xA5, bad_y_bytes);
+    ctx.matvec_expert_on(
+        stream,
+        ExpertMatvecCall {
+            ty,
+            w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
+            ids: bad_ids.range(0, 16).expect("bad ids"),
+            x_q8: x_shared.range(0, x_shared_bytes).expect("x"),
+            x_per_slot: false,
+            y: bad_y.range(0, (3 * stride + rows) * 4).expect("y"),
+            y_slot_stride: stride,
+            k,
+            rows,
+            n_expert: N_EXPERT,
+            n_used: 4,
+            glu_gate: None,
+        },
+        ExpertKernel::InHouse,
+    )
+    .unwrap_or_else(|err| panic!("candidate {ty:?} id guard: {err:?}"));
+    stream.synchronize().expect("drain");
+    let bad_out = testkit::read_bytes(ctx, &bad_y, bad_y_bytes);
+    for (slot, &id) in bad_ids_vec.iter().enumerate() {
+        if id < 0 || id >= N_EXPERT as i32 {
+            let slot_slice = &bad_out[slot * stride * 4..slot * stride * 4 + rows * 4];
+            for (r, word) in slot_slice.as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(
+                    u32::from_le_bytes(*word),
+                    NAN_BITS,
+                    "candidate {ty:?} faulted slot {slot} row {r}: expected quiet NaN"
+                );
+            }
+        }
+    }
+}
+
+fn verify_candidate_scatter_padded_and_graph(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    ty: QuantType,
+    seed_base: u32,
+) {
+    use crate::kernels::cuda::resident::matvec_gguf_f32::tests::fixture;
+    let (n_used, y_slots_total, k, rows, stride) =
+        (6_usize, 8_usize, 512_usize, 65_usize, 72_usize);
+    let scatter: [i32; 6] = [5, -1, 1, 7, -1, 2];
+    let slot_ids: [i32; 6] = [4, 99, 11, 2, 15, 7];
+    let slot_ids_dev = ids_buffer(ctx, &slot_ids);
+    let out_slots_dev = ids_buffer(ctx, &scatter);
+    let (w_bytes, _) = fixture(ty, rows * N_EXPERT, k, 0, seed_base);
+    let w_stack = testkit::upload_bytes(ctx, &w_bytes);
+    let x_f32: Vec<f32> = (0..k)
+        .map(|i| ((i * 17 % 41) as f32 - 20.0) * 0.01)
+        .collect();
+    let (x_shared, x_shared_bytes) = quantize_test_rows(ctx, stream, &x_f32, k, 1);
+    let y_bytes = ((y_slots_total - 1) * stride + rows) * 4;
+    let got_y = testkit::upload_filled(ctx, 0xA5, y_bytes + 16);
+    ctx.matvec_expert_routed_on(
+        stream,
+        ExpertMatvecCall {
+            ty,
+            w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
+            ids: slot_ids_dev.range(0, n_used * 4).expect("ids"),
+            x_q8: x_shared.range(0, x_shared_bytes).expect("x"),
+            x_per_slot: false,
+            y: got_y.range(4, y_bytes).expect("y"),
+            y_slot_stride: stride,
+            k,
+            rows,
+            n_expert: N_EXPERT,
+            n_used,
+            glu_gate: None,
+        },
+        ExpertKernel::InHouse,
+        Some(out_slots_dev.range(0, n_used * 4).expect("out_slots")),
+        y_slots_total,
+    )
+    .unwrap_or_else(|err| panic!("candidate {ty:?} scatter: {err:?}"));
+    stream.synchronize().expect("drain");
+    let raw = testkit::read_bytes(ctx, &got_y, y_bytes + 16);
+    assert_eq!(&raw[..4], &[0xA5; 4], "candidate {ty:?} left redzone");
+    assert_eq!(
+        &raw[y_bytes + 4..],
+        &[0xA5; 12],
+        "candidate {ty:?} right redzone"
+    );
+    let mut touched = [false; 8];
+    for (slot, &rank) in scatter.iter().enumerate() {
+        if rank < 0 {
+            continue;
+        }
+        let r = rank as usize;
+        touched[r] = true;
+        let single_id = ids_buffer(ctx, &[slot_ids[slot]]);
+        let ref_y = testkit::upload_filled(ctx, 0x5A, rows * 4);
+        ctx.matvec_expert_on(
+            stream,
+            ExpertMatvecCall {
+                ty,
+                w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
+                ids: single_id.range(0, 4).expect("id"),
+                x_q8: x_shared.range(0, x_shared_bytes).expect("x"),
+                x_per_slot: false,
+                y: ref_y.range(0, rows * 4).expect("ref y"),
+                y_slot_stride: rows,
+                k,
+                rows,
+                n_expert: N_EXPERT,
+                n_used: 1,
+                glu_gate: None,
+            },
+            ExpertKernel::InHouse,
+        )
+        .expect("single ref");
+        stream.synchronize().expect("drain");
+        let off = 4 + r * stride * 4;
+        assert_eq!(
+            &raw[off..off + rows * 4],
+            testkit::read_bytes(ctx, &ref_y, rows * 4).as_slice(),
+            "candidate {ty:?} scatter rank {r} mismatch"
+        );
+    }
+    for (r, &hit) in touched.iter().enumerate() {
+        if !hit {
+            let base = 4 + r * stride * 4;
+            assert!(
+                raw[base..base + rows * 4].iter().all(|&b| b == 0xA5),
+                "candidate {ty:?} skipped rank {r} touched"
+            );
+        }
+    }
+
+    // Padded activation row stride (k = 768 -> padded q8_1 stride > 24 * 36) with x_per_slot.
+    let (pk, prows) = (768_usize, 64_usize);
+    assert!(q8_1_bytes(pk, 1).expect("qrow") > (pk / 32) * 36);
+    let (pw_bytes, _) = fixture(ty, prows * N_EXPERT, pk, 0, seed_base + 0x200);
+    let pw_stack = testkit::upload_bytes(ctx, &pw_bytes);
+    let px_f32: Vec<f32> = (0..N_USED * pk)
+        .map(|i| ((i * 19 % 31) as f32 - 15.0) * 0.01)
+        .collect();
+    let (px_q8, px_bytes) = quantize_test_rows(ctx, stream, &px_f32, pk, N_USED);
+    let px_host = testkit::read_bytes(ctx, &px_q8, px_bytes);
+    let pids = ids_buffer(ctx, &IDS);
+    let py_bytes = N_USED * prows * 4;
+    let py = testkit::upload_filled(ctx, 0xAA, py_bytes);
+    ctx.matvec_expert_on(
+        stream,
+        ExpertMatvecCall {
+            ty,
+            w_stack: pw_stack.range(0, pw_bytes.len()).expect("w"),
+            ids: pids.range(0, N_USED * 4).expect("ids"),
+            x_q8: px_q8.range(0, px_bytes).expect("x"),
+            x_per_slot: true,
+            y: py.range(0, py_bytes).expect("y"),
+            y_slot_stride: prows,
+            k: pk,
+            rows: prows,
+            n_expert: N_EXPERT,
+            n_used: N_USED,
+            glu_gate: None,
+        },
+        ExpertKernel::InHouse,
+    )
+    .unwrap_or_else(|err| panic!("candidate {ty:?} padded k=768: {err:?}"));
+    stream.synchronize().expect("drain");
+    let pwant = host_expert_reference(ty, &pw_bytes, None, &px_host, &IDS, true, pk, prows, prows);
+    check_rel_rms(
+        &format!("candidate {ty:?} padded k=768"),
+        &bytes_to_f32(&testkit::read_bytes(ctx, &py, py_bytes)),
+        &pwant,
+        prows,
+        prows,
+        N_USED,
+    );
+
+    // CUDA graph capture + replay with rewritten ids after pre-warming IQ tables.
+    let g_ids = ids_buffer(ctx, &IDS);
+    let cap_y = testkit::upload_filled(ctx, 0xAA, N_USED * rows * 4);
+    let plan = CapturePlan {
+        pins: &[],
+        holds: Vec::new(),
+    };
+    let (graph, ()) = ctx
+        .capture(stream, plan, || {
+            ctx.matvec_expert_on(
+                stream,
+                ExpertMatvecCall {
+                    ty,
+                    w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
+                    ids: g_ids.range(0, N_USED * 4).expect("ids"),
+                    x_q8: x_shared.range(0, x_shared_bytes).expect("x"),
+                    x_per_slot: false,
+                    y: cap_y.range(0, N_USED * rows * 4).expect("y"),
+                    y_slot_stride: rows,
+                    k,
+                    rows,
+                    n_expert: N_EXPERT,
+                    n_used: N_USED,
+                    glu_gate: None,
+                },
+                ExpertKernel::InHouse,
+            )
+        })
+        .unwrap_or_else(|err| panic!("candidate {ty:?} graph capture: {err:?}"));
+    assert_eq!(graph.nodes(), 1, "candidate {ty:?}: expected 1 graph node");
+    let rotated: [i32; N_USED] = [9, 1, 15, 7, 3, 3, 0, 15];
+    let rotated_bytes: Vec<u8> = rotated.iter().flat_map(|id| id.to_le_bytes()).collect();
+    g_ids
+        .write_at(stream, 0, &rotated_bytes)
+        .expect("rewrite ids");
+    graph.launch(stream).expect("replay");
+    stream.synchronize().expect("drain replay");
+    let eager_y = testkit::upload_filled(ctx, 0x55, N_USED * rows * 4);
+    ctx.matvec_expert_on(
+        stream,
+        ExpertMatvecCall {
+            ty,
+            w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
+            ids: g_ids.range(0, N_USED * 4).expect("ids"),
+            x_q8: x_shared.range(0, x_shared_bytes).expect("x"),
+            x_per_slot: false,
+            y: eager_y.range(0, N_USED * rows * 4).expect("y"),
+            y_slot_stride: rows,
+            k,
+            rows,
+            n_expert: N_EXPERT,
+            n_used: N_USED,
+            glu_gate: None,
+        },
+        ExpertKernel::InHouse,
+    )
+    .expect("eager ref");
+    stream.synchronize().expect("drain eager");
+    assert_eq!(
+        testkit::read_bytes(ctx, &cap_y, N_USED * rows * 4),
+        testkit::read_bytes(ctx, &eager_y, N_USED * rows * 4),
+        "candidate {ty:?}: graph replay mismatch"
+    );
+}
+
+#[test]
+fn inhouse_expert_matvec_matches_reference_for_iq3_and_iq4xs() {
+    if !testkit::device_present("inhouse_expert_matvec_matches_reference_for_iq3_and_iq4xs") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    ctx.ensure_iq_expert_tables()
+        .expect("pre-warm IQ lookup tables before capture");
+    for (ti, &ty) in INHOUSE_CANDIDATE_TYPES.iter().enumerate() {
+        let seed_base = 0xD400 + (ti as u32) * 0x1000;
+        verify_candidate_modes_and_id_guard(&ctx, &stream, ty, seed_base);
+        verify_candidate_scatter_padded_and_graph(&ctx, &stream, ty, seed_base);
+    }
 }

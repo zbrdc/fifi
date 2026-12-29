@@ -1,19 +1,19 @@
 /*
- * In-house routed-expert q8_1 matvec for ten native GGUF formats (Q4_K, Q5_0, Q6_K, Q8_0,
- * IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S). No vendored headers, no shared memory, no
- * block-level barriers, and no constant-bank or static device lookup tables.
+ * In-house routed-expert q8_1 matvec for thirteen native GGUF formats (Q4_K, Q5_0, Q6_K, Q8_0,
+ * IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS). No vendored headers, no
+ * shared memory, no block-level barriers, and no constant-bank or static device lookup tables.
  *
  * Geometry:
  * - Standard quantized formats (Q4_K, Q5_0, Q6_K, Q8_0) run 4 warps per CTA (128 threads) with
  *   LanesPerRow in {8, 16, 32} selected by total active output rows and k divisibility. At
  *   LanesPerRow = 8, four rows in a warp share the same q8_1 window through L1 warp broadcast and
  *   reduce with a 3-step sub-warp XOR tree.
- * - Codebook and 2-bit formats (IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S) run plain dots at
- *   2 warps per CTA (64 threads, LanesPerRow = 8) to keep CTA counts high and register pressure
- *   low: 1 row/thread (8 rows/CTA) for IQ4_NL, Q2_0, and IQ2_XXS, and 2 sequential rows/thread
- *   (16 rows/CTA, amortizing q8_1 loads) for IQ1_S, IQ2_XS, and IQ2_S. Fused GLU dots reuse
- *   loaded q8_1 words across up and gate stacks in one K-loop at 4 warps per CTA (128 threads,
- *   LanesPerRow = 8, 16 rows/CTA).
+ * - Codebook and 2-bit formats (IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+ *   IQ4_XS) run plain dots at 2 warps per CTA (64 threads, LanesPerRow = 8) to keep CTA counts
+ *   high and register pressure low: 1 row/thread (8 rows/CTA) for IQ4_NL, Q2_0, IQ2_XXS, IQ3_XXS,
+ *   and IQ4_XS, and 2 sequential rows/thread (16 rows/CTA, amortizing q8_1 loads) for IQ1_S,
+ *   IQ2_XS, IQ2_S, and IQ3_S. Fused GLU dots reuse loaded q8_1 words across up and gate stacks in
+ *   one K-loop at 4 warps per CTA (128 threads, LanesPerRow = 8, 16 rows/CTA).
  *
  * Every exported entry has C linkage, takes C types only, validates all arguments before any CUDA
  * call, and wraps its body in try/catch.
@@ -39,9 +39,12 @@ constexpr int kTypeQ4K = 12;
 constexpr int kTypeQ6K = 14;
 constexpr int kTypeIq2Xxs = 16;
 constexpr int kTypeIq2Xs = 17;
+constexpr int kTypeIq3Xxs = 18;
 constexpr int kTypeIq1S = 19;
 constexpr int kTypeIq4Nl = 20;
+constexpr int kTypeIq3S = 21;
 constexpr int kTypeIq2S = 22;
+constexpr int kTypeIq4Xs = 23;
 constexpr int kTypeQ20 = 42;
 
 constexpr int kMaxUsed = 32;
@@ -51,6 +54,8 @@ constexpr size_t kIq1sTableBytes = 2048u * sizeof(uint32_t);
 constexpr size_t kIq2xxsTableBytes = 256u * sizeof(uint64_t);
 constexpr size_t kIq2xsTableBytes = 512u * sizeof(uint64_t);
 constexpr size_t kIq2sTableBytes = 1024u * sizeof(uint64_t);
+constexpr size_t kIq3xxsTableBytes = 256u * sizeof(uint32_t);
+constexpr size_t kIq3sTableBytes = 512u * sizeof(uint32_t);
 
 struct TypeLayout {
     int block_values;
@@ -81,6 +86,12 @@ TypeLayout type_layout(int type) {
         return {256, 74u, kIq2xsTableBytes, 8u};
     case kTypeIq2S:
         return {256, 82u, kIq2sTableBytes, 8u};
+    case kTypeIq3Xxs:
+        return {256, 98u, kIq3xxsTableBytes, 4u};
+    case kTypeIq3S:
+        return {256, 110u, kIq3sTableBytes, 4u};
+    case kTypeIq4Xs:
+        return {256, 136u, 0u, 1u};
     default:
         return {0, 0u, 0u, 1u};
     }
@@ -594,10 +605,11 @@ expert_q80(const unsigned char *__restrict__ w_stack,
 }
 
 /* ============================================================================
- * Codebook and 2-bit formats: IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S
+ * Codebook and 2-bit formats: IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+ * IQ4_XS
  *   - Plain (HasGate=false): 64 threads/CTA, LanesPerRow=8
- *       r1 (8 rows/CTA): IQ4_NL, Q2_0, IQ2_XXS
- *       r2 (16 rows/CTA, sequential 2 rows/thread): IQ1_S, IQ2_XS, IQ2_S
+ *       r1 (8 rows/CTA): IQ4_NL, Q2_0, IQ2_XXS, IQ3_XXS, IQ4_XS
+ *       r2 (16 rows/CTA, sequential 2 rows/thread): IQ1_S, IQ2_XS, IQ2_S, IQ3_S
  *   - Fused (HasGate=true): 128 threads/CTA, LanesPerRow=8, r1 (16 rows/CTA)
  * ============================================================================ */
 
@@ -1358,6 +1370,345 @@ expert_iq2s_glu(const unsigned char *__restrict__ w_stack,
     finish_row<8, true>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
 }
 
+template <bool EvictFirst>
+__device__ __forceinline__ float iq4xs_win_dot(const unsigned char *blk, int sub8,
+                                               const int (&a)[8], float dx) {
+    const float d = half_at(blk);
+    const uint32_t scales_h =
+        static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t *>(blk + 2)));
+    const uint32_t sc_l = static_cast<uint32_t>(__ldg(&blk[4 + (sub8 >> 1)]));
+    const uint32_t lo = (sc_l >> (4 * (sub8 & 1))) & 0x0Fu;
+    const uint32_t hi = (scales_h >> (2 * sub8)) & 3u;
+    const int ls = static_cast<int>(lo | (hi << 4)) - 32;
+    const float dl = d * static_cast<float>(ls);
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int2 v = iq4nl_lookup8(
+            fifi_matvec::u32_align2_ldg_opt(blk + 8 + 16 * sub8 + 4 * i, EvictFirst));
+        sumi = __dp4a(v.x, a[i], sumi);
+        sumi = __dp4a(v.y, a[4 + i], sumi);
+    }
+    return (dl * dx) * static_cast<float>(sumi);
+}
+
+template <bool HasGate, int Threads, int MinBlocks, bool EvictFirst>
+__global__ void __launch_bounds__(Threads, MinBlocks)
+expert_iq4xs(const unsigned char *__restrict__ w_stack,
+             const unsigned char *__restrict__ gate_stack,
+             const int32_t *__restrict__ ids,
+             const unsigned char *__restrict__ x_q8,
+             float *__restrict__ y,
+             int rows, int n_sb, int n_expert, int x_per_slot,
+             size_t x_row_bytes, int y_slot_stride,
+             const int32_t *__restrict__ out_slots, int y_slots) {
+    constexpr int kRowsPerCta = (Threads / 32) * 4;
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int group = lane >> 3;
+    const int sub = lane & 7;
+    const int row = static_cast<int>(blockIdx.x) * kRowsPerCta + warp * 4 + group;
+    const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
+    const uint32_t id = static_cast<uint32_t>(ids[slot]);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
+
+    if (id >= static_cast<uint32_t>(n_expert)) {
+        if (sub == 0 && row < rows) {
+            yslot[row] = __int_as_float(0x7fc00000);
+        }
+        return;
+    }
+    if (row >= rows) {
+        return;
+    }
+
+    const size_t row_bytes = static_cast<size_t>(n_sb) * 136u;
+    const size_t expert_off =
+        (static_cast<size_t>(id) * static_cast<size_t>(rows) + static_cast<size_t>(row)) * row_bytes;
+    const unsigned char *w_row = w_stack + expert_off;
+    const unsigned char *g_row = HasGate ? (gate_stack + expert_off) : nullptr;
+    const unsigned char *x_base =
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
+
+    float acc = 0.0f;
+    float gate_acc = 0.0f;
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const unsigned char *act = x_base + static_cast<size_t>(sb * 8 + sub) * kXBlock;
+        const float dx = half_at(act);
+        const int *aq = reinterpret_cast<const int *>(act + 4);
+        int a[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            a[i] = __ldg(&aq[i]);
+        }
+        const size_t off = static_cast<size_t>(sb) * 136u;
+        acc += iq4xs_win_dot<EvictFirst>(w_row + off, sub, a, dx);
+        if constexpr (HasGate) {
+            gate_acc += iq4xs_win_dot<EvictFirst>(g_row + off, sub, a, dx);
+        }
+    }
+
+    finish_row<8, HasGate>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
+}
+
+template <bool EvictFirst>
+__device__ __forceinline__ float iq3xxs_win_dot(const unsigned char *blk, int sub8,
+                                                const uint32_t *__restrict__ grid_ptr,
+                                                const int (&a)[8], float dx) {
+    const float d = half_at(blk);
+    const uint32_t q0 = fifi_matvec::u32_align2_ldg_opt(blk + 2 + 8 * sub8, EvictFirst);
+    const uint32_t q1 = fifi_matvec::u32_align2_ldg_opt(blk + 6 + 8 * sub8, EvictFirst);
+    const uint32_t aux32 = fifi_matvec::u32_align2_ldg_opt(blk + 66 + 4 * sub8, EvictFirst);
+    uint2 gp[4];
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t idx_pair = (l < 2 ? q0 : q1) >> (16 * (l & 1));
+        gp[l].x = __ldg(&grid_ptr[idx_pair & 0xFFu]);
+        gp[l].y = __ldg(&grid_ptr[(idx_pair >> 8) & 0xFFu]);
+    }
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t signs = unpack_ksigns7(aux32 >> (7 * l));
+        const uint32_t s0 = __vcmpne4(signs & 0x08040201u, 0u);
+        const uint32_t s1 = __vcmpne4(signs & 0x80402010u, 0u);
+        const int g0 = static_cast<int>(__vsub4(gp[l].x ^ s0, s0));
+        const int g1 = static_cast<int>(__vsub4(gp[l].y ^ s1, s1));
+        sumi = __dp4a(g0, a[2 * l], sumi);
+        sumi = __dp4a(g1, a[2 * l + 1], sumi);
+    }
+    const int ls = static_cast<int>((aux32 >> 27) | 1u);
+    return (0.25f * d * dx) * static_cast<float>(sumi * ls);
+}
+
+template <bool HasGate, int Threads, int MinBlocks, bool EvictFirst>
+__global__ void __launch_bounds__(Threads, MinBlocks)
+expert_iq3xxs(const unsigned char *__restrict__ w_stack,
+              const unsigned char *__restrict__ gate_stack,
+              const int32_t *__restrict__ ids,
+              const unsigned char *__restrict__ x_q8,
+              const uint32_t *__restrict__ grid_ptr,
+              float *__restrict__ y,
+              int rows, int n_sb, int n_expert, int x_per_slot,
+              size_t x_row_bytes, int y_slot_stride,
+              const int32_t *__restrict__ out_slots, int y_slots) {
+    constexpr int kRowsPerCta = (Threads / 32) * 4;
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int group = lane >> 3;
+    const int sub = lane & 7;
+    const int row = static_cast<int>(blockIdx.x) * kRowsPerCta + warp * 4 + group;
+    const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
+    const uint32_t id = static_cast<uint32_t>(ids[slot]);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
+
+    if (id >= static_cast<uint32_t>(n_expert)) {
+        if (sub == 0 && row < rows) {
+            yslot[row] = __int_as_float(0x7fc00000);
+        }
+        return;
+    }
+    if (row >= rows) {
+        return;
+    }
+
+    const size_t row_bytes = static_cast<size_t>(n_sb) * 98u;
+    const size_t expert_off =
+        (static_cast<size_t>(id) * static_cast<size_t>(rows) + static_cast<size_t>(row)) * row_bytes;
+    const unsigned char *w_row = w_stack + expert_off;
+    const unsigned char *g_row = HasGate ? (gate_stack + expert_off) : nullptr;
+    const unsigned char *x_base =
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
+
+    float acc = 0.0f;
+    float gate_acc = 0.0f;
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const unsigned char *act = x_base + static_cast<size_t>(sb * 8 + sub) * kXBlock;
+        const float dx = half_at(act);
+        const int *aq = reinterpret_cast<const int *>(act + 4);
+        int a[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            a[i] = __ldg(&aq[i]);
+        }
+        const size_t off = static_cast<size_t>(sb) * 98u;
+        acc += iq3xxs_win_dot<EvictFirst>(w_row + off, sub, grid_ptr, a, dx);
+        if constexpr (HasGate) {
+            gate_acc += iq3xxs_win_dot<EvictFirst>(g_row + off, sub, grid_ptr, a, dx);
+        }
+    }
+
+    finish_row<8, HasGate>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
+}
+
+template <bool EvictFirst>
+__device__ __forceinline__ float iq3s_win_dot(const unsigned char *blk, int sub8,
+                                              const uint32_t *__restrict__ grid_ptr,
+                                              const int (&a)[8], float dx) {
+    const float d = half_at(blk);
+    const uint32_t q0 = fifi_matvec::u32_align2_ldg_opt(blk + 2 + 8 * sub8, EvictFirst);
+    const uint32_t q1 = fifi_matvec::u32_align2_ldg_opt(blk + 6 + 8 * sub8, EvictFirst);
+    const uint32_t qh = static_cast<uint32_t>(__ldg(&blk[66 + sub8]));
+    const uint32_t signs_w = fifi_matvec::u32_align2_ldg_opt(blk + 74 + 4 * sub8, EvictFirst);
+    const uint32_t sc_byte = static_cast<uint32_t>(__ldg(&blk[106 + (sub8 >> 1)]));
+    const int ls = static_cast<int>(2u * ((sc_byte >> (4 * (sub8 & 1))) & 0x0Fu) + 1u);
+    uint2 gp[4];
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t idx_pair = (l < 2 ? q0 : q1) >> (16 * (l & 1));
+        const uint32_t i1 = (idx_pair & 0xFFu) | ((qh << (8 - 2 * l)) & 256u);
+        const uint32_t i2 = ((idx_pair >> 8) & 0xFFu) | ((qh << (7 - 2 * l)) & 256u);
+        gp[l].x = __ldg(&grid_ptr[i1]);
+        gp[l].y = __ldg(&grid_ptr[i2]);
+    }
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t sb_byte = (signs_w >> (8 * l)) & 0xFFu;
+        const uint32_t s0 = __vcmpne4(((sb_byte & 0x03u) << 7) | ((sb_byte & 0x0Cu) << 21), 0u);
+        const uint32_t s1 = __vcmpne4(((sb_byte & 0x30u) << 3) | ((sb_byte & 0xC0u) << 17), 0u);
+        const int g0 = static_cast<int>(__vsub4(gp[l].x ^ s0, s0));
+        const int g1 = static_cast<int>(__vsub4(gp[l].y ^ s1, s1));
+        sumi = __dp4a(g0, a[2 * l], sumi);
+        sumi = __dp4a(g1, a[2 * l + 1], sumi);
+    }
+    return (d * dx) * static_cast<float>(sumi * ls);
+}
+
+/* Plain IQ3_S: 64 threads/CTA (2 warps), LanesPerRow=8, 2 sequential rows/thread (16 rows/CTA). */
+template <bool EvictFirst>
+__global__ void __launch_bounds__(64, 16)
+expert_iq3s_plain(const unsigned char *__restrict__ w_stack,
+                  const int32_t *__restrict__ ids,
+                  const unsigned char *__restrict__ x_q8,
+                  const uint32_t *__restrict__ grid_ptr,
+                  float *__restrict__ y,
+                  int rows, int n_sb, int n_expert, int x_per_slot,
+                  size_t x_row_bytes, int y_slot_stride,
+                  const int32_t *__restrict__ out_slots, int y_slots) {
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int group = lane >> 3;
+    const int sub = lane & 7;
+    const int row0 = static_cast<int>(blockIdx.x) * 16 + (warp * 4 + group) * 2;
+    const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
+    const uint32_t id = static_cast<uint32_t>(ids[slot]);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
+
+    if (id >= static_cast<uint32_t>(n_expert)) {
+        if (sub == 0) {
+            if (row0 < rows) {
+                yslot[row0] = __int_as_float(0x7fc00000);
+            }
+            if (row0 + 1 < rows) {
+                yslot[row0 + 1] = __int_as_float(0x7fc00000);
+            }
+        }
+        return;
+    }
+    if (row0 >= rows) {
+        return;
+    }
+    const bool live1 = (row0 + 1 < rows);
+
+    const size_t row_bytes = static_cast<size_t>(n_sb) * 110u;
+    const size_t expert_off =
+        (static_cast<size_t>(id) * static_cast<size_t>(rows) + static_cast<size_t>(row0)) * row_bytes;
+    const unsigned char *w0 = w_stack + expert_off;
+    const unsigned char *w1 = live1 ? (w0 + row_bytes) : w0;
+    const unsigned char *x_base =
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const unsigned char *act = x_base + static_cast<size_t>(sb * 8 + sub) * kXBlock;
+        const float dx = half_at(act);
+        const int *aq = reinterpret_cast<const int *>(act + 4);
+        int a[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            a[i] = __ldg(&aq[i]);
+        }
+        const size_t off = static_cast<size_t>(sb) * 110u;
+        acc0 += iq3s_win_dot<EvictFirst>(w0 + off, sub, grid_ptr, a, dx);
+        acc1 += iq3s_win_dot<EvictFirst>(w1 + off, sub, grid_ptr, a, dx);
+    }
+
+    finish_row2_lanes8(0xFFu << (group * 8), sub, acc0, acc1, yslot, row0, live1);
+}
+
+/* Fused GLU IQ3_S: 128 threads/CTA (4 warps), LanesPerRow=8, 16 rows/CTA. */
+template <bool EvictFirst>
+__global__ void __launch_bounds__(128, 8)
+expert_iq3s_glu(const unsigned char *__restrict__ w_stack,
+                const unsigned char *__restrict__ gate_stack,
+                const int32_t *__restrict__ ids,
+                const unsigned char *__restrict__ x_q8,
+                const uint32_t *__restrict__ grid_ptr,
+                float *__restrict__ y,
+                int rows, int n_sb, int n_expert, int y_slot_stride,
+                const int32_t *__restrict__ out_slots, int y_slots) {
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int group = lane >> 3;
+    const int sub = lane & 7;
+    const int row = static_cast<int>(blockIdx.x) * 16 + warp * 4 + group;
+    const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
+    const uint32_t id = static_cast<uint32_t>(ids[slot]);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
+
+    if (id >= static_cast<uint32_t>(n_expert)) {
+        if (sub == 0 && row < rows) {
+            yslot[row] = __int_as_float(0x7fc00000);
+        }
+        return;
+    }
+    if (row >= rows) {
+        return;
+    }
+
+    const size_t row_bytes = static_cast<size_t>(n_sb) * 110u;
+    const size_t expert_off =
+        (static_cast<size_t>(id) * static_cast<size_t>(rows) + static_cast<size_t>(row)) * row_bytes;
+    const unsigned char *w_row = w_stack + expert_off;
+    const unsigned char *g_row = gate_stack + expert_off;
+
+    float acc = 0.0f;
+    float gate_acc = 0.0f;
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const unsigned char *act = x_q8 + static_cast<size_t>(sb * 8 + sub) * kXBlock;
+        const float dx = half_at(act);
+        const int *aq = reinterpret_cast<const int *>(act + 4);
+        int a[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            a[i] = __ldg(&aq[i]);
+        }
+        const size_t off = static_cast<size_t>(sb) * 110u;
+        acc += iq3s_win_dot<EvictFirst>(w_row + off, sub, grid_ptr, a, dx);
+        gate_acc += iq3s_win_dot<EvictFirst>(g_row + off, sub, grid_ptr, a, dx);
+    }
+
+    finish_row<8, true>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
+}
+
 /* Dispatch helper for Q4_K, Q5_0, Q6_K, Q8_0: chooses wider sub-warp row sharing only when
  * total active output rows are modest and k divides the wider stride without tail waste. */
 template <bool HasGate, bool EvictFirst>
@@ -1552,6 +1903,43 @@ void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
         }
         break;
     }
+    case kTypeIq3Xxs: {
+        const auto *grid_ptr = static_cast<const uint32_t *>(table);
+        if (has_gate) {
+            expert_iq3xxs<true, 128, 8, EvictFirst><<<grid16, 128, 0, st>>>(
+                w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
+                y_slot_stride, out_slots, y_slots);
+        } else {
+            expert_iq3xxs<false, 64, 16, EvictFirst><<<grid8, 64, 0, st>>>(
+                w, nullptr, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
+                y_slot_stride, out_slots, y_slots);
+        }
+        break;
+    }
+    case kTypeIq3S: {
+        const auto *grid_ptr = static_cast<const uint32_t *>(table);
+        if (has_gate) {
+            expert_iq3s_glu<EvictFirst><<<grid16, 128, 0, st>>>(
+                w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, y_slot_stride, out_slots,
+                y_slots);
+        } else {
+            expert_iq3s_plain<EvictFirst><<<grid16, 64, 0, st>>>(
+                w, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
+                y_slot_stride, out_slots, y_slots);
+        }
+        break;
+    }
+    case kTypeIq4Xs:
+        if (has_gate) {
+            expert_iq4xs<true, 128, 8, EvictFirst><<<grid16, 128, 0, st>>>(
+                w, g, ids, x, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                out_slots, y_slots);
+        } else {
+            expert_iq4xs<false, 64, 16, EvictFirst><<<grid8, 64, 0, st>>>(
+                w, nullptr, ids, x, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
+                y_slot_stride, out_slots, y_slots);
+        }
+        break;
     default:
         break;
     }

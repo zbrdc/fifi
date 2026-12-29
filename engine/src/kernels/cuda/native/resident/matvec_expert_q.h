@@ -1,15 +1,15 @@
 /*
- * Launch entry of the in-house routed-expert q8_1 matvec for ten native GGUF weight formats:
+ * Launch entry of the in-house routed-expert q8_1 matvec for thirteen native GGUF weight formats:
  * Q4_K (12), Q5_0 (6), Q6_K (14), Q8_0 (8), IQ4_NL (20), Q2_0 (42), IQ1_S (19), IQ2_XXS (16),
- * IQ2_XS (17), and IQ2_S (22). One launch covers 1..32 active expert slots; per-slot expert ids
- * are read on the device when the kernel runs, and an out-of-range id writes the quiet NaN
- * 0x7fc00000 to that slot's rows without reading weights. Launch-only: nothing here allocates,
- * copies, or synchronizes.
+ * IQ2_XS (17), IQ2_S (22), IQ3_XXS (18), IQ3_S (21), and IQ4_XS (23). One launch covers 1..32
+ * active expert slots; per-slot expert ids are read on the device when the kernel runs, and an
+ * out-of-range id writes the quiet NaN 0x7fc00000 to that slot's rows without reading weights.
+ * Launch-only: nothing here allocates, copies, or synchronizes.
  *
- * The four codebook formats that need device lookup tables (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S) read
- * a caller-owned read-only device table buffer passed through `args->table` (no constant-bank or
- * per-TU static device arrays). The remaining six formats expect `table == NULL` and
- * `table_bytes == 0`.
+ * The six codebook formats that need device lookup tables (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
+ * IQ3_S) read a caller-owned read-only device table buffer passed through `args->table` (no
+ * constant-bank or per-TU static device arrays). The remaining seven formats (including IQ4_XS)
+ * expect `table == NULL` and `table_bytes == 0`.
  */
 #ifndef INFERENCE_CUDA_RESIDENT_MATVEC_EXPERT_Q_H
 #define INFERENCE_CUDA_RESIDENT_MATVEC_EXPERT_Q_H
@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 typedef struct inference_cuda_matvec_expert_q_args {
-    int type;            /* GGUF type id: 6, 8, 12, 14, 16, 17, 19, 20, 22, or 42 */
+    int type;            /* GGUF type id: 6, 8, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23, or 42 */
     int k;               /* positive multiple of the type's block size */
     int rows;            /* any positive row count */
     int n_expert;        /* >= 1 */
@@ -34,7 +34,7 @@ typedef struct inference_cuda_matvec_expert_q_args {
     const void *x_q8;    /* block_q8_1 rows (36 B per 32 values), 4-byte aligned */
     float *y;            /* f32 out [n_used][y_slot_stride], 4-byte aligned */
     const void *glu_gate;/* NULL, or gate stack (same layout as w_stack; x_per_slot must be 0) */
-    const void *table;   /* device lookup table for IQ1_S / IQ2_*; NULL for non-table types */
+    const void *table;   /* device lookup table for IQ1_S / IQ2_* / IQ3_*; NULL otherwise */
     const void *out_slots; /* NULL (slot s -> rank s), or device i32 [n_used] mapping each
                               launched slot s to its output/input rank in [0, y_slots) */
     size_t y_slots;        /* 0 when out_slots is NULL; else total rank capacity in y/x */
