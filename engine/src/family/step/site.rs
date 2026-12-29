@@ -242,6 +242,7 @@ pub(crate) struct Mixed<'a, D: Device = DefaultDevice> {
 /// The raw tensors of one mixed site.
 pub(crate) struct MixWeights<'a, D: Device = DefaultDevice> {
     pub(crate) mix: D::Range<'a>,
+    pub(crate) mix_dtype: super::rows::HalfDtype,
     pub(crate) base: D::Range<'a>,
     pub(crate) scale: D::Range<'a>,
 }
@@ -261,6 +262,7 @@ impl<D: Device> Mixed<'_, D> {
             self.hidden,
             self.eps,
             self.magnitude,
+            weights.mix_dtype,
             D::buffer_range(resid, 0, n * MIXED * self.hidden * F32)?,
             weights.mix,
             weights.base,

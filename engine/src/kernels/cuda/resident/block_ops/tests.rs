@@ -235,6 +235,13 @@ fn f16_bytes(values: &[f32]) -> Vec<u8> {
         .collect()
 }
 
+fn bf16_bytes(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+        .collect()
+}
+
 #[test]
 #[allow(clippy::needless_range_loop)]
 fn the_mixed_residual_read_apply_and_mean_match_the_host() {
@@ -257,6 +264,7 @@ fn the_mixed_residual_read_apply_and_mean_match_the_host() {
                 h,
                 1e-5,
                 2.0,
+                HcFnDtype::F16,
                 whole(&ib),
                 whole(&wb),
                 whole(&bb),
@@ -2571,5 +2579,146 @@ fn batched_block_ops_match_serial_rows_and_ties() {
         ),
         Err(EngError::BadRequest(_))
     ));
+    assert!(r.ctx.ensure_usable().is_ok());
+}
+
+#[test]
+#[allow(clippy::needless_range_loop)]
+fn the_mixed_residual_read_bf16_matches_the_host_and_rejects_bad_dtype() {
+    let Some(r) = rig("block_ops hc bf16") else {
+        return;
+    };
+    let (h, hc, mix) = (64usize, 4usize, 17usize);
+    let fn_w: Vec<f32> = data(42, mix * hc * h, 0.05)
+        .into_iter()
+        .map(|v| half::bf16::from_f32(v).to_f32())
+        .collect();
+    let base = data(43, mix, 0.5);
+    let scale = [0.7f32, 0.9, 0.3, 0.2];
+    let wb = r.up_bytes(&bf16_bytes(&fn_w));
+    let (bb, sb) = (r.up(&base), r.up(&scale));
+    for n in [2usize, 6] {
+        let inp = data(41 + n as u64, n * hc * h, 1.0);
+        let ib = r.up(&inp);
+        let (branch, post, comb) = (r.zeros(n * h), r.zeros(n * hc), r.zeros(n * 16));
+        r.run(
+            BlockOp::hc_read(
+                n,
+                h,
+                1e-5,
+                2.0,
+                HcFnDtype::Bf16,
+                whole(&ib),
+                whole(&wb),
+                whole(&bb),
+                whole(&sb),
+                whole(&branch),
+                whole(&post),
+                whole(&comb),
+            )
+            .expect("bf16 hc_read"),
+        );
+        let (mut want_branch, mut want_post, mut want_comb) = (vec![], vec![], vec![]);
+        for t in 0..n {
+            let x = &inp[t * hc * h..(t + 1) * hc * h];
+            let rms = (x.iter().map(|v| v * v).sum::<f32>() / (hc * h) as f32 + 1e-5).sqrt();
+            let mixes: Vec<f32> = (0..mix)
+                .map(|m| {
+                    fn_w[m * hc * h..(m + 1) * hc * h]
+                        .iter()
+                        .zip(x)
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>()
+                        / rms
+                })
+                .collect();
+            let pre: Vec<f32> = (0..hc)
+                .map(|s| sigmoid(mixes[s] * scale[0] + base[s]))
+                .collect();
+            want_post
+                .extend((0..hc).map(|s| 2.0 * sigmoid(mixes[hc + s] * scale[1] + base[hc + s])));
+            let z = |j: usize, q: usize| mixes[8 + j * 3 + q] * scale[2] + base[8 + j * 3 + q];
+            let helmert = |i: usize, j: usize| {
+                let v = if i <= j {
+                    1.0
+                } else if i == j + 1 {
+                    -((j + 1) as f32)
+                } else {
+                    0.0
+                };
+                v / (((j + 1) * (j + 2)) as f32).sqrt()
+            };
+            let mut e = [[0f32; 4]; 4];
+            let mut rho = 0f32;
+            for i in 0..4 {
+                for xx in 0..4 {
+                    for j in 0..3 {
+                        for q in 0..3 {
+                            e[i][xx] += helmert(xx, q) * z(j, q) * helmert(i, j);
+                        }
+                    }
+                    let chart = 0.5 * if i == xx { 1.0 } else { 0.0 } + 0.125;
+                    rho = rho.max(-e[i][xx] / chart);
+                }
+            }
+            let rho = 1.0 + rho.max(0.0);
+            let gamma = sigmoid(scale[3]);
+            let mut c = [0f32; 16];
+            for i in 0..4 {
+                for xx in 0..4 {
+                    let ident = if i == xx { 1.0 } else { 0.0 };
+                    let phi = e[i][xx] / rho + 0.5 * ident + 0.125;
+                    c[i + xx * 4] = ident + gamma * (phi - ident);
+                }
+            }
+            want_comb.extend(c);
+            want_branch.extend((0..h).map(|k| (0..hc).map(|s| x[s * h + k] * pre[s]).sum::<f32>()));
+        }
+        assert_close("bf16 branch", &r.read(&branch, n * h), &want_branch, 1e-4);
+        assert_close("bf16 post", &r.read(&post, n * hc), &want_post, 1e-4);
+        assert_close("bf16 comb", &r.read(&comb, n * 16), &want_comb, 1e-4);
+    }
+
+    // Host validation rejects bad geometry before launch without latching TERMINAL.
+    let ib = r.zeros(hc * h);
+    let (branch, post, comb) = (r.zeros(h), r.zeros(hc), r.zeros(16));
+    for (n, hh, eps) in [(0usize, h, 1e-5f32), (1, 63, 1e-5), (1, h, 0.0)] {
+        assert!(matches!(
+            BlockOp::hc_read(
+                n,
+                hh,
+                eps,
+                2.0,
+                HcFnDtype::Bf16,
+                whole(&ib),
+                whole(&wb),
+                whole(&bb),
+                whole(&sb),
+                whole(&branch),
+                whole(&post),
+                whole(&comb),
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+    // C adapter also refuses fn_dtype == 2 without latching TERMINAL.
+    let mut bad = BlockOp::hc_read(
+        1,
+        h,
+        1e-5,
+        2.0,
+        HcFnDtype::Bf16,
+        whole(&ib),
+        whole(&wb),
+        whole(&bb),
+        whole(&sb),
+        whole(&branch),
+        whole(&post),
+        whole(&comb),
+    )
+    .expect("valid host op");
+    bad.ints[2] = 2;
+    let err = r.ctx.block_op(&r.stream, &bad);
+    assert!(err.is_err(), "expected C refusal for fn_dtype=2");
     assert!(r.ctx.ensure_usable().is_ok());
 }

@@ -498,6 +498,7 @@ pub(crate) struct MetalWeights {
     map: Option<WeightMap>,
     dense: HashMap<String, MetalWeight>,
     raw: HashMap<String, DeviceBuffer>,
+    raw_types: HashMap<String, GgufType>,
 }
 
 impl MetalWeights {
@@ -563,11 +564,31 @@ impl MetalWeights {
             map: Some(map),
             dense,
             raw: HashMap::new(),
+            raw_types: HashMap::new(),
         }
     }
 
     pub(crate) fn insert_raw(&mut self, name: impl Into<String>, buffer: DeviceBuffer) {
         self.raw.insert(name.into(), buffer);
+    }
+
+    /// Inserts an uploaded raw tensor with its explicit GGUF element type.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "used by synthetic BF16 Metal tests and typed raw callers"
+        )
+    )]
+    pub(crate) fn insert_raw_typed(
+        &mut self,
+        name: impl Into<String>,
+        ty: GgufType,
+        buffer: DeviceBuffer,
+    ) {
+        let name = name.into();
+        self.raw_types.insert(name.clone(), ty);
+        self.raw.insert(name, buffer);
     }
 
     /// Multiplies an F32 raw tensor by `scale` on the host and uploads the scaled copy, matching
@@ -803,6 +824,52 @@ impl MetalWeights {
         }
         if let Some(map) = &self.map {
             return map.range(name);
+        }
+        Err(EngError::Checkpoint(format!(
+            "{family}: tensor {name} is not resident as a Metal raw tensor"
+        )))
+    }
+
+    /// Returns a raw F16 or BF16 tensor together with its stored GGUF type.
+    pub(crate) fn raw_half(
+        &self,
+        family: &str,
+        name: &str,
+    ) -> Result<(DeviceRange<'_>, GgufType), EngError> {
+        if let Some(buffer) = self.raw.get(name) {
+            let ty = self
+                .raw_types
+                .get(name)
+                .copied()
+                .or_else(|| {
+                    self.map
+                        .as_ref()
+                        .and_then(|map| map.header().tensor(name).map(|t| t.ggml_type()))
+                })
+                .unwrap_or(GgufType::F16);
+            if !matches!(ty, GgufType::F16 | GgufType::Bf16) {
+                return Err(EngError::Checkpoint(format!(
+                    "{family}: tensor {name} has raw type {ty:?}, expected F16 or BF16"
+                )));
+            }
+            return Ok((buffer.range(0, buffer.bytes())?, ty));
+        }
+        if let Some(map) = &self.map {
+            let ty = map
+                .header()
+                .tensor(name)
+                .map(|t| t.ggml_type())
+                .ok_or_else(|| {
+                    EngError::Checkpoint(format!(
+                        "{family}: tensor {name} is not resident as a Metal raw tensor"
+                    ))
+                })?;
+            if !matches!(ty, GgufType::F16 | GgufType::Bf16) {
+                return Err(EngError::Checkpoint(format!(
+                    "{family}: tensor {name} has raw type {ty:?}, expected F16 or BF16"
+                )));
+            }
+            return Ok((map.range(name)?, ty));
         }
         Err(EngError::Checkpoint(format!(
             "{family}: tensor {name} is not resident as a Metal raw tensor"

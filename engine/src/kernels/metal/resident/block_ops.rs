@@ -172,6 +172,7 @@ pub(crate) struct HcReadCall<'b> {
     pub(crate) dim: usize,
     pub(crate) eps: f32,
     pub(crate) magnitude: f32,
+    pub(crate) fn_dtype: crate::kernels::metal::DenseDtype,
     pub(crate) resid: DeviceRange<'b>,
     pub(crate) fn_weights: DeviceRange<'b>,
     pub(crate) base: DeviceRange<'b>,
@@ -335,9 +336,10 @@ struct HcReadParams {
     dim: u32,
     eps: f32,
     magnitude: f32,
+    fn_dtype: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<HcReadParams>() == 16);
+const _: () = assert!(std::mem::size_of::<HcReadParams>() == 20);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -458,12 +460,13 @@ impl HcMeanRowsParams {
 }
 
 impl HcReadParams {
-    fn bytes(self) -> [u8; 16] {
+    fn bytes(self) -> [u8; 20] {
         write_words(&[
             self.rows,
             self.dim,
             self.eps.to_bits(),
             self.magnitude.to_bits(),
+            self.fn_dtype,
         ])
     }
 }
@@ -843,7 +846,7 @@ fn plan_hc_mean_rows(
 fn plan_hc_read(
     shared: &Shared,
     call: &HcReadCall<'_>,
-) -> Result<([Binding; 7], [u8; 16]), EngError> {
+) -> Result<([Binding; 7], [u8; 20]), EngError> {
     if !(1..=MAX_ROWS).contains(&call.rows)
         || !(1..=MAX_BROADCAST_DIM).contains(&call.dim)
         || !call.eps.is_finite()
@@ -889,11 +892,16 @@ fn plan_hc_read(
     check_disjoint("branch", &call.branch, "post", &call.post)?;
     check_disjoint("branch", &call.branch, "comb", &call.comb)?;
     check_disjoint("post", &call.post, "comb", &call.comb)?;
+    let fn_dtype = match call.fn_dtype {
+        crate::kernels::metal::DenseDtype::F16 => 0,
+        crate::kernels::metal::DenseDtype::Bf16 => 1,
+    };
     let params = HcReadParams {
         rows: call.rows as u32,
         dim: call.dim as u32,
         eps: call.eps,
         magnitude: call.magnitude,
+        fn_dtype,
     };
     Ok((
         [

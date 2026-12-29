@@ -113,19 +113,19 @@ impl<D: Device> Clone for Rule<'_, D> {
 
 impl<D: Device> Copy for Rule<'_, D> {}
 
-/// The weights of the per-channel rule. The F16 matrices read the f32 input rows.
+/// The weights of the per-channel rule. The F16 or BF16 matrices read the f32 input rows.
 pub(crate) struct Channels<'a, D: Device = DefaultDevice> {
     pub(crate) q: &'a D::Weight,
     pub(crate) k: &'a D::Weight,
     pub(crate) v: &'a D::Weight,
     pub(crate) gate: &'a D::Weight,
     /// The two factors of the decay projection, `rank` wide between them.
-    pub(crate) decay_a: D::Range<'a>,
-    pub(crate) decay_b: D::Range<'a>,
+    pub(crate) decay_a: (D::Range<'a>, super::rows::HalfDtype),
+    pub(crate) decay_b: (D::Range<'a>, super::rows::HalfDtype),
     pub(crate) rank: usize,
     /// The write strength logit of every head, and what the value adds to it.
-    pub(crate) beta: D::Range<'a>,
-    pub(crate) delta: D::Range<'a>,
+    pub(crate) beta: (D::Range<'a>, super::rows::HalfDtype),
+    pub(crate) delta: (D::Range<'a>, super::rows::HalfDtype),
     /// The log of the smallest decay.
     pub(crate) lower_bound: f32,
     pub(crate) norm_eps: f32,
@@ -353,11 +353,11 @@ impl DeltaNames {
                 k: map.native(k)?,
                 v: map.native(v)?,
                 gate: map.native(gate)?,
-                decay_a: map.raw(decay_a)?,
-                decay_b: map.raw(decay_b)?,
+                decay_a: map.raw_half(decay_a)?,
+                decay_b: map.raw_half(decay_b)?,
                 rank: *rank,
-                beta: map.raw(beta)?,
-                delta: map.raw(delta)?,
+                beta: map.raw_half(beta)?,
+                delta: map.raw_half(delta)?,
                 lower_bound: *lower_bound,
                 norm_eps: *norm_eps,
             }),

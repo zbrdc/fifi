@@ -69,6 +69,9 @@ pub struct GgufWeights {
     /// The tensors a family's inventory names as dense projections (see [`Self::mark_dense`]).
     #[cfg(feature = "native-cuda")]
     dense: std::collections::HashSet<String>,
+    /// The tensors a family explicitly opts into raw BF16 upload (see [`Self::mark_raw_bf16`]).
+    #[cfg(feature = "native-cuda")]
+    raw_bf16: std::collections::HashSet<String>,
     /// Fast lock-free indicator so default-off positioned reads avoid touching `host_backing`.
     has_backing: AtomicBool,
     /// Optional admitted read-only shared host-weight backing over the open shard files.
@@ -176,6 +179,8 @@ impl GgufWeights {
                 header: first,
                 #[cfg(feature = "native-cuda")]
                 dense: Default::default(),
+                #[cfg(feature = "native-cuda")]
+                raw_bf16: Default::default(),
                 has_backing: AtomicBool::new(false),
                 host_backing: Mutex::new(None),
                 is_rotational,
@@ -270,6 +275,8 @@ impl GgufWeights {
             header,
             #[cfg(feature = "native-cuda")]
             dense: Default::default(),
+            #[cfg(feature = "native-cuda")]
+            raw_bf16: Default::default(),
             has_backing: AtomicBool::new(false),
             host_backing: Mutex::new(None),
             is_rotational,
@@ -491,6 +498,19 @@ impl GgufWeights {
     #[cfg(feature = "native-cuda")]
     pub(crate) fn is_dense(&self, name: &str) -> bool {
         self.dense.contains(name)
+    }
+
+    /// Records BF16 matrices a family explicitly consumes in native BF16 kernels without Q8_0
+    /// encoding. Unmarked 2D BF16 matrices stay rejected by native CUDA loads.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn mark_raw_bf16<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
+        self.raw_bf16 = names.into_iter().map(str::to_owned).collect();
+    }
+
+    /// Whether the family opts `name` into raw native BF16 upload.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn is_raw_bf16(&self, name: &str) -> bool {
+        self.raw_bf16.contains(name)
     }
 
     /// The shard files in order. One path for a single file.

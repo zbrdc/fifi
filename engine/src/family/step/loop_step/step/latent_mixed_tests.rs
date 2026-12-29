@@ -77,6 +77,16 @@ fn encode_f16(len: usize, seed: u64, scale: f32) -> Vec<u8> {
     data
 }
 
+fn encode_bf16(len: usize, seed: u64, scale: f32) -> Vec<u8> {
+    let mut data = Vec::with_capacity(len * 2);
+    let mut rng = seed;
+    for _ in 0..len {
+        let h = half::bf16::from_f32(lcg(&mut rng) * scale);
+        data.extend_from_slice(&h.to_le_bytes());
+    }
+    data
+}
+
 fn vec_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut rng = seed;
     (0..len).map(|_| lcg(&mut rng) * scale).collect()
@@ -124,19 +134,23 @@ impl SynthBuilder {
         });
     }
 
-    fn raw_f16(&mut self, name: &str, len: usize, seed: u64, scale: f32) {
-        let bytes = encode_f16(len, seed, scale);
-        let buffer = self.ctx.upload(&bytes).expect("upload f16");
+    fn raw_half(&mut self, name: &str, len: usize, seed: u64, scale: f32, use_bf16: bool) {
+        let (ty, bytes) = if use_bf16 {
+            (GgufType::Bf16, encode_bf16(len, seed, scale))
+        } else {
+            (GgufType::F16, encode_f16(len, seed, scale))
+        };
+        let buffer = self.ctx.upload(&bytes).expect("upload half");
         self.weights.push(CudaWeight::Raw {
             name: name.to_owned(),
-            ty: GgufType::F16,
+            ty,
             buffer,
         });
     }
 
-    fn mixed_site(&mut self, layer: usize, half: &str, seed: u64) -> [String; 3] {
+    fn mixed_site(&mut self, layer: usize, half: &str, seed: u64, use_bf16: bool) -> [String; 3] {
         let names = ["fn", "base", "scale"].map(|t| format!("blk.{layer}.hc_{half}_{t}.weight"));
-        self.raw_f16(&names[0], HC_MIXES * STREAMS * HIDDEN, seed, 0.02);
+        self.raw_half(&names[0], HC_MIXES * STREAMS * HIDDEN, seed, 0.02, use_bf16);
         self.raw_f32(&names[1], vec![0.0; HC_MIXES]);
         self.raw_f32(&names[2], vec![0.05; STREAMS]);
         names
@@ -152,6 +166,10 @@ impl SynthBuilder {
 }
 
 fn build_fixture(ctx: Rc<CudaContext>) -> (StepSpec, CudaWeights) {
+    build_fixture_with_half(ctx, false)
+}
+
+fn build_fixture_with_half(ctx: Rc<CudaContext>, use_bf16: bool) -> (StepSpec, CudaWeights) {
     let mut b = SynthBuilder {
         ctx: Rc::clone(&ctx),
         weights: Vec::new(),
@@ -162,17 +180,29 @@ fn build_fixture(ctx: Rc<CudaContext>) -> (StepSpec, CudaWeights) {
     // Layer 0: Site::Mixed + channel-decay DeltaNet + dense SiTU FFN.
     b.raw_f32("blk.0.attn_norm.weight", vec![1.0; HIDDEN]);
     b.raw_f32("blk.0.ffn_norm.weight", vec![1.0; HIDDEN]);
-    let hc0_attn = b.mixed_site(0, "attn", 10);
-    let hc0_ffn = b.mixed_site(0, "ffn", 20);
+    let hc0_attn = b.mixed_site(0, "attn", 10, use_bf16);
+    let hc0_ffn = b.mixed_site(0, "ffn", 20, use_bf16);
     b.q8_native("blk.0.attn_q.weight", WIDTH, HIDDEN, 31, 0.008);
     b.q8_native("blk.0.attn_k.weight", WIDTH, HIDDEN, 32, 0.008);
     b.q8_native("blk.0.attn_v.weight", WIDTH, HIDDEN, 33, 0.008);
     b.q8_native("blk.0.ssm_g.weight", WIDTH, HIDDEN, 34, 0.008);
     b.q8_native("blk.0.attn_output.weight", HIDDEN, WIDTH, 35, 0.008);
-    b.raw_f16("blk.0.ssm_f_a.weight", TIME_RANK * HIDDEN, 36, 0.02);
-    b.raw_f16("blk.0.ssm_f_b.weight", WIDTH * TIME_RANK, 37, 0.02);
-    b.raw_f16("blk.0.ssm_beta.weight", HEADS * HIDDEN, 38, 0.02);
-    b.raw_f16("blk.0.ssm_rda.weight", HEADS * HIDDEN, 39, 0.02);
+    b.raw_half(
+        "blk.0.ssm_f_a.weight",
+        TIME_RANK * HIDDEN,
+        36,
+        0.02,
+        use_bf16,
+    );
+    b.raw_half(
+        "blk.0.ssm_f_b.weight",
+        WIDTH * TIME_RANK,
+        37,
+        0.02,
+        use_bf16,
+    );
+    b.raw_half("blk.0.ssm_beta.weight", HEADS * HIDDEN, 38, 0.02, use_bf16);
+    b.raw_half("blk.0.ssm_rda.weight", HEADS * HIDDEN, 39, 0.02, use_bf16);
     b.raw_f32("blk.0.ssm_a", vec![-0.5; HEADS]);
     b.raw_f32("blk.0.ssm_dt.bias", vec![0.0; WIDTH]);
     b.raw_f32("blk.0.ssm_norm.weight", vec![1.0; HEAD_DIM]);
@@ -181,8 +211,8 @@ fn build_fixture(ctx: Rc<CudaContext>) -> (StepSpec, CudaWeights) {
     // Layer 1: Site::Mixed + single-plane latent MLA + dense SiTU FFN.
     b.raw_f32("blk.1.attn_norm.weight", vec![1.0; HIDDEN]);
     b.raw_f32("blk.1.ffn_norm.weight", vec![1.0; HIDDEN]);
-    let hc1_attn = b.mixed_site(1, "attn", 110);
-    let hc1_ffn = b.mixed_site(1, "ffn", 120);
+    let hc1_attn = b.mixed_site(1, "attn", 110, use_bf16);
+    let hc1_ffn = b.mixed_site(1, "ffn", 120, use_bf16);
     b.q8_native("blk.1.attn_q_a.weight", Q_LORA, HIDDEN, 131, 0.01);
     b.raw_f32("blk.1.attn_q_a_norm.weight", vec![1.0; Q_LORA]);
     b.q8_native("blk.1.attn_q_b.weight", HEADS * Q_ROW, Q_LORA, 132, 0.008);
@@ -515,4 +545,46 @@ fn latent_mixed_channel_delta_situ_prefill_decode_compact_and_sessions() {
             c.argmax
         );
     }
+}
+
+#[test]
+fn latent_mixed_channel_delta_bf16_prefill_matches_decode() {
+    if !device_present("latent_mixed_channel_delta_bf16_prefill_matches_decode") {
+        return;
+    }
+    let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+    let (spec, weights) = build_fixture_with_half(Rc::clone(&ctx), true);
+    let mut store = None;
+    let mut step = LoopStep::open_spec_with(
+        ctx,
+        &weights,
+        spec,
+        CACHE_ROWS,
+        false,
+        None,
+        &mut store,
+        false,
+        CACHE_ROWS,
+        PREFILL_ROWS,
+        None,
+        (0, 0),
+    )
+    .expect("open BF16 latent+mixed LoopStep");
+    let embed = vec_f32(2 * HIDDEN, 777, 0.25);
+    step.dq = true;
+    step.exact_chunks = true;
+    step.reset().expect("reset bf16 decode");
+    step.decode(&embed[..HIDDEN], 0).expect("bf16 decode 0");
+    step.decode(&embed[HIDDEN..2 * HIDDEN], 1)
+        .expect("bf16 decode 1");
+    let dec1 = read_logits(&step);
+    step.reset().expect("reset bf16 prefill");
+    step.prefill(&embed, 0).expect("bf16 prefill 2");
+    let pre1 = read_logits(&step);
+    assert!(pre1.iter().all(|v| v.is_finite()));
+    let diff = max_abs_diff(&pre1, &dec1);
+    assert!(
+        diff < 2e-3,
+        "BF16 exact prefill(2) vs decode(1) max diff {diff} exceeded 2e-3"
+    );
 }

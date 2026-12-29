@@ -1228,6 +1228,14 @@ impl CudaProjector {
                     buffer: self.context.upload(&bytes)?,
                 })
             }
+            (ty @ GgufType::Bf16, _) if weights.is_raw_bf16(name) => {
+                let (_, bytes) = weights.read_tensor(name)?;
+                Ok(CudaWeight::Raw {
+                    name: name.to_owned(),
+                    ty,
+                    buffer: self.context.upload(&bytes)?,
+                })
+            }
             (other, WeightLayout::Native) => Err(EngError::Checkpoint(format!(
                 "tensor {name} has type {other:?}, which the CUDA native weights do not take"
             ))),
@@ -2056,6 +2064,7 @@ fn plan_load_tensors<'w>(
         if entry.tensor.ggml_type() == GgufType::Bf16
             && entry.tensor.dims().len() > 1
             && !entry.encode
+            && !weights.is_raw_bf16(name)
         {
             return Err(EngError::Checkpoint(format!(
                 "tensor {name} is a BF16 matrix; a load takes it only as a dense projection \
@@ -2913,6 +2922,18 @@ fn upload(
             plain_float::upload_as_q8_0(knobs, weights, tensor, slice)
         }
         (ty @ (GgufType::F32 | GgufType::F16), _) => {
+            let (_, bytes) = weights.read_tensor(name)?;
+            let bytes = match slice {
+                Some(slice) => plan::assemble_slice(&bytes, slice)?,
+                None => bytes,
+            };
+            Ok(CudaWeight::Raw {
+                name: name.to_owned(),
+                ty,
+                buffer: knobs.context.upload(&bytes)?,
+            })
+        }
+        (ty @ GgufType::Bf16, _) if weights.is_raw_bf16(name) => {
             let (_, bytes) = weights.read_tensor(name)?;
             let bytes = match slice {
                 Some(slice) => plan::assemble_slice(&bytes, slice)?,

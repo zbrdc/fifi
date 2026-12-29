@@ -1214,6 +1214,7 @@ fn hc_read_rows_matches_cpu_helmert_solve() {
             dim,
             eps,
             magnitude,
+            fn_dtype: crate::kernels::metal::DenseDtype::F16,
             resid: resid_buf.range(0, resid_buf.bytes()).unwrap(),
             fn_weights: fn_buf.range(0, fn_buf.bytes()).unwrap(),
             base: base_buf.range(0, base_buf.bytes()).unwrap(),
@@ -1316,6 +1317,7 @@ fn hc_read_rows_matches_cpu_helmert_solve() {
                 dim,
                 eps: 0.0,
                 magnitude,
+                fn_dtype: crate::kernels::metal::DenseDtype::F16,
                 resid: resid_buf.range(0, resid_buf.bytes()).unwrap(),
                 fn_weights: fn_buf.range(0, fn_buf.bytes()).unwrap(),
                 base: base_buf.range(0, base_buf.bytes()).unwrap(),
@@ -1326,6 +1328,126 @@ fn hc_read_rows_matches_cpu_helmert_solve() {
             }),
             Err(EngError::BadRequest(_))
         ));
+    }
+}
+
+#[test]
+fn hc_read_rows_bf16_matches_cpu_helmert_solve() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let (streams, mixes, dim) = (4usize, 17usize, 67usize);
+    let width = streams * dim;
+    let (eps, magnitude) = (1e-5f32, 2.0f32);
+    let fn_bf16: Vec<half::bf16> = (0..mixes * width)
+        .map(|i| half::bf16::from_f32((((i * 29 + 3) % 47) as f32 - 23.0) * 0.015625))
+        .collect();
+    let fn_bytes: Vec<u8> = fn_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let fn_buf = ctx.upload(&fn_bytes).expect("upload fn bf16");
+    let base: Vec<f32> = (0..mixes).map(|i| (i as f32 - 8.0) * 0.05).collect();
+    let scale = [0.4f32, 0.3, 0.2, 0.1];
+    let base_buf = upload_f32s(&ctx, &base);
+    let scale_buf = upload_f32s(&ctx, &scale);
+    let rows = 3usize;
+    let resid: Vec<f32> = (0..rows * width)
+        .map(|i| (((i * 19 + 13) % 39) as f32 - 19.0) * 0.0625)
+        .collect();
+    let resid_buf = upload_f32s(&ctx, &resid);
+    let branch_buf = upload_f32s(&ctx, &vec![0.0f32; rows * dim]);
+    let post_buf = upload_f32s(&ctx, &vec![0.0f32; rows * streams]);
+    let comb_buf = upload_f32s(&ctx, &vec![0.0f32; rows * streams * streams]);
+    ctx.hc_read_rows(HcReadCall {
+        rows,
+        dim,
+        eps,
+        magnitude,
+        fn_dtype: crate::kernels::metal::DenseDtype::Bf16,
+        resid: resid_buf.range(0, resid_buf.bytes()).unwrap(),
+        fn_weights: fn_buf.range(0, fn_buf.bytes()).unwrap(),
+        base: base_buf.range(0, base_buf.bytes()).unwrap(),
+        scale: scale_buf.range(0, scale_buf.bytes()).unwrap(),
+        branch: branch_buf.range(0, branch_buf.bytes()).unwrap(),
+        post: post_buf.range(0, post_buf.bytes()).unwrap(),
+        comb: comb_buf.range(0, comb_buf.bytes()).unwrap(),
+    })
+    .expect("hc_read_rows bf16");
+    let got_branch = read_f32s(&branch_buf, rows * dim);
+    let got_post = read_f32s(&post_buf, rows * streams);
+    let got_comb = read_f32s(&comb_buf, rows * streams * streams);
+    let mut helmert = [[0.0f64; 3]; 4];
+    for (i, row) in helmert.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            let v = if i <= j {
+                1.0
+            } else if i == j + 1 {
+                -((j + 1) as f64)
+            } else {
+                0.0
+            };
+            *cell = v / (((j + 1) * (j + 2)) as f64).sqrt();
+        }
+    }
+    for t in 0..rows {
+        let inp = &resid[t * width..(t + 1) * width];
+        let ss: f64 = inp.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        let rms = (ss / width as f64 + f64::from(eps)).sqrt();
+        let mut mvals = [0.0f64; 17];
+        for (m, mv) in mvals.iter_mut().enumerate() {
+            let dot: f64 = (0..width)
+                .map(|r| f64::from(fn_bf16[m * width + r].to_f32()) * f64::from(inp[r]))
+                .sum();
+            *mv = dot / rms;
+        }
+        let mut pre = [0.0f64; 4];
+        for s in 0..4 {
+            pre[s] = cpu_sigmoid_f64(mvals[s] * f64::from(scale[0]) + f64::from(base[s]));
+            let want_post = f64::from(magnitude)
+                * cpu_sigmoid_f64(mvals[4 + s] * f64::from(scale[1]) + f64::from(base[4 + s]));
+            assert!(
+                (got_post[t * 4 + s] - want_post as f32).abs() <= 1e-4,
+                "post t={t} s={s}: got={} want={want_post}",
+                got_post[t * 4 + s]
+            );
+        }
+        let mut e = [[0.0f64; 4]; 4];
+        let mut rho = 0.0f64;
+        for i in 0..4 {
+            for x in 0..4 {
+                let mut acc = 0.0f64;
+                for j in 0..3 {
+                    for q in 0..3 {
+                        let z = mvals[8 + j * 3 + q] * f64::from(scale[2])
+                            + f64::from(base[8 + j * 3 + q]);
+                        acc += helmert[x][q] * z * helmert[i][j];
+                    }
+                }
+                e[i][x] = acc;
+                let chart = 0.5 * f64::from(i == x) + 0.5 / 4.0;
+                rho = rho.max(-acc / chart);
+            }
+        }
+        rho = 1.0 + rho.max(0.0);
+        let gamma = cpu_sigmoid_f64(f64::from(scale[3]));
+        for i in 0..4 {
+            for x in 0..4 {
+                let ident = f64::from(i == x);
+                let phi = e[i][x] / rho + 0.5 * ident + 0.5 / 4.0;
+                let want = (ident + gamma * (phi - ident)) as f32;
+                assert!(
+                    (got_comb[t * 16 + i + x * 4] - want).abs() <= 1e-4,
+                    "comb t={t} i={i} x={x}: got={} want={want}",
+                    got_comb[t * 16 + i + x * 4]
+                );
+            }
+        }
+        for k in 0..dim {
+            let want = (0..4)
+                .map(|s| f64::from(inp[s * dim + k]) * pre[s])
+                .sum::<f64>() as f32;
+            assert!(
+                (got_branch[t * dim + k] - want).abs() <= 1e-4,
+                "branch t={t} k={k}: got={} want={want}",
+                got_branch[t * dim + k]
+            );
+        }
     }
 }
 

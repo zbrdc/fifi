@@ -68,7 +68,9 @@ use crate::kernels::cuda::resident::attn_prep::{
     AttnPrepShape as CudaAttnPrepShape, RopeParams as CudaRopeParams, SlotMode as CudaSlotMode,
 };
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::block_ops::{BlockOp, RdaInputs, RdaPacked, RowOutputs};
+use crate::kernels::cuda::resident::block_ops::{
+    BlockOp, HcFnDtype, RdaInputs, RdaPacked, RowOutputs,
+};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape};
 #[cfg(feature = "native-cuda")]
@@ -208,6 +210,13 @@ pub(crate) type DefaultDevice = Metal;
 /// Default device buffer type on this build target.
 pub(crate) type DefaultBuffer = <DefaultDevice as Device>::Buffer;
 
+/// Element encoding for raw half-precision matrices consumed by shared step ops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HalfDtype {
+    F16,
+    Bf16,
+}
+
 /// Weight encoding of a gated hyper-connection residual site.
 #[cfg(any(
     feature = "native-cuda",
@@ -315,6 +324,13 @@ pub(crate) trait Device: Copy + 'static {
         family: &str,
         name: &str,
     ) -> Result<Self::Range<'a>, EngError>;
+
+    fn raw_half<'a>(
+        weights: &'a Self::Weights,
+        derived: Option<&'a Self::Weights>,
+        family: &str,
+        name: &str,
+    ) -> Result<(Self::Range<'a>, HalfDtype), EngError>;
 
     fn norm(
         io: &StepIo<'_, Self>,
@@ -954,6 +970,7 @@ pub(crate) trait Device: Copy + 'static {
         _hidden: usize,
         _eps: f32,
         _magnitude: f32,
+        _mix_dtype: HalfDtype,
         _resid: Self::Range<'_>,
         _mix: Self::Range<'_>,
         _base: Self::Range<'_>,
@@ -1159,6 +1176,11 @@ impl<'a, D: Device> Map<'a, D> {
     /// under that name.
     pub(crate) fn raw(&self, name: &str) -> Result<D::Range<'a>, EngError> {
         D::raw_range(self.weights, self.derived, self.family, name)
+    }
+
+    /// The tensor `name`, resident as raw F16 or BF16 bytes together with its element type.
+    pub(crate) fn raw_half(&self, name: &str) -> Result<(D::Range<'a>, HalfDtype), EngError> {
+        D::raw_half(self.weights, self.derived, self.family, name)
     }
 }
 
@@ -1501,6 +1523,11 @@ impl<'a, D: Device> StepIo<'a, D> {
         self.map().raw(name)
     }
 
+    /// The tensor `name`, resident as raw F16 or BF16 bytes together with its element type.
+    pub(crate) fn raw_half(&self, name: &str) -> Result<(D::Range<'a>, HalfDtype), EngError> {
+        self.map().raw_half(name)
+    }
+
     /// The norm of `n` rows: the f32 rows into `y` and (on CUDA) their q8_1 rows into `q8_out`.
     pub(crate) fn norm(
         &self,
@@ -1736,6 +1763,15 @@ impl Device for Vulkan {
         name: &str,
     ) -> Result<Self::Range<'a>, EngError> {
         Err(vulkan_unsupported("raw_range"))
+    }
+
+    fn raw_half<'a>(
+        _weights: &'a Self::Weights,
+        _derived: Option<&'a Self::Weights>,
+        _family: &str,
+        _name: &str,
+    ) -> Result<(Self::Range<'a>, HalfDtype), EngError> {
+        Err(vulkan_unsupported("raw_half"))
     }
 
     fn norm(
@@ -3456,6 +3492,35 @@ impl Device for Cuda {
         buffer.range(0, buffer.bytes())
     }
 
+    fn raw_half<'a>(
+        weights: &'a CudaWeights,
+        derived: Option<&'a CudaWeights>,
+        family: &str,
+        name: &str,
+    ) -> Result<(DeviceRange<'a>, HalfDtype), EngError> {
+        let table = match derived {
+            Some(derived) if derived.get(name).is_some() => derived,
+            _ => weights,
+        };
+        match table.get(name) {
+            Some(CudaWeight::Raw { ty, buffer, .. }) => {
+                let dtype = match ty {
+                    crate::weights::GgufType::F16 => HalfDtype::F16,
+                    crate::weights::GgufType::Bf16 => HalfDtype::Bf16,
+                    other => {
+                        return Err(EngError::Checkpoint(format!(
+                            "{family}: tensor {name} has raw type {other:?}, expected F16 or BF16"
+                        )));
+                    }
+                };
+                Ok((buffer.range(0, buffer.bytes())?, dtype))
+            }
+            _ => Err(EngError::Checkpoint(format!(
+                "{family}: tensor {name} is not resident as a raw half tensor"
+            ))),
+        }
+    }
+
     fn norm(
         io: &StepIo<'_, Cuda>,
         n: usize,
@@ -4832,10 +4897,18 @@ impl Device for Cuda {
         let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
         let (width, in_dim) = (vh * vd, c.q.k());
         io.project(c.gate, input, r.gate_in, n)?;
-        io.f16_project(c.decay_a, x_f32, r.low, n, c.rank, in_dim)?;
-        io.f16_project(c.decay_b, r.low, r.decay_in, n, width, c.rank)?;
-        io.f16_project(c.beta, x_f32, r.beta, n, vh, in_dim)?;
-        io.f16_project(c.delta, x_f32, r.delta, n, vh, in_dim)?;
+        io.half_project(c.decay_a.0, c.decay_a.1, x_f32, r.low, n, c.rank, in_dim)?;
+        io.half_project(
+            c.decay_b.0,
+            c.decay_b.1,
+            r.low,
+            r.decay_in,
+            n,
+            width,
+            c.rank,
+        )?;
+        io.half_project(c.beta.0, c.beta.1, x_f32, r.beta, n, vh, in_dim)?;
+        io.half_project(c.delta.0, c.delta.1, x_f32, r.delta, n, vh, in_dim)?;
         let (decay, strengths) = (
             r.decay.range(0, n * width * 4)?,
             r.strengths.range(0, n * (width + vh) * 4)?,
@@ -5314,6 +5387,7 @@ impl Device for Cuda {
         hidden: usize,
         eps: f32,
         magnitude: f32,
+        mix_dtype: HalfDtype,
         resid: DeviceRange<'_>,
         mix: DeviceRange<'_>,
         base: DeviceRange<'_>,
@@ -5322,8 +5396,12 @@ impl Device for Cuda {
         post: DeviceRange<'_>,
         comb: DeviceRange<'_>,
     ) -> Result<(), EngError> {
+        let fn_dtype = match mix_dtype {
+            HalfDtype::F16 => HcFnDtype::F16,
+            HalfDtype::Bf16 => HcFnDtype::Bf16,
+        };
         io.run(BlockOp::hc_read(
-            n, hidden, eps, magnitude, resid, mix, base, scale, input, post, comb,
+            n, hidden, eps, magnitude, fn_dtype, resid, mix, base, scale, input, post, comb,
         )?)
     }
 
@@ -5485,19 +5563,22 @@ impl StepIo<'_, Cuda> {
         Ok(())
     }
 
-    /// The projection `y[t] = W x[t]` of `n` f32 rows through the F16 matrix `w`, `rows` by
-    /// `cols`. Larger non-exact chunks run on f16 tensor cores with f32 accumulation; few-row
-    /// steps and the exact route keep the scalar f32 matvec.
-    pub(crate) fn f16_project(
+    /// The projection `y[t] = W x[t]` of `n` f32 rows through the F16 or BF16 matrix `w`, `rows`
+    /// by `cols`. Larger non-exact F16 chunks run on f16 tensor cores with f32 accumulation;
+    /// BF16 matrices, few-row steps, and the exact route keep the scalar f32 matvec.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn half_project(
         &self,
         w: DeviceRange<'_>,
+        dtype: HalfDtype,
         x: &DeviceBuffer,
         y: &DeviceBuffer,
         n: usize,
         rows: usize,
         cols: usize,
     ) -> Result<(), EngError> {
-        if !self.exact
+        if dtype == HalfDtype::F16
+            && !self.exact
             && n > FEW_ROWS
             && n <= 65536
             && rows <= 1_048_576
@@ -5513,11 +5594,15 @@ impl StepIo<'_, Cuda> {
                 y.range(0, n * rows * 4)?,
             )?);
         }
+        let dense_dtype = match dtype {
+            HalfDtype::F16 => DenseDtype::F16,
+            HalfDtype::Bf16 => DenseDtype::Bf16,
+        };
         self.ctx.dense_gemv_exact(
             self.stream,
             DenseGemvCall {
                 shape: DenseGemvShape::packed(n, rows, cols),
-                dtype: DenseDtype::F16,
+                dtype: dense_dtype,
                 w,
                 x: x.range(0, n * cols * 4)?,
                 y: y.range(0, n * rows * 4)?,
@@ -5645,6 +5730,29 @@ impl Device for Metal {
             Some(derived) if derived.has_raw(name) => derived.raw(family, name),
             _ => weights.raw(family, name),
         }
+    }
+
+    fn raw_half<'a>(
+        weights: &'a MetalWeights,
+        derived: Option<&'a MetalWeights>,
+        family: &str,
+        name: &str,
+    ) -> Result<(MetalRange<'a>, HalfDtype), EngError> {
+        let table = match derived {
+            Some(derived) if derived.has_raw(name) => derived,
+            _ => weights,
+        };
+        let (range, ty) = table.raw_half(family, name)?;
+        let dtype = match ty {
+            crate::weights::GgufType::F16 => HalfDtype::F16,
+            crate::weights::GgufType::Bf16 => HalfDtype::Bf16,
+            other => {
+                return Err(EngError::Checkpoint(format!(
+                    "{family}: tensor {name} has raw type {other:?}, expected F16 or BF16"
+                )));
+            }
+        };
+        Ok((range, dtype))
     }
 
     fn norm(
@@ -6744,24 +6852,28 @@ impl Device for Metal {
             )));
         }
         io.project(c.gate, input, r.gate_in, n)?;
-        let f16_proj = |w: MetalRange<'_>,
-                        x: &MetalBuffer,
-                        y: &MetalBuffer,
-                        rows: usize,
-                        cols: usize|
+        let half_proj = |(w, dtype): (MetalRange<'_>, HalfDtype),
+                         x: &MetalBuffer,
+                         y: &MetalBuffer,
+                         rows: usize,
+                         cols: usize|
          -> Result<(), EngError> {
+            let metal_dtype = match dtype {
+                HalfDtype::F16 => MetalDenseDtype::F16,
+                HalfDtype::Bf16 => MetalDenseDtype::Bf16,
+            };
             io.stream.borrow_mut().dense_gemv(MetalDenseGemvCall {
                 shape: MetalDenseGemvShape::packed(n, rows, cols),
-                dtype: MetalDenseDtype::F16,
+                dtype: metal_dtype,
                 w,
                 x: x.range(0, n * cols * 4)?,
                 y: y.range(0, n * rows * 4)?,
             })
         };
-        f16_proj(c.decay_a, x_f32, r.low, c.rank, in_dim)?;
-        f16_proj(c.decay_b, r.low, r.decay_in, width, c.rank)?;
-        f16_proj(c.beta, x_f32, r.beta, vh, in_dim)?;
-        f16_proj(c.delta, x_f32, r.delta, vh, in_dim)?;
+        half_proj(c.decay_a, x_f32, r.low, c.rank, in_dim)?;
+        half_proj(c.decay_b, r.low, r.decay_in, width, c.rank)?;
+        half_proj(c.beta, x_f32, r.beta, vh, in_dim)?;
+        half_proj(c.delta, x_f32, r.delta, vh, in_dim)?;
         let decay = r.decay.range(0, n * width * 4)?;
         let strengths = r.strengths.range(0, n * (width + vh) * 4)?;
         let mut frame = io.stream.borrow_mut();
@@ -6810,6 +6922,7 @@ impl Device for Metal {
         hidden: usize,
         eps: f32,
         magnitude: f32,
+        mix_dtype: HalfDtype,
         resid: MetalRange<'_>,
         mix: MetalRange<'_>,
         base: MetalRange<'_>,
@@ -6818,11 +6931,16 @@ impl Device for Metal {
         post: MetalRange<'_>,
         comb: MetalRange<'_>,
     ) -> Result<(), EngError> {
+        let fn_dtype = match mix_dtype {
+            HalfDtype::F16 => MetalDenseDtype::F16,
+            HalfDtype::Bf16 => MetalDenseDtype::Bf16,
+        };
         io.stream.borrow_mut().hc_read_rows(MetalHcReadCall {
             rows: n,
             dim: hidden,
             eps,
             magnitude,
+            fn_dtype,
             resid,
             fn_weights: mix,
             base,

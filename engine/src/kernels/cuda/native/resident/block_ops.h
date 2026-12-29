@@ -28,9 +28,10 @@ extern "C" {
 
 /* Operation codes. Slots are `p0..p11`, integers `i0..i11`, floats `f0..f3`.
  *
- * 1 HC_READ   mixed-residual read of one site. p0 resid f32 [n][4*h]; p1 fn f16 [17][4*h];
+ * 1 HC_READ   mixed-residual read of one site. p0 resid f32 [n][4*h]; p1 fn f16 or bf16 [17][4*h];
  *             p2 base f32 [17]; p3 scale f32 [4]; p4 branch f32 [n][h] (W); p5 post f32
- *             [n][4] (W); p6 comb f32 [n][16] (W). i0 n; i1 h. f0 epsilon; f1 magnitude.
+ *             [n][4] (W); p6 comb f32 [n][16] (W). i0 n; i1 h; i2 fn_dtype (0 = F16, 1 = BF16).
+ *             f0 epsilon; f1 magnitude.
  * 4 HC_MEAN   p0 resid f32 [rows][4*h]; p1 out f32 [h] (W). i0 row; i1 h.
  * 6 RDA_PACK  the inputs of the shared delta scan. p0 q; p1 k; p2 v; p3 g1; each f32
  *             [n][heads*hd]; p4 dt_bias f32 [heads*hd]; p5 a f32 [heads]; p6 beta f32

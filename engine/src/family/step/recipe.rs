@@ -1631,8 +1631,10 @@ impl<M: Model> Visits for Walk<'_, M> {
             Site::Mixed { halves } => {
                 let mixed = m.mixed_site()?;
                 let [mix, base, scale] = &halves[half as usize];
+                let (mix, mix_dtype) = io.raw_half(mix)?;
                 let weights = MixWeights {
-                    mix: io.raw(mix)?,
+                    mix,
+                    mix_dtype,
                     base: io.raw(base)?,
                     scale: io.raw(scale)?,
                 };
@@ -1963,8 +1965,10 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
             Site::Mixed { halves } => {
                 let mixed = m.mixed_site()?;
                 let [mix, base, scale] = &halves[half as usize];
+                let (mix, mix_dtype) = io.raw_half(mix)?;
                 let weights = MixWeights {
-                    mix: io.raw(mix)?,
+                    mix,
+                    mix_dtype,
                     base: io.raw(base)?,
                     scale: io.raw(scale)?,
                 };

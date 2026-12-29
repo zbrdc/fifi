@@ -61,6 +61,13 @@ fn q8_rows(width: usize, rows: usize) -> Result<usize, EngError> {
         .ok_or_else(|| EngError::BadRequest("a block operation q8 size overflows".into()))
 }
 
+/// Element type of the hyper-connection mixing matrix passed to [`BlockOp::hc_read`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HcFnDtype {
+    F16 = 0,
+    Bf16 = 1,
+}
+
 impl<'b> BlockOp<'b> {
     fn new(op: i32, ints: &[usize], floats: &[f32]) -> Result<Self, EngError> {
         let mut packed_ints = [0i32; INTS];
@@ -95,6 +102,7 @@ impl<'b> BlockOp<'b> {
         h: usize,
         eps: f32,
         magnitude: f32,
+        fn_dtype: HcFnDtype,
         resid: DeviceRange<'b>,
         mix_w: DeviceRange<'b>,
         base: DeviceRange<'b>,
@@ -103,8 +111,20 @@ impl<'b> BlockOp<'b> {
         post: DeviceRange<'b>,
         comb: DeviceRange<'b>,
     ) -> Result<Self, EngError> {
+        if !(1..=65536).contains(&n)
+            || !(64..=8192).contains(&h)
+            || !h.is_multiple_of(2)
+            || !eps.is_finite()
+            || eps <= 0.0
+            || !magnitude.is_finite()
+            || magnitude <= 0.0
+        {
+            return Err(EngError::BadRequest(format!(
+                "invalid hc_read geometry: n={n}, h={h}, eps={eps}, magnitude={magnitude}"
+            )));
+        }
         let width = bytes(&[HC_HEAD, h])?;
-        Ok(Self::new(1, &[n, h], &[eps, magnitude])?
+        Ok(Self::new(1, &[n, h, fn_dtype as usize], &[eps, magnitude])?
             .read(0, resid, bytes(&[n, width, 4])?)
             .read(1, mix_w, bytes(&[HC_MIXES, width, 2])?)
             .read(2, base, HC_MIXES * 4)

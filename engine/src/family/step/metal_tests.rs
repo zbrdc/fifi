@@ -2775,6 +2775,30 @@ fn f32_vec_gen(len: usize, seed: u32, scale: f32) -> Vec<f32> {
 
 #[test]
 fn metal_walk_mixed_site_channel_delta_and_latent_matches_decode() {
+    run_metal_walk_mixed_site_channel_delta_and_latent(false);
+}
+
+#[test]
+fn metal_walk_mixed_site_channel_delta_bf16_matches_decode() {
+    run_metal_walk_mixed_site_channel_delta_and_latent(true);
+}
+
+fn run_metal_walk_mixed_site_channel_delta_and_latent(use_bf16: bool) {
+    let half_bytes_gen = |len: usize, seed: u32, scale: f32| -> Vec<u8> {
+        if use_bf16 {
+            f32_vec_gen(len, seed, scale)
+                .into_iter()
+                .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
+                .collect()
+        } else {
+            f16_bytes_gen(len, seed, scale)
+        }
+    };
+    let half_ty = if use_bf16 {
+        crate::weights::GgufType::Bf16
+    } else {
+        crate::weights::GgufType::F16
+    };
     let ctx = MetalContext::new().expect("Metal device");
     let frame = MetalFrame::new(ctx.frame());
     let max_n = 2usize;
@@ -2820,9 +2844,10 @@ fn metal_walk_mixed_site_channel_delta_and_latent_matches_decode() {
         );
         for (idx, half_name) in ["attn", "ffn"].iter().enumerate() {
             let seed = 1000 + (layer as u32) * 100 + (idx as u32) * 10;
-            weights.insert_raw(
+            weights.insert_raw_typed(
                 n(&format!("hc_{half_name}_fn.weight")),
-                ctx.upload(&f16_bytes_gen(17 * 4 * hidden, seed, 0.2))
+                half_ty,
+                ctx.upload(&half_bytes_gen(17 * 4 * hidden, seed, 0.2))
                     .unwrap(),
             );
             weights.insert_raw(
@@ -2875,23 +2900,27 @@ fn metal_walk_mixed_site_channel_delta_and_latent_matches_decode() {
         ctx.upload(&f16_bytes_gen(hidden * 128, 3010, 0.25))
             .unwrap(),
     );
-    weights.insert_raw(
+    weights.insert_raw_typed(
         "blk.0.ssm_f_a.weight",
-        ctx.upload(&f16_bytes_gen(time_rank * hidden, 3020, 0.25))
+        half_ty,
+        ctx.upload(&half_bytes_gen(time_rank * hidden, 3020, 0.25))
             .unwrap(),
     );
-    weights.insert_raw(
+    weights.insert_raw_typed(
         "blk.0.ssm_f_b.weight",
-        ctx.upload(&f16_bytes_gen(128 * time_rank, 3021, 0.25))
+        half_ty,
+        ctx.upload(&half_bytes_gen(128 * time_rank, 3021, 0.25))
             .unwrap(),
     );
-    weights.insert_raw(
+    weights.insert_raw_typed(
         "blk.0.ssm_beta.weight",
-        ctx.upload(&f16_bytes_gen(hidden, 3022, 0.25)).unwrap(),
+        half_ty,
+        ctx.upload(&half_bytes_gen(hidden, 3022, 0.25)).unwrap(),
     );
-    weights.insert_raw(
+    weights.insert_raw_typed(
         "blk.0.ssm_rda.weight",
-        ctx.upload(&f16_bytes_gen(hidden, 3023, 0.25)).unwrap(),
+        half_ty,
+        ctx.upload(&half_bytes_gen(hidden, 3023, 0.25)).unwrap(),
     );
     weights.insert_raw(
         "blk.0.ssm_conv1d.weight",

@@ -79,6 +79,7 @@ struct HcReadParams {
   uint dim;
   float eps;
   float magnitude;
+  uint fn_dtype;
 };
 
 struct SituRowsParams {
@@ -477,7 +478,7 @@ static inline void hc_read_solve(thread const float *tot,
 }
 
 kernel void hc_read_rows(device const float *resid [[buffer(0)]],
-                         device const half *fn [[buffer(1)]],
+                         device const ushort *fn [[buffer(1)]],
                          device const float *base [[buffer(2)]],
                          device const float *scale [[buffer(3)]],
                          device float *branch [[buffer(4)]],
@@ -497,11 +498,22 @@ kernel void hc_read_rows(device const float *resid [[buffer(0)]],
     dots[m] = 0.0f;
   }
   float ss = 0.0f;
-  for (uint r = tid; r < width; r += kWideThreads) {
-    const float v = inp[r];
-    ss += v * v;
-    for (uint m = 0u; m < kHcMixes; ++m) {
-      dots[m] += float(fn[size_t(m) * size_t(width) + size_t(r)]) * v;
+  if (p.fn_dtype == 0u) {
+    for (uint r = tid; r < width; r += kWideThreads) {
+      const float v = inp[r];
+      ss += v * v;
+      for (uint m = 0u; m < kHcMixes; ++m) {
+        dots[m] += float(as_type<half>(fn[size_t(m) * size_t(width) + size_t(r)])) * v;
+      }
+    }
+  } else {
+    for (uint r = tid; r < width; r += kWideThreads) {
+      const float v = inp[r];
+      ss += v * v;
+      for (uint m = 0u; m < kHcMixes; ++m) {
+        const float w = as_type<float>(uint(fn[size_t(m) * size_t(width) + size_t(r)]) << 16u);
+        dots[m] += w * v;
+      }
     }
   }
   const uint lane = tid & 31u;

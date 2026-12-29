@@ -5126,3 +5126,79 @@ fn merge_raw_and_merge_raw_funded_validate_before_mutating() {
     assert!(set.get("added").is_some());
     assert_eq!(set.weights.len(), 2);
 }
+
+#[test]
+fn raw_bf16_opt_in_plans_and_uploads_while_unmarked_bf16_matrix_stays_rejected() {
+    let (rows, cols) = (4usize, 8usize);
+    let (bf16_bytes, _) = plain_float_fixture_bytes(GgufType::Bf16, rows, cols, 17);
+    let entries = [weight_entry(
+        "blk.0.hc_attn_fn.weight",
+        GgufType::Bf16,
+        (rows, cols),
+        bf16_bytes.clone(),
+    )];
+    let (dir, weights_unmarked) = open_any_type_fixture(&entries);
+    let names = ["blk.0.hc_attn_fn.weight"];
+    let empty_dense: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let empty_slices = std::collections::HashMap::new();
+    let err = super::plan_load_tensors(
+        &weights_unmarked,
+        &names,
+        WeightLayout::Native,
+        &[],
+        &empty_dense,
+        &empty_slices,
+    )
+    .expect_err("unmarked 2D BF16 matrix must stay rejected");
+    assert!(
+        format!("{err:?}").contains("is a BF16 matrix"),
+        "unexpected error: {err:?}"
+    );
+
+    let mut weights_marked =
+        GgufWeights::open_any_type(&dir.path().join("fixture.gguf"), LIMITS, None)
+            .expect("reopen fixture");
+    weights_marked.mark_raw_bf16(names);
+    let planned = super::plan_load_tensors(
+        &weights_marked,
+        &names,
+        WeightLayout::Native,
+        &[],
+        &empty_dense,
+        &empty_slices,
+    )
+    .expect("marked raw BF16 matrix must plan");
+    assert_eq!(planned.len(), 1);
+    assert!(!planned[0].encode);
+    assert_eq!(planned[0].bytes, bf16_bytes.len() as u64);
+
+    if !crate::kernels::cuda::testkit::device_present(
+        "raw_bf16_opt_in_plans_and_uploads_while_unmarked_bf16_matrix_stays_rejected",
+    ) {
+        return;
+    }
+    let projector = CudaProjector::new().expect("CUDA projector");
+    let loaded = projector
+        .load(
+            &weights_marked,
+            &names,
+            LoadOptions {
+                layout: WeightLayout::Native,
+                ..LoadOptions::default()
+            },
+        )
+        .expect("upload marked raw BF16 matrix");
+    match loaded.get("blk.0.hc_attn_fn.weight") {
+        Some(CudaWeight::Raw { ty, buffer, .. }) => {
+            assert_eq!(*ty, GgufType::Bf16);
+            assert_eq!(buffer.bytes(), bf16_bytes.len());
+            let mut got = vec![0u8; buffer.bytes()];
+            projector
+                .context
+                .download(buffer, &mut got)
+                .expect("download raw bf16");
+            assert_eq!(got, bf16_bytes);
+        }
+        other => panic!("expected CudaWeight::Raw BF16, got {other:?}"),
+    }
+}

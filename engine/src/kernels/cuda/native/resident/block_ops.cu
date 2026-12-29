@@ -126,8 +126,20 @@ __device__ void hc_read_solve(const float *tot, const float *base, const float *
         }
 }
 
+template <bool kBf16>
+__device__ __forceinline__ float2 hc_load_pair(const uint16_t *p) {
+    if constexpr (kBf16) {
+        const uint32_t bits = *reinterpret_cast<const uint32_t *>(p);
+        return make_float2(__uint_as_float((bits & 0xFFFFu) << 16),
+                           __uint_as_float(bits & 0xFFFF0000u));
+    } else {
+        return __half22float2(*reinterpret_cast<const __half2 *>(p));
+    }
+}
+
+template <bool kBf16>
 __global__ void __launch_bounds__(256) hc_read_kernel(
-    const float *resid, const __half *fn, const float *base, const float *scale, float *branch,
+    const float *resid, const uint16_t *fn, const float *base, const float *scale, float *branch,
     float *post_out, float *comb_out, int h, float eps, float magnitude) {
     __shared__ float red[kHcMixes + 1][8];
     __shared__ float s_pre[kHcStreams];
@@ -143,8 +155,7 @@ __global__ void __launch_bounds__(256) hc_read_kernel(
         ss += v.x * v.x + v.y * v.y;
 #pragma unroll
         for (int m = 0; m < kHcMixes; ++m) {
-            const float2 f =
-                __half22float2(*reinterpret_cast<const __half2 *>(fn + (size_t)m * width + r));
+            const float2 f = hc_load_pair<kBf16>(fn + (size_t)m * width + r);
             dots[m] += f.x * v.x + f.y * v.y;
         }
     }
@@ -179,18 +190,19 @@ __global__ void __launch_bounds__(256) hc_read_kernel(
 /* Split pass 1 for small n (1..4): one block per (mix row or norm, token), exact same
  * reduction order as hc_read_kernel. Stages the 18 totals into comb_out[0..16] and
  * post_out[0..2] before hc_read_finish_kernel overwrites them. */
+template <bool kBf16>
 __global__ void __launch_bounds__(256) hc_read_dots_kernel(
-    const float *resid, const __half *fn, float *post_out, float *comb_out, int h) {
+    const float *resid, const uint16_t *fn, float *post_out, float *comb_out, int h) {
     __shared__ float red[8];
     const int m = blockIdx.x, t = blockIdx.y;
     const int width = kHcStreams * h;
     const float *inp = resid + (size_t)t * width;
     float acc = 0.0f;
     if (m < kHcMixes) {
-        const __half *row = fn + (size_t)m * width;
+        const uint16_t *row = fn + (size_t)m * width;
         for (int r = threadIdx.x * 2; r < width; r += blockDim.x * 2) {
             const float2 v = *reinterpret_cast<const float2 *>(inp + r);
-            const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(row + r));
+            const float2 f = hc_load_pair<kBf16>(row + r);
             acc += f.x * v.x + f.y * v.y;
         }
     } else {
@@ -1100,7 +1112,9 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
         switch (args->op) {
         case INFERENCE_CUDA_BLOCK_OP_HC_READ: {
             const long long n = i[0], h = i[1], w = 4LL * h;
-            if (n < 1 || n > 65536 || h < 64 || h > 8192 || h % 2 != 0)
+            const int fn_dtype = i[2];
+            if (n < 1 || n > 65536 || h < 64 || h > 8192 || h % 2 != 0 ||
+                (fn_dtype != 0 && fn_dtype != 1))
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             slots.use(0, n * w * 4, false);
             slots.use(1, 17 * w * 2, false);
@@ -1111,18 +1125,26 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
             slots.use(6, n * 16 * 4, true);
             if (!slots.valid() || !aligned(p[0], 8) || !aligned(p[1], 4))
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
+            const uint16_t *fn = (const uint16_t *)p[1];
             if (n <= 4) {
-                hc_read_dots_kernel<<<dim3(kHcMixes + 1, (unsigned)n), 256, 0, s>>>(
-                    (const float *)p[0], (const __half *)p[1], (float *)p[5], (float *)p[6],
-                    (int)h);
+                if (fn_dtype == 0) {
+                    hc_read_dots_kernel<false><<<dim3(kHcMixes + 1, (unsigned)n), 256, 0, s>>>(
+                        (const float *)p[0], fn, (float *)p[5], (float *)p[6], (int)h);
+                } else {
+                    hc_read_dots_kernel<true><<<dim3(kHcMixes + 1, (unsigned)n), 256, 0, s>>>(
+                        (const float *)p[0], fn, (float *)p[5], (float *)p[6], (int)h);
+                }
                 hc_read_finish_kernel<<<(unsigned)n, 256, 0, s>>>(
                     (const float *)p[0], (const float *)p[2], (const float *)p[3], (float *)p[4],
                     (float *)p[5], (float *)p[6], (int)h, f[0], f[1]);
+            } else if (fn_dtype == 0) {
+                hc_read_kernel<false><<<(unsigned)n, 256, 0, s>>>(
+                    (const float *)p[0], fn, (const float *)p[2], (const float *)p[3],
+                    (float *)p[4], (float *)p[5], (float *)p[6], (int)h, f[0], f[1]);
             } else {
-                hc_read_kernel<<<(unsigned)n, 256, 0, s>>>(
-                    (const float *)p[0], (const __half *)p[1], (const float *)p[2],
-                    (const float *)p[3], (float *)p[4], (float *)p[5], (float *)p[6], (int)h, f[0],
-                    f[1]);
+                hc_read_kernel<true><<<(unsigned)n, 256, 0, s>>>(
+                    (const float *)p[0], fn, (const float *)p[2], (const float *)p[3],
+                    (float *)p[4], (float *)p[5], (float *)p[6], (int)h, f[0], f[1]);
             }
             return launch_status(out_stage);
         }
