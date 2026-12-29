@@ -2,6 +2,8 @@
 //! prefill). The options are an output gate, per-head zero-value sink logits, and a sliding
 //! window + ring cache layout.
 
+use std::sync::OnceLock;
+
 use crate::EngError;
 
 use super::super::context::{Grid, Shared};
@@ -54,6 +56,15 @@ fn prefill_tiled_kernel(head_dim: usize, bq: usize, kv_format: MetalKvFormat) ->
 /// 4K prefill.
 fn prefill_tile_bq(m: usize) -> usize {
     if m < 24 { 16 } else { 32 }
+}
+
+/// Shared default-on switch for tiled FlashAttention-2 Metal prefill attention.
+/// Set `FIFI_METAL_PREFILL_ATTN_TILED=0` to roll back `m >= 16` calls to FP32 `attn_decode` or
+/// `attn_decode_q8`. Any non-true or malformed value also rolls back safely.
+pub(crate) fn prefill_attn_tiled_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| crate::env_switch::env_allows_default_on("FIFI_METAL_PREFILL_ATTN_TILED"))
 }
 
 const MAX_TOKENS: usize = 65_535;
@@ -496,7 +507,7 @@ impl Frame {
         plan: DecodePlan,
         kv_format: MetalKvFormat,
     ) -> Result<(), EngError> {
-        if plan.m >= 16 {
+        if plan.m >= 16 && prefill_attn_tiled_enabled() {
             return match (kv_format, plan.head_dim) {
                 (MetalKvFormat::F16, 128) => {
                     self.encode_attn_prefill_dsplit(plan, "attn_prefill_dsplit_q16_d128", 16)

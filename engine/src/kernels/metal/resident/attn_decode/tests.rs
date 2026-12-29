@@ -1150,3 +1150,563 @@ fn attn_decode_q8_scalar_split_and_tiled_prefill_match_cpu_reference() {
         );
     }
 }
+
+#[derive(Clone, Copy)]
+struct ChunkParityCase {
+    label: &'static str,
+    kv_format: super::MetalKvFormat,
+    m: usize,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    kv_len: usize,
+    window: usize,
+    ring: usize,
+    use_gate: bool,
+    use_sinks: bool,
+    max_tol: f32,
+    expect_drift: bool,
+}
+
+struct ChunkParityBuffers {
+    shape: AttnShape,
+    span: AttnSpan,
+    scale: f32,
+    kv_len: usize,
+    q_data: Vec<f32>,
+    proj_data: Vec<f32>,
+    q_buf: DeviceBuffer,
+    proj_buf: Option<DeviceBuffer>,
+    k_buf: DeviceBuffer,
+    v_buf: DeviceBuffer,
+    sinks_buf: Option<DeviceBuffer>,
+}
+
+fn build_chunk_parity_buffers(
+    ctx: &MetalContext,
+    ci: usize,
+    case: ChunkParityCase,
+) -> ChunkParityBuffers {
+    let cache_rows = if case.ring > 0 {
+        case.ring
+    } else {
+        case.kv_len + case.m + 4
+    };
+    let ld = if case.use_gate {
+        case.n_head * 2 * case.head_dim
+    } else {
+        0
+    };
+    let shape = AttnShape {
+        m: case.m,
+        n_head: case.n_head,
+        n_kv_head: case.n_kv_head,
+        head_dim: case.head_dim,
+        cache_rows,
+        ld,
+    };
+    let span = AttnSpan {
+        window: case.window,
+        ring: case.ring,
+    };
+    let scale = (case.head_dim as f32).sqrt().recip();
+    let q_data: Vec<f32> = (0..case.m * case.n_head * case.head_dim)
+        .map(|i| (((i * (13 + ci * 2) + 3) % 29) as f32 - 14.0) * 0.05)
+        .collect();
+    let proj_data: Vec<f32> = if case.use_gate {
+        (0..case.m * ld)
+            .map(|i| (((i * 19 + 5 + ci) % 27) as f32 - 13.0) * 0.06)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let k_raw: Vec<f32> = (0..cache_rows * case.n_kv_head * case.head_dim)
+        .map(|i| (((i * 23 + 7 + ci) % 25) as f32 - 12.0) * 0.05)
+        .collect();
+    let v_raw: Vec<f32> = (0..cache_rows * case.n_kv_head * case.head_dim)
+        .map(|i| (((i * 17 + 11 + ci) % 23) as f32 - 11.0) * 0.05)
+        .collect();
+    let sinks: Vec<f32> = if case.use_sinks {
+        (0..case.n_head).map(|h| -0.5 + 0.12 * (h as f32)).collect()
+    } else {
+        Vec::new()
+    };
+
+    let q_buf = upload_f32s(ctx, &q_data);
+    let proj_buf = case.use_gate.then(|| upload_f32s(ctx, &proj_data));
+    let (k_buf, v_buf) = match case.kv_format {
+        super::MetalKvFormat::F16 => (upload_f16s(ctx, &k_raw).0, upload_f16s(ctx, &v_raw).0),
+        super::MetalKvFormat::Int8G32 => (
+            upload_int8_g32(ctx, cache_rows, case.n_kv_head, case.head_dim, &k_raw).0,
+            upload_int8_g32(ctx, cache_rows, case.n_kv_head, case.head_dim, &v_raw).0,
+        ),
+    };
+    let sinks_buf = case.use_sinks.then(|| upload_f32s(ctx, &sinks));
+    ChunkParityBuffers {
+        shape,
+        span,
+        scale,
+        kv_len: case.kv_len,
+        q_data,
+        proj_data,
+        q_buf,
+        proj_buf,
+        k_buf,
+        v_buf,
+        sinks_buf,
+    }
+}
+
+fn dispatch_chunk_scoped(
+    ctx: &MetalContext,
+    kv_format: super::MetalKvFormat,
+    call: AttnDecodeChunkCall<'_>,
+) {
+    let mut frame = ctx.frame();
+    let res = match kv_format {
+        super::MetalKvFormat::F16 => frame.attn_decode_chunk(call),
+        super::MetalKvFormat::Int8G32 => frame.attn_decode_chunk_q8(call),
+    };
+    res.expect("encode attn_decode_chunk");
+    frame.drain().expect("drain attn_decode_chunk");
+}
+
+fn run_attn_chunk_batched(
+    ctx: &MetalContext,
+    kv_format: super::MetalKvFormat,
+    bufs: &ChunkParityBuffers,
+) -> Vec<f32> {
+    let out_buf = ctx.allocate(bufs.q_data.len() * 4).unwrap();
+    dispatch_chunk_scoped(
+        ctx,
+        kv_format,
+        AttnDecodeChunkCall {
+            shape: bufs.shape,
+            span: bufs.span,
+            scale: bufs.scale,
+            kv_len: bufs.kv_len,
+            q: bufs.q_buf.range(0, bufs.q_buf.bytes()).unwrap(),
+            proj: bufs
+                .proj_buf
+                .as_ref()
+                .map(|b| b.range(0, b.bytes()).unwrap()),
+            k_cache: bufs.k_buf.range(0, bufs.k_buf.bytes()).unwrap(),
+            v_cache: bufs.v_buf.range(0, bufs.v_buf.bytes()).unwrap(),
+            sinks: bufs
+                .sinks_buf
+                .as_ref()
+                .map(|b| b.range(0, b.bytes()).unwrap()),
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        },
+    );
+    read_f32s(&out_buf, bufs.q_data.len())
+}
+
+fn run_attn_chunk_single_row_ref(
+    ctx: &MetalContext,
+    kv_format: super::MetalKvFormat,
+    bufs: &ChunkParityBuffers,
+) -> Vec<f32> {
+    let row_elems = bufs.shape.n_head * bufs.shape.head_dim;
+    let row_shape = AttnShape { m: 1, ..bufs.shape };
+    let out_buf = ctx.allocate(row_elems * 4).unwrap();
+    let mut out = Vec::with_capacity(bufs.q_data.len());
+    for t in 0..bufs.shape.m {
+        let q_row = &bufs.q_data[t * row_elems..(t + 1) * row_elems];
+        let q_buf = upload_f32s(ctx, q_row);
+        let proj_buf = bufs.proj_buf.as_ref().map(|_| {
+            let start = t * bufs.shape.ld;
+            upload_f32s(ctx, &bufs.proj_data[start..start + bufs.shape.ld])
+        });
+        dispatch_chunk_scoped(
+            ctx,
+            kv_format,
+            AttnDecodeChunkCall {
+                shape: row_shape,
+                span: bufs.span,
+                scale: bufs.scale,
+                kv_len: bufs.kv_len + t,
+                q: q_buf.range(0, q_buf.bytes()).unwrap(),
+                proj: proj_buf.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                k_cache: bufs.k_buf.range(0, bufs.k_buf.bytes()).unwrap(),
+                v_cache: bufs.v_buf.range(0, bufs.v_buf.bytes()).unwrap(),
+                sinks: bufs
+                    .sinks_buf
+                    .as_ref()
+                    .map(|b| b.range(0, b.bytes()).unwrap()),
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            },
+        );
+        out.extend_from_slice(&read_f32s(&out_buf, row_elems));
+    }
+    out
+}
+
+fn assert_bit_exact(label: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+    for (idx, (&g, &w)) in got.iter().zip(want).enumerate() {
+        assert_eq!(
+            g.to_bits(),
+            w.to_bits(),
+            "{label}: idx={idx} got={g} ({:#010x}) want={w} ({:#010x})",
+            g.to_bits(),
+            w.to_bits()
+        );
+    }
+}
+
+#[test]
+fn attn_decode_chunk_invariance_across_row_counts_and_dsplit_transition() {
+    use super::MetalKvFormat::{F16, Int8G32};
+    let ctx = MetalContext::new().expect("Metal context");
+
+    let exact_m15_cases = [
+        ChunkParityCase {
+            label: "m15_f16_d64_linear",
+            kv_format: F16,
+            m: 15,
+            n_head: 4,
+            n_kv_head: 4,
+            head_dim: 64,
+            kv_len: 19,
+            window: 0,
+            ring: 0,
+            use_gate: false,
+            use_sinks: false,
+            max_tol: 0.0,
+            expect_drift: false,
+        },
+        ChunkParityCase {
+            label: "m15_f16_d128_mellum",
+            kv_format: F16,
+            m: 15,
+            n_head: 8,
+            n_kv_head: 1,
+            head_dim: 128,
+            kv_len: 129,
+            window: 1024,
+            ring: 0,
+            use_gate: false,
+            use_sinks: false,
+            max_tol: 0.0,
+            expect_drift: false,
+        },
+        ChunkParityCase {
+            label: "m15_f16_d256_ring_gated_sinks",
+            kv_format: F16,
+            m: 15,
+            n_head: 8,
+            n_kv_head: 2,
+            head_dim: 256,
+            kv_len: 33,
+            window: 24,
+            ring: 48,
+            use_gate: true,
+            use_sinks: true,
+            max_tol: 0.0,
+            expect_drift: false,
+        },
+        ChunkParityCase {
+            label: "m15_q8_d128_ring_gated_sinks",
+            kv_format: Int8G32,
+            m: 15,
+            n_head: 8,
+            n_kv_head: 2,
+            head_dim: 128,
+            kv_len: 25,
+            window: 16,
+            ring: 48,
+            use_gate: true,
+            use_sinks: true,
+            max_tol: 0.0,
+            expect_drift: false,
+        },
+    ];
+    for (ci, case) in exact_m15_cases.iter().copied().enumerate() {
+        let bufs = build_chunk_parity_buffers(&ctx, ci, case);
+        let got = run_attn_chunk_batched(&ctx, case.kv_format, &bufs);
+        let ref_m1 = run_attn_chunk_single_row_ref(&ctx, case.kv_format, &bufs);
+        assert_bit_exact(case.label, &got, &ref_m1);
+        eprintln!("attn_invariance {} max_diff=0.00e0 (bit-exact)", case.label);
+    }
+
+    let tiled_cases = [
+        ChunkParityCase {
+            label: "m16_f16_d128_dsplit",
+            kv_format: F16,
+            m: 16,
+            n_head: 8,
+            n_kv_head: 1,
+            head_dim: 128,
+            kv_len: 129,
+            window: 1024,
+            ring: 0,
+            use_gate: false,
+            use_sinks: false,
+            max_tol: 5e-4,
+            expect_drift: true,
+        },
+        ChunkParityCase {
+            label: "m40_f16_d128_dsplit_split_tail",
+            kv_format: F16,
+            m: 40,
+            n_head: 8,
+            n_kv_head: 1,
+            head_dim: 128,
+            kv_len: 129,
+            window: 1024,
+            ring: 0,
+            use_gate: false,
+            use_sinks: false,
+            max_tol: 5e-4,
+            expect_drift: true,
+        },
+        ChunkParityCase {
+            label: "m128_f16_d128_dsplit_cold",
+            kv_format: F16,
+            m: 128,
+            n_head: 8,
+            n_kv_head: 1,
+            head_dim: 128,
+            kv_len: 1,
+            window: 1024,
+            ring: 0,
+            use_gate: false,
+            use_sinks: false,
+            max_tol: 5e-4,
+            expect_drift: true,
+        },
+        ChunkParityCase {
+            label: "m16_f16_d256_dsplit_gated",
+            kv_format: F16,
+            m: 16,
+            n_head: 8,
+            n_kv_head: 2,
+            head_dim: 256,
+            kv_len: 33,
+            window: 0,
+            ring: 0,
+            use_gate: true,
+            use_sinks: false,
+            max_tol: 5e-4,
+            expect_drift: true,
+        },
+        ChunkParityCase {
+            label: "m32_f16_d64_tiled",
+            kv_format: F16,
+            m: 32,
+            n_head: 4,
+            n_kv_head: 4,
+            head_dim: 64,
+            kv_len: 19,
+            window: 0,
+            ring: 0,
+            use_gate: false,
+            use_sinks: false,
+            max_tol: 5e-4,
+            expect_drift: false,
+        },
+        ChunkParityCase {
+            label: "m16_q8_d128_tiled_ring_gated_sinks",
+            kv_format: Int8G32,
+            m: 16,
+            n_head: 8,
+            n_kv_head: 2,
+            head_dim: 128,
+            kv_len: 25,
+            window: 16,
+            ring: 48,
+            use_gate: true,
+            use_sinks: true,
+            max_tol: 5e-3,
+            expect_drift: false,
+        },
+    ];
+    for (ci, case) in tiled_cases.iter().copied().enumerate() {
+        let bufs = build_chunk_parity_buffers(&ctx, 10 + ci, case);
+        let got = run_attn_chunk_batched(&ctx, case.kv_format, &bufs);
+        let ref_m1 = run_attn_chunk_single_row_ref(&ctx, case.kv_format, &bufs);
+        let mut max_diff = 0.0f32;
+        let mut max_idx = 0usize;
+        for (idx, (&g, &w)) in got.iter().zip(&ref_m1).enumerate() {
+            let d = (g - w).abs();
+            if d > max_diff {
+                max_diff = d;
+                max_idx = idx;
+            }
+        }
+        assert!(
+            max_diff <= case.max_tol,
+            "{}: idx={max_idx} max_diff={max_diff:.3e} exceeds tol={:.3e}",
+            case.label,
+            case.max_tol
+        );
+        if case.expect_drift {
+            assert!(
+                max_diff > 0.0,
+                "{}: expected non-zero dsplit drift vs FP32 m=1",
+                case.label
+            );
+        }
+        eprintln!(
+            "attn_invariance {} max_diff={max_diff:.3e} max_idx={max_idx} tol={:.3e}",
+            case.label, case.max_tol
+        );
+    }
+}
+
+#[test]
+fn prefill_attn_tiled_switch_respects_env_and_rollback_is_bit_exact() {
+    use super::MetalKvFormat::{F16, Int8G32};
+    const CHILD: &str = "kernels::metal::resident::attn_decode::tests::prefill_attn_tiled_switch_respects_env_and_rollback_is_bit_exact";
+    if let Ok(mode) = std::env::var("ATTN_PREFILL_TILED_SWITCH_CHILD") {
+        if mode == "switch" {
+            println!("prefill_attn_tiled={}", super::prefill_attn_tiled_enabled());
+            return;
+        }
+        assert_eq!(mode, "gpu_rollback", "unknown child mode {mode:?}");
+        assert!(
+            !super::prefill_attn_tiled_enabled(),
+            "FIFI_METAL_PREFILL_ATTN_TILED=0 must disable tiled prefill attention"
+        );
+        let ctx = MetalContext::new().expect("Metal context");
+        let rollback_cases = [
+            ChunkParityCase {
+                label: "rollback_m16_f16_d128",
+                kv_format: F16,
+                m: 16,
+                n_head: 8,
+                n_kv_head: 1,
+                head_dim: 128,
+                kv_len: 129,
+                window: 1024,
+                ring: 0,
+                use_gate: false,
+                use_sinks: false,
+                max_tol: 0.0,
+                expect_drift: false,
+            },
+            ChunkParityCase {
+                label: "rollback_m128_f16_d128",
+                kv_format: F16,
+                m: 128,
+                n_head: 8,
+                n_kv_head: 1,
+                head_dim: 128,
+                kv_len: 1,
+                window: 1024,
+                ring: 0,
+                use_gate: false,
+                use_sinks: false,
+                max_tol: 0.0,
+                expect_drift: false,
+            },
+            ChunkParityCase {
+                label: "rollback_m16_f16_d256_gated",
+                kv_format: F16,
+                m: 16,
+                n_head: 8,
+                n_kv_head: 2,
+                head_dim: 256,
+                kv_len: 33,
+                window: 0,
+                ring: 0,
+                use_gate: true,
+                use_sinks: false,
+                max_tol: 0.0,
+                expect_drift: false,
+            },
+            ChunkParityCase {
+                label: "rollback_m16_q8_d128_ring_gated_sinks",
+                kv_format: Int8G32,
+                m: 16,
+                n_head: 8,
+                n_kv_head: 2,
+                head_dim: 128,
+                kv_len: 25,
+                window: 16,
+                ring: 48,
+                use_gate: true,
+                use_sinks: true,
+                max_tol: 0.0,
+                expect_drift: false,
+            },
+        ];
+        for (ci, case) in rollback_cases.iter().copied().enumerate() {
+            let bufs = build_chunk_parity_buffers(&ctx, 20 + ci, case);
+            let got = run_attn_chunk_batched(&ctx, case.kv_format, &bufs);
+            let ref_m1 = run_attn_chunk_single_row_ref(&ctx, case.kv_format, &bufs);
+            assert_bit_exact(case.label, &got, &ref_m1);
+            eprintln!("attn_rollback {} max_diff=0.00e0 (bit-exact)", case.label);
+        }
+        println!("gpu_rollback_bit_exact=ok");
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let cases: &[(Option<&str>, bool)] = &[
+        (None, true),
+        (Some("1"), true),
+        (Some("true"), true),
+        (Some(" ON "), true),
+        (Some("yes"), false),
+        (Some("0"), false),
+        (Some("false"), false),
+        (Some("off"), false),
+        (Some(""), false),
+        (Some("maybe"), false),
+        (Some("0\r"), false),
+        (Some("flase"), false),
+    ];
+    for &(val, want) in cases {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
+            .env("ATTN_PREFILL_TILED_SWITCH_CHILD", "switch")
+            .env_remove("FIFI_METAL_PREFILL_ATTN_TILED");
+        if let Some(v) = val {
+            cmd.env("FIFI_METAL_PREFILL_ATTN_TILED", v);
+        }
+        let out = cmd.output().expect("spawn prefill_attn_tiled switch child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let needle = format!("prefill_attn_tiled={want}");
+        assert!(
+            out.status.success() && stdout.contains(&needle),
+            "case ({val:?}) expected {needle:?}, got status={} stdout:\n{stdout}",
+            out.status
+        );
+    }
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
+            .env("ATTN_PREFILL_TILED_SWITCH_CHILD", "switch")
+            .env(
+                "FIFI_METAL_PREFILL_ATTN_TILED",
+                std::ffi::OsStr::from_bytes(b"\xff"),
+            );
+        let out = cmd
+            .output()
+            .expect("spawn non-utf8 prefill_attn_tiled switch child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("prefill_attn_tiled=false"),
+            "non-UTF-8 rollback failed:\n{stdout}"
+        );
+    }
+    {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
+            .env("ATTN_PREFILL_TILED_SWITCH_CHILD", "gpu_rollback")
+            .env("FIFI_METAL_PREFILL_ATTN_TILED", "0");
+        let out = cmd
+            .output()
+            .expect("spawn prefill_attn_tiled gpu_rollback child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("gpu_rollback_bit_exact=ok"),
+            "gpu_rollback failed status={} stdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+    }
+}
