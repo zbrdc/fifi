@@ -654,11 +654,10 @@ pub(in crate::kernels::cuda) fn attn_q8_partial_launch(
         (&io.v_codes, need.codes, 4),
         (&io.v_scales, need.scales, 4),
     ];
-    if io.part.bytes < need.part
-        || !io.part.offset.is_multiple_of(16)
-        || !reads.iter().all(|(r, n, a)| {
-            r.bytes >= *n && r.offset.is_multiple_of(*a) && scratch.apart(&Span::of(r, *n))
-        })
+    if !io.part.fits(need.part, 16)
+        || !reads
+            .iter()
+            .all(|(r, n, a)| r.fits(*n, *a) && scratch.apart(&Span::of(r, *n)))
     {
         return Err(invalid_argument());
     }
@@ -760,11 +759,10 @@ pub(in crate::kernels::cuda) fn attn_q8_partial_range_launch(
         (&io.v_codes, need.codes, 4),
         (&io.v_scales, need.scales, 4),
     ];
-    if io.part.bytes < need.part
-        || !io.part.offset.is_multiple_of(16)
-        || !reads.iter().all(|(r, n, a)| {
-            r.bytes >= *n && r.offset.is_multiple_of(*a) && scratch.apart(&Span::of(r, *n))
-        })
+    if !io.part.fits(need.part, 16)
+        || !reads
+            .iter()
+            .all(|(r, n, a)| r.fits(*n, *a) && scratch.apart(&Span::of(r, *n)))
     {
         return Err(invalid_argument());
     }

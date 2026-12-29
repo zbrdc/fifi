@@ -75,11 +75,7 @@ fn check_fused_flag(call: &RowAddRaw<'_>) -> Result<(), DeviceFailure> {
     if !call.fused {
         return Ok(());
     }
-    let Some(flag) = call
-        .flag
-        .as_ref()
-        .filter(|flag| flag.bytes() >= 4 && flag.offset.is_multiple_of(4))
-    else {
+    let Some(flag) = call.flag.as_ref().filter(|flag| flag.fits(4, 4)) else {
         return Err(invalid_argument());
     };
     let flag = Span::of(flag, 4);

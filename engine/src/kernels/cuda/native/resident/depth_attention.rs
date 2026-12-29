@@ -113,10 +113,6 @@ fn shape(blocks: usize, width: usize, eps: f32) -> bool {
     blocks <= MAX_BLOCKS && (1..=MAX_WIDTH).contains(&width) && eps.is_finite() && eps > 0.0
 }
 
-fn sized(range: &RawRange<'_>, bytes: usize) -> bool {
-    range.bytes >= bytes && range.offset.is_multiple_of(4)
-}
-
 /// Largest number of jobs of one [`mix_jobs`] launch.
 pub(crate) const MAX_MIX_JOBS: usize = 8;
 
@@ -139,7 +135,7 @@ pub(in crate::kernels::cuda) fn mix_jobs(
 ) -> Result<(), DeviceFailure> {
     let row = width * size_of::<f32>();
     let health_bytes = size_of::<f32>();
-    if !(1..=MAX_MIX_JOBS).contains(&jobs.len()) || !sized(&health, health_bytes) {
+    if !(1..=MAX_MIX_JOBS).contains(&jobs.len()) || !health.fits(health_bytes, 4) {
         return Err(invalid_argument());
     }
     let mut reads = Vec::with_capacity(2 * jobs.len());
@@ -149,7 +145,7 @@ pub(in crate::kernels::cuda) fn mix_jobs(
             return Err(invalid_argument());
         }
         let state_bytes = (job.blocks + 1) * row;
-        if !(sized(&job.state, state_bytes) && sized(&job.query, row) && sized(&job.out, row)) {
+        if !(job.state.fits(state_bytes, 4) && job.query.fits(row, 4) && job.out.fits(row, 4)) {
             return Err(invalid_argument());
         }
         let (state, query) = (Span::of(&job.state, state_bytes), Span::of(&job.query, row));
@@ -234,11 +230,11 @@ pub(in crate::kernels::cuda) fn mix(
             width,
             if call.gamma.is_some() { norm_eps } else { 1.0 },
         )
-        && sized(&call.state, state_bytes)
-        && call.query.as_ref().is_none_or(|q| sized(q, row))
-        && call.gamma.as_ref().is_none_or(|g| sized(g, row))
-        && sized(&call.out, out_bytes)
-        && sized(&call.health, health_bytes);
+        && call.state.fits(state_bytes, 4)
+        && call.query.as_ref().is_none_or(|q| q.fits(row, 4))
+        && call.gamma.as_ref().is_none_or(|g| g.fits(row, 4))
+        && call.out.fits(out_bytes, 4)
+        && call.health.fits(health_bytes, 4);
     if !valid {
         return Err(invalid_argument());
     }
@@ -301,9 +297,9 @@ pub(in crate::kernels::cuda) fn seal(
     let next_bytes = states.rows * row;
     let health_bytes = size_of::<f32>();
     if !shape(blocks, width, eps)
-        || !sized(&state, state_bytes)
-        || !sized(&next, next_bytes)
-        || !sized(&health, health_bytes)
+        || !state.fits(state_bytes, 4)
+        || !next.fits(next_bytes, 4)
+        || !health.fits(health_bytes, 4)
     {
         return Err(invalid_argument());
     }
@@ -350,9 +346,9 @@ pub(in crate::kernels::cuda) fn add(
     let row_bytes = states.rows * width * size_of::<f32>();
     let health_bytes = size_of::<f32>();
     if !shape(0, width, 1.0)
-        || !sized(&state, state_bytes)
-        || !sized(&row, row_bytes)
-        || !sized(&health, health_bytes)
+        || !state.fits(state_bytes, 4)
+        || !row.fits(row_bytes, 4)
+        || !health.fits(health_bytes, 4)
     {
         return Err(invalid_argument());
     }
@@ -407,7 +403,7 @@ pub(in crate::kernels::cuda) fn norm_rows(
     let health_bytes = size_of::<f32>();
     let sized_rows = rows
         .iter()
-        .all(|r| sized(&r.src, row) && sized(&r.dst, row) && sized(&r.health, health_bytes));
+        .all(|r| r.src.fits(row, 4) && r.dst.fits(row, 4) && r.health.fits(health_bytes, 4));
     if !(1..=MAX_NORM_ROWS).contains(&rows.len()) || !shape(0, width, eps) || !sized_rows {
         return Err(invalid_argument());
     }

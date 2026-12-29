@@ -175,9 +175,7 @@ fn check_delta(io: &GdnDeltaRaw<'_>) -> Result<(), DeviceFailure> {
         (&io.state, need.state),
         (&io.out, need.out),
     ];
-    let fitted = ranges
-        .iter()
-        .all(|(range, bytes)| range.bytes >= *bytes && range.offset.is_multiple_of(4));
+    let fitted = ranges.iter().all(|(range, bytes)| range.fits(*bytes, 4));
     let state = Span::of(&io.state, need.state);
     let out = Span::of(&io.out, need.out);
     let reads = [
@@ -187,10 +185,7 @@ fn check_delta(io: &GdnDeltaRaw<'_>) -> Result<(), DeviceFailure> {
         Span::of(&io.dt_bias, need.head_vec),
         Span::of(&io.norm_w, need.norm_w),
     ];
-    let apart = state.apart(&out)
-        && reads
-            .iter()
-            .all(|read| state.apart(read) && out.apart(read));
+    let apart = Span::written_apart(&[state, out], &reads);
     if !(fitted && apart) {
         return Err(invalid_argument());
     }

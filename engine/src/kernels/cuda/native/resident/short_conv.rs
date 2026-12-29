@@ -54,10 +54,6 @@ fn shape(width: usize, taps: usize) -> bool {
     (1..=MAX_WIDTH).contains(&width) && (2..=MAX_TAPS).contains(&taps)
 }
 
-fn sized(range: &RawRange<'_>, bytes: usize) -> bool {
-    range.bytes >= bytes && range.offset.is_multiple_of(4)
-}
-
 /// `out` is exactly `input` (the same allocation at the same offset, hence the same bytes) or
 /// shares no byte with it.
 fn out_is_input_or_apart(out: &Span<'_>, input: &Span<'_>) -> bool {
@@ -77,12 +73,12 @@ pub(in crate::kernels::cuda) fn launch(
     let history = (taps - 1) * row;
     let health = size_of::<f32>();
     if !shape(width, taps)
-        || !sized(&call.input, row)
-        || !sized(&call.kernel, kernel)
-        || !sized(&call.history, history)
-        || !sized(&call.out, row)
-        || !sized(&call.health, health)
-        || call.state.is_some_and(|state| !sized(&state, row))
+        || !call.input.fits(row, 4)
+        || !call.kernel.fits(kernel, 4)
+        || !call.history.fits(history, 4)
+        || !call.out.fits(row, 4)
+        || !call.health.fits(health, 4)
+        || call.state.is_some_and(|state| !state.fits(row, 4))
     {
         return Err(invalid_argument());
     }

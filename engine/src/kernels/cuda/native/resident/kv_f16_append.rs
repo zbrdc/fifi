@@ -108,19 +108,14 @@ fn needs(ints: &KvF16Ints) -> Result<Needs, DeviceFailure> {
 /// two words may alias the rows, exactly as the other append entries allow.
 fn check(io: &KvF16DataRaw<'_>) -> Result<(), DeviceFailure> {
     let need = needs(&io.ints)?;
-    let fits4 =
-        |range: &RawRange<'_>, bytes: usize| range.bytes >= bytes && range.offset.is_multiple_of(4);
-    if !(fits4(&io.k, need.rows)
-        && fits4(&io.v, need.rows)
-        && fits4(&io.pos, 4)
-        && fits4(&io.status, 4))
+    if !(io.k.fits(need.rows, 4)
+        && io.v.fits(need.rows, 4)
+        && io.pos.fits(4, 4)
+        && io.status.fits(4, 4)
+        && io.k_cache.fits(need.cache, 16)
+        && io.v_cache.fits(need.cache, 16))
     {
         return Err(invalid_argument());
-    }
-    for cache in [&io.k_cache, &io.v_cache] {
-        if cache.bytes < need.cache || !cache.offset.is_multiple_of(16) {
-            return Err(invalid_argument());
-        }
     }
     let written = [
         Span::of(&io.k_cache, need.cache),
