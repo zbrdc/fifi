@@ -1698,6 +1698,19 @@ mod tests {
             fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
                 Err(EngError::BadRequest("unused".to_owned()))
             }
+            fn fed(&self) -> usize {
+                self.tokens.len()
+                    + self
+                        .embeds
+                        .iter()
+                        .map(|(width, rows)| rows.len() / width)
+                        .sum::<usize>()
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.tokens.clear();
+                self.embeds.clear();
+                Ok(())
+            }
         }
         let mut capture = CaptureStepper {
             tokens: Vec::new(),

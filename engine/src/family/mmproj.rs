@@ -1079,6 +1079,21 @@ mod tests {
         fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
             Err(EngError::BadRequest("unused".to_owned()))
         }
+
+        fn fed(&self) -> usize {
+            self.events
+                .iter()
+                .map(|ev| match ev {
+                    RecordedFeed::Tokens(t) => t.len(),
+                    RecordedFeed::Embeds { row_width, rows } => rows.len() / row_width,
+                })
+                .sum()
+        }
+
+        fn reset(&mut self) -> Result<(), EngError> {
+            self.events.clear();
+            Ok(())
+        }
     }
 
     struct DefaultTraitStepper;
@@ -1092,6 +1107,14 @@ mod tests {
 
         fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
             Err(EngError::BadRequest("unused".to_owned()))
+        }
+
+        fn fed(&self) -> usize {
+            0
+        }
+
+        fn reset(&mut self) -> Result<(), EngError> {
+            Ok(())
         }
     }
 
