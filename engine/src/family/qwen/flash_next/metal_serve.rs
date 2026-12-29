@@ -95,7 +95,7 @@ mod launch {
             recipe::{Global, Role as Wanted, SiteTensor},
             step::{
                 attend, delta,
-                layout::{PositionEncoding, QsaIndexFormat},
+                layout::{PositionEncoding, QsaIndexFormat, QsaIndexerSpec},
                 metal_runner::{
                     GatedSiteSpec, GatedSparseModelSpec, MetalStepRunner, NgramSpec,
                     SparseIndexerSpec,
@@ -264,6 +264,14 @@ mod launch {
         (exclude, gamma_f16, gamma_f32, f16_cast)
     }
 
+    pub(super) fn sparse_spec(
+        dims: attend::IndexerDims,
+        format: QsaIndexFormat,
+    ) -> Result<SparseIndexerSpec, EngError> {
+        QsaIndexerSpec::with_format(dims.ratio, dims.head_dim, format)?;
+        Ok(SparseIndexerSpec { dims, format })
+    }
+
     /// Converts a validated [`GgufModel`] into a model-agnostic [`GatedSparseModelSpec`].
     pub(crate) fn gated_sparse_spec_from_gguf(
         model: &GgufModel,
@@ -342,11 +350,17 @@ mod launch {
         let inv_freqs: Vec<f32> = (0..half_rot)
             .map(|i| f64::from(d.theta).powf(-(2.0 * i as f64) / d.rotary_dim as f64) as f32)
             .collect();
-        let format = if (d.idx_dim as usize).is_multiple_of(32) {
-            QsaIndexFormat::Int8G32
-        } else {
-            QsaIndexFormat::F32
-        };
+        let format = QsaIndexFormat::from_env()?;
+        let dims = attend::IndexerDims::new(
+            d.idx_heads,
+            d.idx_dim,
+            d.ratio,
+            d.budget,
+            d.rotary_dim,
+            d.theta,
+            d.eps,
+        )?;
+        let sparse = sparse_spec(dims, format)?;
         Ok(GatedSparseModelSpec {
             family: FAMILY_LABEL,
             layers: plan.layers,
@@ -398,18 +412,7 @@ mod launch {
                 head_dtype: hyper_dtype,
                 half_dtypes: [hyper_dtype, hyper_dtype],
             },
-            sparse: SparseIndexerSpec {
-                dims: attend::IndexerDims::new(
-                    d.idx_heads,
-                    d.idx_dim,
-                    d.ratio,
-                    d.budget,
-                    d.rotary_dim,
-                    d.theta,
-                    d.eps,
-                )?,
-                format,
-            },
+            sparse,
             ngram,
             exclude_tensors,
             gamma_one_plus_w_f16,
@@ -511,15 +514,15 @@ mod launch {
     }
 }
 
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use launch::start_metal_gguf;
 #[cfg(all(
     test,
     feature = "native-metal",
     target_os = "macos",
     target_arch = "aarch64"
 ))]
-use launch::gated_sparse_spec_from_gguf;
-#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use launch::start_metal_gguf;
+use launch::{gated_sparse_spec_from_gguf, sparse_spec};
 
 #[cfg(test)]
 mod tests {
@@ -613,6 +616,42 @@ mod tests {
         assert!(
             matches!(err, EngError::Checkpoint(ref msg) if msg.contains("Metal PLE requires IQ4_NL table rows aligned to 32")),
             "expected non-IQ4_NL PLE refusal, got {err:?}"
+        );
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn flash_next_metal_sparse_spec_honors_qsa_index_format_and_alignment() {
+        use crate::family::step::{attend::IndexerDims, layout::QsaIndexFormat};
+
+        let aligned = IndexerDims::new(4, 128, 4, 2048, 64, 10_000.0, 1e-6).unwrap();
+        let default_fmt = QsaIndexFormat::parse_env(None).unwrap();
+        assert_eq!(
+            sparse_spec(aligned, default_fmt).unwrap().format,
+            QsaIndexFormat::F32
+        );
+        let rollback_fmt = QsaIndexFormat::parse_env(Some("0")).unwrap();
+        assert_eq!(
+            sparse_spec(aligned, rollback_fmt).unwrap().format,
+            QsaIndexFormat::F32
+        );
+        let opt_in_fmt = QsaIndexFormat::parse_env(Some("1")).unwrap();
+        assert_eq!(
+            sparse_spec(aligned, opt_in_fmt).unwrap().format,
+            QsaIndexFormat::Int8G32
+        );
+        let unaligned = IndexerDims::new(4, 30, 4, 2048, 30, 10_000.0, 1e-6).unwrap();
+        let err = match sparse_spec(unaligned, QsaIndexFormat::Int8G32) {
+            Err(e) => e,
+            Ok(_) => panic!("unaligned Int8G32 idx_dim must be refused"),
+        };
+        assert!(
+            matches!(err, EngError::BadRequest(ref msg) if msg.contains("multiple of the group 32")),
+            "expected alignment refusal, got {err:?}"
+        );
+        assert_eq!(
+            sparse_spec(unaligned, QsaIndexFormat::F32).unwrap().format,
+            QsaIndexFormat::F32
         );
     }
 }
