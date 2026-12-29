@@ -203,6 +203,17 @@ mod metal_device {
         })
     }
 
+    pub(super) fn check_mla_slots(slots: Vec<usize>, len: usize) -> Result<Vec<usize>, EngError> {
+        for (slot, &idx) in slots.iter().enumerate() {
+            if idx >= len {
+                return Err(EngError::Checkpoint(format!(
+                    "raon1 metal: attention slot {slot} references out-of-range MLA factor {idx} (factors len {len})"
+                )));
+            }
+        }
+        Ok(slots)
+    }
+
     fn build_raon1_metal_spec(
         path: &Path,
         ctx: &crate::kernels::metal::MetalContext,
@@ -240,7 +251,6 @@ mod metal_device {
         }
 
         let mut factors = Vec::with_capacity(spec.mla_layers.len());
-        let mut slot_to_factor = Vec::with_capacity(mla_of_slot.len());
         for &layer in spec.mla_layers {
             let wk_b = ctx.upload(&f32_bytes(
                 &model.read_f32(&format!("blk.{layer}.attn_k_b.weight"))?,
@@ -250,18 +260,7 @@ mod metal_device {
             ))?;
             factors.push((wk_b, wv_b));
         }
-        for physical in mla_of_slot {
-            let idx = spec
-                .mla_layers
-                .iter()
-                .position(|&l| l == physical)
-                .ok_or_else(|| {
-                    EngError::Checkpoint(format!(
-                        "raon1 metal: attention slot references non-MLA layer {physical}"
-                    ))
-                })?;
-            slot_to_factor.push(idx);
-        }
+        let slot_to_factor = check_mla_slots(mla_of_slot, factors.len())?;
 
         let dense_inter = spec.dense_inter as usize;
         let moe_inter = spec.moe_inter as usize;
@@ -867,5 +866,73 @@ mod tests {
             parse_opt_in_flag(RAON_METAL_ENV, Some("yes")),
             Err(EngError::BadRequest(_))
         ));
+    }
+
+    #[cfg(all(
+        not(feature = "native-cuda"),
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    #[test]
+    fn raon_metal_mla_slot_factors_match_recipe_indices() {
+        use crate::family::raon::raon1::{
+            RAON_1_MINI_PREVIEW, recipe::build_loop_layers, reference::Hyper,
+        };
+        use crate::family::step::recipe::Mixer;
+
+        let hy = Hyper::default();
+        let factor_count = RAON_1_MINI_PREVIEW.mla_layers.len();
+        assert_eq!(factor_count, 7);
+        assert!(!RAON_1_MINI_PREVIEW.mla_layers.contains(&0));
+
+        let (one_layers, one_pass) = build_loop_layers(RAON_1_MINI_PREVIEW, &hy, 1).unwrap();
+        let one_attend = one_layers
+            .iter()
+            .filter(|layer| matches!(layer.mixer, Mixer::Attend { .. }))
+            .count();
+        assert_eq!(one_pass, vec![0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(one_attend, one_pass.len());
+        assert_eq!(
+            metal_device::check_mla_slots(one_pass.clone(), factor_count).unwrap(),
+            one_pass
+        );
+
+        let (two_layers, two_pass) = build_loop_layers(RAON_1_MINI_PREVIEW, &hy, 2).unwrap();
+        let two_attend = two_layers
+            .iter()
+            .filter(|layer| matches!(layer.mixer, Mixer::Attend { .. }))
+            .count();
+        assert_eq!(two_pass, vec![0, 1, 2, 3, 4, 3, 4, 5, 6]);
+        assert_eq!(two_attend, two_pass.len());
+        assert_eq!(
+            metal_device::check_mla_slots(two_pass.clone(), factor_count).unwrap(),
+            two_pass
+        );
+    }
+
+    #[cfg(all(
+        not(feature = "native-cuda"),
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    #[test]
+    fn raon_metal_mla_slot_factors_reject_out_of_range_index() {
+        let factor_count = 7;
+        let bad_idx = 9;
+        let err = metal_device::check_mla_slots(vec![0, bad_idx], factor_count).unwrap_err();
+        let EngError::Checkpoint(msg) = err else {
+            panic!("expected EngError::Checkpoint, got {err:?}");
+        };
+        assert!(msg.contains("slot 1"), "unexpected error: {msg}");
+        assert!(
+            msg.contains(&bad_idx.to_string()),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains(&factor_count.to_string()),
+            "unexpected error: {msg}"
+        );
     }
 }
