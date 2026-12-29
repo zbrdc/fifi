@@ -391,13 +391,19 @@ where
         let t0 = std::time::Instant::now();
         let runner = open_runner(&gguf_path, cache_rows, max_chunk)?;
         stages.begin("warming Metal pipelines");
+        let pooled_reuse_disabled = pooled_max_seqs.is_some() && reuse_limits.is_some();
+        let serial_reuse_limits = if pooled_max_seqs.is_some() {
+            None
+        } else {
+            reuse_limits
+        };
         let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
             runner,
             eos.clone(),
             sampler_vocab,
             context_limit,
             max_chunk,
-            reuse_limits,
+            serial_reuse_limits,
             MetalDiskTierSpec {
                 label,
                 family_dir,
@@ -414,6 +420,11 @@ where
             None => "f16".to_owned(),
         };
         if let Some(pooled_max_seqs) = pooled_max_seqs {
+            if pooled_reuse_disabled {
+                eprintln!(
+                    "{label}: prefix reuse disabled on pooled Metal (full-KV snapshots not yet wired)"
+                );
+            }
             let ledger = exec.resource_ledger_arc().ok_or_else(|| {
                 EngError::BadRequest(format!(
                     "{label}: pooled Metal executor requires an authoritative ResourceLedger"

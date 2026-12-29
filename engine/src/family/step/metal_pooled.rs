@@ -220,36 +220,36 @@ impl ExecutorOps for MetalPartHost {
     }
 
     fn prefix_limits(&self) -> StoreLimits {
-        self.serial.prefix_limits()
+        StoreLimits::NONE
     }
 
     fn prefix_store_active(&self) -> bool {
-        self.serial.prefix_store_active()
+        false
     }
 
     fn prefix_block_spacing(&self) -> Option<usize> {
-        self.serial.prefix_block_spacing()
+        None
     }
 
-    fn save_prefix(&mut self, st: &Self::Session, key: &[u32], kind: SaveKind) -> Result<bool> {
-        self.serial.save_prefix(st, key, kind)
+    fn save_prefix(&mut self, _st: &Self::Session, _key: &[u32], _kind: SaveKind) -> Result<bool> {
+        Ok(false)
     }
 
-    fn restore_prefix(&mut self, st: &mut Self::Session, prompt: &[u32]) -> Result<usize> {
-        self.serial.restore_prefix(st, prompt)
+    fn restore_prefix(&mut self, _st: &mut Self::Session, _prompt: &[u32]) -> Result<usize> {
+        Ok(0)
     }
 
     fn restore_prefix_under(
         &mut self,
-        st: &mut Self::Session,
-        prompt: &[u32],
-        tip: usize,
+        _st: &mut Self::Session,
+        _prompt: &[u32],
+        _tip: usize,
     ) -> Result<usize> {
-        self.serial.restore_prefix_under(st, prompt, tip)
+        Ok(0)
     }
 
     fn prefix_report(&self) -> Option<PrefixReport> {
-        self.serial.prefix_report()
+        None
     }
 
     fn dormant_report(&self) -> Option<DormantReport> {
@@ -264,16 +264,16 @@ impl ExecutorOps for MetalPartHost {
         self.serial.kv_transform()
     }
 
-    fn evict_one_prefix_entry(&mut self, protect: Option<u64>) -> Option<u64> {
-        self.serial.evict_one_prefix_entry(protect)
+    fn evict_one_prefix_entry(&mut self, _protect: Option<u64>) -> Option<u64> {
+        None
     }
 
-    fn restored_anchor_of(&self, st: &Self::Session) -> Option<u64> {
-        self.serial.restored_anchor_of(st)
+    fn restored_anchor_of(&self, _st: &Self::Session) -> Option<u64> {
+        None
     }
 
-    fn restore_candidate(&self, prompt: &[u32]) -> Option<u64> {
-        self.serial.restore_candidate(prompt)
+    fn restore_candidate(&self, _prompt: &[u32]) -> Option<u64> {
+        None
     }
 
     fn background_pending(&self) -> bool {
@@ -293,16 +293,16 @@ impl ExecutorOps for MetalPartHost {
     }
 
     fn has_disk_tier(&self) -> bool {
-        self.serial.has_disk_tier()
+        false
     }
 
     fn start_async_disk_promote(
         &mut self,
-        prompt: &[u32],
-        tip: Option<usize>,
-        cancel: Arc<AtomicBool>,
+        _prompt: &[u32],
+        _tip: Option<usize>,
+        _cancel: Arc<AtomicBool>,
     ) -> AsyncDiskPromoteStart {
-        self.serial.start_async_disk_promote(prompt, tip, cancel)
+        AsyncDiskPromoteStart::NotNeeded
     }
 
     fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
@@ -1665,5 +1665,85 @@ mod tests {
             matches!(err, EngError::BadRequest(ref msg) if msg.contains("FIFI_KVQ_DERIVED_STATE=1")),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn metal_pooled_sessions_disable_kvless_serial_prefix_reuse() {
+        use crate::family::executor::KEPT_LIMITS;
+        use crate::family::step::metal_serve::admit_metal_kept;
+
+        let ctx = 2 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("muse-no-kvless-reuse.gguf");
+        write_synthetic_muse_gguf_with_ctx(&model, ctx as u32);
+        let runner = MetalStepRunner::open_gguf_muse_with_kv_format(&model, ctx, 16, KvFormat::F16)
+            .expect("open synthetic muse");
+        let vocab = runner.vocab();
+        let live = runner.live_bytes() as u64;
+        let ws = runner.recommended_max_working_set_size().unwrap_or(0) as u64;
+        let ledger =
+            ResourceLedger::from_current_mac((ws > 0).then_some(ws), live, None, false, 0, 0);
+        let serial = SerialDecode::new(MetalTokenStepper::new(runner), vec![], vocab, ctx)
+            .with_resource_ledger(Arc::clone(&ledger))
+            .with_reuse_limits(16, Some(1 << 20), admit_metal_kept, KEPT_LIMITS);
+        assert!(
+            serial.prefix_store_active(),
+            "single-session SerialDecode keeps prefix reuse armed"
+        );
+        let host = MetalPartHost::new(serial, vec![], vocab, ctx, ledger);
+        let (mut pooled, mut s0) = open_metal_pooled_sessions(host, 2, false).expect("open pooled");
+        let mut s1 = pooled.new_session().expect("s1");
+        assert!(!pooled.prefix_store_active());
+        assert_eq!(pooled.prefix_limits(), StoreLimits::NONE);
+        assert_eq!(pooled.prefix_block_spacing(), None);
+        assert!(!pooled.has_disk_tier());
+        assert!(pooled.prefix_report().is_none());
+
+        let prompt_a: Vec<u32> = (0..20).map(|i| ((i * 5 + 1) % 30) as u32).collect();
+        let prompt_b: Vec<u32> = (0..20).map(|i| ((i * 7 + 3) % 30) as u32).collect();
+        let mut ref_a = make_host(&model, ctx, KvFormat::F16);
+        ref_a
+            .feed_rows(&prompt_a[..prompt_a.len() - 1])
+            .expect("ref a");
+        let ref_tok_a = argmax(
+            &ref_a
+                .logits(*prompt_a.last().unwrap())
+                .expect("ref a logits"),
+        );
+        drop(ref_a);
+        let mut ref_b = make_host(&model, ctx, KvFormat::F16);
+        ref_b
+            .feed_rows(&prompt_b[..prompt_b.len() - 1])
+            .expect("ref b");
+        let ref_tok_b = argmax(
+            &ref_b
+                .logits(*prompt_b.last().unwrap())
+                .expect("ref b logits"),
+        );
+        drop(ref_b);
+
+        let tok = test_tokenizer(32);
+        pooled.reset(&mut s0).expect("reset s0");
+        pooled.prefill(&mut s0, &prompt_a).expect("prefill s0");
+        assert!(
+            !pooled
+                .save_prefix(&s0, &prompt_a[..16], SaveKind::Periodic)
+                .expect("save_prefix")
+        );
+        assert_eq!(
+            pooled.restore_prefix(&mut s1, &prompt_a).expect("restore"),
+            0
+        );
+        pooled.reset(&mut s1).expect("reset s1");
+        pooled.prefill(&mut s1, &prompt_b).expect("prefill s1");
+
+        let mut g0 =
+            GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(1);
+        let mut g1 =
+            GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(1);
+        let _ = pooled.decode(&mut s0, &mut g0).expect("decode s0");
+        let _ = pooled.decode(&mut s1, &mut g1).expect("decode s1");
+        assert_eq!(pooled.history(&s0).last().copied(), Some(ref_tok_a));
+        assert_eq!(pooled.history(&s1).last().copied(), Some(ref_tok_b));
     }
 }
