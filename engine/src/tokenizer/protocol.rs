@@ -153,6 +153,19 @@ pub struct ThinkingCapability {
     pub efforts: &'static [&'static str],
 }
 
+impl ThinkingCapability {
+    /// Capability descriptor for non-generative engines (such as decision classifiers)
+    /// that never emit thinking tokens.
+    pub const fn unsupported() -> Self {
+        Self {
+            supported: false,
+            toggleable: false,
+            default: "off",
+            efforts: &[],
+        }
+    }
+}
+
 /// How [`ThinkingControl`] maps onto chat-template context variables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ThinkingSchema {
@@ -1093,4 +1106,22 @@ fn ends_with_open_suffix(text: &str, open_suffix: &str) -> bool {
         return !trimmed.is_empty() && text.ends_with(trimmed);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ThinkingCapability;
+
+    #[test]
+    fn unsupported_thinking_capability_reports_off_with_no_efforts() {
+        assert_eq!(
+            ThinkingCapability::unsupported(),
+            ThinkingCapability {
+                supported: false,
+                toggleable: false,
+                default: "off",
+                efforts: &[],
+            }
+        );
+    }
 }

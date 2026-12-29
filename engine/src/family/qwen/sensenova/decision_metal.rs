@@ -41,7 +41,7 @@ use crate::{
 use super::weights::{Layer, Mixer};
 
 /// Maximum activation rows allowed in a single batched pass across Metal resident kernels.
-const MAX_BATCH_TOKENS: usize = if ATTN_FULL_ROWS_MAX_ROWS < GEMV_MAX_M {
+pub(crate) const MAX_BATCH_TOKENS: usize = if ATTN_FULL_ROWS_MAX_ROWS < GEMV_MAX_M {
     ATTN_FULL_ROWS_MAX_ROWS
 } else {
     GEMV_MAX_M

@@ -501,6 +501,12 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
             let prefix_reuse = entry.prefix_reuse && entry.handle.keeps_prefix_store();
             let engine_route_trace = route_trace_enabled
                 && crate::family::registry::supports_route_trace(&entry.family);
+            let decision = entry.handle.supports_decision();
+            let thinking = if decision {
+                crate::tokenizer::ThinkingCapability::unsupported()
+            } else {
+                entry.bundle.protocol().capability()
+            };
             let mut engine = serde_json::json!({
                 "id": entry.id,
                 "model": entry.model,
@@ -509,27 +515,17 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                 "queued": metrics.queued,
                 "context_limit": entry.context_limit,
                 "settings": settings,
-                "sampling_defaults": {
-                    "temperature": entry.defaults.temperature,
-                    "top_p": entry.defaults.top_p,
-                    "top_k": entry.defaults.top_k,
-                    "repetition_penalty": entry.defaults.repetition_penalty,
-                    // Whether the extensions policy (`FIFI_SAMPLING_FILE_EXTENSIONS`) read this
-                    // engine's file: `do_sample: false` then made the default greedy and the
-                    // file's `repetition_penalty` is the default of a request that omits it.
-                    "sampling_file_extensions": entry.defaults_file_extensions,
-                },
                 "capabilities": {
                     "prefix_reuse": prefix_reuse,
                     "prefix_reuse_reason": entry.prefix_reuse_reason,
                     "route_trace": engine_route_trace,
                     "token_scoring": entry.handle.supports_score(),
-                    "decision": entry.handle.supports_decision(),
+                    "decision": decision,
                     "grammar_constrained": entry.bundle.protocol().supports_output_constraints()
                         && entry.handle.enforces_output_constraints(),
                     "context_limit_override": super::model_serve::supports_runtime_context_limit(&entry.family),
                     "kv_dtypes": super::model_serve::supported_runtime_kv_dtypes(&entry.family),
-                    "thinking": entry.bundle.protocol().capability(),
+                    "thinking": thinking,
                 },
                 "scheduler": {
                     "live": metrics.live,
@@ -544,6 +540,18 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                     "preempted_swap": metrics.admission.preempted_swap,
                 },
             });
+            if !decision {
+                engine["sampling_defaults"] = json!({
+                    "temperature": entry.defaults.temperature,
+                    "top_p": entry.defaults.top_p,
+                    "top_k": entry.defaults.top_k,
+                    "repetition_penalty": entry.defaults.repetition_penalty,
+                    // Whether the extensions policy (`FIFI_SAMPLING_FILE_EXTENSIONS`) read this
+                    // engine's file: `do_sample: false` then made the default greedy and the
+                    // file's `repetition_penalty` is the default of a request that omits it.
+                    "sampling_file_extensions": entry.defaults_file_extensions,
+                });
+            }
             // Present only when the engine was named with an instance identity, like `execution`
             // below: with the switch off the row is what it was before.
             if let Some(instance) = entry.handle.instance() {

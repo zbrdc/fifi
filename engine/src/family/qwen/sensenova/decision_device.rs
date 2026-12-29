@@ -134,7 +134,7 @@ const PACK_BYTES: usize = 1_048_592;
 /// Free device memory kept outside transient batch workspaces.
 pub(crate) const WORK_FREE_MARGIN_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum activation rows allowed in a single batched pass across shared kernels.
-const MAX_BATCH_TOKENS: usize = if MAX_ROWS < DenseGemvShape::MAX_ACTIVATION_ROWS {
+pub(crate) const MAX_BATCH_TOKENS: usize = if MAX_ROWS < DenseGemvShape::MAX_ACTIVATION_ROWS {
     MAX_ROWS
 } else {
     DenseGemvShape::MAX_ACTIVATION_ROWS
@@ -371,10 +371,11 @@ fn admission() -> Admission {
 /// trunk gathers the embedding rows or allocates a device buffer. The host pass takes the
 /// model's whole context. The device pass takes one row block.
 fn check_tokens(tokens: usize) -> Result<(), EngError> {
-    if tokens > MAX_ROWS {
+    if tokens > MAX_BATCH_TOKENS {
         return Err(EngError::BadRequest(format!(
-            "sensenova-decision: the device trunk takes at most {MAX_ROWS} tokens in one pass \
-             and this prompt has {tokens}. --device cpu takes the model's context"
+            "sensenova-decision: the device trunk takes at most {MAX_BATCH_TOKENS} tokens in one pass \
+             and this prompt has {tokens}. Use host CPU mode (FIFI_SENSENOVA_DECISION_CUDA=0 or --device cpu) \
+             for the model's full context"
         )));
     }
     Ok(())
@@ -1152,10 +1153,9 @@ mod tests {
 
     use super::super::decision::STAGED_WEIGHT_BYTES;
     use super::{
-        ACTIVATION_HEADROOM_BYTES, EngError, LoopShape, MAX_BATCH_TOKENS, MAX_ROWS,
-        WORK_FREE_MARGIN_BYTES, batch_headroom_bytes, can_batch_slices, check_tokens,
-        fits_with_headroom, max_batch_tokens_for_free, partition_batches, qualified_default,
-        work_bytes,
+        ACTIVATION_HEADROOM_BYTES, EngError, LoopShape, MAX_BATCH_TOKENS, WORK_FREE_MARGIN_BYTES,
+        batch_headroom_bytes, can_batch_slices, check_tokens, fits_with_headroom,
+        max_batch_tokens_for_free, partition_batches, qualified_default, work_bytes,
     };
 
     fn decision_4b_shape() -> LoopShape {
@@ -1221,12 +1221,14 @@ mod tests {
     /// The row cap is a refusal by name at the first count above it. The last count below passes.
     #[test]
     fn refuses_a_prompt_above_the_row_cap() {
-        assert!(check_tokens(MAX_ROWS).is_ok());
-        let EngError::BadRequest(text) = check_tokens(MAX_ROWS + 1).unwrap_err() else {
+        assert!(check_tokens(MAX_BATCH_TOKENS).is_ok());
+        let EngError::BadRequest(text) = check_tokens(MAX_BATCH_TOKENS + 1).unwrap_err() else {
             panic!("the row cap is a BadRequest");
         };
         assert!(
-            text.contains(&MAX_ROWS.to_string()) && text.contains("--device cpu"),
+            text.contains(&MAX_BATCH_TOKENS.to_string())
+                && text.contains("FIFI_SENSENOVA_DECISION_CUDA=0")
+                && text.contains("--device cpu"),
             "{text}"
         );
     }

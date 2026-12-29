@@ -848,17 +848,22 @@ impl DecisionEngine {
         None
     }
 
-    fn backend_name(&self) -> &'static str {
+    fn backend_info(&self) -> (&'static str, Option<usize>) {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if self.device.is_some() {
-            return "cuda";
+            return ("cuda", Some(super::decision_device::MAX_BATCH_TOKENS));
         }
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
         if self.metal_device.is_some() {
-            return "metal";
+            return ("metal", Some(super::decision_metal::MAX_BATCH_TOKENS));
         }
-        "cpu"
+        ("cpu", None)
     }
+}
+
+fn effective_context_limit(model_context: usize, backend_cap: Option<usize>) -> u32 {
+    let capped = backend_cap.map_or(model_context, |cap| model_context.min(cap));
+    u32::try_from(capped).unwrap_or(u32::MAX)
 }
 
 /// Selects the single `sensenova-decision` GGUF checkpoint from a file or directory.
@@ -945,8 +950,9 @@ pub fn start_engine(
         move |_, announce| {
             let loaded = DecisionEngine::open(&file)?;
             let loaded = with_device_for_serve(loaded)?;
-            let limit = u32::try_from(loaded.weights.shape.context).unwrap_or(u32::MAX);
-            let code = match loaded.backend_name() {
+            let (backend, backend_cap) = loaded.backend_info();
+            let limit = effective_context_limit(loaded.weights.shape.context, backend_cap);
+            let code = match backend {
                 "cuda" => 1,
                 "metal" => 2,
                 _ => 0,
@@ -1399,6 +1405,16 @@ mod tests {
             resolve_planned_serve_backend(false, false, None, None),
             "cpu"
         );
+    }
+
+    #[test]
+    fn effective_context_limit_bounds_by_backend_cap_and_saturates() {
+        assert_eq!(effective_context_limit(262_144, None), 262_144);
+        assert_eq!(effective_context_limit(262_144, Some(32_768)), 32_768);
+        assert_eq!(effective_context_limit(32_768, Some(32_768)), 32_768);
+        assert_eq!(effective_context_limit(4_096, Some(32_768)), 4_096);
+        assert_eq!(effective_context_limit(usize::MAX, Some(32_768)), 32_768);
+        assert_eq!(effective_context_limit(usize::MAX, None), u32::MAX);
     }
 
     /// The environment switch of the device trunk: on words and off words set it, an unset or
@@ -2111,7 +2127,7 @@ mod tests {
         let mut engine = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
         engine.metal_device =
             Some(super::super::decision_metal::DecisionMetal::open(&engine.weights).unwrap());
-        assert_eq!(engine.backend_name(), "metal");
+        assert_eq!(engine.backend_info().0, "metal");
         let mut projector =
             crate::family::project::gguf::GgufProjector::new(Arc::clone(&engine.weights.gguf))
                 .with_workers(workers());

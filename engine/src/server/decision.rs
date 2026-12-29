@@ -373,7 +373,24 @@ mod tests {
         .await;
         assert_eq!(sys_status, StatusCode::OK);
         let sys: Value = serde_json::from_slice(&sys_body).unwrap();
+        assert_schema("SystemInfo", &sys);
+        assert_eq!(sys["engines"][0]["context_limit"], 32_768);
         assert_eq!(sys["engines"][0]["capabilities"]["decision"], true);
+        let expected_thinking = json!({
+            "supported": false,
+            "toggleable": false,
+            "default": "off",
+            "efforts": []
+        });
+        assert_eq!(
+            sys["engines"][0]["capabilities"]["thinking"],
+            expected_thinking
+        );
+        assert_schema(
+            "ThinkingCapability",
+            &sys["engines"][0]["capabilities"]["thinking"],
+        );
+        assert!(sys["engines"][0].get("sampling_defaults").is_none());
 
         let (eng_status, _, eng_body) = testkit::send(
             &app,
@@ -390,6 +407,7 @@ mod tests {
         assert_eq!(eng_status, StatusCode::OK);
         let eng: Value = serde_json::from_slice(&eng_body).unwrap();
         assert_eq!(eng["engines"][0]["capabilities"]["decision"], true);
+        assert_eq!(eng["engines"][0]["context_limit"], 32_768);
     }
 
     #[tokio::test]
