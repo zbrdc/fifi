@@ -47,7 +47,7 @@ pub(crate) const MINICPM5_ARCHITECTURE: &str = crate::family::minicpm::minicpm5:
 pub(crate) fn gguf_architecture_note(architecture: &str) -> Option<&'static str> {
     Some(match architecture {
         "qwen4exp" => {
-            "qwen4exp GGUFs require a --config file with family \"qwen\" and opt-in FIFI_FLASH_NEXT_GGUF=1 (or INFERENCE_FLASH_NEXT_GGUF_SERVE=1) on Linux CUDA until shared LoopStep/Metal serving lands"
+            "qwen4exp GGUFs require a --config file with family \"qwen3_8_flash_next\" and opt-in FIFI_QWEN4_LOOP_STEP=1 on Linux CUDA, FIFI_FLASH_NEXT_METAL=1 on Apple silicon Metal, or legacy FIFI_FLASH_NEXT_GGUF=1 / INFERENCE_FLASH_NEXT_GGUF_SERVE=1 on Linux CUDA"
         }
         SENSENOVA_ARCH => "SenseNova CPU serving is experimental; pass --family sensenova",
         "mellum" => {

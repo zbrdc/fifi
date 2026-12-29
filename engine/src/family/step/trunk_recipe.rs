@@ -144,8 +144,9 @@ pub(crate) fn layers(visits: &[Visit], blocks: Blocks) -> (Vec<Layer>, SlotCount
     (layers, slots)
 }
 
-/// Every tensor a card holds for `layers`, in load order: the head, each block's tensors once
-/// (a block walked twice is loaded once), the final norm. The embedding stays on the host.
+/// Every tensor a card holds for `layers`, in load order.
+/// Includes the head and each unique block. Non-gated sites add `output_norm.weight`.
+/// `Site::Gated` omits `output_norm.weight`. The embedding stays on the host.
 pub(crate) fn tensors(layers: &[Layer]) -> Vec<String> {
     crate::family::step::recipe::tensors(layers)
 }

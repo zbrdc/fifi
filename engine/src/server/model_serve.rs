@@ -2052,6 +2052,9 @@ mod tests {
         for (architecture, reason) in [
             ("clip", "vision projector"),
             ("dflash", "draft model"),
+            ("qwen4exp", "qwen3_8_flash_next"),
+            ("qwen4exp", "FIFI_QWEN4_LOOP_STEP=1"),
+            ("qwen4exp", "FIFI_FLASH_NEXT_METAL=1"),
             ("qwen4exp", "FIFI_FLASH_NEXT_GGUF=1"),
         ] {
             let file = dir.path().join(format!("{architecture}.gguf"));
