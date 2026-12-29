@@ -11289,15 +11289,7 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
     })
 }
 
-pub(crate) fn open_step_state_and_dormant_with_plan(
-    ctx: &CudaContext,
-    spec: &StepPlanSpec,
-    state_dims: [usize; 6],
-    cache_rows: usize,
-    q8_kv: bool,
-    dormant_cfg: Option<DormantExecConfig>,
-    dormant_plan: Option<DormantPhysicalPlan>,
-) -> Result<(State, Option<StepDormantExecutor>), EngError> {
+fn check_step_state_geometry(spec: &StepPlanSpec, state_dims: [usize; 6]) -> Result<(), EngError> {
     let [
         delta_key_dim,
         delta_value_dim,
@@ -11306,11 +11298,8 @@ pub(crate) fn open_step_state_and_dormant_with_plan(
         feed_forward,
         row_splits,
     ] = state_dims;
-    if dormant_cfg.is_some() {
-        spec.check_dormant_topology_support()?;
-    }
     if spec.delta_slots > 0 && spec.recurrent_kind != RecurrentKind::Mamba {
-        if spec.single_plane_kv {
+        if spec.single_plane_kv || spec.indexer.is_some() {
             attend::check_delta_mlp_geometry(
                 delta_key_dim,
                 delta_value_dim,
@@ -11332,6 +11321,22 @@ pub(crate) fn open_step_state_and_dormant_with_plan(
             )?;
         }
     }
+    Ok(())
+}
+
+pub(crate) fn open_step_state_and_dormant_with_plan(
+    ctx: &CudaContext,
+    spec: &StepPlanSpec,
+    state_dims: [usize; 6],
+    cache_rows: usize,
+    q8_kv: bool,
+    dormant_cfg: Option<DormantExecConfig>,
+    dormant_plan: Option<DormantPhysicalPlan>,
+) -> Result<(State, Option<StepDormantExecutor>), EngError> {
+    if dormant_cfg.is_some() {
+        spec.check_dormant_topology_support()?;
+    }
+    check_step_state_geometry(spec, state_dims)?;
     let layout = spec.state_layout(cache_rows, q8_kv)?;
     let bounded_rows = match dormant_plan.map(|p| p.backing) {
         Some(DormantGpuBackingMode::BoundedHotPool { hot_pool_rows, .. })
@@ -17286,6 +17291,37 @@ mod tests {
                 .with_visit_kv_pairs(vec![KvPlanePair::F16; 7])
                 .unwrap()
                 .state_layout(32, false),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn sparse_indexed_step_geometry_accepts_non_rotary_gqa_ratio() {
+        let base = StepPlanSpec::from_parts(
+            "sparse_test",
+            [36, 10_240, 48 * 128 * 128, 12],
+            [24, 2, 256],
+            false,
+            (64, [0; 4], 10_000_000.0, 1.0, 262_144),
+        );
+        let dims = [128, 128, 4, 2560, 512, 16];
+        let err = check_step_state_geometry(&base, dims)
+            .expect_err("dense rotary G=12 must still be rejected");
+        assert!(matches!(err, EngError::BadRequest(msg) if msg.contains("4 or 8")));
+
+        let idx = QsaIndexerSpec::with_format(
+            64,
+            128,
+            crate::family::step::layout::QsaIndexFormat::Int8G32,
+        )
+        .unwrap();
+        let sparse = base.with_indexer(idx);
+        check_step_state_geometry(&sparse, dims)
+            .expect("sparse indexed G=12 must pass delta/MLP geometry check");
+
+        let bad_delta = [64, 128, 4, 2560, 512, 16];
+        assert!(matches!(
+            check_step_state_geometry(&sparse, bad_delta),
             Err(EngError::BadRequest(_))
         ));
     }
