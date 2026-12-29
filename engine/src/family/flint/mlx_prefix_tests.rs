@@ -48,6 +48,7 @@ fn a_path_binds_every_flag_it_reads() {
         async_chain,
         coalesce_residual,
         compact_kv: false,
+        row_invariant: false,
     };
     let bare = || env(1024, true, false, false, false, false, false, false);
     let base = FlintPath::from_env_values(root, 32_768, bare());
@@ -129,6 +130,17 @@ fn a_path_binds_every_flag_it_reads() {
                 },
             ),
         ),
+        (
+            "row_invariant",
+            FlintPath::from_env_values(
+                root,
+                32_768,
+                FlintEnv {
+                    row_invariant: true,
+                    ..bare()
+                },
+            ),
+        ),
         ("limit", FlintPath::from_env_values(root, 16_384, bare())),
         (
             "model root",
@@ -140,6 +152,19 @@ fn a_path_binds_every_flag_it_reads() {
             "{name} must move the fingerprint so a snapshot refuses restore"
         );
     }
+}
+
+/// `FlintPath::of` binds `row_invariant` in both equality and `Debug` text used by disk
+/// `LoadIdentity`, so solo and multi-session servers never share cached prefix entries.
+#[test]
+fn path_of_binds_row_invariant_and_separates_load_identity_debug() {
+    let root = Path::new("/model");
+    let solo = FlintPath::of(root, 1024, 8192, false);
+    let batched = FlintPath::of(root, 1024, 8192, true);
+    assert_ne!(solo, batched);
+    assert_ne!(format!("mlx {solo:?}"), format!("mlx {batched:?}"));
+    assert!(format!("mlx {solo:?}").contains("row_invariant: false"));
+    assert!(format!("mlx {batched:?}").contains("row_invariant: true"));
 }
 
 /// Store shape: one tip entry, no roots, so the worker plans exactly one

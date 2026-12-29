@@ -4,10 +4,8 @@ use super::{
     factory::{PrefillPairPolicy, context_limit, prefill_pair_policy},
     mlx_forward::{PairPlan, PairStaging},
     mlx_model::{Model, expert_staging_bytes},
-    mlx_state::PrefixSnapshot,
-    mlx_state::State,
+    mlx_state::{PrefixSnapshot, State},
 };
-use crate::sched::job::{PrefixHit, PrefixReport, PrefixTier};
 use crate::{
     EngError,
     family::{
@@ -21,6 +19,7 @@ use crate::{
             sample_logits,
         },
     },
+    sched::job::{PrefixHit, PrefixReport, PrefixTier},
     tokenizer::DecodeBatch,
 };
 use std::{
@@ -192,6 +191,15 @@ impl FlintExecutor {
             sampler_vocab,
             context_limit: limit as usize,
         }
+    }
+
+    pub(super) fn prefix_path(&self) -> FlintPath {
+        FlintPath::of(
+            &self.root,
+            self.prefill_piece,
+            self.context_limit,
+            self.max_seqs > 1,
+        )
     }
 
     /// Tests only: a stepper over this executor's model and one session's
@@ -1007,10 +1015,11 @@ impl ExecutorOps for FlintExecutor {
             );
             return Ok(false);
         }
+        let path = self.prefix_path();
         let saved = st.core.save_prefix(
             &mut self.prefix,
             key,
-            FlintPath::of(&self.root, self.prefill_piece, self.context_limit),
+            path,
             st.state.pos as usize,
             kind,
             || Ok(st.state.snapshot_prefix()),
@@ -1026,7 +1035,7 @@ impl ExecutorOps for FlintExecutor {
     }
 
     fn restore_prefix(&mut self, st: &mut FlintSession, prompt: &[u32]) -> Result<usize> {
-        let path = FlintPath::of(&self.root, self.prefill_piece, self.context_limit);
+        let path = self.prefix_path();
         self.promote_from_disk((), prompt);
         let state = &mut st.state;
         let restored = st
@@ -1181,8 +1190,9 @@ impl crate::family::window::WindowRows for FlintExecutor {
 /// whose raw string matters beyond its effective value must not be added here as a raw string.
 /// `FIFI_FLINT_MLX_COMPILE_MOE` is deliberately NOT bound: nothing on the prefill/decode path reads
 /// it. `FIFI_FLINT_MLX_ASYNC_CHAIN` and `FIFI_FLINT_MLX_COALESCE_RESIDUAL` ARE bound (the chain
-/// flag gates the ring-view and prefill-chain routes, so it moves numerics). Grouped so the pure
-/// constructor stays at three arguments (clippy::too_many_arguments).
+/// flag gates the ring-view and prefill-chain routes, so it moves numerics). `compact_kv` binds
+/// the KV storage policy and `row_invariant` binds runtime-admitted `max_seqs > 1`. Grouped so the
+/// pure constructor stays at three arguments (clippy::too_many_arguments).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FlintEnv {
     pub(super) batch_prefill: usize,
@@ -1194,6 +1204,7 @@ pub(super) struct FlintEnv {
     pub(super) async_chain: bool,
     pub(super) coalesce_residual: bool,
     pub(super) compact_kv: bool,
+    pub(super) row_invariant: bool,
 }
 
 /// The numeric-path fingerprint a stored Flint prefix binds: the context
@@ -1205,12 +1216,11 @@ pub(super) struct FlintEnv {
 pub(super) struct FlintPath {
     limit: u32,
     env: FlintEnv,
-    root: std::path::PathBuf,
+    root: PathBuf,
 }
 
 impl FlintPath {
-    pub(super) fn of(root: &Path, prefill_piece: usize, limit: u32) -> Self {
-        use crate::kernels::mlx;
+    pub(super) fn of(root: &Path, prefill_piece: usize, limit: u32, row_invariant: bool) -> Self {
         Self::from_env_values(
             root,
             limit,
@@ -1218,14 +1228,15 @@ impl FlintPath {
                 // The same resolvers the serving path uses, so the
                 // fingerprint can never disagree with the route.
                 batch_prefill: prefill_piece,
-                decode_attn: mlx::decode_attn_flagged(),
+                decode_attn: crate::kernels::mlx::decode_attn_flagged(),
                 ring_view: super::mlx_forward::ring_view_flagged(),
                 prefill_chain: super::mlx_forward::prefill_chain_flagged(),
-                compile_layer: mlx::compile_layer_flagged(),
-                t1_flash: mlx::t1_flash_flagged(),
+                compile_layer: crate::kernels::mlx::compile_layer_flagged(),
+                t1_flash: crate::kernels::mlx::t1_flash_flagged(),
                 async_chain: super::mlx_forward::async_chain_flagged(),
                 coalesce_residual: super::mlx_forward::coalesce_residual_flagged(),
                 compact_kv: super::mlx_state::compact_kv_flagged(),
+                row_invariant,
             },
         )
     }

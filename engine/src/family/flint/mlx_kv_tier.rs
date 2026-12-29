@@ -206,7 +206,7 @@ impl FlintExecutor {
             mlx_canonical_snapshot_shape,
             self.context_limit as usize,
         )?;
-        let path = FlintPath::of(&self.root, self.prefill_piece, self.context_limit);
+        let path = self.prefix_path();
         let load = match load_identity(&self.root, &self.template_sha, &path, frame_rows) {
             Ok(load) => load,
             Err(error) => {
@@ -276,6 +276,6 @@ impl DiskOwner for FlintExecutor {
     }
 
     fn restore_path(&self) -> FlintPath {
-        FlintPath::of(&self.root, self.prefill_piece, self.context_limit)
+        self.prefix_path()
     }
 }
