@@ -2597,6 +2597,62 @@ pub(crate) struct MoeEvictController {
     clock_origin: Instant,
 }
 
+/// Plans uniform per-layer initial resident expert slot counts within `vram_budget_bytes`.
+///
+/// Full-fit budgets return `n_experts` per layer. Budgets below `min_slots` across all layers
+/// fail closed with [`EngError::MemoryPlan`].
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "wired into qwen4_loop_step cold-compacted opener in #451 Slice 2b"
+    )
+)]
+pub(crate) fn plan_initial_compacted_slots(
+    layer_expert_bytes: &[u64],
+    n_experts: usize,
+    min_slots: usize,
+    vram_budget_bytes: u64,
+) -> Result<Vec<usize>, EngError> {
+    if layer_expert_bytes.is_empty() || min_slots == 0 || min_slots > n_experts {
+        return Err(EngError::BadRequest(format!(
+            "moe_evict: invalid initial slot planning inputs (layers={}, min_slots={min_slots}, n_experts={n_experts})",
+            layer_expert_bytes.len()
+        )));
+    }
+    let mut per_slot_total = 0u64;
+    for (layer, &bytes) in layer_expert_bytes.iter().enumerate() {
+        if bytes == 0 {
+            return Err(EngError::BadRequest(format!(
+                "moe_evict: layer {layer} has zero expert byte size"
+            )));
+        }
+        per_slot_total = per_slot_total.checked_add(bytes).ok_or_else(|| {
+            EngError::MemoryPlan("moe_evict: per-slot byte total overflows u64".into())
+        })?;
+    }
+    let full_total = per_slot_total
+        .checked_mul(n_experts as u64)
+        .ok_or_else(|| {
+            EngError::MemoryPlan("moe_evict: full routed byte total overflows u64".into())
+        })?;
+    if full_total <= vram_budget_bytes {
+        return Ok(vec![n_experts; layer_expert_bytes.len()]);
+    }
+    let min_total = per_slot_total
+        .checked_mul(min_slots as u64)
+        .ok_or_else(|| {
+            EngError::MemoryPlan("moe_evict: minimum slot byte total overflows u64".into())
+        })?;
+    if min_total > vram_budget_bytes {
+        return Err(EngError::MemoryPlan(format!(
+            "moe_evict: minimum {min_slots} slots/layer requires {min_total} bytes, exceeding budget {vram_budget_bytes} bytes"
+        )));
+    }
+    let slots = (vram_budget_bytes / per_slot_total).min(n_experts as u64) as usize;
+    Ok(vec![slots; layer_expert_bytes.len()])
+}
+
 /// Summary of one shadow-mode comparison between `MoeEvictController`'s legacy rebalance policy
 /// and the unified [`ResourceCostEstimator`] economic equation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -4192,6 +4248,57 @@ impl MoeEvictController {
     /// Commits a previously planned migration after the physical GPU migration succeeded.
     pub(crate) fn commit_plan(&mut self, plan: &EvictPlan) {
         self.commit_plan_inner(plan, None, 512);
+    }
+
+    /// Marks experts `slots..n_experts` as initially cold on a freshly opened controller for
+    /// direct compacted startup.
+    #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+    pub(crate) fn seed_initial_compacted(
+        &mut self,
+        slots_per_layer: &[usize],
+    ) -> Result<(), EngError> {
+        if slots_per_layer.len() != self.geom.layers {
+            return Err(EngError::BadRequest(format!(
+                "moe_evict: initial slots len {} != layer count {}",
+                slots_per_layer.len(),
+                self.geom.layers
+            )));
+        }
+        if self.gross_evicted_bytes != 0 || self.layer_evicted_count.iter().any(|&c| c != 0) {
+            return Err(EngError::BadRequest(
+                "moe_evict: seed_initial_compacted requires a freshly initialized controller"
+                    .into(),
+            ));
+        }
+        let e = self.geom.experts_per_layer;
+        for (layer, &slots) in slots_per_layer.iter().enumerate() {
+            if slots > e || (slots < e && slots <= self.geom.top_k) {
+                return Err(EngError::BadRequest(format!(
+                    "moe_evict: layer {layer} initial slots {slots} must equal {e} or lie in {}..={}",
+                    self.geom.top_k + 1,
+                    e.saturating_sub(1)
+                )));
+            }
+        }
+        for (layer, &slots) in slots_per_layer.iter().enumerate() {
+            if slots == e {
+                continue;
+            }
+            let base = layer * e;
+            let evicted = e - slots;
+            for expert in slots..e {
+                self.evicted[base + expert] = true;
+                self.last_transition_epoch[base + expert] = Some(0);
+            }
+            self.layer_evicted_count[layer] = evicted;
+            self.gross_evicted_bytes = self
+                .gross_evicted_bytes
+                .saturating_add(self.layer_expert_bytes[layer].saturating_mul(evicted as u64));
+            self.evictions_committed_total = self
+                .evictions_committed_total
+                .saturating_add(evicted as u64);
+        }
+        Ok(())
     }
 
     /// Commits a partial subset of migrations and recomputes live decode/prefill projections from
@@ -8717,5 +8824,67 @@ mod tests {
             ctrl.plan_heterogeneous_target(&bad_target, None, 3)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn plan_initial_compacted_slots_and_seed_cover_mixed_quant_geometry() {
+        // 48-layer mixed-quant geometry matching UD-IQ3_XXS routed expert footprints:
+        // 23*(2*524800+921600) + 3*(2*524800+460800) + 21*(2*627200+921600) + 1*(2*870400+921600)
+        // = 98,227,200 B/slot (50,292,326,400 B full for 512 experts/layer).
+        let mut layer_bytes = Vec::with_capacity(48);
+        layer_bytes.extend(std::iter::repeat_n(1_971_200u64, 23));
+        layer_bytes.extend(std::iter::repeat_n(1_510_400u64, 3));
+        layer_bytes.extend(std::iter::repeat_n(2_176_000u64, 21));
+        layer_bytes.push(2_662_400u64);
+        assert_eq!(layer_bytes.iter().sum::<u64>(), 98_227_200u64);
+
+        let full =
+            plan_initial_compacted_slots(&layer_bytes, 512, 10, 64 * (1 << 30)).expect("full fit");
+        assert_eq!(full, vec![512; 48]);
+
+        let budget_64 = 98_227_200u64 * 64;
+        let slots_64 =
+            plan_initial_compacted_slots(&layer_bytes, 512, 10, budget_64).expect("64-slot fit");
+        assert_eq!(slots_64, vec![64; 48]);
+
+        let budget_128 = 98_227_200u64 * 128 + 1234;
+        let slots_128 =
+            plan_initial_compacted_slots(&layer_bytes, 512, 10, budget_128).expect("128-slot fit");
+        assert_eq!(slots_128, vec![128; 48]);
+
+        assert!(matches!(
+            plan_initial_compacted_slots(&layer_bytes, 512, 10, 98_227_200u64 * 9),
+            Err(EngError::MemoryPlan(_))
+        ));
+        assert!(matches!(
+            plan_initial_compacted_slots(&[], 512, 10, 1 << 30),
+            Err(EngError::BadRequest(_))
+        ));
+
+        let geom = MoeHeatGeometry::with_default_granule(48, 512, 10, 2_046_400, 10_000);
+        let mut ctrl =
+            MoeEvictController::with_layer_bytes(geom, enabled_cfg(), layer_bytes.clone())
+                .expect("ctrl");
+        assert!(ctrl.seed_initial_compacted(&slots_64[..47]).is_err());
+        let mut bad = slots_64.clone();
+        bad[0] = 9;
+        assert!(ctrl.seed_initial_compacted(&bad).is_err());
+
+        ctrl.seed_initial_compacted(&slots_64).expect("seed 64");
+        assert!(ctrl.has_evicted());
+        assert_eq!(ctrl.report().evicted_experts, 48 * (512 - 64));
+        assert_eq!(
+            ctrl.report().gross_evicted_bytes,
+            98_227_200u64 * (512 - 64)
+        );
+        assert_eq!(ctrl.potential_reclaimable_bytes(), 0);
+        assert_eq!(ctrl.layer_resident_count(0), 64);
+        assert!(ctrl.layer_keep_mask(0)[..64].iter().all(|&k| k));
+        assert!(ctrl.layer_keep_mask(0)[64..].iter().all(|&k| !k));
+        let geom_after = ctrl.bank_geometry().expect("geom");
+        assert_eq!(geom_after.is_uniform(), Some(64));
+        assert_eq!(geom_after.slots_for_layer(0), Some(64));
+        assert_eq!(geom_after.slots_for_layer(47), Some(64));
+        assert!(ctrl.seed_initial_compacted(&slots_64).is_err());
     }
 }

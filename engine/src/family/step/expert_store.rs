@@ -1528,6 +1528,147 @@ fn full_stack_quant_tensor<'a>(
     })
 }
 
+fn validate_initial_slots(
+    initial_slots: Option<&[usize]>,
+    layer_count: usize,
+    dims: moe::Dims,
+    vmm_enabled: bool,
+) -> Result<Vec<usize>, EngError> {
+    let Some(slots) = initial_slots else {
+        return Ok(vec![dims.experts; layer_count]);
+    };
+    if slots.len() != layer_count {
+        return Err(EngError::BadRequest(format!(
+            "expert_store: initial_slots len {} != layer count {layer_count}",
+            slots.len()
+        )));
+    }
+    let mut compacts_any = false;
+    for (layer, &count) in slots.iter().enumerate() {
+        if count > dims.experts || (count < dims.experts && count <= dims.used) {
+            return Err(EngError::BadRequest(format!(
+                "expert_store: layer {layer} initial_slots {count} must equal {} or lie in {}..={}",
+                dims.experts,
+                dims.used + 1,
+                dims.experts.saturating_sub(1)
+            )));
+        }
+        if count < dims.experts {
+            compacts_any = true;
+        }
+    }
+    if vmm_enabled && compacts_any {
+        return Err(EngError::BadRequest(
+            "expert_store: initial_slots compaction cannot be combined with VMM full-stack backing"
+                .into(),
+        ));
+    }
+    Ok(slots.to_vec())
+}
+
+fn upload_prefix_stack(
+    ctx: &CudaContext,
+    gguf: &GgufWeights,
+    name: &str,
+    n_rows_per_expert: usize,
+    k: usize,
+    slots: usize,
+    slice_bytes: usize,
+) -> Result<NativeWeight, EngError> {
+    let tensor = gguf
+        .header()
+        .tensor(name)
+        .ok_or_else(|| EngError::Checkpoint(format!("expert_store: missing tensor {name}")))?;
+    let total_rows = n_rows_per_expert
+        .checked_mul(slots)
+        .ok_or_else(|| EngError::BadRequest(format!("expert_store: rows overflow for {name}")))?;
+    let source_len = slice_bytes
+        .checked_mul(slots)
+        .ok_or_else(|| EngError::BadRequest(format!("expert_store: bytes overflow for {name}")))?;
+    if source_len as u64 > tensor.byte_len() {
+        return Err(EngError::Checkpoint(format!(
+            "expert_store: prefix {source_len} bytes exceeds {name} length {}",
+            tensor.byte_len()
+        )));
+    }
+    let qt = QuantTensor {
+        name,
+        ty: tensor.ggml_type(),
+        n_rows: total_rows,
+        k,
+        source_len,
+    };
+    let read_threads = crate::family::project::cuda::load_read_threads();
+    let mut read = |offset: usize, out: &mut [u8]| {
+        gguf.read_range_parallel(name, offset as u64, out, read_threads)
+    };
+    Ok(ctx
+        .upload_native(qt, CHUNK_LIMIT, &mut read)?
+        .with_experts(Some(slots)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_initial_compacted_residency(
+    ctx: &CudaContext,
+    gguf: &GgufWeights,
+    names: &[String; 3],
+    geometry: ExpertBankGeometry,
+    slice_bytes: [usize; 3],
+    dims: moe::Dims,
+    slots: usize,
+    layer_idx: usize,
+) -> Result<LayerResidency, EngError> {
+    let gate_w = upload_prefix_stack(
+        ctx,
+        gguf,
+        &names[0],
+        dims.inner,
+        dims.hidden,
+        slots,
+        slice_bytes[0],
+    )?;
+    let up_w = upload_prefix_stack(
+        ctx,
+        gguf,
+        &names[1],
+        dims.inner,
+        dims.hidden,
+        slots,
+        slice_bytes[1],
+    )?;
+    let down_w = upload_prefix_stack(
+        ctx,
+        gguf,
+        &names[2],
+        dims.hidden,
+        dims.inner,
+        slots,
+        slice_bytes[2],
+    )?;
+    let bank = ExpertBank::from_stacks([gate_w, up_w, down_w], slots, geometry)?;
+    let expert_bytes = (slice_bytes[0] + slice_bytes[1] + slice_bytes[2]) as u64;
+    let kept_u16: Vec<u16> = (0..slots)
+        .map(u16::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            EngError::BadRequest("expert_store: initial expert index exceeds u16".into())
+        })?;
+    let (table, slot_row_bytes) = CompactedExpertStore::build_compacted_layer_table(
+        layer_idx,
+        dims.experts,
+        expert_bytes,
+        &kept_u16,
+    )?;
+    let slot_row_dev = ctx.upload(&slot_row_bytes)?;
+    let last_seen_dev = seed_last_seen(ctx, slots)?;
+    Ok(LayerResidency::Compacted {
+        bank,
+        slot_row_dev,
+        last_seen_dev,
+        block_table: Box::new(RefCell::new(table)),
+    })
+}
+
 fn upload_full_stack(
     ctx: &CudaContext,
     gguf: &GgufWeights,
@@ -2381,6 +2522,7 @@ impl CompactedExpertStore {
                 pinned_host_cache,
                 vmm,
                 vmm_ledger: None,
+                initial_slots: None,
             },
         )
     }
@@ -2424,6 +2566,13 @@ impl CompactedExpertStore {
                 ));
             }
         };
+        let visit_entries = routed_visit_entries(model_layers).1;
+        let resolved_slots = validate_initial_slots(
+            opts.initial_slots.as_deref(),
+            visit_entries.len(),
+            dims,
+            opts.vmm.enabled,
+        )?;
         let (vmm_backed, vmm_ledger_init, vmm_owner_id, vmm_granule_bytes) = if opts.vmm.enabled {
             let caps = ctx.probe_vmm();
             if caps.supported {
@@ -2472,7 +2621,7 @@ impl CompactedExpertStore {
         let mut layers = Vec::new();
         let mut layer_expert_bytes = Vec::new();
         let mut widest_expert_bytes = 0u64;
-        for [gate_name, up_name, down_name] in routed_visit_entries(model_layers).1 {
+        for (layer_idx, [gate_name, up_name, down_name]) in visit_entries.into_iter().enumerate() {
             let gate_t = gguf.header().tensor(&gate_name).ok_or_else(|| {
                 EngError::Checkpoint(format!("expert_store: missing {gate_name}"))
             })?;
@@ -2491,12 +2640,24 @@ impl CompactedExpertStore {
                 quant,
             };
             let slice_bytes = geometry.slice_bytes()?;
-            let [gate_w, up_w, down_w] = if let (Some(ledger), Some(owner_id)) =
-                (vmm_ledger_init.as_ref(), vmm_owner_id)
+            let names = [gate_name.clone(), up_name.clone(), down_name.clone()];
+            let slots = resolved_slots[layer_idx];
+            let residency = if slots < dims.experts {
+                upload_initial_compacted_residency(
+                    ctx,
+                    &gguf,
+                    &names,
+                    geometry,
+                    slice_bytes,
+                    dims,
+                    slots,
+                    layer_idx,
+                )?
+            } else if let (Some(ledger), Some(owner_id)) = (vmm_ledger_init.as_ref(), vmm_owner_id)
             {
                 let mk_hooks =
                     || ledger.device_vmm_hooks(owner_id, ResourceCategory::ExpertWeights);
-                [
+                LayerResidency::Full([
                     upload_full_stack_vmm(
                         ctx,
                         &gguf,
@@ -2524,9 +2685,9 @@ impl CompactedExpertStore {
                         dims.experts,
                         mk_hooks(),
                     )?,
-                ]
+                ])
             } else {
-                [
+                LayerResidency::Full([
                     upload_full_stack(
                         ctx,
                         &gguf,
@@ -2544,7 +2705,7 @@ impl CompactedExpertStore {
                         dims.inner,
                         dims.experts,
                     )?,
-                ]
+                ])
             };
             let single_file = gguf.files().len() == 1;
             let file_abs_offsets = if single_file {
@@ -2557,12 +2718,12 @@ impl CompactedExpertStore {
                 [None, None, None]
             };
             let entry = LayerEntry {
-                names: [gate_name.clone(), up_name.clone(), down_name.clone()],
+                names,
                 file_abs_offsets,
                 geometry,
                 slice_bytes,
                 n_experts: dims.experts,
-                residency: LayerResidency::Full([gate_w, up_w, down_w]),
+                residency,
             };
             let e_bytes = entry.expert_bytes();
             widest_expert_bytes = widest_expert_bytes.max(e_bytes);
@@ -2588,7 +2749,12 @@ impl CompactedExpertStore {
             .iter()
             .map(|&b| usize::try_from(b).unwrap_or(0))
             .collect();
-        let controller = MoeEvictController::with_cuda_context(ctx, geom, cfg, layer_expert_bytes)?;
+        let mut controller =
+            MoeEvictController::with_cuda_context(ctx, geom, cfg, layer_expert_bytes)?;
+        let compacted_layers = layers.iter().filter(|l| l.is_compacted()).count();
+        if compacted_layers > 0 {
+            controller.seed_initial_compacted(&resolved_slots)?;
+        }
         let pinned_host_cache = if opts.pinned_host_cache {
             Some(PinnedHostExpertCache::from_host_facts(
                 &layer_record_bytes,
@@ -2632,7 +2798,7 @@ impl CompactedExpertStore {
             );
         }
 
-        Ok(Self {
+        let mut store = Self {
             mailbox_server: None,
             mailbox: None,
             cold_stages: RefCell::new(Vec::new()),
@@ -2661,7 +2827,7 @@ impl CompactedExpertStore {
             adaptive_policy: cfg.policy != MoeEvictPolicy::Static,
             async_cold_staging: cfg.async_cold_staging,
             low_vram_shrink: cfg.low_vram_shrink,
-            compacted_layers: 0,
+            compacted_layers,
             runtime_active_sessions: Cell::new(1),
             window_sessions: Cell::new(1),
             runtime_kv_pressure: Cell::new(0.0),
@@ -2689,10 +2855,21 @@ impl CompactedExpertStore {
             vmm_va_bases_stable_preserved: Cell::new(0),
             #[cfg(test)]
             test_host_facts: RefCell::new(None),
-        })
+        };
+        if store.compacted_layers > 0 {
+            let compacted_quants: Vec<[GgufType; 3]> = store
+                .layers
+                .iter()
+                .filter(|l| l.is_compacted())
+                .map(|l| l.geometry.quant)
+                .collect();
+            store.ensure_cold_runtime(ctx, &compacted_quants)?;
+            store.sync_resource_ledger(false);
+        }
+        Ok(store)
     }
 
-    /// Returns `true` when routed expert stacks are backed by elastic stock-driver CUDA VMM.
+    /// Reports whether routed expert stacks use elastic stock-driver CUDA VMM backing.
     pub(crate) fn is_vmm_backed(&self) -> bool {
         self.vmm_backed
     }
@@ -8500,6 +8677,7 @@ mod tests {
                     pinned_host_cache: false,
                     vmm: VmmSwitchConfig::explicit_disabled(),
                     vmm_ledger: None,
+                    initial_slots: None,
                 },
             )
         };
@@ -13602,6 +13780,7 @@ mod tests {
                 pinned_host_cache: false,
                 vmm: VmmSwitchConfig::explicit_disabled(),
                 vmm_ledger: None,
+                initial_slots: None,
             },
         )
         .expect("conv store");
@@ -13624,6 +13803,7 @@ mod tests {
                 pinned_host_cache: false,
                 vmm: VmmSwitchConfig::explicit_enabled(),
                 vmm_ledger: Some(Arc::clone(&ledger)),
+                initial_slots: None,
             },
         )
         .expect("vmm store");
@@ -14353,6 +14533,7 @@ mod tests {
                 pinned_host_cache: false,
                 vmm: VmmSwitchConfig::explicit_enabled(),
                 vmm_ledger: Some(Arc::clone(&ledger)),
+                initial_slots: None,
             },
         )
         .expect("vmm store");
@@ -15794,6 +15975,7 @@ mod tests {
                         pinned_host_cache: false,
                         vmm: VmmSwitchConfig::explicit_disabled(),
                         vmm_ledger: None,
+                        initial_slots: None,
                     },
                 )
                 .expect("baseline store");
@@ -15813,6 +15995,7 @@ mod tests {
                         pinned_host_cache: true,
                         vmm: VmmSwitchConfig::explicit_disabled(),
                         vmm_ledger: None,
+                        initial_slots: None,
                     },
                 )
                 .expect("overlap store");
@@ -16060,5 +16243,44 @@ mod tests {
         }
         let _ = std::fs::remove_file(&tmp);
         crate::kernels::cuda::record_device_test_passed(test_name);
+    }
+
+    #[test]
+    fn validate_initial_slots_enforces_bounds_and_refuses_vmm() {
+        let dims = moe::Dims {
+            hidden: 64,
+            inner: 32,
+            experts: 16,
+            used: 4,
+            gated_shared: false,
+        };
+        assert_eq!(
+            validate_initial_slots(None, 3, dims, true).expect("none allows vmm"),
+            vec![16, 16, 16]
+        );
+        assert_eq!(
+            validate_initial_slots(Some(&[16, 16, 16]), 3, dims, true).expect("full allows vmm"),
+            vec![16, 16, 16]
+        );
+        assert_eq!(
+            validate_initial_slots(Some(&[5, 8, 16]), 3, dims, false).expect("valid compacted"),
+            vec![5, 8, 16]
+        );
+        assert!(matches!(
+            validate_initial_slots(Some(&[8, 8]), 3, dims, false),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_initial_slots(Some(&[4, 8, 8]), 3, dims, false),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_initial_slots(Some(&[17, 8, 8]), 3, dims, false),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_initial_slots(Some(&[8, 16, 16]), 3, dims, true),
+            Err(EngError::BadRequest(_))
+        ));
     }
 }

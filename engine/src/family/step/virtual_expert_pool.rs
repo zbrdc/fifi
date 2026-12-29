@@ -53,6 +53,9 @@ pub(crate) struct CompactedStoreOptions {
     /// Optional pre-existing shared [`ResourceLedger`] so VMM expert stacks share one authoritative
     /// ledger with KV pools and `PooledSessions` without splitting accounting.
     pub(crate) vmm_ledger: Option<Arc<ResourceLedger>>,
+    /// Optional per-layer initial resident slot counts (`None` loads full stacks). Values below
+    /// `dims.experts` allocate and upload only experts `0..slots` directly into compacted banks.
+    pub(crate) initial_slots: Option<Vec<usize>>,
 }
 
 impl Default for CompactedStoreOptions {
@@ -63,6 +66,7 @@ impl Default for CompactedStoreOptions {
             pinned_host_cache: false,
             vmm: VmmSwitchConfig::disabled(),
             vmm_ledger: None,
+            initial_slots: None,
         }
     }
 }
