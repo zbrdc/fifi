@@ -57,9 +57,6 @@ pub(crate) fn runtime_launch_families() -> Vec<(&'static str, bool, &'static [&'
 /// The listen address of a simplified startup, matching the shipped configurations (loopback).
 /// `listen_address` rejects anything else.
 const DEFAULT_LISTEN: &str = "127.0.0.1:18791";
-/// The key variable of a simplified startup, matching the shipped configurations. The server
-/// refuses to serve without it set.
-const DEFAULT_API_KEY_ENV: &str = "ENGINESRV_API_KEY";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ModelServeArgs {
@@ -854,7 +851,7 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
             .listen
             .clone()
             .unwrap_or_else(|| DEFAULT_LISTEN.to_string()),
-        api_key_env: DEFAULT_API_KEY_ENV.to_string(),
+        api_key_env: super::DEFAULT_API_KEY_ENV.to_string(),
         tenant_keys_env: Default::default(),
         tenant_namespaces: Default::default(),
         // Unset, so the family default decides (`serve_config::default_prefix_reuse`): the qualified

@@ -55,9 +55,6 @@ pub(crate) mod device_set;
 
 const MIB_BYTES: u64 = 1024 * 1024;
 
-/// The environment variable a worker reads its API key from: the one
-/// every configuration built here names.
-const WORKER_KEY_ENV: &str = "ENGINESRV_API_KEY";
 /// Marks a worker process as started by a front: the worker exits on a native engine failure,
 /// and the front's residency manager replaces it.
 pub(crate) const SUPERVISED_ENV: &str = "ENGINESRV_SUPERVISED";
@@ -653,7 +650,7 @@ impl WorkerSupervisor {
         cmd.arg("serve")
             .arg("--config")
             .arg(&config_path)
-            .env(WORKER_KEY_ENV, &key)
+            .env(super::DEFAULT_API_KEY_ENV, &key)
             .env(SUPERVISED_ENV, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1564,7 +1561,7 @@ mod tests {
         let written = Config::from_file(&copied).expect("the child read a configuration file");
         assert_eq!(written.listen, "127.0.0.1:0");
         // The child reads this variable for the key the spawn set.
-        assert_eq!(written.api_key_env, WORKER_KEY_ENV);
+        assert_eq!(written.api_key_env, crate::server::DEFAULT_API_KEY_ENV);
         // The child knows a front started it, so it exits on a native failure of its engine.
         assert_eq!(
             std::fs::read_to_string(&marker).expect("the marker file"),

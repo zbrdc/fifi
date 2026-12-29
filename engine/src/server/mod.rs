@@ -62,6 +62,9 @@ mod validate;
 mod web_session;
 mod wire;
 
+/// Default API key environment variable for simplified startups and supervised workers.
+const DEFAULT_API_KEY_ENV: &str = "ENGINESRV_API_KEY";
+
 pub use config::{
     PreflightEngineSummary, PreflightSummary, StartupError, parse_check_config_args,
     preflight_config, preflight_config_errors,

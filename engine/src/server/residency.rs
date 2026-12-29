@@ -121,7 +121,6 @@ fn path_regular_file_bytes(path: &Path) -> u64 {
 
 const MIB_BYTES: u64 = 1024 * 1024;
 
-const WORKER_KEY_ENV: &str = "ENGINESRV_API_KEY";
 const LISTEN_PREFIX: &str = "fifisrv listening on ";
 const SWITCH_HISTORY_CAP: usize = 64;
 const STDERR_TAIL_CAP: usize = 24;
@@ -3216,7 +3215,7 @@ fn build_worker_config_json(
     };
     let mut doc = json!({
         "listen": "127.0.0.1:0",
-        "api_key_env": WORKER_KEY_ENV,
+        "api_key_env": super::DEFAULT_API_KEY_ENV,
         "sample_trace": config.sample_trace,
         "engines": [entry],
     });
@@ -3281,7 +3280,7 @@ fn spawn_and_wait_ready(
     cmd.arg("serve")
         .arg("--config")
         .arg(&config_path)
-        .env(WORKER_KEY_ENV, &key)
+        .env(super::DEFAULT_API_KEY_ENV, &key)
         .env(super::supervisor::SUPERVISED_ENV, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
