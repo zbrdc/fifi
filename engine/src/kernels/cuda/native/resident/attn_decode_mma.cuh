@@ -24,6 +24,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stddef.h>
+#include <atomic>
+#include <cmath>
 
 #include "mma_f16.cuh"
 #include "resident/kv_decode_primitives.cuh"
@@ -58,6 +60,10 @@ struct DecodeMmaSmem {
  * `part` is the caller's split-KV partial buffer using the standard attn_decode layout.
  * `load_kv(ks, vs, base, p_end, tid)` loads K/V positions [base, min(base + 32, p_end))
  * into `ks[0..31][0..D-1]` and `vs[0..31][0..D-1]` as fp16, zero-filling positions >= p_end.
+ * Callers must complete any asynchronous copies (e.g. cp_async_wait_all()) before returning,
+ * because the core immediately executes __syncthreads() to publish `ks` and `vs`.
+ * Masked rows inside [base, p_end) still enter P@V with P = 0.0h, so valid appended cache rows
+ * outside a token's own window must remain finite (tail positions >= p_end are zero-filled).
  */
 template <int D, int G, typename LoadKv>
 __device__ inline void attn_decode_mma_part_impl(
@@ -293,6 +299,60 @@ __device__ inline void attn_decode_mma_part_impl(
     (void)load_kv;
     __trap();
 #endif /* defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 */
+}
+
+// Per-device cached runtime capability gate shared across FP16 and quantized MMA callers.
+inline bool device_supports_mma_sm80() {
+    static std::atomic<int> cap[64];  // 0 unknown, 1 supported, -1 unsupported
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const int cached = cap[dev].load(std::memory_order_acquire);
+    if (cached != 0) {
+        return cached > 0;
+    }
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const int ok = (major >= 8) ? 1 : -1;
+    cap[dev].store(ok, std::memory_order_release);
+    return ok > 0;
+}
+
+// Sets MaxShared carveout once per (Tag, device), skipping active stream capture.
+template <typename Tag>
+inline void ensure_mma_max_shared_carveout(const void *kernel, cudaStream_t s) {
+    static std::atomic<int> carved[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return;
+    }
+    if (carved[dev].load(std::memory_order_acquire) != 0) {
+        return;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_status) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    if (cap_status != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    const cudaError_t err = cudaFuncSetAttribute(
+        kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    if (err == cudaSuccess) {
+        carved[dev].store(1, std::memory_order_release);
+        return;
+    }
+    (void)cudaGetLastError();
+    if (err != cudaErrorStreamCaptureUnsupported && err != cudaErrorStreamCaptureInvalidated) {
+        carved[dev].store(-1, std::memory_order_release);
+    }
 }
 
 }  // namespace fifi_attn_mma

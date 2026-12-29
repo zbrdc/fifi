@@ -33,7 +33,6 @@
 #include <cuda_runtime.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <atomic>
 #include <cstdlib>
 
 #include "abi.h"
@@ -102,10 +101,12 @@ __device__ inline RowView row_of(const Args &a, int t) {
 // splits hold keys; the other blocks of the grid exit.
 __device__ inline void split_plan(int n_keys, int max_splits, int min_keys, int &chunk,
                                   int &n_active) {
-    const int want = (n_keys + min_keys - 1) / min_keys;
-    const int n_split = min(max(want, 1), max_splits);
-    chunk = (((n_keys + n_split - 1) / n_split) + kTile - 1) / kTile * kTile;
-    n_active = (n_keys + chunk - 1) / chunk;
+    const long long nk = n_keys;
+    const long long want = (nk + min_keys - 1) / min_keys;
+    const long long n_split = max(1LL, min(want, (long long)max_splits));
+    const long long chunk64 = (((nk + n_split - 1) / n_split) + kTile - 1) / kTile * kTile;
+    chunk = (int)chunk64;
+    n_active = (int)((nk + chunk64 - 1) / chunk64);
 }
 
 // kv_len must leave room for the m tokens in a linear cache; a ring takes any positive length.
@@ -449,58 +450,17 @@ bool mma_enabled() {
     return enabled;
 }
 
-bool device_supports_mma_sm80() {
-    static std::atomic<int> cap[64];  // 0 unknown, 1 supported, -1 unsupported
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    const int cached = cap[dev].load(std::memory_order_acquire);
-    if (cached != 0) {
-        return cached > 0;
-    }
-    int major = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    const int ok = (major >= 8) ? 1 : -1;
-    cap[dev].store(ok, std::memory_order_release);
-    return ok > 0;
-}
-
 template <int D, int G>
-void ensure_mma_max_shared_carveout() {
-    static std::atomic<int> carved[64];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void)cudaGetLastError();
-        return;
-    }
-    if (carved[dev].load(std::memory_order_acquire) != 0) {
-        return;
-    }
-    const cudaError_t err = cudaFuncSetAttribute(
-        reinterpret_cast<const void *>(attn_part_mma_k<D, G>),
-        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-    if (err == cudaSuccess) {
-        carved[dev].store(1, std::memory_order_release);
-        return;
-    }
-    (void)cudaGetLastError();
-    if (err != cudaErrorStreamCaptureUnsupported && err != cudaErrorStreamCaptureInvalidated) {
-        carved[dev].store(-1, std::memory_order_release);
-    }
-}
+struct AttnMmaCarveTag {};
 
 template <int D, int G, bool kMany = false>
 Failure enqueue(const Args &a, cudaStream_t s) {
     Failure failure;
     if constexpr (!kMany) {
-        if (a.m >= 2 && mma_enabled() && device_supports_mma_sm80()) {
+        if (a.m >= 2 && mma_enabled() && fifi_attn_mma::device_supports_mma_sm80()) {
             if constexpr (D == 256) {
-                ensure_mma_max_shared_carveout<D, G>();
+                fifi_attn_mma::ensure_mma_max_shared_carveout<AttnMmaCarveTag<D, G>>(
+                    reinterpret_cast<const void *>(attn_part_mma_k<D, G>), s);
             }
             const int n_tiles = (a.m * G + fifi_attn_mma::kMmaRows - 1) / fifi_attn_mma::kMmaRows;
             attn_part_mma_k<D, G><<<dim3(a.max_splits, a.n_kv_head, n_tiles),
