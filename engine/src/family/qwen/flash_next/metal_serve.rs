@@ -617,15 +617,31 @@ mod tests {
     }
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    fn assert_non_iq4_nl_ple_refusal(geom: super::super::load::gguf::testkit::Geometry) {
-        let small = super::super::load::gguf::smallmodel::write_shaped(
-            7,
-            &geom,
-            crate::weights::GgufType::Q80,
-        );
-        let model = super::super::load::gguf::GgufModel::open(&small.first)
-            .unwrap()
-            .unwrap();
+    fn assert_non_iq4_nl_ple_refusal(
+        geom: super::super::load::gguf::testkit::Geometry,
+        retype_fused_q80: bool,
+    ) {
+        use super::super::load::gguf::testkit::{Spec, write_full};
+        use crate::weights::GgufType;
+        let mut spec = Spec::for_geometry(&geom);
+        spec.retype
+            .push(("per_layer_token_embd.weight".to_owned(), GgufType::F16));
+        if retype_fused_q80 {
+            for layer in 0..geom.layers {
+                spec.retype.push((
+                    format!("blk.{layer}.hc_attn_down_inject.weight"),
+                    GgufType::Q80,
+                ));
+                spec.retype.push((
+                    format!("blk.{layer}.hc_ffn_down_inject.weight"),
+                    GgufType::Q80,
+                ));
+            }
+        }
+        let written = write_full(&spec, &geom);
+        let model = super::super::load::gguf::GgufModel::open(&written.first)
+            .expect("open")
+            .expect("qwen4exp model");
         let Err(err) = gated_sparse_spec_from_gguf(&model) else {
             panic!("expected PLE refusal")
         };
@@ -674,26 +690,15 @@ mod tests {
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn flash_next_metal_adapter_refuses_non_iq4_nl_ple_table() {
-        use super::super::load::gguf::{smallmodel::small_geometry, testkit::Geometry};
-        assert_non_iq4_nl_ple_refusal(Geometry {
-            layers: 40,
-            expert_ffn: 32,
-            shared_ffn: 32,
-            ..small_geometry()
-        });
+        assert_non_iq4_nl_ple_refusal(
+            super::super::load::gguf::testkit::Geometry::flash_next(),
+            false,
+        );
     }
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn flash_next_metal_adapter_splits_fused_q8_0_down_inject_tensors() {
-        use super::super::load::gguf::{smallmodel::small_qwen4, testkit::Geometry};
-        assert_non_iq4_nl_ple_refusal(Geometry {
-            layers: 40,
-            experts: 16,
-            used_experts: 8,
-            expert_ffn: 32,
-            shared_ffn: 32,
-            ..small_qwen4()
-        });
+        assert_non_iq4_nl_ple_refusal(super::super::load::gguf::testkit::Geometry::qwen4(), true);
     }
 }
