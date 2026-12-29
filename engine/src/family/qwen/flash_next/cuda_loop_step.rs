@@ -80,7 +80,10 @@ mod launch {
                 loop_step::step::{LoopStep, MAX_SPLITS, Routing, StepExtensions, StepSpec},
                 moe,
                 prefill_geometry::PrefillGeometry,
-                recipe::{Layer, gate_fuses, tensors as recipe_tensors},
+                recipe::{
+                    Layer, dense_tensors as recipe_dense_tensors, gate_fuses,
+                    tensors as recipe_tensors,
+                },
                 site::GatedSpec,
                 stepper::serial_reuse_gguf_disk_with_lattice,
             },
@@ -389,11 +392,11 @@ mod launch {
             flag: "flash_next.prefill_chunk",
         };
         geometry.check_capacity(hidden)?;
-        let mut dense_list = raw_plan.dense_promote;
-        if let Some(out) = model.weights.header().tensor("output.weight")
-            && out.ggml_type().is_plain_float()
-        {
-            dense_list.push("output.weight".to_owned());
+        let mut dense_list = recipe_dense_tensors(&plan.layers, Some("output.weight"));
+        for name in raw_plan.dense_promote {
+            if !dense_list.contains(&name) {
+                dense_list.push(name);
+            }
         }
         let pos_enc = PositionEncoding::rotary(
             d.rotary_dim as usize,
@@ -615,7 +618,7 @@ mod tests {
             gated_cuda_load::{
                 partition_raw_overrides, plan_gated_raw_overrides, planned_raw_overrides_bytes,
             },
-            recipe::tensors as recipe_tensors,
+            recipe::{dense_tensors as recipe_dense_tensors, tensors as recipe_tensors},
             rows::HyperDtype,
         };
         use crate::weights::GgufType;
@@ -678,6 +681,20 @@ mod tests {
         );
         assert_eq!(raw_plan.ple_dtypes, Some((GgufType::Q80, GgufType::Q80)));
 
+        let dense_list = recipe_dense_tensors(&plan.layers, Some("output.weight"));
+        assert!(dense_list.iter().any(|n| n == "output.weight"));
+        assert!(
+            dense_list
+                .iter()
+                .any(|n| n == "blk.0.ssm_beta_alpha.weight")
+        );
+        assert!(
+            dense_list
+                .iter()
+                .any(|n| n == "blk.3.indexer.q_proj.weight")
+        );
+        assert!(!dense_list.iter().any(|n| n == "blk.0.ffn_gate_inp.weight"));
+        assert!(!dense_list.iter().any(|n| n == "blk.0.hc_attn_norm.weight"));
         let all_names = recipe_tensors(&plan.layers);
         assert!(!all_names.iter().any(|n| n == "output_norm.weight"));
         assert_eq!(
