@@ -2611,6 +2611,7 @@ pub(crate) struct MoeEvictController {
 pub(crate) fn plan_initial_compacted_slots(
     layer_expert_bytes: &[u64],
     n_experts: usize,
+    top_k: usize,
     min_slots: usize,
     vram_budget_bytes: u64,
 ) -> Result<Vec<usize>, EngError> {
@@ -2638,6 +2639,11 @@ pub(crate) fn plan_initial_compacted_slots(
         })?;
     if full_total <= vram_budget_bytes {
         return Ok(vec![n_experts; layer_expert_bytes.len()]);
+    }
+    if min_slots <= top_k {
+        return Err(EngError::BadRequest(format!(
+            "moe_evict: min_slots {min_slots} must exceed top_k {top_k} for compacted startup"
+        )));
     }
     let min_total = per_slot_total
         .checked_mul(min_slots as u64)
@@ -4252,7 +4258,13 @@ impl MoeEvictController {
 
     /// Marks experts `slots..n_experts` as initially cold on a freshly opened controller for
     /// direct compacted startup.
-    #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "native-cuda", test)),
+        allow(
+            dead_code,
+            reason = "called by native-cuda CompactedExpertStore direct compacted opener"
+        )
+    )]
     pub(crate) fn seed_initial_compacted(
         &mut self,
         slots_per_layer: &[usize],
@@ -4271,12 +4283,18 @@ impl MoeEvictController {
             ));
         }
         let e = self.geom.experts_per_layer;
+        let compacts_any = slots_per_layer.iter().any(|&slots| slots < e);
+        if compacts_any && !self.cfg.enabled {
+            return Err(EngError::BadRequest(
+                "moe_evict: direct compacted startup requires MoeEvictConfig::enabled == true"
+                    .into(),
+            ));
+        }
         for (layer, &slots) in slots_per_layer.iter().enumerate() {
             if slots > e || (slots < e && slots <= self.geom.top_k) {
                 return Err(EngError::BadRequest(format!(
-                    "moe_evict: layer {layer} initial slots {slots} must equal {e} or lie in {}..={}",
-                    self.geom.top_k + 1,
-                    e.saturating_sub(1)
+                    "moe_evict: layer {layer} initial slots {slots} must equal {e} or exceed top_k {}",
+                    self.geom.top_k
                 )));
             }
         }
@@ -4294,9 +4312,6 @@ impl MoeEvictController {
             self.gross_evicted_bytes = self
                 .gross_evicted_bytes
                 .saturating_add(self.layer_expert_bytes[layer].saturating_mul(evicted as u64));
-            self.evictions_committed_total = self
-                .evictions_committed_total
-                .saturating_add(evicted as u64);
         }
         Ok(())
     }
@@ -8838,41 +8853,74 @@ mod tests {
         layer_bytes.push(2_662_400u64);
         assert_eq!(layer_bytes.iter().sum::<u64>(), 98_227_200u64);
 
-        let full =
-            plan_initial_compacted_slots(&layer_bytes, 512, 10, 64 * (1 << 30)).expect("full fit");
+        let full = plan_initial_compacted_slots(&layer_bytes, 512, 10, 11, 64 * (1 << 30))
+            .expect("full fit");
         assert_eq!(full, vec![512; 48]);
 
         let budget_64 = 98_227_200u64 * 64;
-        let slots_64 =
-            plan_initial_compacted_slots(&layer_bytes, 512, 10, budget_64).expect("64-slot fit");
+        let slots_64 = plan_initial_compacted_slots(&layer_bytes, 512, 10, 11, budget_64)
+            .expect("64-slot fit");
         assert_eq!(slots_64, vec![64; 48]);
 
         let budget_128 = 98_227_200u64 * 128 + 1234;
-        let slots_128 =
-            plan_initial_compacted_slots(&layer_bytes, 512, 10, budget_128).expect("128-slot fit");
+        let slots_128 = plan_initial_compacted_slots(&layer_bytes, 512, 10, 11, budget_128)
+            .expect("128-slot fit");
         assert_eq!(slots_128, vec![128; 48]);
 
         assert!(matches!(
-            plan_initial_compacted_slots(&layer_bytes, 512, 10, 98_227_200u64 * 9),
+            plan_initial_compacted_slots(&layer_bytes, 512, 10, 10, 98_227_200u64 * 10),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            plan_initial_compacted_slots(&layer_bytes, 512, 10, 11, 98_227_200u64 * 10),
             Err(EngError::MemoryPlan(_))
         ));
         assert!(matches!(
-            plan_initial_compacted_slots(&[], 512, 10, 1 << 30),
+            plan_initial_compacted_slots(&[], 512, 10, 11, 1 << 30),
             Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            plan_initial_compacted_slots(&layer_bytes, 512, 10, 0, 1 << 30),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            plan_initial_compacted_slots(&layer_bytes, 512, 10, 513, 1 << 30),
+            Err(EngError::BadRequest(_))
+        ));
+        let mut zero_layer = layer_bytes.clone();
+        zero_layer[0] = 0;
+        assert!(matches!(
+            plan_initial_compacted_slots(&zero_layer, 512, 10, 11, 1 << 30),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            plan_initial_compacted_slots(&[u64::MAX, 1], 512, 10, 11, u64::MAX),
+            Err(EngError::MemoryPlan(_))
         ));
 
         let geom = MoeHeatGeometry::with_default_granule(48, 512, 10, 2_046_400, 10_000);
+        let mut disabled = MoeEvictController::with_layer_bytes(
+            geom,
+            MoeEvictConfig::default(),
+            layer_bytes.clone(),
+        )
+        .expect("disabled ctrl");
+        assert!(matches!(
+            disabled.seed_initial_compacted(&slots_64),
+            Err(EngError::BadRequest(_))
+        ));
         let mut ctrl =
             MoeEvictController::with_layer_bytes(geom, enabled_cfg(), layer_bytes.clone())
                 .expect("ctrl");
         assert!(ctrl.seed_initial_compacted(&slots_64[..47]).is_err());
         let mut bad = slots_64.clone();
-        bad[0] = 9;
+        bad[0] = 10;
         assert!(ctrl.seed_initial_compacted(&bad).is_err());
 
         ctrl.seed_initial_compacted(&slots_64).expect("seed 64");
         assert!(ctrl.has_evicted());
         assert_eq!(ctrl.report().evicted_experts, 48 * (512 - 64));
+        assert_eq!(ctrl.report().evictions_committed_total, 0);
         assert_eq!(
             ctrl.report().gross_evicted_bytes,
             98_227_200u64 * (512 - 64)

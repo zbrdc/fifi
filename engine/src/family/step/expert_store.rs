@@ -1533,6 +1533,7 @@ fn validate_initial_slots(
     layer_count: usize,
     dims: moe::Dims,
     vmm_enabled: bool,
+    evict_enabled: bool,
 ) -> Result<Vec<usize>, EngError> {
     let Some(slots) = initial_slots else {
         return Ok(vec![dims.experts; layer_count]);
@@ -1547,15 +1548,19 @@ fn validate_initial_slots(
     for (layer, &count) in slots.iter().enumerate() {
         if count > dims.experts || (count < dims.experts && count <= dims.used) {
             return Err(EngError::BadRequest(format!(
-                "expert_store: layer {layer} initial_slots {count} must equal {} or lie in {}..={}",
-                dims.experts,
-                dims.used + 1,
-                dims.experts.saturating_sub(1)
+                "expert_store: layer {layer} initial_slots {count} must equal {} or exceed top_k {}",
+                dims.experts, dims.used
             )));
         }
         if count < dims.experts {
             compacts_any = true;
         }
+    }
+    if compacts_any && !evict_enabled {
+        return Err(EngError::BadRequest(
+            "expert_store: initial_slots compaction requires MoeEvictConfig::enabled == true"
+                .into(),
+        ));
     }
     if vmm_enabled && compacts_any {
         return Err(EngError::BadRequest(
@@ -1646,7 +1651,11 @@ fn upload_initial_compacted_residency(
         slice_bytes[2],
     )?;
     let bank = ExpertBank::from_stacks([gate_w, up_w, down_w], slots, geometry)?;
-    let expert_bytes = (slice_bytes[0] + slice_bytes[1] + slice_bytes[2]) as u64;
+    let expert_bytes = slice_bytes[0]
+        .checked_add(slice_bytes[1])
+        .and_then(|s| s.checked_add(slice_bytes[2]))
+        .map(|s| s as u64)
+        .ok_or_else(|| EngError::MemoryPlan("expert_store: expert byte size overflows".into()))?;
     let kept_u16: Vec<u16> = (0..slots)
         .map(u16::try_from)
         .collect::<Result<Vec<_>, _>>()
@@ -2572,6 +2581,7 @@ impl CompactedExpertStore {
             visit_entries.len(),
             dims,
             opts.vmm.enabled,
+            cfg.enabled,
         )?;
         let (vmm_backed, vmm_ledger_init, vmm_owner_id, vmm_granule_bytes) = if opts.vmm.enabled {
             let caps = ctx.probe_vmm();
@@ -2864,7 +2874,7 @@ impl CompactedExpertStore {
                 .map(|l| l.geometry.quant)
                 .collect();
             store.ensure_cold_runtime(ctx, &compacted_quants)?;
-            store.sync_resource_ledger(false);
+            // Callers needing non-VMM shared ResourceLedger occupancy call bind_resource_ledger.
         }
         Ok(store)
     }
@@ -16255,32 +16265,284 @@ mod tests {
             gated_shared: false,
         };
         assert_eq!(
-            validate_initial_slots(None, 3, dims, true).expect("none allows vmm"),
+            validate_initial_slots(None, 3, dims, true, false).expect("none allows vmm"),
             vec![16, 16, 16]
         );
         assert_eq!(
-            validate_initial_slots(Some(&[16, 16, 16]), 3, dims, true).expect("full allows vmm"),
+            validate_initial_slots(Some(&[16, 16, 16]), 3, dims, true, false)
+                .expect("full allows vmm"),
             vec![16, 16, 16]
         );
         assert_eq!(
-            validate_initial_slots(Some(&[5, 8, 16]), 3, dims, false).expect("valid compacted"),
+            validate_initial_slots(Some(&[5, 8, 16]), 3, dims, false, true)
+                .expect("valid compacted"),
             vec![5, 8, 16]
         );
         assert!(matches!(
-            validate_initial_slots(Some(&[8, 8]), 3, dims, false),
+            validate_initial_slots(Some(&[8, 8]), 3, dims, false, true),
             Err(EngError::BadRequest(_))
         ));
         assert!(matches!(
-            validate_initial_slots(Some(&[4, 8, 8]), 3, dims, false),
+            validate_initial_slots(Some(&[4, 8, 8]), 3, dims, false, true),
             Err(EngError::BadRequest(_))
         ));
         assert!(matches!(
-            validate_initial_slots(Some(&[17, 8, 8]), 3, dims, false),
+            validate_initial_slots(Some(&[17, 8, 8]), 3, dims, false, true),
             Err(EngError::BadRequest(_))
         ));
         assert!(matches!(
-            validate_initial_slots(Some(&[8, 16, 16]), 3, dims, true),
+            validate_initial_slots(Some(&[8, 16, 16]), 3, dims, true, true),
             Err(EngError::BadRequest(_))
         ));
+        assert!(matches!(
+            validate_initial_slots(Some(&[8, 16, 16]), 3, dims, false, false),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires an admitted CUDA device"]
+    fn direct_to_compacted_cold_start_matches_full_on_cold_misses() {
+        let test_name = "direct_to_compacted_cold_start_matches_full_on_cold_misses";
+        if !device_present(test_name) {
+            return;
+        }
+        let (layers, n_experts, top_k, hidden, inter) =
+            (2usize, 16usize, 4usize, 256usize, 128usize);
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
+        let tmp = tmp_dir.path().join("direct-compacted.gguf");
+        let mut seed = 0x451C_0001u64;
+        let mut entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        for l in 0..layers {
+            entries.push((
+                format!("blk.{l}.ffn_gate_exps.weight"),
+                vec![hidden as u64, inter as u64, n_experts as u64],
+                12, // Q4_K
+                random_q4k_weight(n_experts * inter, hidden, &mut seed),
+            ));
+            entries.push((
+                format!("blk.{l}.ffn_up_exps.weight"),
+                vec![hidden as u64, inter as u64, n_experts as u64],
+                12, // Q4_K
+                random_q4k_weight(n_experts * inter, hidden, &mut seed),
+            ));
+            entries.push((
+                format!("blk.{l}.ffn_down_exps.weight"),
+                vec![inter as u64, hidden as u64, n_experts as u64],
+                12, // Q4_K
+                random_q4k_weight(n_experts * hidden, inter, &mut seed),
+            ));
+            // Bias routers strongly toward cold experts [12..16] so forward hits cold staging.
+            let mut router_f32 = vec![-0.1f32; n_experts * hidden];
+            for e in (n_experts - top_k)..n_experts {
+                for j in 0..hidden {
+                    router_f32[e * hidden + j] = 0.5 + 0.01 * ((e + j) % 7) as f32;
+                }
+            }
+            entries.push((
+                format!("blk.{l}.ffn_gate_inp.weight"),
+                vec![hidden as u64, n_experts as u64],
+                0,
+                encode_f32s(&router_f32),
+            ));
+        }
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut cursor = 0u64;
+        for (_, _, _, payload) in &entries {
+            offsets.push(cursor);
+            cursor = (cursor + payload.len() as u64).div_ceil(32) * 32;
+        }
+        let mut raw_gguf = Vec::new();
+        raw_gguf.extend_from_slice(b"GGUF");
+        raw_gguf.extend_from_slice(&3u32.to_le_bytes());
+        raw_gguf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        raw_gguf.extend_from_slice(&0u64.to_le_bytes());
+        for ((name, dims_v, ty, _), &off) in entries.iter().zip(&offsets) {
+            raw_gguf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            raw_gguf.extend_from_slice(name.as_bytes());
+            raw_gguf.extend_from_slice(&(dims_v.len() as u32).to_le_bytes());
+            for &dim in dims_v {
+                raw_gguf.extend_from_slice(&dim.to_le_bytes());
+            }
+            raw_gguf.extend_from_slice(&ty.to_le_bytes());
+            raw_gguf.extend_from_slice(&off.to_le_bytes());
+        }
+        while raw_gguf.len() % 32 != 0 {
+            raw_gguf.push(0);
+        }
+        let data_start = raw_gguf.len();
+        for ((_, _, _, payload), &off) in entries.iter().zip(&offsets) {
+            let at = data_start + off as usize;
+            if raw_gguf.len() < at + payload.len() {
+                raw_gguf.resize(at + payload.len(), 0);
+            }
+            raw_gguf[at..at + payload.len()].copy_from_slice(payload);
+        }
+        std::fs::write(&tmp, raw_gguf).expect("write gguf");
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let stream = ctx.stream().expect("stream");
+        let router_names: Vec<String> = (0..layers)
+            .map(|l| format!("blk.{l}.ffn_gate_inp.weight"))
+            .collect();
+        let weights = BorrowedLoader::load_native_dense(&ctx, &gguf, &router_names, &[], &[])
+            .expect("routers");
+        let names_for = |l: usize| Names {
+            router: format!("blk.{l}.ffn_gate_inp.weight"),
+            rule: moe::Router::SoftmaxOnly,
+            stacks: [
+                format!("blk.{l}.ffn_gate_exps.weight"),
+                format!("blk.{l}.ffn_up_exps.weight"),
+                format!("blk.{l}.ffn_down_exps.weight"),
+            ],
+            shared: [String::new(), String::new(), String::new()],
+        };
+        let model_layers: Vec<Layer> = (0..layers)
+            .map(|l| Layer {
+                norms: [None, None],
+                site: crate::family::step::recipe::Site::Plain,
+                mixer: crate::family::step::recipe::Mixer::Attend {
+                    scoring: crate::family::step::attend::Scoring::Rotary {
+                        stem: format!("blk.{l}"),
+                        norms: true,
+                        gate: None,
+                        sinks: None,
+                    },
+                    slot: l,
+                },
+                forward: Forward::Routed(names_for(l)),
+            })
+            .collect();
+        let dims = moe::Dims {
+            hidden,
+            inner: inter,
+            experts: n_experts,
+            used: top_k,
+            gated_shared: false,
+        };
+        let max_rows = 8usize;
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            use_mailbox: false,
+            staging_reserve_bytes: 8 << 20,
+            ..MoeEvictConfig::default()
+        };
+        let full = CompactedExpertStore::from_gguf_with_options(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(&tmp),
+            &model_layers,
+            dims,
+            ffn::Join::Swiglu,
+            max_rows,
+            10_880,
+            cfg,
+            CompactedStoreOptions::default(),
+        )
+        .expect("full store");
+        let direct = CompactedExpertStore::from_gguf_with_options(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(&tmp),
+            &model_layers,
+            dims,
+            ffn::Join::Swiglu,
+            max_rows,
+            10_880,
+            cfg,
+            CompactedStoreOptions {
+                raw_stage_pool: true,
+                initial_slots: Some(vec![6, n_experts]),
+                ..CompactedStoreOptions::default()
+            },
+        )
+        .expect("direct compacted store");
+        assert!(direct.any_compacted());
+        assert_eq!(direct.compacted_layers, 1);
+        assert!(direct.raw_pool.borrow().is_some());
+        assert_eq!(direct.report().evicted_experts, 10);
+        assert_eq!(direct.report().evictions_committed_total, 0);
+        assert_eq!(direct.layers[0].resident_slots(), 6);
+        assert_eq!(direct.layers[1].resident_slots(), n_experts);
+
+        let alloc = OnDevice(&ctx);
+        let sc = moe::Scratch::new(&alloc, dims, max_rows).expect("moe scratch");
+        let product_q8 = alloc
+            .zeroed(product_q8_bytes(hidden.max(inter), max_rows * top_k).expect("pq8"))
+            .expect("product_q8");
+        let fixup = alloc
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes").max(256))
+            .expect("fixup");
+        let io = StepIo {
+            family: "test_direct_compacted",
+            ctx: ctx.as_ref(),
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+        let run_layer = |store: &CompactedExpertStore, l: usize, n: usize| -> Vec<f32> {
+            let mut x_host = vec![0.0f32; n * hidden];
+            for r in 0..n {
+                for j in 0..hidden {
+                    x_host[r * hidden + j] = 0.1 + 0.003 * ((r * 11 + j * 5) % 19) as f32;
+                }
+            }
+            let x_f32 = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
+            let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
+            CudaDev::quantize_q8_1_rows(
+                &io,
+                x_f32.range(0, n * hidden * 4).unwrap(),
+                &x_q8,
+                hidden,
+                n,
+            )
+            .expect("quantize x");
+            let out_buf = alloc.floats(n * hidden).expect("out");
+            store
+                .forward_routed(
+                    &io,
+                    l,
+                    &names_for(l),
+                    (dims, ffn::Join::Swiglu),
+                    &sc,
+                    None,
+                    Rows::both(&x_q8, &x_f32),
+                    n,
+                    &out_buf,
+                    false,
+                )
+                .expect("forward_routed");
+            stream.synchronize().expect("sync");
+            let mut raw = vec![0u8; n * hidden * 4];
+            out_buf.read_at(&stream, 0, &mut raw).expect("read out");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+        for l in 0..layers {
+            for n in [1usize, 4usize] {
+                let want = run_layer(&full, l, n);
+                let got = run_layer(&direct, l, n);
+                let max_abs = want
+                    .iter()
+                    .zip(&got)
+                    .map(|(&w, &g)| (w - g).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_abs <= 1e-4,
+                    "layer {l} n={n} direct compacted vs Full diverged: max_abs={max_abs}"
+                );
+            }
+        }
+        crate::kernels::cuda::record_device_test_passed(test_name);
     }
 }
