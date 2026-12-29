@@ -6172,6 +6172,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::prefix_block_spacing(&self.step)
     }
 
+    fn evict_one_prefix_entry(&mut self, protect: Option<u64>) -> Option<u64> {
+        ExecutorOps::evict_one_prefix_entry(&mut self.step, protect)
+    }
+
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         ExecutorOps::dormant_report(&self.step)
     }
