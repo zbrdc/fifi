@@ -241,6 +241,22 @@ impl ResourceLedger {
             .map_err(|e| refuse(&format!("resident state: {e}")))
     }
 
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn attach_worker_set_load_owner_for_test(self: &Arc<Self>) {
+        let state_owner = self.register_owner(ResourceOwnerKind::PagedKv, "test state");
+        let staging_owner = self.register_owner(ResourceOwnerKind::Staging, "test staging");
+        let load_owner = self.register_owner(ResourceOwnerKind::Engine, "test CUDA load");
+        self.lock_book().worker_set = Some(ClaimedMember {
+            free_floor: 0,
+            payload: Arc::from("[]"),
+            state_owner,
+            staging_owner,
+            position: (0, 1),
+            load_owner,
+            host_lead: None,
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn try_reserve_worker_set(
         stages: &[StageDemand],

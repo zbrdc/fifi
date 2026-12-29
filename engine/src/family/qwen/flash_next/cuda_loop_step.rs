@@ -126,9 +126,26 @@ mod launch {
         TokenizerBundle::load_for(tokenizer_dir, &pin, protocol)
     }
 
+    fn rewrite_planned_layers(
+        model: &GgufModel,
+        head_names: &[String; 3],
+    ) -> Result<Vec<Layer>, EngError> {
+        let d = &model.config().dims;
+        let mut plan = qwen4_step_plan(model)?;
+        plan_gated_raw_overrides(
+            FAMILY_LABEL,
+            model.weights.header(),
+            &mut plan.layers,
+            head_names,
+            (u64::from(d.rank), u64::from(d.branches)),
+            plan.input_rows.as_ref(),
+        )?;
+        Ok(plan.layers)
+    }
+
     fn build_step_spec(
         model: &GgufModel,
-        layers: &[Layer],
+        layers: Vec<Layer>,
         head_names: &[String; 3],
         head_dtype: crate::family::step::rows::HyperDtype,
         layer_dtypes: &[[crate::family::step::rows::HyperDtype; 2]],
@@ -205,7 +222,7 @@ mod launch {
                 cfg.max_positions as usize,
             ),
         )
-        .with_layers_of(layers)?
+        .with_layers_of(&layers)?
         .with_indexer(idx_spec);
         let inv_freq: Vec<f32> = (0..(rot_dims / 2))
             .map(|i| f64::from(d.theta).powf(-(2.0 * i as f64) / d.rotary_dim as f64) as f32)
@@ -232,7 +249,7 @@ mod launch {
                 eps: d.eps,
             },
             routing: Routing::PLAIN,
-            layers: layers.to_vec(),
+            layers,
             experts: Some((d.experts as usize, d.top_k as usize)),
             gated_shared: true,
             dense_ff: d.moe_inter as usize,
@@ -362,7 +379,7 @@ mod launch {
         }
         let gguf_path = model.first_path().to_path_buf();
         let bundle = load_tokenizer(&gguf_path, tokenizer_dir, &model)?;
-        let eos = bundle.eos_ids().to_vec();
+        let eos = bundle.eos_token_ids().to_vec();
         let vocab = d.vocab as usize;
         let hidden = d.hidden as usize;
         let text_identity = *bundle.identity();
@@ -404,7 +421,7 @@ mod launch {
                 let fuses = gate_fuses(&plan.layers, d.head_dim as usize);
                 let init_spec = build_step_spec(
                     &model,
-                    &plan.layers,
+                    rewrite_planned_layers(&model, &head_names)?,
                     &head_names,
                     raw_plan.head_dtype,
                     &raw_plan.layer_dtypes,
@@ -480,7 +497,7 @@ mod launch {
                     |q8| {
                         build_step_spec(
                             &model,
-                            &plan.layers,
+                            rewrite_planned_layers(&model, &head_names)?,
                             &head_names,
                             raw_plan.head_dtype,
                             &raw_plan.layer_dtypes,

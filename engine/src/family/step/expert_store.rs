@@ -2615,7 +2615,7 @@ pub(crate) fn load_planned_native_dense_or_compacted_store(
             raw_stage_pool: true,
             compacted_overlap: false,
             pinned_host_cache: false,
-            vmm: VmmSwitchConfig::explicit_disabled(),
+            vmm: VmmSwitchConfig::disabled(),
             vmm_ledger: None,
             initial_slots: Some(slots),
         },
