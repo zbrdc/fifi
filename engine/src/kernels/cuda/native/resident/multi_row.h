@@ -112,6 +112,7 @@ typedef struct inference_cuda_attn_prep_multi_args {
     int head_dim;         /* 128 or 256 */
     int n_rot;            /* 0 (NoPE) or a power of two, 2..head_dim */
     int cells;            /* plane cells per head of every row, 1..2^30 - 1 */
+    int ring;             /* 0: linear 0 <= pos < rows[r].cells; R > 0: sliding ring 0 <= pos < kMaxCells, R <= cells */
     float eps;
     float rope_base;
 } inference_cuda_attn_prep_multi_args;
@@ -230,6 +231,8 @@ int inference_cuda_attn_decode_gemma_multi_launch_q8(
 
 #ifdef __cplusplus
 static_assert(sizeof(inference_cuda_kv_row) == 64, "inference_cuda_kv_row is 64 bytes");
+static_assert(sizeof(inference_cuda_attn_prep_multi_args) == 104,
+              "inference_cuda_attn_prep_multi_args is 104 bytes");
 }
 #endif
 

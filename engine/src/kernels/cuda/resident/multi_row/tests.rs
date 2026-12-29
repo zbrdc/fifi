@@ -482,6 +482,7 @@ fn chain_case(rig: &Rig, positions: &[i32], seed: u64) {
                 k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
                 v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
                 q: q_m.range(0, n * q_row).unwrap(),
+                ring: 0,
                 rows: &table,
                 inv_freq: None,
             },
@@ -1570,6 +1571,7 @@ fn rows_of_different_cells_on_the_qwen_entries_are_the_bytes_of_single_row_launc
                 k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
                 v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
                 q: q_m.range(0, n * q_row).unwrap(),
+                ring: 0,
                 rows: &table,
                 inv_freq: None,
             },
@@ -2857,6 +2859,7 @@ fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
                     k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
                     v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
                     q: q_m.range(0, n * q_row).unwrap(),
+                    ring: 0,
                     rows: &table,
                     inv_freq: Some(inv_buf.range(0, 31 * 4).unwrap()),
                 },
@@ -2879,6 +2882,7 @@ fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
                 k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
                 v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
                 q: q_m.range(0, n * q_row).unwrap(),
+                ring: 0,
                 rows: &table,
                 inv_freq: Some(inv_range),
             },
@@ -2899,6 +2903,7 @@ fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
                 k_rows: k_base.range(0, n * kv_row_bytes).unwrap(),
                 v_rows: v_base.range(0, n * kv_row_bytes).unwrap(),
                 q: q_base.range(0, n * q_row).unwrap(),
+                ring: 0,
                 rows: &table,
                 inv_freq: None,
             },
@@ -3017,6 +3022,7 @@ fn attn_prep_without_norms_matches_single_row_and_the_host_rotation() {
                 k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
                 v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
                 q: q_m.range(0, n * q_row).unwrap(),
+                ring: 0,
                 rows: &table,
                 inv_freq: None,
             },
@@ -3091,4 +3097,189 @@ fn attn_prep_without_norms_matches_single_row_and_the_host_rotation() {
             "q[{d}] is {got}, the rotation of the projection is {want}"
         );
     }
+}
+
+#[test]
+fn attn_prep_multi_ring_mode_allows_wrap_and_refuses_max_cells() {
+    if !testkit::device_present("attn_prep_multi_ring_mode_allows_wrap_and_refuses_max_cells") {
+        return;
+    }
+    const RING: usize = 64;
+    const RING_CELLS: usize = 128;
+    const MAX_CELLS: i32 = (1 << 30) - 1;
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x6d52_0e01);
+    let positions = [150_i32, MAX_CELLS];
+    let n = positions.len();
+    let proj = normal(&mut rng, n * ATTN_LD, 1.0);
+    let q_norm: Vec<f32> = normal(&mut rng, D, 0.2).iter().map(|v| v + 1.0).collect();
+    let k_norm: Vec<f32> = normal(&mut rng, D, 0.2).iter().map(|v| v + 1.0).collect();
+    let (proj_b, qn_b, kn_b) = (rig.up(&proj), rig.up(&q_norm), rig.up(&k_norm));
+    let make_bufs = || -> Vec<_> {
+        positions
+            .iter()
+            .map(|&p| {
+                let mut step_bytes = [0u8; STEP_BYTES];
+                step_bytes[4..8].copy_from_slice(&p.to_le_bytes());
+                (
+                    rig.ctx.allocate(64).unwrap(),
+                    rig.ctx.allocate(64).unwrap(),
+                    rig.ctx.allocate(64).unwrap(),
+                    rig.ctx.allocate(64).unwrap(),
+                    rig.up_bytes(&step_bytes),
+                )
+            })
+            .collect()
+    };
+    let many_bufs = make_bufs();
+    let kv_rows: Vec<KvRow<'_>> = many_bufs
+        .iter()
+        .map(|(kc, ks, vc, vs, st)| KvRow {
+            k_codes: kc.range(0, 64).unwrap(),
+            k_scales: ks.range(0, 64).unwrap(),
+            v_codes: vc.range(0, 64).unwrap(),
+            v_scales: vs.range(0, 64).unwrap(),
+            step: st.range(0, STEP_BYTES).unwrap(),
+            cells: RING_CELLS,
+        })
+        .collect();
+    let table = rig.ctx.kv_rows(&kv_rows).expect("kv table");
+    let q_row = N_HEAD * D * 4;
+    let kv_row_bytes = N_KV * D * 4;
+    let (q_m, k_m, v_m) = (
+        rig.filled(SENTINEL, n * q_row),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+    );
+    let err = rig
+        .ctx
+        .attn_prep_multi(
+            &rig.stream,
+            PrepMultiCall {
+                n_head: N_HEAD,
+                n_kv_head: N_KV,
+                head_dim: D,
+                n_rot: 64,
+                ld: ATTN_LD,
+                rope: ROPE,
+                proj: proj_b.range(0, n * ATTN_LD * 4).unwrap(),
+                norms: Some((qn_b.range(0, D * 4).unwrap(), kn_b.range(0, D * 4).unwrap())),
+                k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
+                v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
+                q: q_m.range(0, n * q_row).unwrap(),
+                ring: RING_CELLS + 1,
+                rows: &table,
+                inv_freq: None,
+            },
+        )
+        .expect_err("ring > cells must refuse on the host");
+    assert!(
+        matches!(err, crate::EngError::BadRequest(_)),
+        "expected BadRequest, got {err:?}"
+    );
+    rig.ctx
+        .ensure_usable()
+        .expect("host refusal must not latch TERMINAL");
+    let st1_pre = rig.read(&many_bufs[1].4, STEP_BYTES);
+    assert_eq!(
+        u32::from_le_bytes(st1_pre[16..20].try_into().unwrap()),
+        0,
+        "host refusal must not mutate row status"
+    );
+    assert!(
+        rig.read(&q_m, n * q_row).iter().all(|&b| b == SENTINEL),
+        "host refusal must not write q"
+    );
+
+    rig.ctx
+        .attn_prep_multi(
+            &rig.stream,
+            PrepMultiCall {
+                n_head: N_HEAD,
+                n_kv_head: N_KV,
+                head_dim: D,
+                n_rot: 64,
+                ld: ATTN_LD,
+                rope: ROPE,
+                proj: proj_b.range(0, n * ATTN_LD * 4).unwrap(),
+                norms: Some((qn_b.range(0, D * 4).unwrap(), kn_b.range(0, D * 4).unwrap())),
+                k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
+                v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
+                q: q_m.range(0, n * q_row).unwrap(),
+                ring: RING,
+                rows: &table,
+                inv_freq: None,
+            },
+        )
+        .expect("prep many with ring");
+
+    let single_bufs = make_bufs();
+    let (q_s, k_s, v_s) = (
+        rig.filled(SENTINEL, n * q_row),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+    );
+    for (r, (_, _, _, _, step)) in single_bufs.iter().enumerate() {
+        rig.ctx
+            .attn_prep_rows(
+                &rig.stream,
+                AttnPrepRowsCall {
+                    shape: AttnPrepShape {
+                        m: 1,
+                        n_head: N_HEAD,
+                        n_kv_head: N_KV,
+                        head_dim: D,
+                        n_rot: 64,
+                        has_gate: true,
+                        // `attn_prep_rows` only accepts `SlotMode::Position`; `rows: 256` (> 150)
+                        // computes the bitwise f32 reference for row 0 (`pos = 150`) and still
+                        // refuses row 1 (`pos = MAX_CELLS`).
+                        slot: SlotMode::Position,
+                        rows: 256,
+                        ld: ATTN_LD,
+                    },
+                    rope: ROPE,
+                    admit_pos: 0,
+                    proj: proj_b.range(r * ATTN_LD * 4, ATTN_LD * 4).unwrap(),
+                    norms: Some((qn_b.range(0, D * 4).unwrap(), kn_b.range(0, D * 4).unwrap())),
+                    k_rows: k_s.range(r * kv_row_bytes, kv_row_bytes).unwrap(),
+                    v_rows: v_s.range(r * kv_row_bytes, kv_row_bytes).unwrap(),
+                    q: q_s.range(r * q_row, q_row).unwrap(),
+                    pos: step.range(4, 4).unwrap(),
+                    status: step.range(16, 4).unwrap(),
+                    inv_freq: None,
+                },
+            )
+            .expect("single ring row");
+    }
+    for (name, got, want, len) in [
+        ("q", &q_m, &q_s, n * q_row),
+        ("k", &k_m, &k_s, n * kv_row_bytes),
+        ("v", &v_m, &v_s, n * kv_row_bytes),
+    ] {
+        assert_eq!(
+            rig.read(got, len),
+            rig.read(want, len),
+            "{name} ring parity"
+        );
+    }
+    let st0 = rig.read(&many_bufs[0].4, STEP_BYTES);
+    let st1 = rig.read(&many_bufs[1].4, STEP_BYTES);
+    assert_eq!(
+        u32::from_le_bytes(st0[16..20].try_into().unwrap()),
+        0,
+        "wrapped ring row must keep status 0"
+    );
+    assert_eq!(
+        u32::from_le_bytes(st1[16..20].try_into().unwrap()),
+        4,
+        "kMaxCells ring row must set status mask 4"
+    );
+    let q_bytes = rig.read(&q_m, n * q_row);
+    let (q_words, q_rem) = q_bytes[q_row..].as_chunks::<4>();
+    assert!(q_rem.is_empty());
+    assert!(
+        q_words.iter().all(|w| *w == [0, 0, 192, 127]),
+        "kMaxCells ring row must write quiet NaN q"
+    );
 }

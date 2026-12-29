@@ -159,7 +159,7 @@ gated_delta_multi_ieee_k(DeltaMulti a) {
 
 struct PrepMulti {
     const float *proj;
-    int ld, n_head, n_kv_head, n_rot, cells;
+    int ld, n_head, n_kv_head, n_rot, cells, ring;
     const float *q_norm;
     const float *k_norm;
     float eps, rope_base;
@@ -178,7 +178,8 @@ __global__ void attn_prep_multi_k(PrepMulti a) {
     const int head = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const char *step = (const char *)a.rows[t].step;
     const long long first = *(const int *)(step + INFERENCE_CUDA_STEP_POS_OFFSET);
-    if (first < 0 || first + 1 > kMaxCells) {
+    const long long limit = a.ring > 0 ? (long long)kMaxCells : (long long)a.rows[t].cells;
+    if (first < 0 || first >= limit) {
         if (blockIdx.x == 0 && threadIdx.x == 0)
             atomicOr((int *)(step + INFERENCE_CUDA_STEP_STATUS_OFFSET), kStatusInvalidStepState);
         if (head < a.n_head) a.q[((size_t)t * a.n_head + head) * D + d] = __int_as_float(0x7fc00000);
@@ -317,7 +318,7 @@ extern "C" int inference_cuda_attn_prep_multi_launch(const inference_cuda_attn_p
             a->n_kv_head > kMaxKvHeads ||
             (a->n_rot != 0 &&
              (a->n_rot < 2 || a->n_rot > a->head_dim || (a->n_rot & (a->n_rot - 1)) != 0)) ||
-            a->cells < 1 || a->cells > kMaxCells ||
+            a->cells < 1 || a->cells > kMaxCells || a->ring < 0 || a->ring > a->cells ||
             !isfinite(a->eps) || !(a->eps > 0.0f) || !isfinite(a->rope_base) || !(a->rope_base > 1.0f) ||
             (long long)a->ld <
                 ((long long)a->n_head * 2 + (long long)a->n_kv_head * 2) * a->head_dim ||
@@ -328,8 +329,8 @@ extern "C" int inference_cuda_attn_prep_multi_launch(const inference_cuda_attn_p
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         PrepMulti k = {(const float *)a->proj, a->ld, a->n_head, a->n_kv_head, a->n_rot, a->cells,
-                       (const float *)a->q_norm, (const float *)a->k_norm, a->eps, a->rope_base,
-                       (float *)a->q, (float *)a->k_rows, (float *)a->v_rows, a->rows,
+                       a->ring, (const float *)a->q_norm, (const float *)a->k_norm, a->eps,
+                       a->rope_base, (float *)a->q, (float *)a->k_rows, (float *)a->v_rows, a->rows,
                        (const float *)a->inv_freq};
         /* A null norm pair selects the instance without the per-head RMS norm. The branch is on
          * the host, so each instance is compiled as the kernel it is. */

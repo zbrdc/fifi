@@ -37,7 +37,7 @@ use crate::family::state_words::Word;
 pub(super) use crate::kernels::cuda::prefill::grouped::Q8Cursor;
 use crate::{
     EngError,
-    family::gguf_model::Role,
+    family::{gguf_model::Role, yarn_policy::inv_freq_range},
     kernels::cuda::{
         ArenaTensor, DeviceArena, DeviceBuffer, DeviceRange, NativeWeight, plan_arena,
         prefill::{
@@ -2054,7 +2054,7 @@ pub(super) fn attn_prep(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resul
             q: run.v(ChunkSlot::Q)?,
             mode,
             status: Some(status),
-            inv_freq: crate::family::yarn_policy::inv_freq_range(run.model.inv_freq)?,
+            inv_freq: inv_freq_range(run.model.inv_freq)?,
         },
         kv8.as_ref()
             .map(|p| (kv8_shape(g, run.state.layout().kv.capacity), p.k, p.v)),
@@ -3779,10 +3779,9 @@ pub(super) fn run_window_body(
                             k_rows,
                             v_rows,
                             q: run.v(ChunkSlot::Q)?,
+                            ring: 0,
                             rows: kv_rows,
-                            inv_freq: crate::family::yarn_policy::inv_freq_range(
-                                run.model.inv_freq,
-                            )?,
+                            inv_freq: inv_freq_range(run.model.inv_freq)?,
                         },
                     )?;
                     match tables.kv_mode {

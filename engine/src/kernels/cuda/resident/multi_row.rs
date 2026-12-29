@@ -576,7 +576,8 @@ pub(crate) struct DeltaMultiCall<'b> {
 
 /// The attention preparation of `rows.len()` rows (the f32 rows instance): `q` is f32
 /// `[n][n_head][256]`, `k_rows` and `v_rows` f32 `[n][n_kv_head][256]`, all 16-byte aligned.
-/// `shape.cells` bounds each row's position word.
+/// Linear calls (`ring == 0`) bound each row's position word by `row.cells`. Ring calls
+/// (`ring > 0`) bound it by `kMaxCells`.
 pub(crate) struct PrepMultiCall<'b> {
     pub(crate) n_head: usize,
     pub(crate) n_kv_head: usize,
@@ -591,6 +592,9 @@ pub(crate) struct PrepMultiCall<'b> {
     pub(crate) k_rows: DeviceRange<'b>,
     pub(crate) v_rows: DeviceRange<'b>,
     pub(crate) q: DeviceRange<'b>,
+    /// Sliding-window ring size (`0` for linear `[0, row.cells)` bounds, `1..=min_cells` for
+    /// ring bounds `[0, kMaxCells)`).
+    pub(crate) ring: usize,
     pub(crate) rows: &'b KvRows<'b>,
     pub(crate) inv_freq: Option<DeviceRange<'b>>,
 }
@@ -779,10 +783,15 @@ impl CudaContext {
             call.n_rot == 0 || ((2..=d).contains(&call.n_rot) && call.n_rot.is_power_of_two());
         let row_w = (call.n_head * 2 + call.n_kv_head * 2) * d;
         let cells = call.rows.min_cells();
-        if !(heads_ok && rot_ok && call.ld >= row_w && (1..(1 << 30)).contains(&cells)) {
+        if !(heads_ok
+            && rot_ok
+            && call.ld >= row_w
+            && (1..(1 << 30)).contains(&cells)
+            && call.ring <= cells)
+        {
             return Err(rule(
                 "shape",
-                "heads, n_rot, ld or cells are outside the limits",
+                "heads, n_rot, ld, cells or ring are outside the limits",
             ));
         }
         let f = size_of::<f32>();
@@ -869,6 +878,7 @@ impl CudaContext {
             head_dim: d,
             n_rot: call.n_rot,
             cells,
+            ring: call.ring,
             eps: call.rope.eps,
             rope_base: call.rope.rope_base,
         };

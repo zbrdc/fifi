@@ -335,6 +335,7 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
                     k_rows: self.1.k_rows,
                     v_rows: self.1.v_rows,
                     q: query,
+                    ring,
                     rows: kv_table,
                     inv_freq,
                 },

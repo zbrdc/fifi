@@ -101,6 +101,7 @@ struct PrepArgsRaw {
     head_dim: c_int,
     n_rot: c_int,
     cells: c_int,
+    ring: c_int,
     eps: f32,
     rope_base: f32,
 }
@@ -180,7 +181,10 @@ const _: () = assert!(
         && offset_of!(DeltaArgsRaw, eps) == 88
         && size_of::<PrepArgsRaw>() == 104
         && offset_of!(PrepArgsRaw, n) == 64
-        && offset_of!(PrepArgsRaw, rope_base) == 96
+        && offset_of!(PrepArgsRaw, cells) == 88
+        && offset_of!(PrepArgsRaw, ring) == 92
+        && offset_of!(PrepArgsRaw, eps) == 96
+        && offset_of!(PrepArgsRaw, rope_base) == 100
         && size_of::<AppendArgsRaw>() == 48
         && offset_of!(AppendArgsRaw, n) == 24
         && size_of::<GemmaArgsRaw>() == 80
@@ -418,6 +422,7 @@ pub(in crate::kernels::cuda) struct PrepMultiRaw<'a> {
     pub(in crate::kernels::cuda) head_dim: usize,
     pub(in crate::kernels::cuda) n_rot: usize,
     pub(in crate::kernels::cuda) cells: usize,
+    pub(in crate::kernels::cuda) ring: usize,
     pub(in crate::kernels::cuda) eps: f32,
     pub(in crate::kernels::cuda) rope_base: f32,
 }
@@ -451,7 +456,8 @@ pub(in crate::kernels::cuda) fn attn_prep_multi_launch(
             .inv_freq
             .as_ref()
             .is_none_or(|r| r.fits(inv_freq_need, 4))
-        && call.ld >= row_width;
+        && call.ld >= row_width
+        && call.ring <= call.cells;
     let writes = [
         Span::of(&call.q, q_need),
         Span::of(&call.k_rows, kv_need),
@@ -494,6 +500,7 @@ pub(in crate::kernels::cuda) fn attn_prep_multi_launch(
         head_dim: int(d)?,
         n_rot: int(call.n_rot)?,
         cells: int(call.cells)?,
+        ring: int(call.ring)?,
         eps: call.eps,
         rope_base: call.rope_base,
     };
