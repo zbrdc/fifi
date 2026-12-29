@@ -2508,12 +2508,28 @@ static inline void emit_moe_work_tiles(device uint *tiles, uint max_tiles, uint 
   }
 }
 
+// Computes each active lane's ascending rank and total multiplicity for equal expert ids across
+// a 32-lane simdgroup. Keep `simd_shuffle` outside any lane-divergent branch.
+static inline void moe_warp_match_rank(uint my_e, uint lane, thread uint &eq_before,
+                                       thread uint &eq_total) {
+  eq_before = 0u;
+  eq_total = 0u;
+  for (uint l = 0u; l < 32u; ++l) {
+    const uint oe = simd_shuffle(my_e, ushort(l));
+    if (my_e != 0xFFFFFFFFu && oe == my_e) {
+      eq_total += 1u;
+      if (l < lane) eq_before += 1u;
+    }
+  }
+}
+
 // Groups `n_tokens * top_k` routed-expert assignments by expert id on the device into CSR ranges
 // `expert_bounds[0..n_expert+1]`, source token indices `ids_src[slot]`, destination slot indices
 // `ids_dst[slot]`, and LPT-ordered flat `BM = 32` work tiles at `expert_bounds[n_expert+1..]`
 // (`total_tiles`, followed by `(expert << 6 | count, base)` pairs ordered 17..32, 5..16, 1..4).
-// Parallelized across 256 threads in threadgroup memory for `n_expert <= 512`, with a serial
-// fallback for larger expert counts.
+// For `n_expert <= 512`, eight simdgroups scan contiguous slot slices using 16,548 B of
+// threadgroup memory (zero histogram/scatter atomics) and emit `ids_src`/`ids_dst` in exact
+// ascending slot order. Larger expert counts use a deterministic serial fallback.
 kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
                                device uint *expert_bounds [[buffer(1)]],
                                device uint *ids_src [[buffer(2)]],
@@ -2524,26 +2540,47 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
   const uint n_slots = p.n_tokens * p.top_k;
   device uint *tiles = expert_bounds + p.n_expert + 2u;
   if (p.n_expert <= 512u) {
-    threadgroup atomic_uint tg_counts[512];
+    threadgroup uint tg_sg_hist[8u * 512u];
     threadgroup uint tg_sg_sums[16];
     threadgroup uint tg_b_sums[24];
     threadgroup atomic_uint tg_bad;
 
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5u;
+    const uint hist_len = 8u * p.n_expert;
+
     if (tid == 0u) {
       atomic_store_explicit(&tg_bad, 0u, memory_order_relaxed);
     }
-    for (uint e = tid; e < p.n_expert; e += 256u) {
-      atomic_store_explicit(&tg_counts[e], 0u, memory_order_relaxed);
+    for (uint i = tid; i < hist_len; i += 256u) {
+      tg_sg_hist[i] = 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint s = tid; s < n_slots; s += 256u) {
-      const int id = ids[s];
-      if (id < 0 || uint(id) >= p.n_expert) {
-        atomic_store_explicit(&tg_bad, 1u, memory_order_relaxed);
-      } else {
-        atomic_fetch_add_explicit(&tg_counts[uint(id)], 1u, memory_order_relaxed);
+    // Partition [0, n_slots) into 8 contiguous ascending slices, one per simdgroup.
+    const uint slice = (n_slots + 7u) >> 3u;
+    const uint sg_start = min(sg * slice, n_slots);
+    const uint sg_end = min(sg_start + slice, n_slots);
+    threadgroup uint *my_hist = tg_sg_hist + sg * p.n_expert;
+
+    // Pass 1: zero-atomic per-simdgroup histogram and bounds validation.
+    for (uint base = sg_start; base < sg_end; base += 32u) {
+      const uint s = base + lane;
+      uint my_e = 0xFFFFFFFFu;
+      if (s < sg_end) {
+        const int id = ids[s];
+        if (id < 0 || uint(id) >= p.n_expert) {
+          atomic_store_explicit(&tg_bad, 1u, memory_order_relaxed);
+        } else {
+          my_e = uint(id);
+        }
       }
+      uint eq_before, eq_total;
+      moe_warp_match_rank(my_e, lane, eq_before, eq_total);
+      if (my_e != 0xFFFFFFFFu && eq_before == 0u) {
+        my_hist[my_e] += eq_total;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2559,10 +2596,12 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
     }
 
     // Parallel exclusive prefix sum over experts 0..min(256, n_expert).
-    const uint lane = tid & 31u;
-    const uint sg = tid >> 5u;
-    const uint c0 =
-        (tid < p.n_expert) ? atomic_load_explicit(&tg_counts[tid], memory_order_relaxed) : 0u;
+    uint c0 = 0u;
+    if (tid < p.n_expert) {
+      for (uint g = 0u; g < 8u; ++g) {
+        c0 += tg_sg_hist[g * p.n_expert + tid];
+      }
+    }
     const uint pre0 = simd_prefix_exclusive_sum(c0);
     if (lane == 31u) {
       tg_sg_sums[sg] = pre0 + c0;
@@ -2582,7 +2621,13 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
     if (tid < p.n_expert) {
       off0 = pre0 + tg_sg_sums[sg];
       expert_bounds[tid] = off0;
-      atomic_store_explicit(&tg_counts[tid], off0, memory_order_relaxed);
+      uint run = off0;
+      for (uint g = 0u; g < 8u; ++g) {
+        const uint idx = g * p.n_expert + tid;
+        const uint v = tg_sg_hist[idx];
+        tg_sg_hist[idx] = run;
+        run += v;
+      }
     }
 
     // Second pass for experts 256..n_expert when n_expert > 256.
@@ -2590,7 +2635,11 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
     uint off1 = 0u;
     if (p.n_expert > 256u) {
       const uint e1 = 256u + tid;
-      c1 = (e1 < p.n_expert) ? atomic_load_explicit(&tg_counts[e1], memory_order_relaxed) : 0u;
+      if (e1 < p.n_expert) {
+        for (uint g = 0u; g < 8u; ++g) {
+          c1 += tg_sg_hist[g * p.n_expert + e1];
+        }
+      }
       const uint pre1 = simd_prefix_exclusive_sum(c1);
       if (lane == 31u) {
         tg_sg_sums[sg] = pre1 + c1;
@@ -2608,7 +2657,13 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
       if (e1 < p.n_expert) {
         off1 = pre1 + tg_sg_sums[sg];
         expert_bounds[e1] = off1;
-        atomic_store_explicit(&tg_counts[e1], off1, memory_order_relaxed);
+        uint run = off1;
+        for (uint g = 0u; g < 8u; ++g) {
+          const uint idx = g * p.n_expert + e1;
+          const uint v = tg_sg_hist[idx];
+          tg_sg_hist[idx] = run;
+          run += v;
+        }
       }
     }
 
@@ -2652,11 +2707,26 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
       emit_moe_work_tiles(tiles, p.max_tiles, 256u + tid, off1, c1, w0, w1, w2);
     }
 
-    for (uint s = tid; s < n_slots; s += 256u) {
-      const uint e = uint(ids[s]);
-      const uint pos = atomic_fetch_add_explicit(&tg_counts[e], 1u, memory_order_relaxed);
-      ids_src[pos] = s / p.top_k;
-      ids_dst[pos] = s;
+    // Pass 2: 256-thread parallel deterministic ascending-slot scatter.
+    for (uint base = sg_start; base < sg_end; base += 32u) {
+      const uint s = base + lane;
+      const uint my_e = (s < sg_end) ? uint(ids[s]) : 0xFFFFFFFFu;
+      uint eq_before, eq_total;
+      moe_warp_match_rank(my_e, lane, eq_before, eq_total);
+      uint base_pos = 0u;
+      if (my_e != 0xFFFFFFFFu) {
+        base_pos = my_hist[my_e];
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (my_e != 0xFFFFFFFFu) {
+        if (eq_before == 0u) {
+          my_hist[my_e] = base_pos + eq_total;
+        }
+        const uint pos = base_pos + eq_before;
+        ids_src[pos] = s / p.top_k;
+        ids_dst[pos] = s;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     return;
   }

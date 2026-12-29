@@ -2083,3 +2083,256 @@ fn gguf_matvec_mxfp4_e2m1_lut_subnormal_scales_and_refusals() {
     });
     assert!(matches!(overlap, Err(EngError::BadRequest(_))));
 }
+
+#[test]
+fn gguf_moe_group_ids_scatter_is_deterministic_slot_ascending() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let nt = 128usize;
+    let tk = 6usize;
+    let ns = nt * tk;
+
+    for &n_exp in &[128usize, 256, 300, 512, 520] {
+        let mut raw_ids: Vec<i32> = (0..ns)
+            .map(|s| ((s * 73 + 19) % (n_exp - 1)) as i32)
+            .collect();
+        // Force a hot expert with exactly 35 slots (BM=32 2x2 MMA tile plus 3-slot scalar tail).
+        let hot = (n_exp - 1) as i32;
+        for s in (0..ns).step_by(22) {
+            raw_ids[s] = hot;
+        }
+        let hot_count = raw_ids.iter().filter(|&&id| id == hot).count();
+        assert_eq!(
+            hot_count, 35,
+            "expected hot expert ==35 slots, got {hot_count} for n_exp={n_exp}"
+        );
+
+        let mut ref_bounds = vec![0u32; n_exp + 1];
+        for &id in &raw_ids {
+            ref_bounds[id as usize + 1] += 1;
+        }
+        for e in 1..=n_exp {
+            ref_bounds[e] += ref_bounds[e - 1];
+        }
+        let mut cursor = ref_bounds[..n_exp].to_vec();
+        let mut ref_src = vec![0u32; ns];
+        let mut ref_dst = vec![0u32; ns];
+        for (s, &id) in raw_ids.iter().enumerate() {
+            let e = id as usize;
+            let pos = cursor[e] as usize;
+            cursor[e] += 1;
+            ref_src[pos] = (s / tk) as u32;
+            ref_dst[pos] = s as u32;
+        }
+
+        let ib = upload_i32s(&ctx, &raw_ids);
+        let b_u32 = moe_bounds_u32_len(n_exp, ns).unwrap();
+        let b_bytes = b_u32 * 4;
+        let bb = ctx.allocate(b_bytes).unwrap();
+        let sb = ctx.allocate(ns * 4).unwrap();
+        let db = ctx.allocate(ns * 4).unwrap();
+
+        for iter in 0..16 {
+            let mut f = ctx.frame();
+            f.gguf_moe_group_ids(GgufMoeGroupCall {
+                ids: ib.range(0, ns * 4).unwrap(),
+                expert_bounds: bb.range(0, b_bytes).unwrap(),
+                ids_src: sb.range(0, ns * 4).unwrap(),
+                ids_dst: db.range(0, ns * 4).unwrap(),
+                n_tokens: nt,
+                top_k: tk,
+                n_expert: n_exp,
+            })
+            .expect("group ids");
+            f.drain().expect("drain group ids");
+
+            let bounds: Vec<u32> = bb
+                .read(0, (n_exp + 1) * 4)
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            let srcs: Vec<u32> = sb
+                .read(0, ns * 4)
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            let dsts: Vec<u32> = db
+                .read(0, ns * 4)
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+
+            assert_eq!(
+                bounds, ref_bounds,
+                "bounds mismatch n_exp={n_exp} iter={iter}"
+            );
+            assert_eq!(srcs, ref_src, "ids_src mismatch n_exp={n_exp} iter={iter}");
+            assert_eq!(dsts, ref_dst, "ids_dst mismatch n_exp={n_exp} iter={iter}");
+            for e in 0..n_exp {
+                let s0 = bounds[e] as usize;
+                let s1 = bounds[e + 1] as usize;
+                for w in dsts[s0..s1].windows(2) {
+                    assert!(
+                        w[0] < w[1],
+                        "non-ascending slot order for n_exp={n_exp} e={e} iter={iter}: {w:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify repeated grouped MMA dispatches with an exact 35-slot hot expert (32 + 3 tail).
+    let n_exp = 128usize;
+    let rows = 37usize;
+    let k = 256usize;
+    let mut raw_ids: Vec<i32> = (0..ns)
+        .map(|s| ((s * 73 + 19) % (n_exp - 1)) as i32)
+        .collect();
+    for s in (0..ns).step_by(22) {
+        raw_ids[s] = (n_exp - 1) as i32;
+    }
+    let ib = upload_i32s(&ctx, &raw_ids);
+    let b_bytes = moe_bounds_u32_len(n_exp, ns).unwrap() * 4;
+    let bb = ctx.allocate(b_bytes).unwrap();
+    let sb = ctx.allocate(ns * 4).unwrap();
+    let db = ctx.allocate(ns * 4).unwrap();
+    let x: Vec<f32> = (0..nt * k)
+        .map(|i| (((i * 19 + 5) % 37) as f32 - 18.0) * 0.04)
+        .collect();
+    let x_buf = upload_f32s(&ctx, &x);
+
+    for (q_idx, &quant) in [MetalQuantType::Q4K, MetalQuantType::Q80]
+        .iter()
+        .enumerate()
+    {
+        let w_bytes = make_blocks(quant, n_exp * rows, k, 41001 + q_idx as u64 * 97);
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+        let mut baseline: Option<Vec<f32>> = None;
+        for iter in 0..8 {
+            let y_buf = upload_f32s(&ctx, &vec![-55.0f32; ns * rows]);
+            let mut f = ctx.frame();
+            f.gguf_moe_group_ids(GgufMoeGroupCall {
+                ids: ib.range(0, ns * 4).unwrap(),
+                expert_bounds: bb.range(0, b_bytes).unwrap(),
+                ids_src: sb.range(0, ns * 4).unwrap(),
+                ids_dst: db.range(0, ns * 4).unwrap(),
+                n_tokens: nt,
+                top_k: tk,
+                n_expert: n_exp,
+            })
+            .expect("group ids");
+            f.gguf_matvec_expert_grouped_with_mma(
+                GgufGroupedExpertCall {
+                    quant,
+                    w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
+                    expert_bounds: bb.range(0, b_bytes).unwrap(),
+                    ids_src: sb.range(0, ns * 4).unwrap(),
+                    ids_dst: db.range(0, ns * 4).unwrap(),
+                    x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                    x_per_slot: false,
+                    y: y_buf.range(0, y_buf.bytes()).unwrap(),
+                    y_slot_stride: rows,
+                    y_col_off: 0,
+                    k,
+                    rows,
+                    n_expert: n_exp,
+                    n_tokens: nt,
+                    top_k: tk,
+                },
+                true,
+            )
+            .expect("grouped expert mma");
+            f.drain().expect("drain grouped expert mma");
+            let got = read_f32s(&y_buf, ns * rows);
+            if let Some(ref want) = baseline {
+                for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "grouped MMA drift {quant:?} iter={iter} idx={i}: {g} vs {w}"
+                    );
+                }
+            } else {
+                baseline = Some(got);
+            }
+        }
+    }
+
+    // Verify slice-boundary edge cases for the 8-simdgroup parallel deterministic scatter.
+    for &(edge_nt, edge_tk) in &[(1usize, 1usize), (3, 3), (512, 8)] {
+        let edge_ns = edge_nt * edge_tk;
+        let edge_exp = 128usize;
+        let raw_ids: Vec<i32> = (0..edge_ns)
+            .map(|s| ((s * 37 + 11) % edge_exp) as i32)
+            .collect();
+        let mut ref_bounds = vec![0u32; edge_exp + 1];
+        for &id in &raw_ids {
+            ref_bounds[id as usize + 1] += 1;
+        }
+        for e in 1..=edge_exp {
+            ref_bounds[e] += ref_bounds[e - 1];
+        }
+        let mut cursor = ref_bounds[..edge_exp].to_vec();
+        let mut ref_src = vec![0u32; edge_ns];
+        let mut ref_dst = vec![0u32; edge_ns];
+        for (s, &id) in raw_ids.iter().enumerate() {
+            let e = id as usize;
+            let pos = cursor[e] as usize;
+            cursor[e] += 1;
+            ref_src[pos] = (s / edge_tk) as u32;
+            ref_dst[pos] = s as u32;
+        }
+        let ib = upload_i32s(&ctx, &raw_ids);
+        let b_bytes = moe_bounds_u32_len(edge_exp, edge_ns).unwrap() * 4;
+        let bb = ctx.allocate(b_bytes).unwrap();
+        let sb = ctx.allocate(edge_ns * 4).unwrap();
+        let db = ctx.allocate(edge_ns * 4).unwrap();
+        let mut f = ctx.frame();
+        f.gguf_moe_group_ids(GgufMoeGroupCall {
+            ids: ib.range(0, edge_ns * 4).unwrap(),
+            expert_bounds: bb.range(0, b_bytes).unwrap(),
+            ids_src: sb.range(0, edge_ns * 4).unwrap(),
+            ids_dst: db.range(0, edge_ns * 4).unwrap(),
+            n_tokens: edge_nt,
+            top_k: edge_tk,
+            n_expert: edge_exp,
+        })
+        .expect("edge group ids");
+        f.drain().expect("drain edge group ids");
+        let bounds: Vec<u32> = bb
+            .read(0, (edge_exp + 1) * 4)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let srcs: Vec<u32> = sb
+            .read(0, edge_ns * 4)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let dsts: Vec<u32> = db
+            .read(0, edge_ns * 4)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(bounds, ref_bounds, "edge bounds ({edge_nt}, {edge_tk})");
+        assert_eq!(srcs, ref_src, "edge ids_src ({edge_nt}, {edge_tk})");
+        assert_eq!(dsts, ref_dst, "edge ids_dst ({edge_nt}, {edge_tk})");
+    }
+}
