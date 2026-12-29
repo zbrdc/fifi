@@ -1391,6 +1391,117 @@ fn same_load_other_scope(a: &Identity, b: &Identity) -> bool {
     ) && a_pos != b_pos
 }
 
+struct OpenMatch<'a> {
+    namespace: &'a [u8; 32],
+    identity: &'a Identity,
+    legacy_namespace: Option<&'a [u8; 32]>,
+    legacy_identity: Option<&'a Identity>,
+}
+
+struct OpenEntryScan {
+    records: Vec<Record>,
+    incompatible: bool,
+    unreclaimed_files: std::collections::HashMap<(UnreclaimedKind, [u8; 32]), u64>,
+    retained_foreign: Vec<(PathBuf, u64)>,
+}
+
+fn record_open_manifest_class(
+    report: &mut OpenReport,
+    manifest_namespace: &[u8; 32],
+    manifest_identity: &Identity,
+    expected: &OpenMatch<'_>,
+) {
+    if manifest_namespace == expected.namespace {
+        report.entries += 1;
+    } else if expected.legacy_namespace == Some(manifest_namespace) {
+        report.legacy += 1;
+    } else if same_load_other_scope(manifest_identity, expected.identity)
+        || expected
+            .legacy_identity
+            .is_some_and(|leg| same_load_other_scope(manifest_identity, leg))
+    {
+        report.scoped += 1;
+    } else {
+        report.foreign += 1;
+    }
+}
+
+fn scan_open_entries(
+    root: &DiskRoot,
+    ordered: Vec<(H64, std::time::SystemTime, u64)>,
+    object_sizes: &std::collections::HashMap<[u8; 32], u64>,
+    expected: &OpenMatch<'_>,
+    report: &mut OpenReport,
+) -> OpenEntryScan {
+    let mut records = Vec::new();
+    let mut incompatible = false;
+    let mut unreclaimed_files = std::collections::HashMap::new();
+    let mut retained_foreign: Vec<(PathBuf, u64)> = Vec::new();
+    for (sha, _modified, file_bytes) in ordered {
+        match root.read_entry(&sha) {
+            Ok(manifest) => {
+                let sizes: Option<Vec<(H64, u64)>> = manifest
+                    .dependencies
+                    .iter()
+                    .map(|dep| {
+                        (object_sizes.get(&dep.id.0) == Some(&dep.file_bytes))
+                            .then_some((dep.id, dep.file_bytes))
+                    })
+                    .collect();
+                let Some(objects) = sizes else {
+                    if !root.remove_entry(&sha) {
+                        unreclaimed_files.insert((UnreclaimedKind::Entry, sha.0), file_bytes);
+                    }
+                    report.dropped += 1;
+                    continue;
+                };
+                record_open_manifest_class(
+                    report,
+                    &manifest.namespace.0,
+                    &manifest.identity,
+                    expected,
+                );
+                let clock = records.len() as u64 + 1;
+                records.push(Record {
+                    sha,
+                    namespace: manifest.namespace.0,
+                    tokens: manifest.tokens.clone().into(),
+                    capture: Capture::of(&manifest.provenance.capture_kind),
+                    objects,
+                    manifest_bytes: file_bytes,
+                    last_use: clock,
+                    last_disk_touch: Instant::now(),
+                });
+            }
+            Err(DiskMiss::Incompatible(_)) => {
+                // Keep manifests of another envelope version on disk so capacity stays exact and
+                // unattributable objects are not orphan-removed.
+                incompatible = true;
+                retained_foreign.push((root.entry_path(&sha), file_bytes));
+                report.foreign += 1;
+            }
+            Err(DiskMiss::Corrupt(_) | DiskMiss::Absent) => {
+                if !root.remove_entry(&sha) {
+                    unreclaimed_files.insert((UnreclaimedKind::Entry, sha.0), file_bytes);
+                }
+                report.dropped += 1;
+            }
+            Err(DiskMiss::Refused(_)) => {
+                // Leave unreadable entries on disk and count them in physical usage.
+                incompatible = true;
+                retained_foreign.push((root.entry_path(&sha), file_bytes));
+                report.foreign += 1;
+            }
+        }
+    }
+    OpenEntryScan {
+        records,
+        incompatible,
+        unreclaimed_files,
+        retained_foreign,
+    }
+}
+
 /// A stored entry that can restore a prompt.
 #[derive(Clone, Debug)]
 pub(crate) struct Candidate {
@@ -2594,74 +2705,18 @@ impl KvDisk {
             objects.iter().map(|(id, _, size)| (id.0, *size)).collect();
         let mut ordered = entries;
         ordered.sort_by_key(|(_, modified, _)| *modified);
-        let mut records = Vec::new();
-        let mut incompatible = false;
-        let mut unreclaimed_files = std::collections::HashMap::new();
-        let mut retained_foreign: Vec<(PathBuf, u64)> = Vec::new();
-        for (sha, _modified, file_bytes) in ordered {
-            match root.read_entry(&sha) {
-                Ok(manifest) => {
-                    let sizes: Option<Vec<(H64, u64)>> = manifest
-                        .dependencies
-                        .iter()
-                        .map(|dep| {
-                            (object_sizes.get(&dep.id.0) == Some(&dep.file_bytes))
-                                .then_some((dep.id, dep.file_bytes))
-                        })
-                        .collect();
-                    let Some(objects) = sizes else {
-                        if !root.remove_entry(&sha) {
-                            unreclaimed_files.insert((UnreclaimedKind::Entry, sha.0), file_bytes);
-                        }
-                        report.dropped += 1;
-                        continue;
-                    };
-                    if manifest.namespace.0 == namespace {
-                        report.entries += 1;
-                    } else if legacy_namespace == Some(manifest.namespace.0) {
-                        report.legacy += 1;
-                    } else if same_load_other_scope(&manifest.identity, &identity)
-                        || legacy_identity
-                            .as_ref()
-                            .is_some_and(|leg| same_load_other_scope(&manifest.identity, leg))
-                    {
-                        report.scoped += 1;
-                    } else {
-                        report.foreign += 1;
-                    }
-                    let clock = records.len() as u64 + 1;
-                    records.push(Record {
-                        sha,
-                        namespace: manifest.namespace.0,
-                        tokens: manifest.tokens.clone().into(),
-                        capture: Capture::of(&manifest.provenance.capture_kind),
-                        objects,
-                        manifest_bytes: file_bytes,
-                        last_use: clock,
-                        last_disk_touch: Instant::now(),
-                    });
-                }
-                Err(DiskMiss::Incompatible(_)) => {
-                    // A manifest of another envelope version: stays on disk and counts against
-                    // physical capacity, and its unattributable objects cannot be orphan-removed.
-                    incompatible = true;
-                    retained_foreign.push((root.entry_path(&sha), file_bytes));
-                    report.foreign += 1;
-                }
-                Err(DiskMiss::Corrupt(_) | DiskMiss::Absent) => {
-                    if !root.remove_entry(&sha) {
-                        unreclaimed_files.insert((UnreclaimedKind::Entry, sha.0), file_bytes);
-                    }
-                    report.dropped += 1;
-                }
-                Err(DiskMiss::Refused(_)) => {
-                    // Unreadable now (permissions, scope): left on disk, counted in physical usage.
-                    incompatible = true;
-                    retained_foreign.push((root.entry_path(&sha), file_bytes));
-                    report.foreign += 1;
-                }
-            }
-        }
+        let expected = OpenMatch {
+            namespace: &namespace,
+            identity: &identity,
+            legacy_namespace: legacy_namespace.as_ref(),
+            legacy_identity: legacy_identity.as_ref(),
+        };
+        let OpenEntryScan {
+            records,
+            incompatible,
+            mut unreclaimed_files,
+            mut retained_foreign,
+        } = scan_open_entries(&root, ordered, &object_sizes, &expected, &mut report);
         let named: HashSet<[u8; 32]> = records
             .iter()
             .flat_map(|record| record.objects.iter().map(|(id, _)| id.0))

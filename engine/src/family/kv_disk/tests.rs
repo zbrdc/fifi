@@ -6027,3 +6027,81 @@ fn tenant_scoped_entries_report_as_scoped_not_foreign_on_reopen() {
         (0, 1, 0, 0)
     );
 }
+
+#[test]
+fn open_with_legacy_reports_same_scope_legacy_before_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_same = tokens(1_500, 31);
+    let key_other = tokens(1_500, 41);
+    let key_foreign = tokens(1_500, 53);
+    let parts = objects(3);
+    let current = load("w-leg-prio");
+    let legacy = LoadIdentity {
+        numeric_path: "steps-legacy-fp16".into(),
+        ..current.clone()
+    };
+
+    // Case 1: tenant-scoped legacy entry matches `legacy` before `scoped` classification.
+    let scoped_root = dir.path().join("legacy_prio_scoped");
+    {
+        let (mut cache, _) = KvDisk::open(
+            &scoped_root,
+            1 << 30,
+            &legacy.with_tenant_scope("tenant:default"),
+        )
+        .unwrap();
+        store(&mut cache, &key_same, Capture::Tip, &parts).unwrap();
+    }
+    {
+        let (mut cache, _) = KvDisk::open(
+            &scoped_root,
+            1 << 30,
+            &legacy.with_tenant_scope("tenant:other"),
+        )
+        .unwrap();
+        store(&mut cache, &key_other, Capture::Tip, &parts).unwrap();
+    }
+    {
+        let (mut cache, _) = KvDisk::open(&scoped_root, 1 << 30, &load("foreign-model")).unwrap();
+        store(&mut cache, &key_foreign, Capture::Tip, &parts).unwrap();
+    }
+    {
+        let (cache, report) = KvDisk::open_with_legacy(
+            &scoped_root,
+            1 << 30,
+            &current.with_tenant_scope("tenant:default"),
+            Some(&legacy.with_tenant_scope("tenant:default")),
+        )
+        .unwrap();
+        assert_eq!(
+            (report.entries, report.legacy, report.scoped, report.foreign),
+            (0, 1, 1, 1)
+        );
+        assert!(
+            cache
+                .lookup(&extended(&key_same, 8))
+                .is_some_and(|candidate| candidate.legacy)
+        );
+        assert!(cache.lookup(&extended(&key_other, 8)).is_none());
+    }
+
+    // Case 2: unscoped legacy entry classifies as `legacy` with zero scoped or foreign entries.
+    let unscoped_root = dir.path().join("legacy_prio_unscoped");
+    {
+        let (mut cache, _) = KvDisk::open(&unscoped_root, 1 << 30, &legacy).unwrap();
+        store(&mut cache, &key_same, Capture::Tip, &parts).unwrap();
+    }
+    {
+        let (cache, report) =
+            KvDisk::open_with_legacy(&unscoped_root, 1 << 30, &current, Some(&legacy)).unwrap();
+        assert_eq!(
+            (report.entries, report.legacy, report.scoped, report.foreign),
+            (0, 1, 0, 0)
+        );
+        assert!(
+            cache
+                .lookup(&extended(&key_same, 8))
+                .is_some_and(|candidate| candidate.legacy)
+        );
+    }
+}
