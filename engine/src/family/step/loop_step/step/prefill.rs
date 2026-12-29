@@ -343,7 +343,17 @@ impl LoopStep<'_> {
     /// chunk walks the visits; the head runs on the last row, so `logits_row` is the next
     /// token's row, as after a decode step.
     pub(crate) fn prefill(&mut self, embed_rows: &[f32], p0: usize) -> Result<(), EngError> {
-        self.prefill_with(embed_rows, &[], None, p0)
+        self.prefill_with(embed_rows, &[], None, p0, true)
+    }
+
+    /// Feeds precomputed `[m][stream_width]` embedding rows starting at `p0` through the trunk
+    /// without running the output head.
+    pub(crate) fn prefill_no_head(
+        &mut self,
+        embed_rows: &[f32],
+        p0: usize,
+    ) -> Result<(), EngError> {
+        self.prefill_with(embed_rows, &[], None, p0, false)
     }
 
     /// Prompt prefill with explicit token IDs for steps carrying n-gram PLE input rows.
@@ -357,7 +367,7 @@ impl LoopStep<'_> {
         tokens: &[u32],
         p0: usize,
     ) -> Result<(), EngError> {
-        self.prefill_with(embed_rows, &[], Some(tokens), p0)
+        self.prefill_with(embed_rows, &[], Some(tokens), p0, true)
     }
 
     /// Token-id prompt prefill: gathers chunk embeddings directly on the device via
@@ -366,7 +376,7 @@ impl LoopStep<'_> {
         if tokens.is_empty() {
             return Err(EngError::BadRequest("the token chunk is empty".to_owned()));
         }
-        self.prefill_with(&[], tokens, None, p0)
+        self.prefill_with(&[], tokens, None, p0, true)
     }
 
     fn prefill_with(
@@ -375,6 +385,7 @@ impl LoopStep<'_> {
         tokens: &[u32],
         ngram_tokens: Option<&[u32]>,
         p0: usize,
+        run_head: bool,
     ) -> Result<(), EngError> {
         self.finish_moe_evict_mailbox_if_armed()?;
         let h = self.stream_width();
@@ -474,7 +485,9 @@ impl LoopStep<'_> {
         )? {
             self.forget_records();
         }
-        self.head(m - 1, self.dq)?;
+        if run_head {
+            self.head(m - 1, self.dq)?;
+        }
         self.finish_moe_heat_step(true)
     }
 

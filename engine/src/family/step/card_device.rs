@@ -614,6 +614,55 @@ impl DeviceStep for CardDevice {
         Ok(())
     }
 
+    fn supports_embed_rows(&self) -> bool {
+        !self.step.stream_shape().2 && !self.step.dormant_recall()
+    }
+
+    fn feed_embed_rows(
+        &mut self,
+        rows: &[f32],
+        row_width: usize,
+        pos: usize,
+    ) -> Result<(), EngError> {
+        let total = validate_card_embed_rows(
+            Self::OPERATION,
+            self.supports_embed_rows(),
+            self.step.hidden(),
+            self.step.cache_rows(),
+            rows,
+            row_width,
+            pos,
+        )?;
+        if total == 0 {
+            return Ok(());
+        }
+        let chunk_elems = self
+            .step
+            .prefill_rows()
+            .max(1)
+            .checked_mul(row_width)
+            .ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "{}: chunk size overflow in feed_embed_rows",
+                    Self::OPERATION
+                ))
+            })?;
+        let (streams, has_gated, _) = self.step.stream_shape();
+        let expand = has_gated && streams > 1;
+        let mut cursor = pos;
+        for chunk in rows.chunks(chunk_elems) {
+            let n = chunk.len() / row_width;
+            if expand {
+                let expanded = super::embed_norm::expand_embed_streams(chunk.to_vec(), n, streams);
+                self.step.prefill_no_head(&expanded, cursor)?;
+            } else {
+                self.step.prefill_no_head(chunk, cursor)?;
+            }
+            cursor = cursor.saturating_add(n);
+        }
+        Ok(())
+    }
+
     fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
         let row = self.embed_rows(&[token])?;
         self.step.note_dormant_tokens(pos, &[token])?;
@@ -863,4 +912,99 @@ pub(crate) fn check_greedy_replay(
     );
     record_device_test_passed(name);
     Ok(())
+}
+
+fn validate_card_embed_rows(
+    operation: &str,
+    supports: bool,
+    hidden: usize,
+    cache_rows: usize,
+    rows: &[f32],
+    row_width: usize,
+    pos: usize,
+) -> Result<usize, EngError> {
+    if !supports {
+        return Err(EngError::BadRequest(format!(
+            "{operation}: precomputed embedding row feeds are not supported"
+        )));
+    }
+    if row_width == 0 || row_width != hidden {
+        return Err(EngError::BadRequest(format!(
+            "{operation}: embed row width {row_width} does not match hidden {hidden}"
+        )));
+    }
+    if !rows.len().is_multiple_of(row_width) {
+        return Err(EngError::BadRequest(format!(
+            "{operation}: embed_rows length {} is not a multiple of hidden {hidden}",
+            rows.len()
+        )));
+    }
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    if let Some((idx, &val)) = rows.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(EngError::BadRequest(format!(
+            "{operation}: embed_rows contains non-finite value {val} at element {idx}"
+        )));
+    }
+    let total = rows.len() / row_width;
+    let end = pos.checked_add(total).ok_or_else(|| {
+        EngError::BadRequest(format!("{operation}: position overflow in feed_embed_rows"))
+    })?;
+    if end > cache_rows {
+        return Err(EngError::BadRequest(format!(
+            "{operation}: feed range {pos}..{end} exceeds cache_rows {cache_rows}"
+        )));
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_card_embed_rows_checks_capability_geometry_finiteness_and_bounds() {
+        let op = CardDevice::OPERATION;
+        assert!(matches!(
+            validate_card_embed_rows(op, false, 4, 8, &[0.0; 4], 4, 0),
+            Err(EngError::BadRequest(msg)) if msg.contains("not supported")
+        ));
+        assert!(matches!(
+            validate_card_embed_rows(op, true, 4, 8, &[0.0; 4], 0, 0),
+            Err(EngError::BadRequest(msg)) if msg.contains("does not match hidden")
+        ));
+        assert!(matches!(
+            validate_card_embed_rows(op, true, 4, 8, &[0.0; 3], 3, 0),
+            Err(EngError::BadRequest(msg)) if msg.contains("does not match hidden")
+        ));
+        assert!(matches!(
+            validate_card_embed_rows(op, true, 4, 8, &[0.0; 6], 4, 0),
+            Err(EngError::BadRequest(msg)) if msg.contains("not a multiple of hidden")
+        ));
+        assert_eq!(
+            validate_card_embed_rows(op, true, 4, 8, &[], 4, 8).expect("empty allowed"),
+            0
+        );
+        assert!(matches!(
+            validate_card_embed_rows(op, true, 4, 8, &[0.0, 1.0, f32::NAN, 0.0], 4, 0),
+            Err(EngError::BadRequest(msg)) if msg.contains("non-finite") && msg.contains("element 2")
+        ));
+        assert!(matches!(
+            validate_card_embed_rows(op, true, 4, 8, &[0.0, f32::INFINITY, 0.0, 0.0], 4, 0),
+            Err(EngError::BadRequest(msg)) if msg.contains("non-finite") && msg.contains("element 1")
+        ));
+        assert!(matches!(
+            validate_card_embed_rows(op, true, 4, 8, &[0.0; 4], 4, usize::MAX),
+            Err(EngError::BadRequest(msg)) if msg.contains("overflow")
+        ));
+        assert!(matches!(
+            validate_card_embed_rows(op, true, 4, 8, &[0.0; 8], 4, 7),
+            Err(EngError::BadRequest(msg)) if msg.contains("exceeds cache_rows")
+        ));
+        assert_eq!(
+            validate_card_embed_rows(op, true, 4, 8, &[1.0; 8], 4, 6).expect("exact fit"),
+            2
+        );
+    }
 }

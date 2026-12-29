@@ -1668,6 +1668,11 @@ impl<'a> LoopStep<'a> {
         self.embed_norm_eps
     }
 
+    /// Model hidden width (per stream).
+    pub(crate) fn hidden(&self) -> usize {
+        self.shape.hidden
+    }
+
     /// The positions the step's cache holds.
     pub(crate) fn cache_rows(&self) -> usize {
         self.cache_rows
