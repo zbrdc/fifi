@@ -1116,6 +1116,7 @@ impl State<crate::kernels::metal::DeviceBuffer> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn export_metal_plane(
         buf: &crate::kernels::metal::DeviceBuffer,
         row_shape: KvRowShape,
@@ -1189,6 +1190,7 @@ impl State<crate::kernels::metal::DeviceBuffer> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn import_metal_plane(
         buf: &crate::kernels::metal::DeviceBuffer,
         row_shape: KvRowShape,
@@ -1263,6 +1265,7 @@ impl State<crate::kernels::metal::DeviceBuffer> {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     fn visit_runs_for_snapshot(
         spec: &VisitStateSpec,
         snap_v: &VisitSnapshotShape,
