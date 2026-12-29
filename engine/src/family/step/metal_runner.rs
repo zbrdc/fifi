@@ -2599,6 +2599,27 @@ impl MetalStepRunner {
         positions: &[usize],
         tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>, EngError> {
+        self.step_window_logits_inner(states, positions, tokens, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn step_window_logits_with_tile_cap(
+        &mut self,
+        states: &[&State<MetalBuffer>],
+        positions: &[usize],
+        tokens: &[u32],
+        tile_cap: usize,
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        self.step_window_logits_inner(states, positions, tokens, Some(tile_cap))
+    }
+
+    fn step_window_logits_inner(
+        &mut self,
+        states: &[&State<MetalBuffer>],
+        positions: &[usize],
+        tokens: &[u32],
+        max_tile_rows: Option<usize>,
+    ) -> Result<Vec<Vec<f32>>, EngError> {
         let n = states.len();
         super::metal_window::validate_window(
             self.family,
@@ -2609,11 +2630,20 @@ impl MetalStepRunner {
             positions,
             tokens,
         )?;
+        if max_tile_rows == Some(0) {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal window tile cap must be >= 1",
+                self.family
+            )));
+        }
         let mut tile_cap = self.tail.ensure_row_score_batch(&self.ctx, self.vocab, n)?;
         if self.final_softcap.is_some() {
             let cap_rows =
                 (crate::kernels::metal::resident::softcap::SOFTCAP_MAX_N / self.vocab).max(1);
             tile_cap = tile_cap.min(cap_rows);
+        }
+        if let Some(cap) = max_tile_rows {
+            tile_cap = tile_cap.min(cap);
         }
         self.prepare_chunk_inputs(tokens)?;
         if let Err(err) = super::metal_window::run_window_walk(self, states, positions, n) {

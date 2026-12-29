@@ -2532,4 +2532,227 @@ mod tests {
             }
         }
     }
+
+    fn prefill_three_parts(host: &mut MetalPartHost, prompts: &[Vec<u32>; 3]) -> [MetalPart; 3] {
+        let mut p0 = host.new_part(INITIAL_CELLS).expect("p0");
+        let mut p1 = host.new_part(INITIAL_CELLS).expect("p1");
+        let mut p2 = host.new_part(INITIAL_CELLS).expect("p2");
+        for (p, prompt) in [
+            (&mut p0, &prompts[0]),
+            (&mut p1, &prompts[1]),
+            (&mut p2, &prompts[2]),
+        ] {
+            host.swap_part(p);
+            host.feed_rows(&prompt[..prompt.len() - 1])
+                .expect("tile prefill");
+            host.swap_part(p);
+        }
+        [p0, p1, p2]
+    }
+
+    fn assert_logits_close(label: &str, got: &[Vec<f32>], want: &[Vec<f32>], tol: f32) {
+        assert_eq!(got.len(), want.len(), "{label}: row count mismatch");
+        for (row_idx, (g, w)) in got.iter().zip(want).enumerate() {
+            let max_abs = g
+                .iter()
+                .zip(w)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("{label} row={row_idx} max_abs={max_abs:.4e}");
+            assert!(
+                max_abs <= tol,
+                "{label} row={row_idx} diverged: max_abs={max_abs:.4e} > {tol:.4e}"
+            );
+            assert_eq!(argmax(g), argmax(w), "{label} row={row_idx} argmax");
+        }
+    }
+
+    fn collect_solo_three(
+        mut open: impl FnMut() -> MetalStepRunner,
+        prompts: &[Vec<u32>; 3],
+        steps: usize,
+    ) -> (Vec<Vec<f32>>, Vec<[u32; 3]>) {
+        let mut first_logits = Vec::with_capacity(3);
+        let mut toks = Vec::with_capacity(3);
+        for prompt in prompts {
+            let mut r = open();
+            r.feed_tokens(&prompt[..prompt.len() - 1], 0)
+                .expect("solo feed");
+            let mut next = *prompt.last().expect("prompt last");
+            let mut emitted = Vec::with_capacity(steps);
+            for step_i in 0..steps {
+                let logits = r
+                    .decode_logits(next, prompt.len() - 1 + step_i)
+                    .expect("solo decode_logits");
+                if step_i == 0 {
+                    first_logits.push(logits.clone());
+                }
+                next = argmax(&logits);
+                emitted.push(next);
+            }
+            toks.push(emitted);
+        }
+        let by_step = (0..steps)
+            .map(|s| [toks[0][s], toks[1][s], toks[2][s]])
+            .collect();
+        (first_logits, by_step)
+    }
+
+    #[test]
+    fn metal_batched_window_multitile_offset_mixed_and_postnorm_softcap_parity() {
+        let ctx = 3 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mixed_model = dir.path().join("mixed-multitile.gguf");
+        let muse_model = dir.path().join("muse-multitile.gguf");
+        write_synthetic_mixed_latent_gguf(&mixed_model);
+        write_synthetic_muse_gguf_with_ctx(&muse_model, ctx as u32);
+        let tok = test_tokenizer(32);
+        let prompts: [Vec<u32>; 3] = [vec![3, 11], vec![5, 9, 17, 2], vec![1, 14, 7, 23, 6, 19]];
+        let tokens = [
+            *prompts[0].last().expect("p0 last"),
+            *prompts[1].last().expect("p1 last"),
+            *prompts[2].last().expect("p2 last"),
+        ];
+
+        // Part A: Site::Mixed + RuleNames::Channels + Scoring::Latent multi-tile offset > 0.
+        let (mixed_solo, _) = collect_solo_three(
+            || open_synthetic_mixed_latent_runner(&mixed_model, ctx, 4).expect("open mixed solo"),
+            &prompts,
+            1,
+        );
+        let mut mixed_untiled: Option<Vec<Vec<f32>>> = None;
+        for cap in [3usize, 2, 1] {
+            let mut host = wrap_runner(
+                open_synthetic_mixed_latent_runner(&mixed_model, ctx, 4).expect("open mixed tile"),
+                ctx,
+            )
+            .with_batched_window(true);
+            let [p0, p1, p2] = prefill_three_parts(&mut host, &prompts);
+            let fed_before = [p0.fed, p1.fed, p2.fed];
+            let states = [&p0.state, &p1.state, &p2.state];
+            if cap == 3 {
+                let err = host
+                    .serial
+                    .step_mut()
+                    .runner_mut()
+                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, 0)
+                    .expect_err("tile_cap=0 must refuse");
+                assert!(
+                    matches!(err, EngError::BadRequest(_)),
+                    "unexpected: {err:?}"
+                );
+                assert_eq!([p0.fed, p1.fed, p2.fed], fed_before);
+            }
+            let got = host
+                .serial
+                .step_mut()
+                .runner_mut()
+                .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, cap)
+                .expect("mixed tiled step_window_logits");
+            assert_logits_close(&format!("mixed_tile{cap}_vs_solo"), &got, &mixed_solo, 1e-3);
+            if let Some(ref base) = mixed_untiled {
+                assert_logits_close(&format!("mixed_tile{cap}_vs_tile3"), &got, base, 1e-5);
+            } else {
+                mixed_untiled = Some(got);
+            }
+            host.sync_for_reclaim().expect("mixed tile sync");
+        }
+
+        // Part B: Site::PostNorm + final_softcap=1.0 multi-tile offset > 0 in F16 and KV_INT8_G32.
+        for (fmt_label, fmt) in [("f16", KvFormat::F16), ("int8_g32", KV_INT8_G32)] {
+            let (solo_logits, expected_steps) = collect_solo_three(
+                || {
+                    MetalStepRunner::open_gguf_muse_with_kv_format(&muse_model, ctx, 4, fmt)
+                        .expect("open muse solo")
+                },
+                &prompts,
+                3,
+            );
+            let mut muse_untiled: Option<Vec<Vec<f32>>> = None;
+            for cap in [3usize, 2, 1] {
+                let mut host = wrap_runner(
+                    MetalStepRunner::open_gguf_muse_with_kv_format(&muse_model, ctx, 4, fmt)
+                        .expect("open muse tile"),
+                    ctx,
+                )
+                .with_batched_window(true);
+                let [p0, p1, p2] = prefill_three_parts(&mut host, &prompts);
+                let fed_before = [p0.fed, p1.fed, p2.fed];
+                let states = [&p0.state, &p1.state, &p2.state];
+                let got = host
+                    .serial
+                    .step_mut()
+                    .runner_mut()
+                    .step_window_logits_with_tile_cap(&states, &fed_before, &tokens, cap)
+                    .expect("muse tiled step_window_logits");
+                for (row_idx, row) in got.iter().enumerate() {
+                    for &logit in row {
+                        assert!(
+                            logit.abs() <= 1.0 + 1e-4,
+                            "muse_{fmt_label}_tile{cap} row={row_idx} softcap missed: {logit}"
+                        );
+                    }
+                }
+                assert_logits_close(
+                    &format!("muse_{fmt_label}_tile{cap}_vs_solo"),
+                    &got,
+                    &solo_logits,
+                    1e-3,
+                );
+                if let Some(ref base) = muse_untiled {
+                    assert_logits_close(
+                        &format!("muse_{fmt_label}_tile{cap}_vs_tile3"),
+                        &got,
+                        base,
+                        1e-5,
+                    );
+                } else {
+                    muse_untiled = Some(got);
+                }
+                host.sync_for_reclaim().expect("muse tile sync");
+            }
+
+            for batched in [false, true] {
+                let mode_host = wrap_runner(
+                    MetalStepRunner::open_gguf_muse_with_kv_format(&muse_model, ctx, 4, fmt)
+                        .expect("open muse pooled"),
+                    ctx,
+                )
+                .with_batched_window(batched);
+                assert_eq!(mode_host.batched(), batched);
+                let (mut pooled, mut s0) =
+                    open_metal_pooled_sessions(mode_host, 3, false).expect("open muse pooled 3");
+                let mut s1 = pooled.new_session().expect("s1");
+                let mut s2 = pooled.new_session().expect("s2");
+                let mut sessions = [&mut s0, &mut s1, &mut s2];
+                for (s, prompt) in sessions.iter_mut().zip(&prompts) {
+                    pooled.reset(s).expect("reset");
+                    pooled.prefill(s, prompt).expect("prefill");
+                }
+                let mut g0 =
+                    GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+                let mut g1 =
+                    GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+                let mut g2 =
+                    GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+                for (step_i, expected_row) in expected_steps.iter().enumerate() {
+                    let mut gens = [&mut g0, &mut g1, &mut g2];
+                    let out = pooled
+                        .decode_window(&mut sessions, &mut gens)
+                        .expect("muse decode_window");
+                    assert_eq!(out.len(), 3);
+                    for (row_idx, (row, &expected_tok)) in
+                        out.into_iter().zip(expected_row).enumerate()
+                    {
+                        let batch = row.expect("muse window row ok");
+                        assert_eq!(
+                            batch.tokens,
+                            vec![expected_tok],
+                            "muse_{fmt_label} batched={batched} step={step_i} row={row_idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
