@@ -33,9 +33,8 @@ use crate::family::speculate::planner::{DepthChoice, LaneOffer};
 use crate::family::speculate::planner::{VerifyCostModel, VerifyStepKind};
 use crate::family::speculate::rollback::SwaRingSpec;
 use crate::family::speculate::window::Commit;
-use crate::family::step::async_pipe::InFlightPipeline;
 #[cfg(test)]
-use crate::family::step::async_pipe::{RoundCommit, RoundKey, RoundOutcome};
+use crate::family::step::async_pipe::{InFlightPipeline, RoundCommit, RoundKey, RoundOutcome};
 
 /// Model-side contract for single-row decode and multi-row speculative verification over a
 /// `family::step` backend.
@@ -217,12 +216,11 @@ pub(crate) struct StepWindowModel<B> {
     generation: u64,
     failed: bool,
     active_window: Option<ActiveWindow>,
-    pipeline: Option<InFlightPipeline<usize>>,
     cost_model: VerifyCostModel,
 }
 
 impl<B> StepWindowModel<B> {
-    /// Wraps `backend` with default cost-model priors and no async pipeline.
+    /// Wraps `backend` with default cost-model priors.
     pub(crate) fn over(backend: B) -> Self {
         Self {
             backend,
@@ -230,15 +228,8 @@ impl<B> StepWindowModel<B> {
             generation: 0,
             failed: false,
             active_window: None,
-            pipeline: None,
             cost_model: VerifyCostModel::new(1.0, 0.0, 0.0),
         }
-    }
-
-    /// Attaches a bounded [`InFlightPipeline`] round tracker.
-    pub(crate) fn with_pipeline(mut self, pipeline: InFlightPipeline<usize>) -> Self {
-        self.pipeline = Some(pipeline);
-        self
     }
 
     /// Replaces the [`VerifyCostModel`] updated from verify-window timings.
@@ -253,14 +244,6 @@ impl<B> StepWindowModel<B> {
 
     pub(crate) fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
-    }
-
-    pub(crate) fn pipeline(&self) -> Option<&InFlightPipeline<usize>> {
-        self.pipeline.as_ref()
-    }
-
-    pub(crate) fn pipeline_mut(&mut self) -> Option<&mut InFlightPipeline<usize>> {
-        self.pipeline.as_mut()
     }
 
     pub(crate) fn cost_model(&self) -> &VerifyCostModel {
@@ -288,9 +271,6 @@ impl<B> StepWindowModel<B> {
     fn latch_failure(&mut self) {
         self.failed = true;
         self.active_window = None;
-        if let Some(pipe) = &mut self.pipeline {
-            pipe.abort_active();
-        }
     }
 
     fn checked<T>(&mut self, result: Result<T, EngError>) -> Result<T, EngError> {
@@ -377,10 +357,6 @@ impl<B: StepVerifyBackend> TokenStepper for StepWindowModel<B> {
 
     fn reset(&mut self) -> Result<(), EngError> {
         self.active_window = None;
-        if let Some(pipe) = &mut self.pipeline {
-            let _ = pipe.flush_all();
-            *pipe = InFlightPipeline::new(0);
-        }
         if self.failed {
             self.backend.reset()?;
             self.generation += 1;
