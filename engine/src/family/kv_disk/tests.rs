@@ -5914,3 +5914,116 @@ fn write_path_populates_verified_live_stamps_and_guards_first_restore() {
             .release_pinned_objects(&mut state, &[dep_c.id, dep_c.id]);
     }
 }
+
+#[test]
+fn tenant_scoped_entries_report_as_scoped_not_foreign_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("scoped_open_kv");
+    let key = tokens(1_500, 17);
+    let parts = objects(3);
+    let part_shape = shape(&parts);
+    let prompt = extended(&key, 8);
+
+    // 1. Same load writes one tenant-scoped entry; a distinct load writes one foreign entry.
+    {
+        let (mut cache, _) = KvDisk::open(
+            &root,
+            1 << 30,
+            &load("w").with_tenant_scope("tenant:default"),
+        )
+        .unwrap();
+        store(&mut cache, &key, Capture::Tip, &parts).unwrap();
+    }
+    {
+        let (mut cache, _) = KvDisk::open(&root, 1 << 30, &load("other-model")).unwrap();
+        store(&mut cache, &tokens(1_500, 29), Capture::Tip, &objects(5)).unwrap();
+    }
+
+    // 2. Unscoped reopen counts tenant-scoped entry under `scoped` while keeping lookup isolated.
+    {
+        let (mut cache, report) = KvDisk::open(&root, 1 << 30, &load("w")).unwrap();
+        assert_eq!(
+            (report.entries, report.scoped, report.legacy, report.foreign),
+            (0, 1, 0, 1)
+        );
+        assert!(cache.lookup(&prompt).is_none());
+        let candidate = cache
+            .lookup_in_scope(&prompt, Some("tenant:default"))
+            .expect("scoped lookup hits tenant:default entry");
+        let mut got: Vec<Vec<u8>> = part_shape
+            .iter()
+            .map(|&len| vec![0; len as usize])
+            .collect();
+        cache
+            .read(&candidate, &prompt, &part_shape, &mut |obj, off, bytes| {
+                got[obj][off as usize..off as usize + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(got, parts);
+    }
+
+    // 3. Cross-tenant reopen isolates lookup and still distinguishes same-load scope vs foreign.
+    {
+        let (cache, report) =
+            KvDisk::open(&root, 1 << 30, &load("w").with_tenant_scope("tenant:beta")).unwrap();
+        assert_eq!(
+            (report.entries, report.scoped, report.legacy, report.foreign),
+            (0, 1, 0, 1)
+        );
+        assert!(cache.lookup(&prompt).is_none());
+    }
+
+    // 4. Matching-tenant reopen counts its own entry under `entries`.
+    {
+        let (cache, report) = KvDisk::open(
+            &root,
+            1 << 30,
+            &load("w").with_tenant_scope("tenant:default"),
+        )
+        .unwrap();
+        assert_eq!(
+            (report.entries, report.scoped, report.legacy, report.foreign),
+            (1, 0, 0, 1)
+        );
+        assert!(cache.lookup(&prompt).is_some());
+    }
+
+    // 5. Compatible legacy tenant-scoped entry classifies as `scoped` only when legacy matches.
+    let legacy_dir = dir.path().join("legacy_scoped_kv");
+    let current = load("w-leg");
+    let legacy = LoadIdentity {
+        numeric_path: "steps-legacy-fp16".into(),
+        ..current.clone()
+    };
+    {
+        let (mut cache, _) = KvDisk::open(
+            &legacy_dir,
+            1 << 30,
+            &legacy.with_tenant_scope("tenant:default"),
+        )
+        .unwrap();
+        store(&mut cache, &key, Capture::Tip, &parts).unwrap();
+    }
+    let (_, without_legacy) = KvDisk::open(&legacy_dir, 1 << 30, &current).unwrap();
+    assert_eq!(
+        (
+            without_legacy.entries,
+            without_legacy.scoped,
+            without_legacy.legacy,
+            without_legacy.foreign
+        ),
+        (0, 0, 0, 1)
+    );
+    let (_, with_legacy) =
+        KvDisk::open_with_legacy(&legacy_dir, 1 << 30, &current, Some(&legacy)).unwrap();
+    assert_eq!(
+        (
+            with_legacy.entries,
+            with_legacy.scoped,
+            with_legacy.legacy,
+            with_legacy.foreign
+        ),
+        (0, 1, 0, 0)
+    );
+}

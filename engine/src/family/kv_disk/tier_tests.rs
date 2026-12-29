@@ -884,3 +884,52 @@ fn spill_stop_picks_scale_probe() {
         );
     }
 }
+
+#[test]
+fn start_line_reports_scoped_entries_separately_from_other_loads() {
+    let resolved = Resolved {
+        dir: "/var/cache/fifi/kv".into(),
+        quota_bytes: 64 << 30,
+        host_bytes: None,
+    };
+    let empty = start_line(
+        "test engine",
+        &resolved,
+        "default",
+        &OpenReport::default(),
+        4,
+    );
+    assert!(
+        !empty.contains("in other scopes of this load"),
+        "zero scoped entries must preserve exact wording: {empty}"
+    );
+    assert!(empty.contains("0 entries of this load found (0 of other loads,"));
+
+    let scoped_only = OpenReport {
+        scoped: 2,
+        foreign: 1,
+        ..OpenReport::default()
+    };
+    let line_scoped = start_line("test engine", &resolved, "default", &scoped_only, 4);
+    assert!(
+        line_scoped.contains(
+            "0 entries of this load found (2 in other scopes of this load, 1 of other loads,"
+        ),
+        "{line_scoped}"
+    );
+
+    let combined = OpenReport {
+        entries: 1,
+        scoped: 1,
+        legacy: 3,
+        foreign: 0,
+        ..OpenReport::default()
+    };
+    let line_combined = start_line("test engine", &resolved, "default", &combined, 4);
+    assert!(
+        line_combined.contains(
+            "1 entries of this load found (1 in other scopes of this load, 3 legacy migratable, 0 of other loads,"
+        ),
+        "{line_combined}"
+    );
+}

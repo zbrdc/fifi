@@ -1335,8 +1335,10 @@ impl Shared {
 /// What opening a directory found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct OpenReport {
-    /// Entries of this load.
+    /// Entries of this load in the opening scope.
     pub(crate) entries: usize,
+    /// Entries of this load under another tenant scope or position policy.
+    pub(crate) scoped: usize,
     /// Entries of a configured compatible legacy schema eligible for lossless migration.
     pub(crate) legacy: usize,
     /// Entries of another load (kept, evicted by use order like any other).
@@ -1349,6 +1351,44 @@ pub(crate) struct OpenReport {
     pub(crate) quota_bytes: u64,
     /// Entries removed at open to bring the directory under its quota.
     pub(crate) evicted: u64,
+}
+
+fn same_load_other_scope(a: &Identity, b: &Identity) -> bool {
+    let Identity {
+        model_digest: a_model,
+        weight_layout_digest: a_weight,
+        tokenizer_digest: a_tok,
+        template_digest: a_tpl,
+        adapter_id: a_adapter,
+        backend_id: a_backend,
+        snapshot_schema: a_schema,
+        payload_abi: a_abi,
+        numeric_recipe_digest: a_num,
+        position_policy_digest: a_pos,
+        render_mode: a_render,
+        kv_layout_digest: a_kv,
+    } = a;
+    let Identity {
+        model_digest: b_model,
+        weight_layout_digest: b_weight,
+        tokenizer_digest: b_tok,
+        template_digest: b_tpl,
+        adapter_id: b_adapter,
+        backend_id: b_backend,
+        snapshot_schema: b_schema,
+        payload_abi: b_abi,
+        numeric_recipe_digest: b_num,
+        position_policy_digest: b_pos,
+        render_mode: b_render,
+        kv_layout_digest: b_kv,
+    } = b;
+    (
+        a_model, a_weight, a_tok, a_tpl, a_adapter, a_backend, a_schema, a_abi, a_num, a_render,
+        a_kv,
+    ) == (
+        b_model, b_weight, b_tok, b_tpl, b_adapter, b_backend, b_schema, b_abi, b_num, b_render,
+        b_kv,
+    ) && a_pos != b_pos
 }
 
 /// A stored entry that can restore a prompt.
@@ -2537,8 +2577,10 @@ impl KvDisk {
             .map_err(|e| format!("opening the cache root: {e}"))?;
         let identity = load.record();
         let namespace = identity.namespace();
-        let legacy_namespace = legacy
-            .map(|l| l.record().namespace())
+        let legacy_identity = legacy.map(LoadIdentity::record);
+        let legacy_namespace = legacy_identity
+            .as_ref()
+            .map(Identity::namespace)
             .filter(|ns| *ns != namespace);
         let mut report = OpenReport {
             quota_bytes,
@@ -2578,6 +2620,12 @@ impl KvDisk {
                         report.entries += 1;
                     } else if legacy_namespace == Some(manifest.namespace.0) {
                         report.legacy += 1;
+                    } else if same_load_other_scope(&manifest.identity, &identity)
+                        || legacy_identity
+                            .as_ref()
+                            .is_some_and(|leg| same_load_other_scope(&manifest.identity, leg))
+                    {
+                        report.scoped += 1;
                     } else {
                         report.foreign += 1;
                     }
