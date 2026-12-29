@@ -238,6 +238,7 @@ impl FakeExecutor {
 
     /// Attaches a routing-heat snapshot so `/v1/engines/{id}/moe-heat` route tests run through the
     /// worker thread.
+    #[cfg(feature = "server")]
     pub(crate) fn with_moe_heat_counts(
         &mut self,
         snapshot: crate::family::mem::moe_heat::MoeHeatCountsSnapshot,

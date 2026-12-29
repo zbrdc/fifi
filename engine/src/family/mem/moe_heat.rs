@@ -343,6 +343,10 @@ pub(crate) struct MoeHeatCountsSnapshot {
 
 impl MoeHeatCountsSnapshot {
     /// Builds a validated snapshot from flattened `[layer * experts_per_layer + expert]` slices.
+    #[cfg_attr(
+        not(any(feature = "server", feature = "native-cuda", test)),
+        allow(dead_code)
+    )]
     pub(crate) fn from_slices(
         layer_map: Vec<usize>,
         experts_per_layer: usize,
@@ -968,14 +972,17 @@ impl MoeHeatTracker {
         })
     }
 
+    #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
     pub(crate) fn experts_per_layer(&self) -> usize {
         self.geom.experts_per_layer
     }
 
+    #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
     pub(crate) fn decode_counts(&self) -> &[u64] {
         &self.decode_counts
     }
 
+    #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
     pub(crate) fn prefill_counts(&self) -> &[u64] {
         &self.prefill_counts
     }
