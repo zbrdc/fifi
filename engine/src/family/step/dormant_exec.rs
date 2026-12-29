@@ -63,7 +63,7 @@ use crate::kernels::cuda::resident::gpu_kv_pool::{GpuKvBlockPool, GpuKvSequenceH
 use crate::kernels::cuda::resident::kv8_append::{
     Kv8CodeScale, Kv8Data, Kv8Shape, MAX_CHUNK_ROWS as KV8_MAX_CHUNK_ROWS,
 };
-use crate::kernels::cuda::resident::kv8_block_table::KV8_BT_BLOCK_TOKENS;
+use crate::kernels::cuda::resident::kv8_block_table::kv8_bt_valid_block_tokens;
 use crate::kernels::cuda::resident::sparse_block_sketch::{
     BlockSketchAppendData, BlockSketchAppendFusedData, BlockSketchAppendShape,
     BlockSketchScoreShape,
@@ -2517,10 +2517,10 @@ impl StepDormantExecutor {
                 "FIFI_HONEYCOMB_GPU_COW=1 with FIFI_KV_DORMANT_RECALL=1 currently requires FIFI_KV_DORMANT_MODE=exact",
             ));
         }
-        if config.block_tokens != KV8_BT_BLOCK_TOKENS {
+        if !kv8_bt_valid_block_tokens(config.block_tokens) {
             return Err(bad_request(format!(
-                "FIFI_HONEYCOMB_GPU_COW=1 with FIFI_KV_DORMANT_RECALL=1 requires block_tokens={} (got {})",
-                KV8_BT_BLOCK_TOKENS, config.block_tokens
+                "FIFI_HONEYCOMB_GPU_COW=1 with FIFI_KV_DORMANT_RECALL=1 requires block_tokens in {{16, 32, 64, 128, 256}} (got {})",
+                config.block_tokens
             )));
         }
         if config.peer.is_some() {
@@ -2582,7 +2582,9 @@ impl StepDormantExecutor {
         }
         exec.bounded = Some(BoundedHotExec {
             hot_pool_blocks: hot_pool_blocks.max(1),
-            hot_pool_rows: hot_pool_blocks.max(1).saturating_mul(KV8_BT_BLOCK_TOKENS),
+            hot_pool_rows: hot_pool_blocks
+                .max(1)
+                .saturating_mul(exec.config.block_tokens),
             page_cells,
             stage_k,
             stage_v,
@@ -9558,7 +9560,7 @@ fn dormant_cold_tier_capacities(
 }
 
 fn cow_backed_block_tokens_ok(gpu_cow_on: bool, bt: usize) -> bool {
-    gpu_cow_on && bt == KV8_BT_BLOCK_TOKENS
+    gpu_cow_on && kv8_bt_valid_block_tokens(bt)
 }
 
 fn dormant_sparse_gpu_bytes(
@@ -16690,9 +16692,13 @@ mod tests {
         for bt in [0usize, 24, 48] {
             assert!(!bounded_hot_geometry_ok(&spec, true, bt), "bt={bt}");
         }
-        assert!(cow_backed_block_tokens_ok(true, 128));
-        assert!(!cow_backed_block_tokens_ok(true, 64));
-        assert!(!cow_backed_block_tokens_ok(false, 128));
+        for bt in [16usize, 32, 64, 128, 256] {
+            assert!(cow_backed_block_tokens_ok(true, bt), "bt={bt}");
+            assert!(!cow_backed_block_tokens_ok(false, bt), "bt={bt}");
+        }
+        for bad in [0usize, 8, 24, 48, 512] {
+            assert!(!cow_backed_block_tokens_ok(true, bad), "bad={bad}");
+        }
     }
 
     fn make_sub64_test_proj(hq: usize, hkv: usize, hd: usize, p0: usize, n: usize) -> Vec<f32> {

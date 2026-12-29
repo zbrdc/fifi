@@ -649,7 +649,7 @@ mod cuda {
     use crate::kernels::cuda::resident::kv8_block_table::{
         KV8_BT_BLOCK_TOKENS, KV8_BT_ROW_BYTES, Kv8BtAppendMultiCall, Kv8BtChunkCall,
         Kv8BtCopyBlockCall, Kv8BtDecodeMultiCall, Kv8BtPrefillCall, Kv8BtRow, Kv8BtRows, Kv8BtSlab,
-        Kv8BtSlabLayout,
+        Kv8BtSlabLayout, kv8_bt_valid_block_tokens,
     };
     use crate::kernels::cuda::resident::multi_row::{KvRow, KvRows, StateRows};
     use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
@@ -696,7 +696,7 @@ mod cuda {
         tc_sm_count: usize,
     }
 
-    fn validate_cow_dormant_reserve(
+    pub(super) fn validate_cow_dormant_reserve(
         family: &'static str,
         geom: CowKvGeometry,
         logical_cells: usize,
@@ -717,9 +717,9 @@ mod cuda {
                 geom.heads_q, geom.heads_kv
             )));
         }
-        if cfg.block_tokens != KV8_BT_BLOCK_TOKENS {
+        if !kv8_bt_valid_block_tokens(cfg.block_tokens) {
             return Err(EngError::BadRequest(format!(
-                "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 requires block_tokens={KV8_BT_BLOCK_TOKENS} (got {})",
+                "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 requires block_tokens in {{16, 32, 64, 128, 256}} (got {})",
                 cfg.block_tokens
             )));
         }
@@ -1047,7 +1047,7 @@ mod cuda {
                 dormant_hot_blocks,
             )?;
             let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
-            let pool_bt = KV8_BT_BLOCK_TOKENS;
+            let pool_bt = dormant_cfg.map_or(KV8_BT_BLOCK_TOKENS, |c| c.block_tokens);
             let bytes_per_block = geom.bytes_per_block_for(pool_bt);
             let staging_reserved_blocks = if active_host_stage_wanted {
                 ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS.saturating_mul(2)
@@ -4868,6 +4868,127 @@ mod tests {
             plan_cow_pool_blocks_with_reserved_for(1024, 0, 0, 1, 128, 16, 0, 0),
             0
         );
+    }
+
+    #[cfg(feature = "native-cuda")]
+    fn test_exact_dormant_cfg(bt: usize) -> crate::family::step::dormant_exec::DormantExecConfig {
+        crate::family::step::dormant_exec::DormantExecConfig {
+            mode: crate::family::step::dormant_exec::DormantMode::Exact,
+            block_tokens: bt,
+            sink_blocks: 1,
+            recent_blocks: 1,
+            low_watermark_blocks: 6,
+            high_watermark_blocks: 8,
+            top_k: bt,
+            adaptive_every: 0,
+            min_top_k: bt,
+            max_top_k: bt,
+            target_mass: 0.97,
+            rank: 16,
+            sink: bt,
+            recent: bt,
+            ema_decay: 0.75,
+            stall_threshold: 0.10,
+            zero_evicted: true,
+            compact_vram: false,
+            host_attn: false,
+            sparse_prefill: false,
+            block_sketch: false,
+            block_only: false,
+            block_sketch_sub_tokens: 0,
+            prefill_cold_blocks: 4,
+            park_budget_bytes: 16 * 1024 * 1024,
+            nvme_dir: None,
+            nvme_max_bytes: None,
+            peer: None,
+        }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cow_dormant_reserve_accepts_variable_block_tokens_and_rejects_invalid() {
+        let geom = CowKvGeometry {
+            attend_slots: 2,
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 128,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        for bt in [16usize, 32, 64, 128, 256] {
+            let cfg = test_exact_dormant_cfg(bt);
+            let got = cuda::validate_cow_dormant_reserve("test", geom, 4_096, Some(&cfg), Some(8))
+                .expect("supported bt");
+            assert!(got > 0, "bt={bt}");
+        }
+        for bad in [0usize, 8, 24, 48, 512] {
+            let cfg = test_exact_dormant_cfg(bad);
+            assert!(
+                cuda::validate_cow_dormant_reserve("test", geom, 4_096, Some(&cfg), Some(8))
+                    .is_err(),
+                "bad bt={bad} must be rejected"
+            );
+        }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cow_dormant_variable_block_tokens_pool_lifecycle() {
+        if !crate::kernels::cuda::device_present("cow+dormant variable block_tokens") {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("cuda stream");
+        let geom = CowKvGeometry {
+            attend_slots: 2,
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 128,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        for bt in [16usize, 32, 64] {
+            let gpu_pool =
+                crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool::new_with_block_tokens(
+                    &ctx,
+                    geom.attend_slots,
+                    geom.heads_kv,
+                    geom.head_dim,
+                    16,
+                    bt,
+                )
+                .expect("variable bt pool");
+            assert_eq!(gpu_pool.block_tokens(), bt);
+            let cfg = test_exact_dormant_cfg(bt);
+            let ns = crate::family::step::chunk_identity::CausalChunkNamespace::from_spec(
+                &crate::family::step::chunk_identity::CausalNamespaceSpec {
+                    model_digest: [1; 32],
+                    tokenizer_digest: [2; 32],
+                    adapter_digest: [3; 32],
+                    rope_and_layout_digest: [4; 32],
+                    tenant_scope: [0; 32],
+                },
+            );
+            let exec = crate::family::step::dormant_exec::StepDormantExecutor::new_cow_backed(
+                &ctx,
+                geom.attend_slots,
+                geom.heads_q,
+                geom.heads_kv,
+                geom.head_dim,
+                bt * 32,
+                8,
+                0,
+                cfg,
+                ns,
+            )
+            .expect("new_cow_backed variable bt");
+            assert!(exec.is_cow_backed());
+            assert!(!exec.is_bounded_hot_pool());
+            assert_eq!(exec.hot_pool_blocks(), Some(8));
+            assert!(exec.can_capture_graph_with_cow(0, Some(false)));
+            assert!(!exec.can_capture_graph_with_cow(0, Some(true)));
+            stream.synchronize().expect("sync");
+        }
     }
 
     #[test]
