@@ -234,117 +234,146 @@ pub fn run(action: &Action) -> Result<(), String> {
             config,
             json,
             bundle,
-        } => {
-            // The same explicit switch the server honours: `doctor` is the diagnostics command,
-            // so this is where an operator asks for the record.
-            crate::family::hardware_capability::print_record_if_requested();
-            if let Some(destination) = bundle {
-                println!(
-                    "{}\ninspect the bundle before sharing it: it is one JSON file with a summary",
-                    write_doctor_bundle(destination, config.as_deref())?
-                );
-                return Ok(());
-            }
-            let facts = crate::capability::probe::probe();
-            let validation = config.as_deref().map(validate_config);
-            if *json {
-                // `to_value` rather than `json!`: a serialization failure is an error line and
-                // exit 1, never a panic.
-                let hardware =
-                    serde_json::to_value(&facts).map_err(|error| format!("doctor: {error}"))?;
-                let value = serde_json::json!({
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "hardware": hardware,
-                    "config": validation.as_ref().map(|result| {
-                        let lines = match result {
-                            Ok(summary) => summary_lines(summary),
-                            Err(error) => vec![format!("INVALID: {error}")],
-                        };
-                        serde_json::json!({"path": config, "result": lines})
-                    }),
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!("{}", render_doctor(&facts));
-                if let (Some(path), Some(result)) = (config, &validation) {
-                    println!("config {}:", path.display());
-                    match result {
-                        Ok(summary) => summary_lines(summary)
-                            .iter()
-                            .for_each(|line| println!("  {line}")),
-                        Err(error) => println!("  INVALID: {error}"),
-                    }
-                }
-            }
-            match validation {
-                Some(Err(error)) => Err(format!("config is invalid: {error}")),
-                _ => Ok(()),
-            }
-        }
+        } => run_doctor(config.as_deref(), *json, bundle.as_deref()),
         Action::Check {
             model_dir,
             tokenizer_dir,
             candidate,
             json,
-        } => {
-            let default_tokenizer = crate::family::serve_config::default_tokenizer_dir(model_dir);
-            let tokenizer = tokenizer_dir.as_deref().unwrap_or(&default_tokenizer);
-            let facts = crate::capability::probe::probe();
-            let report =
-                crate::capability::preflight::preflight(model_dir, tokenizer, candidate, &facts)
-                    .map_err(|error| crate::capability::describe_error(&error))?;
-            if *json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!("{}", render_preflight(&report));
-            }
-            if report.verdict.servable() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "check: verdict {} for {}",
-                    report.verdict.name(),
-                    report.model_dir.display()
-                ))
+        } => run_check(model_dir, tokenizer_dir.as_deref(), candidate, *json),
+        Action::ConfigEffective(path, json) => run_config_effective(path, *json),
+        Action::ConfigValidate(path, json) => run_config_validate(path, *json),
+    }
+}
+
+fn run_doctor(
+    config: Option<&std::path::Path>,
+    json: bool,
+    bundle: Option<&std::path::Path>,
+) -> Result<(), String> {
+    // The same explicit switch the server honours: `doctor` is the diagnostics command,
+    // so this is where an operator asks for the record.
+    crate::family::hardware_capability::print_record_if_requested();
+    if let Some(destination) = bundle {
+        println!(
+            "{}\ninspect the bundle before sharing it: it is one JSON file with a summary",
+            write_doctor_bundle(destination, config)?
+        );
+        return Ok(());
+    }
+    let facts = crate::capability::probe::probe();
+    let validation = config.map(validate_config);
+    if json {
+        println!(
+            "{}",
+            format_doctor_json(&facts, config, validation.as_ref())?
+        );
+    } else {
+        print!("{}", render_doctor(&facts));
+        if let (Some(path), Some(result)) = (config, &validation) {
+            print_doctor_config_result(path, result);
+        }
+    }
+    match validation {
+        Some(Err(error)) => Err(format!("config is invalid: {error}")),
+        _ => Ok(()),
+    }
+}
+
+fn format_doctor_json(
+    facts: &HardwareFacts,
+    config: Option<&std::path::Path>,
+    validation: Option<&Result<PreflightSummary, String>>,
+) -> Result<String, String> {
+    // `to_value` rather than `json!`: a serialization failure is an error line and
+    // exit 1, never a panic.
+    let hardware = serde_json::to_value(facts).map_err(|error| format!("doctor: {error}"))?;
+    let config_json = match validation {
+        Some(Ok(summary)) => serde_json::json!({"path": config, "result": summary_lines(summary)}),
+        Some(Err(error)) => {
+            serde_json::json!({"path": config, "result": vec![format!("INVALID: {error}")]})
+        }
+        None => serde_json::Value::Null,
+    };
+    let value = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "hardware": hardware,
+        "config": config_json,
+    });
+    serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+}
+
+fn print_doctor_config_result(path: &std::path::Path, result: &Result<PreflightSummary, String>) {
+    println!("config {}:", path.display());
+    match result {
+        Ok(summary) => {
+            for line in summary_lines(summary) {
+                println!("  {line}");
             }
         }
-        Action::ConfigEffective(path, json) => run_config_effective(path, *json),
-        Action::ConfigValidate(path, json) => match validate_config(path) {
-            Ok(summary) => {
-                if *json {
-                    println!("{}", summary.format_summary());
-                } else {
-                    println!("config {} is valid:", path.display());
-                    for line in summary_lines(&summary) {
-                        println!("  {line}");
-                    }
-                }
-                Ok(())
-            }
-            Err(error) => {
-                if *json {
-                    // A machine consumer gets JSON on failure as well: the reasons, in one
-                    // document, on standard output; the human line still goes to standard error.
-                    let value = serde_json::json!({
-                        "path": path.display().to_string(),
-                        "valid": false,
-                        "errors": error.split("; ").collect::<Vec<_>>(),
-                    });
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
-                    );
-                }
-                Err(format!("config {} is invalid: {error}", path.display()))
-            }
-        },
+        Err(error) => println!("  INVALID: {error}"),
     }
+}
+
+fn run_check(
+    model_dir: &std::path::Path,
+    tokenizer_dir: Option<&std::path::Path>,
+    candidate: &Candidate,
+    json: bool,
+) -> Result<(), String> {
+    let default_tokenizer = crate::family::serve_config::default_tokenizer_dir(model_dir);
+    let tokenizer = tokenizer_dir.unwrap_or(&default_tokenizer);
+    let facts = crate::capability::probe::probe();
+    let report = crate::capability::preflight::preflight(model_dir, tokenizer, candidate, &facts)
+        .map_err(|error| crate::capability::describe_error(&error))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", render_preflight(&report));
+    }
+    if report.verdict.servable() {
+        Ok(())
+    } else {
+        Err(format!(
+            "check: verdict {} for {}",
+            report.verdict.name(),
+            report.model_dir.display()
+        ))
+    }
+}
+
+fn run_config_validate(path: &std::path::Path, json: bool) -> Result<(), String> {
+    let summary = match validate_config(path) {
+        Ok(summary) => summary,
+        Err(error) => {
+            if json {
+                // A machine consumer gets JSON on failure as well: the reasons, in one
+                // document, on standard output; the human line still goes to standard error.
+                let value = serde_json::json!({
+                    "path": path.display().to_string(),
+                    "valid": false,
+                    "errors": error.split("; ").collect::<Vec<_>>(),
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+                );
+            }
+            return Err(format!("config {} is invalid: {error}", path.display()));
+        }
+    };
+    if json {
+        println!("{}", summary.format_summary());
+    } else {
+        println!("config {} is valid:", path.display());
+        for line in summary_lines(&summary) {
+            println!("  {line}");
+        }
+    }
+    Ok(())
 }
 
 fn write_doctor_bundle(
@@ -703,7 +732,6 @@ pub fn render_doctor(facts: &HardwareFacts) -> String {
 }
 
 pub fn render_preflight(report: &PreflightReport) -> String {
-    use crate::capability::preflight::CheckStatus;
     let mut out = String::new();
     out.push_str(&format!("model_dir: {}\n", report.model_dir.display()));
     out.push_str(&format!(
@@ -716,7 +744,19 @@ pub fn render_preflight(report: &PreflightReport) -> String {
         report.dimensions.qualification,
         report.dimensions.resource_fit
     ));
-    for check in &report.checks {
+    render_preflight_checks(&mut out, &report.checks);
+    render_preflight_decisions(&mut out, &report.decisions);
+    if let Some(estimate) = &report.estimate {
+        render_preflight_estimate(&mut out, estimate);
+    }
+    out.push_str(&format!("verdict: {}\n", verdict_label(report.verdict)));
+    out.push_str(&format!("next step: {}\n", report.next_step));
+    out
+}
+
+fn render_preflight_checks(out: &mut String, checks: &[crate::capability::preflight::Check]) {
+    use crate::capability::preflight::CheckStatus;
+    for check in checks {
         let mark = match check.status {
             CheckStatus::Pass => "PASS",
             CheckStatus::Warn => "WARN",
@@ -725,7 +765,13 @@ pub fn render_preflight(report: &PreflightReport) -> String {
         };
         out.push_str(&format!("[{mark}] {}: {}\n", check.name, check.detail));
     }
-    for decision in &report.decisions {
+}
+
+fn render_preflight_decisions(
+    out: &mut String,
+    decisions: &[crate::capability::preflight::PlanDecision],
+) {
+    for decision in decisions {
         out.push_str(&format!(
             "decision {}: {} (fixed at {}; scope {}, source {}, numerics {})\n",
             decision.name,
@@ -748,77 +794,69 @@ pub fn render_preflight(report: &PreflightReport) -> String {
             ));
         }
     }
-    if let Some(estimate) = &report.estimate {
+}
+
+fn render_preflight_estimate(out: &mut String, estimate: &crate::capability::preflight::Estimate) {
+    use crate::capability::preflight::ResourceFit;
+    out.push_str(&format!(
+        "estimate (derived; workspace and residency policy not included): checkpoint files {} + KV {} ({} B/position x {}) + fixed state {} = {}\n",
+        gib(estimate.weight_bytes),
+        gib(estimate.kv_bytes),
+        estimate.kv_bytes_per_position,
+        estimate.context_limit,
+        crate::capability::mib(estimate.fixed_state_bytes),
+        gib(estimate.total_bytes),
+    ));
+    if !estimate.admission_charge_terms.is_empty() {
+        let terms: Vec<String> = estimate
+            .admission_charge_terms
+            .iter()
+            .map(|(name, bytes)| format!("{name} {}", crate::capability::mib(*bytes)))
+            .collect();
         out.push_str(&format!(
-            "estimate (derived; workspace and residency policy not included): checkpoint files {} + KV {} ({} B/position x {}) + fixed state {} = {}\n",
-            gib(estimate.weight_bytes),
-            gib(estimate.kv_bytes),
-            estimate.kv_bytes_per_position,
-            estimate.context_limit,
-            crate::capability::mib(estimate.fixed_state_bytes),
-            gib(estimate.total_bytes),
+            "runtime admission charges (estimate): {} total = {}\n",
+            crate::capability::mib(estimate.admission_charges_bytes),
+            terms.join(" + ")
         ));
-        if !estimate.admission_charge_terms.is_empty() {
-            let terms: Vec<String> = estimate
-                .admission_charge_terms
-                .iter()
-                .map(|(name, bytes)| format!("{name} {}", crate::capability::mib(*bytes)))
-                .collect();
-            out.push_str(&format!(
-                "runtime admission charges (estimate): {} total = {}\n",
-                crate::capability::mib(estimate.admission_charges_bytes),
-                terms.join(" + ")
-            ));
-        }
-        if let (Some(free), Some(limit)) = (estimate.budget_free_bytes, estimate.budget_limit_bytes)
-        {
-            let share = if estimate.budget_limit_is_policy_share {
-                format!(
-                    " ({} permille policy share)",
-                    crate::memory::MemoryPolicy::default_share().share_permille()
-                )
-            } else {
-                String::new()
-            };
-            out.push_str(&format!(
-                "budget: {} = {} free, admission ceiling {}{}\n",
-                estimate.budget_kind,
-                gib(free),
-                gib(limit),
-                share,
-            ));
-        } else {
-            out.push_str(&format!("budget: {}\n", estimate.budget_kind));
-        }
-        let fit_line = match (estimate.fit, estimate.borderline) {
-            (crate::capability::preflight::ResourceFit::Fits, _) => {
-                "estimated fit: fits the measured budget\n"
-            }
-            (crate::capability::preflight::ResourceFit::DoesNotFit, _) => {
-                "estimated fit: exceeds the measured budget\n"
-            }
-            (crate::capability::preflight::ResourceFit::Unknown, true) => {
-                "estimated fit: borderline (inside the measurement band); load-time admission decides\n"
-            }
-            (crate::capability::preflight::ResourceFit::Unknown, false) => {
-                "estimated fit: unverified (no budget probed)\n"
-            }
-        };
-        out.push_str(fit_line);
-        if let Some(sequences) = estimate.largest_fitting_sequences {
-            out.push_str(&format!(
-                "concurrent sequences at this context (a proposal; admission decides): {sequences}\n"
-            ));
-        }
-        if let Some(fitting) = estimate.largest_fitting_context {
-            out.push_str(&format!(
-                "largest fitting context (proposal only): {fitting}\n"
-            ));
-        }
     }
-    out.push_str(&format!("verdict: {}\n", verdict_label(report.verdict)));
-    out.push_str(&format!("next step: {}\n", report.next_step));
-    out
+    if let (Some(free), Some(limit)) = (estimate.budget_free_bytes, estimate.budget_limit_bytes) {
+        let share = if estimate.budget_limit_is_policy_share {
+            format!(
+                " ({} permille policy share)",
+                crate::memory::MemoryPolicy::default_share().share_permille()
+            )
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "budget: {} = {} free, admission ceiling {}{}\n",
+            estimate.budget_kind,
+            gib(free),
+            gib(limit),
+            share,
+        ));
+    } else {
+        out.push_str(&format!("budget: {}\n", estimate.budget_kind));
+    }
+    let fit_line = match (estimate.fit, estimate.borderline) {
+        (ResourceFit::Fits, _) => "estimated fit: fits the measured budget\n",
+        (ResourceFit::DoesNotFit, _) => "estimated fit: exceeds the measured budget\n",
+        (ResourceFit::Unknown, true) => {
+            "estimated fit: borderline (inside the measurement band); load-time admission decides\n"
+        }
+        (ResourceFit::Unknown, false) => "estimated fit: unverified (no budget probed)\n",
+    };
+    out.push_str(fit_line);
+    if let Some(sequences) = estimate.largest_fitting_sequences {
+        out.push_str(&format!(
+            "concurrent sequences at this context (a proposal; admission decides): {sequences}\n"
+        ));
+    }
+    if let Some(fitting) = estimate.largest_fitting_context {
+        out.push_str(&format!(
+            "largest fitting context (proposal only): {fitting}\n"
+        ));
+    }
 }
 
 fn verdict_label(verdict: Verdict) -> &'static str {

@@ -81,8 +81,9 @@ pub(crate) fn resolve_tri_state_override(
 /// ASCII case-insensitive).
 ///
 /// Use only for parsers whose documented compatibility contract accepts `"yes"`/`"no"` (such as
-/// `FIFI_HOST_LEDGER`, `FIFI_DYNAMIC_RECURRENT_RESERVE`, and `PoolPreference`). Fail-safe
-/// default-on rollback switches continue to use [`parse_bool_word`] / [`eval_rollback_default_on`].
+/// `FIFI_HOST_LEDGER`, `FIFI_DYNAMIC_RECURRENT_RESERVE`, `FIFI_RESIDENCY_PREDICTIVE_STAGE`, and
+/// `PoolPreference`). Fail-safe default-on rollback switches continue to use [`parse_bool_word`] /
+/// [`eval_rollback_default_on`].
 pub fn parse_bool_word_yes_no(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "yes" => Some(true),

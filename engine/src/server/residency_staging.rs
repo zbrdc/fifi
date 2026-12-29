@@ -914,6 +914,130 @@ fn warm_files_advisory(
     )
 }
 
+struct WarmConfig<'a> {
+    uncached_target_bytes: u64,
+    pressure_recheck_bytes: u64,
+    cancel: &'a AtomicBool,
+}
+
+#[derive(Default)]
+struct WarmProgress {
+    bytes_warmed: u64,
+    since_check: u64,
+    files_touched: usize,
+    aborted_pressure: bool,
+    canceled_for_load: bool,
+}
+
+enum FileWarmStop {
+    Finished,
+    Canceled,
+    PressureAborted,
+}
+
+struct FileReadahead {
+    #[cfg(target_os = "linux")]
+    file_len: u64,
+    #[cfg(target_os = "linux")]
+    file_offset: u64,
+    #[cfg(target_os = "linux")]
+    next_willneed_offset: u64,
+}
+
+impl FileReadahead {
+    fn open(file: &File, file_len: u64) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::Sequential);
+            let initial_window = file_len.min(STAGE_WILLNEED_WINDOW_BYTES);
+            if initial_window > 0 {
+                let _ = rustix::fs::fadvise(
+                    file,
+                    0,
+                    std::num::NonZeroU64::new(initial_window),
+                    rustix::fs::Advice::WillNeed,
+                );
+            }
+            Self {
+                file_len,
+                file_offset: 0,
+                next_willneed_offset: STAGE_WILLNEED_WINDOW_BYTES,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (file, file_len);
+            Self {}
+        }
+    }
+
+    fn advance(&mut self, file: &File, bytes_read: u64) {
+        #[cfg(target_os = "linux")]
+        {
+            self.file_offset = self.file_offset.saturating_add(bytes_read);
+            if self.file_offset >= self.file_len || self.file_offset < self.next_willneed_offset {
+                return;
+            }
+            let ahead = (self.file_len - self.file_offset).min(STAGE_WILLNEED_WINDOW_BYTES);
+            if let Some(len) = std::num::NonZeroU64::new(ahead) {
+                let _ = rustix::fs::fadvise(
+                    file,
+                    self.file_offset,
+                    Some(len),
+                    rustix::fs::Advice::WillNeed,
+                );
+            }
+            self.next_willneed_offset =
+                self.file_offset.saturating_add(STAGE_WILLNEED_WINDOW_BYTES);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (file, bytes_read);
+        }
+    }
+}
+
+fn warm_one_file(
+    file: &mut File,
+    file_len: u64,
+    buf: &mut [u8],
+    config: &WarmConfig<'_>,
+    progress: &mut WarmProgress,
+    pressure_ok_fn: &mut impl FnMut(u64) -> bool,
+) -> FileWarmStop {
+    let mut readahead = FileReadahead::open(file, file_len);
+    let mut touched_this_file = false;
+    loop {
+        if config.cancel.load(Ordering::Acquire) {
+            return FileWarmStop::Canceled;
+        }
+        let n = match file.read(buf) {
+            Ok(0) => return FileWarmStop::Finished,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return FileWarmStop::Finished,
+        };
+        if !touched_this_file {
+            touched_this_file = true;
+            progress.files_touched += 1;
+        }
+        let n_u64 = n as u64;
+        progress.bytes_warmed = progress.bytes_warmed.saturating_add(n_u64);
+        progress.since_check = progress.since_check.saturating_add(n_u64);
+        readahead.advance(file, n_u64);
+
+        if progress.since_check >= config.pressure_recheck_bytes {
+            progress.since_check = 0;
+            let remaining = config
+                .uncached_target_bytes
+                .saturating_sub(progress.bytes_warmed);
+            if !pressure_ok_fn(remaining) {
+                return FileWarmStop::PressureAborted;
+            }
+        }
+    }
+}
+
 fn warm_files_with_pressure_check(
     files: Vec<(PathBuf, u64)>,
     uncached_target_bytes: u64,
@@ -925,100 +1049,51 @@ fn warm_files_with_pressure_check(
     let began = Instant::now();
     let read_window = ThreadStorageReadWindow::start();
     let mut buf = vec![0u8; chunk_bytes.max(4096)];
-    let mut bytes_warmed = 0u64;
-    let mut since_check = 0u64;
-    let mut files_touched = 0usize;
-    let mut aborted_pressure = false;
-    let mut canceled_for_load = false;
+    let config = WarmConfig {
+        uncached_target_bytes,
+        pressure_recheck_bytes,
+        cancel: &cancel,
+    };
+    let mut progress = WarmProgress::default();
 
-    'outer: for (path, file_len) in files {
+    for (path, file_len) in files {
         if cancel.load(Ordering::Acquire) {
-            canceled_for_load = true;
+            progress.canceled_for_load = true;
             break;
         }
         let Ok(mut file) = File::open(&path) else {
             continue;
         };
-        #[cfg(target_os = "linux")]
-        let mut next_willneed_offset = {
-            let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::Sequential);
-            let initial_window = file_len.min(STAGE_WILLNEED_WINDOW_BYTES);
-            if initial_window > 0 {
-                let _ = rustix::fs::fadvise(
-                    &file,
-                    0,
-                    std::num::NonZeroU64::new(initial_window),
-                    rustix::fs::Advice::WillNeed,
-                );
+        match warm_one_file(
+            &mut file,
+            file_len,
+            &mut buf,
+            &config,
+            &mut progress,
+            &mut pressure_ok_fn,
+        ) {
+            FileWarmStop::Finished => {}
+            FileWarmStop::Canceled => {
+                progress.canceled_for_load = true;
+                break;
             }
-            STAGE_WILLNEED_WINDOW_BYTES
-        };
-        #[cfg(not(target_os = "linux"))]
-        let _ = file_len;
-
-        #[cfg(target_os = "linux")]
-        let mut file_offset = 0u64;
-        let mut touched_this_file = false;
-        loop {
-            if cancel.load(Ordering::Acquire) {
-                canceled_for_load = true;
-                break 'outer;
-            }
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if !touched_this_file {
-                        touched_this_file = true;
-                        files_touched += 1;
-                    }
-                    let n_u64 = n as u64;
-                    bytes_warmed = bytes_warmed.saturating_add(n_u64);
-                    since_check = since_check.saturating_add(n_u64);
-                    #[cfg(target_os = "linux")]
-                    {
-                        file_offset = file_offset.saturating_add(n_u64);
-                    }
-
-                    #[cfg(target_os = "linux")]
-                    if file_offset < file_len && file_offset >= next_willneed_offset {
-                        let ahead = (file_len - file_offset).min(STAGE_WILLNEED_WINDOW_BYTES);
-                        if let Some(len) = std::num::NonZeroU64::new(ahead) {
-                            let _ = rustix::fs::fadvise(
-                                &file,
-                                file_offset,
-                                Some(len),
-                                rustix::fs::Advice::WillNeed,
-                            );
-                        }
-                        next_willneed_offset =
-                            file_offset.saturating_add(STAGE_WILLNEED_WINDOW_BYTES);
-                    }
-
-                    if since_check >= pressure_recheck_bytes {
-                        since_check = 0;
-                        let remaining = uncached_target_bytes.saturating_sub(bytes_warmed);
-                        if !pressure_ok_fn(remaining) {
-                            aborted_pressure = true;
-                            break 'outer;
-                        }
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+            FileWarmStop::PressureAborted => {
+                progress.aborted_pressure = true;
+                break;
             }
         }
     }
 
     let physical_storage_read_bytes = read_window
-        .finish(bytes_warmed, false)
+        .finish(progress.bytes_warmed, false)
         .physical_storage_read_bytes;
 
     StageThreadOutcome {
-        bytes_warmed,
-        files_touched,
+        bytes_warmed: progress.bytes_warmed,
+        files_touched: progress.files_touched,
         elapsed_ms: began.elapsed().as_secs_f64() * 1000.0,
-        aborted_pressure,
-        canceled_for_load,
+        aborted_pressure: progress.aborted_pressure,
+        canceled_for_load: progress.canceled_for_load,
         physical_storage_read_bytes,
     }
 }

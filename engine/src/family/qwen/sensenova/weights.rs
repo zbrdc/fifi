@@ -69,9 +69,7 @@ pub(crate) struct Layer {
 impl LoopWeights {
     pub(crate) fn open(weights: std::sync::Arc<GgufWeights>) -> Result<Self, EngError> {
         let header = weights.header();
-        crate::family::gguf_model::expect_architecture(header, ARCHITECTURE, |m| {
-            EngError::Checkpoint(format!("sensenova: {m}"))
-        })?;
+        crate::family::gguf_model::expect_architecture(header, ARCHITECTURE, reject)?;
         let arch = ARCHITECTURE;
         let shape = shape_from_header(header, arch, &LOOP_9B_GEOMETRY)?;
         let plan = LoopPlan::from_header(&weights, header, arch)?;
