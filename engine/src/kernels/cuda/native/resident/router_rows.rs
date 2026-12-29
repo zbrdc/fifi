@@ -19,6 +19,7 @@
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 
+use super::super::product;
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
 /// The most rows of one strided launch: the decode kernel only (the tiled kernel starts at 8).
@@ -82,12 +83,6 @@ pub(in crate::kernels::cuda) fn router_logits_strided_launch(
     if !shape_ok {
         return Err(invalid_argument());
     }
-    let product = |factors: &[usize]| {
-        factors
-            .iter()
-            .try_fold(1usize, |acc, factor| acc.checked_mul(*factor))
-            .ok_or_else(invalid_argument)
-    };
     let x_bytes = product(&[io.m, io.hidden, 4])?;
     let w_bytes = product(&[io.n_expert, io.hidden, 4])?;
     let logits_bytes = (io.m - 1)

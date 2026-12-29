@@ -262,16 +262,10 @@ fn check_scan(io: &GdnScanSeqRaw<'_>) -> Result<(), DeviceFailure> {
     if let Some(decay) = &io.decay {
         reads.push((&decay.rows, need.decay));
     }
-    let fits = |range: &RawRange<'_>, bytes: usize| {
-        range.bytes() >= bytes && range.offset().is_multiple_of(4)
-    };
-    let fitted = reads.iter().all(|(range, bytes)| fits(range, *bytes))
-        && fits(&io.state, need.state)
-        && fits(&io.o_out, need.o_out)
-        && io
-            .status
-            .as_ref()
-            .is_none_or(|s| s.bytes() >= 4 && s.offset().is_multiple_of(4));
+    let fitted = reads.iter().all(|(range, bytes)| range.fits(*bytes, 4))
+        && io.state.fits(need.state, 4)
+        && io.o_out.fits(need.o_out, 4)
+        && io.status.as_ref().is_none_or(|s| s.fits(4, 4));
     let state = Span::of(&io.state, need.state);
     let out = Span::of(&io.o_out, need.o_out);
     let reads: Vec<Span> = reads

@@ -1,6 +1,7 @@
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 
+use super::super::size;
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
 /// Mirror of `inference_cuda_attn_full_rows_args` in `attn_full_rows.h`, field for field.
@@ -112,7 +113,6 @@ fn extent(
     off: c_int,
     width: usize,
 ) -> Result<usize, DeviceFailure> {
-    let size = |n: c_int| usize::try_from(n).map_err(|_| invalid_argument());
     let before = size(ints.m)?.checked_sub(1).ok_or_else(invalid_argument)?;
     let ld = size(ld)?;
     let off = size(off)?;
@@ -125,7 +125,6 @@ fn extent(
 }
 
 fn extents(ints: &AttnFullRowsInts) -> Result<Extents, DeviceFailure> {
-    let size = |n: c_int| usize::try_from(n).map_err(|_| invalid_argument());
     let head_dim = size(ints.head_dim)?;
     let width = |heads: c_int| {
         size(heads)?

@@ -20,6 +20,7 @@
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 
+use super::super::size;
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
 /// Mirror of `inference_cuda_swiglu_rows_args` in `swiglu_rows.h`, field for field.
@@ -72,7 +73,6 @@ pub(in crate::kernels::cuda) struct SwigluRowsRaw<'a> {
 }
 
 fn extents(ints: &SwigluRowsInts) -> Result<(usize, usize), DeviceFailure> {
-    let size = |n: c_int| usize::try_from(n).map_err(|_| invalid_argument());
     let before = size(ints.rows)?
         .checked_sub(1)
         .ok_or_else(invalid_argument)?;

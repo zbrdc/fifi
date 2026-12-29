@@ -200,19 +200,16 @@ fn sparse_decode_launch_with_mode(
     score_ordered: bool,
 ) -> Result<(), DeviceFailure> {
     let e = sparse_decode_extents(&io.ints)?;
-    let fits = |range: &RawRange<'_>, need: usize, align: usize| {
-        range.bytes >= need && range.offset.is_multiple_of(align)
-    };
-    if !(fits(&io.q, e.q_out, 16)
-        && fits(&io.k_codes, e.codes, 4)
-        && fits(&io.k_scales, e.scales, 2)
-        && fits(&io.v_codes, e.codes, 4)
-        && fits(&io.v_scales, e.scales, 2)
-        && fits(&io.indices, e.indices, 4)
-        && fits(&io.counts, size(io.ints.n_kv_head)? * 4, 4)
-        && fits(&io.out, e.q_out, 16)
-        && io.proj.as_ref().is_none_or(|proj| fits(proj, e.gate, 4))
-        && fits(&io.status, 4, 4))
+    if !(io.q.fits(e.q_out, 16)
+        && io.k_codes.fits(e.codes, 4)
+        && io.k_scales.fits(e.scales, 2)
+        && io.v_codes.fits(e.codes, 4)
+        && io.v_scales.fits(e.scales, 2)
+        && io.indices.fits(e.indices, 4)
+        && io.counts.fits(size(io.ints.n_kv_head)? * 4, 4)
+        && io.out.fits(e.q_out, 16)
+        && io.proj.as_ref().is_none_or(|proj| proj.fits(e.gate, 4))
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -328,20 +325,17 @@ fn sparse_decode_split_launch_with_mode(
             .ok_or_else(invalid_argument)?,
         4,
     ])?;
-    let fits = |range: &RawRange<'_>, need: usize, align: usize| {
-        range.bytes >= need && range.offset.is_multiple_of(align)
-    };
-    if !(fits(&io.q, e.q_out, 16)
-        && fits(&io.k_codes, e.codes, 4)
-        && fits(&io.k_scales, e.scales, 2)
-        && fits(&io.v_codes, e.codes, 4)
-        && fits(&io.v_scales, e.scales, 2)
-        && fits(&io.indices, e.indices, 4)
-        && fits(&io.counts, size(io.ints.n_kv_head)? * 4, 4)
-        && fits(&io.part, part_bytes, 4)
-        && fits(&io.out, e.q_out, 16)
-        && io.proj.as_ref().is_none_or(|proj| fits(proj, e.gate, 4))
-        && fits(&io.status, 4, 4))
+    if !(io.q.fits(e.q_out, 16)
+        && io.k_codes.fits(e.codes, 4)
+        && io.k_scales.fits(e.scales, 2)
+        && io.v_codes.fits(e.codes, 4)
+        && io.v_scales.fits(e.scales, 2)
+        && io.indices.fits(e.indices, 4)
+        && io.counts.fits(size(io.ints.n_kv_head)? * 4, 4)
+        && io.part.fits(part_bytes, 4)
+        && io.out.fits(e.q_out, 16)
+        && io.proj.as_ref().is_none_or(|proj| proj.fits(e.gate, 4))
+        && io.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }

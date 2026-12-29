@@ -1462,23 +1462,20 @@ fn check_attn_prep_rows_for(
     let q = mul(mul(mul(m, heads)?, head_dim)?, 4)?;
     let rows = mul(mul(mul(cache_rows, kv)?, head_dim)?, 4)?;
     let inv_freq = mul(cvt(io.ints.n_rot)? / 2, 4)?;
-    let fits = |range: &RawRange<'_>, bytes: usize, align: usize| {
-        range.bytes >= bytes && range.offset.is_multiple_of(align)
-    };
-    if !(fits(&io.proj, proj, 4)
+    if !(io.proj.fits(proj, 4)
         && io
             .norms
             .as_ref()
-            .is_none_or(|(q_norm, k_norm)| fits(q_norm, norm, 4) && fits(k_norm, norm, 4))
-        && fits(&io.q, q, 16)
-        && fits(&io.k_rows, rows, 16)
-        && fits(&io.v_rows, rows, 16)
-        && fits(&io.pos, 4, 4)
-        && fits(&io.status, 4, 4)
+            .is_none_or(|(q_norm, k_norm)| q_norm.fits(norm, 4) && k_norm.fits(norm, 4))
+        && io.q.fits(q, 16)
+        && io.k_rows.fits(rows, 16)
+        && io.v_rows.fits(rows, 16)
+        && io.pos.fits(4, 4)
+        && io.status.fits(4, 4)
         && io
             .inv_freq
             .as_ref()
-            .is_none_or(|range| fits(range, inv_freq, 4)))
+            .is_none_or(|range| range.fits(inv_freq, 4)))
     {
         return Err(invalid_argument());
     }
