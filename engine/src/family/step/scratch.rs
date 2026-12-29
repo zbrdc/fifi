@@ -108,23 +108,6 @@ pub(crate) trait PhasedAlloc: Alloc {
         last: usize,
         f: impl FnOnce(&Self) -> Result<R, EngError>,
     ) -> Result<R, EngError>;
-
-    fn phase_floats(&self, phase: (usize, usize), count: usize) -> Result<Self::Buf, EngError> {
-        self.in_phase(phase.0, phase.1, |a| a.floats(count))
-    }
-
-    fn phase_q8(
-        &self,
-        phase: (usize, usize),
-        width: usize,
-        rows: usize,
-    ) -> Result<Self::Buf, EngError> {
-        self.in_phase(phase.0, phase.1, |a| a.q8(width, rows))
-    }
-
-    fn phase_bytes(&self, phase: (usize, usize), bytes: usize) -> Result<Self::Buf, EngError> {
-        self.in_phase(phase.0, phase.1, |a| a.bytes(bytes))
-    }
 }
 
 /// Counts and packs phased scratch allocations via [`ArenaCount`], returning total packed bytes.

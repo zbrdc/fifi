@@ -10999,22 +10999,6 @@ pub(crate) fn serial_fallback_budget(
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-pub(crate) fn open_device_state_with_tier_plan(
-    ctx: &CudaContext,
-    family: &str,
-    rows: usize,
-    per_position: u64,
-    keep_free: u64,
-    expert_store: Option<&crate::family::step::expert_store::CompactedExpertStore>,
-    layout: &StepStateLayout,
-) -> Result<(State, StepKvTierPlan), EngError> {
-    let plan =
-        plan_device_kv_tier_for_store(ctx, family, rows, per_position, keep_free, expert_store)?;
-    let state = State::from_layout(&Zeroed(OnDevice(ctx)), layout)?;
-    Ok((state, plan))
-}
-
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_step_rows_for_store<P>(
     ctx: &CudaContext,

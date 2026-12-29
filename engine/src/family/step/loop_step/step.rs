@@ -105,6 +105,9 @@ pub(crate) enum Carried {
     Ring(usize),
 }
 
+#[cfg(test)]
+type StageTrace = Vec<(String, Vec<f32>)>;
+
 /// The trunk executor: the resolved weights, the per-visit state and the scratch rows.
 /// Built once per engine; [`Self::reset`] starts a new session on the same buffers, and `decode`
 /// runs one token.
@@ -163,7 +166,7 @@ pub(crate) struct LoopStep<'a> {
     default_session_park_mode: crate::family::session_park::SessionParkMode,
     headroom_bytes: u64,
     #[cfg(test)]
-    stage_trace: RefCell<Option<Vec<(String, Vec<f32>)>>>,
+    stage_trace: RefCell<Option<StageTrace>>,
     #[cfg(test)]
     trace_rows: Cell<usize>,
     family: &'static str,

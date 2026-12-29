@@ -2798,24 +2798,6 @@ impl CompactedExpertStore {
         Ok(())
     }
 
-    /// Shared CUDA Graph replay completion helper: records MoE heat graph-step counters and arms
-    /// per-stream VMM reader fences on `expert_store` whenever a captured graph ran (`now_recorded`).
-    pub(crate) fn finish_graph_replay(
-        ctx: &CudaContext,
-        stream: &DeviceStream,
-        moe_heat: Option<&StepMoeHeat>,
-        expert_store: Option<&Self>,
-        (was_recorded, now_recorded): (bool, bool),
-    ) -> Result<(), EngError> {
-        if let Some(h) = moe_heat {
-            h.record_graph_step(!was_recorded && now_recorded, was_recorded && now_recorded);
-        }
-        if now_recorded && let Some(s) = expert_store {
-            s.record_vmm_graph_replay_fences(ctx, stream)?;
-        }
-        Ok(())
-    }
-
     /// Shared CUDA Graph replay VMM fence helper covering optional `StepCowPool`, optional
     /// `CompactedExpertStore`, and `State` global F16 planes on `stream`.
     pub(crate) fn fence_step_vmm(

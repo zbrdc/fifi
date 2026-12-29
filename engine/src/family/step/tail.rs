@@ -31,6 +31,7 @@ use crate::weights::GgufWeights;
 /// The tensor `name` of `file` as an embedding table of `rows` by `k` on the device, when a
 /// device gather reads its stored type and the device has the room; `None` leaves the gather to
 /// the host.
+#[cfg(test)]
 pub(crate) fn device_table(
     ctx: &CudaContext,
     file: &GgufWeights,
@@ -40,9 +41,10 @@ pub(crate) fn device_table(
     device_table_with_reserve(ctx, file, name, (rows, k), 0)
 }
 
-/// Like [`device_table`], keeping `extra_reserve` additional device bytes free beyond
-/// [`DEVICE.embedding_table_reserve`] (e.g., pooled multi-session recurrent-state reserves) so
-/// uploading an optional device embedding table never eats into another planner's reservation.
+/// Loads tensor `name` of `file` as an embedding table of `rows` by `k` on the device when a
+/// device gather reads its stored type and free memory keeps both
+/// [`DEVICE.embedding_table_reserve`] and `extra_reserve` bytes free. Returns `None` to keep the
+/// gather on the host.
 pub(crate) fn device_table_with_reserve(
     ctx: &CudaContext,
     file: &GgufWeights,
@@ -135,21 +137,6 @@ impl Tail {
         self.chunk
             .as_ref()
             .map_or(0, |(ids, _, _)| ids.bytes() / size_of::<i32>())
-    }
-
-    /// Opens the embedding table `name` of `file` on the device when free memory admits it, with
-    /// scratch for both single-token decode picks and prompt chunks up to `max_rows` tokens.
-    pub(crate) fn open_chunks(
-        ctx: &CudaContext,
-        file: &GgufWeights,
-        name: &str,
-        (rows, k): (usize, usize),
-        max_rows: usize,
-    ) -> Result<Option<Self>, EngError> {
-        let Some(table) = device_table(ctx, file, name, (rows, k))? else {
-            return Ok(None);
-        };
-        Self::from_shared_chunks(ctx, Rc::new(table), rows, max_rows).map(Some)
     }
 
     /// Queues the gather of the row of the token id in `params` into `row`. The caller has
