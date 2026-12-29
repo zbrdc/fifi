@@ -9,6 +9,10 @@ use std::sync::Arc;
 use crate::EngError;
 use crate::digest::FastSha256;
 use crate::family::gguf_model::expect_architecture;
+use crate::family::media_input::{
+    FrameSource, ImageFrameSequence, MediaCapability, MediaContentPart, MediaLimits,
+    decode_image_bytes, validate_data_uri_container,
+};
 use crate::family::mem::resource_ledger::{
     CommittedAllocation, LedgerReservation, PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
     ResourceOwnerId, ResourceOwnerKind,
@@ -715,6 +719,208 @@ pub(crate) trait MmprojEncoder {
         modality: MediaModality,
         payload: &[u8],
     ) -> Result<EncodedMedia, EngError>;
+
+    /// Encodes one decoded video frame sequence into projected rows matching `spec`.
+    fn encode_video_frames(
+        &self,
+        spec: &MmprojSpec,
+        source: &dyn FrameSource,
+    ) -> Result<EncodedMedia, EngError> {
+        let _ = source;
+        Err(EngError::BadRequest(format!(
+            "mmproj: encoder does not support video frame sequences for projector '{}'",
+            spec.projector.label()
+        )))
+    }
+}
+
+/// Family-supplied delimiter tokens placed around each encoded image or video span.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MediaBoundaryTokens {
+    pub(crate) image_start: Vec<u32>,
+    pub(crate) image_end: Vec<u32>,
+    pub(crate) video_start: Vec<u32>,
+    pub(crate) video_end: Vec<u32>,
+}
+
+/// One owned contiguous span of token IDs or encoded multimodal embedding rows.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum OwnedPromptSpan {
+    Tokens(Vec<u32>),
+    Embeds(EncodedMedia),
+}
+
+/// Verified sequence of token and media spans ready to splice into a [`TokenStepper`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AssembledPromptSpans {
+    pub(crate) spans: Vec<OwnedPromptSpan>,
+    pub(crate) mmproj_header_sha256: Option<[u8; 32]>,
+    pub(crate) image_count: usize,
+    pub(crate) video_count: usize,
+}
+
+impl AssembledPromptSpans {
+    /// Borrows owned spans as [`PromptSpan`] slices for feeding or cache-key hashing.
+    pub(crate) fn as_spans(&self) -> Vec<PromptSpan<'_>> {
+        self.spans
+            .iter()
+            .map(|span| match span {
+                OwnedPromptSpan::Tokens(tokens) => PromptSpan::Tokens(tokens),
+                OwnedPromptSpan::Embeds(media) => PromptSpan::from_encoded(media),
+            })
+            .collect()
+    }
+
+    /// Reports whether at least one encoded image or video span is present.
+    pub(crate) fn has_media(&self) -> bool {
+        self.image_count > 0 || self.video_count > 0
+    }
+
+    /// Splices the assembled spans into `stepper` using [`feed_prompt_spans`].
+    pub(crate) fn feed_into(
+        &self,
+        stepper: &mut impl TokenStepper,
+    ) -> Result<PromptSpanFeedSummary, EngError> {
+        let borrowed = self.as_spans();
+        feed_prompt_spans(stepper, &borrowed, self.mmproj_header_sha256)
+    }
+}
+
+fn push_tokens(spans: &mut Vec<OwnedPromptSpan>, tokens: &[u32]) {
+    if tokens.is_empty() {
+        return;
+    }
+    if let Some(OwnedPromptSpan::Tokens(existing)) = spans.last_mut() {
+        existing.extend_from_slice(tokens);
+    } else {
+        spans.push(OwnedPromptSpan::Tokens(tokens.to_vec()));
+    }
+}
+
+fn precheck_multimodal_parts(
+    parts: &[MediaContentPart],
+    capability: MediaCapability,
+    limits: &MediaLimits,
+    has_spec: bool,
+    has_encoder: bool,
+) -> Result<(), EngError> {
+    for (idx, part) in parts.iter().enumerate() {
+        match part {
+            MediaContentPart::Text(_) => {}
+            MediaContentPart::Image(uri) => {
+                if !capability.accepts_images {
+                    return Err(EngError::BadRequest(format!(
+                        "content[{idx}]: model endpoint does not accept image inputs"
+                    )));
+                }
+                let _ = validate_data_uri_container(uri)?;
+                if !has_spec || !has_encoder {
+                    return Err(EngError::BadRequest(format!(
+                        "content[{idx}]: image input requires a loaded mmproj spec and encoder"
+                    )));
+                }
+            }
+            MediaContentPart::VideoFrames(frames) => {
+                if !capability.accepts_video {
+                    return Err(EngError::BadRequest(format!(
+                        "content[{idx}]: model endpoint does not accept video inputs"
+                    )));
+                }
+                if frames.is_empty() {
+                    return Err(EngError::BadRequest(format!(
+                        "content[{idx}].video_frames must not be empty"
+                    )));
+                }
+                if frames.len() > limits.max_frames {
+                    return Err(EngError::BadRequest(format!(
+                        "content[{idx}].video_frames length {} exceeds limit {}",
+                        frames.len(),
+                        limits.max_frames
+                    )));
+                }
+                for frame in frames {
+                    let _ = validate_data_uri_container(frame)?;
+                }
+                if !has_spec || !has_encoder {
+                    return Err(EngError::BadRequest(format!(
+                        "content[{idx}]: video input requires a loaded mmproj spec and encoder"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_encoded_width(encoded: &EncodedMedia, spec: &MmprojSpec) -> Result<(), EngError> {
+    let expected = spec.geometry.projection_dim;
+    if encoded.row_width() != expected {
+        return Err(EngError::BadRequest(format!(
+            "mmproj: encoded row_width {} does not match projection_dim {expected}",
+            encoded.row_width()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates multimodal parts upfront, tokenizes text, encodes media, and inserts boundary tokens.
+///
+/// Precheck failures return before invoking `tokenize` or `encoder`.
+pub(crate) fn assemble_prompt_spans<F>(
+    parts: &[MediaContentPart],
+    capability: MediaCapability,
+    limits: &MediaLimits,
+    spec: Option<&MmprojSpec>,
+    encoder: Option<&dyn MmprojEncoder>,
+    boundaries: &MediaBoundaryTokens,
+    mut tokenize: F,
+) -> Result<AssembledPromptSpans, EngError>
+where
+    F: FnMut(&str) -> Result<Vec<u32>, EngError>,
+{
+    limits.validate()?;
+    precheck_multimodal_parts(parts, capability, limits, spec.is_some(), encoder.is_some())?;
+    let mut spans = Vec::new();
+    let mut image_count = 0usize;
+    let mut video_count = 0usize;
+    for part in parts {
+        match part {
+            MediaContentPart::Text(text) => push_tokens(&mut spans, &tokenize(text)?),
+            MediaContentPart::Image(uri) => {
+                let spec = spec.expect("prechecked media spec");
+                let encoder = encoder.expect("prechecked media encoder");
+                let encoded = encoder.encode(spec, MediaModality::Image, &uri.bytes)?;
+                verify_encoded_width(&encoded, spec)?;
+                push_tokens(&mut spans, &boundaries.image_start);
+                spans.push(OwnedPromptSpan::Embeds(encoded));
+                push_tokens(&mut spans, &boundaries.image_end);
+                image_count = image_count.saturating_add(1);
+            }
+            MediaContentPart::VideoFrames(frames) => {
+                let spec = spec.expect("prechecked media spec");
+                let encoder = encoder.expect("prechecked media encoder");
+                let mut decoded = Vec::with_capacity(frames.len());
+                for frame in frames {
+                    decoded.push(decode_image_bytes(frame.mime, &frame.bytes, limits)?);
+                }
+                let seq = ImageFrameSequence::new(decoded);
+                let encoded = encoder.encode_video_frames(spec, &seq)?;
+                verify_encoded_width(&encoded, spec)?;
+                push_tokens(&mut spans, &boundaries.video_start);
+                spans.push(OwnedPromptSpan::Embeds(encoded));
+                push_tokens(&mut spans, &boundaries.video_end);
+                video_count = video_count.saturating_add(1);
+            }
+        }
+    }
+    let mmproj_header_sha256 = (image_count > 0 || video_count > 0)
+        .then(|| spec.expect("prechecked media spec").header_sha256);
+    Ok(AssembledPromptSpans {
+        spans,
+        mmproj_header_sha256,
+        image_count,
+        video_count,
+    })
 }
 
 /// Fail-closed CPU reference placeholder until media decoding and ViT execution land.
@@ -1271,5 +1477,170 @@ mod tests {
         .expect_err("zero projector digest must fail");
         assert!(matches!(zero_proj_err, EngError::BadRequest(_)));
         assert!(supported.events.is_empty());
+    }
+
+    #[test]
+    fn assemble_prompt_spans_coalesces_text_and_validates_before_side_effects() {
+        use crate::family::media_input::{DataUri, MediaMime};
+        use std::cell::Cell;
+
+        let text_parts = vec![
+            MediaContentPart::Text("hi ".to_owned()),
+            MediaContentPart::Text(String::new()),
+            MediaContentPart::Text("there".to_owned()),
+        ];
+        let assembled = assemble_prompt_spans(
+            &text_parts,
+            MediaCapability::TEXT_ONLY,
+            &MediaLimits::DEFAULT,
+            None,
+            None,
+            &MediaBoundaryTokens::default(),
+            |s| Ok(s.bytes().map(u32::from).collect()),
+        )
+        .expect("text-only assembly");
+        assert!(!assembled.has_media());
+        assert_eq!(assembled.mmproj_header_sha256, None);
+        assert_eq!(assembled.spans.len(), 1);
+        let mut stepper = MockStepper {
+            supports_embeds: false,
+            events: Vec::new(),
+        };
+        let summary = assembled.feed_into(&mut stepper).expect("feed text-only");
+        assert!(summary.allow_token_only_prefix_reuse);
+        assert_eq!(summary.total_rows, 8);
+        assert_eq!(summary.prefix_cache_key, None);
+
+        let header = build_gguf_header(
+            &valid_clip_kvs(),
+            &[
+                ("v.patch_embd.weight", &[14, 14, 3, 64], 0),
+                ("v.blk.0.attn_qkv.weight", &[64, 192], 0),
+                ("v.blk.1.attn_qkv.weight", &[64, 192], 0),
+                ("mm.0.weight", &[64, 32], 0),
+            ],
+        );
+        let spec = MmprojSpec::from_header(&header).expect("spec");
+        let ppm = b"P6\n1 1\n255\n\x01\x02\x03".to_vec();
+        let uri = DataUri {
+            mime: MediaMime::Ppm,
+            bytes: ppm.clone(),
+            digest: [0x11u8; 32],
+        };
+        let bad_uri = DataUri {
+            mime: MediaMime::Png,
+            bytes: ppm,
+            digest: [0x22u8; 32],
+        };
+
+        let ref_enc = CpuReferenceMmprojEncoder;
+        let vid_err = ref_enc
+            .encode_video_frames(&spec, &ImageFrameSequence::new(Vec::new()))
+            .expect_err("default encode_video_frames must fail");
+        assert!(matches!(vid_err, EngError::BadRequest(_)));
+
+        struct CountingEncoder {
+            calls: Cell<usize>,
+            width: usize,
+        }
+        impl MmprojEncoder for CountingEncoder {
+            fn encode(
+                &self,
+                _spec: &MmprojSpec,
+                _modality: MediaModality,
+                _payload: &[u8],
+            ) -> Result<EncodedMedia, EngError> {
+                self.calls.set(self.calls.get() + 1);
+                EncodedMedia::new(
+                    vec![0.5f32; self.width],
+                    1,
+                    self.width,
+                    (1, 1, 1),
+                    [0x77u8; 32],
+                )
+            }
+        }
+
+        let enc_ok = CountingEncoder {
+            calls: Cell::new(0),
+            width: spec.geometry.projection_dim,
+        };
+        let tok_calls = Cell::new(0usize);
+        let fail_cases = [
+            (
+                vec![
+                    MediaContentPart::Text("a".to_owned()),
+                    MediaContentPart::Image(uri.clone()),
+                ],
+                MediaCapability::TEXT_ONLY,
+                Some(&spec),
+                Some(&enc_ok as &dyn MmprojEncoder),
+            ),
+            (
+                vec![
+                    MediaContentPart::Text("a".to_owned()),
+                    MediaContentPart::Image(uri.clone()),
+                ],
+                MediaCapability::IMAGE_ONLY,
+                None,
+                None,
+            ),
+            (
+                vec![
+                    MediaContentPart::Text("a".to_owned()),
+                    MediaContentPart::Image(bad_uri),
+                ],
+                MediaCapability::IMAGE_ONLY,
+                Some(&spec),
+                Some(&enc_ok as &dyn MmprojEncoder),
+            ),
+            (
+                vec![
+                    MediaContentPart::Text("a".to_owned()),
+                    MediaContentPart::VideoFrames(Vec::new()),
+                ],
+                MediaCapability::IMAGE_AND_VIDEO,
+                Some(&spec),
+                Some(&enc_ok as &dyn MmprojEncoder),
+            ),
+        ];
+        for (parts, cap, sp, en) in fail_cases {
+            let err = assemble_prompt_spans(
+                &parts,
+                cap,
+                &MediaLimits::DEFAULT,
+                sp,
+                en,
+                &MediaBoundaryTokens::default(),
+                |_| {
+                    tok_calls.set(tok_calls.get() + 1);
+                    Ok(vec![1])
+                },
+            )
+            .expect_err("precheck must fail");
+            assert!(matches!(err, EngError::BadRequest(_)));
+        }
+        assert_eq!(tok_calls.get(), 0);
+        assert_eq!(enc_ok.calls.get(), 0);
+
+        let wrong_width_enc = CountingEncoder {
+            calls: Cell::new(0),
+            width: spec.geometry.projection_dim + 1,
+        };
+        let width_err = assemble_prompt_spans(
+            &[MediaContentPart::Image(uri)],
+            MediaCapability::IMAGE_ONLY,
+            &MediaLimits::DEFAULT,
+            Some(&spec),
+            Some(&wrong_width_enc),
+            &MediaBoundaryTokens::default(),
+            |_| Ok(Vec::new()),
+        )
+        .expect_err("row_width mismatch must fail");
+        assert!(
+            width_err
+                .describe()
+                .contains("does not match projection_dim")
+        );
     }
 }

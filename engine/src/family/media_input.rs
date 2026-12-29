@@ -326,6 +326,7 @@ impl FrameSource for ImageFrameSequence {
 pub(crate) enum MediaContentPart {
     Text(String),
     Image(DataUri),
+    VideoFrames(Vec<DataUri>),
 }
 
 fn raw_digest(mime: MediaMime, bytes: &[u8]) -> [u8; 32] {
@@ -546,6 +547,23 @@ pub(crate) fn decode_ppm_p6(bytes: &[u8], limits: &MediaLimits) -> Result<RgbIma
     RgbImage::from_rgb8(width, height, body.to_vec())
 }
 
+fn validate_container_mime(declared: MediaMime, bytes: &[u8]) -> Result<ImageContainer, EngError> {
+    let sniffed = sniff_container(bytes)?;
+    if sniffed != declared.expected_container() {
+        return Err(EngError::BadRequest(format!(
+            "declared media MIME '{}' does not match sniffed container '{}'",
+            declared.as_str(),
+            sniffed.label()
+        )));
+    }
+    Ok(sniffed)
+}
+
+/// Verifies that sniffed container magic matches the declared MIME type of a [`DataUri`].
+pub(crate) fn validate_data_uri_container(uri: &DataUri) -> Result<ImageContainer, EngError> {
+    validate_container_mime(uri.mime, &uri.bytes)
+}
+
 /// Validates container magic against `declared` and decodes `P6` PPM payloads.
 ///
 /// Compressed formats (`PNG`, `JPEG`, `WebP`) fail closed with an explicit unsupported-codec error.
@@ -562,14 +580,7 @@ pub(crate) fn decode_image_bytes(
             limits.max_encoded_bytes
         )));
     }
-    let sniffed = sniff_container(bytes)?;
-    if sniffed != declared.expected_container() {
-        return Err(EngError::BadRequest(format!(
-            "declared media MIME '{}' does not match sniffed container '{}'",
-            declared.as_str(),
-            sniffed.label()
-        )));
-    }
+    let sniffed = validate_container_mime(declared, bytes)?;
     match sniffed {
         ImageContainer::PpmP6 => decode_ppm_p6(bytes, limits),
         ImageContainer::Png => {
@@ -916,9 +927,50 @@ pub(crate) fn preprocess_video(
     })
 }
 
+fn parse_video_frames_part(
+    obj: &serde_json::Map<String, Value>,
+    idx: usize,
+    capability: MediaCapability,
+    limits: &MediaLimits,
+) -> Result<MediaContentPart, EngError> {
+    if !capability.accepts_video {
+        return Err(EngError::BadRequest(format!(
+            "content[{idx}]: model endpoint does not accept video inputs"
+        )));
+    }
+    let frames = obj
+        .get("video_frames")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            EngError::BadRequest(format!("content[{idx}].video_frames must be an array"))
+        })?;
+    if frames.is_empty() {
+        return Err(EngError::BadRequest(format!(
+            "content[{idx}].video_frames must not be empty"
+        )));
+    }
+    if frames.len() > limits.max_frames {
+        return Err(EngError::BadRequest(format!(
+            "content[{idx}].video_frames length {} exceeds limit {}",
+            frames.len(),
+            limits.max_frames
+        )));
+    }
+    let mut parsed = Vec::with_capacity(frames.len());
+    for (frame_idx, frame) in frames.iter().enumerate() {
+        let url = frame.as_str().ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "content[{idx}].video_frames[{frame_idx}] must be a string"
+            ))
+        })?;
+        parsed.push(parse_data_uri(url, limits)?);
+    }
+    Ok(MediaContentPart::VideoFrames(parsed))
+}
+
 /// Parses OpenAI-style `content` part objects gated by `capability`.
 ///
-/// Rejects image parts with `BadRequest` on text-only endpoints rather than dropping them silently.
+/// Rejects image and video parts with `BadRequest` on endpoints lacking the required capability.
 pub(crate) fn parse_multimodal_parts(
     parts: &[Value],
     capability: MediaCapability,
@@ -958,6 +1010,9 @@ pub(crate) fn parse_multimodal_parts(
                         ))
                     })?;
                 out.push(MediaContentPart::Image(parse_data_uri(url, limits)?));
+            }
+            "video_frames" => {
+                out.push(parse_video_frames_part(obj, idx, capability, limits)?);
             }
             other => {
                 return Err(EngError::BadRequest(format!(
@@ -1330,6 +1385,93 @@ mod tests {
             }
             .validate()
             .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_video_frames_validates_capability_bounds_and_container() {
+        let ppm_a = make_ppm(1, 1, None, &[10, 20, 30]);
+        let ppm_b = make_ppm(1, 1, None, &[40, 50, 60]);
+        let uri_a = format!(
+            "data:image/x-portable-pixmap;base64,{}",
+            BASE64_STD.encode(&ppm_a)
+        );
+        let uri_b = format!(
+            "data:image/x-portable-pixmap;base64,{}",
+            BASE64_STD.encode(&ppm_b)
+        );
+        let parts = vec![json!({"type": "video_frames", "video_frames": [uri_a, uri_b]})];
+
+        for cap in [MediaCapability::TEXT_ONLY, MediaCapability::IMAGE_ONLY] {
+            let err = parse_multimodal_parts(&parts, cap, &MediaLimits::DEFAULT)
+                .expect_err("cap without video must reject");
+            assert!(err.describe().contains("does not accept video"), "{err:?}");
+        }
+
+        let parsed = parse_multimodal_parts(
+            &parts,
+            MediaCapability::IMAGE_AND_VIDEO,
+            &MediaLimits::DEFAULT,
+        )
+        .expect("video-capable accepts");
+        assert_eq!(parsed.len(), 1);
+        let MediaContentPart::VideoFrames(frames) = &parsed[0] else {
+            panic!("expected VideoFrames");
+        };
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            validate_data_uri_container(&frames[0]).expect("matching ppm"),
+            ImageContainer::PpmP6
+        );
+        let mismatched = DataUri {
+            mime: MediaMime::Png,
+            bytes: ppm_a.clone(),
+            digest: frames[0].digest,
+        };
+        let mismatch_err =
+            validate_data_uri_container(&mismatched).expect_err("mismatched mime must fail");
+        assert!(
+            mismatch_err.describe().contains("does not match sniffed"),
+            "{mismatch_err:?}"
+        );
+
+        let empty = vec![json!({"type": "video_frames", "video_frames": []})];
+        assert!(
+            parse_multimodal_parts(
+                &empty,
+                MediaCapability::IMAGE_AND_VIDEO,
+                &MediaLimits::DEFAULT
+            )
+            .is_err()
+        );
+        let non_array = vec![json!({"type": "video_frames", "video_frames": "bad"})];
+        assert!(
+            parse_multimodal_parts(
+                &non_array,
+                MediaCapability::IMAGE_AND_VIDEO,
+                &MediaLimits::DEFAULT
+            )
+            .is_err()
+        );
+        let non_string = vec![json!({"type": "video_frames", "video_frames": [123]})];
+        assert!(
+            parse_multimodal_parts(
+                &non_string,
+                MediaCapability::IMAGE_AND_VIDEO,
+                &MediaLimits::DEFAULT
+            )
+            .is_err()
+        );
+        let one_frame_limit = MediaLimits {
+            max_frames: 1,
+            ..MediaLimits::DEFAULT
+        };
+        let limit_err =
+            parse_multimodal_parts(&parts, MediaCapability::IMAGE_AND_VIDEO, &one_frame_limit)
+                .expect_err("exceeding max_frames must fail");
+        assert!(
+            limit_err.describe().contains("exceeds limit 1"),
+            "{limit_err:?}"
         );
     }
 }

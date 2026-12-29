@@ -1098,6 +1098,19 @@ impl MmprojEncoder for GgufMmprojEncoder {
             )),
         }
     }
+
+    fn encode_video_frames(
+        &self,
+        spec: &MmprojSpec,
+        source: &dyn FrameSource,
+    ) -> Result<EncodedMedia, EngError> {
+        if spec.header_sha256 != self.weights.header_sha256 {
+            return Err(EngError::BadRequest(
+                "mmproj: spec header_sha256 does not match loaded encoder weights".to_owned(),
+            ));
+        }
+        Self::encode_video_frames(self, source)
+    }
 }
 
 #[cfg(test)]
@@ -1733,5 +1746,183 @@ mod tests {
         assert_eq!(summary.embed_rows, 1);
         assert!(!summary.allow_token_only_prefix_reuse);
         assert!(summary.prefix_cache_key.is_some());
+    }
+
+    #[test]
+    fn assemble_prompt_spans_end_to_end_image_and_video_matches_direct_encoding() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
+        use serde_json::json;
+
+        use crate::family::media_input::{
+            CLIP_MEAN, CLIP_STD, MediaCapability, parse_multimodal_parts,
+        };
+        use crate::family::mmproj::{MediaBoundaryTokens, assemble_prompt_spans};
+
+        let (kvs, tensors) = qwen_muse_fixture();
+        let file = write_gguf(&kvs, &tensors);
+        let loaded = load_vit_gguf(file.path(), None, None).expect("load qwen/muse");
+        let spec = loaded.meta.spec.clone();
+        let cfg = PreprocessConfig {
+            patch_size: 2,
+            spatial_merge_size: 2,
+            min_pixels: 16,
+            max_pixels: 16,
+            mean: CLIP_MEAN,
+            std: CLIP_STD,
+        };
+        let encoder = GgufMmprojEncoder::new(loaded, cfg, MediaLimits::default()).expect("encoder");
+        let ppm_img = make_ppm_p6(4, 4, 17);
+        let ppm_v1 = make_ppm_p6(4, 4, 29);
+        let ppm_v2 = make_ppm_p6(4, 4, 41);
+        let mut ppm_v2_alt = ppm_v2.clone();
+        let last = ppm_v2_alt.len() - 1;
+        ppm_v2_alt[last] ^= 0x01;
+
+        let data_uri = |bytes: &[u8]| {
+            format!(
+                "data:image/x-portable-pixmap;base64,{}",
+                BASE64_STD.encode(bytes)
+            )
+        };
+        let raw_parts = vec![
+            json!({"type": "text", "text": "a"}),
+            json!({"type": "image_url", "image_url": {"url": data_uri(&ppm_img)}}),
+            json!({"type": "text", "text": "b"}),
+            json!({"type": "video_frames", "video_frames": [data_uri(&ppm_v1), data_uri(&ppm_v2)]}),
+            json!({"type": "text", "text": "c"}),
+        ];
+        let parsed = parse_multimodal_parts(
+            &raw_parts,
+            MediaCapability::IMAGE_AND_VIDEO,
+            &MediaLimits::default(),
+        )
+        .expect("parse multimodal parts");
+        let boundaries = MediaBoundaryTokens {
+            image_start: vec![101],
+            image_end: vec![102],
+            video_start: vec![201, 202],
+            video_end: vec![203],
+        };
+        let assembled = assemble_prompt_spans(
+            &parsed,
+            MediaCapability::IMAGE_AND_VIDEO,
+            &MediaLimits::default(),
+            Some(&spec),
+            Some(&encoder),
+            &boundaries,
+            |text| match text {
+                "a" => Ok(vec![1]),
+                "b" => Ok(vec![2]),
+                "c" => Ok(vec![3]),
+                other => Err(EngError::BadRequest(format!("unexpected text {other}"))),
+            },
+        )
+        .expect("assemble image+video spans");
+
+        assert_eq!(assembled.image_count, 1);
+        assert_eq!(assembled.video_count, 1);
+        assert_eq!(assembled.mmproj_header_sha256, Some(spec.header_sha256));
+
+        struct CaptureStepper {
+            tokens: Vec<u32>,
+            embeds: Vec<(usize, Vec<f32>)>,
+        }
+        impl crate::family::session::TokenStepper for CaptureStepper {
+            const OPERATION: &'static str = "vit_gguf assemble stepper";
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                self.feed_rows(&[token])
+            }
+            fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+                self.tokens.extend_from_slice(tokens);
+                Ok(())
+            }
+            fn supports_embed_rows(&self) -> bool {
+                true
+            }
+            fn feed_embed_rows(&mut self, rows: &[f32], row_width: usize) -> Result<(), EngError> {
+                self.embeds.push((row_width, rows.to_vec()));
+                Ok(())
+            }
+            fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
+                Err(EngError::BadRequest("unused".to_owned()))
+            }
+            fn fed(&self) -> usize {
+                self.tokens.len()
+                    + self
+                        .embeds
+                        .iter()
+                        .map(|(width, rows)| rows.len() / width)
+                        .sum::<usize>()
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.tokens.clear();
+                self.embeds.clear();
+                Ok(())
+            }
+        }
+        let mut capture = CaptureStepper {
+            tokens: Vec::new(),
+            embeds: Vec::new(),
+        };
+        let summary = assembled.feed_into(&mut capture).expect("feed assembled");
+        assert!(!summary.allow_token_only_prefix_reuse);
+        assert_eq!(capture.tokens, vec![1, 101, 102, 2, 201, 202, 203, 3]);
+
+        let direct_img = encoder
+            .encode(&spec, MediaModality::Image, &ppm_img)
+            .expect("direct img");
+        let f1 = decode_image_bytes(MediaMime::Ppm, &ppm_v1, &MediaLimits::default())
+            .expect("decode v1");
+        let f2 = decode_image_bytes(MediaMime::Ppm, &ppm_v2, &MediaLimits::default())
+            .expect("decode v2");
+        let direct_vid = encoder
+            .encode_video_frames(&ImageFrameSequence::new(vec![f1.clone(), f2]))
+            .expect("direct vid");
+        assert_eq!(
+            capture.embeds,
+            vec![
+                (direct_img.row_width(), direct_img.rows().to_vec()),
+                (direct_vid.row_width(), direct_vid.rows().to_vec()),
+            ]
+        );
+
+        let f2_alt = decode_image_bytes(MediaMime::Ppm, &ppm_v2_alt, &MediaLimits::default())
+            .expect("decode v2 alt");
+        assert!(
+            MmprojEncoder::encode_video_frames(
+                &encoder,
+                &{
+                    let mut bad = spec.clone();
+                    bad.header_sha256[0] ^= 0xff;
+                    bad
+                },
+                &ImageFrameSequence::new(vec![f1.clone(), f2_alt.clone()]),
+            )
+            .is_err()
+        );
+        let alt_vid = encoder
+            .encode_video_frames(&ImageFrameSequence::new(vec![f1, f2_alt]))
+            .expect("direct alt vid");
+        let key_orig = summary.prefix_cache_key.expect("orig key");
+        let mut alt_assembled = assembled.clone();
+        assert!(matches!(
+            alt_assembled.spans[3],
+            crate::family::mmproj::OwnedPromptSpan::Embeds(_)
+        ));
+        alt_assembled.spans[3] = crate::family::mmproj::OwnedPromptSpan::Embeds(alt_vid);
+        let key_vid_alt = crate::family::mmproj::prompt_span_cache_key_with_mmproj(
+            &alt_assembled.as_spans(),
+            alt_assembled.mmproj_header_sha256,
+        )
+        .expect("alt vid key");
+        assert_ne!(key_orig, key_vid_alt);
+        let mut wrong_sha = spec.header_sha256;
+        wrong_sha[0] ^= 0x01;
+        let key_sha_alt = crate::family::mmproj::prompt_span_cache_key_with_mmproj(
+            &assembled.as_spans(),
+            Some(wrong_sha),
+        )
+        .expect("alt sha key");
+        assert_ne!(key_orig, key_sha_alt);
     }
 }
