@@ -341,6 +341,12 @@ fn check_backend_override(index: usize, engine: &EngineConfig, errors: &mut Vec<
             "engines[{index}].backend \"vulkan\" requires --features native-vulkan"
         ));
     }
+    if raw == "vulkan" && engine.family != crate::family::step::vulkan_serve::FAMILY {
+        errors.push(format!(
+            "engines[{index}].backend \"vulkan\" is only supported with family {}",
+            crate::family::step::vulkan_serve::FAMILY
+        ));
+    }
     if engine.family == crate::family::step::vulkan_serve::FAMILY
         && matches!(raw, "cuda" | "metal" | "mlx")
     {
@@ -722,5 +728,18 @@ mod tests {
                 "expected incompatible backend error for {incompatible}: {errors:?}"
             );
         }
+
+        let mut foreign = Vec::new();
+        collect_engine_family_errors(
+            0,
+            &sample_engine_config(FAKE_FAMILY, Some("vulkan")),
+            &mut foreign,
+        );
+        assert!(
+            foreign
+                .iter()
+                .any(|e| e.contains("only supported with family vulkan_dense")),
+            "expected fail-closed foreign family error, got {foreign:?}"
+        );
     }
 }

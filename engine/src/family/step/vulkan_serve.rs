@@ -388,9 +388,10 @@ pub fn start_vulkan_dense_entry(
         "qwen2" | "qwen3" | "qwen3vl" => crate::family::QWEN_PROTOCOL,
         _ => ChatProtocol::GENERIC,
     };
-    let bundle = if tokenizer_dir.as_os_str().is_empty() || gguf_select::is_gguf_file(tokenizer_dir)
-    {
+    let bundle = if tokenizer_dir.as_os_str().is_empty() {
         crate::tokenizer::gguf::bundle_from_lone_gguf_for(&gguf_path, protocol)?
+    } else if gguf_select::is_gguf_file(tokenizer_dir) {
+        crate::tokenizer::gguf::bundle_from_lone_gguf_for(tokenizer_dir, protocol)?
     } else {
         TokenizerBundle::load_observed_for(tokenizer_dir, protocol)?
     };

@@ -941,12 +941,18 @@ fn defaults_line(
 }
 
 fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
-    if config.backend.as_deref() == Some("vulkan")
-        && !crate::capability::probe::CompiledBackends::of_this_build().vulkan
-    {
-        return Err(EngError::BadRequest(
-            "engine config: backend \"vulkan\" requires --features native-vulkan".into(),
-        ));
+    if config.backend.as_deref() == Some("vulkan") {
+        if !crate::capability::probe::CompiledBackends::of_this_build().vulkan {
+            return Err(EngError::BadRequest(
+                "engine config: backend \"vulkan\" requires --features native-vulkan".into(),
+            ));
+        }
+        if config.family != crate::family::step::vulkan_serve::FAMILY {
+            return Err(EngError::BadRequest(format!(
+                "engine config: backend \"vulkan\" is only supported with family {}",
+                crate::family::step::vulkan_serve::FAMILY
+            )));
+        }
     }
     match config.family.as_str() {
         muse_glimmer::FAMILY => {

@@ -84,7 +84,7 @@ pub struct FamilyMeta {
     pub kv_cache_slot: KvCacheSlot,
 }
 
-/// Authoritative registration metadata for all 18 families recognized by this build.
+/// Authoritative registration metadata for all 19 family entries recognized by this build.
 pub const FAMILY_METADATA: &[FamilyMeta] = &[
     FamilyMeta {
         // `server::fake` owns this name. The literal keeps the family tree free of a reference
