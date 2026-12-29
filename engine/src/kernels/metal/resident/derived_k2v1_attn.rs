@@ -1332,10 +1332,28 @@ fn plan_exact_tail_call(
     ))
 }
 
-fn plan_merge_combine_call(
-    shared: &Shared,
-    call: &DerivedK2v1MergeCombineCall<'_>,
-) -> Result<([Binding; 10], DerivedK2v1MergeCombineParams), EngError> {
+fn validate_merge_combine_drv(call: &DerivedK2v1MergeCombineCall<'_>) -> Result<u32, EngError> {
+    let s = call.shape;
+    if s.n_pages == 0 {
+        if s.n_splits != 0 || call.drv_m.is_some() || call.drv_l.is_some() || call.drv_v.is_some() {
+            return Err(rule(
+                "n_pages == 0 requires n_splits == 0 and no drv buffers",
+            ));
+        }
+        Ok(0u32)
+    } else {
+        if !(1..=MAX_SPLITS).contains(&s.n_splits)
+            || call.drv_m.is_none()
+            || call.drv_l.is_none()
+            || call.drv_v.is_none()
+        {
+            return Err(rule("n_pages > 0 requires valid n_splits and drv buffers"));
+        }
+        Ok(1u32)
+    }
+}
+
+fn validate_merge_combine_shape(call: &DerivedK2v1MergeCombineCall<'_>) -> Result<u32, EngError> {
     let s = call.shape;
     if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
         || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&s.head_dim)
@@ -1347,48 +1365,15 @@ fn plan_merge_combine_call(
     {
         return Err(rule("invalid derived_k2v1_merge_combine shape"));
     }
-    let has_drv = if s.n_pages == 0 {
-        if s.n_splits != 0 || call.drv_m.is_some() || call.drv_l.is_some() || call.drv_v.is_some() {
-            return Err(rule(
-                "n_pages == 0 requires n_splits == 0 and no drv buffers",
-            ));
-        }
-        0u32
-    } else {
-        if !(1..=MAX_SPLITS).contains(&s.n_splits)
-            || call.drv_m.is_none()
-            || call.drv_l.is_none()
-            || call.drv_v.is_none()
-        {
-            return Err(rule("n_pages > 0 requires valid n_splits and drv buffers"));
-        }
-        1u32
-    };
-    let ex_ml_bytes = s
-        .m_rows
-        .checked_mul(s.n_kv_head)
-        .and_then(|v| v.checked_mul(s.gqa_group))
-        .and_then(|v| v.checked_mul(s.exact_splits))
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| rule("merge_combine ex_ml byte overflow"))?;
-    let ex_v_bytes = ex_ml_bytes
-        .checked_mul(s.head_dim)
-        .ok_or_else(|| rule("merge_combine ex_v byte overflow"))?;
-    let out_bytes = s
-        .m_rows
-        .checked_mul(s.n_kv_head)
-        .and_then(|v| v.checked_mul(s.gqa_group))
-        .and_then(|v| v.checked_mul(s.head_dim))
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| rule("merge_combine out byte overflow"))?;
+    validate_merge_combine_drv(call)
+}
 
-    require_range(shared, "ex_m", &call.ex_m, ex_ml_bytes, RANGE_ALIGN)?;
-    require_range(shared, "ex_l", &call.ex_l, ex_ml_bytes, RANGE_ALIGN)?;
-    require_range(shared, "ex_v", &call.ex_v, ex_v_bytes, RANGE_ALIGN)?;
-    require_range(shared, "out", &call.out, out_bytes, RANGE_ALIGN)?;
-    require_range(shared, "status", &call.status, 4, RANGE_ALIGN)?;
-
-    let mut reads = vec![call.ex_m, call.ex_l, call.ex_v];
+fn validate_merge_combine_optional_ranges<'b>(
+    shared: &Shared,
+    call: &DerivedK2v1MergeCombineCall<'b>,
+    reads: &mut Vec<DeviceRange<'b>>,
+) -> Result<(u32, u32), EngError> {
+    let s = call.shape;
     if let (Some(dm), Some(dl), Some(dv)) = (call.drv_m, call.drv_l, call.drv_v) {
         let drv_ml_bytes = s
             .m_rows
@@ -1444,6 +1429,41 @@ fn plan_merge_combine_call(
     } else {
         0u32
     };
+    Ok((has_sinks, has_proj))
+}
+
+fn plan_merge_combine_call(
+    shared: &Shared,
+    call: &DerivedK2v1MergeCombineCall<'_>,
+) -> Result<([Binding; 10], DerivedK2v1MergeCombineParams), EngError> {
+    let s = call.shape;
+    let has_drv = validate_merge_combine_shape(call)?;
+    let ex_ml_bytes = s
+        .m_rows
+        .checked_mul(s.n_kv_head)
+        .and_then(|v| v.checked_mul(s.gqa_group))
+        .and_then(|v| v.checked_mul(s.exact_splits))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("merge_combine ex_ml byte overflow"))?;
+    let ex_v_bytes = ex_ml_bytes
+        .checked_mul(s.head_dim)
+        .ok_or_else(|| rule("merge_combine ex_v byte overflow"))?;
+    let out_bytes = s
+        .m_rows
+        .checked_mul(s.n_kv_head)
+        .and_then(|v| v.checked_mul(s.gqa_group))
+        .and_then(|v| v.checked_mul(s.head_dim))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("merge_combine out byte overflow"))?;
+
+    require_range(shared, "ex_m", &call.ex_m, ex_ml_bytes, RANGE_ALIGN)?;
+    require_range(shared, "ex_l", &call.ex_l, ex_ml_bytes, RANGE_ALIGN)?;
+    require_range(shared, "ex_v", &call.ex_v, ex_v_bytes, RANGE_ALIGN)?;
+    require_range(shared, "out", &call.out, out_bytes, RANGE_ALIGN)?;
+    require_range(shared, "status", &call.status, 4, RANGE_ALIGN)?;
+
+    let mut reads = vec![call.ex_m, call.ex_l, call.ex_v];
+    let (has_sinks, has_proj) = validate_merge_combine_optional_ranges(shared, call, &mut reads)?;
     let writes = [call.out, call.status];
     check_rw_overlap(&writes, &reads)?;
 
@@ -1552,6 +1572,44 @@ fn plan_gqa_call(
     plan_gqa_call_inner(shared, call, n_pages, n_kv_head, 1, table_shared, false)
 }
 
+fn validate_gqa_tile_dims(s: DerivedK2v1GqaShape) -> Result<(), EngError> {
+    if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
+        || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&s.head_dim)
+        || s.rows == 0
+        || s.k_row_words == 0
+        || s.v_row_words < 2
+        || !(1..=MAX_SPLITS.min(s.rows)).contains(&s.n_splits)
+        || !(1..=MAX_GQA_GROUP).contains(&s.gqa_group)
+        || !s.scale.is_finite()
+        || s.scale <= 0.0
+    {
+        return Err(rule("invalid derived_k2v1_attn_gqa shape"));
+    }
+    Ok(())
+}
+
+fn validate_gqa_grid_bounds(
+    n_pages: usize,
+    n_kv_head: usize,
+    m_rows: usize,
+    page_heads: usize,
+    table_shared: bool,
+    accum_pages: bool,
+) -> Result<(), EngError> {
+    if n_pages == 0
+        || n_pages > MAX_GRID_DIM
+        || n_kv_head == 0
+        || n_kv_head > MAX_GRID_DIM
+        || m_rows == 0
+        || m_rows > MAX_GRID_DIM
+        || (!accum_pages && page_heads > MAX_GRID_DIM)
+        || (accum_pages && table_shared)
+    {
+        return Err(rule("invalid derived_k2v1_attn_gqa shape"));
+    }
+    Ok(())
+}
+
 fn validate_gqa_shape(
     s: DerivedK2v1GqaShape,
     n_pages: usize,
@@ -1570,26 +1628,15 @@ fn validate_gqa_shape(
     } else {
         page_heads
     };
-    if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
-        || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&s.head_dim)
-        || s.rows == 0
-        || s.k_row_words == 0
-        || s.v_row_words < 2
-        || !(1..=MAX_SPLITS.min(s.rows)).contains(&s.n_splits)
-        || !(1..=MAX_GQA_GROUP).contains(&s.gqa_group)
-        || n_pages == 0
-        || n_pages > MAX_GRID_DIM
-        || n_kv_head == 0
-        || n_kv_head > MAX_GRID_DIM
-        || m_rows == 0
-        || m_rows > MAX_GRID_DIM
-        || (!accum_pages && page_heads > MAX_GRID_DIM)
-        || (accum_pages && table_shared)
-        || !s.scale.is_finite()
-        || s.scale <= 0.0
-    {
-        return Err(rule("invalid derived_k2v1_attn_gqa shape"));
-    }
+    validate_gqa_tile_dims(s)?;
+    validate_gqa_grid_bounds(
+        n_pages,
+        n_kv_head,
+        m_rows,
+        page_heads,
+        table_shared,
+        accum_pages,
+    )?;
     let total_parts = out_slots
         .checked_mul(s.n_splits)
         .ok_or_else(|| rule("part count overflow"))?;

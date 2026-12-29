@@ -250,6 +250,16 @@ fn pack_moe_params(
     out
 }
 
+type MoeStrides = ((usize, usize), (usize, usize));
+
+fn pack_moe_header(words: [u32; 12]) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    for (i, w) in words.into_iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct FpQuantMatvecCall<'b> {
     pub(crate) mode: FpQuantMode,
@@ -697,41 +707,34 @@ impl Frame {
             ));
         }
 
-        let pack_header = |mode: u32, coff: usize, soff: usize, cstr: usize, sstr: usize| {
-            let mut out = [0u8; 48];
-            let words = [
-                call.n_pairs as u32,
-                call.hidden as u32,
-                n_used as u32,
-                mode,
-                coff as u32,
-                soff as u32,
-                cstr as u32,
-                sstr as u32,
-                call.caps[0].to_bits(),
-                call.caps[1].to_bits(),
-                call.n_experts as u32,
-                0u32,
-            ];
-            for (i, w) in words.into_iter().enumerate() {
-                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-            }
-            out
-        };
-        let w13_p = pack_header(
+        let w13_p = pack_moe_header([
+            call.n_pairs as u32,
+            call.hidden as u32,
+            n_used as u32,
             call.w13_mode.code(),
-            call.w13_codes_off,
-            call.w13_scales_off,
-            w13_cstride,
-            w13_sstride,
-        );
-        let w2_p = pack_header(
+            call.w13_codes_off as u32,
+            call.w13_scales_off as u32,
+            w13_cstride as u32,
+            w13_sstride as u32,
+            call.caps[0].to_bits(),
+            call.caps[1].to_bits(),
+            call.n_experts as u32,
+            0u32,
+        ]);
+        let w2_p = pack_moe_header([
+            call.n_pairs as u32,
+            call.hidden as u32,
+            n_used as u32,
             call.w2_mode.code(),
-            call.w2_codes_off,
-            call.w2_scales_off,
-            w2_cstride,
-            w2_sstride,
-        );
+            call.w2_codes_off as u32,
+            call.w2_scales_off as u32,
+            w2_cstride as u32,
+            w2_sstride as u32,
+            call.caps[0].to_bits(),
+            call.caps[1].to_bits(),
+            call.n_experts as u32,
+            0u32,
+        ]);
         let k_w13 = shared.kernel(KERNEL_MOE_W13_ROUTED, SOURCE)?;
         let k_w2 = shared.kernel(KERNEL_MOE_W2_ROUTED, SOURCE)?;
         let k_red = shared.kernel(KERNEL_MOE_REDUCE_ROUTED, SOURCE)?;
@@ -802,197 +805,64 @@ impl Frame {
         &mut self,
         call: FpQuantMoeGroupedCall<'_>,
     ) -> Result<(), EngError> {
-        if call.n_tokens == 0
-            || call.max_used == 0
-            || call.n_experts == 0
-            || call.n_pairs == 0
-            || call.hidden == 0
-            || !call.caps[0].is_finite()
-            || call.caps[0] <= 0.0
-            || !call.caps[1].is_finite()
-            || call.caps[1] <= 0.0
-        {
-            return Err(EngError::BadRequest(format!(
-                "invalid Metal fp_quant_moe_grouped geometry: n_tokens={} max_used={} n_experts={} n_pairs={} hidden={} caps={:?}",
-                call.n_tokens, call.max_used, call.n_experts, call.n_pairs, call.hidden, call.caps
-            )));
-        }
-        let Some((w13_cstride, w13_sstride)) =
-            call.w13_mode.byte_lengths(call.n_pairs * 2, call.hidden)
-        else {
-            return Err(EngError::BadRequest(format!(
-                "invalid Metal fp_quant_moe_grouped w13 geometry {:?} {}x{}",
-                call.w13_mode,
-                call.n_pairs * 2,
-                call.hidden
-            )));
-        };
-        let Some((w2_cstride, w2_sstride)) = call.w2_mode.byte_lengths(call.hidden, call.n_pairs)
-        else {
-            return Err(EngError::BadRequest(format!(
-                "invalid Metal fp_quant_moe_grouped w2 geometry {:?} {}x{}",
-                call.w2_mode, call.hidden, call.n_pairs
-            )));
-        };
-
-        let shared = self.shared();
-        require_range(
-            shared,
-            "w13_codes",
-            &call.w13_codes,
-            call.w13_codes_off + w13_cstride * call.n_experts,
-            RANGE_ALIGN,
-        )?;
-        require_range(
-            shared,
-            "w13_scales",
-            &call.w13_scales,
-            call.w13_scales_off + w13_sstride * call.n_experts,
-            RANGE_ALIGN,
-        )?;
-        require_range(
-            shared,
-            "w2_codes",
-            &call.w2_codes,
-            call.w2_codes_off + w2_cstride * call.n_experts,
-            RANGE_ALIGN,
-        )?;
-        require_range(
-            shared,
-            "w2_scales",
-            &call.w2_scales,
-            call.w2_scales_off + w2_sstride * call.n_experts,
-            RANGE_ALIGN,
-        )?;
-        require_range(
-            shared,
-            "x",
-            &call.x,
-            call.n_tokens * call.hidden * 4,
-            RANGE_ALIGN,
-        )?;
-        require_range(
-            shared,
-            "out",
-            &call.out,
-            call.n_tokens * call.hidden * 4,
-            RANGE_ALIGN,
-        )?;
-        require_range(
-            shared,
-            "token_slots",
-            &call.token_slots,
-            call.n_tokens * call.max_used * std::mem::size_of::<FpQuantMoeTokenSlot>(),
-            RANGE_ALIGN,
-        )?;
-        if call.n_groups > 0 {
-            require_range(
-                shared,
-                "mid",
-                &call.mid,
-                call.total_pairs * call.n_pairs * 4,
-                RANGE_ALIGN,
-            )?;
-            require_range(
-                shared,
-                "y_slots",
-                &call.y_slots,
-                call.total_pairs * call.hidden * 4,
-                RANGE_ALIGN,
-            )?;
-            require_range(
-                shared,
-                "groups",
-                &call.groups,
-                call.n_groups * std::mem::size_of::<FpQuantMoeGroup>(),
-                RANGE_ALIGN,
-            )?;
-            require_range(
-                shared,
-                "tile_toks",
-                &call.tile_toks,
-                call.total_pairs * 4,
-                RANGE_ALIGN,
-            )?;
-            if overlaps(&call.mid, &call.x)
-                || overlaps(&call.y_slots, &call.mid)
-                || overlaps(&call.out, &call.y_slots)
-            {
-                return Err(EngError::BadRequest(
-                    "Metal fp_quant_moe_grouped scratch/output buffers overlap".to_owned(),
-                ));
-            }
-        }
-
-        let pack_header = |mode: u32, coff: usize, soff: usize, cstr: usize, sstr: usize| {
-            let mut out = [0u8; 48];
-            let words = [
-                call.n_pairs as u32,
-                call.hidden as u32,
-                call.n_groups as u32,
-                mode,
-                coff as u32,
-                soff as u32,
-                cstr as u32,
-                sstr as u32,
-                call.caps[0].to_bits(),
-                call.caps[1].to_bits(),
-                call.n_tokens as u32,
-                call.max_used as u32,
-            ];
-            for (i, w) in words.into_iter().enumerate() {
-                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-            }
-            out
-        };
-        let w13_p = pack_header(
+        let ((w13_cstride, w13_sstride), (w2_cstride, w2_sstride)) =
+            validate_fp_quant_moe_grouped(self.shared(), &call)?;
+        let w13_p = pack_moe_header([
+            call.n_pairs as u32,
+            call.hidden as u32,
+            call.n_groups as u32,
             call.w13_mode.code(),
-            call.w13_codes_off,
-            call.w13_scales_off,
-            w13_cstride,
-            w13_sstride,
-        );
-        let w2_p = pack_header(
+            call.w13_codes_off as u32,
+            call.w13_scales_off as u32,
+            w13_cstride as u32,
+            w13_sstride as u32,
+            call.caps[0].to_bits(),
+            call.caps[1].to_bits(),
+            call.n_tokens as u32,
+            call.max_used as u32,
+        ]);
+        let w2_p = pack_moe_header([
+            call.n_pairs as u32,
+            call.hidden as u32,
+            call.n_groups as u32,
             call.w2_mode.code(),
-            call.w2_codes_off,
-            call.w2_scales_off,
-            w2_cstride,
-            w2_sstride,
-        );
-        if call
-            .n_tokens
-            .checked_mul(call.hidden)
-            .is_none_or(|n| n > u32::MAX as usize)
-            || call
-                .total_pairs
-                .checked_mul(call.n_pairs)
-                .is_none_or(|n| n > u32::MAX as usize)
-        {
-            return Err(EngError::BadRequest(
-                "Metal fp_quant_moe_grouped activation index exceeds u32".to_owned(),
-            ));
-        }
+            call.w2_codes_off as u32,
+            call.w2_scales_off as u32,
+            w2_cstride as u32,
+            w2_sstride as u32,
+            call.caps[0].to_bits(),
+            call.caps[1].to_bits(),
+            call.n_tokens as u32,
+            call.max_used as u32,
+        ]);
+        self.encode_fp_quant_moe_grouped_passes(&call, &w13_p, &w2_p)
+    }
 
-        let k_w13 = if call.n_groups > 0 {
-            let name = match call.w13_mode {
+    fn encode_fp_quant_moe_grouped_passes(
+        &mut self,
+        call: &FpQuantMoeGroupedCall<'_>,
+        w13_p: &[u8; 48],
+        w2_p: &[u8; 48],
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        let active_kernels = if call.n_groups > 0 {
+            let w13_name = match call.w13_mode {
                 FpQuantMode::Nvfp4 => KERNEL_MOE_W13_GROUPED_NVFP4,
                 FpQuantMode::Mxfp8 => KERNEL_MOE_W13_GROUPED_MXFP8,
             };
-            Some(shared.kernel(name, SOURCE)?)
-        } else {
-            None
-        };
-        let k_w2 = if call.n_groups > 0 {
-            let name = match call.w2_mode {
+            let w2_name = match call.w2_mode {
                 FpQuantMode::Nvfp4 => KERNEL_MOE_W2_GROUPED_NVFP4,
                 FpQuantMode::Mxfp8 => KERNEL_MOE_W2_GROUPED_MXFP8,
             };
-            Some(shared.kernel(name, SOURCE)?)
+            Some((
+                shared.kernel(w13_name, SOURCE)?,
+                shared.kernel(w2_name, SOURCE)?,
+            ))
         } else {
             None
         };
         let k_red = shared.kernel(KERNEL_MOE_REDUCE_GROUPED, SOURCE)?;
-        if let (Some(k_w13), Some(k_w2)) = (k_w13, k_w2) {
+        if let Some((k_w13, k_w2)) = active_kernels {
             self.encode(
                 &k_w13,
                 &[
@@ -1003,7 +873,7 @@ impl Frame {
                     call.groups.binding(),
                     call.tile_toks.binding(),
                 ],
-                &w13_p,
+                w13_p,
                 [
                     call.n_pairs.div_ceil(GROUPED_MMA_ROWS_PER_TG / 2) * GROUPED_MMA_TG_WIDTH,
                     call.n_groups,
@@ -1021,7 +891,7 @@ impl Frame {
                     call.y_slots.binding(),
                     call.groups.binding(),
                 ],
-                &w2_p,
+                w2_p,
                 [
                     call.hidden.div_ceil(GROUPED_MMA_ROWS_PER_TG) * GROUPED_MMA_TG_WIDTH,
                     call.n_groups,
@@ -1039,12 +909,174 @@ impl Frame {
                 call.out.binding(),
                 call.token_slots.binding(),
             ],
-            &w2_p,
+            w2_p,
             [call.hidden.div_ceil(tg_red) * tg_red, call.n_tokens, 1],
             [tg_red, 1, 1],
             1,
         )
     }
+}
+
+fn validate_moe_grouped_geometry(call: &FpQuantMoeGroupedCall<'_>) -> Result<MoeStrides, EngError> {
+    if call.n_tokens == 0
+        || call.max_used == 0
+        || call.n_experts == 0
+        || call.n_pairs == 0
+        || call.hidden == 0
+        || !call.caps[0].is_finite()
+        || call.caps[0] <= 0.0
+        || !call.caps[1].is_finite()
+        || call.caps[1] <= 0.0
+    {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal fp_quant_moe_grouped geometry: n_tokens={} max_used={} n_experts={} n_pairs={} hidden={} caps={:?}",
+            call.n_tokens, call.max_used, call.n_experts, call.n_pairs, call.hidden, call.caps
+        )));
+    }
+    let Some((w13_cstride, w13_sstride)) =
+        call.w13_mode.byte_lengths(call.n_pairs * 2, call.hidden)
+    else {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal fp_quant_moe_grouped w13 geometry {:?} {}x{}",
+            call.w13_mode,
+            call.n_pairs * 2,
+            call.hidden
+        )));
+    };
+    let Some((w2_cstride, w2_sstride)) = call.w2_mode.byte_lengths(call.hidden, call.n_pairs)
+    else {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal fp_quant_moe_grouped w2 geometry {:?} {}x{}",
+            call.w2_mode, call.hidden, call.n_pairs
+        )));
+    };
+    Ok(((w13_cstride, w13_sstride), (w2_cstride, w2_sstride)))
+}
+
+fn validate_moe_grouped_ranges(
+    shared: &Shared,
+    call: &FpQuantMoeGroupedCall<'_>,
+    strides: MoeStrides,
+) -> Result<(), EngError> {
+    let ((w13_cstride, w13_sstride), (w2_cstride, w2_sstride)) = strides;
+    require_range(
+        shared,
+        "w13_codes",
+        &call.w13_codes,
+        call.w13_codes_off + w13_cstride * call.n_experts,
+        RANGE_ALIGN,
+    )?;
+    require_range(
+        shared,
+        "w13_scales",
+        &call.w13_scales,
+        call.w13_scales_off + w13_sstride * call.n_experts,
+        RANGE_ALIGN,
+    )?;
+    require_range(
+        shared,
+        "w2_codes",
+        &call.w2_codes,
+        call.w2_codes_off + w2_cstride * call.n_experts,
+        RANGE_ALIGN,
+    )?;
+    require_range(
+        shared,
+        "w2_scales",
+        &call.w2_scales,
+        call.w2_scales_off + w2_sstride * call.n_experts,
+        RANGE_ALIGN,
+    )?;
+    require_range(
+        shared,
+        "x",
+        &call.x,
+        call.n_tokens * call.hidden * 4,
+        RANGE_ALIGN,
+    )?;
+    require_range(
+        shared,
+        "out",
+        &call.out,
+        call.n_tokens * call.hidden * 4,
+        RANGE_ALIGN,
+    )?;
+    require_range(
+        shared,
+        "token_slots",
+        &call.token_slots,
+        call.n_tokens * call.max_used * std::mem::size_of::<FpQuantMoeTokenSlot>(),
+        RANGE_ALIGN,
+    )?;
+    Ok(())
+}
+
+fn validate_moe_grouped_scratch(
+    shared: &Shared,
+    call: &FpQuantMoeGroupedCall<'_>,
+) -> Result<(), EngError> {
+    if call.n_groups > 0 {
+        require_range(
+            shared,
+            "mid",
+            &call.mid,
+            call.total_pairs * call.n_pairs * 4,
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "y_slots",
+            &call.y_slots,
+            call.total_pairs * call.hidden * 4,
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "groups",
+            &call.groups,
+            call.n_groups * std::mem::size_of::<FpQuantMoeGroup>(),
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "tile_toks",
+            &call.tile_toks,
+            call.total_pairs * 4,
+            RANGE_ALIGN,
+        )?;
+        if overlaps(&call.mid, &call.x)
+            || overlaps(&call.y_slots, &call.mid)
+            || overlaps(&call.out, &call.y_slots)
+        {
+            return Err(EngError::BadRequest(
+                "Metal fp_quant_moe_grouped scratch/output buffers overlap".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_fp_quant_moe_grouped(
+    shared: &Shared,
+    call: &FpQuantMoeGroupedCall<'_>,
+) -> Result<MoeStrides, EngError> {
+    let strides = validate_moe_grouped_geometry(call)?;
+    validate_moe_grouped_ranges(shared, call, strides)?;
+    validate_moe_grouped_scratch(shared, call)?;
+    if call
+        .n_tokens
+        .checked_mul(call.hidden)
+        .is_none_or(|n| n > u32::MAX as usize)
+        || call
+            .total_pairs
+            .checked_mul(call.n_pairs)
+            .is_none_or(|n| n > u32::MAX as usize)
+    {
+        return Err(EngError::BadRequest(
+            "Metal fp_quant_moe_grouped activation index exceeds u32".to_owned(),
+        ));
+    }
+    Ok(strides)
 }
 
 fn plan_fp_quant_matvec(shared: &Shared, call: FpQuantMatvecCall<'_>) -> Result<Plan, EngError> {
