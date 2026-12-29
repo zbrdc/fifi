@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     EngError,
+    family::expert_bank::policy::LayerSlots,
     kernels::{HostPages, MlxKernels, PageRange},
     tensor::{Dtype, ExecutionTensor},
 };
@@ -22,17 +23,10 @@ type Result<T> = std::result::Result<T, EngError>;
 /// The (expert, slot) pairs a route still has to read.
 type SlotWrites = Vec<(u32, usize)>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Entry {
-    expert: u32,
-    used: u64,
-}
-
 pub(super) struct LayerExpertCache {
     layout: ExpertPageLayout,
     pages: HostPages,
-    slots: Vec<Option<Entry>>,
-    tick: u64,
+    slots: LayerSlots,
 }
 
 /// What the cache switch asks for, given the bytes left for it.
@@ -203,49 +197,32 @@ fn fit_allocation<T>(
 /// part of a victim, so the written slots are emptied before the read and stay empty after a
 /// failed read.
 fn commit_reads(
-    slots: &mut Vec<Option<Entry>>,
-    next: Vec<Option<Entry>>,
+    slots: &mut LayerSlots,
+    next: LayerSlots,
     writes: &[(u32, usize)],
     read: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    for &(_, slot) in writes {
-        slots[slot] = None;
-    }
+    let miss_indices: Vec<usize> = writes.iter().map(|&(_, slot)| slot).collect();
+    slots.invalidate(&miss_indices);
     read()?;
     *slots = next;
     Ok(())
 }
 
-fn route_slots(
-    slots: &mut [Option<Entry>],
+fn plan_route(
+    slots: &mut LayerSlots,
     experts: &[u32; ROUTES],
-    tick: u64,
 ) -> Result<([u32; ROUTES], SlotWrites)> {
+    let picks = experts.map(|expert| expert as usize);
+    let (assigned, miss_slots) = slots.assign(&picks)?;
     let mut local = [0; ROUTES];
-    let mut writes = Vec::with_capacity(ROUTES);
-    for (rank, &expert) in experts.iter().enumerate() {
-        let slot = match slots
-            .iter()
-            .position(|entry| entry.is_some_and(|e| e.expert == expert))
-        {
-            Some(slot) => slot,
-            None => {
-                // Protect the entire route, including hits later in rank order.
-                let (slot, _) = slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, entry)| entry.is_none_or(|e| !experts.contains(&e.expert)))
-                    .min_by_key(|(_, entry)| entry.map_or(0, |e| e.used))
-                    .ok_or_else(|| {
-                        EngError::BadRequest("Flint expert cache route has no free slot".into())
-                    })?;
-                writes.push((expert, slot));
-                slot
-            }
-        };
-        slots[slot] = Some(Entry { expert, used: tick });
-        local[rank] = slot as u32;
+    for (dst, slot) in local.iter_mut().zip(assigned) {
+        *dst = slot as u32;
     }
+    let writes = miss_slots
+        .into_iter()
+        .map(|slot| (slots.expert_of(slot) as u32, slot))
+        .collect();
     Ok((local, writes))
 }
 
@@ -256,8 +233,7 @@ impl LayerExpertCache {
         Ok(Self {
             layout,
             pages,
-            slots: vec![None; count],
-            tick: 0,
+            slots: LayerSlots::new(EXPERTS, count, 0),
         })
     }
 
@@ -272,9 +248,8 @@ impl LayerExpertCache {
             operation: "Flint expert cache",
             message: "an earlier stage still holds expert cache pages".into(),
         })?;
-        self.tick += 1;
         let mut next = self.slots.clone();
-        let (local, writes) = route_slots(&mut next, experts, self.tick)?;
+        let (local, writes) = plan_route(&mut next, experts)?;
         let layout = &self.layout;
         commit_reads(&mut self.slots, next, &writes, || {
             source.read_expert_slots(layout, &writes, dst)
@@ -297,7 +272,7 @@ impl LayerExpertCache {
         let result = (|| {
             let (weights, ids) =
                 SwiGlu::import_expert_pages(k, &self.pages, &self.layout.packed, indices)?;
-            let local = k.bound_indices(&ids, self.slots.len() as u32)?;
+            let local = k.bound_indices(&ids, self.slots.slots as u32)?;
             let rows = grouped_experts(k, &weights, x, &local)?;
             k.evaluate(&[&rows])?;
             Ok(rows)
@@ -311,18 +286,21 @@ impl LayerExpertCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::family::expert_bank::policy::NO_SLOT;
 
     #[test]
     fn cache_protects_later_hits_and_evicts_oldest_unselected() {
-        let mut slots = vec![None; 7];
-        let (_, writes) = route_slots(&mut slots, &[10, 11, 12, 13, 14, 15], 1).unwrap();
+        let mut slots = LayerSlots::new(EXPERTS, 7, 0);
+        let (_, writes) = plan_route(&mut slots, &[10, 11, 12, 13, 14, 15]).unwrap();
         assert_eq!(writes.len(), 6);
-        let (local, writes) = route_slots(&mut slots, &[16, 11, 12, 13, 14, 15], 2).unwrap();
+        let (local, writes) = plan_route(&mut slots, &[16, 11, 12, 13, 14, 15]).unwrap();
         assert_eq!(local, [6, 1, 2, 3, 4, 5]);
         assert_eq!(writes, [(16, 6)]);
-        let (local, writes) = route_slots(&mut slots, &[17, 11, 12, 13, 14, 15], 3).unwrap();
+        let (local, writes) = plan_route(&mut slots, &[17, 11, 12, 13, 14, 15]).unwrap();
         assert_eq!(local, [0, 1, 2, 3, 4, 5]);
         assert_eq!(writes, [(17, 0)]);
+        assert_eq!(slots.expert_in_slot(0), Some(17));
+        assert_eq!(slots.expert_in_slot(6), Some(16));
     }
 
     const PER_EXPERT: u64 = 1_769_472;
@@ -421,28 +399,48 @@ mod tests {
         ));
     }
 
-    fn entry(expert: u32) -> Option<Entry> {
-        Some(Entry { expert, used: 1 })
+    fn seeded_slots() -> LayerSlots {
+        let mut slots = LayerSlots::new(EXPERTS, ROUTES, 0);
+        let (_, writes) = plan_route(&mut slots, &[1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(writes.len(), ROUTES);
+        slots
     }
 
     #[test]
     fn a_failed_read_leaves_the_written_slots_empty() {
-        let mut slots = vec![entry(1), entry(2), entry(3)];
+        let mut slots = seeded_slots();
         let mut next = slots.clone();
-        next[1] = entry(9);
-        let failed = commit_reads(&mut slots, next, &[(9, 1)], || {
+        let (_, writes) = plan_route(&mut next, &[1, 9, 3, 4, 5, 6]).unwrap();
+        assert_eq!(writes, [(9, 1)]);
+        let failed = commit_reads(&mut slots, next, &writes, || {
             Err(EngError::BadRequest("read failed".into()))
         });
         assert!(failed.is_err());
-        assert_eq!(slots, [entry(1), None, entry(3)]);
+        assert_eq!(slots.expert_in_slot(0), Some(1));
+        assert_eq!(slots.expert_in_slot(1), None);
+        assert_eq!(slots.expert_in_slot(2), Some(3));
+        assert_eq!(slots.expert_in_slot(3), Some(4));
+        assert_eq!(slots.expert_in_slot(4), Some(5));
+        assert_eq!(slots.expert_in_slot(5), Some(6));
+        assert_eq!(slots.slot_row()[2], NO_SLOT);
+        assert_eq!(slots.slot_row()[9], NO_SLOT);
+        let (local, refill) = plan_route(&mut slots, &[1, 9, 3, 4, 5, 6]).unwrap();
+        assert_eq!(local, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(refill, [(9, 1)]);
+        assert_eq!(slots.expert_in_slot(1), Some(9));
+        assert_eq!(slots.slot_row()[9], 1);
     }
 
     #[test]
     fn a_complete_read_publishes_the_new_slots() {
-        let mut slots = vec![entry(1), entry(2), entry(3)];
+        let mut slots = seeded_slots();
         let mut next = slots.clone();
-        next[1] = entry(9);
-        commit_reads(&mut slots, next.clone(), &[(9, 1)], || Ok(())).unwrap();
+        let (_, writes) = plan_route(&mut next, &[1, 9, 3, 4, 5, 6]).unwrap();
+        assert_eq!(writes, [(9, 1)]);
+        commit_reads(&mut slots, next.clone(), &writes, || Ok(())).unwrap();
         assert_eq!(slots, next);
+        assert_eq!(slots.expert_in_slot(1), Some(9));
+        assert_eq!(slots.slot_row()[2], NO_SLOT);
+        assert_eq!(slots.slot_row()[9], 1);
     }
 }
