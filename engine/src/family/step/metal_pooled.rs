@@ -20,7 +20,6 @@ use crate::family::pooled_sessions::{PartHost, PooledSession, PooledSessions};
 use crate::family::sampler::Sampler;
 use crate::family::scoring::{CompactRow, ScoreOutput, ScoreRequest};
 use crate::family::session::{DecodeSession, Kept, SaveKind, StoreLimits, TokenStepper};
-use crate::family::step::metal_serve::parse_opt_in_flag;
 use crate::kernels::metal::DeviceBuffer as MetalBuffer;
 use crate::sched::job::{DormantReport, PrefixReport};
 use crate::tokenizer::DecodeBatch;
@@ -30,17 +29,32 @@ type Result<T, E = EngError> = std::result::Result<T, E>;
 /// Environment switch opting into multi-session [`PooledSessions`] on shared Metal runners.
 pub(crate) const METAL_POOLED_SESSIONS_ENV: &str = "FIFI_METAL_POOLED_SESSIONS";
 
-/// Parses `FIFI_METAL_POOLED_SESSIONS` (`0`/unset/empty => false, `1` => true).
-pub(crate) fn parse_metal_pooled_sessions(raw: Option<&str>) -> Result<bool, EngError> {
-    parse_opt_in_flag(METAL_POOLED_SESSIONS_ENV, raw)
+/// Parses `FIFI_METAL_POOLED_SESSIONS` (`0`/unset/empty => off, `1` => `Some(2)`, integer `N >= 2`
+/// => `Some(N)`).
+pub(crate) fn parse_metal_pooled_sessions(raw: Option<&str>) -> Result<Option<usize>, EngError> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("0") => Ok(None),
+        Some("1") => Ok(Some(2)),
+        Some(s) if !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) => {
+            match s.parse::<usize>() {
+                Ok(n) if n >= 2 => Ok(Some(n)),
+                _ => Err(EngError::BadRequest(format!(
+                    "engine config: {METAL_POOLED_SESSIONS_ENV} must be 0, 1, or an integer >= 2, got {s:?}"
+                ))),
+            }
+        }
+        Some(other) => Err(EngError::BadRequest(format!(
+            "engine config: {METAL_POOLED_SESSIONS_ENV} must be 0, 1, or an integer >= 2, got {other:?}"
+        ))),
+    }
 }
 
-/// Returns the pooled session cap for `opt_in` and `requested_max_seqs`.
+/// Returns the pooled session cap for `env_cap` and `requested_max_seqs`.
 pub(crate) fn resolve_metal_pooled_max_seqs(
-    opt_in: bool,
+    env_cap: Option<usize>,
     requested_max_seqs: usize,
 ) -> Option<usize> {
-    opt_in.then(|| requested_max_seqs.max(2))
+    env_cap.map(|cap| requested_max_seqs.max(cap).max(2))
 }
 
 /// One sequence's carried device state on a shared [`MetalStepRunner`].
@@ -648,16 +662,51 @@ mod tests {
 
     #[test]
     fn metal_pooled_sessions_opt_in_parser_defaults_off() {
-        assert!(!parse_metal_pooled_sessions(None).expect("none"));
-        assert!(!parse_metal_pooled_sessions(Some("")).expect("empty"));
-        assert!(!parse_metal_pooled_sessions(Some("0")).expect("zero"));
-        assert!(parse_metal_pooled_sessions(Some("1")).expect("one"));
-        assert!(parse_metal_pooled_sessions(Some("yes")).is_err());
-        assert!(parse_metal_pooled_sessions(Some("2")).is_err());
-        assert_eq!(resolve_metal_pooled_max_seqs(false, 1), None);
-        assert_eq!(resolve_metal_pooled_max_seqs(false, 4), None);
-        assert_eq!(resolve_metal_pooled_max_seqs(true, 1), Some(2));
-        assert_eq!(resolve_metal_pooled_max_seqs(true, 4), Some(4));
+        assert_eq!(parse_metal_pooled_sessions(None).expect("none"), None);
+        assert_eq!(parse_metal_pooled_sessions(Some("")).expect("empty"), None);
+        assert_eq!(parse_metal_pooled_sessions(Some("   ")).expect("ws"), None);
+        assert_eq!(parse_metal_pooled_sessions(Some("0")).expect("zero"), None);
+        assert_eq!(
+            parse_metal_pooled_sessions(Some("1")).expect("one"),
+            Some(2)
+        );
+        assert_eq!(
+            parse_metal_pooled_sessions(Some("2")).expect("two"),
+            Some(2)
+        );
+        assert_eq!(
+            parse_metal_pooled_sessions(Some("4")).expect("four"),
+            Some(4)
+        );
+        assert_eq!(
+            parse_metal_pooled_sessions(Some(" 8 ")).expect("eight"),
+            Some(8)
+        );
+        for bad in [
+            "yes",
+            "-1",
+            "+4",
+            "00",
+            "01",
+            "02",
+            "2.5",
+            "99999999999999999999999999",
+        ] {
+            assert!(
+                parse_metal_pooled_sessions(Some(bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        assert_eq!(resolve_metal_pooled_max_seqs(None, 1), None);
+        assert_eq!(resolve_metal_pooled_max_seqs(None, 4), None);
+        assert_eq!(resolve_metal_pooled_max_seqs(Some(2), 1), Some(2));
+        assert_eq!(resolve_metal_pooled_max_seqs(Some(2), 2), Some(2));
+        assert_eq!(resolve_metal_pooled_max_seqs(Some(2), 4), Some(4));
+        assert_eq!(resolve_metal_pooled_max_seqs(Some(2), 8), Some(8));
+        assert_eq!(resolve_metal_pooled_max_seqs(Some(4), 1), Some(4));
+        assert_eq!(resolve_metal_pooled_max_seqs(Some(4), 2), Some(4));
+        assert_eq!(resolve_metal_pooled_max_seqs(Some(4), 4), Some(4));
+        assert_eq!(resolve_metal_pooled_max_seqs(Some(4), 8), Some(8));
     }
 
     #[test]
@@ -1180,6 +1229,92 @@ mod tests {
                         batch.tokens,
                         vec![expected_tok],
                         "mellum fmt={fmt:?} step={step_i} row={row_idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metal_batched_window_four_sessions_match_solo_on_f16_and_int8() {
+        let ctx = 4 * INITIAL_CELLS;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join("muse-window-4sess.gguf");
+        write_synthetic_muse_gguf_with_ctx(&model, ctx as u32);
+        let tok = test_tokenizer(32);
+        let prompts: [Vec<u32>; 4] = [
+            (0..6).map(|i| ((i * 5 + 1) % 30) as u32).collect(),
+            (0..9).map(|i| ((i * 7 + 3) % 30) as u32).collect(),
+            (0..12).map(|i| ((i * 3 + 5) % 30) as u32).collect(),
+            (0..15).map(|i| ((i * 11 + 2) % 30) as u32).collect(),
+        ];
+
+        for fmt in [KvFormat::F16, KV_INT8_G32] {
+            let mut solo_toks = Vec::with_capacity(4);
+            for prompt in &prompts {
+                let mut r = make_host(&model, ctx, fmt);
+                r.feed_rows(&prompt[..prompt.len() - 1]).expect("solo feed");
+                let mut next = *prompt.last().unwrap();
+                let mut emitted = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    let logits = r.logits(next).expect("solo logits");
+                    next = argmax(&logits);
+                    emitted.push(next);
+                }
+                solo_toks.push(emitted);
+                drop(r);
+            }
+
+            let cap =
+                resolve_metal_pooled_max_seqs(parse_metal_pooled_sessions(Some("4")).unwrap(), 1)
+                    .expect("four sessions cap");
+            assert_eq!(cap, 4);
+            let win_host = make_host(&model, ctx, fmt).with_batched_window(true);
+            assert!(
+                win_host.batched(),
+                "muse 4-session host must report batched"
+            );
+            let (mut pooled, mut s0) =
+                open_metal_pooled_sessions(win_host, cap, false).expect("open pooled 4");
+            let mut s1 = pooled.new_session().expect("s1");
+            let mut s2 = pooled.new_session().expect("s2");
+            let mut s3 = pooled.new_session().expect("s3");
+            let mut sessions = [&mut s0, &mut s1, &mut s2, &mut s3];
+            for (s, prompt) in sessions.iter_mut().zip(&prompts) {
+                pooled.reset(s).expect("reset");
+                pooled.prefill(s, prompt).expect("prefill");
+            }
+            let mut g0 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g1 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g2 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let mut g3 =
+                GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(3);
+            let expected_steps: Vec<[u32; 4]> = (0..3)
+                .map(|s| {
+                    [
+                        solo_toks[0][s],
+                        solo_toks[1][s],
+                        solo_toks[2][s],
+                        solo_toks[3][s],
+                    ]
+                })
+                .collect();
+            for (step_i, expected_row) in expected_steps.iter().enumerate() {
+                let mut gens = [&mut g0, &mut g1, &mut g2, &mut g3];
+                let out = pooled
+                    .decode_window(&mut sessions, &mut gens)
+                    .expect("decode_window m=4");
+                assert_eq!(out.len(), 4);
+                for (row_idx, (row, &expected_tok)) in out.into_iter().zip(expected_row).enumerate()
+                {
+                    let batch = row.expect("window row ok");
+                    assert_eq!(
+                        batch.tokens,
+                        vec![expected_tok],
+                        "muse m=4 fmt={fmt:?} step={step_i} row={row_idx}"
                     );
                 }
             }

@@ -380,8 +380,8 @@ where
         ready_note,
     } = spec;
     let pooled_env = std::env::var(METAL_POOLED_SESSIONS_ENV).ok();
-    let pooled_opt_in = parse_metal_pooled_sessions(pooled_env.as_deref())?;
-    let pooled_max_seqs = resolve_metal_pooled_max_seqs(pooled_opt_in, max_seqs);
+    let pooled_cap = parse_metal_pooled_sessions(pooled_env.as_deref())?;
+    let pooled_max_seqs = resolve_metal_pooled_max_seqs(pooled_cap, max_seqs);
     let text_identity = *bundle.identity();
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
