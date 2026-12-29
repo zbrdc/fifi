@@ -3169,6 +3169,46 @@ components:
         mode:
           type: string
           description: The automatic tier-selection note.
+    CassetteSummary:
+      type: object
+      required: [id, kind, arch, entry_count, patch_bytes, active]
+      additionalProperties: false
+      description: Summary of one loaded MoE cassette bundle.
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+        arch:
+          type: string
+        entry_count:
+          type: integer
+        patch_bytes:
+          type: integer
+        active:
+          type: boolean
+    EngineCassetteList:
+      type: object
+      required: [engine, model, active_id, dirty, generation, snapshot_bytes, cassettes]
+      additionalProperties: false
+      description: Cassette registry state for one in-process engine.
+      properties:
+        engine:
+          type: string
+        model:
+          type: string
+        active_id:
+          type: [string, "null"]
+        dirty:
+          type: boolean
+        generation:
+          type: integer
+        snapshot_bytes:
+          type: integer
+        cassettes:
+          type: array
+          items:
+            $ref: "#/components/schemas/CassetteSummary"
 paths:
   /health:
     get:
@@ -4438,6 +4478,241 @@ paths:
           description: Primary operator API key required.
         "404":
           $ref: "#/components/responses/NotFound"
+  /v1/cassettes:
+    get:
+      operationId: listAllCassettes
+      summary: List MoE cassette state across all in-process engines (server extension)
+      description: >-
+        Operator-only extension (primary API key required; tenant keys receive 403).
+        Default-off behind `FIFI_CASSETTES=1`; when disabled, returns `enabled: false`.
+      responses:
+        "200":
+          description: Cassette enablement flag and per-engine cassette summaries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled, engines]
+                additionalProperties: false
+                properties:
+                  enabled:
+                    type: boolean
+                  engines:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/EngineCassetteList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Primary operator API key required.
+  /v1/engines/{id}/cassettes:
+    get:
+      operationId: listEngineCassettes
+      summary: List loaded MoE cassettes for one engine (server extension)
+      description: >-
+        Operator-only extension (primary API key required; tenant keys receive 403).
+        Default-off behind `FIFI_CASSETTES=1`; when disabled, returns `enabled: false`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cassette enablement flag, active generation, and loaded bundles.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled, engine, model, active_id, dirty, generation, snapshot_bytes, cassettes]
+                additionalProperties: false
+                properties:
+                  enabled:
+                    type: boolean
+                  engine:
+                    type: string
+                  model:
+                    type: string
+                  active_id:
+                    type: [string, "null"]
+                  dirty:
+                    type: boolean
+                  generation:
+                    type: integer
+                  snapshot_bytes:
+                    type: integer
+                  cassettes:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CassetteSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Primary operator API key required.
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: loadEngineCassette
+      summary: Validate and register a MoE cassette bundle from disk (server extension)
+      description: >-
+        Operator-only extension (primary API key required; tenant keys receive 403).
+        Requires `FIFI_CASSETTES=1`; returns 503 when disabled. Request body is capped
+        at 8 KiB. Host filesystem paths are not echoed in responses.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, manifest_path]
+              additionalProperties: false
+              properties:
+                id:
+                  type: string
+                manifest_path:
+                  type: string
+      responses:
+        "201":
+          description: Cassette bundle validated and registered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [engine, id, entry_count, patch_bytes, generation]
+                additionalProperties: false
+                properties:
+                  engine:
+                    type: string
+                  id:
+                    type: string
+                  entry_count:
+                    type: integer
+                  patch_bytes:
+                    type: integer
+                  generation:
+                    type: integer
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Primary operator API key required.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Cassette ID conflicts with an active or already-registered cassette.
+        "503":
+          description: Cassettes are disabled (`FIFI_CASSETTES=1` not set).
+  /v1/engines/{id}/cassettes/select:
+    post:
+      operationId: selectEngineCassette
+      summary: Switch the active MoE cassette at a step boundary (server extension)
+      description: >-
+        Operator-only extension (primary API key required; tenant keys receive 403).
+        Requires `FIFI_CASSETTES=1`; returns 503 when disabled. Pass `id: null` (or omit
+        `id`) to revert to base weights. Request body is capped at 8 KiB.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                id:
+                  type: [string, "null"]
+      responses:
+        "200":
+          description: Active cassette switched on the engine worker.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [engine, active_id, generation, snapshot_bytes]
+                additionalProperties: false
+                properties:
+                  engine:
+                    type: string
+                  active_id:
+                    type: [string, "null"]
+                  generation:
+                    type: integer
+                  snapshot_bytes:
+                    type: integer
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Primary operator API key required.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Requested cassette state conflicts with active cassette.
+        "503":
+          description: Cassettes are disabled, engine stopped, or queue overloaded.
+  /v1/engines/{id}/cassettes/{cassette_id}:
+    delete:
+      operationId: removeEngineCassette
+      summary: Unload an inactive MoE cassette from an engine (server extension)
+      description: >-
+        Operator-only extension (primary API key required; tenant keys receive 403).
+        Requires `FIFI_CASSETTES=1`; returns 503 when disabled. Refuses to unload the
+        active cassette (409).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: cassette_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Inactive cassette unloaded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [engine, deleted, generation]
+                additionalProperties: false
+                properties:
+                  engine:
+                    type: string
+                  deleted:
+                    type: string
+                  generation:
+                    type: integer
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Primary operator API key required.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Cannot delete the currently active cassette.
+        "503":
+          description: Cassettes are disabled (`FIFI_CASSETTES=1` not set).
   /v1/hf/search:
     get:
       operationId: searchHubModels
