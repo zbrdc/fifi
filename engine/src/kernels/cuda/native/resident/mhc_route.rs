@@ -179,35 +179,27 @@ pub(in crate::kernels::cuda) fn mhc_route_launch(
     let logits = logit_row * io.rows;
     let route_bytes = ROUTE_FLOATS * F32 * io.rows;
     let input_bytes = rows_extent(io.rows, row_bytes, row_bytes)?;
-    let logits_ok = io.logits.bytes >= logits && io.logits.offset.is_multiple_of(4);
     let mut reads = vec![Span::of(&io.logits, logits)];
     if let Some(bias) = &io.bias {
-        if bias.bytes < logit_row || !bias.offset.is_multiple_of(4) {
+        if !bias.fits(logit_row, 4) {
             return Err(invalid_argument());
         }
         reads.push(Span::of(bias, logit_row));
     }
-    let a_ok = io.a.bytes >= stream_bytes && io.a.offset.is_multiple_of(4);
-    let b_ok = io.b.bytes >= stream_bytes && io.b.offset.is_multiple_of(4);
+    reads.push(Span::of(&io.a, stream_bytes));
+    reads.push(Span::of(&io.b, stream_bytes));
+    let sized = io.logits.fits(logits, 4)
+        && io.a.fits(stream_bytes, 4)
+        && io.b.fits(stream_bytes, 4)
+        && io.input.fits(input_bytes, 4)
+        && io.route.fits(route_bytes, 4);
     let written = [
-        (
-            io.input.bytes >= input_bytes,
-            io.input.offset.is_multiple_of(4),
-            Span::of(&io.input, input_bytes),
-        ),
-        (
-            io.route.bytes >= route_bytes,
-            io.route.offset.is_multiple_of(4),
-            Span::of(&io.route, route_bytes),
-        ),
+        Span::of(&io.input, input_bytes),
+        Span::of(&io.route, route_bytes),
     ];
-    let apart = written.iter().all(|w| {
-        reads.iter().all(|read| read.apart(&w.2))
-            && Span::of(&io.a, stream_bytes).apart(&w.2)
-            && Span::of(&io.b, stream_bytes).apart(&w.2)
-    }) && written[0].2.apart(&written[1].2);
+    let apart = Span::written_apart(&written, &reads);
     let scalars = io.pre_scale.is_finite() && io.iterations <= 32;
-    if !(logits_ok && a_ok && b_ok && apart && scalars) || !written.iter().all(|w| w.0 && w.1) {
+    if !(sized && apart && scalars) {
         return Err(invalid_argument());
     }
     let args = MhcRouteArgsRaw {
@@ -244,14 +236,10 @@ pub(in crate::kernels::cuda) fn mhc_merge_launch(
     let stream_bytes = streams(io.rows, io.ld_ab, io.hidden)?;
     let branch_bytes = rows_extent(io.rows, row_bytes, row_bytes)?;
     let route_bytes = ROUTE_FLOATS * F32 * io.rows;
-    if io.a.bytes < stream_bytes
-        || io.b.bytes < stream_bytes
-        || io.branch.bytes < branch_bytes
-        || io.route.bytes < route_bytes
-        || !io.a.offset.is_multiple_of(4)
-        || !io.b.offset.is_multiple_of(4)
-        || !io.branch.offset.is_multiple_of(4)
-        || !io.route.offset.is_multiple_of(4)
+    if !io.a.fits(stream_bytes, 4)
+        || !io.b.fits(stream_bytes, 4)
+        || !io.branch.fits(branch_bytes, 4)
+        || !io.route.fits(route_bytes, 4)
         || !Span::of(&io.a, stream_bytes).apart(&Span::of(&io.branch, branch_bytes))
         || !Span::of(&io.b, stream_bytes).apart(&Span::of(&io.branch, branch_bytes))
         || !Span::of(&io.route, route_bytes).apart(&Span::of(&io.a, stream_bytes))
@@ -293,12 +281,9 @@ pub(in crate::kernels::cuda) fn mhc_average_launch(
     let row_bytes = row(io.hidden)?;
     let stream_bytes = streams(io.rows, io.ld_ab, io.hidden)?;
     let out_bytes = rows_extent(io.rows, row_bytes, row_bytes)?;
-    if io.a.bytes < stream_bytes
-        || io.b.bytes < stream_bytes
-        || io.out.bytes < out_bytes
-        || !io.a.offset.is_multiple_of(4)
-        || !io.b.offset.is_multiple_of(4)
-        || !io.out.offset.is_multiple_of(4)
+    if !io.a.fits(stream_bytes, 4)
+        || !io.b.fits(stream_bytes, 4)
+        || !io.out.fits(out_bytes, 4)
         || !Span::of(&io.out, out_bytes).apart(&Span::of(&io.a, stream_bytes))
         || !Span::of(&io.out, out_bytes).apart(&Span::of(&io.b, stream_bytes))
     {

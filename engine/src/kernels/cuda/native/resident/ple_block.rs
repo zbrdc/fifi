@@ -130,10 +130,6 @@ pub(in crate::kernels::cuda) struct PleConvRaw<'a> {
     pub(in crate::kernels::cuda) ngram: usize,
 }
 
-fn holds(range: &RawRange<'_>, bytes: usize, align: usize) -> bool {
-    range.bytes >= bytes && range.offset.is_multiple_of(align)
-}
-
 fn int(value: usize) -> Result<c_int, DeviceFailure> {
     c_int::try_from(value).map_err(|_| invalid_argument())
 }
@@ -152,7 +148,7 @@ fn check_rows(call: &PleRowsRaw<'_>) -> Result<(), DeviceFailure> {
     let raw_bytes = call.rows * (call.head_dim / 32 * 18);
     let out = Span::of(&call.out, out_bytes);
     let raw = Span::of(&call.raw, raw_bytes);
-    if !(holds(&call.out, out_bytes, 4) && holds(&call.raw, raw_bytes, 2) && out.apart(&raw)) {
+    if !(call.out.fits(out_bytes, 4) && call.raw.fits(raw_bytes, 2) && out.apart(&raw)) {
         return Err(invalid_argument());
     }
     Ok(())
@@ -202,8 +198,8 @@ fn check_gate(call: &PleGateRaw<'_>) -> Result<(), DeviceFailure> {
         &call.normed,
     ]
     .iter()
-    .all(|range| holds(range, width, 4))
-        && holds(&call.value, value, 4);
+    .all(|range| range.fits(width, 4))
+        && call.value.fits(value, 4);
     let written = [Span::of(&call.gated, width), Span::of(&call.normed, width)];
     let read = [
         Span::of(&call.keys, width),
@@ -257,11 +253,11 @@ fn check_conv(call: &PleConvRaw<'_>) -> Result<(), DeviceFailure> {
     let width = call.width * 4;
     let conv = call.width * call.conv_kernel * 4;
     let ring = call.width * (call.conv_kernel - 1) * call.ngram * 4;
-    let sized = holds(&call.gated, width, 4)
-        && holds(&call.normed, width, 4)
-        && holds(&call.out, width, 4)
-        && holds(&call.conv, conv, 4)
-        && holds(&call.ring, ring, 4);
+    let sized = call.gated.fits(width, 4)
+        && call.normed.fits(width, 4)
+        && call.out.fits(width, 4)
+        && call.conv.fits(conv, 4)
+        && call.ring.fits(ring, 4);
     let written = [Span::of(&call.out, width), Span::of(&call.ring, ring)];
     let read = [
         Span::of(&call.gated, width),

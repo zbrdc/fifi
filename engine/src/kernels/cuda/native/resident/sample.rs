@@ -79,20 +79,18 @@ pub(in crate::kernels::cuda) struct SampleRaw<'a> {
 
 fn check(call: &SampleRaw<'_>) -> Result<(), DeviceFailure> {
     let bytes = call.n.checked_mul(4).ok_or_else(invalid_argument)?;
-    let sized = call.probs.bytes >= bytes && call.logits.bytes >= bytes;
-    let small = |r: &RawRange<'_>| r.bytes >= 4 && r.offset.is_multiple_of(4);
-    let aligned = call.probs.offset.is_multiple_of(4) && call.logits.offset.is_multiple_of(4);
-    let logits = Span::of(&call.logits, bytes);
-    let probs = Span::of(&call.probs, bytes);
-    let outputs = [&call.token, &call.logprob, &call.status];
-    let mut apart = probs.apart(&logits);
-    for (index, range) in outputs.iter().enumerate() {
-        let out = Span::of(range, 4);
-        apart = apart && out.apart(&logits) && out.apart(&probs);
-        for other in outputs.iter().skip(index + 1) {
-            apart = apart && out.apart(&Span::of(other, 4));
-        }
-    }
+    let sized = call.probs.fits(bytes, 4)
+        && call.logits.fits(bytes, 4)
+        && call.token.fits(4, 4)
+        && call.logprob.fits(4, 4)
+        && call.status.fits(4, 4);
+    let written = [
+        Span::of(&call.probs, bytes),
+        Span::of(&call.token, 4),
+        Span::of(&call.logprob, 4),
+        Span::of(&call.status, 4),
+    ];
+    let apart = Span::written_apart(&written, &[Span::of(&call.logits, bytes)]);
     let params = (1..=4_194_304).contains(&call.n)
         && call.temperature.is_finite()
         && call.top_k <= call.n
@@ -100,14 +98,7 @@ fn check(call: &SampleRaw<'_>) -> Result<(), DeviceFailure> {
         && call.top_p <= 1.0
         && call.min_p >= 0.0
         && call.min_p < 1.0;
-    if !(sized
-        && aligned
-        && small(&call.token)
-        && small(&call.logprob)
-        && small(&call.status)
-        && apart
-        && params)
-    {
+    if !(sized && apart && params) {
         return Err(invalid_argument());
     }
     Ok(())
@@ -187,27 +178,22 @@ fn check_shortlist(call: &SampleShortlistRaw<'_>) -> Result<(), DeviceFailure> {
     let bytes = call.count.checked_mul(8).ok_or_else(invalid_argument)?;
     let entries = Span::of(&call.entries, bytes);
     let flag = Span::of(&call.flag, 4);
-    let outs = [&call.token, &call.logprob, &call.status];
-    let mut apart = entries.apart(&flag);
-    for (index, range) in outs.iter().enumerate() {
-        let out = Span::of(range, 4);
-        apart = apart && out.apart(&entries) && out.apart(&flag);
-        for other in outs.iter().skip(index + 1) {
-            apart = apart && out.apart(&Span::of(other, 4));
-        }
-    }
-    let small = |r: &RawRange<'_>| r.bytes >= 4 && r.offset.is_multiple_of(4);
+    let written = [
+        Span::of(&call.token, 4),
+        Span::of(&call.logprob, 4),
+        Span::of(&call.status, 4),
+    ];
+    let apart = entries.apart(&flag) && Span::written_apart(&written, &[entries, flag]);
     let params = (1..=SHORTLIST_MAX).contains(&call.count)
         && call.temperature.is_finite()
         && call.top_k <= call.count
         && call.top_p > 0.0
         && call.top_p <= 1.0;
-    if !(call.entries.bytes >= bytes
-        && call.entries.offset.is_multiple_of(4)
-        && small(&call.flag)
-        && small(&call.token)
-        && small(&call.logprob)
-        && small(&call.status)
+    if !(call.entries.fits(bytes, 4)
+        && call.flag.fits(4, 4)
+        && call.token.fits(4, 4)
+        && call.logprob.fits(4, 4)
+        && call.status.fits(4, 4)
         && apart
         && params)
     {

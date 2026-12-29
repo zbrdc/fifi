@@ -207,19 +207,6 @@ fn needs_block_mass(ints: &SparseBlockMassInts) -> Result<(usize, usize), Device
     ))
 }
 
-fn check_disjoint(written: &[Span], read: &[Span]) -> Result<(), DeviceFailure> {
-    for (i, a) in written.iter().enumerate() {
-        let apart = written[i + 1..]
-            .iter()
-            .chain(read.iter())
-            .all(|b| a.apart(b));
-        if !apart {
-            return Err(invalid_argument());
-        }
-    }
-    Ok(())
-}
-
 pub(in crate::kernels::cuda) fn sparse_topk_launch(
     stream: &RawStream,
     io: SparseTopkDataRaw<'_>,
@@ -244,7 +231,9 @@ pub(in crate::kernels::cuda) fn sparse_topk_launch(
         Span::of(&words.status, 4),
     ];
     let read = [Span::of(&io.scores, scores), Span::of(&words.pos, 4)];
-    check_disjoint(&written, &read)?;
+    if !Span::written_apart(&written, &read) {
+        return Err(invalid_argument());
+    }
     let ints = io.ints;
     let args = SparseTopkArgsRaw {
         scores: io.scores.address().cast_const(),
@@ -289,7 +278,9 @@ pub(in crate::kernels::cuda) fn sparse_block_mass_launch(
         Span::of(&words.status, 4),
     ];
     let read = [Span::of(&io.scores, scores), Span::of(&words.pos, 4)];
-    check_disjoint(&written, &read)?;
+    if !Span::written_apart(&written, &read) {
+        return Err(invalid_argument());
+    }
     let ints = io.ints;
     let args = SparseBlockMassArgsRaw {
         scores: io.scores.address().cast_const(),
@@ -358,7 +349,9 @@ pub(in crate::kernels::cuda) fn sparse_topk_packed_launch(
         written.push(Span::of(keys, indices));
     }
     let read = [Span::of(&io.scores, scores), Span::of(&words.pos, 4)];
-    check_disjoint(&written, &read)?;
+    if !Span::written_apart(&written, &read) {
+        return Err(invalid_argument());
+    }
     let ints = io.ints;
     let args = SparseTopkPackedArgsRaw {
         scores: io.scores.address().cast_const(),
