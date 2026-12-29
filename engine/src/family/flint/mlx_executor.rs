@@ -196,6 +196,30 @@ impl FlintExecutor {
         Step::new(&mut self.model, &mut st.state)
     }
 
+    #[cfg(test)]
+    pub(super) fn step_solo_logits(
+        &mut self,
+        st: &mut FlintSession,
+        token: u32,
+    ) -> Result<Vec<f32>> {
+        self.model
+            .step(&mut st.state, token, true)?
+            .ok_or_else(|| EngError::Backend {
+                operation: "flint diag",
+                message: "solo step returned no logits".into(),
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn step_batch_logits(
+        &mut self,
+        sessions: &mut [&mut FlintSession],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut states: Vec<_> = sessions.iter_mut().map(|s| &mut s.state).collect();
+        self.model.decode_rows(&mut states, tokens)
+    }
+
     pub(super) fn open(
         root: &Path,
         eos: Vec<u32>,

@@ -287,7 +287,7 @@ impl Model {
         let multi = mode == HeadMode::LogitsRows;
         let rows = tokens.len() as u32;
         let per_row = if multi { 1 } else { rows };
-        let chain = !multi && chain_routes(rows);
+        let chain = chain_routes(per_row);
         #[cfg(test)]
         let pos0 = states[0].pos;
         #[cfg(test)]
@@ -453,7 +453,7 @@ impl Model {
             if chain && ((index + 1) % group == 0 || final_layer) {
                 let mut roots: Vec<&ExecutionTensor> = vec![&x];
                 let first = index - index % group;
-                for plane in &states[0].planes[first..=index] {
+                for plane in states.iter().flat_map(|s| &s.planes[first..=index]) {
                     if let Some(held) = plane.as_ref() {
                         roots.extend(held.append_roots());
                     }
@@ -706,7 +706,7 @@ fn attention_rows(
                 k.slice(&keys, &[s, 0], &[s + 1, kw])?,
                 k.slice(&values, &[s, 0], &[s + 1, vw])?,
             );
-            let (out, g) = attend_projected_row(k, w, [&qs, &ks, &vs], held, plan, false)?;
+            let (out, g) = attend_projected_row(k, w, [&qs, &ks, &vs], held, plan, chain)?;
             outs.push(out);
             gs.push(g);
         }

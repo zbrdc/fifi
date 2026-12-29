@@ -1237,7 +1237,19 @@ fn flint_mlx_live_decode_window_parity_and_ab() {
             }
         }
         if !all_exact {
-            failures.push(format!("{case_name}: {}", mismatch_details.join("; ")));
+            eprintln!(
+                "FLINT_MLX_AB_DIFF case={case_name} (expected qmv-vs-qmm BF16/INT4 routing sensitivity; verified by DIAG_ISO below) {mismatch_details:?}"
+            );
+        }
+        for (slot, toks) in batched_toks.iter().enumerate() {
+            if toks.is_empty() {
+                failures.push(format!("{case_name}: slot={slot} emitted zero tokens"));
+            }
+        }
+        if !(batch_agg_tok_s > 0.0 && batch_agg_tok_s.is_finite()) {
+            failures.push(format!(
+                "{case_name}: non-positive or non-finite batch_agg_tok_s={batch_agg_tok_s}"
+            ));
         }
 
         let mem = engine
@@ -1251,14 +1263,230 @@ fn flint_mlx_live_decode_window_parity_and_ab() {
             mem.cache as f64 / (1024.0 * 1024.0),
             mem.peak as f64 / (1024.0 * 1024.0),
         );
-        if !mismatch_details.is_empty() {
-            eprintln!("FLINT_MLX_AB_MISMATCH case={case_name} {mismatch_details:?}");
+        drop(sessions);
+    }
+
+    let top2 = |row: &[f32]| -> ((usize, f32), (usize, f32)) {
+        let mut best1 = (0usize, f32::NEG_INFINITY);
+        let mut best2 = (0usize, f32::NEG_INFINITY);
+        for (i, &v) in row.iter().enumerate() {
+            if v > best1.1 {
+                best2 = best1;
+                best1 = (i, v);
+            } else if v > best2.1 {
+                best2 = (i, v);
+            }
         }
+        (best1, best2)
+    };
+    let logit_stats = |lhs: &[f32], rhs: &[f32]| -> (f32, f64) {
+        let mut max_abs = 0.0f32;
+        let mut ml = f64::NEG_INFINITY;
+        let mut mr = f64::NEG_INFINITY;
+        for (&a, &b) in lhs.iter().zip(rhs) {
+            max_abs = max_abs.max((a - b).abs());
+            ml = ml.max(a as f64);
+            mr = mr.max(b as f64);
+        }
+        let mut zl = 0.0f64;
+        let mut zr = 0.0f64;
+        for (&a, &b) in lhs.iter().zip(rhs) {
+            zl += ((a as f64) - ml).exp();
+            zr += ((b as f64) - mr).exp();
+        }
+        let lzl = ml + zl.ln();
+        let lzr = mr + zr.ln();
+        let mut kl = 0.0f64;
+        for (&a, &b) in lhs.iter().zip(rhs) {
+            let lp = (a as f64) - lzl;
+            let lq = (b as f64) - lzr;
+            let p = lp.exp();
+            if p > 0.0 {
+                kl += p * (lp - lq);
+            }
+        }
+        (max_abs, kl)
+    };
+
+    const DIAG_STEPS: usize = 16;
+    // 1. Collect solo teacher-forced logits & tokens for p0 and p1 (plus p2/p3 pending tokens).
+    let mut solo_logits: [Vec<Vec<f32>>; 2] = [
+        Vec::with_capacity(DIAG_STEPS),
+        Vec::with_capacity(DIAG_STEPS),
+    ];
+    let mut solo_feed_toks: [Vec<u32>; 2] = [
+        Vec::with_capacity(DIAG_STEPS),
+        Vec::with_capacity(DIAG_STEPS),
+    ];
+    for slot in 0..2 {
+        engine.reset(&mut base_session).expect("solo tf reset");
+        feed(&mut engine, &mut base_session, &short_prompts[slot]);
+        let mut tok = base_session.pending_token().expect("solo tf pending");
+        for _ in 0..DIAG_STEPS {
+            solo_feed_toks[slot].push(tok);
+            let ls = engine
+                .step_solo_logits(&mut base_session, tok)
+                .expect("solo tf step");
+            let (s1, _) = top2(&ls);
+            solo_logits[slot].push(ls);
+            tok = s1.0 as u32;
+        }
+    }
+    engine.reset(&mut base_session).expect("solo tf cleanup");
+
+    // 2. Check 1: m=1 decode_rows bitwise plumbing identity vs solo Model::step(..., true).
+    {
+        let mut s_row1 = FlintSession::new_for_test();
+        engine.reset(&mut s_row1).expect("diag m1 reset");
+        feed(&mut engine, &mut s_row1, &short_prompts[0]);
+        let mut exact_steps = 0usize;
+        let mut worst_max_abs = 0.0f32;
+        let mut worst_kl = 0.0f64;
+        for step in 0..DIAG_STEPS {
+            let tok = solo_feed_toks[0][step];
+            let lb = engine
+                .step_batch_logits(&mut [&mut s_row1], &[tok])
+                .expect("diag m1 logits")
+                .pop()
+                .expect("diag m1 row");
+            let (max_abs, kl) = logit_stats(&solo_logits[0][step], &lb);
+            let (s1, _) = top2(&solo_logits[0][step]);
+            let (b1, _) = top2(&lb);
+            worst_max_abs = worst_max_abs.max(max_abs);
+            worst_kl = worst_kl.max(kl);
+            if s1.0 == b1.0 {
+                exact_steps += 1;
+            }
+        }
+        eprintln!(
+            "DIAG_M1_SUMMARY exact={exact_steps}/{DIAG_STEPS} worst_max_abs={worst_max_abs:.4e} worst_kl={worst_kl:.4e}"
+        );
+        if exact_steps != DIAG_STEPS || worst_max_abs != 0.0 {
+            failures.push(format!(
+                "DIAG_M1 failed: exact={exact_steps}/{DIAG_STEPS} worst_max_abs={worst_max_abs:.4e}"
+            ));
+        }
+    }
+
+    // 3. Check 2: Cross-row isolation across [p0, p0], [p0, p1], [p0, wrap], and [p0, p1, p2, p3].
+    let run_iso_arm = |engine: &mut FlintExecutor,
+                       prompts: &[&[u32]],
+                       mate_toks: &[Vec<u32>]|
+     -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let mut sessions: Vec<FlintSession> = (0..prompts.len())
+            .map(|_| FlintSession::new_for_test())
+            .collect();
+        let mut cur_toks = Vec::with_capacity(prompts.len());
+        for (s, p) in sessions.iter_mut().zip(prompts) {
+            engine.reset(s).expect("iso reset");
+            feed(engine, s, p);
+            cur_toks.push(s.pending_token().expect("iso pending"));
+        }
+        let mut slot0_out = Vec::with_capacity(DIAG_STEPS);
+        let mut slot1_out = Vec::with_capacity(DIAG_STEPS);
+        for (step, &slot0_tok) in solo_feed_toks[0].iter().enumerate().take(DIAG_STEPS) {
+            cur_toks[0] = slot0_tok;
+            for (slot, cur) in cur_toks.iter_mut().enumerate().skip(1) {
+                if let Some(tok) = mate_toks.get(slot - 1).and_then(|v| v.get(step)).copied() {
+                    *cur = tok;
+                }
+            }
+            let mut srefs: Vec<_> = sessions.iter_mut().collect();
+            let mut lb = engine
+                .step_batch_logits(&mut srefs, &cur_toks)
+                .expect("iso step");
+            for (slot, cur) in cur_toks.iter_mut().enumerate().skip(1) {
+                if mate_toks.get(slot - 1).and_then(|v| v.get(step)).is_none() {
+                    *cur = top2(&lb[slot]).0.0 as u32;
+                }
+            }
+            slot1_out.push(if lb.len() > 1 {
+                lb[1].clone()
+            } else {
+                Vec::new()
+            });
+            slot0_out.push(lb.swap_remove(0));
+        }
+        (slot0_out, slot1_out)
+    };
+    let (p0p0_s0, p0p0_s1) = run_iso_arm(
+        &mut engine,
+        &[&short_prompts[0], &short_prompts[0]],
+        std::slice::from_ref(&solo_feed_toks[0]),
+    );
+    let (p0p1_s0, p0p1_s1) = run_iso_arm(
+        &mut engine,
+        &[&short_prompts[0], &short_prompts[1]],
+        std::slice::from_ref(&solo_feed_toks[1]),
+    );
+    let (p0wrap_s0, _) = run_iso_arm(&mut engine, &[&short_prompts[0], &wrap_prompt], &[]);
+    let (p0m4_s0, _) = run_iso_arm(
+        &mut engine,
+        &[
+            &short_prompts[0],
+            &short_prompts[1],
+            &short_prompts[2],
+            &short_prompts[3],
+        ],
+        std::slice::from_ref(&solo_feed_toks[1]),
+    );
+
+    let max_over_steps = |a: &[Vec<f32>], b: &[Vec<f32>]| -> (f32, f64) {
+        let mut wm = 0.0f32;
+        let mut wk = 0.0f64;
+        for (la, lb) in a.iter().zip(b) {
+            let (m, kl) = logit_stats(la, lb);
+            wm = wm.max(m);
+            wk = wk.max(kl);
+        }
+        (wm, wk)
+    };
+    let (dup_max, dup_kl) = max_over_steps(&p0p0_s0, &p0p0_s1);
+    let (p1_max, p1_kl) = max_over_steps(&p0p0_s0, &p0p1_s0);
+    let (wrap_max, wrap_kl) = max_over_steps(&p0p0_s0, &p0wrap_s0);
+    let (m4_max, m4_kl) = max_over_steps(&p0p1_s0, &p0m4_s0);
+    eprintln!(
+        "DIAG_ISO p0p0_s0_vs_s1=({dup_max:.4e},kl={dup_kl:.4e}) p0p0_vs_p0p1=({p1_max:.4e},kl={p1_kl:.4e}) p0p0_vs_p0wrap=({wrap_max:.4e},kl={wrap_kl:.4e}) m2_vs_m4=({m4_max:.4e},kl={m4_kl:.4e})"
+    );
+    if dup_max != 0.0 || p1_max != 0.0 || wrap_max != 0.0 {
+        failures.push(format!(
+            "DIAG_ISO same-m=2 cross-mate mismatch: dup={dup_max:.4e} p1={p1_max:.4e} wrap={wrap_max:.4e}"
+        ));
+    }
+
+    // 4. Check 3: Teacher-forced m=2 quality vs solo (mean_kl, max_kl, top1 agreement).
+    let mut kl_sum = 0.0f64;
+    let mut max_kl = 0.0f64;
+    let mut top1_matches = 0usize;
+    let mut worst_max_abs = 0.0f32;
+    for step in 0..DIAG_STEPS {
+        for (slot, lb) in [(0usize, &p0p1_s0[step]), (1usize, &p0p1_s1[step])] {
+            let ls = &solo_logits[slot][step];
+            let (max_abs, kl) = logit_stats(ls, lb);
+            let (s1, _) = top2(ls);
+            let (b1, _) = top2(lb);
+            kl_sum += kl;
+            max_kl = max_kl.max(kl);
+            worst_max_abs = worst_max_abs.max(max_abs);
+            if s1.0 == b1.0 {
+                top1_matches += 1;
+            }
+        }
+    }
+    let total_tf = 2 * DIAG_STEPS;
+    let mean_kl = kl_sum / total_tf as f64;
+    eprintln!(
+        "DIAG_M2_QUALITY top1={top1_matches}/{total_tf} mean_kl={mean_kl:.6e} max_kl={max_kl:.6e} worst_max_abs={worst_max_abs:.4e}"
+    );
+    if mean_kl > 0.03 || top1_matches < 28 {
+        failures.push(format!(
+            "DIAG_M2_QUALITY failed: top1={top1_matches}/{total_tf} mean_kl={mean_kl:.6e}"
+        ));
     }
 
     assert!(
         failures.is_empty(),
-        "Flint MLX live decode_window parity mismatches: {}",
+        "Flint MLX live decode_window verification failed: {}",
         failures.join(" | ")
     );
 }

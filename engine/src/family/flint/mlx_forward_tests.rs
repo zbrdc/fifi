@@ -632,3 +632,122 @@ fn check_step_inputs_rejects_invalid_state_and_token() {
     assert!(matches!(err_state, EngError::BadRequest(_)));
     assert_eq!(state.pos, 0);
 }
+
+#[test]
+fn attention_rows_chained_matches_fenced_across_full_and_swa_wrap() {
+    let _serial = crate::native_test_lock();
+    let mut k = MlxKernels::try_new().unwrap();
+    k.allow_bf16(true);
+    let layer = synthetic_layer(&mut k);
+    let cap = 1024u32;
+    let x0_step = synthetic_bf16(&mut k, &[1, 2048], 2048, 0.02);
+    let x1_step = synthetic_bf16(&mut k, &[1, 2048], 2048, -0.02);
+    let x_pair = k.concatenate(&[&x0_step, &x1_step], 0).unwrap();
+
+    for (layer_idx, label, pre0_chunks, pre1_chunks, p0, p1) in [
+        (
+            0usize,
+            "full",
+            vec![(0u32, 2u32)],
+            vec![(0u32, 5u32)],
+            2u32,
+            5u32,
+        ),
+        (
+            2usize,
+            "swa_wrap",
+            vec![(0u32, 1u32)],
+            vec![(0u32, 260u32), (260u32, 260u32)],
+            1u32,
+            520u32,
+        ),
+    ] {
+        let mut fenced_p0: Option<Plane> = None;
+        let mut fenced_p1: Option<Plane> = None;
+        let mut chain_p0: Option<Plane> = None;
+        let mut chain_p1: Option<Plane> = None;
+        for (idx, (start, len)) in pre0_chunks.iter().copied().enumerate() {
+            let x = synthetic_bf16(
+                &mut k,
+                &[len, 2048],
+                (len as usize) * 2048,
+                0.01 + 0.002 * idx as f32,
+            );
+            let plan = ChunkCachePlan::new(layer_idx, start, len, cap).unwrap();
+            for plane in [&mut fenced_p0, &mut chain_p0] {
+                let _ = attention_rows(
+                    &mut k,
+                    &layer,
+                    &x,
+                    &mut [plane],
+                    std::slice::from_ref(&plan),
+                    false,
+                )
+                .unwrap();
+            }
+        }
+        for (idx, (start, len)) in pre1_chunks.iter().copied().enumerate() {
+            let x = synthetic_bf16(
+                &mut k,
+                &[len, 2048],
+                (len as usize) * 2048,
+                -0.01 - 0.002 * idx as f32,
+            );
+            let plan = ChunkCachePlan::new(layer_idx, start, len, cap).unwrap();
+            for plane in [&mut fenced_p1, &mut chain_p1] {
+                let _ = attention_rows(
+                    &mut k,
+                    &layer,
+                    &x,
+                    &mut [plane],
+                    std::slice::from_ref(&plan),
+                    false,
+                )
+                .unwrap();
+            }
+        }
+
+        let plan0 = ChunkCachePlan::new(layer_idx, p0, 1, cap).unwrap();
+        let plan1 = ChunkCachePlan::new(layer_idx, p1, 1, cap).unwrap();
+        let want = attention_rows(
+            &mut k,
+            &layer,
+            &x_pair,
+            &mut [&mut fenced_p0, &mut fenced_p1],
+            &[plan0.clone(), plan1.clone()],
+            false,
+        )
+        .unwrap();
+        let got = attention_rows(
+            &mut k,
+            &layer,
+            &x_pair,
+            &mut [&mut chain_p0, &mut chain_p1],
+            &[plan0, plan1],
+            true,
+        )
+        .unwrap();
+        {
+            let mut roots = vec![&got];
+            for held in [&chain_p0, &chain_p1] {
+                if let Some(plane) = held.as_ref() {
+                    roots.extend(plane.append_roots());
+                }
+            }
+            k.evaluate(&roots).unwrap();
+        }
+        assert!(chain_p0.is_some() && chain_p1.is_some());
+        let want_v = read(&mut k, &want);
+        let got_v = read(&mut k, &got);
+        assert_eq!(got_v.len(), want_v.len());
+        let max_diff = want_v
+            .iter()
+            .zip(&got_v)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 1e-2,
+            "layer={label} chained attention_rows diverged from fenced: max_diff={max_diff:.4e}"
+        );
+    }
+}
