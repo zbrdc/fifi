@@ -23,6 +23,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
+# TODO(#427): fail a pull request whose description names no issue, once Actions runs again.
 jobs:
   rust:
     runs-on: ubuntu-24.04
