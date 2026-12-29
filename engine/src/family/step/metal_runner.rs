@@ -8930,6 +8930,8 @@ pub(super) mod tests {
         let data_start = (header.len() + 31) & !31;
         header.resize(data_start, 0);
         header.extend_from_slice(&q8_data);
+        // Metal mapped weight buffers require at least one 16 KiB Apple silicon page.
+        header.resize(header.len().max(16_384), 0);
         std::fs::write(&path, &header).expect("write gguf");
 
         let ctx = MetalContext::new().expect("metal ctx");
