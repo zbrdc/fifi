@@ -412,18 +412,6 @@ pub(crate) fn moe_heat_counts_from_map(
     heat.and_then(|h| h.counts_snapshot(ctx, stream, layer_map))
 }
 
-/// Returns cumulative per-`(layer, expert)` counts deriving `layer_map` from `layers`.
-pub(crate) fn moe_heat_counts_from_layers(
-    heat: Option<&StepMoeHeat>,
-    ctx: &CudaContext,
-    stream: &DeviceStream,
-    layers: &[Layer],
-) -> Option<MoeHeatCountsSnapshot> {
-    let heat = heat?;
-    let layer_map = routed_layer_map(layers);
-    heat.counts_snapshot(ctx, stream, &layer_map)
-}
-
 /// Maps trunk visit indices to dense routed-layer entries `[0..routed_count)` — visits that read
 /// the same expert stacks (looped passes) share one entry — and computes the mean weight bytes
 /// per routed expert across the distinct `Forward::Routed` layers (accurate for mixed-quant
