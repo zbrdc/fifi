@@ -2658,9 +2658,13 @@ impl MetalStepRunner {
 
     /// Opens a host-backed [`SessionParkStore`] matching this runner's attention topology and KV
     /// encoding, returning `(store, block_tokens)` so callers share exact chunking.
+    ///
+    /// Binds `text_identity` and `adapter` digests into the store namespace and park identity.
     pub(crate) fn open_session_park_store(
         &self,
         config: SessionParkConfig,
+        text_identity: Option<&crate::tokenizer::TokenizerIdentity>,
+        adapter: Option<&str>,
     ) -> Result<(SessionParkStore, usize), EngError> {
         if self.ngram.is_some() {
             return Err(EngError::BadRequest(format!(
@@ -2687,6 +2691,7 @@ impl MetalStepRunner {
         let mut layout_h = FastSha256::new();
         layout_h.update(b"fifi.metal_park.layout.v1\0");
         layout_h.update(self.family.as_bytes());
+        layout_h.update(b"\0");
         layout_h.update(self.kv_format_tag().as_bytes());
         layout_h.update(&(block_tokens as u64).to_le_bytes());
         layout_h.update(&(visit_meta.len() as u64).to_le_bytes());
@@ -2703,16 +2708,33 @@ impl MetalStepRunner {
         }
         let layout_digest = layout_h.finalize();
 
+        let (tokenizer_digest, template_digest) = match text_identity {
+            Some(tid) => {
+                let (tok, tmpl) = super::chunk_identity::step_text_digests([0u8; 32], tid);
+                let park_tmpl = super::chunk_identity::park_template_digest(tok, tmpl);
+                (tok, park_tmpl)
+            }
+            None => ([0u8; 32], [0u8; 32]),
+        };
+        let adapter_digest = match adapter {
+            Some(name) => {
+                let mut h = FastSha256::new();
+                h.update(b"fifi.metal_park.adapter.v1\0");
+                h.update(name.as_bytes());
+                h.finalize()
+            }
+            None => [0u8; 32],
+        };
         let ns_spec = CausalNamespaceSpec {
             model_digest,
-            tokenizer_digest: [0u8; 32],
-            adapter_digest: [0u8; 32],
+            tokenizer_digest,
+            adapter_digest,
             rope_and_layout_digest: layout_digest,
             tenant_scope: [0u8; 32],
         };
         let identity = ParkIdentity {
             model: model_digest,
-            template: [0u8; 32],
+            template: template_digest,
             cache_config: layout_digest,
             format: PARK_FORMAT_VERSION,
             profile: if q8_kv {
@@ -2859,16 +2881,20 @@ impl MetalStepRunner {
             .collect();
         let full_blocks = anchor.full_blocks;
         let tail_rows = anchor.tail_rows;
+        let gs = global_slots.len();
+        let expected_loaded = full_blocks.checked_mul(gs);
         if fed > self.cache_rows()
-            || (tail_rows > 0 && anchor.tail_kv.len() != global_slots.len())
+            || expected_loaded != Some(loaded.len())
+            || (tail_rows > 0 && anchor.tail_kv.len() != gs)
             || anchor.local_window_kv.len() != local_slots.len()
         {
             return Err(EngError::Checkpoint(format!(
-                "{}: session park anchor geometry mismatch (fed={fed}, cap={}, tail={}/{}, local={}/{})",
+                "{}: session park anchor geometry mismatch (fed={fed}, cap={}, loaded={}/{:?}, tail={}/{gs}, local={}/{})",
                 self.family,
                 self.cache_rows(),
+                loaded.len(),
+                expected_loaded,
                 anchor.tail_kv.len(),
-                global_slots.len(),
                 anchor.local_window_kv.len(),
                 local_slots.len()
             )));
@@ -2876,7 +2902,7 @@ impl MetalStepRunner {
         let mut timings: Vec<(BlockTier, u64, u64)> = Vec::with_capacity(loaded.len());
         let res = (|| -> Result<(), EngError> {
             self.frame.drain()?;
-            let gs = global_slots.len();
+            self.state.lifecycle(super::state::StateTransition::Restore);
             for b in 0..full_blocks {
                 for (g_ord, &visit_slot) in global_slots.iter().enumerate() {
                     let (tier, ref bytes, io_ns) = loaded[b * gs + g_ord];

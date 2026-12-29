@@ -774,6 +774,28 @@ where
                 };
                 host = host.with_snapshot_reuse(reuse);
             }
+            let park_cfg = crate::family::session_park::SessionParkConfig::from_env_with_options(
+                crate::family::session_park::SessionParkMode::Off,
+                false,
+            )?;
+            if park_cfg.any_armed() {
+                if !host.runner().supports_session_park() {
+                    return Err(EngError::BadRequest(format!(
+                        "{label}: FIFI_HONEYCOMB_SESSION_PARK/FIFI_SEMANTIC_GDN_ANCHORS is not supported on this Metal runner topology"
+                    )));
+                }
+                let (store, block_tokens) = host.runner().open_session_park_store(
+                    park_cfg,
+                    Some(&text_identity),
+                    Some(adapter),
+                )?;
+                prefix_note.push_str(", session_park=true");
+                host =
+                    host.with_session_park(crate::family::step::metal_pooled::MetalSessionPark {
+                        store,
+                        block_tokens,
+                    });
+            }
             let (pooled, seed) = open_metal_pooled_sessions(host, pooled_max_seqs, false)?;
             let batched_note = metal_batched_window_status_note(&pooled);
             eprintln!(

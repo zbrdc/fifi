@@ -5762,7 +5762,7 @@ mod tests {
             ..SessionParkConfig::default()
         };
         let (store, block_tokens) = runner
-            .open_session_park_store(cfg)
+            .open_session_park_store(cfg, None, Some("metal.test"))
             .expect("open park store");
         let tel = Arc::clone(store.telemetry_arc());
         let host = wrap_runner(runner, ctx).with_session_park(MetalSessionPark {
@@ -5865,7 +5865,10 @@ mod tests {
             MetalStepRunner::open_gguf_qwen_with_kv_format(&qwen_path, ctx, 16, KvFormat::F16)
                 .expect("open qwen");
         assert!(!qwen.supports_session_park());
-        assert!(qwen.open_session_park_store(cfg.clone()).is_err());
+        assert!(
+            qwen.open_session_park_store(cfg.clone(), None, None)
+                .is_err()
+        );
 
         let muse_path = dir.path().join("muse-park-derived.gguf");
         write_synthetic_muse_gguf_with_ctx(&muse_path, ctx as u32);
@@ -5874,7 +5877,48 @@ mod tests {
                 .expect("open muse");
         muse.set_derived_ring_rows_for_test(Some(16));
         assert!(!muse.supports_session_park());
-        assert!(muse.open_session_park_store(cfg).is_err());
+        assert!(muse.open_session_park_store(cfg, None, None).is_err());
+    }
+
+    #[test]
+    fn metal_session_park_binds_tokenizer_and_adapter_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let muse_path = dir.path().join("muse-park-ident.gguf");
+        write_synthetic_muse_gguf_with_ctx(&muse_path, 64);
+        let runner =
+            MetalStepRunner::open_gguf_muse_with_kv_format(&muse_path, 64, 16, KvFormat::F16)
+                .expect("open muse");
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 4,
+            block_tokens: 16,
+            gdn_budget_bytes: 4 * 1024 * 1024,
+            park_budget_bytes: 4 * 1024 * 1024,
+            nvme_dir: None,
+            ..SessionParkConfig::default()
+        };
+        let id_a = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [2u8; 32],
+            chat_template_jinja: [3u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+        let id_b = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [9u8; 32],
+            ..id_a
+        };
+        let (store_a, _) = runner
+            .open_session_park_store(cfg.clone(), Some(&id_a), Some("muse_glimmer.metal"))
+            .expect("open store_a");
+        let (store_b, _) = runner
+            .open_session_park_store(cfg.clone(), Some(&id_b), Some("muse_glimmer.metal"))
+            .expect("open store_b");
+        let (store_c, _) = runner
+            .open_session_park_store(cfg, Some(&id_a), Some("other.metal"))
+            .expect("open store_c");
+        assert_ne!(store_a.active_namespace(), store_b.active_namespace());
+        assert_ne!(store_a.active_namespace(), store_c.active_namespace());
     }
 
     #[test]
