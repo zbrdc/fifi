@@ -1912,9 +1912,29 @@ mod tests {
         prompt_a_ext.extend_from_slice(&[9, 14, 3, 21]);
         let prompt_b: Vec<u32> = (0..20).map(|i| ((i * 7 + 3) % 30) as u32).collect();
 
+        let ref_fed = prompt_a_ext.len() - 1;
         ref_host
-            .feed_rows(&prompt_a_ext[..prompt_a_ext.len() - 1])
+            .feed_rows(&prompt_a_ext[..ref_fed])
             .expect("ref prefill");
+        let snap1 = ref_host
+            .runner()
+            .export_snapshot(ref_fed)
+            .expect("export snap1");
+        ref_host
+            .serial
+            .step_mut()
+            .runner_mut()
+            .import_snapshot(&snap1)
+            .expect("import snap1");
+        let snap2 = ref_host
+            .runner()
+            .export_snapshot(ref_fed)
+            .expect("export snap2");
+        assert_eq!(
+            snap1.buffer(),
+            snap2.buffer(),
+            "{name}: export->import->export snapshot bytes must match exactly"
+        );
         let ref_tok = argmax(
             &ref_host
                 .logits(*prompt_a_ext.last().unwrap())
@@ -2025,7 +2045,7 @@ mod tests {
 
         // 3. Mellum SWA + MoE F16
         let mellum_path = dir.path().join("mellum-fkv.gguf");
-        write_synthetic_mellum_gguf_with_arch_and_ctx(&mellum_path, Some("mellum2"), ctx as u32);
+        write_synthetic_mellum_gguf_with_arch_and_ctx(&mellum_path, Some("mellum"), ctx as u32);
         let runner =
             MetalStepRunner::open_gguf_mellum_with_kv_format(&mellum_path, ctx, 16, KvFormat::F16)
                 .expect("open mellum f16");
