@@ -186,338 +186,350 @@ fn render(entry: &Entry<'_>) -> String {
         "time_to_first_token_ms": entry.first_token.map(millis),
         "decode_tokens_per_second": entry.decode.and_then(|(tokens, span)| rate(tokens, span)),
     });
-    // Only a log whose route said which field set the cap carries the key -
-    // a test-built log's line stays byte-identical to before the field
-    // existed, and the count_tokens route (which has no cap) is unchanged.
-    if let Some(source) = entry.cap_source {
-        line["max_tokens_cap_field"] = json!(source);
-    }
-    if let Some(digests) = entry.digests
-        && let Some(object) = line.as_object_mut()
-    {
-        object.insert("prompt_hash_1024".to_string(), json!(digests.first_1024));
-        object.insert("prompt_hash_4096".to_string(), json!(digests.first_4096));
-        object.insert("prompt_hash_full".to_string(), json!(digests.full));
-        object.insert("prompt_hash_anchors".to_string(), json!(digests.anchors));
-        object.insert(
-            "lcp_prev_request_tokens".to_string(),
-            json!(digests.lcp_prev_request),
-        );
-    }
-    if let Some(prefix) = entry.prefix
-        && let Some(object) = line.as_object_mut()
-    {
-        object.insert("prefix_hit".to_string(), json!(prefix.hit.as_str()));
-        object.insert("prefix_entries".to_string(), json!(prefix.entries));
-        object.insert("prefix_bytes".to_string(), json!(prefix.bytes));
-        // Restore attribution: LIFETIME totals; ONE sample per request line (taken after
-        // the request's own restore/prefill; lines land in completion order). Attribute
-        // a request's drops against the sample of the restore that ran just before it -
-        // ordering samples by value recovers restore order - never against the previous
-        // line. Requests that write no prefix keys (failed, refused, cancelled, or
-        // stop-string) surface their drops in a LATER request's sample.
-        object.insert(
-            "prefix_restore_drops".to_string(),
-            json!(prefix.restore_drops),
-        );
-        object.insert("prefix_evictions".to_string(), json!(prefix.evictions));
-        // The tier that served the restore, and what a disk read cost: bytes and wall time of
-        // the verified read (zero for a restore from device or pinned memory).
-        object.insert(
-            "prefix_source".to_string(),
-            json!(prefix.tier.source.as_str()),
-        );
-        object.insert(
-            "prefix_disk_bytes".to_string(),
-            json!(prefix.tier.disk_bytes),
-        );
-        object.insert("prefix_disk_ms".to_string(), json!(prefix.tier.disk_ms));
-        // What the disk tier has done since the engine started (lifetime totals): entries and
-        // bytes written because pinned memory ran short or at a stop, spills dropped, stored
-        // entries that served no restore (damaged, gone, no host memory to land in, or read but
-        // not kept by the store), and writes that failed.
-        object.insert(
-            "prefix_disk_written_entries".to_string(),
-            json!(prefix.tier.disk_written_entries),
-        );
-        object.insert(
-            "prefix_disk_written_bytes".to_string(),
-            json!(prefix.tier.disk_written_bytes),
-        );
-        object.insert(
-            "prefix_disk_dropped".to_string(),
-            json!(prefix.tier.disk_dropped),
-        );
-        object.insert(
-            "prefix_disk_missed".to_string(),
-            json!(prefix.tier.disk_missed),
-        );
-        object.insert(
-            "prefix_disk_failed".to_string(),
-            json!(prefix.tier.disk_failed),
-        );
-        object.insert(
-            "prefix_uncached_shared".to_string(),
-            json!(prefix.uncached_shared),
-        );
-        // Save attribution: the SAVE side of the store - LIFETIME totals with the same
-        // one-sample-per-request-line rule as the restore pair above.
-        // `prefix_save_room_removals` is the churn `prefix_evictions` cannot see: entries
-        // silently removed to admit OTHER saves (the room loop and the denial retry inside
-        // save). A lineage whose marks vanish between turns shows a rising room_removals, not
-        // evictions; a save that stored nothing shows in `prefix_save_refusals`; a save that
-        // was only a use shows in `prefix_save_duplicate_uses`; a Block cut that rolled the
-        // lineage's previous cut away shows in `prefix_save_block_rolls`; a tip that replaced
-        // the restored entry in place shows in `prefix_save_restored_replaces`. Saves rise at
-        // saves, so ordering samples by value recovers save order.
-        object.insert(
-            "prefix_save_room_removals".to_string(),
-            json!(prefix.save_side.room_removals),
-        );
-        object.insert(
-            "prefix_save_refusals".to_string(),
-            json!(prefix.save_side.save_refusals),
-        );
-        object.insert(
-            "prefix_save_duplicate_uses".to_string(),
-            json!(prefix.save_side.duplicate_uses),
-        );
-        object.insert(
-            "prefix_save_block_rolls".to_string(),
-            json!(prefix.save_side.block_rolls),
-        );
-        object.insert(
-            "prefix_save_restored_replaces".to_string(),
-            json!(prefix.save_side.restored_replaces),
-        );
-        // The shadow block-LCP observation, only on a report whose lookup ran with the shadow
-        // on: what a block-granular restore could have used, beside the exact-key facts above
-        // and `reused_tokens`.
-        if let Some(shadow) = prefix.shadow
-            && let Some(object) = line.as_object_mut()
-        {
-            object.insert(
-                "shadow_block_lcp_128_tokens".to_string(),
-                json!(shadow.block_lcp_128),
-            );
-            object.insert(
-                "shadow_block_lcp_256_tokens".to_string(),
-                json!(shadow.block_lcp_256),
-            );
-            object.insert(
-                "shadow_usable_checkpoint_tokens".to_string(),
-                json!(shadow.usable_checkpoint_tokens),
-            );
-            object.insert(
-                "shadow_divergence_offset_tokens".to_string(),
-                json!(shadow.divergence_offset),
-            );
-            object.insert("shadow_reason".to_string(), json!(shadow.reason.as_str()));
-            object.insert(
-                "shadow_token_comparisons".to_string(),
-                json!(shadow.token_comparisons),
-            );
+    if let Some(object) = line.as_object_mut() {
+        // Only a log whose route said which field set the cap carries the key -
+        // a test-built log's line stays byte-identical to before the field
+        // existed, and the count_tokens route (which has no cap) is unchanged.
+        if let Some(source) = entry.cap_source {
+            object.insert("max_tokens_cap_field".to_string(), json!(source));
         }
-    }
-    if let Some(bank) = entry.prefill_bank.as_ref()
-        && let Some(object) = line.as_object_mut()
-    {
-        // THIS request's prefill admits, as a before/after delta over the executor's
-        // admit-path counters (decode traffic never enters them). The histograms are arrays
-        // (`miss_histogram`: admits by their miss count; `route_histogram`: distinct experts
-        // per prefill resolve by row count), both bucketed 1, 2, 3-4, 5-8, ..., 1025-2048,
-        // 2049+ — buckets 0-2 carry the rows under the prefill's eight-row CPU-tail tiering,
-        // bucket 3 straddles the edge at exactly eight. `upload_bytes` counts the admit copies
-        // and the ring's streamed records; `upload_ns` is the admit copy spans' wall time,
-        // each ending in the store synchronize the copy path already performs.
-        object.insert("prefill_bank_passes".to_string(), json!(bank.passes));
-        object.insert("prefill_bank_misses".to_string(), json!(bank.misses));
-        object.insert(
-            "prefill_bank_miss_histogram".to_string(),
-            json!(bank.miss_histogram),
-        );
-        object.insert(
-            "prefill_bank_route_histogram".to_string(),
-            json!(bank.route_histogram),
-        );
-        object.insert(
-            "prefill_bank_upload_bytes".to_string(),
-            json!(bank.upload_bytes),
-        );
-        object.insert("prefill_bank_upload_ns".to_string(), json!(bank.upload_ns));
-    }
-    if let Some(dormant) = entry.dormant.as_ref()
-        && let Some(object) = line.as_object_mut()
-    {
-        object.insert("dormant_mode".to_string(), json!(dormant.mode));
-        object.insert("dormant_compacted".to_string(), json!(dormant.compacted));
-        object.insert(
-            "dormant_hot_kv_bytes".to_string(),
-            json!(dormant.hot_kv_bytes),
-        );
-        object.insert(
-            "dormant_dense_kv_bytes".to_string(),
-            json!(dormant.dense_kv_bytes),
-        );
-        object.insert(
-            "dormant_peak_park_bytes".to_string(),
-            json!(dormant.peak_park_bytes),
-        );
-        object.insert(
-            "dormant_nvme_write_bytes".to_string(),
-            json!(dormant.nvme_write_bytes),
-        );
-        object.insert(
-            "dormant_nvme_read_bytes".to_string(),
-            json!(dormant.nvme_read_bytes),
-        );
-        object.insert(
-            "dormant_blocks_demoted".to_string(),
-            json!(dormant.blocks_demoted),
-        );
-        object.insert(
-            "dormant_blocks_promoted".to_string(),
-            json!(dormant.blocks_promoted),
-        );
-        object.insert(
-            "dormant_fault_visits".to_string(),
-            json!(dormant.fault_visits),
-        );
-        object.insert(
-            "dormant_zero_fault_visits".to_string(),
-            json!(dormant.zero_fault_visits),
-        );
-        object.insert(
-            "dormant_recall_us_p50".to_string(),
-            json!(dormant.recall_us_p50),
-        );
-        object.insert(
-            "dormant_recall_us_p95".to_string(),
-            json!(dormant.recall_us_p95),
-        );
-        object.insert(
-            "dormant_recall_us_p99".to_string(),
-            json!(dormant.recall_us_p99),
-        );
-        object.insert(
-            "dormant_recall_us_mean".to_string(),
-            json!(dormant.recall_us_mean),
-        );
-        object.insert(
-            "dormant_prefill_select_us".to_string(),
-            json!(dormant.prefill_select_us),
-        );
-        object.insert(
-            "dormant_prefill_waves_us".to_string(),
-            json!(dormant.prefill_waves_us),
-        );
-        if dormant.peer.is_active() {
-            object.insert(
-                "dormant_peer_blocks_parked".to_string(),
-                json!(dormant.peer.blocks_parked),
-            );
-            object.insert(
-                "dormant_peer_blocks_recalled".to_string(),
-                json!(dormant.peer.blocks_recalled),
-            );
-            object.insert(
-                "dormant_peer_blocks_spilled".to_string(),
-                json!(dormant.peer.blocks_spilled),
-            );
-            object.insert(
-                "dormant_peer_bytes_h2p".to_string(),
-                json!(dormant.peer.bytes_h2p),
-            );
-            object.insert(
-                "dormant_peer_bytes_p2h".to_string(),
-                json!(dormant.peer.bytes_p2h),
-            );
-            object.insert(
-                "dormant_peer_bytes_spilled".to_string(),
-                json!(dormant.peer.bytes_spilled),
-            );
+        if let Some(digests) = entry.digests {
+            insert_digests(object, digests);
         }
-    }
-    if let Some(sp) = entry.session_park.as_ref()
-        && let Some(object) = line.as_object_mut()
-    {
-        object.insert(
-            "session_park_gdn_anchors_live".to_string(),
-            json!(sp.gdn_anchors_live),
-        );
-        object.insert(
-            "session_park_gdn_anchors_bytes".to_string(),
-            json!(sp.gdn_anchors_bytes),
-        );
-        object.insert(
-            "session_park_gdn_anchors_evicted".to_string(),
-            json!(sp.gdn_anchors_evicted_total),
-        );
-        object.insert(
-            "session_park_block_dedup_reused".to_string(),
-            json!(sp.block_dedup_reused_total),
-        );
-        object.insert(
-            "session_park_block_writes".to_string(),
-            json!(sp.block_writes_total),
-        );
-        object.insert(
-            "session_park_reclaimed_vram_bytes".to_string(),
-            json!(sp.reclaimed_vram_bytes_total),
-        );
-        object.insert(
-            "session_park_reclaimed_cells".to_string(),
-            json!(sp.reclaimed_cells_total),
-        );
-        object.insert(
-            "session_park_restore_peer".to_string(),
-            json!(sp.restore_count_peer),
-        );
-        object.insert(
-            "session_park_restore_host_ram".to_string(),
-            json!(sp.restore_count_host_ram),
-        );
-        object.insert(
-            "session_park_restore_nvme".to_string(),
-            json!(sp.restore_count_nvme),
-        );
-        object.insert(
-            "session_park_peak_allocated_cells".to_string(),
-            json!(sp.peak_allocated_cells),
-        );
-        object.insert(
-            "session_park_alloc_deferrals".to_string(),
-            json!(sp.alloc_deferrals_total),
-        );
-    }
-    if let Some(receipt) = &entry.execution
-        && let Some(object) = line.as_object_mut()
-    {
-        object.insert("fifi_execution".to_string(), json!(receipt));
-    }
-    if let Some(budget) = &entry.budget
-        && let Some(object) = line.as_object_mut()
-    {
-        object.insert("fifi_budget".to_string(), json!(budget));
-    }
-    if let Some(meta) = entry.decision_meta
-        && let Some(object) = line.as_object_mut()
-    {
-        object.insert("n_questions".to_string(), json!(meta.n_questions));
-        object.insert(
-            "queue_depth_at_admit".to_string(),
-            json!(meta.queue_depth_at_admit),
-        );
-        object.insert("exec_ms".to_string(), json!(meta.exec_span.map(millis)));
-        object.insert(
-            "decision_tokens_per_second".to_string(),
-            json!(
-                meta.exec_span
-                    .and_then(|span| rate(entry.prompt_tokens, span))
-            ),
-        );
+        if let Some(prefix) = entry.prefix {
+            insert_prefix(object, prefix);
+        }
+        if let Some(bank) = entry.prefill_bank.as_ref() {
+            insert_prefill_bank(object, bank);
+        }
+        if let Some(dormant) = entry.dormant.as_ref() {
+            insert_dormant(object, dormant);
+        }
+        if let Some(sp) = entry.session_park.as_ref() {
+            insert_session_park(object, sp);
+        }
+        if let Some(receipt) = &entry.execution {
+            object.insert("fifi_execution".to_string(), json!(receipt));
+        }
+        if let Some(budget) = &entry.budget {
+            object.insert("fifi_budget".to_string(), json!(budget));
+        }
+        if let Some(meta) = entry.decision_meta {
+            insert_decision_meta(object, meta, entry.prompt_tokens);
+        }
     }
     line.to_string()
+}
+
+fn insert_digests(object: &mut serde_json::Map<String, Value>, digests: &PromptDigest) {
+    object.insert("prompt_hash_1024".to_string(), json!(digests.first_1024));
+    object.insert("prompt_hash_4096".to_string(), json!(digests.first_4096));
+    object.insert("prompt_hash_full".to_string(), json!(digests.full));
+    object.insert("prompt_hash_anchors".to_string(), json!(digests.anchors));
+    object.insert(
+        "lcp_prev_request_tokens".to_string(),
+        json!(digests.lcp_prev_request),
+    );
+}
+
+fn insert_prefix(object: &mut serde_json::Map<String, Value>, prefix: PrefixReport) {
+    object.insert("prefix_hit".to_string(), json!(prefix.hit.as_str()));
+    object.insert("prefix_entries".to_string(), json!(prefix.entries));
+    object.insert("prefix_bytes".to_string(), json!(prefix.bytes));
+    // Restore attribution: LIFETIME totals; ONE sample per request line (taken after
+    // the request's own restore/prefill; lines land in completion order). Attribute
+    // a request's drops against the sample of the restore that ran just before it -
+    // ordering samples by value recovers restore order - never against the previous
+    // line. Requests that write no prefix keys (failed, refused, cancelled, or
+    // stop-string) surface their drops in a LATER request's sample.
+    object.insert(
+        "prefix_restore_drops".to_string(),
+        json!(prefix.restore_drops),
+    );
+    object.insert("prefix_evictions".to_string(), json!(prefix.evictions));
+    // The tier that served the restore, and what a disk read cost: bytes and wall time of
+    // the verified read (zero for a restore from device or pinned memory).
+    object.insert(
+        "prefix_source".to_string(),
+        json!(prefix.tier.source.as_str()),
+    );
+    object.insert(
+        "prefix_disk_bytes".to_string(),
+        json!(prefix.tier.disk_bytes),
+    );
+    object.insert("prefix_disk_ms".to_string(), json!(prefix.tier.disk_ms));
+    // What the disk tier has done since the engine started (lifetime totals): entries and
+    // bytes written because pinned memory ran short or at a stop, spills dropped, stored
+    // entries that served no restore (damaged, gone, no host memory to land in, or read but
+    // not kept by the store), and writes that failed.
+    object.insert(
+        "prefix_disk_written_entries".to_string(),
+        json!(prefix.tier.disk_written_entries),
+    );
+    object.insert(
+        "prefix_disk_written_bytes".to_string(),
+        json!(prefix.tier.disk_written_bytes),
+    );
+    object.insert(
+        "prefix_disk_dropped".to_string(),
+        json!(prefix.tier.disk_dropped),
+    );
+    object.insert(
+        "prefix_disk_missed".to_string(),
+        json!(prefix.tier.disk_missed),
+    );
+    object.insert(
+        "prefix_disk_failed".to_string(),
+        json!(prefix.tier.disk_failed),
+    );
+    object.insert(
+        "prefix_uncached_shared".to_string(),
+        json!(prefix.uncached_shared),
+    );
+    // Save attribution: the SAVE side of the store - LIFETIME totals with the same
+    // one-sample-per-request-line rule as the restore pair above.
+    // `prefix_save_room_removals` is the churn `prefix_evictions` cannot see: entries
+    // silently removed to admit OTHER saves (the room loop and the denial retry inside
+    // save). A lineage whose marks vanish between turns shows a rising room_removals, not
+    // evictions; a save that stored nothing shows in `prefix_save_refusals`; a save that
+    // was only a use shows in `prefix_save_duplicate_uses`; a Block cut that rolled the
+    // lineage's previous cut away shows in `prefix_save_block_rolls`; a tip that replaced
+    // the restored entry in place shows in `prefix_save_restored_replaces`. Saves rise at
+    // saves, so ordering samples by value recovers save order.
+    object.insert(
+        "prefix_save_room_removals".to_string(),
+        json!(prefix.save_side.room_removals),
+    );
+    object.insert(
+        "prefix_save_refusals".to_string(),
+        json!(prefix.save_side.save_refusals),
+    );
+    object.insert(
+        "prefix_save_duplicate_uses".to_string(),
+        json!(prefix.save_side.duplicate_uses),
+    );
+    object.insert(
+        "prefix_save_block_rolls".to_string(),
+        json!(prefix.save_side.block_rolls),
+    );
+    object.insert(
+        "prefix_save_restored_replaces".to_string(),
+        json!(prefix.save_side.restored_replaces),
+    );
+    // The shadow block-LCP observation, only on a report whose lookup ran with the shadow
+    // on: what a block-granular restore could have used, beside the exact-key facts above
+    // and `reused_tokens`.
+    if let Some(shadow) = prefix.shadow {
+        object.insert(
+            "shadow_block_lcp_128_tokens".to_string(),
+            json!(shadow.block_lcp_128),
+        );
+        object.insert(
+            "shadow_block_lcp_256_tokens".to_string(),
+            json!(shadow.block_lcp_256),
+        );
+        object.insert(
+            "shadow_usable_checkpoint_tokens".to_string(),
+            json!(shadow.usable_checkpoint_tokens),
+        );
+        object.insert(
+            "shadow_divergence_offset_tokens".to_string(),
+            json!(shadow.divergence_offset),
+        );
+        object.insert("shadow_reason".to_string(), json!(shadow.reason.as_str()));
+        object.insert(
+            "shadow_token_comparisons".to_string(),
+            json!(shadow.token_comparisons),
+        );
+    }
+}
+
+fn insert_prefill_bank(object: &mut serde_json::Map<String, Value>, bank: &PrefillBankReport) {
+    // THIS request's prefill admits, as a before/after delta over the executor's
+    // admit-path counters (decode traffic never enters them). The histograms are arrays
+    // (`miss_histogram`: admits by their miss count; `route_histogram`: distinct experts
+    // per prefill resolve by row count), both bucketed 1, 2, 3-4, 5-8, ..., 1025-2048,
+    // 2049+ — buckets 0-2 carry the rows under the prefill's eight-row CPU-tail tiering,
+    // bucket 3 straddles the edge at exactly eight. `upload_bytes` counts the admit copies
+    // and the ring's streamed records; `upload_ns` is the admit copy spans' wall time,
+    // each ending in the store synchronize the copy path already performs.
+    object.insert("prefill_bank_passes".to_string(), json!(bank.passes));
+    object.insert("prefill_bank_misses".to_string(), json!(bank.misses));
+    object.insert(
+        "prefill_bank_miss_histogram".to_string(),
+        json!(bank.miss_histogram),
+    );
+    object.insert(
+        "prefill_bank_route_histogram".to_string(),
+        json!(bank.route_histogram),
+    );
+    object.insert(
+        "prefill_bank_upload_bytes".to_string(),
+        json!(bank.upload_bytes),
+    );
+    object.insert("prefill_bank_upload_ns".to_string(), json!(bank.upload_ns));
+}
+
+fn insert_dormant(
+    object: &mut serde_json::Map<String, Value>,
+    dormant: &crate::sched::job::DormantReport,
+) {
+    object.insert("dormant_mode".to_string(), json!(dormant.mode));
+    object.insert("dormant_compacted".to_string(), json!(dormant.compacted));
+    object.insert(
+        "dormant_hot_kv_bytes".to_string(),
+        json!(dormant.hot_kv_bytes),
+    );
+    object.insert(
+        "dormant_dense_kv_bytes".to_string(),
+        json!(dormant.dense_kv_bytes),
+    );
+    object.insert(
+        "dormant_peak_park_bytes".to_string(),
+        json!(dormant.peak_park_bytes),
+    );
+    object.insert(
+        "dormant_nvme_write_bytes".to_string(),
+        json!(dormant.nvme_write_bytes),
+    );
+    object.insert(
+        "dormant_nvme_read_bytes".to_string(),
+        json!(dormant.nvme_read_bytes),
+    );
+    object.insert(
+        "dormant_blocks_demoted".to_string(),
+        json!(dormant.blocks_demoted),
+    );
+    object.insert(
+        "dormant_blocks_promoted".to_string(),
+        json!(dormant.blocks_promoted),
+    );
+    object.insert(
+        "dormant_fault_visits".to_string(),
+        json!(dormant.fault_visits),
+    );
+    object.insert(
+        "dormant_zero_fault_visits".to_string(),
+        json!(dormant.zero_fault_visits),
+    );
+    object.insert(
+        "dormant_recall_us_p50".to_string(),
+        json!(dormant.recall_us_p50),
+    );
+    object.insert(
+        "dormant_recall_us_p95".to_string(),
+        json!(dormant.recall_us_p95),
+    );
+    object.insert(
+        "dormant_recall_us_p99".to_string(),
+        json!(dormant.recall_us_p99),
+    );
+    object.insert(
+        "dormant_recall_us_mean".to_string(),
+        json!(dormant.recall_us_mean),
+    );
+    object.insert(
+        "dormant_prefill_select_us".to_string(),
+        json!(dormant.prefill_select_us),
+    );
+    object.insert(
+        "dormant_prefill_waves_us".to_string(),
+        json!(dormant.prefill_waves_us),
+    );
+    if dormant.peer.is_active() {
+        object.insert(
+            "dormant_peer_blocks_parked".to_string(),
+            json!(dormant.peer.blocks_parked),
+        );
+        object.insert(
+            "dormant_peer_blocks_recalled".to_string(),
+            json!(dormant.peer.blocks_recalled),
+        );
+        object.insert(
+            "dormant_peer_blocks_spilled".to_string(),
+            json!(dormant.peer.blocks_spilled),
+        );
+        object.insert(
+            "dormant_peer_bytes_h2p".to_string(),
+            json!(dormant.peer.bytes_h2p),
+        );
+        object.insert(
+            "dormant_peer_bytes_p2h".to_string(),
+            json!(dormant.peer.bytes_p2h),
+        );
+        object.insert(
+            "dormant_peer_bytes_spilled".to_string(),
+            json!(dormant.peer.bytes_spilled),
+        );
+    }
+}
+
+fn insert_session_park(object: &mut serde_json::Map<String, Value>, sp: &SessionParkReport) {
+    object.insert(
+        "session_park_gdn_anchors_live".to_string(),
+        json!(sp.gdn_anchors_live),
+    );
+    object.insert(
+        "session_park_gdn_anchors_bytes".to_string(),
+        json!(sp.gdn_anchors_bytes),
+    );
+    object.insert(
+        "session_park_gdn_anchors_evicted".to_string(),
+        json!(sp.gdn_anchors_evicted_total),
+    );
+    object.insert(
+        "session_park_block_dedup_reused".to_string(),
+        json!(sp.block_dedup_reused_total),
+    );
+    object.insert(
+        "session_park_block_writes".to_string(),
+        json!(sp.block_writes_total),
+    );
+    object.insert(
+        "session_park_reclaimed_vram_bytes".to_string(),
+        json!(sp.reclaimed_vram_bytes_total),
+    );
+    object.insert(
+        "session_park_reclaimed_cells".to_string(),
+        json!(sp.reclaimed_cells_total),
+    );
+    object.insert(
+        "session_park_restore_peer".to_string(),
+        json!(sp.restore_count_peer),
+    );
+    object.insert(
+        "session_park_restore_host_ram".to_string(),
+        json!(sp.restore_count_host_ram),
+    );
+    object.insert(
+        "session_park_restore_nvme".to_string(),
+        json!(sp.restore_count_nvme),
+    );
+    object.insert(
+        "session_park_peak_allocated_cells".to_string(),
+        json!(sp.peak_allocated_cells),
+    );
+    object.insert(
+        "session_park_alloc_deferrals".to_string(),
+        json!(sp.alloc_deferrals_total),
+    );
+}
+
+fn insert_decision_meta(
+    object: &mut serde_json::Map<String, Value>,
+    meta: DecisionLogMeta,
+    prompt_tokens: u32,
+) {
+    object.insert("n_questions".to_string(), json!(meta.n_questions));
+    object.insert(
+        "queue_depth_at_admit".to_string(),
+        json!(meta.queue_depth_at_admit),
+    );
+    object.insert("exec_ms".to_string(), json!(meta.exec_span.map(millis)));
+    object.insert(
+        "decision_tokens_per_second".to_string(),
+        json!(meta.exec_span.and_then(|span| rate(prompt_tokens, span))),
+    );
 }
 
 /// Fixed non-secret digest key. The prompt digests must stay stable across restarts, so logs of
