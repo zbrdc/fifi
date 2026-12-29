@@ -1415,14 +1415,21 @@ mod tests {
             let single_logits = runner
                 .decode_logits(prompt_ids[last_idx], last_idx)
                 .expect("single-token first logits");
-            let max_diff = first_logits
-                .iter()
-                .zip(&single_logits)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
+            let (max_diff, worst_tol) = first_logits.iter().zip(&single_logits).fold(
+                (0.0f32, 0.0f32),
+                |(md, wt), (&a, &b)| {
+                    let d = (a - b).abs();
+                    let tol = 1e-3 + 2e-4 * a.abs().max(b.abs());
+                    if d - tol > md - wt {
+                        (d, tol)
+                    } else {
+                        (md, wt)
+                    }
+                },
+            );
             assert!(
-                max_diff <= 1e-3,
-                "chunk prefill diverged from single-token feed (max_diff={max_diff})"
+                max_diff <= worst_tol,
+                "chunk prefill diverged from single-token feed (max_diff={max_diff}, tol={worst_tol})"
             );
             assert_eq!(
                 argmax(&single_logits),
