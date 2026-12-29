@@ -1556,7 +1556,7 @@ fn native_bf16_half_roles_open_decode_and_keep_other_roles_and_effort_steer_reje
         "{err}"
     );
 
-    // Negative control 3: ffn_effort_steer.weight stays rejected until Slice 2.
+    // Negative control 3: stray ffn_effort_steer.weight without reasoning_effort metadata stays rejected.
     let mut with_steer = tensors;
     with_steer.push(FileTensor {
         name: "blk.1.ffn_effort_steer.weight".to_owned(),
@@ -1595,4 +1595,191 @@ fn reference_bf16_activation_roundtrip_matches_half_bf16() {
     assert_eq!(q8_col[0], half::bf16::from_f32(0.123_456).to_f32());
     assert_eq!(&q8_col[1..], &big[1..]);
     assert_eq!(fork_col[0], half::bf16::from_f32(0.123_456).to_f32());
+}
+
+#[test]
+fn effort_steering_parses_validates_and_shifts_cpu_reference() {
+    let kv_bytes = |key: &str, ty: u32, payload: &[u8]| -> Vec<u8> {
+        let mut out = (key.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    };
+    let kv_s = |key: &str, val: &str| -> Vec<u8> {
+        let mut p = (val.len() as u64).to_le_bytes().to_vec();
+        p.extend_from_slice(val.as_bytes());
+        kv_bytes(key, 8, &p)
+    };
+    let kv_arr = |key: &str, elem: u32, count: u64, payload: &[u8]| -> Vec<u8> {
+        let mut p = elem.to_le_bytes().to_vec();
+        p.extend_from_slice(&count.to_le_bytes());
+        p.extend_from_slice(payload);
+        kv_bytes(key, 9, &p)
+    };
+    let f32_arr = |key: &str, vals: &[f32]| -> Vec<u8> {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        kv_arr(key, 6, vals.len() as u64, &bytes)
+    };
+    let u32_arr = |key: &str, vals: &[u32]| -> Vec<u8> {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        kv_arr(key, 4, vals.len() as u64, &bytes)
+    };
+    let str_arr = |key: &str, vals: &[&str]| -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for s in vals {
+            bytes.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(s.as_bytes());
+        }
+        kv_arr(key, 8, vals.len() as u64, &bytes)
+    };
+
+    let spec = stateful_tiny_spec();
+    let base_kvs = forward_metadata(spec);
+    let base_tensors = file_tensors(spec);
+    let mut with_steer = base_tensors.clone();
+    with_steer.push(FileTensor {
+        name: "blk.1.ffn_effort_steer.weight".to_owned(),
+        ty: GgufType::F32,
+        dims: vec![spec.hidden],
+    });
+
+    // Omitted names default to ["low", "medium", "high"].
+    let mut default_names_kvs = base_kvs.clone();
+    default_names_kvs.push(f32_arr("raon1.reasoning_effort.alpha", &[0.3, 0.1, 0.0]));
+    default_names_kvs.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    let p_def = temp_path("effort-default-names");
+    std::fs::write(&p_def, gguf_file(&default_names_kvs, &with_steer)).unwrap();
+    let m_def = open_with_spec(&p_def, None, spec).expect("default effort names");
+    let _ = std::fs::remove_file(&p_def);
+    let eff = m_def.effort().expect("effort present");
+    assert_eq!(eff.names, vec!["low", "medium", "high"]);
+    assert_eq!(eff.default_index, 0);
+    assert_eq!(eff.alpha_for("high").unwrap(), 0.0);
+    assert!(eff.alpha_for("turbo").is_err());
+
+    // Custom names + default: alpha == 0.0 matches unsteered forward bit-for-bit.
+    let open_and_logits = |kvs: &[Vec<u8>], tensors: &[FileTensor], tag: &str| -> Vec<f32> {
+        let path = temp_path(tag);
+        std::fs::write(&path, gguf_file(kvs, tensors)).unwrap();
+        let model = open_with_spec(&path, None, spec).expect(tag);
+        let _ = std::fs::remove_file(&path);
+        let mut logits = Vec::new();
+        reference::forward(&model, &[0, 1], &mut |name, data| {
+            if name == "result_output" {
+                logits = data.to_vec();
+            }
+        })
+        .expect("forward");
+        logits
+    };
+    let base_logits = open_and_logits(&base_kvs, &base_tensors, "effort-base");
+    let mut zero_kvs = base_kvs.clone();
+    zero_kvs.push(f32_arr("raon1.reasoning_effort.alpha", &[0.25, 0.0]));
+    zero_kvs.push(str_arr("raon1.reasoning_effort.names", &["med", "max"]));
+    zero_kvs.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    zero_kvs.push(kv_s("raon1.reasoning_effort.default", "max"));
+    let zero_logits = open_and_logits(&zero_kvs, &with_steer, "effort-zero");
+    assert_eq!(zero_logits, base_logits);
+
+    // Non-zero alpha shifts CPU reference logits (use nonzero steer payload via byte patch).
+    let mut pos_kvs = base_kvs.clone();
+    pos_kvs.push(f32_arr("raon1.reasoning_effort.alpha", &[0.25, 0.0]));
+    pos_kvs.push(str_arr("raon1.reasoning_effort.names", &["med", "max"]));
+    pos_kvs.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    pos_kvs.push(kv_s("raon1.reasoning_effort.default", "med"));
+    let mut raw = gguf_file(&pos_kvs, &with_steer);
+    let p_pos = temp_path("effort-pos");
+    // Patch blk.1.ffn_effort_steer.weight payload in place (all F32 1.5f32).
+    std::fs::write(&p_pos, &raw).unwrap();
+    let header_only = open_with_spec(&p_pos, None, spec).expect("open pos");
+    let t_info = header_only
+        .header()
+        .tensor("blk.1.ffn_effort_steer.weight")
+        .unwrap();
+    let off = (header_only.header().data_start() + t_info.data_offset()) as usize;
+    let len = t_info.byte_len() as usize;
+    for chunk in raw[off..off + len].chunks_exact_mut(4) {
+        chunk.copy_from_slice(&1.5f32.to_le_bytes());
+    }
+    std::fs::write(&p_pos, &raw).unwrap();
+    let m_pos = open_with_spec(&p_pos, None, spec).expect("reopen pos");
+    let _ = std::fs::remove_file(&p_pos);
+    let mut pos_logits = Vec::new();
+    reference::forward(&m_pos, &[0, 1], &mut |name, data| {
+        if name == "result_output" {
+            pos_logits = data.to_vec();
+        }
+    })
+    .expect("pos forward");
+    let max_diff = pos_logits
+        .iter()
+        .zip(&base_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff > 1e-4,
+        "expected effort steer shift, got {max_diff}"
+    );
+
+    // Negative controls: stray key without alpha, negative alpha, NaN alpha, dense layer, duplicate layer, missing tensor.
+    let mut stray = base_kvs.clone();
+    stray.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    assert!(
+        rejection(open(&stray, &base_tensors, spec))
+            .contains("without raon1.reasoning_effort.alpha")
+    );
+
+    let mut neg_a = base_kvs.clone();
+    neg_a.push(f32_arr("raon1.reasoning_effort.alpha", &[-0.1]));
+    neg_a.push(str_arr("raon1.reasoning_effort.names", &["low"]));
+    neg_a.push(u32_arr("raon1.reasoning_effort.layers", &[1]));
+    assert!(rejection(open(&neg_a, &with_steer, spec)).contains("non-negative"));
+
+    let mut dense_l = base_kvs.clone();
+    dense_l.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
+    dense_l.push(str_arr("raon1.reasoning_effort.names", &["low"]));
+    dense_l.push(u32_arr("raon1.reasoning_effort.layers", &[0]));
+    assert!(rejection(open(&dense_l, &with_steer, spec)).contains("not a MoE layer"));
+
+    let mut dup_l = base_kvs.clone();
+    dup_l.push(f32_arr("raon1.reasoning_effort.alpha", &[0.1]));
+    dup_l.push(str_arr("raon1.reasoning_effort.names", &["low"]));
+    dup_l.push(u32_arr("raon1.reasoning_effort.layers", &[1, 1]));
+    assert!(rejection(open(&dup_l, &with_steer, spec)).contains("duplicate"));
+
+    assert!(rejection(open(&pos_kvs, &base_tensors, spec)).contains("ffn_effort_steer.weight"));
+}
+
+#[test]
+fn the_full_release_q4_k_m_file_opens_strictly() {
+    let Ok(path) = std::env::var("RAON_FULL_Q4_KM") else {
+        eprintln!("skipped: RAON_FULL_Q4_KM is unset");
+        return;
+    };
+    let path = PathBuf::from(path);
+    let model = open_raon_1_mini_preview(&path, None)
+        .unwrap_or_else(|error| panic!("full release Raon-1 file must open: {error:?}"));
+    assert_eq!(model.weights.header().tensors().len(), 736);
+    assert_eq!(
+        model
+            .header()
+            .tensor("blk.0.hc_attn_fn.weight")
+            .unwrap()
+            .ggml_type(),
+        GgufType::Bf16
+    );
+    let effort = model.effort().expect("effort steering metadata");
+    assert_eq!(effort.layers, vec![12, 14, 16, 18, 20]);
+    assert_eq!(effort.names, vec!["low", "medium", "high", "xhigh", "max"]);
+    assert_eq!(effort.default_index, 2);
+    assert!((effort.default_alpha() - 0.05).abs() < 1e-6);
+    for layer in &effort.layers {
+        let (vals, ty) = model
+            .read_f32_typed(&format!("blk.{layer}.ffn_effort_steer.weight"))
+            .expect("read steer tensor");
+        assert_eq!(ty, GgufType::F32);
+        assert_eq!(vals.len(), 2560);
+        assert!(vals.iter().all(|v| v.is_finite()));
+    }
 }

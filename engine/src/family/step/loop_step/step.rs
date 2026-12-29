@@ -406,6 +406,30 @@ impl StepExtensions {
     }
 }
 
+fn validate_forward_steer_weights(
+    map: &Map<'_>,
+    family: &str,
+    hidden: usize,
+    forward_steer: Option<&crate::family::step::recipe::ForwardSteerConfig>,
+) -> Result<(), EngError> {
+    let Some(fs) = forward_steer else {
+        return Ok(());
+    };
+    let need = hidden
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("forward_steer hidden bytes overflow".into()))?;
+    for name in fs.tensors.iter().flatten() {
+        let range = map.raw(name)?;
+        if range.bytes() < need {
+            return Err(EngError::Checkpoint(format!(
+                "{family}: forward_steer tensor {name} has {} bytes, expected at least {need}",
+                range.bytes()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_step_extensions_for_layers(
     family: &str,
     layers: &[Layer],
@@ -1921,6 +1945,7 @@ impl<'a> LoopStep<'a> {
             weights,
             derived: extensions.derived_weights.as_ref(),
         };
+        validate_forward_steer_weights(&map, family, h, extensions.forward_steer.as_ref())?;
         let moe_dims = experts.map(|(experts, used)| moe::Dims {
             hidden: h,
             inner: shape.feed_forward,

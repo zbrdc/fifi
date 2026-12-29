@@ -183,7 +183,7 @@ mod metal_device {
                 bundle: &bundle,
                 kv_cache,
                 reuse_limits: prefix_reuse.then_some(KEPT_LIMITS),
-                numeric_path: format!("raon1-metal-f16-mla;prefill={max_chunk}"),
+                numeric_path: format!("raon1-metal-mixed-mla;prefill={max_chunk}"),
                 default_on: false,
                 ready_note,
             },
@@ -274,6 +274,11 @@ mod metal_device {
                 beta: hy.situ_beta,
                 linear_beta: hy.situ_linear_beta,
             },
+            forward_steer: crate::family::raon::raon1::forward_steer_for_passes(
+                model.effort(),
+                spec,
+                passes,
+            )?,
             layers,
             delta_dims: delta::Dims {
                 key_heads: heads,

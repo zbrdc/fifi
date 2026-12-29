@@ -123,6 +123,11 @@ impl Raon1Spec {
     /// The expected tensors of one checkpoint, in layer order. 731 entries for
     /// `RAON_1_MINI_PREVIEW` on the published Q4_K_M file.
     pub fn inventory(self) -> Vec<Expected> {
+        self.inventory_with_effort(&[])
+    }
+
+    /// Expected tensors including `ffn_effort_steer.weight` for each declared `effort_layers` entry.
+    pub fn inventory_with_effort(self, effort_layers: &[usize]) -> Vec<Expected> {
         let mut out = vec![self.expected(
             "token_embd.weight",
             GgufType::Q4K,
@@ -131,6 +136,13 @@ impl Raon1Spec {
         for layer in 0..self.layers {
             for suffix in self.layer_suffixes(layer) {
                 out.push(self.layer_tensor(layer, &suffix));
+            }
+            if effort_layers.contains(&layer) {
+                out.push(self.expected(
+                    &format!("blk.{layer}.ffn_effort_steer.weight"),
+                    GgufType::F32,
+                    &[self.hidden],
+                ));
             }
         }
         out.push(self.expected("output_norm.weight", GgufType::F32, &[self.hidden]));
@@ -410,17 +422,78 @@ impl Expected {
     }
 }
 
+/// Reasoning effort steering metadata (`raon1.reasoning_effort.*`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffortSteering {
+    pub names: Vec<String>,
+    pub alphas: Vec<f32>,
+    pub default_index: usize,
+    pub layers: Vec<usize>,
+}
+
+impl EffortSteering {
+    pub fn default_alpha(&self) -> f32 {
+        self.alphas[self.default_index]
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "consumed by per-request effort routing in #165 Slice 2B"
+        )
+    )]
+    pub fn alpha_for(&self, name: &str) -> Result<f32, EngError> {
+        self.names
+            .iter()
+            .position(|entry| entry == name)
+            .map(|idx| self.alphas[idx])
+            .ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "raon1 model: unknown reasoning effort {name:?} (expected one of {:?})",
+                    self.names
+                ))
+            })
+    }
+
+    pub fn contains_layer(&self, layer: usize) -> bool {
+        self.layers.contains(&layer)
+    }
+}
+
 /// An opened Raon-1-mini-preview GGUF file.
 #[derive(Debug)]
 pub struct Raon1Model {
     weights: Arc<GgufWeights>,
     spec: Raon1Spec,
+    effort: Option<EffortSteering>,
     path: PathBuf,
 }
 
 impl Raon1Model {
     pub fn spec(&self) -> Raon1Spec {
         self.spec
+    }
+
+    pub fn effort(&self) -> Option<&EffortSteering> {
+        self.effort.as_ref()
+    }
+
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "consumed by CUDA inventory planning in raon1/cuda.rs"
+        )
+    )]
+    pub fn effort_layers(&self) -> &[usize] {
+        self.effort.as_ref().map_or(&[], |e| e.layers.as_slice())
+    }
+
+    pub fn default_effort_alpha(&self) -> f32 {
+        self.effort
+            .as_ref()
+            .map_or(0.0, EffortSteering::default_alpha)
     }
 
     #[cfg(feature = "native-cuda")]
@@ -493,7 +566,9 @@ fn open_with_spec(
     let mut weights = GgufWeights::open_any_type(path, LIMITS, header_sha256)?;
     weights.require_single_file("the Raon engine")?;
     check_metadata(weights.header(), spec)?;
-    check_tensors(weights.header(), spec)?;
+    let effort = parse_effort_steering(&weights, spec)?;
+    let effort_layers = effort.as_ref().map_or(&[][..], |e| e.layers.as_slice());
+    check_tensors(weights.header(), spec, effort_layers)?;
     #[cfg(feature = "native-cuda")]
     {
         let bf16: Vec<String> = weights
@@ -508,8 +583,133 @@ fn open_with_spec(
     Ok(Raon1Model {
         weights: Arc::new(weights),
         spec,
+        effort,
         path: path.to_path_buf(),
     })
+}
+
+fn parse_effort_steering(
+    weights: &GgufWeights,
+    spec: Raon1Spec,
+) -> Result<Option<EffortSteering>, EngError> {
+    const MAX_EFFORTS: usize = 16;
+    const MAX_EFFORT_NAME_BYTES: usize = 63;
+    const MAX_EFFORT_ARRAY_BYTES: usize = 2048;
+    let alphas = weights.read_meta_f32_array("raon1.reasoning_effort.alpha", MAX_EFFORTS)?;
+    let names = weights.read_meta_string_array(
+        "raon1.reasoning_effort.names",
+        MAX_EFFORTS,
+        MAX_EFFORT_ARRAY_BYTES,
+    )?;
+    let layers_raw = weights.read_meta_u32_array("raon1.reasoning_effort.layers", spec.layers)?;
+    let default_meta = weights.header().meta("raon1.reasoning_effort.default");
+    let Some(alphas) = alphas else {
+        if names.is_some() || layers_raw.is_some() || default_meta.is_some() {
+            return Err(reject(
+                "reasoning_effort metadata present without raon1.reasoning_effort.alpha",
+            ));
+        }
+        return Ok(None);
+    };
+    if alphas.is_empty() || alphas.iter().any(|&a| !a.is_finite() || a < 0.0) {
+        return Err(reject(
+            "raon1.reasoning_effort.alpha must contain 1..=16 finite non-negative values",
+        ));
+    }
+    let names = names.unwrap_or_else(|| {
+        ["low", "medium", "high"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    });
+    if names.len() != alphas.len() {
+        return Err(reject(format!(
+            "raon1.reasoning_effort.names len {} differs from alpha len {}",
+            names.len(),
+            alphas.len()
+        )));
+    }
+    for (i, name) in names.iter().enumerate() {
+        if name.is_empty() || name.len() > MAX_EFFORT_NAME_BYTES {
+            return Err(reject(format!("invalid reasoning effort name {name:?}")));
+        }
+        if names[..i].iter().any(|prev| prev == name) {
+            return Err(reject(format!("duplicate reasoning effort name {name:?}")));
+        }
+    }
+    let Some(layers_raw) = layers_raw else {
+        return Err(reject(
+            "raon1.reasoning_effort.layers is required when alpha is present",
+        ));
+    };
+    if layers_raw.is_empty() {
+        return Err(reject("raon1.reasoning_effort.layers must not be empty"));
+    }
+    let mut layers = Vec::with_capacity(layers_raw.len());
+    for raw in layers_raw {
+        let layer = raw as usize;
+        if layer < spec.leading_dense || layer >= spec.layers {
+            return Err(reject(format!(
+                "raon1.reasoning_effort layer {layer} is not a MoE layer ({}..{})",
+                spec.leading_dense, spec.layers
+            )));
+        }
+        if layers.contains(&layer) {
+            return Err(reject(format!(
+                "duplicate raon1.reasoning_effort layer {layer}"
+            )));
+        }
+        layers.push(layer);
+    }
+    let default_index =
+        match default_meta {
+            None => 0,
+            Some(MetaValue::String(name)) => names
+                .iter()
+                .position(|entry| entry == name)
+                .ok_or_else(|| {
+                    reject(format!(
+                        "raon1.reasoning_effort.default {name:?} is not in names"
+                    ))
+                })?,
+            Some(_) => {
+                return Err(reject("raon1.reasoning_effort.default is not a string"));
+            }
+        };
+    Ok(Some(EffortSteering {
+        names,
+        alphas,
+        default_index,
+        layers,
+    }))
+}
+
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn forward_steer_for_passes(
+    effort: Option<&EffortSteering>,
+    spec: Raon1Spec,
+    passes: usize,
+) -> Result<Option<crate::family::step::recipe::ForwardSteerConfig>, EngError> {
+    let Some(effort) = effort else {
+        return Ok(None);
+    };
+    let visits =
+        crate::family::step::recipe::looped_visits(spec.layers, LOOP_CORE.0..=LOOP_CORE.1, passes)?;
+    let tensors = visits
+        .into_iter()
+        .map(|v| {
+            effort
+                .contains_layer(v.layer)
+                .then(|| format!("blk.{}.ffn_effort_steer.weight", v.layer))
+        })
+        .collect();
+    Ok(Some(crate::family::step::recipe::ForwardSteerConfig {
+        tensors,
+        scale: effort.default_alpha(),
+    }))
 }
 
 fn reject(message: impl Into<String>) -> EngError {
@@ -568,12 +768,16 @@ fn check_metadata(header: &GgufHeader, spec: Raon1Spec) -> Result<(), EngError> 
     Ok(())
 }
 
-fn check_tensors(header: &GgufHeader, spec: Raon1Spec) -> Result<(), EngError> {
+fn check_tensors(
+    header: &GgufHeader,
+    spec: Raon1Spec,
+    effort_layers: &[usize],
+) -> Result<(), EngError> {
     use crate::family::gguf_inventory::{check_tensors_with, type_accepted};
     check_tensors_with(
         header,
         "raon1",
-        &spec.inventory(),
+        &spec.inventory_with_effort(effort_layers),
         |expected, found| {
             type_accepted(expected.ty, found)
                 || (expected.ty == GgufType::F16

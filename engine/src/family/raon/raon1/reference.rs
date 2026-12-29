@@ -1254,7 +1254,20 @@ pub(crate) fn ffn_half(
     cur = if layer < spec.leading_dense {
         dense_ffn(model, &cur, layer, spec, hy, emit)?
     } else {
-        moe_layer(model, spec, hy, &cur, layer, emit, forced)?
+        let mut moe = moe_layer(model, spec, hy, &cur, layer, emit, forced)?;
+        if model.effort().is_some_and(|e| e.contains_layer(layer)) {
+            let alpha = model.default_effort_alpha();
+            if alpha != 0.0 {
+                let steer = model.read_f32(&format!("blk.{layer}.ffn_effort_steer.weight"))?;
+                let nt = moe.len() / h;
+                for t in 0..nt {
+                    for k in 0..h {
+                        moe[k + t * h] += alpha * steer[k];
+                    }
+                }
+            }
+        }
+        moe
     };
     emit(&format!("hc_post-{layer}"), &ffn.post);
     emit(&format!("hc_comb-{layer}"), &ffn.comb);

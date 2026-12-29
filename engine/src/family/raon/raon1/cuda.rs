@@ -326,7 +326,7 @@ fn load_raon1_parts(
         adapter: String::new(),
     };
     let names: Vec<String> = spec
-        .inventory()
+        .inventory_with_effort(model.effort_layers())
         .into_iter()
         .map(|e| e.name)
         .filter(|n| {
@@ -579,6 +579,11 @@ fn build_raon1_card(
                 beta: parts.hy.situ_beta,
                 linear_beta: parts.hy.situ_linear_beta,
             },
+            forward_steer: crate::family::raon::raon1::forward_steer_for_passes(
+                parts.model.effort(),
+                parts.spec,
+                parts.recurrence.passes,
+            )?,
             channel_delta: Some(ChannelDeltaScratchSpec {
                 time_step_rank: TIME_RANK,
                 heads: HEADS,
