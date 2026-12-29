@@ -762,48 +762,23 @@ fn write_moe_heat_pct(
     }
 }
 
-fn write_moe_heat_frac_u64(
+fn write_moe_heat_frac<T: std::fmt::Display>(
     out: &mut String,
     armed: &[&EngineRow],
     name: &str,
     help: &str,
     kind: &str,
-    value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> u64,
+    value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> T,
 ) {
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} {kind}");
     for r in armed {
         let h = r.snapshot.moe_heat.as_ref().expect("filtered");
-        let id = escape_label(&r.id);
-        let model = escape_label(&r.model);
+        let base = labels(&r.id, &r.model);
         for f in &h.fractions {
             let _ = writeln!(
                 out,
-                "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
-                f.evict_pct,
-                value(f)
-            );
-        }
-    }
-}
-
-fn write_moe_heat_frac_f64(
-    out: &mut String,
-    armed: &[&EngineRow],
-    name: &str,
-    help: &str,
-    value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> f64,
-) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} gauge");
-    for r in armed {
-        let h = r.snapshot.moe_heat.as_ref().expect("filtered");
-        let id = escape_label(&r.id);
-        let model = escape_label(&r.model);
-        for f in &h.fractions {
-            let _ = writeln!(
-                out,
-                "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {:.4}",
+                "{name}{{{base},evict_pct=\"{}\"}} {}",
                 f.evict_pct,
                 value(f)
             );
@@ -963,7 +938,7 @@ fn render_moe_heat_base_metrics(out: &mut String, armed: &[&EngineRow]) {
         "Percent of total routed experts touched across decode or prefill.",
         |h| h.unique_total_experts_bps,
     );
-    write_moe_heat_frac_u64(
+    write_moe_heat_frac(
         out,
         armed,
         "fifi_moe_heat_gross_evicted_bytes",
@@ -971,7 +946,7 @@ fn render_moe_heat_base_metrics(out: &mut String, armed: &[&EngineRow]) {
         "gauge",
         |f| f.gross_evicted_bytes,
     );
-    write_moe_heat_frac_u64(
+    write_moe_heat_frac(
         out,
         armed,
         "fifi_moe_heat_net_reclaimable_bytes",
@@ -979,7 +954,7 @@ fn render_moe_heat_base_metrics(out: &mut String, armed: &[&EngineRow]) {
         "gauge",
         |f| f.net_reclaimable_bytes,
     );
-    write_moe_heat_frac_u64(
+    write_moe_heat_frac(
         out,
         armed,
         "fifi_moe_heat_net_extra_kv_cells",
@@ -999,7 +974,7 @@ fn render_moe_heat_shadow_metrics(out: &mut String, armed: &[&EngineRow]) {
     if shadow_armed.is_empty() {
         return;
     }
-    write_moe_heat_frac_u64(
+    write_moe_heat_frac(
         out,
         &shadow_armed,
         "fifi_moe_heat_decode_misses_total",
@@ -1007,7 +982,7 @@ fn render_moe_heat_shadow_metrics(out: &mut String, armed: &[&EngineRow]) {
         "counter",
         |f| f.decode_misses,
     );
-    write_moe_heat_frac_u64(
+    write_moe_heat_frac(
         out,
         &shadow_armed,
         "fifi_moe_heat_prefill_misses_total",
@@ -1015,7 +990,7 @@ fn render_moe_heat_shadow_metrics(out: &mut String, armed: &[&EngineRow]) {
         "counter",
         |f| f.prefill_misses,
     );
-    write_moe_heat_frac_u64(
+    write_moe_heat_frac(
         out,
         &shadow_armed,
         "fifi_moe_heat_decode_miss_bytes_total",
@@ -1023,26 +998,29 @@ fn render_moe_heat_shadow_metrics(out: &mut String, armed: &[&EngineRow]) {
         "counter",
         |f| f.decode_miss_bytes,
     );
-    write_moe_heat_frac_f64(
+    write_moe_heat_frac(
         out,
         &shadow_armed,
         "fifi_moe_heat_decode_hit_rate_pct",
         "Decode-hot expert retention rate (percent of decode lookups hitting shadow VRAM).",
-        |f| f.decode_hit_rate_bps as f64 / 100.0,
+        "gauge",
+        |f| Fixed4(f.decode_hit_rate_bps as f64 / 100.0),
     );
-    write_moe_heat_frac_f64(
+    write_moe_heat_frac(
         out,
         &shadow_armed,
         "fifi_moe_heat_decode_misses_per_token",
         "Mean demand-reloaded cold-expert misses per generated decode token at evict_pct.",
-        |f| f.decode_misses_per_k_tokens as f64 / 1_000.0,
+        "gauge",
+        |f| Fixed4(f.decode_misses_per_k_tokens as f64 / 1_000.0),
     );
-    write_moe_heat_frac_f64(
+    write_moe_heat_frac(
         out,
         &shadow_armed,
         "fifi_moe_heat_est_reload_ms_per_token",
         "Projected PCIe expert reload milliseconds per generated token at evict_pct.",
-        |f| f.est_decode_reload_us_per_token as f64 / 1_000.0,
+        "gauge",
+        |f| Fixed4(f.est_decode_reload_us_per_token as f64 / 1_000.0),
     );
 }
 
@@ -1224,6 +1202,22 @@ fn render_moe_heat_epoch_comparison_metrics(out: &mut String, armed: &[&EngineRo
     );
 }
 
+fn write_moe_evict_metric<T: std::fmt::Display>(
+    out: &mut String,
+    active: &[&EngineRow],
+    name: &str,
+    help: &str,
+    kind: &str,
+    value: fn(&crate::family::mem::moe_evict::MoeEvictReport) -> T,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    for r in active {
+        let e = r.snapshot.moe_evict.as_ref().expect("filtered");
+        let _ = writeln!(out, "{name}{{{}}} {}", labels(&r.id, &r.model), value(e));
+    }
+}
+
 fn render_moe_evict_metrics(out: &mut String, rows: &[EngineRow]) {
     let active: Vec<&EngineRow> = rows
         .iter()
@@ -1233,204 +1227,193 @@ fn render_moe_evict_metrics(out: &mut String, rows: &[EngineRow]) {
         return;
     }
 
-    let write_u64 =
-        |out: &mut String,
-         name: &str,
-         help: &str,
-         kind: &str,
-         value: fn(&crate::family::mem::moe_evict::MoeEvictReport) -> u64| {
-            let _ = writeln!(out, "# HELP {name} {help}");
-            let _ = writeln!(out, "# TYPE {name} {kind}");
-            for r in &active {
-                let e = r.snapshot.moe_evict.as_ref().expect("filtered");
-                let _ = writeln!(
-                    out,
-                    "{name}{{engine=\"{}\",model=\"{}\"}} {}",
-                    escape_label(&r.id),
-                    escape_label(&r.model),
-                    value(e)
-                );
-            }
-        };
-    let write_f64 =
-        |out: &mut String,
-         name: &str,
-         help: &str,
-         value: fn(&crate::family::mem::moe_evict::MoeEvictReport) -> f64| {
-            let _ = writeln!(out, "# HELP {name} {help}");
-            let _ = writeln!(out, "# TYPE {name} gauge");
-            for r in &active {
-                let e = r.snapshot.moe_evict.as_ref().expect("filtered");
-                let _ = writeln!(
-                    out,
-                    "{name}{{engine=\"{}\",model=\"{}\"}} {:.4}",
-                    escape_label(&r.id),
-                    escape_label(&r.model),
-                    value(e)
-                );
-            }
-        };
-
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_enabled",
         "Whether physical cost-bounded MoE expert eviction is armed (1) or off (0).",
         "gauge",
         |e| u64::from(e.enabled),
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_total_experts",
         "Total physical routed experts managed by the eviction store.",
         "gauge",
         |e| e.total_experts,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_evicted_experts",
         "Number of routed experts currently physically evicted from VRAM.",
         "gauge",
         |e| e.evicted_experts,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_gross_evicted_bytes",
         "Gross VRAM bytes of currently evicted routed experts.",
         "gauge",
         |e| e.gross_evicted_bytes,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_net_reclaimed_bytes",
         "Net VRAM bytes reclaimed after deducting staging reserve.",
         "gauge",
         |e| e.net_reclaimed_bytes,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_net_extra_kv_cells",
         "Additional KV cells unlocked by current physical expert eviction.",
         "gauge",
         |e| e.net_extra_kv_cells,
     );
-    write_f64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_projected_decode_reload_us_per_tok",
         "Projected cumulative decode cold-reload latency in microseconds per token.",
-        |e| e.projected_decode_reload_us_per_tok,
+        "gauge",
+        |e| Fixed4(e.projected_decode_reload_us_per_tok),
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_projected_prefill_bytes_per_k_tok",
         "Projected cumulative prefill PCIe reload bytes per 1,000 prefill tokens.",
         "gauge",
         |e| e.projected_prefill_bytes_per_k_tok,
     );
-    write_f64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_observed_pcie_gb_s",
         "Effective H2D expert transfer bandwidth in GB/s (calibrated EWMA once measured, active prior beforehand).",
-        |e| e.observed_pcie_gb_s,
+        "gauge",
+        |e| Fixed4(e.observed_pcie_gb_s),
     );
-    write_f64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_prior_pcie_gb_s",
         "Uncalibrated H2D expert transfer bandwidth prior in GB/s from hardware class or PCIe topology.",
-        |e| e.prior_pcie_gb_s,
+        "gauge",
+        |e| Fixed4(e.prior_pcie_gb_s),
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_pcie_link_available",
         "Whether the physical PCIe link can be identified and read (1) or is unavailable (0).",
         "gauge",
         |e| u64::from(e.pcie_link.is_some()),
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_bandwidth_calibrated",
         "1 when effective expert transfer bandwidth reflects measured DMA timings; 0 when prior-only.",
         "gauge",
         |e| u64::from(e.bandwidth_is_measured),
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_bandwidth_samples",
         "Measured physical H2D transfer timing samples backing the current bandwidth calibration.",
         "gauge",
         |e| e.bandwidth_samples,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_evictions_committed_total",
         "Total expert eviction transitions physically committed to device banks.",
         "counter",
         |e| e.evictions_committed_total,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_restorations_committed_total",
         "Total expert restoration transitions physically committed back to device banks.",
         "counter",
         |e| e.restorations_committed_total,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_swaps_committed_total",
         "Total zero-net-VRAM in-place expert slot swaps committed inside compacted banks.",
         "counter",
         |e| e.swaps_committed_total,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_swap_bytes_total",
         "Total expert weight bytes promoted via zero-net-VRAM in-place slot swaps.",
         "counter",
         |e| e.swap_bytes_total,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_physical_reloads_total",
         "Total physical cold-expert PCIe reload transfers executed.",
         "counter",
         |e| e.physical_reloads_total,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_physical_reload_bytes_total",
         "Total bytes transferred over PCIe for cold-expert staging and restoration.",
         "counter",
         |e| e.physical_reload_bytes_total,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_physical_reload_us_total",
         "Cumulative microseconds spent in physical cold-expert reloads.",
         "counter",
         |e| e.physical_reload_us_total,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_graph_invalidations_total",
         "Total CUDA Graph invalidations triggered by physical bank migrations.",
         "counter",
         |e| e.graph_invalidations_total,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_mailbox_decode_misses_total",
         "Total single-token decode cold-expert layers served through the device mailbox.",
         "counter",
         |e| e.mailbox_decode_misses_total,
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_observed_backing_is_nvme",
         "1 when host cold-expert reads recently exhibited physical NVMe latency; 0 when warm page-cache/RAM speed.",
         "gauge",
         |e| u64::from(e.observed_backing_is_nvme),
     );
-    write_u64(
+    write_moe_evict_metric(
         out,
+        &active,
         "fifi_moe_evict_observed_active_sessions",
         "Active concurrent session count observed by adaptive MoE rebalance planning.",
         "gauge",

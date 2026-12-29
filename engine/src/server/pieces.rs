@@ -109,6 +109,38 @@ impl ReplyParser {
     }
 }
 
+fn write_call_args(
+    out: &mut String,
+    arguments: &str,
+    mut write_entry: impl FnMut(&mut String, &str, &str),
+) {
+    if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(arguments) {
+        for (key, value) in arguments {
+            let value = match value {
+                Value::String(value) => value,
+                other => other.to_string(),
+            };
+            write_entry(out, &key, &value);
+        }
+    }
+}
+
+fn format_colon_brace_call(call: &ToolCall) -> String {
+    let mut text = format!("<|tool_call>call:{}{{", call.name);
+    if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
+        for (idx, (key, value)) in arguments.iter().enumerate() {
+            if idx > 0 {
+                text.push(',');
+            }
+            text.push_str(key);
+            text.push(':');
+            text.push_str(&format_colon_brace_value(value));
+        }
+    }
+    text.push_str("}<tool_call|>");
+    text
+}
+
 /// Writes a call as text in the form of the chat template. The text can differ from the model
 /// output in whitespace, because the parser keeps no raw text of a valid call. The template
 /// renders a non-string value with `tojson`. This function writes the compact `serde_json`
@@ -118,49 +150,23 @@ fn call_text(call: &ToolCall, calls: CallGrammar) -> String {
         CallGrammar::Disabled => String::new(),
         CallGrammar::XmlFunction => {
             let mut text = format!("<tool_call>\n<function={}>\n", call.name);
-            if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
-                for (key, value) in arguments {
-                    let value = match value {
-                        Value::String(value) => value,
-                        other => other.to_string(),
-                    };
-                    text.push_str(&format!("<parameter={key}>\n{value}\n</parameter>\n"));
-                }
-            }
+            write_call_args(&mut text, &call.arguments, |out, key, value| {
+                out.push_str(&format!("<parameter={key}>\n{value}\n</parameter>\n"));
+            });
             text.push_str("</function>\n</tool_call>");
             text
         }
         CallGrammar::XmlArgPairs => {
             let mut text = format!("<tool_call>{}", call.name);
-            if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
-                for (key, value) in arguments {
-                    let value = match value {
-                        Value::String(value) => value,
-                        other => other.to_string(),
-                    };
-                    text.push_str(&format!(
-                        "<arg_key>{key}</arg_key><arg_value>{value}</arg_value>"
-                    ));
-                }
-            }
+            write_call_args(&mut text, &call.arguments, |out, key, value| {
+                out.push_str(&format!(
+                    "<arg_key>{key}</arg_key><arg_value>{value}</arg_value>"
+                ));
+            });
             text.push_str("</tool_call>");
             text
         }
-        CallGrammar::ColonBrace => {
-            let mut text = format!("<|tool_call>call:{}{{", call.name);
-            if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
-                for (idx, (key, value)) in arguments.iter().enumerate() {
-                    if idx > 0 {
-                        text.push(',');
-                    }
-                    text.push_str(key);
-                    text.push(':');
-                    text.push_str(&format_colon_brace_value(value));
-                }
-            }
-            text.push_str("}<tool_call|>");
-            text
-        }
+        CallGrammar::ColonBrace => format_colon_brace_call(call),
         CallGrammar::JsonEnvelope { open, close } => {
             let name_json =
                 serde_json::to_string(&call.name).unwrap_or_else(|_| format!("\"{}\"", call.name));
@@ -177,17 +183,11 @@ fn call_text(call: &ToolCall, calls: CallGrammar) -> String {
                 "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
                 call.name
             );
-            if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
-                for (key, value) in arguments {
-                    let value = match value {
-                        Value::String(value) => value,
-                        other => other.to_string(),
-                    };
-                    text.push_str(&format!(
-                        "<atem:parameter name=\"{key}\">{value}</atem:parameter>\n"
-                    ));
-                }
-            }
+            write_call_args(&mut text, &call.arguments, |out, key, value| {
+                out.push_str(&format!(
+                    "<atem:parameter name=\"{key}\">{value}</atem:parameter>\n"
+                ));
+            });
             text.push_str("</atem:invoke>\n</atem:function_calls>");
             text
         }
