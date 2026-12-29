@@ -2374,8 +2374,9 @@ pub(crate) fn dense_tensors(layers: &[Layer], head: Option<&str>) -> Vec<String>
     names
 }
 
-/// Every tensor a card holds for `layers`, in load order: the head, each block's tensors once
-/// (a block walked twice is loaded once), and the final norm. The embedding stays on the host.
+/// Every tensor a card holds for `layers`, in load order: the head, each block's tensors once (a
+/// block walked twice is loaded once), and the final norm for non-gated sites. The embedding stays
+/// on the host.
 pub(crate) fn tensors(layers: &[Layer]) -> Vec<String> {
     let mut names = vec!["output.weight".to_owned()];
     let mut seen = std::collections::HashSet::new();
@@ -2384,7 +2385,9 @@ pub(crate) fn tensors(layers: &[Layer]) -> Vec<String> {
             names.push(name);
         }
     }
-    names.push("output_norm.weight".to_owned());
+    if !layers.iter().any(|l| matches!(l.site, Site::Gated { .. })) {
+        names.push("output_norm.weight".to_owned());
+    }
     names
 }
 

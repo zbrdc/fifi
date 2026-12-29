@@ -320,7 +320,6 @@ mod launch {
         )?;
         let mut all_names = recipe_tensors(&plan.layers);
         all_names.extend(head_names.iter().cloned());
-        all_names.push("output.weight".to_owned());
         if let Some(ir) = &plan.input_rows {
             all_names.extend([
                 ir.key.clone(),
@@ -680,6 +679,14 @@ mod tests {
         assert_eq!(raw_plan.ple_dtypes, Some((GgufType::Q80, GgufType::Q80)));
 
         let all_names = recipe_tensors(&plan.layers);
+        assert!(!all_names.iter().any(|n| n == "output_norm.weight"));
+        assert_eq!(
+            all_names
+                .iter()
+                .filter(|n| n.as_str() == "output.weight")
+                .count(),
+            1
+        );
         let (loader_names, deduped) =
             partition_raw_overrides(&all_names, &raw_plan.raw_entries).expect("partition");
         assert!(!loader_names.iter().any(|n| n.contains("hc_attn_")));
