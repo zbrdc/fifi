@@ -1622,13 +1622,13 @@ pub(crate) struct WholeStackExpertResidency {
     pub(crate) host_mapped_bytes: u64,
 }
 
-/// Sums routed expert stack residency over each unique `Forward::Routed` stack triple once
-/// (repeated loop visits share one stack entry).
+/// Sums routed expert stack residency over each unique `Forward::Routed` or
+/// `Forward::RoutedUngated` stack slice once (repeated loop visits share one entry).
 pub(crate) fn whole_stack_routed_expert_residency(
     layers: &[crate::family::step::recipe::Layer],
     mut stack_bytes: impl FnMut(&str) -> Result<(u64, u64, u64), EngError>,
 ) -> Result<WholeStackExpertResidency, EngError> {
-    let (_, entries) = crate::family::step::expert_store::routed_visit_entries(layers);
+    let (_, entries) = crate::family::step::expert_store::routed_stack_entries(layers);
     let mut out = WholeStackExpertResidency::default();
     for stack in entries.iter().flatten() {
         let (logical, device, host) = stack_bytes(stack)?;
@@ -3998,6 +3998,44 @@ mod tests {
                 logical_bytes: 10 + 11 + 12 + 20 + 21 + 22,
                 resident_device_bytes: 4 + 5 + 6 + 20 + 21 + 22,
                 host_mapped_bytes: 6 + 6 + 6,
+            }
+        );
+    }
+
+    #[test]
+    fn whole_stack_routed_expert_residency_covers_routed_ungated() {
+        use crate::family::step::recipe::{Forward, Layer, Mixer, Site};
+        let ungated = |blk: usize| Layer {
+            norms: [None, Some(format!("blk.{blk}.attn_norm.weight"))],
+            site: Site::Plain,
+            mixer: Mixer::None,
+            forward: Forward::RoutedUngated {
+                router: format!("blk.{blk}.ffn_gate_inp.weight"),
+                bias: Some(format!("blk.{blk}.exp_probs_b.bias")),
+                stacks: [
+                    format!("blk.{blk}.ffn_up_exps.weight"),
+                    format!("blk.{blk}.ffn_down_exps.weight"),
+                ],
+                shared: None,
+            },
+        };
+        let total =
+            whole_stack_routed_expert_residency(&[ungated(2), ungated(5), ungated(2)], |name| {
+                Ok(match name {
+                    "blk.2.ffn_up_exps.weight" => (30, 10, 20),
+                    "blk.2.ffn_down_exps.weight" => (40, 15, 25),
+                    "blk.5.ffn_up_exps.weight" => (50, 50, 0),
+                    "blk.5.ffn_down_exps.weight" => (60, 60, 0),
+                    other => panic!("unexpected stack {other}"),
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            total,
+            WholeStackExpertResidency {
+                logical_bytes: 30 + 40 + 50 + 60,
+                resident_device_bytes: 10 + 15 + 50 + 60,
+                host_mapped_bytes: 20 + 25,
             }
         );
     }

@@ -1856,6 +1856,37 @@ pub(crate) fn routed_visit_entries(layers: &[Layer]) -> (Vec<Option<usize>>, Vec
     (visit_to_entry, entries)
 }
 
+/// Routed visits grouped by expert-stack names for both gated (`Forward::Routed`) and ungated
+/// (`Forward::RoutedUngated`) layers. `visit_to_entry[v]` indexes `entries` for every visit
+/// reading the same stack slice (looped passes share one entry) and is `None` for non-routed
+/// visits. `entries` lists each distinct stack slice once in first-visit order.
+pub(crate) fn routed_stack_entries(layers: &[Layer]) -> (Vec<Option<usize>>, Vec<Vec<String>>) {
+    let mut by_stacks: BTreeMap<&[String], usize> = BTreeMap::new();
+    let mut entries: Vec<Vec<String>> = Vec::new();
+    let mut visit_to_entry = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let stacks: &[String] = match &layer.forward {
+            Forward::Routed(names) => &names.stacks,
+            Forward::RoutedUngated { stacks, .. } => stacks,
+            _ => {
+                visit_to_entry.push(None);
+                continue;
+            }
+        };
+        let index = match by_stacks.get(stacks) {
+            Some(&index) => index,
+            None => {
+                let index = entries.len();
+                by_stacks.insert(stacks, index);
+                entries.push(stacks.to_vec());
+                index
+            }
+        };
+        visit_to_entry.push(Some(index));
+    }
+    (visit_to_entry, entries)
+}
+
 pub(crate) use super::expert_placement::*;
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -8575,6 +8606,67 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0][0], "blk.0.ffn_gate_exps.weight");
         assert_eq!(entries[1][2], "blk.1.ffn_down_exps.weight");
+    }
+
+    #[test]
+    fn routed_stack_entries_covers_gated_and_ungated_and_deduplicates_loops() {
+        let gated = |blk: usize| {
+            let name = |s: &str| format!("blk.{blk}.{s}");
+            Layer {
+                norms: [Some(name("attn_norm.weight")), None],
+                site: crate::family::step::recipe::Site::Plain,
+                mixer: crate::family::step::recipe::Mixer::None,
+                forward: Forward::Routed(moe::Names {
+                    router: name("ffn_gate_inp.weight"),
+                    rule: moe::Router::SoftmaxOnly,
+                    stacks: [
+                        name("ffn_gate_exps.weight"),
+                        name("ffn_up_exps.weight"),
+                        name("ffn_down_exps.weight"),
+                    ],
+                    shared: [
+                        name("ffn_gate_shexp.weight"),
+                        name("ffn_up_shexp.weight"),
+                        name("ffn_down_shexp.weight"),
+                    ],
+                }),
+            }
+        };
+        let ungated = |blk: usize| {
+            let name = |s: &str| format!("blk.{blk}.{s}");
+            Layer {
+                norms: [None, Some(name("attn_norm.weight"))],
+                site: crate::family::step::recipe::Site::Plain,
+                mixer: crate::family::step::recipe::Mixer::None,
+                forward: Forward::RoutedUngated {
+                    router: name("ffn_gate_inp.weight"),
+                    bias: Some(name("exp_probs_b.bias")),
+                    stacks: [name("ffn_up_exps.weight"), name("ffn_down_exps.weight")],
+                    shared: Some([name("ffn_up_shexp.weight"), name("ffn_down_shexp.weight")]),
+                },
+            }
+        };
+        let dense = Layer {
+            norms: [None, None],
+            site: crate::family::step::recipe::Site::Plain,
+            mixer: crate::family::step::recipe::Mixer::None,
+            forward: Forward::None,
+        };
+        let (map, entries) = routed_stack_entries(&[dense, ungated(2), gated(5), ungated(2)]);
+        assert_eq!(map, [None, Some(0), Some(1), Some(0)]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0],
+            ["blk.2.ffn_up_exps.weight", "blk.2.ffn_down_exps.weight"]
+        );
+        assert_eq!(
+            entries[1],
+            [
+                "blk.5.ffn_gate_exps.weight",
+                "blk.5.ffn_up_exps.weight",
+                "blk.5.ffn_down_exps.weight",
+            ]
+        );
     }
 
     fn random_q4k_weight(rows: usize, k: usize, seed: &mut u64) -> Vec<u8> {

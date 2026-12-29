@@ -22,7 +22,7 @@ use crate::family::mem::moe_heat::{
     MoeHeatConfig, MoeHeatCountsSnapshot, MoeHeatEpochTracker, MoeHeatGeometry, MoeHeatGpuStats,
     MoeHeatMode, MoeHeatReport, MoeHeatTracker, MonotonicCounterDiffer,
 };
-use crate::family::step::expert_store::routed_visit_entries;
+use crate::family::step::expert_store::routed_stack_entries;
 use crate::family::step::recipe::Layer;
 use crate::kernels::cuda::resident::moe_heat_tally::{
     MAX_MOE_HEAT_TALLY_EXPERTS, MoeHeatTallyCall,
@@ -390,11 +390,11 @@ fn parse_blk_layer(stack_name: &str) -> Option<usize> {
 
 /// Maps dense routed-layer indices to physical GGUF block indices from stack names (dense fallback).
 pub(crate) fn routed_layer_map(layers: &[Layer]) -> Vec<usize> {
-    let (_, entries) = routed_visit_entries(layers);
+    let (_, entries) = routed_stack_entries(layers);
     let mut parsed = Vec::with_capacity(entries.len());
     let mut seen = std::collections::HashSet::with_capacity(entries.len());
     for stacks in &entries {
-        match parse_blk_layer(&stacks[0]) {
+        match stacks.first().and_then(|s| parse_blk_layer(s)) {
             Some(idx) if seen.insert(idx) => parsed.push(idx),
             _ => return (0..entries.len()).collect(),
         }
@@ -412,16 +412,15 @@ pub(crate) fn moe_heat_counts_from_map(
     heat.and_then(|h| h.counts_snapshot(ctx, stream, layer_map))
 }
 
-/// Maps trunk visit indices to dense routed-layer entries `[0..routed_count)` — visits that read
-/// the same expert stacks (looped passes) share one entry — and computes the mean weight bytes
-/// per routed expert across the distinct `Forward::Routed` layers (accurate for mixed-quant
-/// models).
+/// Maps trunk visit indices to dense routed-layer entries `[0..routed_count)`. Visits that read
+/// the same expert stacks (looped passes) share one entry. Computes mean weight bytes per routed
+/// expert across distinct `Forward::Routed` and `Forward::RoutedUngated` layers.
 pub(crate) fn routed_visit_map_and_expert_bytes(
     layers: &[Layer],
     experts_per_layer: usize,
     mut stack_bytes: impl FnMut(&str) -> Result<u64, EngError>,
 ) -> Result<(Vec<Option<usize>>, usize, u64), EngError> {
-    let (visit_to_routed, entries) = routed_visit_entries(layers);
+    let (visit_to_routed, entries) = routed_stack_entries(layers);
     let routed_count = entries.len();
     let mut total_routed_bytes = 0u64;
     for stack in entries.iter().flatten() {
@@ -890,5 +889,47 @@ mod tests {
             routed_layer("blk.0.ffn_gate_exps.weight"),
         ];
         assert_eq!(routed_layer_map(&mixed), vec![0, 1]);
+    }
+
+    #[test]
+    fn routed_layer_map_and_expert_bytes_cover_routed_ungated() {
+        use crate::family::step::recipe::{Forward, Mixer, Site};
+        let ungated = |blk: usize| Layer {
+            norms: [None, Some(format!("blk.{blk}.attn_norm.weight"))],
+            site: Site::Plain,
+            mixer: Mixer::None,
+            forward: Forward::RoutedUngated {
+                router: format!("blk.{blk}.ffn_gate_inp.weight"),
+                bias: Some(format!("blk.{blk}.exp_probs_b.bias")),
+                stacks: [
+                    format!("blk.{blk}.ffn_up_exps.weight"),
+                    format!("blk.{blk}.ffn_down_exps.weight"),
+                ],
+                shared: None,
+            },
+        };
+        let non_routed = Layer {
+            norms: [None, None],
+            site: Site::Plain,
+            mixer: Mixer::None,
+            forward: Forward::None,
+        };
+        let layers = vec![non_routed, ungated(3), ungated(7), ungated(3)];
+        assert_eq!(routed_layer_map(&layers), vec![3, 7]);
+        let (visit_to_routed, routed_count, mean_expert_bytes) =
+            routed_visit_map_and_expert_bytes(&layers, 4, |name| {
+                Ok(match name {
+                    "blk.3.ffn_up_exps.weight" => 160,
+                    "blk.3.ffn_down_exps.weight" => 240,
+                    "blk.7.ffn_up_exps.weight" => 320,
+                    "blk.7.ffn_down_exps.weight" => 80,
+                    other => panic!("unexpected stack {other}"),
+                })
+            })
+            .unwrap();
+        assert_eq!(visit_to_routed, vec![None, Some(0), Some(1), Some(0)]);
+        assert_eq!(routed_count, 2);
+        // (160 + 240 + 320 + 80) / (2 * 4) = 800 / 8 = 100.
+        assert_eq!(mean_expert_bytes, 100);
     }
 }
