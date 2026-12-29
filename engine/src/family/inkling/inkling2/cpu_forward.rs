@@ -1625,6 +1625,33 @@ impl CpuForward {
         self.serve.as_ref().map(|s| &s.snapshot_shape)
     }
 
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn metal_relative_part_bytes(&self) -> Result<u64, EngError> {
+        self.metal_relative_ref()?
+            .relative_part_bytes(self.spec.hidden_size as usize)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn allocate_metal_relative_part(
+        &self,
+    ) -> Result<crate::family::inkling::metal::MetalRelativePart, EngError> {
+        self.metal_relative_ref()?
+            .allocate_matching_relative_part(self.spec.hidden_size as usize)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn swap_metal_relative_part(
+        &self,
+        part: &mut crate::family::inkling::metal::MetalRelativePart,
+    ) -> Result<(), EngError> {
+        self.metal_relative_ref()?.swap_relative_part(part)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn clear_device_streaming_restore(&mut self) {
+        self.device_streaming_restore = None;
+    }
+
     #[cfg(any(
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
         all(feature = "native-cuda", target_os = "linux")
@@ -2192,7 +2219,10 @@ impl CpuForward {
         self.math.sconv_kernel_size.saturating_sub(1)
     }
 
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[cfg(any(
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     pub(crate) fn clear_transient_decode(&mut self) {
         self.window = None;
         self.features.clear();

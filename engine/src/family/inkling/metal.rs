@@ -1407,9 +1407,73 @@ impl MetalSafetensorsProjection {
         })
     }
 
+    /// Returns the total byte footprint of one matching per-session KV-ring and conv-history set.
+    pub(crate) fn relative_part_bytes(&self, hidden: usize) -> Result<u64, EngError> {
+        let rings = self.rel_rings.borrow();
+        if rings.is_empty() || hidden == 0 {
+            return Err(EngError::BadRequest(
+                "Inkling Metal part bytes require initialized rings and positive hidden".to_owned(),
+            ));
+        }
+        let head_dim = crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let conv_header = super::metal_decode::SCONV_PAST
+            .checked_mul(4)
+            .ok_or_else(|| EngError::BadRequest("conv header byte overflow".to_owned()))?;
+        let mut total = 0u64;
+        for ring in rings.iter() {
+            let Some(bytes) = ring.shape.region_bytes() else {
+                return Err(EngError::BadRequest(format!(
+                    "invalid Metal relative attention shape: {:?}",
+                    ring.shape
+                )));
+            };
+            let kv_ch =
+                ring.shape.kv_heads.checked_mul(head_dim).ok_or_else(|| {
+                    EngError::BadRequest("Inkling Metal kv_ch overflow".to_owned())
+                })?;
+            let conv_elems = kv_ch
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(hidden.checked_mul(2)?))
+                .and_then(|n| n.checked_mul(conv_header))
+                .ok_or_else(|| {
+                    EngError::BadRequest("Inkling Metal conv bytes overflow".to_owned())
+                })?;
+            let ring_bytes = (bytes[1] as u64)
+                .checked_add(bytes[2] as u64)
+                .and_then(|n| n.checked_add(conv_elems as u64))
+                .ok_or_else(|| {
+                    EngError::BadRequest("Inkling Metal part bytes overflow".to_owned())
+                })?;
+            total = total.checked_add(ring_bytes).ok_or_else(|| {
+                EngError::BadRequest("Inkling Metal part bytes overflow".to_owned())
+            })?;
+        }
+        Ok(total)
+    }
+
+    /// Allocates a new [`MetalRelativePart`] matching the active session rings and `hidden`.
+    pub(crate) fn allocate_matching_relative_part(
+        &self,
+        hidden: usize,
+    ) -> Result<MetalRelativePart, EngError> {
+        let shapes: Vec<RelativeAttentionShape> =
+            self.rel_rings.borrow().iter().map(|r| r.shape).collect();
+        if shapes.is_empty() {
+            return Err(EngError::BadRequest(
+                "Inkling Metal rings must be initialized before allocating a session part"
+                    .to_owned(),
+            ));
+        }
+        let kv_ch = shapes[0]
+            .kv_heads
+            .checked_mul(crate::kernels::metal::RELATIVE_HEAD_DIM)
+            .ok_or_else(|| EngError::BadRequest("Inkling Metal kv_ch overflow".to_owned()))?;
+        self.allocate_relative_part(&shapes, hidden, kv_ch)
+    }
+
     /// Atomically swaps `part` with the active session KV rings and conv histories.
     ///
-    /// Rejects shape, count, or byte-size mismatches before modifying active state. Keep
+    /// Rejects shape, count, or conv byte-size mismatches before modifying active state. Keep
     /// `part.conv_synced` false before resident decode initializes so no synced state is lost.
     pub(crate) fn swap_relative_part(&self, part: &mut MetalRelativePart) -> Result<(), EngError> {
         let mut active_rings = self
@@ -3771,6 +3835,28 @@ mod tests {
         assert!(proj.swap_relative_part(&mut before_init).is_err());
 
         proj.init_relative_rings(&shapes).expect("init rings");
+        let expected_part_bytes = shapes
+            .iter()
+            .map(|s| {
+                let rb = s.region_bytes().expect("region bytes");
+                let conv = 2 * (kv_ch + hidden) * super::super::metal_decode::SCONV_PAST * 4;
+                (rb[1] + rb[2] + conv) as u64
+            })
+            .sum::<u64>();
+        assert_eq!(
+            proj.relative_part_bytes(hidden).expect("part bytes"),
+            expected_part_bytes
+        );
+        assert!(proj.relative_part_bytes(0).is_err());
+        let mut matched_part = proj
+            .allocate_matching_relative_part(hidden)
+            .expect("alloc matching");
+        assert_eq!(matched_part.rings.len(), shapes.len());
+        assert_eq!(matched_part.convs.len(), shapes.len());
+        proj.swap_relative_part(&mut matched_part)
+            .expect("swap matching");
+        proj.swap_relative_part(&mut matched_part)
+            .expect("swap matching back");
         let a_k0 = vec![0x11u8; proj.rel_rings.borrow()[0].k_cache.bytes()];
         let a_v1 = vec![0x22u8; proj.rel_rings.borrow()[1].v_cache.bytes()];
         proj.rel_rings.borrow()[0]

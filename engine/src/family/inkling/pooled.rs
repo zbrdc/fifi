@@ -65,6 +65,35 @@ pub(crate) fn compute_inkling_funded_sessions(
     1usize.saturating_add(extra).min(max_seqs)
 }
 
+/// Computes how many concurrent Inkling-2 Mini Metal sessions fit inside `working_set_bytes`.
+///
+/// Assumes session part 0 is already counted inside `live_bytes`. Reserves one idle placeholder
+/// part (`per_session_bytes`) plus `headroom_bytes` before dividing the remaining budget.
+#[cfg(any(
+    test,
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn compute_inkling_metal_funded_sessions(
+    working_set_bytes: u64,
+    live_bytes: u64,
+    per_session_bytes: u64,
+    headroom_bytes: u64,
+    max_seqs: usize,
+) -> usize {
+    if max_seqs <= 1 || per_session_bytes == 0 || working_set_bytes == 0 {
+        return 1;
+    }
+    let reserved = live_bytes
+        .saturating_add(per_session_bytes)
+        .saturating_add(headroom_bytes);
+    if working_set_bytes < reserved {
+        return 1;
+    }
+    let spare = working_set_bytes.saturating_sub(reserved);
+    let extra = usize::try_from(spare / per_session_bytes).unwrap_or(max_seqs);
+    1usize.saturating_add(extra).min(max_seqs)
+}
+
 /// Emits a shared [`PlanDecision`] row documenting Inkling-2 pooled execution resolution.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn inkling_pooled_plan_decision(
@@ -804,6 +833,93 @@ pub(crate) use cuda::{
     save_mixed_anchor,
 };
 
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+mod metal {
+    use crate::EngError;
+    use crate::family::inkling::inkling2::{CpuForward, VisitState};
+    use crate::family::inkling::metal::MetalRelativePart;
+    use crate::family::step::metal_pooled::SerialPartStepper;
+
+    /// Per-session Metal KV rings, conv histories, and host visit state for pooled Inkling serving.
+    pub(crate) struct InklingMetalPart {
+        metal: MetalRelativePart,
+        state: Vec<VisitState>,
+        ceiling_cells: usize,
+        fed: usize,
+        failed: bool,
+    }
+
+    impl SerialPartStepper for CpuForward {
+        type Part = InklingMetalPart;
+        const LABEL: &'static str = "inkling2_mini_metal";
+
+        fn context_cells(&self) -> usize {
+            self.context
+        }
+
+        fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError> {
+            if cells > self.context {
+                return Err(EngError::BadRequest(format!(
+                    "Inkling Metal pooled part cells {cells} > context {}",
+                    self.context
+                )));
+            }
+            let metal = self.allocate_metal_relative_part()?;
+            Ok(InklingMetalPart {
+                metal,
+                state: vec![VisitState::default(); self.visits.len()],
+                ceiling_cells: self.context,
+                fed: 0,
+                failed: false,
+            })
+        }
+
+        fn swap_part(&mut self, part: &mut Self::Part) {
+            if self.swap_metal_relative_part(&mut part.metal).is_err() {
+                self.failed = true;
+                part.failed = true;
+                return;
+            }
+            std::mem::swap(&mut self.state, &mut part.state);
+            std::mem::swap(&mut self.position, &mut part.fed);
+            std::mem::swap(&mut self.failed, &mut part.failed);
+            self.clear_device_streaming_restore();
+            self.clear_transient_decode();
+        }
+
+        fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<(), EngError> {
+            if cells <= part.ceiling_cells {
+                Ok(())
+            } else {
+                Err(EngError::BadRequest(format!(
+                    "Inkling Metal pooled part grow {cells} > fixed ceiling {}",
+                    part.ceiling_cells
+                )))
+            }
+        }
+
+        fn part_cells(part: &Self::Part) -> usize {
+            part.ceiling_cells
+        }
+
+        fn part_fed(part: &Self::Part) -> usize {
+            part.fed
+        }
+
+        fn part_bytes_at(&self, _cells: usize) -> u64 {
+            self.metal_relative_part_bytes().unwrap_or(0)
+        }
+
+        fn live_device_bytes(&self) -> u64 {
+            self.metal_stats().0 as u64
+        }
+
+        fn vocab_rows(&self) -> usize {
+            self.vocab_size() as usize
+        }
+    }
+}
+
 /// Formats Inkling prefix save/restore I/O timing records with identical JSON telemetry across
 /// host, CUDA, and Metal paths.
 pub(crate) fn emit_prefix_io_log(
@@ -951,5 +1067,57 @@ mod tests {
         let d_tight = inkling_pooled_plan_decision(None, true, 1, 94 * 1024 * 1024);
         assert_eq!(d_tight.source, PlanSource::Default);
         assert_eq!(d_tight.chosen, "serial");
+    }
+
+    #[test]
+    fn inkling_metal_funded_sessions_reserves_idle_part_and_headroom() {
+        const MIB: u64 = 1024 * 1024;
+        let ws = 28 * 1024 * MIB;
+        let live = 20 * 1024 * MIB;
+        let per_part = 512 * MIB;
+        let headroom = 1024 * MIB;
+
+        assert_eq!(
+            compute_inkling_metal_funded_sessions(0, live, per_part, headroom, 4),
+            1
+        );
+        assert_eq!(
+            compute_inkling_metal_funded_sessions(ws, live, 0, headroom, 4),
+            1
+        );
+        assert_eq!(
+            compute_inkling_metal_funded_sessions(ws, live, per_part, headroom, 1),
+            1
+        );
+        assert_eq!(
+            compute_inkling_metal_funded_sessions(ws, live, per_part, headroom, 0),
+            1
+        );
+
+        let base = live + per_part + headroom;
+        assert_eq!(
+            compute_inkling_metal_funded_sessions(base - 1, live, per_part, headroom, 4),
+            1
+        );
+        assert_eq!(
+            compute_inkling_metal_funded_sessions(base, live, per_part, headroom, 4),
+            1
+        );
+        assert_eq!(
+            compute_inkling_metal_funded_sessions(base + per_part, live, per_part, headroom, 4),
+            2
+        );
+        assert_eq!(
+            compute_inkling_metal_funded_sessions(base + 5 * per_part, live, per_part, headroom, 4),
+            4
+        );
+        assert_eq!(
+            compute_inkling_metal_funded_sessions(u64::MAX, live, u64::MAX / 2, headroom, 4),
+            1
+        );
+        assert_eq!(
+            compute_inkling_metal_funded_sessions(u64::MAX, 0, 1, 0, 4),
+            4
+        );
     }
 }

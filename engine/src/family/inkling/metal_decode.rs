@@ -169,15 +169,13 @@ pub(super) fn allocate_visit_convs(
         .checked_mul(hidden)
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| EngError::BadRequest("visit conv hidden byte size overflow".to_owned()))?;
-    let alloc_zero =
-        |bytes: usize| -> Result<DeviceBuffer, EngError> { ctx.upload(&vec![0u8; bytes]) };
     let mut visit_convs = Vec::with_capacity(n_visits);
     for _ in 0..n_visits {
         visit_convs.push(VisitConvBufs {
-            k_hist: alloc_zero(kv_bytes)?,
-            v_hist: alloc_zero(kv_bytes)?,
-            attn_hist: alloc_zero(h_bytes)?,
-            mlp_hist: alloc_zero(h_bytes)?,
+            k_hist: ctx.allocate(kv_bytes)?,
+            v_hist: ctx.allocate(kv_bytes)?,
+            attn_hist: ctx.allocate(h_bytes)?,
+            mlp_hist: ctx.allocate(h_bytes)?,
         });
     }
     Ok(visit_convs)

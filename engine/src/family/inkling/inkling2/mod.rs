@@ -9,7 +9,10 @@ mod checkpoint;
 mod cpu_attention;
 #[cfg(target_pointer_width = "64")]
 mod cpu_forward;
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[cfg(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 pub(crate) use cpu_attention::VisitState;
 #[cfg(all(
     test,

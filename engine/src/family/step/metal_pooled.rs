@@ -725,6 +725,408 @@ impl PartHost for MetalPartHost {
     }
 }
 
+/// Device-state contract enabling a [`TokenStepper`] wrapped in [`SerialDecode`] to run under
+/// shared [`PooledSessions`] via [`SerialPartHost`].
+pub(crate) trait SerialPartStepper: TokenStepper + 'static {
+    type Part;
+    const LABEL: &'static str;
+
+    fn context_cells(&self) -> usize;
+    fn new_part(&mut self, cells: usize) -> Result<Self::Part>;
+    fn swap_part(&mut self, part: &mut Self::Part);
+    fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<()>;
+    fn part_cells(part: &Self::Part) -> usize;
+    fn part_fed(part: &Self::Part) -> usize;
+    fn part_bytes_at(&self, cells: usize) -> u64;
+    fn live_device_bytes(&self) -> u64;
+    fn vocab_rows(&self) -> usize;
+}
+
+/// Shared [`PartHost`] + [`ExecutorOps`] adapter over any `SerialDecode<S: SerialPartStepper>`.
+pub(crate) struct SerialPartHost<S: SerialPartStepper> {
+    serial: SerialDecode<S>,
+    eos: Arc<[u32]>,
+    sampler_vocab: usize,
+    working_set_bytes: u64,
+    ledger: Arc<ResourceLedger>,
+}
+
+impl<S: SerialPartStepper> SerialPartHost<S> {
+    /// Wraps an already-warmed `serial` executor and its authoritative `ledger`.
+    pub(crate) fn new(
+        serial: SerialDecode<S>,
+        eos: Vec<u32>,
+        sampler_vocab: usize,
+        working_set_bytes: u64,
+        ledger: Arc<ResourceLedger>,
+    ) -> Self {
+        Self {
+            serial,
+            eos: Arc::from(eos),
+            sampler_vocab,
+            working_set_bytes,
+            ledger,
+        }
+    }
+}
+
+/// Return pair of a pooled [`SerialPartHost`] executor and its initial session.
+pub(crate) type SerialPooledPair<S> = (
+    PooledSessions<SerialPartHost<S>>,
+    PooledSession<<S as SerialPartStepper>::Part>,
+);
+
+/// Opens a shared [`PooledSessions`] executor over a [`SerialPartHost`].
+pub(crate) fn open_serial_pooled_sessions<S: SerialPartStepper>(
+    host: SerialPartHost<S>,
+    max_seqs: usize,
+    allow_single: bool,
+) -> Result<SerialPooledPair<S>> {
+    PooledSessions::new(host, DecodeSession::default(), max_seqs, allow_single)
+}
+
+impl<S: SerialPartStepper> ExecutorOps for SerialPartHost<S> {
+    type Session = DecodeSession;
+
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        self.serial.accounting_slot()
+    }
+
+    fn enforces_output_constraints(&self) -> bool {
+        self.serial.enforces_output_constraints()
+    }
+
+    fn residency_degradation(&self) -> Option<String> {
+        self.serial.residency_degradation()
+    }
+
+    fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
+        self.serial.check_prompt(prompt_tokens)
+    }
+
+    fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
+        self.serial.history(st)
+    }
+
+    fn state_positions(&self, st: &Self::Session) -> Option<(usize, Option<u32>)> {
+        self.serial.state_positions(st)
+    }
+
+    fn reset(&mut self, st: &mut Self::Session) -> Result<()> {
+        self.serial.reset(st)
+    }
+
+    fn reset_for_request(
+        &mut self,
+        st: &mut Self::Session,
+        prompt_tokens: usize,
+        completion_limit: Option<u32>,
+        has_prefix_boundary: bool,
+    ) -> Result<()> {
+        self.serial
+            .reset_for_request(st, prompt_tokens, completion_limit, has_prefix_boundary)
+    }
+
+    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        self.serial.set_tenant_scope(scope);
+    }
+
+    fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
+        self.serial.prefill(st, toks)
+    }
+
+    fn decode(
+        &mut self,
+        st: &mut Self::Session,
+        generation: &mut GenerationState,
+    ) -> Result<DecodeBatch> {
+        self.serial.decode(st, generation)
+    }
+
+    fn supports_score(&self) -> bool {
+        self.serial.supports_score()
+    }
+
+    fn score(
+        &mut self,
+        st: &mut Self::Session,
+        request: &ScoreRequest,
+        cancel: &AtomicBool,
+    ) -> Result<ScoreOutput> {
+        self.serial.score(st, request, cancel)
+    }
+
+    fn after_emit(&mut self) -> Result<()> {
+        self.serial.after_emit()
+    }
+
+    fn boundary(&mut self, st: &mut Self::Session) {
+        self.serial.boundary(st);
+    }
+
+    fn prefill_piece(&self) -> Option<usize> {
+        self.serial.prefill_piece()
+    }
+
+    fn aligned_tip_checkpoint_piece(&self) -> Option<usize> {
+        self.serial.aligned_tip_checkpoint_piece()
+    }
+
+    fn prefix_lattice_piece(&self) -> Option<usize> {
+        self.serial.prefix_lattice_piece()
+    }
+
+    fn prefix_limits(&self) -> StoreLimits {
+        self.serial.prefix_limits()
+    }
+
+    fn prefix_store_active(&self) -> bool {
+        self.serial.prefix_store_active()
+    }
+
+    fn prefix_block_spacing(&self) -> Option<usize> {
+        self.serial.prefix_block_spacing()
+    }
+
+    fn save_prefix(&mut self, st: &Self::Session, key: &[u32], kind: SaveKind) -> Result<bool> {
+        self.serial.save_prefix(st, key, kind)
+    }
+
+    fn restore_prefix(&mut self, st: &mut Self::Session, prompt: &[u32]) -> Result<usize> {
+        self.serial.restore_prefix(st, prompt)
+    }
+
+    fn restore_prefix_under(
+        &mut self,
+        st: &mut Self::Session,
+        prompt: &[u32],
+        tip: usize,
+    ) -> Result<usize> {
+        self.serial.restore_prefix_under(st, prompt, tip)
+    }
+
+    fn prefix_report(&self) -> Option<PrefixReport> {
+        self.serial.prefix_report()
+    }
+
+    fn prefix_catalog(&self) -> Vec<PrefixCatalogEntry> {
+        self.serial.prefix_catalog()
+    }
+
+    fn dormant_report(&self) -> Option<DormantReport> {
+        self.serial.dormant_report()
+    }
+
+    fn kv_dtype_label(&self) -> Option<String> {
+        self.serial.kv_dtype_label()
+    }
+
+    fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
+        self.serial.kv_transform()
+    }
+
+    fn background_pending(&self) -> bool {
+        self.serial.background_pending()
+    }
+
+    fn background_step(&mut self) {
+        self.serial.background_step();
+    }
+
+    fn background_step_phase(&mut self, phase: BackgroundPhase) {
+        self.serial.background_step_phase(phase);
+    }
+
+    fn background_drain(&mut self) {
+        self.serial.background_drain();
+    }
+
+    fn has_disk_tier(&self) -> bool {
+        self.serial.has_disk_tier()
+    }
+
+    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
+    }
+
+    fn shared_disk_budget(&mut self) -> Option<Arc<SharedDiskBudget>> {
+        self.serial.shared_disk_budget()
+    }
+}
+
+impl<S: SerialPartStepper> TokenStepper for SerialPartHost<S> {
+    const OPERATION: &'static str = "serial pooled step";
+
+    fn enforces_output_constraints(&self) -> bool {
+        self.serial.step().enforces_output_constraints()
+    }
+
+    fn feed(&mut self, token: u32) -> Result<(), EngError> {
+        self.serial.step_mut().feed(token)
+    }
+
+    fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        self.serial.step_mut().feed_rows(tokens)
+    }
+
+    fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+        self.serial.step_mut().logits(token)
+    }
+
+    fn supports_compact_scoring(&self) -> bool {
+        self.serial.step().supports_compact_scoring()
+    }
+
+    fn compact_batch_size(&self) -> usize {
+        self.serial.step().compact_batch_size()
+    }
+
+    fn compact_rows_batch(
+        &mut self,
+        inputs: &[u32],
+        selected: &[u32],
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<CompactRow>>, EngError> {
+        self.serial
+            .step_mut()
+            .compact_rows_batch(inputs, selected, sampler_vocab)
+    }
+
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>, EngError> {
+        self.serial
+            .step_mut()
+            .compact_row(token, selected, sampler_vocab)
+    }
+
+    fn next_token(
+        &mut self,
+        token: u32,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        self.serial
+            .step_mut()
+            .next_token(token, sampler, sampler_vocab)
+    }
+
+    fn fed(&self) -> usize {
+        self.serial.step().fed()
+    }
+
+    fn stepper_prefill_piece(&self) -> Option<usize> {
+        self.serial.step().stepper_prefill_piece()
+    }
+
+    fn reset(&mut self) -> Result<(), EngError> {
+        self.serial.step_mut().reset()
+    }
+
+    fn kept_bytes(&self) -> Option<u64> {
+        self.serial.step().kept_bytes()
+    }
+
+    fn keep(&mut self) -> Result<Kept, EngError> {
+        self.serial.step_mut().keep()
+    }
+
+    fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        self.serial.step_mut().put_back(kept)
+    }
+
+    fn kept_generation(&self) -> u64 {
+        self.serial.step().kept_generation()
+    }
+
+    fn kv_dtype_label(&self) -> Option<String> {
+        self.serial.step().kv_dtype_label()
+    }
+}
+
+impl<S: SerialPartStepper> PartHost for SerialPartHost<S> {
+    type Part = S::Part;
+    const LABEL: &'static str = S::LABEL;
+
+    fn check_sessions(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn context_cells(&self) -> usize {
+        self.serial.step().context_cells()
+    }
+
+    fn ceiling_cells(&self) -> usize {
+        self.serial.step().context_cells()
+    }
+
+    fn new_part(&mut self, cells: usize) -> Result<Self::Part> {
+        self.serial.step_mut().new_part(cells)
+    }
+
+    fn swap_part(&mut self, part: &mut Self::Part) {
+        self.serial.step_mut().swap_part(part);
+    }
+
+    fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<()> {
+        self.serial.step_mut().grow_part(part, cells)
+    }
+
+    fn part_cells(part: &Self::Part) -> usize {
+        S::part_cells(part)
+    }
+
+    fn part_fed(part: &Self::Part) -> usize {
+        S::part_fed(part)
+    }
+
+    fn part_bytes_at(&self, cells: usize) -> u64 {
+        self.serial.step().part_bytes_at(cells)
+    }
+
+    fn free_device_bytes(&self) -> Option<u64> {
+        (self.working_set_bytes > 0).then(|| {
+            self.working_set_bytes
+                .saturating_sub(self.serial.step().live_device_bytes())
+        })
+    }
+
+    fn total_device_bytes(&self) -> Option<u64> {
+        (self.working_set_bytes > 0).then_some(self.working_set_bytes)
+    }
+
+    fn eos_ids(&self) -> Arc<[u32]> {
+        Arc::clone(&self.eos)
+    }
+
+    fn sampler_vocab(&self) -> usize {
+        self.sampler_vocab
+    }
+
+    fn embedding_rows(&self) -> usize {
+        self.serial.step().vocab_rows()
+    }
+
+    fn batched(&self) -> bool {
+        false
+    }
+
+    fn draws_on_device(&self) -> bool {
+        false
+    }
+
+    fn shared_disk_budget(&mut self) -> Option<Arc<SharedDiskBudget>> {
+        self.serial.shared_disk_budget()
+    }
+
+    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3120,5 +3522,141 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn serial_part_host_forwards_constraints_and_isolates_swapped_parts() {
+        struct FakePart {
+            tag: u32,
+            fed: usize,
+        }
+
+        struct FakeStepper {
+            active_tag: u32,
+            next_tag: u32,
+            fed: usize,
+        }
+
+        impl TokenStepper for FakeStepper {
+            const OPERATION: &'static str = "fake serial part step";
+
+            fn enforces_output_constraints(&self) -> bool {
+                false
+            }
+
+            fn residency_degradation(&self) -> Option<String> {
+                Some("fake_degraded".to_owned())
+            }
+
+            fn feed(&mut self, _token: u32) -> Result<()> {
+                self.fed += 1;
+                Ok(())
+            }
+
+            fn logits(&mut self, _token: u32) -> Result<Vec<f32>> {
+                self.fed += 1;
+                let mut out = vec![0.0f32; 8];
+                out[(self.active_tag as usize) % 8] = 1.0;
+                Ok(out)
+            }
+
+            fn fed(&self) -> usize {
+                self.fed
+            }
+
+            fn reset(&mut self) -> Result<()> {
+                self.fed = 0;
+                Ok(())
+            }
+        }
+
+        impl SerialPartStepper for FakeStepper {
+            type Part = FakePart;
+            const LABEL: &'static str = "fake_serial_part";
+
+            fn context_cells(&self) -> usize {
+                4096
+            }
+
+            fn new_part(&mut self, _cells: usize) -> Result<Self::Part> {
+                let tag = self.next_tag;
+                self.next_tag += 1;
+                Ok(FakePart { tag, fed: 0 })
+            }
+
+            fn swap_part(&mut self, part: &mut Self::Part) {
+                std::mem::swap(&mut self.active_tag, &mut part.tag);
+                std::mem::swap(&mut self.fed, &mut part.fed);
+            }
+
+            fn grow_part(&mut self, _part: &mut Self::Part, cells: usize) -> Result<()> {
+                if cells <= 4096 {
+                    Ok(())
+                } else {
+                    Err(EngError::BadRequest("overflow".to_owned()))
+                }
+            }
+
+            fn part_cells(_part: &Self::Part) -> usize {
+                4096
+            }
+
+            fn part_fed(part: &Self::Part) -> usize {
+                part.fed
+            }
+
+            fn part_bytes_at(&self, _cells: usize) -> u64 {
+                1024
+            }
+
+            fn live_device_bytes(&self) -> u64 {
+                0
+            }
+
+            fn vocab_rows(&self) -> usize {
+                8
+            }
+        }
+
+        let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0);
+        let serial = SerialDecode::new(
+            FakeStepper {
+                active_tag: 0,
+                next_tag: 1,
+                fed: 0,
+            },
+            vec![0],
+            8,
+            4096,
+        )
+        .with_resource_ledger(Arc::clone(&ledger));
+        let mut host = SerialPartHost::new(serial, vec![0], 8, 1 << 30, ledger);
+
+        assert!(!ExecutorOps::enforces_output_constraints(&host));
+        assert_eq!(
+            ExecutorOps::residency_degradation(&host).as_deref(),
+            Some("fake_degraded")
+        );
+        assert!(ExecutorOps::accounting_slot(&host).is_none());
+
+        let mut p1 = host.new_part(4096).expect("p1");
+        let mut p2 = host.new_part(4096).expect("p2");
+        host.swap_part(&mut p1);
+        TokenStepper::feed(&mut host, 1).expect("feed p1a");
+        TokenStepper::feed(&mut host, 2).expect("feed p1b");
+        host.swap_part(&mut p1);
+        assert_eq!(p1.tag, 1);
+        assert_eq!(p1.fed, 2);
+
+        host.swap_part(&mut p2);
+        TokenStepper::feed(&mut host, 3).expect("feed p2");
+        host.swap_part(&mut p2);
+        assert_eq!(p2.tag, 2);
+        assert_eq!(p2.fed, 1);
+
+        let (mut pooled, _s0) = open_serial_pooled_sessions(host, 2, true).expect("open pooled");
+        assert!(!ExecutorOps::enforces_output_constraints(&pooled));
+        assert_eq!(ExecutorOps::max_seqs(&pooled), 2);
+        let _s1 = pooled.new_session().expect("second session");
     }
 }

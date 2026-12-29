@@ -379,18 +379,23 @@ pub(crate) fn start_inkling2_mini_entry(
     selection: MetalSelection,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
-    use crate::family::engine_announce::spawn_planned_engine;
-    use crate::family::executor::{KEPT_LIMITS, SerialDecode};
+    use crate::family::engine_announce::spawn_planned_either;
+    use crate::family::executor::{ExecutorOps, KEPT_LIMITS, SerialDecode};
     use crate::family::inkling::inkling2::CpuForward;
     use crate::family::session::{DecodeSession, StoreLimits, TokenStepper};
     use crate::family::step::layout::PositionEncoding;
+    use crate::family::step::metal_pooled::{
+        SerialPartHost, metal_pooled_sessions_from_env, open_serial_pooled_sessions,
+    };
     use crate::family::step::state_disk::{
         framed_layout_rows, open_serial_disk_tier_framed_row_major,
     };
+    use crate::sched::worker::BuiltExecutor;
 
     const INKLING_METAL_PREFILL_CHUNK: usize = 64;
 
     check_inkling2_mini_metal_backend()?;
+    let pooled_requested = metal_pooled_sessions_from_env()?;
     let weights_bytes = model_dir
         .join("model-00001-of-00001.safetensors")
         .metadata()
@@ -427,7 +432,7 @@ pub(crate) fn start_inkling2_mini_entry(
     let root = model_dir.to_path_buf();
     let selection_label = selection.label(METAL_ENV, Some("MLX"));
 
-    let (engine, context) = spawn_planned_engine(
+    let (engine, context) = spawn_planned_either(
         INKLING_METAL_PREFILL_CHUNK,
         ready_note,
         "inkling2_mini metal",
@@ -498,8 +503,8 @@ pub(crate) fn start_inkling2_mini_entry(
                 0,
                 0,
             );
-            let mut exec = SerialDecode::new(forward, eos, sampler_vocab, context as usize)
-                .with_resource_ledger(ledger);
+            let mut exec = SerialDecode::new(forward, eos.clone(), sampler_vocab, context as usize)
+                .with_resource_ledger(std::sync::Arc::clone(&ledger));
             let prefix_note = match max_kept_bytes {
                 Some(max_kept) => {
                     let budget = metal_prefix_reuse_budget(working_set_bytes, live_bytes);
@@ -535,6 +540,40 @@ pub(crate) fn start_inkling2_mini_entry(
                 }
                 None => ", prefix_reuse=false".to_owned(),
             };
+            if let Some(req_seqs) = pooled_requested {
+                let per_session_bytes = exec.step().metal_relative_part_bytes()?;
+                let funded = crate::family::inkling::pooled::compute_inkling_metal_funded_sessions(
+                    working_set_bytes as u64,
+                    live_bytes as u64,
+                    per_session_bytes,
+                    crate::family::mem::DEVICE.load_headroom,
+                    req_seqs,
+                );
+                if funded >= 2 {
+                    let host = SerialPartHost::new(
+                        exec,
+                        eos,
+                        sampler_vocab,
+                        working_set_bytes as u64,
+                        ledger,
+                    );
+                    let (pooled, seed) = open_serial_pooled_sessions(host, funded, true)?;
+                    eprintln!(
+                        "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, kv_format={}, selection={selection_label}, pooled_max_seqs={}, per_session_mib={:.1}, metal_live_mib={:.1}, metal_buffers={live_buffers}{prefix_note})",
+                        root.display(),
+                        global_kv.label(),
+                        ExecutorOps::max_seqs(&pooled),
+                        per_session_bytes as f64 / (1024.0 * 1024.0),
+                        live_bytes as f64 / (1024.0 * 1024.0),
+                    );
+                    announce(context);
+                    return Ok(BuiltExecutor::Second(pooled, seed));
+                }
+                eprintln!(
+                    "inkling2_mini metal: pooled_fallback=insufficient_working_set_headroom (requested={req_seqs}, funded={funded}, per_session_mib={:.1})",
+                    per_session_bytes as f64 / (1024.0 * 1024.0),
+                );
+            }
             eprintln!(
                 "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, kv_format={}, selection={selection_label}, metal_live_mib={:.1}, metal_buffers={live_buffers}{prefix_note})",
                 root.display(),
@@ -542,7 +581,7 @@ pub(crate) fn start_inkling2_mini_entry(
                 live_bytes as f64 / (1024.0 * 1024.0),
             );
             announce(context);
-            Ok((exec, DecodeSession::default()))
+            Ok(BuiltExecutor::First(exec, DecodeSession::default()))
         },
     )?;
 
