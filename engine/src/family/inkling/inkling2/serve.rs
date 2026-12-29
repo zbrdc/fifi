@@ -214,21 +214,40 @@ pub fn start_engine(
             );
         }
         let snapshot_shape = forward.snapshot_spec().shape()?;
-        let t_digest = std::time::Instant::now();
-        let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
-        let weights_digest_ms = t_digest.elapsed().as_secs_f64() * 1e3;
-        if !weights_hex.is_empty() {
-            let numeric_path =
-                forward.disk_numeric_path(backend, prefill_rows, draft_digest.as_deref());
-            let enc_shape = snapshot_shape
-                .clone()
-                .with_position_encoding(PositionEncoding::Relative);
-            forward.numerical_terms = Some(enc_shape.numerical_terms(
-                weights_hex.clone(),
-                numeric_path,
-                crate::family::step::snapshot::StepEncoding::Canonical,
-                Vec::new(),
-            ));
+        let mut cached_digest: Option<(String, f64)> = None;
+        let mut load_digest = || -> Result<(String, f64), EngError> {
+            if let Some(pair) = cached_digest.as_ref() {
+                return Ok(pair.clone());
+            }
+            let t_digest = std::time::Instant::now();
+            let hex = CpuForward::weights_identity_digest(&model_dir)?;
+            let pair = (hex, t_digest.elapsed().as_secs_f64() * 1e3);
+            cached_digest = Some(pair.clone());
+            Ok(pair)
+        };
+        if crate::family::engine_identity::EngineIdentity::Enabled.on() {
+            let (weights_hex, _) = load_digest()?;
+            if !weights_hex.is_empty() {
+                let numeric_path =
+                    forward.disk_numeric_path(backend, prefill_rows, draft_digest.as_deref());
+                let enc_shape = snapshot_shape
+                    .clone()
+                    .with_position_encoding(PositionEncoding::Relative);
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                let switches = if backend == TextBackend::Cuda {
+                    super::switches::numerical_switch_snapshot(forward.draft_cuda_context())
+                } else {
+                    Vec::new()
+                };
+                #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+                let switches = Vec::new();
+                forward.numerical_terms = Some(enc_shape.numerical_terms(
+                    weights_hex,
+                    numeric_path,
+                    crate::family::step::snapshot::StepEncoding::Canonical,
+                    switches,
+                ));
+            }
         }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if backend == TextBackend::Cuda
@@ -236,6 +255,7 @@ pub fn start_engine(
             && settings.prefix_reuse
             && forward.has_resident_attention()
         {
+            let (weights_hex, _) = load_digest()?;
             let numeric_path = forward.disk_numeric_path(backend, prefill_rows, None);
             let armed = forward.arm_honeycomb_park(
                 &weights_hex,
@@ -267,6 +287,7 @@ pub fn start_engine(
                 );
                 None
             } else {
+                let (weights_hex, weights_digest_ms) = load_digest()?;
                 let numeric_path =
                     forward.disk_numeric_path(backend, prefill_rows, draft_digest.as_deref());
                 let backend_tag = match backend {

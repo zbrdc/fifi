@@ -289,7 +289,7 @@ pub(crate) fn resolve_metal_prefill_chunk(
     Ok((chunk, source))
 }
 
-/// Keep the deployed disk key spelling. The runner fixes FP16 KV; the full
+/// Keep the deployed disk key spelling. The runner fixes FP16 KV. The full
 /// position encoding remains part of the disk family contract.
 #[cfg(any(
     test,
@@ -313,12 +313,17 @@ pub(crate) fn metal_numerical_terms(
     shape: &super::snapshot::SnapshotShape,
     max_chunk: usize,
     mma: bool,
+    dense_gemm_mma: bool,
     scalar: bool,
     gdn_tiled: Option<bool>,
 ) -> crate::family::execution_identity::NumericalTerms {
     // The vector widths share one reduction order; scalar does not.
     let mode = if scalar { "scalar" } else { "vector" };
-    let mut switches = vec![format!("prefill_mma={mma}"), format!("matvec={mode}")];
+    let mut switches = vec![
+        format!("prefill_mma={mma}"),
+        format!("dense_gemm_mma={dense_gemm_mma}"),
+        format!("matvec={mode}"),
+    ];
     if let Some(tiled) = gdn_tiled {
         switches.push(format!("gdn_tiled={tiled}"));
     }
@@ -809,21 +814,25 @@ mod tests {
             s.position_encoding = Some(PositionEncoding::rotary(64, theta, 1.0, 0, [0; 3], None));
             s
         };
-        let digest = |w, s: &SnapshotShape, chunk, mma, scalar, gdn| {
+        let digest = |w, s: &SnapshotShape, chunk, mma, dense_mma, scalar, gdn| {
             EngineNumericalIdentity::new(super::metal_numerical_terms(
-                w, s, chunk, mma, scalar, gdn,
+                w, s, chunk, mma, dense_mma, scalar, gdn,
             ))
             .digest
         };
         let base_shape = with_rope(10_000.0);
-        let base = digest("weights", &base_shape, 64, true, false, Some(true));
+        let base = digest("weights", &base_shape, 64, true, true, false, Some(true));
         assert_eq!(
             base,
-            digest("weights", &base_shape, 64, true, false, Some(true))
+            digest("weights", &base_shape, 64, true, true, false, Some(true))
         );
         assert_ne!(
             base,
-            digest("other", &base_shape, 64, true, false, Some(true))
+            digest("weights", &base_shape, 64, true, false, false, Some(true))
+        );
+        assert_ne!(
+            base,
+            digest("other", &base_shape, 64, true, true, false, Some(true))
         );
         assert_ne!(
             base,
@@ -832,25 +841,26 @@ mod tests {
                 &with_rope(1_000_000.0),
                 64,
                 true,
+                true,
                 false,
                 Some(true)
             )
         );
         assert_ne!(
             base,
-            digest("weights", &base_shape, 128, true, false, Some(true))
+            digest("weights", &base_shape, 128, true, true, false, Some(true))
         );
         assert_ne!(
             base,
-            digest("weights", &base_shape, 64, false, false, Some(true))
+            digest("weights", &base_shape, 64, false, true, false, Some(true))
         );
         assert_ne!(
             base,
-            digest("weights", &base_shape, 64, true, true, Some(true))
+            digest("weights", &base_shape, 64, true, true, true, Some(true))
         );
         assert_ne!(
             base,
-            digest("weights", &base_shape, 64, true, false, Some(false))
+            digest("weights", &base_shape, 64, true, true, false, Some(false))
         );
         assert_eq!(
             super::metal_numeric_path(64, None),

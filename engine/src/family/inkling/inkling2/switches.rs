@@ -92,6 +92,54 @@ crate::family::switch_table::switch_table! {
     }
 }
 
+/// Snapshots the 12 numerical Inkling CUDA switches together with shared CUDA kernel and GEMM
+/// policies for load-time numerical identity reporting.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn numerical_switch_snapshot(
+    ctx: Option<&crate::kernels::cuda::CudaContext>,
+) -> Vec<String> {
+    let mut out = vec![
+        format!("allow_slow_fallback={}", Switch::AllowSlowFallback.on()),
+        format!("decode_q8_experts={}", Switch::DecodeQ8Experts.on()),
+        format!("decode_split={}", Switch::DecodeSplit.on()),
+        format!(
+            "device_expert_prefill_wmma={}",
+            Switch::DeviceExpertPrefillWmma.on()
+        ),
+        format!("gate_dot={}", Switch::GateDot.on()),
+        format!("group_projections={}", Switch::GroupProjections.on()),
+        format!("iq2_gate={}", Switch::Iq2Gate.on()),
+        format!("packed_gguf={}", Switch::PackedGguf.on()),
+        format!(
+            "prefill_tensor_core_projections={}",
+            Switch::PrefillTensorCoreProjections.on()
+        ),
+        format!(
+            "prefill_tensor_core_experts={}",
+            Switch::PrefillTensorCoreExperts.on()
+        ),
+        format!("q8_activations={}", Switch::Q8Activations.on()),
+        format!("vocab_softcap={}", Switch::VocabSoftcap.on()),
+        crate::kernels::cuda::numeric_switches(),
+        format!(
+            "fp_tc={}",
+            crate::kernels::cuda::resident::dense_gemv::fp_tc_enabled()
+        ),
+    ];
+    if let Some(ctx) = ctx {
+        out.push(format!(
+            "fp_wmma={}",
+            crate::kernels::cuda::resident::dense_gemv::fp_wmma_enabled(ctx)
+        ));
+        out.push(format!(
+            "sub256={}",
+            crate::kernels::cuda::prefill::gemm_q::sub256_prefill_enabled(ctx)
+        ));
+    }
+    out.sort();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Switch, TABLE};

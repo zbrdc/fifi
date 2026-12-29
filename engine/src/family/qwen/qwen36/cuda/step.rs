@@ -1613,7 +1613,7 @@ impl<'a> QwenResidentStep<'a> {
 
     /// Load-time numerical terms derived from the bound weights, canonical per-visit layout,
     /// transform metadata, RoPE/YaRN parameters, and kernel switches without depending on KV
-    /// capacity, disk/park tiers, or pinned pools. Returns `None` if no weights identity was set.
+    /// capacity, disk/park tiers, or pinned pools. An empty weights identity returns `None`.
     pub(super) fn numerical_terms(
         &self,
     ) -> Option<crate::family::execution_identity::NumericalTerms> {
@@ -3071,7 +3071,7 @@ impl Drop for QwenResidentStep<'_> {
 }
 
 /// Shared load-time numerical identity for single-card [`QwenResidentStep`] and multi-card
-/// [`super::card_session::CardSession`] loads. Returns `None` when `weights` is empty.
+/// [`super::card_session::CardSession`] loads. An empty `weights` string returns `None`.
 pub(super) fn qwen36_load_numerical_terms(
     weights: &str,
     layout: &StateLayout,
@@ -3094,14 +3094,17 @@ pub(super) fn qwen36_load_numerical_terms(
     let (rotary_dim, theta, head_dim) = attn_rope;
     let rope_digest =
         crate::family::yarn_policy::YarnPolicy::rope_digest(rotary_dim, theta, head_dim, yarn);
+    let mut unproven = Vec::new();
     push_cuda_gemm_switches(&mut switches, ctx);
     if layout.delta.layers > 0 {
-        push_cuda_delta_switches(&mut switches);
+        push_cuda_delta_switches(&mut switches, &mut unproven);
     }
-    Some(shape.numerical_terms(
+    let mut terms = shape.numerical_terms(
         weights.to_string(),
         super::prefix::qwen36_numeric_path(layout, kv_transform),
         StepEncoding::Cuda { rope_digest },
         switches,
-    ))
+    );
+    terms.unproven = unproven;
+    Some(terms)
 }

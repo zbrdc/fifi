@@ -668,26 +668,30 @@ pub(crate) fn split_kv_load_terms(
     })
 }
 
-/// Appends shared CUDA GEMM numerical switches (`fp_tc`, `sub256`).
-#[cfg(feature = "native-cuda")]
+/// Appends shared CUDA numerical switches (`numeric_switches()`, `fp_tc`, `fp_wmma`, and `sub256`).
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) fn push_cuda_gemm_switches(
     switches: &mut Vec<String>,
     ctx: &crate::kernels::cuda::CudaContext,
 ) {
     use crate::kernels::cuda::{prefill::gemm_q, resident::dense_gemv};
+    switches.push(crate::kernels::cuda::numeric_switches());
     switches.push(format!("fp_tc={}", dense_gemv::fp_tc_enabled()));
+    switches.push(format!("fp_wmma={}", dense_gemv::fp_wmma_enabled(ctx)));
     switches.push(format!("sub256={}", gemm_q::sub256_prefill_enabled(ctx)));
 }
 
-/// Appends DeltaNet prefill scan switches for layouts with DeltaNet layers.
-#[cfg(feature = "native-cuda")]
-pub(crate) fn push_cuda_delta_switches(switches: &mut Vec<String>) {
+/// Records DeltaNet prefill scan switches according to `identity-contracts.md` §3.1:
+/// `gdn_chunk` (numerical) enters `switches`, `gdn_conv` (unproven) enters `unproven`,
+/// and `gdn_cols` (physical) is omitted from Contract 1.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn push_cuda_delta_switches(switches: &mut Vec<String>, unproven: &mut Vec<String>) {
     use crate::kernels::cuda::{prefill::gdn_scan_seq, resident::gdn_conv};
-    switches.extend([
-        format!("gdn_conv={:?}", gdn_conv::prefill_setting()),
-        format!("gdn_cols={:?}", gdn_scan_seq::scan_cols_setting()),
-        format!("gdn_chunk={}", gdn_scan_seq::scan_chunk_setting().is_some()),
-    ]);
+    switches.push(format!(
+        "gdn_chunk={}",
+        gdn_scan_seq::scan_chunk_setting().is_some()
+    ));
+    unproven.push(format!("gdn_conv={:?}", gdn_conv::prefill_setting()));
 }
 
 /// Canonical R2b prepared term for a non-identity [`crate::family::kv_format::KvTransformMeta`].

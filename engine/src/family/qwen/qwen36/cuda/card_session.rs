@@ -315,7 +315,10 @@ impl CardSession {
             std::env::var_os("Q36_P2P_GREEDY_READBACK").is_some_and(|value| value == "1");
         let mut extra_switches = vec![
             format!("cards={cards}"),
-            format!("chunk={}", chunk.is_some()),
+            format!(
+                "chunk_rows={:?}",
+                chunk.as_ref().map(super::card_prefill::CardChunk::rows)
+            ),
             format!("compact_greedy={compact_greedy}"),
             format!("skip_prefill_head={skip_prefill_head}"),
         ];

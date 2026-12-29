@@ -210,6 +210,8 @@ pub(super) struct FlashStep<'a> {
     pub(super) inv_freq: Option<DeviceBuffer>,
     /// Attention logit scale (`mscale^2 / sqrt(head_dim)` when YaRN is active).
     pub(super) attn_scale: f32,
+    /// Load-time RoPE/YaRN digest (`FIFI_STEP_YARN_FACTOR`, base dims, theta) for Contract 1.
+    rope_digest: [u8; 32],
     /// The scan's rules: the Hugging Face head order of the EXL3 pack, or the tiled order of a
     /// GGUF.
     pub(super) gdn_form: GdnForm,
@@ -616,6 +618,12 @@ impl<'a> FlashStep<'a> {
             || (geometry.qsa.head_dim as f32).sqrt().recip(),
             |p| p.attn_scale(geometry.qsa.head_dim),
         );
+        let rope_digest = crate::family::yarn_policy::YarnPolicy::rope_digest(
+            qsa_dims.rotary_dim as usize,
+            qsa_dims.theta,
+            geometry.qsa.head_dim,
+            yarn.as_ref(),
+        );
         let step = Self {
             ctx,
             stream,
@@ -638,6 +646,7 @@ impl<'a> FlashStep<'a> {
             xq,
             inv_freq,
             attn_scale,
+            rope_digest,
             gdn_form: GdnForm::FLASH_NEXT,
             rows,
             prefill_window: Cell::new(false),
@@ -902,6 +911,10 @@ impl<'a> FlashStep<'a> {
     ) -> Result<(), EngError> {
         self.state_plan
             .write_fixed_state(&self.state, &self.stream, parts)
+    }
+
+    pub(super) fn rope_digest(&self) -> [u8; 32] {
+        self.rope_digest
     }
 
     pub(super) fn snapshot_shape_with_tail(

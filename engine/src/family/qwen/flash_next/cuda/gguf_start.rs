@@ -241,6 +241,7 @@ fn make(
             "Flash-Next CUDA: the sampler vocabulary must be above 0".to_string(),
         ));
     }
+    let rope_digest = step.step().rope_digest();
     let card = GgufCardDevice::new(step, owner);
     let share_disk = prefix_reuse && super::resume::on();
     let park = card.open_mixed_park(&weights_hex, &text_identity, kv_cache.as_ref(), share_disk)?;
@@ -249,8 +250,11 @@ fn make(
         feeds,
         driver_shape(&shape, layers, positions, rules.sampler_vocab),
     )?;
-    let device =
-        FlashDeviceStep::new(driver)?.with_load_identity(weights_hex.clone(), index_format);
+    let device = FlashDeviceStep::new(driver)?.with_load_identity(
+        weights_hex.clone(),
+        index_format,
+        rope_digest,
+    );
     let shape = device.snapshot_shape();
     let (prefix_limits, disk, armed) = staged_disk_config(
         prefix_reuse,

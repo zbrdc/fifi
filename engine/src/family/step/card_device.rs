@@ -720,26 +720,32 @@ impl DeviceStep for CardDevice {
         use crate::family::execution_identity::{
             push_cuda_delta_switches, push_cuda_gemm_switches,
         };
-        use crate::kernels::cuda::prefill::gemm_q;
         let weights = self.gguf.sampled_identity()?;
         let spec = self.step.resolved_spec();
-        let mut switches = Vec::with_capacity(7);
+        let mut switches = Vec::with_capacity(6);
         push_cuda_gemm_switches(&mut switches, self.step.context());
-        switches.push(format!("codebook={}", gemm_q::codebook_prefill_enabled()));
-        switches.push(format!("q5k={}", gemm_q::q5k_prefill_enabled()));
+        if self.step.is_single_plane_kv() {
+            switches.push(format!(
+                "mla_unabsorbed_fast={}",
+                crate::kernels::cuda::resident::block_ops::mla_unabsorbed_fast_enabled()
+            ));
+        }
+        let mut unproven = Vec::new();
         if spec.delta_slots > 0
             && spec.recurrent_kind == crate::family::step::layout::RecurrentKind::DeltaNet
         {
-            push_cuda_delta_switches(&mut switches);
+            push_cuda_delta_switches(&mut switches, &mut unproven);
         }
-        Some(self.step.snapshot_shape().numerical_terms(
+        let mut terms = self.step.snapshot_shape().numerical_terms(
             weights,
             self.step.numeric_path(),
             crate::family::step::snapshot::StepEncoding::Cuda {
                 rope_digest: spec.rope_digest,
             },
             switches,
-        ))
+        );
+        terms.unproven = unproven;
+        Some(terms)
     }
 
     fn kv_dtype_label(&self) -> Option<String> {

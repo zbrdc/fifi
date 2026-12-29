@@ -23,7 +23,7 @@ use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 
 /// Selects the pipelined 128x128 expand and 2-stage `ex2.approx` unabsorbed MLA kernels on sm_80+.
 /// Default on; set `FIFI_CUDA_MLA_UNABSORBED_FAST=0` to roll back to the legacy kernels.
-fn mla_unabsorbed_fast_enabled() -> bool {
+pub(crate) fn mla_unabsorbed_fast_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CUDA_MLA_UNABSORBED_FAST"))
 }

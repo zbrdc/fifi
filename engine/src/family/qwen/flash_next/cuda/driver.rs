@@ -1086,7 +1086,7 @@ where
 {
     driver: TokenDriver<D, F>,
     shape: SnapshotShape,
-    load_identity: Option<(String, crate::family::step::layout::QsaIndexFormat)>,
+    load_identity: Option<(String, crate::family::step::layout::QsaIndexFormat, [u8; 32])>,
     slot_tags: std::cell::RefCell<Vec<StateSlot>>,
     /// True after `decode_to_logits` queues `HeadRequest::Resident` until drained.
     pending_health: std::cell::Cell<bool>,
@@ -1123,8 +1123,10 @@ where
         mut self,
         weights_hex: String,
         index_format: crate::family::step::layout::QsaIndexFormat,
+        rope_digest: [u8; 32],
     ) -> Self {
-        self.load_identity = (!weights_hex.is_empty()).then_some((weights_hex, index_format));
+        self.load_identity =
+            (!weights_hex.is_empty()).then_some((weights_hex, index_format, rope_digest));
         self
     }
 
@@ -1338,12 +1340,17 @@ where
     }
 
     fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
-        let (weights, index_format) = self.load_identity.as_ref()?;
+        let (weights, index_format, rope_digest) = self.load_identity.as_ref()?;
         Some(self.shape.numerical_terms(
             weights.clone(),
             "flash-next-cuda-qsa".to_string(),
-            crate::family::step::snapshot::StepEncoding::Canonical,
-            vec![format!("qsa_index={index_format:?}")],
+            crate::family::step::snapshot::StepEncoding::Cuda {
+                rope_digest: *rope_digest,
+            },
+            vec![
+                format!("qsa_index={index_format:?}"),
+                crate::kernels::cuda::numeric_switches(),
+            ],
         ))
     }
 

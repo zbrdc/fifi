@@ -146,7 +146,7 @@ mod tests {
             ("wide_prefill", true),
             ("dense_chunk_gemm", true),
             ("fp_tc", false),
-            ("codebook_prefill", false),
+            ("fp_wmma", false),
             ("sub256_prefill", true),
         ];
         assert!(
@@ -763,20 +763,24 @@ mod device {
                 attention_splits: splits,
                 attn_split_max: bolt::ATTN_SPLIT_MAX,
             };
-            split_kv_load_terms(
+            let mut terms = split_kv_load_terms(
                 self.model.weights_identity.clone(),
                 &spec,
                 &[
                     ("wide_prefill", self.model.wide_prefill_active()),
                     ("dense_chunk_gemm", self.model.gemm_active()),
                     ("fp_tc", dense_gemv::fp_tc_enabled()),
-                    ("codebook_prefill", gemm_q::codebook_prefill_enabled()),
+                    ("fp_wmma", dense_gemv::fp_wmma_enabled(&self.model.ctx)),
                     (
                         "sub256_prefill",
                         gemm_q::sub256_prefill_enabled(&self.model.ctx),
                     ),
                 ],
-            )
+            )?;
+            terms
+                .switches
+                .push(crate::kernels::cuda::numeric_switches());
+            Some(terms)
         }
 
         fn coalesce_qualified_default(&self) -> bool {

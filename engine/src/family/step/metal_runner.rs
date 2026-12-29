@@ -5465,6 +5465,7 @@ impl TokenStepper for MetalTokenStepper {
             runner.snapshot_shape(),
             runner.max_chunk,
             prefill_mma_enabled(),
+            crate::kernels::metal::dense_gemm_mma_enabled(),
             MatvecDecodeMode::from_env() == MatvecDecodeMode::Scalar,
             runner.delta_dims.is_some().then(gdn_tiled_enabled),
         ))
