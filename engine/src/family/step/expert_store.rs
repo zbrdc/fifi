@@ -16307,6 +16307,9 @@ mod tests {
         if !device_present(test_name) {
             return;
         }
+        use crate::family::project::cuda::BorrowedLoader;
+        use crate::family::step::scratch::{Alloc, OnDevice};
+        use std::rc::Rc;
         let (layers, n_experts, top_k, hidden, inter) =
             (2usize, 16usize, 4usize, 256usize, 256usize);
         let tmp_dir = tempfile::tempdir().expect("tempdir");
