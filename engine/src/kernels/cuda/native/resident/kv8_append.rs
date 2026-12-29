@@ -19,6 +19,7 @@
 use std::ffi::{c_int, c_void};
 use std::mem::{align_of, offset_of, size_of};
 
+use super::super::{product, size};
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
 /// Mirror of `inference_cuda_kv8_append_args` in `kv8_append.h`, field for field.
@@ -146,17 +147,6 @@ struct Needs {
     scales: usize,
 }
 
-fn size(n: c_int) -> Result<usize, DeviceFailure> {
-    usize::try_from(n).map_err(|_| invalid_argument())
-}
-
-fn product(factors: &[usize]) -> Result<usize, DeviceFailure> {
-    factors
-        .iter()
-        .try_fold(1usize, |acc, &factor| acc.checked_mul(factor))
-        .ok_or_else(invalid_argument)
-}
-
 fn needs(ints: &Kv8Ints) -> Result<Needs, DeviceFailure> {
     let (rows, kv_heads, dim) = (
         size(ints.rows)?,
@@ -172,21 +162,17 @@ fn needs(ints: &Kv8Ints) -> Result<Needs, DeviceFailure> {
     })
 }
 
-fn fits(range: &RawRange<'_>, need: usize) -> bool {
-    range.bytes >= need && range.offset.is_multiple_of(4)
-}
-
 fn check_data(io: &Kv8DataRaw<'_>) -> Result<(), DeviceFailure> {
     if !matches!(io.ints.code_scale, 1 | 2) {
         return Err(invalid_argument());
     }
     let need = needs(&io.ints)?;
-    if !(fits(&io.k, need.rows)
-        && fits(&io.v, need.rows)
-        && fits(&io.k_codes, need.codes)
-        && fits(&io.k_scales, need.scales)
-        && fits(&io.v_codes, need.codes)
-        && fits(&io.v_scales, need.scales))
+    if !(io.k.fits(need.rows, 4)
+        && io.v.fits(need.rows, 4)
+        && io.k_codes.fits(need.codes, 4)
+        && io.k_scales.fits(need.scales, 4)
+        && io.v_codes.fits(need.codes, 4)
+        && io.v_scales.fits(need.scales, 4))
     {
         return Err(invalid_argument());
     }
@@ -204,7 +190,7 @@ fn check_data(io: &Kv8DataRaw<'_>) -> Result<(), DeviceFailure> {
 }
 
 fn check_words(io: &Kv8DataRaw<'_>, words: &Kv8WordsRaw<'_>) -> Result<(), DeviceFailure> {
-    if !(fits(&words.pos, 4) && fits(&words.status, 4)) {
+    if !(words.pos.fits(4, 4) && words.status.fits(4, 4)) {
         return Err(invalid_argument());
     }
     let need = needs(&io.ints)?;

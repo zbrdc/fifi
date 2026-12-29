@@ -17,6 +17,7 @@
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 
+use super::super::product;
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
 /// Default physical block size in tokens (`INFERENCE_CUDA_KV8_BT_BLOCK_TOKENS`).
@@ -255,19 +256,8 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-fn fits(range: &RawRange<'_>, need: usize, align: usize) -> bool {
-    range.bytes() >= need && range.offset().is_multiple_of(align)
-}
-
 fn int(value: usize) -> Result<c_int, DeviceFailure> {
     c_int::try_from(value).map_err(|_| invalid_argument())
-}
-
-fn product(factors: &[usize]) -> Result<usize, DeviceFailure> {
-    factors
-        .iter()
-        .try_fold(1usize, |acc, &f| acc.checked_mul(f))
-        .ok_or_else(invalid_argument)
 }
 
 fn slab_bytes(
@@ -381,14 +371,14 @@ pub(in crate::kernels::cuda) fn kv8_bt_chunk_launch(
         return Err(invalid_argument());
     }
     let bt_bytes = product(&[call.max_blocks, 4])?;
-    if !(fits(&call.k, row_bytes, 4)
-        && fits(&call.v, row_bytes, 4)
-        && fits(&call.k_codes, codes, 4)
-        && fits(&call.k_scales, scales, 4)
-        && fits(&call.v_codes, codes, 4)
-        && fits(&call.v_scales, scales, 4)
-        && fits(&call.block_table, bt_bytes, 4)
-        && fits(&call.status, 4, 4))
+    if !(call.k.fits(row_bytes, 4)
+        && call.v.fits(row_bytes, 4)
+        && call.k_codes.fits(codes, 4)
+        && call.k_scales.fits(scales, 4)
+        && call.v_codes.fits(codes, 4)
+        && call.v_scales.fits(scales, 4)
+        && call.block_table.fits(bt_bytes, 4)
+        && call.status.fits(4, 4))
     {
         return Err(invalid_argument());
     }
@@ -482,13 +472,13 @@ pub(in crate::kernels::cuda) fn kv8_bt_append_multi_launch(
         call.block_tokens,
     )?;
     let table_bytes = product(&[call.n, BT_ROW_BYTES])?;
-    if !(fits(&call.k, row_bytes, 4)
-        && fits(&call.v, row_bytes, 4)
-        && fits(&call.k_codes, codes, 4)
-        && fits(&call.k_scales, scales, 4)
-        && fits(&call.v_codes, codes, 4)
-        && fits(&call.v_scales, scales, 4)
-        && fits(&call.rows, table_bytes, 8))
+    if !(call.k.fits(row_bytes, 4)
+        && call.v.fits(row_bytes, 4)
+        && call.k_codes.fits(codes, 4)
+        && call.k_scales.fits(scales, 4)
+        && call.v_codes.fits(codes, 4)
+        && call.v_scales.fits(scales, 4)
+        && call.rows.fits(table_bytes, 8))
     {
         return Err(invalid_argument());
     }
@@ -590,15 +580,15 @@ fn decode_multi_args(call: &Kv8BtDecodeMultiRaw<'_>) -> Result<DecodeMultiArgsRa
     } else {
         0
     };
-    if !(fits(&call.q, q_need, 16)
-        && fits(&call.part, part_need, 16)
-        && fits(&call.out, q_need, 4)
-        && fits(&call.k_codes, codes, 4)
-        && fits(&call.k_scales, scales, 4)
-        && fits(&call.v_codes, codes, 4)
-        && fits(&call.v_scales, scales, 4)
-        && fits(&call.rows, table_need, 8)
-        && call.proj.as_ref().is_none_or(|p| fits(p, proj_need, 4)))
+    if !(call.q.fits(q_need, 16)
+        && call.part.fits(part_need, 16)
+        && call.out.fits(q_need, 4)
+        && call.k_codes.fits(codes, 4)
+        && call.k_scales.fits(scales, 4)
+        && call.v_codes.fits(codes, 4)
+        && call.v_scales.fits(scales, 4)
+        && call.rows.fits(table_need, 8)
+        && call.proj.as_ref().is_none_or(|p| p.fits(proj_need, 4)))
     {
         return Err(invalid_argument());
     }
@@ -730,7 +720,7 @@ pub(in crate::kernels::cuda) fn kv8_bt_cascade_suffix_combine_launch(
         .and_then(|v| v.checked_mul(2 + call.head_dim))
         .ok_or_else(invalid_argument)?;
     let pre_bytes = pre_floats.checked_mul(4).ok_or_else(invalid_argument)?;
-    if prefix_part.bytes() < pre_bytes || !prefix_part.offset().is_multiple_of(16) {
+    if !prefix_part.fits(pre_bytes, 16) {
         return Err(invalid_argument());
     }
     let pre_span = Span::of(&prefix_part, pre_bytes);
@@ -806,10 +796,10 @@ pub(in crate::kernels::cuda) fn kv8_bt_copy_block_launch(
     if call.valid_tokens == 0 || call.valid_tokens > call.block_tokens {
         return Err(invalid_argument());
     }
-    if !(fits(&call.k_codes, codes, 4)
-        && fits(&call.k_scales, scales, 4)
-        && fits(&call.v_codes, codes, 4)
-        && fits(&call.v_scales, scales, 4))
+    if !(call.k_codes.fits(codes, 4)
+        && call.k_scales.fits(scales, 4)
+        && call.v_codes.fits(codes, 4)
+        && call.v_scales.fits(scales, 4))
     {
         return Err(invalid_argument());
     }
@@ -900,14 +890,14 @@ pub(in crate::kernels::cuda) fn kv8_bt_prefill_launch(
     } else {
         0
     };
-    if !(fits(&call.q, q_need, 16)
-        && fits(&call.out, q_need, 4)
-        && call.proj.as_ref().is_none_or(|p| fits(p, proj_need, 4))
-        && fits(&call.k_codes, codes, 16)
-        && fits(&call.k_scales, scales, 8)
-        && fits(&call.v_codes, codes, 16)
-        && fits(&call.v_scales, scales, 8)
-        && fits(&call.block_table, bt_need, 4))
+    if !(call.q.fits(q_need, 16)
+        && call.out.fits(q_need, 4)
+        && call.proj.as_ref().is_none_or(|p| p.fits(proj_need, 4))
+        && call.k_codes.fits(codes, 16)
+        && call.k_scales.fits(scales, 8)
+        && call.v_codes.fits(codes, 16)
+        && call.v_scales.fits(scales, 8)
+        && call.block_table.fits(bt_need, 4))
     {
         return Err(invalid_argument());
     }

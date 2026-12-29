@@ -267,13 +267,8 @@ pub(in crate::kernels::cuda) struct QsaScoreRaw<'a> {
     pub(in crate::kernels::cuda) status: Option<RawRange<'a>>,
 }
 
-/// `range` holds `need` bytes and starts 4-byte aligned.
-pub(super) fn fits(range: &RawRange<'_>, need: usize) -> bool {
-    range.fits(need, FLOAT)
-}
-
 fn word_fits(range: &Option<RawRange<'_>>) -> bool {
-    range.as_ref().is_none_or(|range| fits(range, FLOAT))
+    range.as_ref().is_none_or(|range| range.fits(FLOAT, FLOAT))
 }
 
 /// The address of an optional range, or null.
@@ -295,18 +290,18 @@ fn check_index(
 ) -> Result<QsaIndexBytes, DeviceFailure> {
     let need = index_need_for(call.dims, call.rows, format).ok_or_else(invalid_argument)?;
     let inv_freq_need = (call.rope.rotary_dim / 2) * FLOAT;
-    let sized = fits(&call.proj, need.proj)
-        && fits(&call.q_norm, need.norm)
-        && fits(&call.k_norm, need.norm)
-        && fits(&call.queries, need.queries)
-        && fits(&call.ring, need.ring)
-        && fits(&call.keys, need.keys)
+    let sized = call.proj.fits(need.proj, FLOAT)
+        && call.q_norm.fits(need.norm, FLOAT)
+        && call.k_norm.fits(need.norm, FLOAT)
+        && call.queries.fits(need.queries, FLOAT)
+        && call.ring.fits(need.ring, FLOAT)
+        && call.keys.fits(need.keys, FLOAT)
         && word_fits(&call.pos)
         && word_fits(&call.status)
         && call
             .inv_freq
             .as_ref()
-            .is_none_or(|range| fits(range, inv_freq_need));
+            .is_none_or(|range| range.fits(inv_freq_need, FLOAT));
     let mut written = vec![
         Span::of(&call.queries, need.queries),
         Span::of(&call.ring, need.ring),
@@ -402,9 +397,9 @@ pub(in crate::kernels::cuda) fn qsa_score_launch_for(
     written.extend(call.status.as_ref().map(|range| Span::of(range, FLOAT)));
     let mut read = vec![Span::of(&call.queries, queries), Span::of(&call.keys, keys)];
     read.extend(call.pos.as_ref().map(|range| Span::of(range, FLOAT)));
-    let ok = fits(&call.queries, queries)
-        && fits(&call.keys, keys)
-        && fits(&call.scores, scores)
+    let ok = call.queries.fits(queries, FLOAT)
+        && call.keys.fits(keys, FLOAT)
+        && call.scores.fits(scores, FLOAT)
         && word_fits(&call.pos)
         && word_fits(&call.status)
         && all_apart(&written, &read);
