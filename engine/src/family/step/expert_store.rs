@@ -2774,19 +2774,22 @@ impl CompactedExpertStore {
             None
         };
 
-        // Size cold staging cap so the sum of all distinct-quant double-buffered staging bank
-        // pairs stays inside `staging_reserve_bytes` while staying >= top_k.
+        // Size cold staging cap so staging banks stay inside `staging_reserve_bytes` while
+        // staying >= top_k. `RawStagePool` shares one double-buffered bank pair across all
+        // distinct quant triples; split staging allocates one pair per distinct triple.
         let mut distinct_quants: Vec<[GgufType; 3]> = Vec::new();
         for layer in &layers {
             if !distinct_quants.contains(&layer.geometry.quant) {
                 distinct_quants.push(layer.geometry.quant);
             }
         }
-        let per_bank_budget = cfg.staging_reserve_bytes / (distinct_quants.len().max(1) as u64 * 2);
-        let budget_slots = per_bank_budget
-            .checked_div(widest_expert_bytes)
-            .map_or(dims.used, |n| n as usize);
-        let cold_cap = budget_slots.clamp(dims.used, MAX_COLD_STAGE_SLOTS);
+        let cold_cap = cold_stage_cap(
+            cfg.staging_reserve_bytes,
+            distinct_quants.len(),
+            widest_expert_bytes,
+            dims.used,
+            opts.raw_stage_pool,
+        );
         let scratch = EvictScratch::new(ctx, dims, max_rows, cold_cap)?;
 
         // Open read-only file mappings for fast zero-syscall cold staging & Mailbox CPU serving
@@ -8490,6 +8493,25 @@ fn bank_into_stacks(
     Ok(bank.into_stacks())
 }
 
+fn cold_stage_cap(
+    staging_reserve_bytes: u64,
+    distinct_quant_triples: usize,
+    widest_expert_bytes: u64,
+    used: usize,
+    raw_stage_pool: bool,
+) -> usize {
+    let bank_pairs = if raw_stage_pool {
+        1u64
+    } else {
+        distinct_quant_triples.max(1) as u64
+    };
+    let per_bank_budget = staging_reserve_bytes / (bank_pairs * 2);
+    let budget_slots = per_bank_budget
+        .checked_div(widest_expert_bytes)
+        .map_or(used, |n| n as usize);
+    budget_slots.clamp(used, MAX_COLD_STAGE_SLOTS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8498,6 +8520,23 @@ mod tests {
     use crate::family::step::replay::Replay;
     use crate::kernels::cuda::device_present;
     use crate::weights::GgufLimits;
+
+    #[test]
+    fn cold_stage_cap_uses_single_pair_for_raw_stage_pool_and_clamps_bounds() {
+        const MIB: u64 = 1024 * 1024;
+        // 15 distinct quant triples, 1 MiB widest expert, used = 8, MAX_COLD_STAGE_SLOTS = 32:
+        // 120 MiB split -> floor(120 / 30) = 4 -> clamped up to used (8).
+        // 120 MiB raw -> floor(120 / 2) = 60 -> clamped down to MAX_COLD_STAGE_SLOTS (32).
+        assert_eq!(cold_stage_cap(120 * MIB, 15, MIB, 8, false), 8);
+        assert_eq!(
+            cold_stage_cap(120 * MIB, 15, MIB, 8, true),
+            MAX_COLD_STAGE_SLOTS
+        );
+        // 60 MiB split -> floor(60 / 30) = 2 -> clamped up to used (4).
+        // 60 MiB raw -> floor(60 / 2) = 30 -> fits within [4, 32].
+        assert_eq!(cold_stage_cap(60 * MIB, 15, MIB, 4, false), 4);
+        assert_eq!(cold_stage_cap(60 * MIB, 15, MIB, 4, true), 30);
+    }
 
     #[test]
     fn routed_visits_reading_the_same_stacks_share_one_entry() {

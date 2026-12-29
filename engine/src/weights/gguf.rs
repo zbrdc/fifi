@@ -142,9 +142,10 @@ impl GgufType {
     }
 
     /// Whether 3D routed-expert stacks of `self` may spill into zero-copy host-mapped pinned RAM
-    /// under native CUDA (`Q4_K`, `Q5_0`, `Q6_K`, `Q8_0`, and `MXFP4`).
+    /// under native CUDA: every type with a native CUDA kernel (`has_native_kernel()`), matching
+    /// `checked_native` and `upload_native_mapped`.
     pub const fn is_host_mapped_expert_quant(self) -> bool {
-        self.is_tiled_block_quant() || matches!(self, Self::Mxfp4)
+        self.has_native_kernel()
     }
 
     /// Returns the ggml CPU `mul_mat` activation block-quantization family of `self`, for the types
@@ -1322,4 +1323,52 @@ pub(crate) fn shared_header(
         cache.push((path.to_path_buf(), len, modified, Arc::clone(&header)));
     }
     Ok(header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GgufType;
+
+    #[test]
+    fn host_mapped_expert_quant_matches_native_kernel_coverage() {
+        for (ty, _, _) in GgufType::TYPE_META {
+            assert_eq!(
+                ty.is_host_mapped_expert_quant(),
+                ty.has_native_kernel(),
+                "mismatch for {ty:?}"
+            );
+        }
+        for ty in [
+            GgufType::Iq1S,
+            GgufType::Iq1M,
+            GgufType::Iq2Xxs,
+            GgufType::Iq2Xs,
+            GgufType::Iq2S,
+            GgufType::Iq3Xxs,
+            GgufType::Iq3S,
+            GgufType::Iq4Nl,
+            GgufType::Iq4Xs,
+            GgufType::Q20,
+            GgufType::Q2K,
+            GgufType::Q3K,
+            GgufType::Q40,
+            GgufType::Q4K,
+            GgufType::Q50,
+            GgufType::Q5K,
+            GgufType::Q6K,
+            GgufType::Q80,
+            GgufType::Mxfp4,
+        ] {
+            assert!(ty.is_host_mapped_expert_quant(), "{ty:?} should spill");
+        }
+        for ty in [
+            GgufType::F32,
+            GgufType::F16,
+            GgufType::Bf16,
+            GgufType::Nvfp4,
+            GgufType::I8,
+        ] {
+            assert!(!ty.is_host_mapped_expert_quant(), "{ty:?} should not spill");
+        }
+    }
 }

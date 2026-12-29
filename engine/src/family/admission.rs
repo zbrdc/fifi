@@ -4764,7 +4764,7 @@ mod tests {
         assert!(cuda.persistent_and_staging_bytes > DEVICE.load_unplanned);
         assert_eq!(cuda.host_persistent_bytes, 0);
 
-        // Non-spillable F32/IQ4_NL routed stacks are not subtracted by FIFI_HOST_EXPERT_BYTES.
+        // Non-spillable F32 routed stacks are not subtracted by FIFI_HOST_EXPERT_BYTES.
         let spilled =
             plan_nemotron_h_moe_demand_with(&engine, true, Some(4096)).expect("spilled demand");
         assert_eq!(spilled.weights_device_bytes, cuda.weights_device_bytes);
