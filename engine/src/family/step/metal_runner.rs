@@ -2708,22 +2708,26 @@ impl MetalStepRunner {
         }
         let layout_digest = layout_h.finalize();
 
-        let (tokenizer_digest, template_digest) = match text_identity {
+        let (tokenizer_digest, tmpl_digest, template_digest) = match text_identity {
             Some(tid) => {
                 let (tok, tmpl) = super::chunk_identity::step_text_digests([0u8; 32], tid);
                 let park_tmpl = super::chunk_identity::park_template_digest(tok, tmpl);
-                (tok, park_tmpl)
+                (tok, tmpl, park_tmpl)
             }
-            None => ([0u8; 32], [0u8; 32]),
+            None => ([0u8; 32], [0u8; 32], [0u8; 32]),
         };
-        let adapter_digest = match adapter {
-            Some(name) => {
-                let mut h = FastSha256::new();
-                h.update(b"fifi.metal_park.adapter.v1\0");
-                h.update(name.as_bytes());
-                h.finalize()
-            }
-            None => [0u8; 32],
+        let adapter_digest = if adapter.is_some() || text_identity.is_some() {
+            let mut h = FastSha256::new();
+            h.update(b"fifi.metal_park.adapter.v1\0");
+            h.update(match adapter {
+                Some(name) => name.as_bytes(),
+                None => b"",
+            });
+            h.update(b"\0");
+            h.update(&tmpl_digest);
+            h.finalize()
+        } else {
+            [0u8; 32]
         };
         let ns_spec = CausalNamespaceSpec {
             model_digest,

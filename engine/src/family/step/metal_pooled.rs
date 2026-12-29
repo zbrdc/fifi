@@ -5882,6 +5882,7 @@ mod tests {
 
     #[test]
     fn metal_session_park_binds_tokenizer_and_adapter_identity() {
+        use crate::family::session_park::SessionParkConfig;
         let dir = tempfile::tempdir().expect("tempdir");
         let muse_path = dir.path().join("muse-park-ident.gguf");
         write_synthetic_muse_gguf_with_ctx(&muse_path, 64);
@@ -5915,10 +5916,18 @@ mod tests {
             .open_session_park_store(cfg.clone(), Some(&id_b), Some("muse_glimmer.metal"))
             .expect("open store_b");
         let (store_c, _) = runner
-            .open_session_park_store(cfg, Some(&id_a), Some("other.metal"))
+            .open_session_park_store(cfg.clone(), Some(&id_a), Some("other.metal"))
             .expect("open store_c");
+        let id_d = crate::tokenizer::TokenizerIdentity {
+            chat_template_jinja: [7u8; 32],
+            ..id_a
+        };
+        let (store_d, _) = runner
+            .open_session_park_store(cfg, Some(&id_d), Some("muse_glimmer.metal"))
+            .expect("open store_d");
         assert_ne!(store_a.active_namespace(), store_b.active_namespace());
         assert_ne!(store_a.active_namespace(), store_c.active_namespace());
+        assert_ne!(store_a.active_namespace(), store_d.active_namespace());
     }
 
     #[test]
