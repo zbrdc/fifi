@@ -1,7 +1,7 @@
 //! Shared CUDA DFlash2 speculative serving host over any [`TappedStep`] backend.
 //!
 //! Connects a device step's tapped forward walk and on-device recurrent rollback checkpoints to
-//! [`StepWindowModel`], [`CudaHeadOutput`], [`Dflash2Drafter`], and [`SpeculativeDecode`].
+//! [`StepWindowModel`], [`CudaHeadOutput`], [`crate::family::speculate::dflash2::Dflash2Drafter`], and [`SpeculativeDecode`].
 //! Opt-in via `FIFI_DFLASH2_GGUF` (legacy alias `FIFI_SENSENOVA_DFLASH2_GGUF`, default-off).
 
 use std::cell::Cell;
@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use crate::EngError;
 use crate::family::speculate::cuda_output::CudaHeadOutput;
-use crate::family::speculate::dflash2::Dflash2Drafter;
 use crate::family::speculate::exact_sample::{ChainVerdict, assemble_onehot_chain};
 use crate::family::speculate::planner::VerifyStepKind;
 use crate::family::speculate::taps::{FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer};
@@ -19,9 +18,10 @@ use crate::family::step::replay::ReplaySlot;
 use crate::family::step::rows::{Norm, StepIo, q8};
 use crate::family::step::state::{RunningCheckpoints, State};
 pub(crate) use crate::family::step::tapped_spec::{
-    Dflash2ServeOptions, Dflash2TapMode, TappedSpecBackend, TappedStep, dflash2_requested,
-    open_tapped_dflash2_executor, resolve_tap_spec,
+    Dflash2ServeOptions, TappedStep, dflash2_requested, open_tapped_dflash2_executor,
 };
+#[cfg(test)]
+pub(crate) use crate::family::step::tapped_spec::{Dflash2TapMode, TappedSpecBackend};
 use crate::kernels::cuda::resident::argmax_rows::{
     ArgmaxRowsCall, MAX_ARGMAX_ROWS, VerifyOneHotCall, argmax_rows_part_bytes, window_result_bytes,
 };
@@ -1173,6 +1173,7 @@ pub(crate) fn open_dflash2_executor<S: TappedStep>(
     context_limit: usize,
     options: &Dflash2ServeOptions,
 ) -> Result<(TappedDflash2Executor<S>, usize), EngError> {
+    let drafter_ctx = Rc::clone(&ctx);
     open_tapped_dflash2_executor(
         step,
         Some(file),
@@ -1181,7 +1182,11 @@ pub(crate) fn open_dflash2_executor<S: TappedStep>(
         sampler_vocab,
         context_limit,
         options,
-        |drafter| drafter.enable_cuda(&ctx, |_| crate::family::mem::DEVICE.runtime_overhead_floor),
+        |drafter| {
+            drafter.enable_cuda(&drafter_ctx, |_| {
+                crate::family::mem::DEVICE.runtime_overhead_floor
+            })
+        },
         |step, drafter, max_drafts| {
             let output = CudaHeadOutput::new(
                 ctx,
