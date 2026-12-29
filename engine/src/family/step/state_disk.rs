@@ -3285,7 +3285,7 @@ impl HostSnapshotReuse {
                 crate::family::kv_disk::Plan::On { resolved, origin } => {
                     effective_limits.entries = effective_limits.entries.max(min_disk_entries);
                     let slots = effective_limits.roots + effective_limits.entries;
-                    open_host_store_disk_resolved(
+                    let opened = open_host_store_disk_resolved(
                         label,
                         adapter,
                         backend_tag,
@@ -3297,7 +3297,11 @@ impl HostSnapshotReuse {
                         &pos_enc,
                         numeric_path,
                         slots,
-                    )
+                    );
+                    if opened.is_none() {
+                        effective_limits = limits;
+                    }
+                    opened
                 }
             }
         };
@@ -6402,6 +6406,7 @@ mod tests {
         assert_eq!(plan.resolved.dir, cache_dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn open_explicit_with_min_disk_entries_applies_floor_for_env_only_kv_cache() {
         use std::os::unix::fs::PermissionsExt;
@@ -6481,5 +6486,36 @@ mod tests {
         .expect("disabled env disk open succeeds");
         assert!(!disabled.has_disk_tier());
         assert_eq!(disabled.prefix_limits().entries, 2);
+
+        // When HostStoreDisk::open refuses an insecure directory, entries stay unbumped.
+        let insecure_dir = dir.path().join("kv-open-fail");
+        std::fs::create_dir_all(&insecure_dir).unwrap();
+        std::fs::set_permissions(&insecure_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let env_bad = crate::family::kv_disk::KvEnv {
+            dir: Some(insecure_dir.display().to_string()),
+            quota: Some("1073741824".to_owned()),
+            host_bytes: None,
+            switch: Some("1".to_owned()),
+            xdg_cache_home: None,
+            home: None,
+            family_dir: "mellum",
+        };
+        let fallback = HostSnapshotReuse::open_explicit_with_env_and_min_disk_entries(
+            "mellum",
+            "mellum.metal",
+            "metal",
+            None,
+            true,
+            "00".repeat(32),
+            &text_id,
+            &layout,
+            "metal;kv=f16".to_owned(),
+            base_limits,
+            34,
+            &env_bad,
+        )
+        .expect("fallback disk open succeeds");
+        assert!(!fallback.has_disk_tier());
+        assert_eq!(fallback.prefix_limits().entries, 2);
     }
 }
