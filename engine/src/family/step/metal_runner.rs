@@ -3484,48 +3484,6 @@ impl MetalStepRunner {
         Ok(())
     }
 
-    /// Feeds precomputed `[m, hidden]` embedding rows starting at `p0` in chunks up to `max_chunk`.
-    #[allow(dead_code, reason = "shared trunk entrypoint for #173 S3 and #174 S3C")]
-    pub(crate) fn feed_embed_rows(
-        &mut self,
-        embed_rows: &[f32],
-        p0: usize,
-    ) -> Result<(), EngError> {
-        if embed_rows.is_empty() {
-            return Ok(());
-        }
-        if !embed_rows.len().is_multiple_of(self.hidden) {
-            return Err(EngError::BadRequest(format!(
-                "{}: embed_rows length {} is not a multiple of hidden {}",
-                self.family,
-                embed_rows.len(),
-                self.hidden
-            )));
-        }
-        let total = embed_rows.len() / self.hidden;
-        let end = p0.checked_add(total).ok_or_else(|| {
-            EngError::BadRequest(format!(
-                "{}: position overflow in feed_embed_rows",
-                self.family
-            ))
-        })?;
-        if end > self.cache_rows {
-            return Err(EngError::BadRequest(format!(
-                "{}: feed range {p0}..{end} exceeds cache_rows {}",
-                self.family, self.cache_rows
-            )));
-        }
-        self.derived.truncate_to_committed(p0);
-        let chunk_elems = self.max_chunk * self.hidden;
-        let mut pos = p0;
-        for chunk in embed_rows.chunks(chunk_elems) {
-            let n = chunk.len() / self.hidden;
-            self.run_embed_chunk_tapped(chunk, n, pos, None)?;
-            pos += n;
-        }
-        Ok(())
-    }
-
     fn ensure_tap_scratch(&mut self, slots: usize) -> Result<(), EngError> {
         let required = slots
             .checked_mul(self.max_chunk)
