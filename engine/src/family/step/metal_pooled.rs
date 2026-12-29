@@ -217,7 +217,10 @@ impl ExecutorOps for MetalPartHost {
     }
 
     fn after_emit(&mut self) -> Result<()> {
-        self.serial.after_emit()
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.after_emit();
+        }
+        Ok(())
     }
 
     fn boundary(&mut self, st: &mut Self::Session) {
@@ -274,7 +277,10 @@ impl ExecutorOps for MetalPartHost {
         };
         let covered = reuse.restore(st, prompt, |snap| {
             let fed = snap.fed();
-            self.serial.step_mut().runner_mut().import_snapshot(snap)?;
+            if let Err(err) = self.serial.step_mut().runner_mut().import_snapshot(snap) {
+                self.serial.step_mut().mark_failed_after_clear();
+                return Err(err);
+            }
             self.serial.step_mut().set_restored_pos(fed);
             Ok(())
         });
@@ -286,9 +292,25 @@ impl ExecutorOps for MetalPartHost {
         &mut self,
         st: &mut Self::Session,
         prompt: &[u32],
-        _tip: usize,
+        tip: usize,
     ) -> Result<usize> {
-        self.restore_prefix(st, prompt)
+        if !self.prefix_store_active() || tip == 0 {
+            return Ok(0);
+        }
+        let Some(mut reuse) = self.reuse.take() else {
+            return Ok(0);
+        };
+        let covered = reuse.restore_under(st, prompt, tip, |snap| {
+            let fed = snap.fed();
+            if let Err(err) = self.serial.step_mut().runner_mut().import_snapshot(snap) {
+                self.serial.step_mut().mark_failed_after_clear();
+                return Err(err);
+            }
+            self.serial.step_mut().set_restored_pos(fed);
+            Ok(())
+        });
+        self.reuse = Some(reuse);
+        covered
     }
 
     fn prefix_report(&self) -> Option<PrefixReport> {
@@ -362,14 +384,18 @@ impl ExecutorOps for MetalPartHost {
     fn start_async_disk_promote(
         &mut self,
         prompt: &[u32],
-        _tip: Option<usize>,
+        tip: Option<usize>,
         cancel: Arc<AtomicBool>,
     ) -> AsyncDiskPromoteStart {
-        self.reuse
-            .as_mut()
-            .map_or(AsyncDiskPromoteStart::NotNeeded, |reuse| {
-                reuse.start_async_disk_promote(prompt, cancel)
-            })
+        let Some(reuse) = self.reuse.as_mut() else {
+            return AsyncDiskPromoteStart::NotNeeded;
+        };
+        let bounded = match tip {
+            Some(0) => return AsyncDiskPromoteStart::NotNeeded,
+            Some(t) => &prompt[..prompt.len().min(t.saturating_add(1))],
+            None => prompt,
+        };
+        reuse.start_async_disk_promote(bounded, cancel)
     }
 
     fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
@@ -1852,7 +1878,6 @@ mod tests {
 
     fn verify_full_kv_prefix_reuse_case(
         name: &str,
-        model: &std::path::Path,
         runner: MetalStepRunner,
         ref_host: &mut MetalPartHost,
         ctx: usize,
@@ -1913,15 +1938,24 @@ mod tests {
             1,
             "{name}: expected 1 entry"
         );
+        pooled.after_emit().expect("after_emit");
 
-        // Poison s1's MetalPart with a completely different prompt before restoring tenant-a's snapshot.
+        // Verify restore_prefix_under respects tip < saved_len (miss) and tip == saved_len (hit).
         pooled.reset(&mut s1).expect("reset s1 poison");
         pooled
             .prefill(&mut s1, &prompt_b)
             .expect("prefill s1 poison");
+        pooled.reset(&mut s1).expect("reset s1 tip miss");
+        assert_eq!(
+            pooled
+                .restore_prefix_under(&mut s1, &prompt_a_ext, prompt_a_prefix.len() - 1)
+                .expect("restore under short tip"),
+            0,
+            "{name}: tip below saved prefix must miss"
+        );
         pooled.reset(&mut s1).expect("reset s1 restore");
         let covered = pooled
-            .restore_prefix(&mut s1, &prompt_a_ext)
+            .restore_prefix_under(&mut s1, &prompt_a_ext, prompt_a_prefix.len())
             .expect("restore s1");
         assert_eq!(covered, prompt_a_prefix.len(), "{name}: expected full hit");
         pooled
@@ -1964,7 +1998,6 @@ mod tests {
             0,
             "{name}: store should be empty after eviction"
         );
-        let _ = model;
     }
 
     #[test]
@@ -1979,7 +2012,7 @@ mod tests {
             MetalStepRunner::open_gguf_muse_with_kv_format(&muse_path, ctx, 16, KvFormat::F16)
                 .expect("open muse f16");
         let mut ref_host = make_host(&muse_path, ctx, KvFormat::F16);
-        verify_full_kv_prefix_reuse_case("muse_f16", &muse_path, runner, &mut ref_host, ctx);
+        verify_full_kv_prefix_reuse_case("muse_f16", runner, &mut ref_host, ctx);
         drop(ref_host);
 
         // 2. Muse KV_INT8_G32
@@ -1987,26 +2020,42 @@ mod tests {
             MetalStepRunner::open_gguf_muse_with_kv_format(&muse_path, ctx, 16, KV_INT8_G32)
                 .expect("open muse int8");
         let mut ref_host = make_host(&muse_path, ctx, KV_INT8_G32);
-        verify_full_kv_prefix_reuse_case("muse_int8", &muse_path, runner, &mut ref_host, ctx);
+        verify_full_kv_prefix_reuse_case("muse_int8", runner, &mut ref_host, ctx);
         drop(ref_host);
 
-        // 3. Mellum SWA + MoE
+        // 3. Mellum SWA + MoE F16
         let mellum_path = dir.path().join("mellum-fkv.gguf");
         write_synthetic_mellum_gguf_with_arch_and_ctx(&mellum_path, Some("mellum2"), ctx as u32);
         let runner =
             MetalStepRunner::open_gguf_mellum_with_kv_format(&mellum_path, ctx, 16, KvFormat::F16)
                 .expect("open mellum f16");
         let mut ref_host = make_mellum_host(&mellum_path, ctx, 16, KvFormat::F16);
-        verify_full_kv_prefix_reuse_case("mellum_f16", &mellum_path, runner, &mut ref_host, ctx);
+        verify_full_kv_prefix_reuse_case("mellum_f16", runner, &mut ref_host, ctx);
         drop(ref_host);
 
-        // 4. Qwen35MoE DeltaNet + MoE
+        // 4. Mellum SWA + MoE KV_INT8_G32 (multi-head interleaved <-> split-plane transpose)
+        let runner =
+            MetalStepRunner::open_gguf_mellum_with_kv_format(&mellum_path, ctx, 16, KV_INT8_G32)
+                .expect("open mellum int8");
+        let mut ref_host = make_mellum_host(&mellum_path, ctx, 16, KV_INT8_G32);
+        verify_full_kv_prefix_reuse_case("mellum_int8", runner, &mut ref_host, ctx);
+        drop(ref_host);
+
+        // 5. Qwen35MoE DeltaNet + MoE F16
         let qwen_path = dir.path().join("qwen-fkv.gguf");
         write_synthetic_qwen35moe_gguf_with_ctx(&qwen_path, ctx as u32);
         let runner =
             MetalStepRunner::open_gguf_qwen_with_kv_format(&qwen_path, ctx, 16, KvFormat::F16)
                 .expect("open qwen f16");
         let mut ref_host = make_qwen_host(&qwen_path, ctx, 16, KvFormat::F16);
-        verify_full_kv_prefix_reuse_case("qwen_f16", &qwen_path, runner, &mut ref_host, ctx);
+        verify_full_kv_prefix_reuse_case("qwen_f16", runner, &mut ref_host, ctx);
+        drop(ref_host);
+
+        // 6. Qwen35MoE DeltaNet + MoE KV_INT8_G32
+        let runner =
+            MetalStepRunner::open_gguf_qwen_with_kv_format(&qwen_path, ctx, 16, KV_INT8_G32)
+                .expect("open qwen int8");
+        let mut ref_host = make_qwen_host(&qwen_path, ctx, 16, KV_INT8_G32);
+        verify_full_kv_prefix_reuse_case("qwen_int8", runner, &mut ref_host, ctx);
     }
 }

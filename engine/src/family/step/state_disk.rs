@@ -3425,6 +3425,25 @@ impl HostSnapshotReuse {
         Ok(covered)
     }
 
+    /// Restores the longest stored prefix strictly shorter than `min(prompt.len(), tip + 1)`.
+    #[cfg_attr(
+        not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code, reason = "used by pooled Metal HostSnapshotReuse")
+    )]
+    pub(crate) fn restore_under(
+        &mut self,
+        session: &mut DecodeSession,
+        prompt: &[u32],
+        tip: usize,
+        import: impl FnMut(&StateSnapshot) -> Result<(), EngError>,
+    ) -> Result<usize, EngError> {
+        if tip == 0 || !self.has_prefix() {
+            return Ok(0);
+        }
+        let end = prompt.len().min(tip.saturating_add(1));
+        self.restore(session, &prompt[..end], import)
+    }
+
     pub(crate) fn after_emit(&mut self) {
         self.pump_disk_phase(PumpPhase::Decode);
     }

@@ -397,7 +397,7 @@ where
                 runner.state_layout().clone(),
                 runner.weights_hex().to_owned(),
                 runner.kv_format_tag(),
-                runner.is_derived_enabled(),
+                runner.supports_full_kv_snapshot(),
             )
         });
         let serial_reuse_limits = if pooled_max_seqs.is_some() {
@@ -435,10 +435,13 @@ where
             })?;
             let mut host =
                 MetalPartHost::new(exec, eos, sampler_vocab, cache_rows, Arc::clone(&ledger));
-            if let Some(limits) = reuse_limits
-                && let Some((state_layout, weights_hex, kv_fmt_tag, is_derived)) = pooled_meta
-                && !is_derived
+            if let Some(mut limits) = reuse_limits
+                && let Some((state_layout, weights_hex, kv_fmt_tag, supports_full_kv)) = pooled_meta
+                && supports_full_kv
             {
+                if kv_cache.as_ref().is_some_and(|k| k.enabled == Some(true)) {
+                    limits.entries = limits.entries.max(34);
+                }
                 let full_numeric = metal_numeric_path_with_kv(&numeric_path, kv_fmt_tag);
                 let mut reuse = crate::family::step::state_disk::HostSnapshotReuse::open_explicit(
                     label,

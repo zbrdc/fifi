@@ -1101,45 +1101,347 @@ impl State<crate::kernels::metal::DeviceBuffer> {
         Ok(grown)
     }
 
+    /// Reports whether this Metal state can round-trip canonical full-KV snapshots (`F16` and
+    /// `KV_INT8_G32` row-major planes without derived rings, indexers, or KV transforms).
+    pub(crate) fn supports_metal_snapshot(&self) -> bool {
+        if self.derived_ring {
+            return false;
+        }
+        let supported_fmt = |f: KvFormat| f == KvFormat::F16 || f == super::layout::KV_INT8_G32;
+        self.visit_meta.iter().all(|spec| {
+            spec.indexer.is_none()
+                && spec.transform == KvTransformMeta::NONE
+                && supported_fmt(spec.k_format)
+                && spec.v_format.is_none_or(supported_fmt)
+        })
+    }
+
+    fn export_metal_plane(
+        buf: &crate::kernels::metal::DeviceBuffer,
+        row_shape: KvRowShape,
+        format: KvFormat,
+        snap_rows: usize,
+        src_row_skip: usize,
+        runs: &[(usize, usize)],
+        data: &mut [u8],
+        plane_host_off: usize,
+    ) -> Result<(), EngError> {
+        if snap_rows == 0 {
+            return Ok(());
+        }
+        let kv_heads = row_shape.heads_kv as usize;
+        let head_dim = row_shape.head_dim as usize;
+        if format == KvFormat::F16 {
+            let row_bytes = kv_heads * head_dim * size_of::<u16>();
+            let mut logical_off = src_row_skip;
+            for &(cell_start, run_rows) in runs {
+                if run_rows == 0 {
+                    continue;
+                }
+                let bytes = buf.read(cell_start * row_bytes, run_rows * row_bytes)?;
+                let dst = plane_host_off + logical_off * row_bytes;
+                data[dst..dst + bytes.len()].copy_from_slice(&bytes);
+                logical_off += run_rows;
+            }
+            return Ok(());
+        }
+        if format != super::layout::KV_INT8_G32 {
+            return Err(EngError::BadRequest(format!(
+                "metal step state snapshot: unsupported KV format {format:?}"
+            )));
+        }
+        let single_head = KvRowShape {
+            heads_kv: 1,
+            head_dim: row_shape.head_dim,
+        };
+        let (lo_u64, hi_u64) = format.split_plane_bytes(single_head)?;
+        let sc_u64 = format.scale_bytes(single_head)?;
+        let (lo_row, hi_row, scale_row) = (lo_u64 as usize, hi_u64 as usize, sc_u64 as usize);
+        if hi_row != 0 || scale_row == 0 {
+            return Err(EngError::BadRequest(format!(
+                "metal step state snapshot: unexpected KV_INT8_G32 geometry {row_shape:?}"
+            )));
+        }
+        let head_bytes = lo_row + scale_row;
+        let row_bytes = kv_heads * head_bytes;
+        let lo_total = kv_heads * snap_rows * lo_row;
+        let mut logical_row = src_row_skip;
+        for &(cell_start, run_rows) in runs {
+            if run_rows == 0 {
+                continue;
+            }
+            let raw = buf.read(cell_start * row_bytes, run_rows * row_bytes)?;
+            for r in 0..run_rows {
+                let row_src = r * row_bytes;
+                for h in 0..kv_heads {
+                    let head_src = row_src + h * head_bytes;
+                    let code_dst = plane_host_off + (h * snap_rows + logical_row + r) * lo_row;
+                    let scale_dst =
+                        plane_host_off + lo_total + (h * snap_rows + logical_row + r) * scale_row;
+                    data[code_dst..code_dst + lo_row]
+                        .copy_from_slice(&raw[head_src..head_src + lo_row]);
+                    data[scale_dst..scale_dst + scale_row]
+                        .copy_from_slice(&raw[head_src + lo_row..head_src + head_bytes]);
+                }
+            }
+            logical_row += run_rows;
+        }
+        Ok(())
+    }
+
+    fn import_metal_plane(
+        buf: &crate::kernels::metal::DeviceBuffer,
+        row_shape: KvRowShape,
+        format: KvFormat,
+        snap_rows: usize,
+        src_row_skip: usize,
+        runs: &[(usize, usize)],
+        data: &[u8],
+        plane_host_off: usize,
+    ) -> Result<(), EngError> {
+        if snap_rows == 0 {
+            return Ok(());
+        }
+        let kv_heads = row_shape.heads_kv as usize;
+        let head_dim = row_shape.head_dim as usize;
+        if format == KvFormat::F16 {
+            let row_bytes = kv_heads * head_dim * size_of::<u16>();
+            let mut logical_off = src_row_skip;
+            for &(cell_start, run_rows) in runs {
+                if run_rows == 0 {
+                    continue;
+                }
+                let len = run_rows * row_bytes;
+                let src = plane_host_off + logical_off * row_bytes;
+                buf.write(cell_start * row_bytes, &data[src..src + len])?;
+                logical_off += run_rows;
+            }
+            return Ok(());
+        }
+        if format != super::layout::KV_INT8_G32 {
+            return Err(EngError::BadRequest(format!(
+                "metal step state restore: unsupported KV format {format:?}"
+            )));
+        }
+        let single_head = KvRowShape {
+            heads_kv: 1,
+            head_dim: row_shape.head_dim,
+        };
+        let (lo_u64, hi_u64) = format.split_plane_bytes(single_head)?;
+        let sc_u64 = format.scale_bytes(single_head)?;
+        let (lo_row, hi_row, scale_row) = (lo_u64 as usize, hi_u64 as usize, sc_u64 as usize);
+        if hi_row != 0 || scale_row == 0 {
+            return Err(EngError::BadRequest(format!(
+                "metal step state restore: unexpected KV_INT8_G32 geometry {row_shape:?}"
+            )));
+        }
+        let head_bytes = lo_row + scale_row;
+        let row_bytes = kv_heads * head_bytes;
+        let lo_total = kv_heads * snap_rows * lo_row;
+        let mut logical_row = src_row_skip;
+        for &(cell_start, run_rows) in runs {
+            if run_rows == 0 {
+                continue;
+            }
+            let mut raw = try_alloc_zeroed(run_rows * row_bytes)?;
+            for r in 0..run_rows {
+                let row_dst = r * row_bytes;
+                for h in 0..kv_heads {
+                    let head_dst = row_dst + h * head_bytes;
+                    let code_src = plane_host_off + (h * snap_rows + logical_row + r) * lo_row;
+                    let scale_src =
+                        plane_host_off + lo_total + (h * snap_rows + logical_row + r) * scale_row;
+                    raw[head_dst..head_dst + lo_row]
+                        .copy_from_slice(&data[code_src..code_src + lo_row]);
+                    raw[head_dst + lo_row..head_dst + head_bytes]
+                        .copy_from_slice(&data[scale_src..scale_src + scale_row]);
+                }
+            }
+            buf.write(cell_start * row_bytes, &raw)?;
+            logical_row += run_rows;
+        }
+        Ok(())
+    }
+
+    fn visit_runs_for_snapshot(
+        spec: &VisitStateSpec,
+        snap_v: &VisitSnapshotShape,
+        snap_fed: usize,
+        target_fed: usize,
+    ) -> Result<(usize, usize, Vec<(usize, usize)>), EngError> {
+        let snap_range = snap_v.stored_range(snap_fed);
+        let snap_rows = snap_range.len();
+        let (copy_start, runs) = match spec.sliding {
+            Some(sw) => {
+                let (start, len) = if target_fed == snap_fed {
+                    (snap_range.start, snap_rows)
+                } else {
+                    let need_start = target_fed.saturating_sub(sw.window);
+                    (need_start, target_fed - need_start)
+                };
+                (start, ring_cell_runs(start, len, sw.ring_capacity))
+            }
+            None => {
+                let runs = if target_fed == 0 {
+                    Vec::new()
+                } else {
+                    vec![(0, target_fed)]
+                };
+                (0, runs)
+            }
+        };
+        let src_row_skip = copy_start.checked_sub(snap_range.start).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "step state snapshot: copy start {copy_start} precedes stored row {}",
+                snap_range.start
+            ))
+        })?;
+        Ok((snap_rows, src_row_skip, runs))
+    }
+
     /// Exports carried recurrent buffers and the kept rows of every attention plane on Metal into
-    /// a canonical host [`StateSnapshot`], draining pending GPU work before CPU reads.
+    /// a canonical host [`StateSnapshot`], draining pending GPU work before CPU reads. Translates
+    /// Metal's interleaved position-major `KV_INT8_G32` rows into canonical split-plane layout.
     pub(crate) fn export_metal_snapshot(
         &self,
         frame: &crate::kernels::metal::MetalFrame,
         fed: usize,
     ) -> Result<StateSnapshot, EngError> {
+        if !self.supports_metal_snapshot() {
+            return Err(EngError::BadRequest(
+                "metal step state snapshot: unsupported KV format, indexer, transform, or derived ring".into(),
+            ));
+        }
         self.check_snapshot(fed, 0)?;
         frame.drain()?;
         let shape = self.snapshot_shape();
         let mut data = try_alloc_zeroed(shape.bytes(fed)?)?;
-        let spans = self.collect_owned_snapshot_spans(&shape, fed, fed)?;
-        for span in &spans {
-            let buf = self.span_buffer(span.target)?;
-            let bytes = buf.read(span.dev_off, span.len)?;
-            data[span.host_off..span.host_off + span.len].copy_from_slice(&bytes);
+        let mut host_off = 0usize;
+        for buf in self.running() {
+            let len = buf.bytes();
+            if len > 0 {
+                let bytes = buf.read(0, len)?;
+                data[host_off..host_off + len].copy_from_slice(&bytes);
+                host_off += len;
+            }
+        }
+        for (visit, ((spec, snap_v), (k_buf, v_buf))) in self
+            .visit_meta
+            .iter()
+            .zip(&shape.visits)
+            .zip(self.keys.iter().zip(&self.values))
+            .enumerate()
+        {
+            let (snap_rows, src_row_skip, runs) =
+                Self::visit_runs_for_snapshot(spec, snap_v, fed, fed)?;
+            Self::export_metal_plane(
+                k_buf,
+                spec.row_shape,
+                spec.k_format,
+                snap_rows,
+                src_row_skip,
+                &runs,
+                &mut data,
+                host_off,
+            )?;
+            host_off += snapshot_plane_bytes_with_transform(
+                snap_rows,
+                spec.row_shape,
+                spec.k_format,
+                spec.transform,
+            )?;
+            if let (Some(vb), Some(vf)) = (v_buf, spec.v_format) {
+                Self::export_metal_plane(
+                    vb,
+                    spec.row_shape,
+                    vf,
+                    snap_rows,
+                    src_row_skip,
+                    &runs,
+                    &mut data,
+                    host_off,
+                )?;
+                host_off += snapshot_plane_bytes_with_transform(
+                    snap_rows,
+                    spec.row_shape,
+                    vf,
+                    spec.transform,
+                )?;
+            } else {
+                let _ = visit;
+            }
         }
         StateSnapshot::from_parts(shape, fed, data)
     }
 
     /// Restores a canonical host [`StateSnapshot`] into this Metal state at `target_fed`
-    /// (`<= snap.fed()`). Validates layout before writing and clears state on any write error.
+    /// (`<= snap.fed()`). Translates canonical split-plane `KV_INT8_G32` data into Metal's
+    /// interleaved position-major layout, validates before writing, and clears state on error.
     pub(crate) fn import_metal_snapshot_at(
         &self,
         frame: &crate::kernels::metal::MetalFrame,
         snap: &StateSnapshot,
         target_fed: usize,
     ) -> Result<(), EngError> {
+        if !self.supports_metal_snapshot() {
+            return Err(EngError::BadRequest(
+                "metal step state restore: unsupported KV format, indexer, transform, or derived ring".into(),
+            ));
+        }
         self.validate_import(snap, target_fed)?;
         frame.drain()?;
-        let spans = self.collect_owned_snapshot_spans(&snap.shape, snap.fed, target_fed)?;
         self.lifecycle(StateTransition::Restore);
         let result = (|| -> Result<(), EngError> {
-            for span in &spans {
-                let buf = self.span_buffer(span.target)?;
-                buf.write(
-                    span.dev_off,
-                    &snap.data[span.host_off..span.host_off + span.len],
+            let mut host_off = 0usize;
+            for buf in self.running() {
+                let len = buf.bytes();
+                if len > 0 {
+                    buf.write(0, &snap.data[host_off..host_off + len])?;
+                    host_off += len;
+                }
+            }
+            for ((spec, snap_v), (k_buf, v_buf)) in self
+                .visit_meta
+                .iter()
+                .zip(&snap.shape.visits)
+                .zip(self.keys.iter().zip(&self.values))
+            {
+                let (snap_rows, src_row_skip, runs) =
+                    Self::visit_runs_for_snapshot(spec, snap_v, snap.fed, target_fed)?;
+                Self::import_metal_plane(
+                    k_buf,
+                    spec.row_shape,
+                    spec.k_format,
+                    snap_rows,
+                    src_row_skip,
+                    &runs,
+                    &snap.data,
+                    host_off,
                 )?;
+                host_off += snapshot_plane_bytes_with_transform(
+                    snap_rows,
+                    spec.row_shape,
+                    spec.k_format,
+                    spec.transform,
+                )?;
+                if let (Some(vb), Some(vf)) = (v_buf, spec.v_format) {
+                    Self::import_metal_plane(
+                        vb,
+                        spec.row_shape,
+                        vf,
+                        snap_rows,
+                        src_row_skip,
+                        &runs,
+                        &snap.data,
+                        host_off,
+                    )?;
+                    host_off += snapshot_plane_bytes_with_transform(
+                        snap_rows,
+                        spec.row_shape,
+                        vf,
+                        spec.transform,
+                    )?;
+                }
             }
             Ok(())
         })();
@@ -1155,7 +1457,7 @@ impl State<crate::kernels::metal::DeviceBuffer> {
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
-trait SnapshotBuf {
+pub(crate) trait SnapshotBuf {
     fn snapshot_bytes(&self) -> usize;
     fn snapshot_physical_bytes(&self) -> Option<usize> {
         None

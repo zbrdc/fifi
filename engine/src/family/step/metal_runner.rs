@@ -2263,6 +2263,10 @@ impl MetalStepRunner {
         &self.state_layout
     }
 
+    pub(crate) fn supports_full_kv_snapshot(&self) -> bool {
+        self.ngram.is_none() && !self.is_derived_enabled() && self.state.supports_metal_snapshot()
+    }
+
     pub(crate) fn export_snapshot(&self, fed: usize) -> Result<StateSnapshot, EngError> {
         if self.ngram.is_some() {
             return Err(EngError::BadRequest(format!(
@@ -3853,6 +3857,12 @@ impl MetalTokenStepper {
     pub(crate) fn set_restored_pos(&mut self, fed: usize) {
         self.fed = fed;
         self.failed = false;
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    pub(crate) fn mark_failed_after_clear(&mut self) {
+        self.fed = 0;
+        self.failed = true;
         self.generation = self.generation.saturating_add(1);
     }
 
