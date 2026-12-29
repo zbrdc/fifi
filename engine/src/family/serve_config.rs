@@ -308,6 +308,19 @@ pub fn collect_engine_family_errors(index: usize, engine: &EngineConfig, errors:
             error.describe()
         ));
     }
+    check_family_option_blocks(index, engine, errors);
+    check_family_tokenizer_paths(index, engine, errors);
+    if !crate::family::registry::is_known_family(&engine.family) {
+        errors.push(format!(
+            "engine {} has family {}, which this build does not support (supported: {})",
+            engine.id,
+            engine.family,
+            crate::family::registry::family_names_joined()
+        ));
+    }
+}
+
+fn check_family_option_blocks(index: usize, engine: &EngineConfig, errors: &mut Vec<String>) {
     if engine.family != FLASH_FAMILY && engine.flash_next.is_some() {
         errors.push(format!(
             "engines[{index}] sets flash_next, which only the {FLASH_FAMILY} family takes"
@@ -328,6 +341,9 @@ pub fn collect_engine_family_errors(index: usize, engine: &EngineConfig, errors:
             "engines[{index}] sets nemotron, which only the {NEMOTRON_FAMILY} family takes"
         ));
     }
+}
+
+fn check_family_tokenizer_paths(index: usize, engine: &EngineConfig, errors: &mut Vec<String>) {
     if matches!(
         engine.family.as_str(),
         SENSENOVA_FAMILY | SENSENOVA_DECISION_FAMILY
@@ -341,14 +357,6 @@ pub fn collect_engine_family_errors(index: usize, engine: &EngineConfig, errors:
         && let Err(error) = check_nemochonk_tokenizer_path(&engine.model_dir, &engine.tokenizer_dir)
     {
         errors.push(format!("engines[{index}].tokenizer_dir: {error}"));
-    }
-    if !crate::family::registry::is_known_family(&engine.family) {
-        errors.push(format!(
-            "engine {} has family {}, which this build does not support (supported: {})",
-            engine.id,
-            engine.family,
-            crate::family::registry::family_names_joined()
-        ));
     }
 }
 

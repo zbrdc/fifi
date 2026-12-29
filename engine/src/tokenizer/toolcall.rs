@@ -242,32 +242,8 @@ impl ToolCallParser {
 
     /// Consumes every marker and every safe text prefix in the buffer.
     fn drain(&mut self, events: &mut Vec<ToolEvent>) {
-        loop {
-            if self.in_call {
-                if matches!(self.calls_grammar, CallGrammar::MistralArgs) {
-                    let Some(end) = mistral_call_end(&self.buffer) else {
-                        return;
-                    };
-                    let body = take_front(&mut self.buffer, end);
-                    self.in_call = false;
-                    self.leading = true;
-                    events.push(self.call_event(body));
-                    continue;
-                }
-                let Some(close_marker) = self.calls_grammar.close_marker() else {
-                    self.in_call = false;
-                    continue;
-                };
-                let Some(position) = self.buffer.find(close_marker) else {
-                    return;
-                };
-                let body = take_front(&mut self.buffer, position);
-                take_front(&mut self.buffer, close_marker.len());
-                self.in_call = false;
-                self.leading = true;
-                events.push(self.call_event(body));
-                continue;
-            }
+        while !self.in_call || self.drain_open_call(events) {
+            debug_assert!(!self.in_call);
             let active = active_markers(self.framing, self.calls_grammar, self.reasoning);
             let markers = active.as_slice();
             let hit = markers
@@ -296,49 +272,89 @@ impl ToolCallParser {
                 self.in_call = true;
                 continue;
             }
-            match self.framing {
-                ReasoningFraming::Delimited { open, close, .. } => {
-                    if marker == open {
-                        self.reasoning = true;
-                    } else if marker == close {
-                        self.reasoning = false;
-                    }
+            self.apply_framing_marker(marker);
+        }
+    }
+
+    fn drain_open_call(&mut self, events: &mut Vec<ToolEvent>) -> bool {
+        if matches!(self.calls_grammar, CallGrammar::MistralArgs) {
+            let Some(end) = mistral_call_end(&self.buffer) else {
+                return false;
+            };
+            let body = take_front(&mut self.buffer, end);
+            self.in_call = false;
+            self.leading = true;
+            events.push(self.call_event(body));
+            return true;
+        }
+        let Some(close_marker) = self.calls_grammar.close_marker() else {
+            self.in_call = false;
+            return true;
+        };
+        let Some(position) = self.buffer.find(close_marker) else {
+            return false;
+        };
+        let body = take_front(&mut self.buffer, position);
+        take_front(&mut self.buffer, close_marker.len());
+        self.in_call = false;
+        self.leading = true;
+        events.push(self.call_event(body));
+        true
+    }
+
+    fn apply_framing_marker(&mut self, marker: &str) {
+        match self.framing {
+            ReasoningFraming::Delimited { open, close, .. } => {
+                if marker == open {
+                    self.reasoning = true;
+                    return;
                 }
-                ReasoningFraming::SectionTagged {
-                    turn_header,
-                    thinking,
-                    content,
-                    end,
-                } => {
-                    if turn_header == Some(marker) {
-                        self.in_turn_header = true;
-                        self.reasoning = false;
-                    } else if marker == thinking {
-                        self.in_turn_header = false;
-                        self.reasoning = true;
-                    } else if marker == content || marker == end {
-                        self.in_turn_header = false;
-                        self.reasoning = false;
-                    }
+                if marker == close {
+                    self.reasoning = false;
                 }
-                ReasoningFraming::RecipientTagged {
-                    turn_header,
-                    thinking,
-                    commentary,
-                    content,
-                    end_of_message,
-                    end_of_turn,
-                } => {
-                    if marker == turn_header || marker == end_of_message || marker == end_of_turn {
-                        self.in_turn_header = true;
-                        self.reasoning = false;
-                    } else if marker == thinking {
-                        self.in_turn_header = false;
-                        self.reasoning = true;
-                    } else if marker == content || marker == commentary {
-                        self.in_turn_header = false;
-                        self.reasoning = false;
-                    }
+            }
+            ReasoningFraming::SectionTagged {
+                turn_header,
+                thinking,
+                content,
+                end,
+            } => {
+                if turn_header == Some(marker) {
+                    self.in_turn_header = true;
+                    self.reasoning = false;
+                    return;
+                }
+                if marker == thinking {
+                    self.in_turn_header = false;
+                    self.reasoning = true;
+                    return;
+                }
+                if [content, end].contains(&marker) {
+                    self.in_turn_header = false;
+                    self.reasoning = false;
+                }
+            }
+            ReasoningFraming::RecipientTagged {
+                turn_header,
+                thinking,
+                commentary,
+                content,
+                end_of_message,
+                end_of_turn,
+            } => {
+                if [turn_header, end_of_message, end_of_turn].contains(&marker) {
+                    self.in_turn_header = true;
+                    self.reasoning = false;
+                    return;
+                }
+                if marker == thinking {
+                    self.in_turn_header = false;
+                    self.reasoning = true;
+                    return;
+                }
+                if [content, commentary].contains(&marker) {
+                    self.in_turn_header = false;
+                    self.reasoning = false;
                 }
             }
         }

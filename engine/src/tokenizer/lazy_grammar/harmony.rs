@@ -195,72 +195,82 @@ impl HarmonyMatcher {
         }
     }
 
+    fn step_before_recipient(&self, pending: &[u8], b: u8) -> Option<HarmonyStage> {
+        let mut next = pending.to_vec();
+        if next.is_empty() && is_json_ws(b) {
+            return Some(HarmonyStage::BeforeRecipient { pending: next });
+        }
+        next.push(b);
+        if let Some(kind) = self.recipient_kind(&next) {
+            return Some(self.enter_recipient(kind));
+        }
+        if self.recipient_prefix(&next) {
+            return Some(HarmonyStage::BeforeRecipient { pending: next });
+        }
+        None
+    }
+
+    fn step_preamble(&self, close_matched: usize, b: u8) -> HarmonyStage {
+        let matched = kmp_advance_byte(&self.framing.end_message, close_matched, b);
+        if matched == self.framing.end_message.len() {
+            HarmonyStage::AfterTurnHeader {
+                pending: Vec::new(),
+            }
+        } else {
+            HarmonyStage::Preamble {
+                close_matched: matched,
+            }
+        }
+    }
+
+    fn step_after_turn_header(&self, pending: &[u8], b: u8) -> Option<HarmonyStage> {
+        let mut next = pending.to_vec();
+        if next.is_empty() && is_json_ws(b) {
+            return Some(HarmonyStage::AfterTurnHeader { pending: next });
+        }
+        next.push(b);
+        if next == self.framing.turn_header {
+            Some(HarmonyStage::BeforeRecipient {
+                pending: Vec::new(),
+            })
+        } else if self.framing.turn_header.starts_with(&next) {
+            Some(HarmonyStage::AfterTurnHeader { pending: next })
+        } else {
+            None
+        }
+    }
+
+    fn step_json(engine: &JsonEngineState, b: u8) -> Option<HarmonyStage> {
+        let mut next = engine.clone();
+        if !next.step_one_byte(b) {
+            return None;
+        }
+        if next.is_complete() {
+            Some(HarmonyStage::AwaitEot)
+        } else {
+            Some(HarmonyStage::Json { engine: next })
+        }
+    }
+
+    fn step_atem(state: &AtemState, b: u8) -> Option<HarmonyStage> {
+        let mut next = state.clone();
+        if !next.step_byte(b) {
+            return None;
+        }
+        if matches!(next.stage, AtemStage::Complete) {
+            Some(HarmonyStage::AwaitEot)
+        } else {
+            Some(HarmonyStage::Atem(Box::new(next)))
+        }
+    }
+
     fn step_byte(&self, stage: &HarmonyStage, b: u8) -> Option<HarmonyStage> {
         match stage {
-            HarmonyStage::BeforeRecipient { pending } => {
-                let mut next = pending.clone();
-                if next.is_empty() && is_json_ws(b) {
-                    return Some(HarmonyStage::BeforeRecipient { pending: next });
-                }
-                next.push(b);
-                if let Some(kind) = self.recipient_kind(&next) {
-                    return Some(self.enter_recipient(kind));
-                }
-                if self.recipient_prefix(&next) {
-                    return Some(HarmonyStage::BeforeRecipient { pending: next });
-                }
-                None
-            }
-            HarmonyStage::Preamble { close_matched } => {
-                let matched = kmp_advance_byte(&self.framing.end_message, *close_matched, b);
-                if matched == self.framing.end_message.len() {
-                    Some(HarmonyStage::AfterTurnHeader {
-                        pending: Vec::new(),
-                    })
-                } else {
-                    Some(HarmonyStage::Preamble {
-                        close_matched: matched,
-                    })
-                }
-            }
-            HarmonyStage::AfterTurnHeader { pending } => {
-                let mut next = pending.clone();
-                if next.is_empty() && is_json_ws(b) {
-                    return Some(HarmonyStage::AfterTurnHeader { pending: next });
-                }
-                next.push(b);
-                if next == self.framing.turn_header {
-                    Some(HarmonyStage::BeforeRecipient {
-                        pending: Vec::new(),
-                    })
-                } else if self.framing.turn_header.starts_with(&next) {
-                    Some(HarmonyStage::AfterTurnHeader { pending: next })
-                } else {
-                    None
-                }
-            }
-            HarmonyStage::Json { engine } => {
-                let mut next = engine.clone();
-                if !next.step_one_byte(b) {
-                    return None;
-                }
-                if next.is_complete() {
-                    Some(HarmonyStage::AwaitEot)
-                } else {
-                    Some(HarmonyStage::Json { engine: next })
-                }
-            }
-            HarmonyStage::Atem(state) => {
-                let mut next = (**state).clone();
-                if !next.step_byte(b) {
-                    return None;
-                }
-                if matches!(next.stage, AtemStage::Complete) {
-                    Some(HarmonyStage::AwaitEot)
-                } else {
-                    Some(HarmonyStage::Atem(Box::new(next)))
-                }
-            }
+            HarmonyStage::BeforeRecipient { pending } => self.step_before_recipient(pending, b),
+            HarmonyStage::Preamble { close_matched } => Some(self.step_preamble(*close_matched, b)),
+            HarmonyStage::AfterTurnHeader { pending } => self.step_after_turn_header(pending, b),
+            HarmonyStage::Json { engine } => Self::step_json(engine, b),
+            HarmonyStage::Atem(state) => Self::step_atem(state, b),
             HarmonyStage::AwaitEot => is_json_ws(b).then_some(HarmonyStage::AwaitEot),
             HarmonyStage::Done => None,
         }
