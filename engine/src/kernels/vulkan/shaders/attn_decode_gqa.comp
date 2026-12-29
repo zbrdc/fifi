@@ -99,7 +99,7 @@ void main() {
         float score = s_red[0] * pc.scale;
         float m_new = max(m_val, score);
         float alpha = (l_val == 0.0 || m_val <= -3.402823466e+38) ? 0.0 : exp(m_val - m_new);
-        float beta = exp(score - m_new);
+        float beta = (score <= -3.402823466e+38) ? 0.0 : exp(score - m_new);
         m_val = m_new;
         l_val = l_val * alpha + beta;
 
