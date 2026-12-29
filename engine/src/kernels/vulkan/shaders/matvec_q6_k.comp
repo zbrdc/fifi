@@ -30,8 +30,13 @@ float rd_f16_even(uint byte_off) {
     return unpackHalf2x16((w_words[byte_off >> 2u] >> ((byte_off & 2u) * 8u)) & 0xffffu).x;
 }
 
-float rd_i8(uint byte_off) {
-    return float((int(rd_u8(byte_off)) << 24) >> 24);
+uint rd_u32_even(uint byte_off) {
+    uint w_idx = byte_off >> 2u;
+    uint w0 = w_words[w_idx];
+    if ((byte_off & 2u) == 0u) {
+        return w0;
+    }
+    return (w0 >> 16u) | (w_words[w_idx + 1u] << 16u);
 }
 
 float dot_q6_k_half_1(
@@ -55,11 +60,18 @@ float dot_q6_k_half_1(
     int q2 = int((ql1 & 0x0fu) | (((h >> 2u) & 3u) << 4u)) - 32;
     int q3 = int((ql0 >> 4u) | (((h >> 4u) & 3u) << 4u)) - 32;
     int q4 = int((ql1 >> 4u) | (((h >> 6u) & 3u) << 4u)) - 32;
+    uint sc_lo = rd_u32_even(sc_base);
+    uint sc_hi = rd_u32_even(sc_base + 4u);
+    int sh = int(is_idx << 3u);
+    float ds0 = d * float(bitfieldExtract(int(sc_lo), sh, 8));
+    float ds1 = d * float(bitfieldExtract(int(sc_lo), sh + 16, 8));
+    float ds2 = d * float(bitfieldExtract(int(sc_hi), sh, 8));
+    float ds3 = d * float(bitfieldExtract(int(sc_hi), sh + 16, 8));
     float s = 0.0;
-    s += (d * rd_i8(sc_base + is_idx) * float(q1)) * x0;
-    s += (d * rd_i8(sc_base + is_idx + 2u) * float(q2)) * x1;
-    s += (d * rd_i8(sc_base + is_idx + 4u) * float(q3)) * x2;
-    s += (d * rd_i8(sc_base + is_idx + 6u) * float(q4)) * x3;
+    s += (ds0 * float(q1)) * x0;
+    s += (ds1 * float(q2)) * x1;
+    s += (ds2 * float(q3)) * x2;
+    s += (ds3 * float(q4)) * x3;
     return s;
 }
 
@@ -84,11 +96,18 @@ vec4 dot_q6_k_half_4(
     int q2 = int((ql1 & 0x0fu) | (((h >> 2u) & 3u) << 4u)) - 32;
     int q3 = int((ql0 >> 4u) | (((h >> 4u) & 3u) << 4u)) - 32;
     int q4 = int((ql1 >> 4u) | (((h >> 6u) & 3u) << 4u)) - 32;
+    uint sc_lo = rd_u32_even(sc_base);
+    uint sc_hi = rd_u32_even(sc_base + 4u);
+    int sh = int(is_idx << 3u);
+    float ds0 = d * float(bitfieldExtract(int(sc_lo), sh, 8));
+    float ds1 = d * float(bitfieldExtract(int(sc_lo), sh + 16, 8));
+    float ds2 = d * float(bitfieldExtract(int(sc_hi), sh, 8));
+    float ds3 = d * float(bitfieldExtract(int(sc_hi), sh + 16, 8));
     vec4 s = vec4(0.0);
-    s += (d * rd_i8(sc_base + is_idx) * float(q1)) * xv0;
-    s += (d * rd_i8(sc_base + is_idx + 2u) * float(q2)) * xv1;
-    s += (d * rd_i8(sc_base + is_idx + 4u) * float(q3)) * xv2;
-    s += (d * rd_i8(sc_base + is_idx + 6u) * float(q4)) * xv3;
+    s += (ds0 * float(q1)) * xv0;
+    s += (ds1 * float(q2)) * xv1;
+    s += (ds2 * float(q3)) * xv2;
+    s += (ds3 * float(q4)) * xv3;
     return s;
 }
 

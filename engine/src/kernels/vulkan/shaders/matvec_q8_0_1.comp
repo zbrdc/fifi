@@ -1,0 +1,107 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Dedicated single-token GGUF Q8_0 matvec: y[0, col_off + row] = dot(W[row], x[0]).
+// Block layout: 34 bytes per 32 elements (+0..2 f16 d, +2..34 i8[32]).
+// 128 lanes (8/block, 16 blocks/step), 4 rows/WG, vec4 x loads, single-barrier subgroupAdd.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer XBuf { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint n_tokens;
+    uint ld_y;
+    uint col_off;
+} pc;
+
+shared vec4 s_sub[32];
+
+float rd_f16_even(uint byte_off) {
+    return unpackHalf2x16((w_words[byte_off >> 2u] >> ((byte_off & 2u) * 8u)) & 0xffffu).x;
+}
+
+uint rd_q4_even(uint q_addr) {
+    uint w_idx = q_addr >> 2u;
+    uint w0 = w_words[w_idx];
+    if ((q_addr & 2u) == 0u) {
+        return w0;
+    }
+    return (w0 >> 16u) | (w_words[w_idx + 1u] << 16u);
+}
+
+float dot_q8_0_row_1(uint base, uint lane, vec4 xv) {
+    float d = rd_f16_even(base);
+    uint q4 = rd_q4_even(base + 2u + (lane << 2u));
+    float s = 0.0;
+    s += float(bitfieldExtract(int(q4), 0, 8)) * xv.x;
+    s += float(bitfieldExtract(int(q4), 8, 8)) * xv.y;
+    s += float(bitfieldExtract(int(q4), 16, 8)) * xv.z;
+    s += float(bitfieldExtract(int(q4), 24, 8)) * xv.w;
+    return d * s;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * 4u;
+    if (row0 >= pc.rows) {
+        return;
+    }
+
+    uint r_cnt = min(4u, pc.rows - row0);
+    uint blocks_per_row = pc.cols >> 5u;
+    uint row_bytes = blocks_per_row * 34u;
+    uint row0_byte = row0 * row_bytes;
+    uint blk_slot = tid >> 3u;
+    uint lane = tid & 7u;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
+    for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 16u) {
+        uint blk = blk_base + blk_slot;
+        if (blk < blocks_per_row) {
+            vec4 xv = x4[(blk << 3u) + lane];
+            uint base0 = row0_byte + blk * 34u;
+            acc0 += dot_q8_0_row_1(base0, lane, xv);
+            if (r_cnt > 1u) {
+                acc1 += dot_q8_0_row_1(base0 + row_bytes, lane, xv);
+            }
+            if (r_cnt > 2u) {
+                acc2 += dot_q8_0_row_1(base0 + 2u * row_bytes, lane, xv);
+            }
+            if (r_cnt > 3u) {
+                acc3 += dot_q8_0_row_1(base0 + 3u * row_bytes, lane, xv);
+            }
+        }
+    }
+
+    vec4 sub = subgroupAdd(vec4(acc0, acc1, acc2, acc3));
+    if (subgroupElect()) {
+        s_sub[gl_SubgroupID] = sub;
+    }
+    barrier();
+    if (tid == 0u) {
+        vec4 sum = vec4(0.0);
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            sum += s_sub[i];
+        }
+        uint base_y = pc.col_off + row0;
+        y[base_y] = sum.x;
+        if (r_cnt > 1u) {
+            y[base_y + 1u] = sum.y;
+        }
+        if (r_cnt > 2u) {
+            y[base_y + 2u] = sum.z;
+        }
+        if (r_cnt > 3u) {
+            y[base_y + 3u] = sum.w;
+        }
+    }
+}

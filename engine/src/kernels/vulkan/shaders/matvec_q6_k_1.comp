@@ -1,0 +1,150 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Dedicated single-token GGUF Q6_K matvec: y[0, col_off + row] = dot(W[row], x[0]).
+// Block layout: 210 bytes per 256 elements (+0..128 ql, +128..192 qh, +192..208 sc, +208..210 d).
+// Matches engine/src/weights/gguf_dequant.rs q6_k().
+// 128 lanes (16/block, 8 blocks/step), 4 rows/WG, coalesced u32 reads, vec4 x, subgroupAdd.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer XBuf { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint n_tokens;
+    uint ld_y;
+    uint col_off;
+} pc;
+
+shared vec4 s_sub[32];
+
+float rd_f16_even(uint byte_off) {
+    return unpackHalf2x16((w_words[byte_off >> 2u] >> ((byte_off & 2u) * 8u)) & 0xffffu).x;
+}
+
+uint rd_u32_even(uint byte_off) {
+    uint w_idx = byte_off >> 2u;
+    uint w0 = w_words[w_idx];
+    if ((byte_off & 2u) == 0u) {
+        return w0;
+    }
+    return (w0 >> 16u) | (w_words[w_idx + 1u] << 16u);
+}
+
+float dot_q6_k_lane_1(
+    uint base,
+    uint half_idx,
+    uint l_base,
+    uint is_idx,
+    vec4 x0,
+    vec4 x1,
+    vec4 x2,
+    vec4 x3
+) {
+    float d = rd_f16_even(base + 208u);
+    uint ql_base = base + (half_idx << 6u);
+    uint qh_base = base + 128u + (half_idx << 5u);
+    uint sc_base = base + 192u + (half_idx << 3u);
+    uint ql0_w = rd_u32_even(ql_base + l_base);
+    uint ql1_w = rd_u32_even(ql_base + 32u + l_base);
+    uint qh_w = rd_u32_even(qh_base + l_base);
+    uint sc_lo = rd_u32_even(sc_base);
+    uint sc_hi = rd_u32_even(sc_base + 4u);
+    int sh = int(is_idx << 3u);
+    float ds0 = d * float(bitfieldExtract(int(sc_lo), sh, 8));
+    float ds1 = d * float(bitfieldExtract(int(sc_lo), sh + 16, 8));
+    float ds2 = d * float(bitfieldExtract(int(sc_hi), sh, 8));
+    float ds3 = d * float(bitfieldExtract(int(sc_hi), sh + 16, 8));
+    float s0 = 0.0;
+    float s1 = 0.0;
+    float s2 = 0.0;
+    float s3 = 0.0;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint bit = k * 8u;
+        uint ql0 = (ql0_w >> bit) & 0xffu;
+        uint ql1 = (ql1_w >> bit) & 0xffu;
+        uint h = (qh_w >> bit) & 0xffu;
+        int q1 = int((ql0 & 0x0fu) | ((h & 3u) << 4u)) - 32;
+        int q2 = int((ql1 & 0x0fu) | (((h >> 2u) & 3u) << 4u)) - 32;
+        int q3 = int((ql0 >> 4u) | (((h >> 4u) & 3u) << 4u)) - 32;
+        int q4 = int((ql1 >> 4u) | (((h >> 6u) & 3u) << 4u)) - 32;
+        s0 += float(q1) * x0[k];
+        s1 += float(q2) * x1[k];
+        s2 += float(q3) * x2[k];
+        s3 += float(q4) * x3[k];
+    }
+    return ds0 * s0 + ds1 * s1 + ds2 * s2 + ds3 * s3;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * 4u;
+    if (row0 >= pc.rows) {
+        return;
+    }
+
+    uint r_cnt = min(4u, pc.rows - row0);
+    uint blocks_per_row = pc.cols >> 8u;
+    uint row_bytes = blocks_per_row * 210u;
+    uint row0_byte = row0 * row_bytes;
+    uint blk_slot = tid >> 4u;
+    uint lane = tid & 15u;
+    uint half_idx = lane >> 3u;
+    uint l4 = lane & 7u;
+    uint l_base = l4 << 2u;
+    uint is_idx = l4 >> 2u;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
+    for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 8u) {
+        uint blk = blk_base + blk_slot;
+        if (blk < blocks_per_row) {
+            uint xh4 = (blk << 6u) + (half_idx << 5u) + l4;
+            vec4 x0 = x4[xh4];
+            vec4 x1 = x4[xh4 + 8u];
+            vec4 x2 = x4[xh4 + 16u];
+            vec4 x3 = x4[xh4 + 24u];
+            uint base0 = row0_byte + blk * 210u;
+            acc0 += dot_q6_k_lane_1(base0, half_idx, l_base, is_idx, x0, x1, x2, x3);
+            if (r_cnt > 1u) {
+                acc1 += dot_q6_k_lane_1(base0 + row_bytes, half_idx, l_base, is_idx, x0, x1, x2, x3);
+            }
+            if (r_cnt > 2u) {
+                acc2 += dot_q6_k_lane_1(base0 + 2u * row_bytes, half_idx, l_base, is_idx, x0, x1, x2, x3);
+            }
+            if (r_cnt > 3u) {
+                acc3 += dot_q6_k_lane_1(base0 + 3u * row_bytes, half_idx, l_base, is_idx, x0, x1, x2, x3);
+            }
+        }
+    }
+
+    vec4 sub = subgroupAdd(vec4(acc0, acc1, acc2, acc3));
+    if (subgroupElect()) {
+        s_sub[gl_SubgroupID] = sub;
+    }
+    barrier();
+    if (tid == 0u) {
+        vec4 sum = vec4(0.0);
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            sum += s_sub[i];
+        }
+        uint base_y = pc.col_off + row0;
+        y[base_y] = sum.x;
+        if (r_cnt > 1u) {
+            y[base_y + 1u] = sum.y;
+        }
+        if (r_cnt > 2u) {
+            y[base_y + 2u] = sum.z;
+        }
+        if (r_cnt > 3u) {
+            y[base_y + 3u] = sum.w;
+        }
+    }
+}

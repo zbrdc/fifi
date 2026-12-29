@@ -21,7 +21,7 @@ use crate::EngError;
 const OPERATION: &str = "vulkan context";
 
 /// The number of pipeline slots of a context. It equals the number of [`PipelineId`] values.
-const PIPELINE_SLOTS: usize = 9;
+const PIPELINE_SLOTS: usize = 12;
 const _: () = assert!(PipelineId::ALL.len() == PIPELINE_SLOTS);
 
 /// Builds the `Backend` failure of this module.
@@ -74,6 +74,8 @@ pub struct VulkanCapabilities {
     pub min_subgroup_size: u32,
     /// The largest subgroup size that the device supports.
     pub max_subgroup_size: u32,
+    /// Whether compute shaders support basic and arithmetic subgroup operations.
+    pub subgroup_arithmetic: bool,
     /// The largest number of memory allocations that the device supports at once.
     pub max_memory_allocation_count: u32,
     /// The queue family of the compute queue.
@@ -89,7 +91,7 @@ impl VulkanCapabilities {
             "{} type={:?} api={maj}.{min}.{patch} vendor=0x{:04x} device=0x{:04x} \
              device_local_bytes={} host_visible_bytes={} min_ssbo_align={} max_ssbo_range={} \
              max_shmem={} max_wg_inv={} max_wg_count=[{gx},{gy},{gz}] max_push={} \
-             subgroup={}/{}/{} max_allocs={} queue_family={}",
+             subgroup={}/{}/{} subgroup_arith={} max_allocs={} queue_family={}",
             self.device_name,
             self.device_type,
             self.vendor_id,
@@ -104,6 +106,7 @@ impl VulkanCapabilities {
             self.min_subgroup_size,
             self.subgroup_size,
             self.max_subgroup_size,
+            self.subgroup_arithmetic,
             self.max_memory_allocation_count,
             self.queue_family,
         )
@@ -611,6 +614,12 @@ fn read_capabilities(
     let device = properties.properties;
     let limits = &device.limits;
     let (device_local_heap_bytes, host_visible_heap_bytes) = heap_totals(memory_properties);
+    let subgroup_arithmetic = subgroup
+        .supported_stages
+        .contains(vk::ShaderStageFlags::COMPUTE)
+        && subgroup
+            .supported_operations
+            .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC);
     VulkanCapabilities {
         device_name: name,
         device_type: device.device_type,
@@ -632,6 +641,7 @@ fn read_capabilities(
         subgroup_size: subgroup.subgroup_size,
         min_subgroup_size: size_control.min_subgroup_size,
         max_subgroup_size: size_control.max_subgroup_size,
+        subgroup_arithmetic,
         max_memory_allocation_count: limits.max_memory_allocation_count,
         queue_family,
     }
@@ -730,6 +740,7 @@ mod tests {
             subgroup_size: 32,
             min_subgroup_size: 32,
             max_subgroup_size: 32,
+            subgroup_arithmetic: true,
             max_memory_allocation_count: 4294,
             queue_family: 2,
         };

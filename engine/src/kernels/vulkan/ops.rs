@@ -378,11 +378,21 @@ pub fn matvec_gguf(
         return Ok(());
     }
     let encoding = call.weight.encoding();
-    let pipeline = match encoding {
-        VulkanWeightEncoding::Q80 => PipelineId::MatvecQ8_0,
-        VulkanWeightEncoding::Q4K => PipelineId::MatvecQ4K,
-        VulkanWeightEncoding::Q6K => PipelineId::MatvecQ6K,
-        VulkanWeightEncoding::F32 => {
+    let caps = context.capabilities();
+    let min_sub = if caps.min_subgroup_size > 0 {
+        caps.min_subgroup_size
+    } else {
+        caps.subgroup_size
+    };
+    let use_decode_subgroup = call.n_tokens == 1 && caps.subgroup_arithmetic && min_sub >= 4;
+    let pipeline = match (encoding, use_decode_subgroup) {
+        (VulkanWeightEncoding::Q80, true) => PipelineId::MatvecQ8_0Decode,
+        (VulkanWeightEncoding::Q4K, true) => PipelineId::MatvecQ4KDecode,
+        (VulkanWeightEncoding::Q6K, true) => PipelineId::MatvecQ6KDecode,
+        (VulkanWeightEncoding::Q80, false) => PipelineId::MatvecQ8_0,
+        (VulkanWeightEncoding::Q4K, false) => PipelineId::MatvecQ4K,
+        (VulkanWeightEncoding::Q6K, false) => PipelineId::MatvecQ6K,
+        (VulkanWeightEncoding::F32, _) => {
             return Err(EngError::BadRequest(
                 "matvec_gguf handles quantized matrices; use dense_matvec_f32_on for F32"
                     .to_owned(),
@@ -405,6 +415,12 @@ pub fn matvec_gguf(
             call.w_range.offset()
         )));
     }
+    if !call.x.offset().is_multiple_of(16) {
+        return Err(EngError::BadRequest(format!(
+            "quantized matvec x offset {} is not 16-byte aligned",
+            call.x.offset()
+        )));
+    }
     let x_elems = call
         .n_tokens
         .checked_mul(cols)
@@ -422,7 +438,6 @@ pub fn matvec_gguf(
     let n_tokens_u32 = checked_u32(call.n_tokens, "matvec n_tokens")?;
     let ld_y_u32 = checked_u32(call.ld_y, "matvec ld_y")?;
     let col_off_u32 = checked_u32(call.col_off, "matvec col_off")?;
-    let caps = context.capabilities();
     let grid_x = rows_u32.div_ceil(MATVEC_ROW_TILE);
     let grid_y = n_tokens_u32.div_ceil(MATVEC_TOK_TILE);
     checked_grid_y(

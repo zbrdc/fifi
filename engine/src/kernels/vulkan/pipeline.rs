@@ -10,8 +10,8 @@ use ash::vk;
 use super::context::VulkanContext;
 use super::device::VulkanRange;
 use super::shader::{
-    ATTN_DECODE_GQA, ATTN_PREP_ROPE, DENSE_MATVEC_F32, MATVEC_Q4_K, MATVEC_Q6_K, MATVEC_Q8_0,
-    RMS_NORM_F32, ROW_ADD_F32, SWIGLU_F32, Shader,
+    ATTN_DECODE_GQA, ATTN_PREP_ROPE, DENSE_MATVEC_F32, MATVEC_Q4_K, MATVEC_Q4_K_1, MATVEC_Q6_K,
+    MATVEC_Q6_K_1, MATVEC_Q8_0, MATVEC_Q8_0_1, RMS_NORM_F32, ROW_ADD_F32, SWIGLU_F32, Shader,
 };
 use crate::EngError;
 
@@ -297,6 +297,12 @@ pub enum PipelineId {
     MatvecQ4K,
     /// GGUF `Q6_K` matrix-vector and multi-row product.
     MatvecQ6K,
+    /// GGUF `Q8_0` single-token decode matrix-vector product using subgroup reductions.
+    MatvecQ8_0Decode,
+    /// GGUF `Q4_K` single-token decode matrix-vector product using subgroup reductions.
+    MatvecQ4KDecode,
+    /// GGUF `Q6_K` single-token decode matrix-vector product using subgroup reductions.
+    MatvecQ6KDecode,
     /// Per-head Q/K RMSNorm, NeoX half-split RoPE, and packed fp16 KV write.
     AttnPrepRope,
     /// Causal GQA attention over packed fp16 KV cache.
@@ -305,7 +311,7 @@ pub enum PipelineId {
 
 impl PipelineId {
     /// Every pipeline of a context, in slot order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::RowAddF32,
         Self::DenseMatvecF32,
         Self::RmsNormF32,
@@ -313,6 +319,9 @@ impl PipelineId {
         Self::MatvecQ8_0,
         Self::MatvecQ4K,
         Self::MatvecQ6K,
+        Self::MatvecQ8_0Decode,
+        Self::MatvecQ4KDecode,
+        Self::MatvecQ6KDecode,
         Self::AttnPrepRope,
         Self::AttnDecodeGqa,
     ];
@@ -327,6 +336,9 @@ impl PipelineId {
             Self::MatvecQ8_0 => &MATVEC_Q8_0,
             Self::MatvecQ4K => &MATVEC_Q4_K,
             Self::MatvecQ6K => &MATVEC_Q6_K,
+            Self::MatvecQ8_0Decode => &MATVEC_Q8_0_1,
+            Self::MatvecQ4KDecode => &MATVEC_Q4_K_1,
+            Self::MatvecQ6KDecode => &MATVEC_Q6_K_1,
             Self::AttnPrepRope => &ATTN_PREP_ROPE,
             Self::AttnDecodeGqa => &ATTN_DECODE_GQA,
         }

@@ -1,0 +1,138 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Dedicated single-token GGUF Q4_K matvec: y[0, col_off + row] = dot(W[row], x[0]).
+// Block layout: 144 bytes (36 u32 words) per 256 elements.
+// Matches engine/src/weights/gguf_dequant.rs scale_min_k4 and uncontracted d*q - m order.
+// 128 lanes (32/block, 4 blocks/step), 4 rows/WG, vec4 x loads, single-barrier subgroupAdd.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer XBuf { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint n_tokens;
+    uint ld_y;
+    uint col_off;
+} pc;
+
+shared vec4 s_sub[32];
+
+uint reg_u8(uint w, uint idx) {
+    return (w >> (idx * 8u)) & 0xffu;
+}
+
+void scale_min_k4_reg(uint j, uint w0, uint w1, uint w2, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = reg_u8(w0, j) & 63u;
+        mn = reg_u8(w1, j) & 63u;
+    } else {
+        uint k = j - 4u;
+        uint q_hi = reg_u8(w2, k);
+        uint q_sc = reg_u8(w0, k);
+        uint q_mn = reg_u8(w1, k);
+        sc = (q_hi & 0x0fu) | ((q_sc >> 6u) << 4u);
+        mn = (q_hi >> 4u) | ((q_mn >> 6u) << 4u);
+    }
+}
+
+float dot_q4_k_row_1(uint base_word, uint lane, uint chunk, vec4 xlo, vec4 xhi) {
+    vec2 dd = unpackHalf2x16(w_words[base_word]);
+    uint sw0 = w_words[base_word + 1u];
+    uint sw1 = w_words[base_word + 2u];
+    uint sw2 = w_words[base_word + 3u];
+    uint sc1, m1, sc2, m2;
+    scale_min_k4_reg(2u * chunk, sw0, sw1, sw2, sc1, m1);
+    scale_min_k4_reg(2u * chunk + 1u, sw0, sw1, sw2, sc2, m2);
+    float d1 = dd.x * float(sc1);
+    float min1 = dd.y * float(m1);
+    float d2 = dd.x * float(sc2);
+    float min2 = dd.y * float(m2);
+    uint q4 = w_words[base_word + 4u + lane];
+    uint b0 = q4 & 0xffu;
+    uint b1 = (q4 >> 8u) & 0xffu;
+    uint b2 = (q4 >> 16u) & 0xffu;
+    uint b3 = (q4 >> 24u) & 0xffu;
+    float s = 0.0;
+    precise float p;
+    precise float w;
+    p = d1 * float(b0 & 0x0fu); w = p - min1; s += w * xlo.x;
+    p = d2 * float(b0 >> 4u);   w = p - min2; s += w * xhi.x;
+    p = d1 * float(b1 & 0x0fu); w = p - min1; s += w * xlo.y;
+    p = d2 * float(b1 >> 4u);   w = p - min2; s += w * xhi.y;
+    p = d1 * float(b2 & 0x0fu); w = p - min1; s += w * xlo.z;
+    p = d2 * float(b2 >> 4u);   w = p - min2; s += w * xhi.z;
+    p = d1 * float(b3 & 0x0fu); w = p - min1; s += w * xlo.w;
+    p = d2 * float(b3 >> 4u);   w = p - min2; s += w * xhi.w;
+    return s;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * 4u;
+    if (row0 >= pc.rows) {
+        return;
+    }
+
+    uint r_cnt = min(4u, pc.rows - row0);
+    uint blocks_per_row = pc.cols >> 8u;
+    uint row_words = blocks_per_row * 36u;
+    uint row0_word = row0 * row_words;
+    uint blk_slot = tid >> 5u;
+    uint lane = tid & 31u;
+    uint chunk = lane >> 3u;
+    uint word_in_chunk = lane & 7u;
+    uint x_lane_v4 = (chunk << 4u) + word_in_chunk;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
+    for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 4u) {
+        uint blk = blk_base + blk_slot;
+        if (blk < blocks_per_row) {
+            uint xb4 = (blk << 6u) + x_lane_v4;
+            vec4 xlo = x4[xb4];
+            vec4 xhi = x4[xb4 + 8u];
+            uint bw = row0_word + blk * 36u;
+            acc0 += dot_q4_k_row_1(bw, lane, chunk, xlo, xhi);
+            if (r_cnt > 1u) {
+                acc1 += dot_q4_k_row_1(bw + row_words, lane, chunk, xlo, xhi);
+            }
+            if (r_cnt > 2u) {
+                acc2 += dot_q4_k_row_1(bw + 2u * row_words, lane, chunk, xlo, xhi);
+            }
+            if (r_cnt > 3u) {
+                acc3 += dot_q4_k_row_1(bw + 3u * row_words, lane, chunk, xlo, xhi);
+            }
+        }
+    }
+
+    vec4 sub = subgroupAdd(vec4(acc0, acc1, acc2, acc3));
+    if (subgroupElect()) {
+        s_sub[gl_SubgroupID] = sub;
+    }
+    barrier();
+    if (tid == 0u) {
+        vec4 sum = vec4(0.0);
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            sum += s_sub[i];
+        }
+        uint base_y = pc.col_off + row0;
+        y[base_y] = sum.x;
+        if (r_cnt > 1u) {
+            y[base_y + 1u] = sum.y;
+        }
+        if (r_cnt > 2u) {
+            y[base_y + 2u] = sum.z;
+        }
+        if (r_cnt > 3u) {
+            y[base_y + 3u] = sum.w;
+        }
+    }
+}

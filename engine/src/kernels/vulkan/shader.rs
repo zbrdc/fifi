@@ -76,6 +76,30 @@ pub const MATVEC_Q6_K: Shader = Shader {
     workgroup_size: 64,
 };
 
+/// GGUF `Q8_0` single-token decode matrix-vector product using subgroup reductions.
+pub const MATVEC_Q8_0_1: Shader = Shader {
+    spirv: include_bytes!(concat!(env!("OUT_DIR"), "/vulkan-spirv/matvec_q8_0_1.spv")),
+    bindings: 3,
+    push_constant_bytes: 20,
+    workgroup_size: 128,
+};
+
+/// GGUF `Q4_K` single-token decode matrix-vector product using subgroup reductions.
+pub const MATVEC_Q4_K_1: Shader = Shader {
+    spirv: include_bytes!(concat!(env!("OUT_DIR"), "/vulkan-spirv/matvec_q4_k_1.spv")),
+    bindings: 3,
+    push_constant_bytes: 20,
+    workgroup_size: 128,
+};
+
+/// GGUF `Q6_K` single-token decode matrix-vector product using subgroup reductions.
+pub const MATVEC_Q6_K_1: Shader = Shader {
+    spirv: include_bytes!(concat!(env!("OUT_DIR"), "/vulkan-spirv/matvec_q6_k_1.spv")),
+    bindings: 3,
+    push_constant_bytes: 20,
+    workgroup_size: 128,
+};
+
 /// Per-head Q/K RMSNorm, NeoX half-split RoPE, and packed fp16 KV write.
 pub const ATTN_PREP_ROPE: Shader = Shader {
     spirv: include_bytes!(concat!(env!("OUT_DIR"), "/vulkan-spirv/attn_prep_rope.spv")),

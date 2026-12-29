@@ -9,7 +9,7 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer WeightBuf { uint w_words[]; };
-layout(std430, binding = 1) readonly buffer XBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer XBuf { vec4 x4[]; };
 layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
 
 layout(push_constant) uniform Push {
@@ -143,10 +143,11 @@ void main() {
     uint lane = tid & 31u;
     uint chunk = lane >> 3u;
     uint word_in_chunk = lane & 7u;
-    uint x_lane_off = (chunk << 6u) + (word_in_chunk << 2u);
+    uint x_lane_v4 = (chunk << 4u) + word_in_chunk;
+    uint cols_v4 = pc.cols >> 2u;
 
     if (t_cnt == 1u) {
-        uint x_row_off = tok0 * pc.cols;
+        uint x_row_v4 = tok0 * cols_v4;
         float acc0 = 0.0;
         float acc1 = 0.0;
         float acc2 = 0.0;
@@ -154,34 +155,28 @@ void main() {
         for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 2u) {
             uint blk = blk_base + blk_slot;
             if (blk < blocks_per_row) {
-                uint xb = x_row_off + (blk << 8u) + x_lane_off;
-                float x0 = x[xb];
-                float x1 = x[xb + 1u];
-                float x2 = x[xb + 2u];
-                float x3 = x[xb + 3u];
-                float x4 = x[xb + 32u];
-                float x5 = x[xb + 33u];
-                float x6 = x[xb + 34u];
-                float x7 = x[xb + 35u];
+                uint xb4 = x_row_v4 + (blk << 6u) + x_lane_v4;
+                vec4 xlo = x4[xb4];
+                vec4 xhi = x4[xb4 + 8u];
                 uint bw = row0_word + blk * 36u;
-                acc0 += dot_q4_k_row_1(bw, lane, chunk, x0, x1, x2, x3, x4, x5, x6, x7);
+                acc0 += dot_q4_k_row_1(bw, lane, chunk, xlo.x, xlo.y, xlo.z, xlo.w, xhi.x, xhi.y, xhi.z, xhi.w);
                 if (r_cnt > 1u) {
-                    acc1 += dot_q4_k_row_1(bw + row_words, lane, chunk, x0, x1, x2, x3, x4, x5, x6, x7);
+                    acc1 += dot_q4_k_row_1(bw + row_words, lane, chunk, xlo.x, xlo.y, xlo.z, xlo.w, xhi.x, xhi.y, xhi.z, xhi.w);
                 }
                 if (r_cnt > 2u) {
-                    acc2 += dot_q4_k_row_1(bw + 2u * row_words, lane, chunk, x0, x1, x2, x3, x4, x5, x6, x7);
+                    acc2 += dot_q4_k_row_1(bw + 2u * row_words, lane, chunk, xlo.x, xlo.y, xlo.z, xlo.w, xhi.x, xhi.y, xhi.z, xhi.w);
                 }
                 if (r_cnt > 3u) {
-                    acc3 += dot_q4_k_row_1(bw + 3u * row_words, lane, chunk, x0, x1, x2, x3, x4, x5, x6, x7);
+                    acc3 += dot_q4_k_row_1(bw + 3u * row_words, lane, chunk, xlo.x, xlo.y, xlo.z, xlo.w, xhi.x, xhi.y, xhi.z, xhi.w);
                 }
             }
         }
         s_acc[0][tid] = vec4(acc0, acc1, acc2, acc3);
     } else {
-        uint x_row0 = tok0 * pc.cols;
-        uint x_row1 = x_row0 + ((t_cnt > 1u) ? pc.cols : 0u);
-        uint x_row2 = x_row0 + ((t_cnt > 2u) ? (2u * pc.cols) : 0u);
-        uint x_row3 = x_row0 + ((t_cnt > 3u) ? (3u * pc.cols) : 0u);
+        uint x_row0 = tok0 * cols_v4;
+        uint x_row1 = x_row0 + ((t_cnt > 1u) ? cols_v4 : 0u);
+        uint x_row2 = x_row0 + ((t_cnt > 2u) ? (2u * cols_v4) : 0u);
+        uint x_row3 = x_row0 + ((t_cnt > 3u) ? (3u * cols_v4) : 0u);
         vec4 acc0 = vec4(0.0);
         vec4 acc1 = vec4(0.0);
         vec4 acc2 = vec4(0.0);
@@ -189,19 +184,23 @@ void main() {
         for (uint blk_base = 0u; blk_base < blocks_per_row; blk_base += 2u) {
             uint blk = blk_base + blk_slot;
             if (blk < blocks_per_row) {
-                uint boff = (blk << 8u) + x_lane_off;
-                uint xb0 = x_row0 + boff;
-                uint xb1 = x_row1 + boff;
-                uint xb2 = x_row2 + boff;
-                uint xb3 = x_row3 + boff;
-                vec4 xv0 = vec4(x[xb0], x[xb1], x[xb2], x[xb3]);
-                vec4 xv1 = vec4(x[xb0 + 1u], x[xb1 + 1u], x[xb2 + 1u], x[xb3 + 1u]);
-                vec4 xv2 = vec4(x[xb0 + 2u], x[xb1 + 2u], x[xb2 + 2u], x[xb3 + 2u]);
-                vec4 xv3 = vec4(x[xb0 + 3u], x[xb1 + 3u], x[xb2 + 3u], x[xb3 + 3u]);
-                vec4 xv4 = vec4(x[xb0 + 32u], x[xb1 + 32u], x[xb2 + 32u], x[xb3 + 32u]);
-                vec4 xv5 = vec4(x[xb0 + 33u], x[xb1 + 33u], x[xb2 + 33u], x[xb3 + 33u]);
-                vec4 xv6 = vec4(x[xb0 + 34u], x[xb1 + 34u], x[xb2 + 34u], x[xb3 + 34u]);
-                vec4 xv7 = vec4(x[xb0 + 35u], x[xb1 + 35u], x[xb2 + 35u], x[xb3 + 35u]);
+                uint boff4 = (blk << 6u) + x_lane_v4;
+                vec4 t0_lo = x4[x_row0 + boff4];
+                vec4 t0_hi = x4[x_row0 + boff4 + 8u];
+                vec4 t1_lo = x4[x_row1 + boff4];
+                vec4 t1_hi = x4[x_row1 + boff4 + 8u];
+                vec4 t2_lo = x4[x_row2 + boff4];
+                vec4 t2_hi = x4[x_row2 + boff4 + 8u];
+                vec4 t3_lo = x4[x_row3 + boff4];
+                vec4 t3_hi = x4[x_row3 + boff4 + 8u];
+                vec4 xv0 = vec4(t0_lo.x, t1_lo.x, t2_lo.x, t3_lo.x);
+                vec4 xv1 = vec4(t0_lo.y, t1_lo.y, t2_lo.y, t3_lo.y);
+                vec4 xv2 = vec4(t0_lo.z, t1_lo.z, t2_lo.z, t3_lo.z);
+                vec4 xv3 = vec4(t0_lo.w, t1_lo.w, t2_lo.w, t3_lo.w);
+                vec4 xv4 = vec4(t0_hi.x, t1_hi.x, t2_hi.x, t3_hi.x);
+                vec4 xv5 = vec4(t0_hi.y, t1_hi.y, t2_hi.y, t3_hi.y);
+                vec4 xv6 = vec4(t0_hi.z, t1_hi.z, t2_hi.z, t3_hi.z);
+                vec4 xv7 = vec4(t0_hi.w, t1_hi.w, t2_hi.w, t3_hi.w);
                 uint bw = row0_word + blk * 36u;
                 acc0 += dot_q4_k_row_4(bw, lane, chunk, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7);
                 if (r_cnt > 1u) {
