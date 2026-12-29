@@ -1129,7 +1129,6 @@ fn loop_step_qwen4_gated_sparse_ngram_matches_host_reference() {
     assert!(step.check_sessions().is_err());
     assert!(step.decode(&embeds[..WIDTH], 0).is_err());
     assert!(step.prefill(&embeds[..8 * WIDTH], 0).is_err());
-    assert!(step.reset_running().is_err());
     assert!(step.keep(0).is_err());
     assert!(step.enable_verify_spec(1).is_err());
     let dummy_kept = crate::family::session::Kept {
@@ -1183,6 +1182,23 @@ fn loop_step_qwen4_gated_sparse_ngram_matches_host_reference() {
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>(),
             "reset did not produce bit-identical logits at pos {pos}"
+        );
+    }
+
+    // 3b. reset_running zeros n-gram ring/history + GDN/QSA rings for bit-exact re-run.
+    step.reset_running().expect("reset_running");
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let row = &embeds[pos * WIDTH..(pos + 1) * WIDTH];
+        step.decode_with_ngram_token(row, pos, tok)
+            .expect("decode after reset_running");
+        let got = read_logits(&step);
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            seq_logits[pos]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "reset_running did not produce bit-identical logits at pos {pos}"
         );
     }
 

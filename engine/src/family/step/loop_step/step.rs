@@ -3281,7 +3281,6 @@ impl<'a> LoopStep<'a> {
     /// so the new sequence has the bits it has after [`Self::reset`], and a sequence that
     /// returns to a kept state finds its rows below that position.
     pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
-        self.reject_ngram("reset_running")?;
         self.reset_section_marks();
         self.finish_moe_evict_mailbox_if_armed()?;
         if self.derived.reset() {
@@ -3295,6 +3294,9 @@ impl<'a> LoopStep<'a> {
             cow.reset_in_place(&self.stream, pool.active_namespace())?;
         }
         keep::reset_running(&self.state, &self.stream)?;
+        if let Some(ng) = &self.ngram {
+            ng.reset(&self.stream)?;
+        }
         self.rows.core.cur.set(0);
         Ok(())
     }
