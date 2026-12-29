@@ -21,7 +21,7 @@ use crate::EngError;
 const OPERATION: &str = "vulkan context";
 
 /// The number of pipeline slots of a context. It equals the number of [`PipelineId`] values.
-const PIPELINE_SLOTS: usize = 17;
+const PIPELINE_SLOTS: usize = 20;
 const _: () = assert!(PipelineId::ALL.len() == PIPELINE_SLOTS);
 
 /// Builds the `Backend` failure of this module.

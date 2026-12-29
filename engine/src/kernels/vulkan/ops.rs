@@ -361,6 +361,7 @@ pub fn swiglu_f32(
 
 const MATVEC_ROW_TILE: u32 = 4;
 const MATVEC_TOK_TILE: u32 = 4;
+const MATVEC_MM_TOK_TILE: u32 = 16;
 
 /// Dispatches a quantized GGUF (`Q8_0`, `Q4_K`, `Q6_K`) matrix-vector or multi-row product into
 /// strided `y`.
@@ -381,12 +382,13 @@ pub fn matvec_gguf(
     }
     let encoding = call.weight.encoding();
     let caps = context.capabilities();
-    let use_decode_w32 = call.n_tokens == 1
-        && caps.subgroup_arithmetic
+    let has_w32 = caps.subgroup_arithmetic
         && (caps.subgroup_size_32_control
             || (caps.subgroup_size == 32
                 && caps.min_subgroup_size == 32
                 && caps.max_subgroup_size == 32));
+    let use_mm_w32 = call.n_tokens > 1 && has_w32;
+    let use_decode_w32 = call.n_tokens == 1 && has_w32;
     let min_sub = if caps.min_subgroup_size > 0 {
         caps.min_subgroup_size
     } else {
@@ -394,17 +396,20 @@ pub fn matvec_gguf(
     };
     let use_decode_subgroup =
         !use_decode_w32 && call.n_tokens == 1 && caps.subgroup_arithmetic && min_sub >= 4;
-    let pipeline = match (encoding, use_decode_w32, use_decode_subgroup) {
-        (VulkanWeightEncoding::Q80, true, _) => PipelineId::MatvecQ8_0Wave32,
-        (VulkanWeightEncoding::Q4K, true, _) => PipelineId::MatvecQ4KWave32,
-        (VulkanWeightEncoding::Q6K, true, _) => PipelineId::MatvecQ6KWave32,
-        (VulkanWeightEncoding::Q80, false, true) => PipelineId::MatvecQ8_0Decode,
-        (VulkanWeightEncoding::Q4K, false, true) => PipelineId::MatvecQ4KDecode,
-        (VulkanWeightEncoding::Q6K, false, true) => PipelineId::MatvecQ6KDecode,
-        (VulkanWeightEncoding::Q80, false, false) => PipelineId::MatvecQ8_0,
-        (VulkanWeightEncoding::Q4K, false, false) => PipelineId::MatvecQ4K,
-        (VulkanWeightEncoding::Q6K, false, false) => PipelineId::MatvecQ6K,
-        (VulkanWeightEncoding::F32, _, _) => {
+    let pipeline = match (encoding, use_mm_w32, use_decode_w32, use_decode_subgroup) {
+        (VulkanWeightEncoding::Q80, true, _, _) => PipelineId::MatvecQ8_0MmWave32,
+        (VulkanWeightEncoding::Q4K, true, _, _) => PipelineId::MatvecQ4KMmWave32,
+        (VulkanWeightEncoding::Q6K, true, _, _) => PipelineId::MatvecQ6KMmWave32,
+        (VulkanWeightEncoding::Q80, false, true, _) => PipelineId::MatvecQ8_0Wave32,
+        (VulkanWeightEncoding::Q4K, false, true, _) => PipelineId::MatvecQ4KWave32,
+        (VulkanWeightEncoding::Q6K, false, true, _) => PipelineId::MatvecQ6KWave32,
+        (VulkanWeightEncoding::Q80, false, false, true) => PipelineId::MatvecQ8_0Decode,
+        (VulkanWeightEncoding::Q4K, false, false, true) => PipelineId::MatvecQ4KDecode,
+        (VulkanWeightEncoding::Q6K, false, false, true) => PipelineId::MatvecQ6KDecode,
+        (VulkanWeightEncoding::Q80, false, false, false) => PipelineId::MatvecQ8_0,
+        (VulkanWeightEncoding::Q4K, false, false, false) => PipelineId::MatvecQ4K,
+        (VulkanWeightEncoding::Q6K, false, false, false) => PipelineId::MatvecQ6K,
+        (VulkanWeightEncoding::F32, _, _, _) => {
             return Err(EngError::BadRequest(
                 "matvec_gguf handles quantized matrices; use dense_matvec_f32_on for F32"
                     .to_owned(),
@@ -451,7 +456,12 @@ pub fn matvec_gguf(
     let ld_y_u32 = checked_u32(call.ld_y, "matvec ld_y")?;
     let col_off_u32 = checked_u32(call.col_off, "matvec col_off")?;
     let grid_x = rows_u32.div_ceil(MATVEC_ROW_TILE);
-    let grid_y = n_tokens_u32.div_ceil(MATVEC_TOK_TILE);
+    let tok_tile = if use_mm_w32 {
+        MATVEC_MM_TOK_TILE
+    } else {
+        MATVEC_TOK_TILE
+    };
+    let grid_y = n_tokens_u32.div_ceil(tok_tile);
     checked_grid_y(
         grid_x,
         caps.max_compute_workgroup_count[0],

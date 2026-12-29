@@ -1,0 +1,203 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Zero-barrier Wave32 multi-token GGUF Q4_K GEMM: 1 subgroup/row, 4 rows x 16 tokens per WG.
+// Block layout: 144 bytes (36 u32 words) per 256 elements.
+// Matches engine/src/weights/gguf_dequant.rs scale_min_k4 and uncontracted d*q - m order.
+// Dequantizes weights once per block and reuses across 16 tokens (0B shmem, 0 barriers).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer XBuf { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint n_tokens;
+    uint ld_y;
+    uint col_off;
+} pc;
+
+uint reg_u8(uint w, uint idx) {
+    return (w >> (idx * 8u)) & 0xffu;
+}
+
+void scale_min_k4_reg(uint j, uint w0, uint w1, uint w2, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = reg_u8(w0, j) & 63u;
+        mn = reg_u8(w1, j) & 63u;
+    } else {
+        uint k = j - 4u;
+        uint q_hi = reg_u8(w2, k);
+        uint q_sc = reg_u8(w0, k);
+        uint q_mn = reg_u8(w1, k);
+        sc = (q_hi & 0x0fu) | ((q_sc >> 6u) << 4u);
+        mn = (q_hi >> 4u) | ((q_mn >> 6u) << 4u);
+    }
+}
+
+vec4 unpack_q4_lo(uint q4, float d1, float min1) {
+    precise float p0 = d1 * float(q4 & 0x0fu);
+    precise float p1 = d1 * float((q4 >> 8u) & 0x0fu);
+    precise float p2 = d1 * float((q4 >> 16u) & 0x0fu);
+    precise float p3 = d1 * float((q4 >> 24u) & 0x0fu);
+    precise float w0 = p0 - min1;
+    precise float w1 = p1 - min1;
+    precise float w2 = p2 - min1;
+    precise float w3 = p3 - min1;
+    return vec4(w0, w1, w2, w3);
+}
+
+vec4 unpack_q4_hi(uint q4, float d2, float min2) {
+    precise float p0 = d2 * float((q4 >> 4u) & 0x0fu);
+    precise float p1 = d2 * float((q4 >> 12u) & 0x0fu);
+    precise float p2 = d2 * float((q4 >> 20u) & 0x0fu);
+    precise float p3 = d2 * float((q4 >> 28u) & 0x0fu);
+    precise float w0 = p0 - min2;
+    precise float w1 = p1 - min2;
+    precise float w2 = p2 - min2;
+    precise float w3 = p3 - min2;
+    return vec4(w0, w1, w2, w3);
+}
+
+vec4 dot_group4(
+    uint r0,
+    uint r1,
+    uint r2,
+    uint r3,
+    uint xb4,
+    vec4 wlo0,
+    vec4 whi0,
+    vec4 wlo1,
+    vec4 whi1
+) {
+    float a0 = dot(wlo0, x4[r0 + xb4]) + dot(whi0, x4[r0 + xb4 + 8u])
+        + dot(wlo1, x4[r0 + xb4 + 1u]) + dot(whi1, x4[r0 + xb4 + 9u]);
+    float a1 = dot(wlo0, x4[r1 + xb4]) + dot(whi0, x4[r1 + xb4 + 8u])
+        + dot(wlo1, x4[r1 + xb4 + 1u]) + dot(whi1, x4[r1 + xb4 + 9u]);
+    float a2 = dot(wlo0, x4[r2 + xb4]) + dot(whi0, x4[r2 + xb4 + 8u])
+        + dot(wlo1, x4[r2 + xb4 + 1u]) + dot(whi1, x4[r2 + xb4 + 9u]);
+    float a3 = dot(wlo0, x4[r3 + xb4]) + dot(whi0, x4[r3 + xb4 + 8u])
+        + dot(wlo1, x4[r3 + xb4 + 1u]) + dot(whi1, x4[r3 + xb4 + 9u]);
+    return vec4(a0, a1, a2, a3);
+}
+
+void store_group4(uint tok_base, uint t_cnt, uint yc, vec4 sum) {
+    y[tok_base * pc.ld_y + yc] = sum.x;
+    if (tok_base + 1u < pc.n_tokens && t_cnt > 1u) {
+        y[(tok_base + 1u) * pc.ld_y + yc] = sum.y;
+    }
+    if (tok_base + 2u < pc.n_tokens && t_cnt > 2u) {
+        y[(tok_base + 2u) * pc.ld_y + yc] = sum.z;
+    }
+    if (tok_base + 3u < pc.n_tokens && t_cnt > 3u) {
+        y[(tok_base + 3u) * pc.ld_y + yc] = sum.w;
+    }
+}
+
+void main() {
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row = gl_WorkGroupID.x * 4u + warp;
+    uint tok0 = gl_WorkGroupID.y * 16u;
+    if (row >= pc.rows || tok0 >= pc.n_tokens) {
+        return;
+    }
+
+    uint t_cnt = min(16u, pc.n_tokens - tok0);
+    uint last_t = t_cnt - 1u;
+    uint cols_v4 = pc.cols >> 2u;
+    uint x_base = tok0 * cols_v4;
+
+    uint g0_r0 = x_base;
+    uint g0_r1 = x_base + min(1u, last_t) * cols_v4;
+    uint g0_r2 = x_base + min(2u, last_t) * cols_v4;
+    uint g0_r3 = x_base + min(3u, last_t) * cols_v4;
+
+    uint g1_r0 = x_base + min(4u, last_t) * cols_v4;
+    uint g1_r1 = x_base + min(5u, last_t) * cols_v4;
+    uint g1_r2 = x_base + min(6u, last_t) * cols_v4;
+    uint g1_r3 = x_base + min(7u, last_t) * cols_v4;
+
+    uint g2_r0 = x_base + min(8u, last_t) * cols_v4;
+    uint g2_r1 = x_base + min(9u, last_t) * cols_v4;
+    uint g2_r2 = x_base + min(10u, last_t) * cols_v4;
+    uint g2_r3 = x_base + min(11u, last_t) * cols_v4;
+
+    uint g3_r0 = x_base + min(12u, last_t) * cols_v4;
+    uint g3_r1 = x_base + min(13u, last_t) * cols_v4;
+    uint g3_r2 = x_base + min(14u, last_t) * cols_v4;
+    uint g3_r3 = x_base + min(15u, last_t) * cols_v4;
+
+    uint blocks_per_row = pc.cols >> 8u;
+    uint row_word = row * blocks_per_row * 36u;
+    uint blk_slot = lane >> 4u;
+    uint tid16 = lane & 15u;
+    uint chunk = tid16 >> 2u;
+    uint pair = tid16 & 3u;
+    uint qw_off = 4u + (chunk << 3u) + (pair << 1u);
+    uint x_lane_v4 = (chunk << 4u) + (pair << 1u);
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+    for (uint blk = blk_slot; blk < blocks_per_row; blk += 2u) {
+        uint bw = row_word + blk * 36u;
+        vec2 dd = unpackHalf2x16(w_words[bw]);
+        uint sw0 = w_words[bw + 1u];
+        uint sw1 = w_words[bw + 2u];
+        uint sw2 = w_words[bw + 3u];
+        uint sc1, m1, sc2, m2;
+        scale_min_k4_reg(2u * chunk, sw0, sw1, sw2, sc1, m1);
+        scale_min_k4_reg(2u * chunk + 1u, sw0, sw1, sw2, sc2, m2);
+        precise float d1 = dd.x * float(sc1);
+        precise float min1 = dd.y * float(m1);
+        precise float d2 = dd.x * float(sc2);
+        precise float min2 = dd.y * float(m2);
+        uint q0 = w_words[bw + qw_off];
+        uint q1 = w_words[bw + qw_off + 1u];
+        vec4 wlo0 = unpack_q4_lo(q0, d1, min1);
+        vec4 whi0 = unpack_q4_hi(q0, d2, min2);
+        vec4 wlo1 = unpack_q4_lo(q1, d1, min1);
+        vec4 whi1 = unpack_q4_hi(q1, d2, min2);
+        uint xb4 = (blk << 6u) + x_lane_v4;
+        acc0 += dot_group4(g0_r0, g0_r1, g0_r2, g0_r3, xb4, wlo0, whi0, wlo1, whi1);
+        if (t_cnt > 4u) {
+            acc1 += dot_group4(g1_r0, g1_r1, g1_r2, g1_r3, xb4, wlo0, whi0, wlo1, whi1);
+        }
+        if (t_cnt > 8u) {
+            acc2 += dot_group4(g2_r0, g2_r1, g2_r2, g2_r3, xb4, wlo0, whi0, wlo1, whi1);
+        }
+        if (t_cnt > 12u) {
+            acc3 += dot_group4(g3_r0, g3_r1, g3_r2, g3_r3, xb4, wlo0, whi0, wlo1, whi1);
+        }
+    }
+
+    uint yc = pc.col_off + row;
+    vec4 s0 = subgroupAdd(acc0);
+    if (lane == 0u) {
+        store_group4(tok0, t_cnt, yc, s0);
+    }
+    if (t_cnt > 4u) {
+        vec4 s1 = subgroupAdd(acc1);
+        if (lane == 0u) {
+            store_group4(tok0 + 4u, t_cnt - 4u, yc, s1);
+        }
+    }
+    if (t_cnt > 8u) {
+        vec4 s2 = subgroupAdd(acc2);
+        if (lane == 0u) {
+            store_group4(tok0 + 8u, t_cnt - 8u, yc, s2);
+        }
+    }
+    if (t_cnt > 12u) {
+        vec4 s3 = subgroupAdd(acc3);
+        if (lane == 0u) {
+            store_group4(tok0 + 12u, t_cnt - 12u, yc, s3);
+        }
+    }
+}

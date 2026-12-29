@@ -1,0 +1,147 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Zero-barrier Wave32 multi-token GGUF Q8_0 GEMM: 1 subgroup/row, 4 rows x 16 tokens per WG.
+// Block layout: 34 bytes per 32 elements (+0..2 f16 d, +2..34 i8[32]).
+// Dequantizes weights once per block and reuses across 16 tokens (0B shmem, 0 barriers).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WeightBuf { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer XBuf { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint n_tokens;
+    uint ld_y;
+    uint col_off;
+} pc;
+
+float rd_f16_even(uint byte_off) {
+    return unpackHalf2x16((w_words[byte_off >> 2u] >> ((byte_off & 2u) * 8u)) & 0xffffu).x;
+}
+
+uint rd_q4_even(uint q_addr) {
+    uint w_idx = q_addr >> 2u;
+    uint w0 = w_words[w_idx];
+    if ((q_addr & 2u) == 0u) {
+        return w0;
+    }
+    return (w0 >> 16u) | (w_words[w_idx + 1u] << 16u);
+}
+
+vec4 dot_group4(uint r0, uint r1, uint r2, uint r3, uint xb4, vec4 w) {
+    return vec4(
+        dot(w, x4[r0 + xb4]),
+        dot(w, x4[r1 + xb4]),
+        dot(w, x4[r2 + xb4]),
+        dot(w, x4[r3 + xb4])
+    );
+}
+
+void store_group4(uint tok_base, uint t_cnt, uint yc, vec4 sum) {
+    y[tok_base * pc.ld_y + yc] = sum.x;
+    if (tok_base + 1u < pc.n_tokens && t_cnt > 1u) {
+        y[(tok_base + 1u) * pc.ld_y + yc] = sum.y;
+    }
+    if (tok_base + 2u < pc.n_tokens && t_cnt > 2u) {
+        y[(tok_base + 2u) * pc.ld_y + yc] = sum.z;
+    }
+    if (tok_base + 3u < pc.n_tokens && t_cnt > 3u) {
+        y[(tok_base + 3u) * pc.ld_y + yc] = sum.w;
+    }
+}
+
+void main() {
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row = gl_WorkGroupID.x * 4u + warp;
+    uint tok0 = gl_WorkGroupID.y * 16u;
+    if (row >= pc.rows || tok0 >= pc.n_tokens) {
+        return;
+    }
+
+    uint t_cnt = min(16u, pc.n_tokens - tok0);
+    uint last_t = t_cnt - 1u;
+    uint cols_v4 = pc.cols >> 2u;
+    uint x_base = tok0 * cols_v4;
+
+    uint g0_r0 = x_base;
+    uint g0_r1 = x_base + min(1u, last_t) * cols_v4;
+    uint g0_r2 = x_base + min(2u, last_t) * cols_v4;
+    uint g0_r3 = x_base + min(3u, last_t) * cols_v4;
+
+    uint g1_r0 = x_base + min(4u, last_t) * cols_v4;
+    uint g1_r1 = x_base + min(5u, last_t) * cols_v4;
+    uint g1_r2 = x_base + min(6u, last_t) * cols_v4;
+    uint g1_r3 = x_base + min(7u, last_t) * cols_v4;
+
+    uint g2_r0 = x_base + min(8u, last_t) * cols_v4;
+    uint g2_r1 = x_base + min(9u, last_t) * cols_v4;
+    uint g2_r2 = x_base + min(10u, last_t) * cols_v4;
+    uint g2_r3 = x_base + min(11u, last_t) * cols_v4;
+
+    uint g3_r0 = x_base + min(12u, last_t) * cols_v4;
+    uint g3_r1 = x_base + min(13u, last_t) * cols_v4;
+    uint g3_r2 = x_base + min(14u, last_t) * cols_v4;
+    uint g3_r3 = x_base + min(15u, last_t) * cols_v4;
+
+    uint blocks_per_row = pc.cols >> 5u;
+    uint row_byte = row * blocks_per_row * 34u;
+    uint blk_slot = lane >> 3u;
+    uint l = lane & 7u;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+    for (uint blk = blk_slot; blk < blocks_per_row; blk += 4u) {
+        uint base = row_byte + blk * 34u;
+        float d = rd_f16_even(base);
+        uint q4 = rd_q4_even(base + 2u + (l << 2u));
+        vec4 w = d * vec4(
+            float(bitfieldExtract(int(q4), 0, 8)),
+            float(bitfieldExtract(int(q4), 8, 8)),
+            float(bitfieldExtract(int(q4), 16, 8)),
+            float(bitfieldExtract(int(q4), 24, 8))
+        );
+        uint xb4 = (blk << 3u) + l;
+        acc0 += dot_group4(g0_r0, g0_r1, g0_r2, g0_r3, xb4, w);
+        if (t_cnt > 4u) {
+            acc1 += dot_group4(g1_r0, g1_r1, g1_r2, g1_r3, xb4, w);
+        }
+        if (t_cnt > 8u) {
+            acc2 += dot_group4(g2_r0, g2_r1, g2_r2, g2_r3, xb4, w);
+        }
+        if (t_cnt > 12u) {
+            acc3 += dot_group4(g3_r0, g3_r1, g3_r2, g3_r3, xb4, w);
+        }
+    }
+
+    uint yc = pc.col_off + row;
+    vec4 s0 = subgroupAdd(acc0);
+    if (lane == 0u) {
+        store_group4(tok0, t_cnt, yc, s0);
+    }
+    if (t_cnt > 4u) {
+        vec4 s1 = subgroupAdd(acc1);
+        if (lane == 0u) {
+            store_group4(tok0 + 4u, t_cnt - 4u, yc, s1);
+        }
+    }
+    if (t_cnt > 8u) {
+        vec4 s2 = subgroupAdd(acc2);
+        if (lane == 0u) {
+            store_group4(tok0 + 8u, t_cnt - 8u, yc, s2);
+        }
+    }
+    if (t_cnt > 12u) {
+        vec4 s3 = subgroupAdd(acc3);
+        if (lane == 0u) {
+            store_group4(tok0 + 12u, t_cnt - 12u, yc, s3);
+        }
+    }
+}

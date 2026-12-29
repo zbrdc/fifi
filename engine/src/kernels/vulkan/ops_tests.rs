@@ -367,6 +367,8 @@ fn assert_quant_matvec_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
     assert_quant_matvec_shape(ctx, frame, 6, 768, 3, 10, 2, true);
     assert_quant_matvec_shape(ctx, frame, 6, 512, 1, 10, 2, true);
     assert_quant_matvec_shape(ctx, frame, 5, 256, 1, 8, 1, true);
+    assert_quant_matvec_shape(ctx, frame, 13, 256, 16, 24, 3, true);
+    assert_quant_matvec_shape(ctx, frame, 11, 256, 19, 24, 4, true);
     let q8_bytes = encode_q8_0(1, 32, 32);
     let weights = VulkanWeights::from_host_tensors(
         ctx,

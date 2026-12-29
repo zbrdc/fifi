@@ -11,8 +11,9 @@ use super::context::VulkanContext;
 use super::device::VulkanRange;
 use super::shader::{
     ATTN_DECODE_GQA, ATTN_DECODE_GQA_W32, ATTN_PREFILL_GQA_W32, ATTN_PREP_ROPE, DENSE_MATVEC_F32,
-    MATVEC_Q4_K, MATVEC_Q4_K_1, MATVEC_Q4_K_W32, MATVEC_Q6_K, MATVEC_Q6_K_1, MATVEC_Q6_K_W32,
-    MATVEC_Q8_0, MATVEC_Q8_0_1, MATVEC_Q8_0_W32, RMS_NORM_F32, ROW_ADD_F32, SWIGLU_F32, Shader,
+    MATVEC_Q4_K, MATVEC_Q4_K_1, MATVEC_Q4_K_MM_W32, MATVEC_Q4_K_W32, MATVEC_Q6_K, MATVEC_Q6_K_1,
+    MATVEC_Q6_K_MM_W32, MATVEC_Q6_K_W32, MATVEC_Q8_0, MATVEC_Q8_0_1, MATVEC_Q8_0_MM_W32,
+    MATVEC_Q8_0_W32, RMS_NORM_F32, ROW_ADD_F32, SWIGLU_F32, Shader,
 };
 use crate::EngError;
 
@@ -322,6 +323,12 @@ pub enum PipelineId {
     MatvecQ4KWave32,
     /// GGUF `Q6_K` single-token decode matrix-vector product using Wave32 subgroups.
     MatvecQ6KWave32,
+    /// GGUF `Q8_0` 16-token matrix product using Wave32 subgroups.
+    MatvecQ8_0MmWave32,
+    /// GGUF `Q4_K` 16-token matrix product using Wave32 subgroups.
+    MatvecQ4KMmWave32,
+    /// GGUF `Q6_K` 16-token matrix product using Wave32 subgroups.
+    MatvecQ6KMmWave32,
     /// Per-head Q/K RMSNorm, NeoX half-split RoPE, and packed fp16 KV write.
     AttnPrepRope,
     /// Causal GQA attention over packed fp16 KV cache.
@@ -334,7 +341,7 @@ pub enum PipelineId {
 
 impl PipelineId {
     /// Every pipeline of a context, in slot order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 20] = [
         Self::RowAddF32,
         Self::DenseMatvecF32,
         Self::RmsNormF32,
@@ -348,6 +355,9 @@ impl PipelineId {
         Self::MatvecQ8_0Wave32,
         Self::MatvecQ4KWave32,
         Self::MatvecQ6KWave32,
+        Self::MatvecQ8_0MmWave32,
+        Self::MatvecQ4KMmWave32,
+        Self::MatvecQ6KMmWave32,
         Self::AttnPrepRope,
         Self::AttnDecodeGqa,
         Self::AttnDecodeGqaWave32,
@@ -370,6 +380,9 @@ impl PipelineId {
             Self::MatvecQ8_0Wave32 => &MATVEC_Q8_0_W32,
             Self::MatvecQ4KWave32 => &MATVEC_Q4_K_W32,
             Self::MatvecQ6KWave32 => &MATVEC_Q6_K_W32,
+            Self::MatvecQ8_0MmWave32 => &MATVEC_Q8_0_MM_W32,
+            Self::MatvecQ4KMmWave32 => &MATVEC_Q4_K_MM_W32,
+            Self::MatvecQ6KMmWave32 => &MATVEC_Q6_K_MM_W32,
             Self::AttnPrepRope => &ATTN_PREP_ROPE,
             Self::AttnDecodeGqa => &ATTN_DECODE_GQA,
             Self::AttnDecodeGqaWave32 => &ATTN_DECODE_GQA_W32,
