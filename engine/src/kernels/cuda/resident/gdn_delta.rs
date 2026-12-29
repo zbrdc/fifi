@@ -115,10 +115,7 @@ fn rule(tag: &str, detail: &str) -> EngError {
 }
 
 fn product(factors: &[usize]) -> Result<usize, EngError> {
-    factors
-        .iter()
-        .try_fold(1usize, |acc, &factor| acc.checked_mul(factor))
-        .ok_or_else(|| rule("size overflow", "a range size overflows"))
+    super::super::checked_product(factors, || rule("size overflow", "a range size overflows"))
 }
 
 fn sum(a: usize, b: usize) -> Result<usize, EngError> {

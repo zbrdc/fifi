@@ -593,6 +593,17 @@ fn is_capture_status(status: c_int) -> bool {
     CAPTURE_STATUSES.contains(&status) || status == CUDA_ERROR_MEMORY_ALLOCATION
 }
 
+/// Multiplies `factors` with overflow checking and returns `err()` on overflow.
+pub(in crate::kernels::cuda) fn checked_product(
+    factors: &[usize],
+    err: impl FnOnce() -> EngError,
+) -> Result<usize, EngError> {
+    factors
+        .iter()
+        .try_fold(1usize, |acc, &f| acc.checked_mul(f))
+        .ok_or_else(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

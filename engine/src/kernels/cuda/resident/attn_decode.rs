@@ -264,10 +264,7 @@ struct Needs {
 }
 
 fn product(factors: &[usize]) -> Result<usize, EngError> {
-    factors
-        .iter()
-        .try_fold(1usize, |acc, &factor| acc.checked_mul(factor))
-        .ok_or_else(|| rule("size overflow", "a range size overflows"))
+    super::super::checked_product(factors, || rule("size overflow", "a range size overflows"))
 }
 
 /// Rules (4) and (5), the sizes.

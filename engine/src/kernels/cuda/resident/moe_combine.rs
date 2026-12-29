@@ -98,10 +98,7 @@ fn overflow() -> EngError {
 }
 
 fn product(factors: &[usize]) -> Result<usize, EngError> {
-    factors
-        .iter()
-        .try_fold(1usize, |acc, factor| acc.checked_mul(*factor))
-        .ok_or_else(overflow)
+    super::super::checked_product(factors, overflow)
 }
 
 /// The bytes of `res`, of `out` and of the shared row: `4 * m * n`. Returns `BadRequest` when the

@@ -61,10 +61,7 @@ fn bad(what: &str) -> EngError {
 }
 
 fn product(factors: &[usize]) -> Result<usize, EngError> {
-    factors
-        .iter()
-        .try_fold(1usize, |acc, &f| acc.checked_mul(f))
-        .ok_or_else(|| bad("a size overflows"))
+    super::super::checked_product(factors, || bad("a size overflows"))
 }
 
 /// Every pair of the named claims must share no byte.
