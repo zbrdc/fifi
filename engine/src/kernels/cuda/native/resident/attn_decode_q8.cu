@@ -2332,8 +2332,14 @@ template <int D, bool kMany = false, int G = kGroup>
 Failure enqueue(const Args &a, cudaStream_t s) {
     Failure failure;
     if constexpr (!kMany && (G == 8 || G == 16)) {
-        if (a.m >= 2 && q8_mma_enabled() && fifi_attn_mma::device_supports_mma_sm80() &&
-            aligned_to(a.k_codes, 8) && aligned_to(a.v_codes, 8)) {
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+        const bool arm_allows_mma = t_force_prefetch < 0;
+#else
+        const bool arm_allows_mma = true;
+#endif
+        if (arm_allows_mma && a.m >= 2 && q8_mma_enabled() &&
+            fifi_attn_mma::device_supports_mma_sm80() && aligned_to(a.k_codes, 8) &&
+            aligned_to(a.v_codes, 8)) {
             if constexpr (D == 256) {
                 fifi_attn_mma::ensure_mma_max_shared_carveout<AttnQ8MmaCarveTag<D, G>>(
                     reinterpret_cast<const void *>(attn_q8_part_mma_k<D, G>), s);
