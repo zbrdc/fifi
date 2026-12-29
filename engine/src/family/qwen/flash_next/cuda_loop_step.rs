@@ -143,12 +143,16 @@ mod launch {
         Ok(plan.layers)
     }
 
+    struct HyperSpec<'a> {
+        head_names: &'a [String; 3],
+        head_dtype: crate::family::step::rows::HyperDtype,
+        layer_dtypes: &'a [[crate::family::step::rows::HyperDtype; 2]],
+    }
+
     fn build_step_spec(
         model: &GgufModel,
         layers: Vec<Layer>,
-        head_names: &[String; 3],
-        head_dtype: crate::family::step::rows::HyperDtype,
-        layer_dtypes: &[[crate::family::step::rows::HyperDtype; 2]],
+        hyper: HyperSpec<'_>,
         ngram: Option<LoopStepNgramSpec>,
         cache_rows: usize,
         q8_kv: bool,
@@ -227,10 +231,11 @@ mod launch {
         let inv_freq: Vec<f32> = (0..(rot_dims / 2))
             .map(|i| f64::from(d.theta).powf(-(2.0 * i as f64) / d.rotary_dim as f64) as f32)
             .collect();
-        let first_half = layer_dtypes
+        let first_half = hyper
+            .layer_dtypes
             .first()
             .copied()
-            .unwrap_or([head_dtype, head_dtype]);
+            .unwrap_or([hyper.head_dtype, hyper.head_dtype]);
         Ok(StepSpec {
             family: FAMILY_LABEL,
             shape: LoopShape {
@@ -269,9 +274,9 @@ mod launch {
                 gated_site: Some(GatedSpec {
                     branches: d.branches as usize,
                     rank: d.rank as usize,
-                    head_names: head_names.clone(),
-                    dtypes: [first_half[0], first_half[1], head_dtype],
-                    layer_dtypes: layer_dtypes.to_vec(),
+                    head_names: hyper.head_names.clone(),
+                    dtypes: [first_half[0], first_half[1], hyper.head_dtype],
+                    layer_dtypes: hyper.layer_dtypes.to_vec(),
                 }),
                 gdn_form: GdnHeadsForm::AddEpsSigmoid,
                 ngram,
@@ -443,9 +448,11 @@ mod launch {
                 let init_spec = build_step_spec(
                     &model,
                     rewrite_planned_layers(&model, &head_names)?,
-                    &head_names,
-                    raw_plan.head_dtype,
-                    &raw_plan.layer_dtypes,
+                    HyperSpec {
+                        head_names: &head_names,
+                        head_dtype: raw_plan.head_dtype,
+                        layer_dtypes: &raw_plan.layer_dtypes,
+                    },
                     ngram_spec.clone(),
                     requested.unwrap_or(trained),
                     false,
@@ -519,9 +526,11 @@ mod launch {
                         build_step_spec(
                             &model,
                             rewrite_planned_layers(&model, &head_names)?,
-                            &head_names,
-                            raw_plan.head_dtype,
-                            &raw_plan.layer_dtypes,
+                            HyperSpec {
+                                head_names: &head_names,
+                                head_dtype: raw_plan.head_dtype,
+                                layer_dtypes: &raw_plan.layer_dtypes,
+                            },
                             ngram_spec.clone(),
                             requested.unwrap_or(trained),
                             q8,

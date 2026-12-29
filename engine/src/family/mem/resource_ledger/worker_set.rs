@@ -241,12 +241,15 @@ impl ResourceLedger {
             .map_err(|e| refuse(&format!("resident state: {e}")))
     }
 
+    /// Attaches a synthetic worker-set load owner for CUDA unit tests.
     #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn attach_worker_set_load_owner_for_test(self: &Arc<Self>) {
         let state_owner = self.register_owner(ResourceOwnerKind::PagedKv, "test state");
         let staging_owner = self.register_owner(ResourceOwnerKind::Staging, "test staging");
         let load_owner = self.register_owner(ResourceOwnerKind::Engine, "test CUDA load");
-        self.lock_book().worker_set = Some(ClaimedMember {
+        let mut book = self.lock_book();
+        assert!(book.worker_set.is_none(), "worker_set already attached");
+        book.worker_set = Some(ClaimedMember {
             free_floor: 0,
             payload: Arc::from("[]"),
             state_owner,
