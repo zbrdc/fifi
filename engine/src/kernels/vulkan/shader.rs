@@ -228,3 +228,27 @@ pub const ATTN_PREFILL_GQA_W32: Shader = Shader {
     workgroup_size: 256,
     required_subgroup_size: Some(32),
 };
+
+/// Pass 1 of 2-pass multi-workgroup Flash-Decoding Split-KV Wave32 GQA attention.
+pub const ATTN_DECODE_GQA_SPLIT_W32: Shader = Shader {
+    spirv: include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/vulkan-spirv/attn_decode_gqa_split_w32.spv"
+    )),
+    bindings: 6,
+    push_constant_bytes: 48,
+    workgroup_size: 256,
+    required_subgroup_size: Some(32),
+};
+
+/// Pass 2 of 2-pass multi-workgroup Flash-Decoding Split-KV Wave32 GQA attention.
+pub const ATTN_DECODE_GQA_MERGE_W32: Shader = Shader {
+    spirv: include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/vulkan-spirv/attn_decode_gqa_merge_w32.spv"
+    )),
+    bindings: 4,
+    push_constant_bytes: 48,
+    workgroup_size: 32,
+    required_subgroup_size: Some(32),
+};

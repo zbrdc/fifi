@@ -13,7 +13,7 @@ use ash::vk;
 
 use super::buffer::VulkanBuffer;
 use super::command::{record_fill_zero, record_transfer_to_compute};
-use super::context::VulkanContext;
+use super::context::{VulkanCapabilities, VulkanContext};
 use super::device::VulkanRange;
 use super::pipeline::{PipelineId, record_dispatch};
 use crate::EngError;
@@ -64,6 +64,18 @@ struct FrameState {
     submit_count: u64,
 }
 
+/// Scratch buffer size allocated for multi-workgroup Flash-Decoding partials.
+pub const FLASH_DECODE_SCRATCH_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Returns the Flash-Decoding scratch bytes required for `caps`.
+pub fn flash_decode_scratch_bytes(caps: &VulkanCapabilities) -> u64 {
+    if caps.subgroup_arithmetic && caps.subgroup_size_32_control {
+        FLASH_DECODE_SCRATCH_BYTES
+    } else {
+        0
+    }
+}
+
 /// Reusable queue submission handle carrying a command buffer, fence, and descriptor pool.
 pub struct VulkanFrame {
     device: ash::Device,
@@ -71,6 +83,7 @@ pub struct VulkanFrame {
     queue_family: u32,
     max_dispatches_per_submit: u32,
     dummy: VulkanBuffer,
+    flash_decode: Option<VulkanBuffer>,
     state: RefCell<FrameState>,
 }
 
@@ -85,6 +98,12 @@ impl VulkanFrame {
         let queue = context.queue();
         let queue_family = context.queue_family();
         let dummy = VulkanBuffer::device_local(context, 64)?;
+        let flash_bytes = flash_decode_scratch_bytes(context.capabilities());
+        let flash_decode = if flash_bytes > 0 {
+            Some(VulkanBuffer::device_local(context, flash_bytes)?)
+        } else {
+            None
+        };
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family)
@@ -152,6 +171,7 @@ impl VulkanFrame {
             queue_family,
             max_dispatches_per_submit,
             dummy,
+            flash_decode,
             state: RefCell::new(FrameState {
                 pool,
                 command,
@@ -219,6 +239,11 @@ impl VulkanFrame {
     /// Returns a zeroed device-local range bound in place of unused optional SSBO slots.
     pub fn dummy_range(&self) -> VulkanRange<'_> {
         VulkanRange::whole(&self.dummy)
+    }
+
+    /// Returns the optional scratch range for multi-workgroup Flash-Decoding partials.
+    pub(crate) fn flash_decode_range(&self) -> Option<VulkanRange<'_>> {
+        self.flash_decode.as_ref().map(VulkanRange::whole)
     }
 
     /// Opens a batched recording window on the frame command buffer.

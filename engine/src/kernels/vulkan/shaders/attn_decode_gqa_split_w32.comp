@@ -1,0 +1,261 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Pass 1 of 2-pass multi-workgroup Flash-Decoding Split-KV causal GQA attention (m == 1).
+// Grid: (n_head, n_splits, 1). Requires subgroup_size == 32 with full subgroups (8 warps/WG).
+// Supports even head_dim <= 256 using 4 vec2 register slots/lane (8256B shmem, 1 barrier).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { float q[]; };
+layout(std430, binding = 1) readonly buffer KCacheBuf { uint k_cache[]; };
+layout(std430, binding = 2) readonly buffer VCacheBuf { uint v_cache[]; };
+layout(std430, binding = 3) readonly buffer KvLenBuf { int kv_len[]; };
+layout(std430, binding = 4) readonly buffer SinksBuf { float sinks[]; };
+layout(std430, binding = 5) writeonly buffer PartialsBuf { float partials[]; };
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n_head;
+    uint n_kv_head;
+    uint head_dim;
+    uint ld;
+    uint cache_rows;
+    uint window;
+    uint ring;
+    uint flags;
+    float scale;
+    int imm_kv_len;
+    uint n_splits;
+} pc;
+
+const uint kFlagSinks = 1u << 1u;
+const uint kFlagImmKvLen = 1u << 2u;
+const uint kMaxKvLen = 0x40000000u;
+
+shared float s_m[8];
+shared float s_l[8];
+shared vec2 s_a[8][128];
+
+void main() {
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint qh = gl_WorkGroupID.x;
+    uint split_id = gl_WorkGroupID.y;
+    if (qh >= pc.n_head || split_id >= pc.n_splits || pc.n_splits == 0u) {
+        return;
+    }
+
+    int kv_len_val = ((pc.flags & kFlagImmKvLen) != 0u) ? pc.imm_kv_len : kv_len[0];
+    bool bad_kv = (kv_len_val < 1)
+        || (uint(kv_len_val) >= kMaxKvLen)
+        || (pc.ring == 0u && uint(kv_len_val) > pc.cache_rows);
+    if (bad_kv) {
+        // Pass 2 writes quiet NaN to out_data on bad_kv.
+        return;
+    }
+
+    uint group_size = pc.n_head / pc.n_kv_head;
+    uint kvh = qh / group_size;
+    uint half_dim = pc.head_dim >> 1u;
+    uint q_base = qh * pc.head_dim;
+
+    uint idx0 = lane;
+    uint idx1 = lane + 32u;
+    uint idx2 = lane + 64u;
+    uint idx3 = lane + 96u;
+    bool h0 = idx0 < half_dim;
+    bool h1 = idx1 < half_dim;
+    bool h2 = idx2 < half_dim;
+    bool h3 = idx3 < half_dim;
+
+    vec2 q0 = vec2(0.0);
+    vec2 q1 = vec2(0.0);
+    vec2 q2 = vec2(0.0);
+    vec2 q3 = vec2(0.0);
+    if (h0) {
+        q0 = vec2(q[q_base + 2u * idx0], q[q_base + 2u * idx0 + 1u]);
+    }
+    if (half_dim > 32u) {
+        if (h1) {
+            q1 = vec2(q[q_base + 2u * idx1], q[q_base + 2u * idx1 + 1u]);
+        }
+    }
+    if (half_dim > 64u) {
+        if (h2) {
+            q2 = vec2(q[q_base + 2u * idx2], q[q_base + 2u * idx2 + 1u]);
+        }
+    }
+    if (half_dim > 96u) {
+        if (h3) {
+            q3 = vec2(q[q_base + 2u * idx3], q[q_base + 2u * idx3 + 1u]);
+        }
+    }
+
+    uint end_pos = uint(kv_len_val);
+    uint start_pos = (pc.window > 0u && end_pos > pc.window) ? (end_pos - pc.window) : 0u;
+    if (pc.ring > 0u && end_pos - start_pos > pc.ring) {
+        start_pos = end_pos - pc.ring;
+    }
+    uint total_len = end_pos - start_pos;
+    uint chunk = (total_len + pc.n_splits - 1u) / pc.n_splits;
+    uint s_start = min(start_pos + split_id * chunk, end_pos);
+    uint s_end = min(s_start + chunk, end_pos);
+
+    vec2 a0 = vec2(0.0);
+    vec2 a1 = vec2(0.0);
+    vec2 a2 = vec2(0.0);
+    vec2 a3 = vec2(0.0);
+    bool has_sinks = (pc.flags & kFlagSinks) != 0u;
+    // Seed the attention sink strictly once in split 0, warp 0.
+    float m_val = (split_id == 0u && warp == 0u && has_sinks) ? sinks[qh] : -3.402823466e+38;
+    float l_val = (split_id == 0u && warp == 0u && has_sinks) ? 1.0 : 0.0;
+
+    for (uint pos = s_start + warp; pos < s_end; pos += 8u) {
+        uint cell = (pc.ring > 0u) ? (pos % pc.ring) : pos;
+        uint kv_row = (cell * pc.n_kv_head + kvh) * half_dim;
+
+        float dot_val = 0.0;
+        if (h0) {
+            vec2 kv0 = unpackHalf2x16(k_cache[kv_row + idx0]);
+            dot_val += q0.x * kv0.x + q0.y * kv0.y;
+        }
+        if (half_dim > 32u) {
+            if (h1) {
+                vec2 kv1 = unpackHalf2x16(k_cache[kv_row + idx1]);
+                dot_val += q1.x * kv1.x + q1.y * kv1.y;
+            }
+        }
+        if (half_dim > 64u) {
+            if (h2) {
+                vec2 kv2 = unpackHalf2x16(k_cache[kv_row + idx2]);
+                dot_val += q2.x * kv2.x + q2.y * kv2.y;
+            }
+        }
+        if (half_dim > 96u) {
+            if (h3) {
+                vec2 kv3 = unpackHalf2x16(k_cache[kv_row + idx3]);
+                dot_val += q3.x * kv3.x + q3.y * kv3.y;
+            }
+        }
+
+        float total_dot = subgroupAdd(dot_val);
+        float score = total_dot * pc.scale;
+        float m_new = max(m_val, score);
+        float alpha = (l_val == 0.0 || m_val <= -3.402823466e+38) ? 0.0 : exp(m_val - m_new);
+        float beta = (score <= -3.402823466e+38) ? 0.0 : exp(score - m_new);
+        m_val = m_new;
+        l_val = l_val * alpha + beta;
+
+        if (h0) {
+            a0 = a0 * alpha + beta * unpackHalf2x16(v_cache[kv_row + idx0]);
+        }
+        if (half_dim > 32u) {
+            if (h1) {
+                a1 = a1 * alpha + beta * unpackHalf2x16(v_cache[kv_row + idx1]);
+            }
+        }
+        if (half_dim > 64u) {
+            if (h2) {
+                a2 = a2 * alpha + beta * unpackHalf2x16(v_cache[kv_row + idx2]);
+            }
+        }
+        if (half_dim > 96u) {
+            if (h3) {
+                a3 = a3 * alpha + beta * unpackHalf2x16(v_cache[kv_row + idx3]);
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        s_m[warp] = m_val;
+        s_l[warp] = l_val;
+    }
+    if (h0) {
+        s_a[warp][idx0] = a0;
+    }
+    if (half_dim > 32u) {
+        if (h1) {
+            s_a[warp][idx1] = a1;
+        }
+    }
+    if (half_dim > 64u) {
+        if (h2) {
+            s_a[warp][idx2] = a2;
+        }
+    }
+    if (half_dim > 96u) {
+        if (h3) {
+            s_a[warp][idx3] = a3;
+        }
+    }
+    barrier();
+
+    if (warp == 0u) {
+        float m_tot = -3.402823466e+38;
+        for (uint w = 0u; w < 8u; ++w) {
+            if (s_l[w] > 0.0 && s_m[w] > -3.402823466e+38) {
+                m_tot = max(m_tot, s_m[w]);
+            }
+        }
+        float l_tot = 0.0;
+        vec2 o0 = vec2(0.0);
+        vec2 o1 = vec2(0.0);
+        vec2 o2 = vec2(0.0);
+        vec2 o3 = vec2(0.0);
+        for (uint w = 0u; w < 8u; ++w) {
+            float lw = s_l[w];
+            float mw = s_m[w];
+            if (lw > 0.0 && mw > -3.402823466e+38) {
+                float scale_w = exp(mw - m_tot);
+                l_tot += lw * scale_w;
+                if (h0) {
+                    o0 += scale_w * s_a[w][idx0];
+                }
+                if (half_dim > 32u) {
+                    if (h1) {
+                        o1 += scale_w * s_a[w][idx1];
+                    }
+                }
+                if (half_dim > 64u) {
+                    if (h2) {
+                        o2 += scale_w * s_a[w][idx2];
+                    }
+                }
+                if (half_dim > 96u) {
+                    if (h3) {
+                        o3 += scale_w * s_a[w][idx3];
+                    }
+                }
+            }
+        }
+        uint p_base = (qh * pc.n_splits + split_id) * (pc.head_dim + 2u);
+        if (lane == 0u) {
+            partials[p_base] = m_tot;
+            partials[p_base + 1u] = l_tot;
+        }
+        if (h0) {
+            partials[p_base + 2u + 2u * idx0] = o0.x;
+            partials[p_base + 2u + 2u * idx0 + 1u] = o0.y;
+        }
+        if (half_dim > 32u) {
+            if (h1) {
+                partials[p_base + 2u + 2u * idx1] = o1.x;
+                partials[p_base + 2u + 2u * idx1 + 1u] = o1.y;
+            }
+        }
+        if (half_dim > 64u) {
+            if (h2) {
+                partials[p_base + 2u + 2u * idx2] = o2.x;
+                partials[p_base + 2u + 2u * idx2 + 1u] = o2.y;
+            }
+        }
+        if (half_dim > 96u) {
+            if (h3) {
+                partials[p_base + 2u + 2u * idx3] = o3.x;
+                partials[p_base + 2u + 2u * idx3 + 1u] = o3.y;
+            }
+        }
+    }
+}

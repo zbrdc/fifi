@@ -1200,6 +1200,192 @@ fn assert_attn_split_and_prefill_parity(ctx: &VulkanContext, frame: &VulkanFrame
 
     // m=9 at head_dim=256 exercises tiled prefill tail warps across all four h0..h3 register bands.
     assert_attn_head_dim_parity(ctx, frame, 256, 256, 9, true);
+
+    // kv_len=300 exercises 2-pass multi-WG Flash-Decoding Split-KV (window=0, window=64, bad_kv).
+    let long_rows = 304usize;
+    let long_kv = 300usize;
+    let long_proj = lcg_values(long_kv * ld, 79);
+    let long_kv_bytes = (long_rows * n_kv_head * head_dim * 2) as u64;
+    let lk_buf = VulkanBuffer::device_local(ctx, long_kv_bytes).expect("lk_flash");
+    let lv_buf = VulkanBuffer::device_local(ctx, long_kv_bytes).expect("lv_flash");
+    lk_buf.zero(frame).expect("zlk_flash");
+    lv_buf.zero(frame).expect("zlv_flash");
+    let mut lk_ref = vec![f16::ZERO; long_rows * n_kv_head * head_dim];
+    let mut lv_ref = vec![f16::ZERO; long_rows * n_kv_head * head_dim];
+
+    let prefix_proj = &long_proj[..(long_kv - 1) * ld];
+    let prefix_buf = upload_f32(ctx, prefix_proj);
+    let q_prefix = VulkanBuffer::device_local(ctx, ((long_kv - 1) * n_head * head_dim * 4) as u64)
+        .expect("q_prefix");
+    attn_prep_rope(
+        ctx,
+        frame,
+        AttnPrepCall {
+            m: long_kv - 1,
+            n_head,
+            n_kv_head,
+            head_dim,
+            n_rot,
+            ld,
+            rows: long_rows,
+            ring: 0,
+            has_gate: true,
+            eps,
+            rope_base,
+            proj: VulkanRange::whole(&prefix_buf),
+            q_norm: Some(VulkanRange::whole(&qn_buf)),
+            k_norm: Some(VulkanRange::whole(&kn_buf)),
+            inv_freq: None,
+            position: PrepPosition::Immediate(0),
+            k_cache: VulkanRange::whole(&lk_buf),
+            v_cache: VulkanRange::whole(&lv_buf),
+            q_out: VulkanRange::whole(&q_prefix),
+        },
+    )
+    .expect("attn_prep flash prefix");
+    let _ = cpu_attn_prep_decode(
+        prefix_proj,
+        &q_norm,
+        &k_norm,
+        Some(&sinks),
+        &mut lk_ref,
+        &mut lv_ref,
+        long_kv - 1,
+        n_head,
+        n_kv_head,
+        head_dim,
+        n_rot,
+        0,
+        long_rows,
+        1,
+        0,
+        true,
+        eps,
+        rope_base,
+    );
+
+    let last_proj = &long_proj[(long_kv - 1) * ld..];
+    let last_buf = upload_f32(ctx, last_proj);
+    let q_last = VulkanBuffer::device_local(ctx, (n_head * head_dim * 4) as u64).expect("q_last");
+    let o_last = VulkanBuffer::device_local(ctx, (n_head * head_dim * 4) as u64).expect("o_last");
+    attn_prep_rope(
+        ctx,
+        frame,
+        AttnPrepCall {
+            m: 1,
+            n_head,
+            n_kv_head,
+            head_dim,
+            n_rot,
+            ld,
+            rows: long_rows,
+            ring: 0,
+            has_gate: true,
+            eps,
+            rope_base,
+            proj: VulkanRange::whole(&last_buf),
+            q_norm: Some(VulkanRange::whole(&qn_buf)),
+            k_norm: Some(VulkanRange::whole(&kn_buf)),
+            inv_freq: None,
+            position: PrepPosition::Immediate((long_kv - 1) as i32),
+            k_cache: VulkanRange::whole(&lk_buf),
+            v_cache: VulkanRange::whole(&lv_buf),
+            q_out: VulkanRange::whole(&q_last),
+        },
+    )
+    .expect("attn_prep flash last");
+
+    let lk_base = lk_ref.clone();
+    let lv_base = lv_ref.clone();
+    for window in [0usize, 64usize] {
+        attn_decode_gqa(
+            ctx,
+            frame,
+            AttnDecodeCall {
+                m: 1,
+                n_head,
+                n_kv_head,
+                head_dim,
+                ld,
+                cache_rows: long_rows,
+                window,
+                ring: 0,
+                scale,
+                has_gate: true,
+                kv_len: DecodeKvLen::Immediate(long_kv as i32),
+                q: VulkanRange::whole(&q_last),
+                k_cache: VulkanRange::whole(&lk_buf),
+                v_cache: VulkanRange::whole(&lv_buf),
+                proj: Some(VulkanRange::whole(&last_buf)),
+                sinks: Some(VulkanRange::whole(&sinks_buf)),
+                out: VulkanRange::whole(&o_last),
+            },
+        )
+        .expect("attn_decode flash");
+        let mut lk_tmp = lk_base.clone();
+        let mut lv_tmp = lv_base.clone();
+        let want = cpu_attn_prep_decode(
+            last_proj,
+            &q_norm,
+            &k_norm,
+            Some(&sinks),
+            &mut lk_tmp,
+            &mut lv_tmp,
+            1,
+            n_head,
+            n_kv_head,
+            head_dim,
+            n_rot,
+            long_kv - 1,
+            long_rows,
+            window,
+            0,
+            true,
+            eps,
+            rope_base,
+        );
+        let label = format!("attn flash decode kv_len={long_kv} window={window}");
+        assert_close(
+            &download_f32(ctx, &o_last, n_head * head_dim),
+            &want,
+            2e-3,
+            2e-3,
+            &label,
+        );
+    }
+
+    // Device kv_len=0 on Flash-Decoding path writes quiet NaN from Pass 2.
+    let bad_kv = VulkanBuffer::device_local(ctx, 4).expect("bad_kv_flash");
+    VulkanBuffer::upload(ctx, &bad_kv, 0, &0i32.to_le_bytes()).expect("up bad_kv_flash");
+    attn_decode_gqa(
+        ctx,
+        frame,
+        AttnDecodeCall {
+            m: 1,
+            n_head,
+            n_kv_head,
+            head_dim,
+            ld,
+            cache_rows: long_rows,
+            window: 0,
+            ring: 0,
+            scale,
+            has_gate: true,
+            kv_len: DecodeKvLen::Device(VulkanRange::whole(&bad_kv)),
+            q: VulkanRange::whole(&q_last),
+            k_cache: VulkanRange::whole(&lk_buf),
+            v_cache: VulkanRange::whole(&lv_buf),
+            proj: Some(VulkanRange::whole(&last_buf)),
+            sinks: Some(VulkanRange::whole(&sinks_buf)),
+            out: VulkanRange::whole(&o_last),
+        },
+    )
+    .expect("attn_decode flash bad_kv");
+    assert!(
+        download_f32(ctx, &o_last, n_head * head_dim)
+            .iter()
+            .all(|v| v.is_nan())
+    );
 }
 
 fn assert_batched_device_contract_parity(ctx: &VulkanContext, frame: &VulkanFrame) {

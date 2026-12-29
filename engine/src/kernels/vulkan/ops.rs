@@ -9,7 +9,8 @@ use super::device::{VulkanRange, check_bindings};
 use super::frame::VulkanFrame;
 use super::pipeline::{PipelineId, checked_workgroups};
 use super::shader::{
-    ATTN_DECODE_GQA, ATTN_DECODE_GQA_W32, ATTN_PREFILL_GQA_W32, ATTN_PREP_ROPE, SWIGLU_F32,
+    ATTN_DECODE_GQA, ATTN_DECODE_GQA_MERGE_W32, ATTN_DECODE_GQA_SPLIT_W32, ATTN_DECODE_GQA_W32,
+    ATTN_PREFILL_GQA_W32, ATTN_PREP_ROPE, SWIGLU_F32,
 };
 use super::weights::{VulkanWeight, VulkanWeightEncoding};
 use crate::EngError;
@@ -789,18 +790,7 @@ pub fn attn_decode_gqa(
     debug_assert_eq!(ATTN_DECODE_GQA.bindings, 7);
     debug_assert_eq!(ATTN_DECODE_GQA_W32.bindings, 7);
     debug_assert_eq!(ATTN_PREFILL_GQA_W32.bindings, 7);
-    let (pipeline, grid_y) = if caps.subgroup_arithmetic && caps.subgroup_size_32_control {
-        if call.m >= 8 {
-            (PipelineId::AttnPrefillGqaWave32, m_u32.div_ceil(8))
-        } else {
-            (PipelineId::AttnDecodeGqaWave32, m_u32)
-        }
-    } else {
-        (PipelineId::AttnDecodeGqa, m_u32)
-    };
-    checked_grid_y(grid_x, caps.max_compute_workgroup_count[0], "attn_decode x")?;
-    checked_grid_y(grid_y, caps.max_compute_workgroup_count[1], "attn_decode y")?;
-    let mut push = [0u8; 44];
+    let mut push = [0u8; 48];
     push[0..4].copy_from_slice(&checked_u32(call.m, "m")?.to_le_bytes());
     push[4..8].copy_from_slice(&checked_u32(call.n_head, "n_head")?.to_le_bytes());
     push[8..12].copy_from_slice(&checked_u32(call.n_kv_head, "n_kv_head")?.to_le_bytes());
@@ -812,6 +802,30 @@ pub fn attn_decode_gqa(
     push[32..36].copy_from_slice(&flags.to_le_bytes());
     push[36..40].copy_from_slice(&call.scale.to_le_bytes());
     push[40..44].copy_from_slice(&imm_kv_len.to_le_bytes());
+    if try_dispatch_flash_decode(
+        context,
+        frame,
+        &call,
+        cache_slots,
+        grid_x,
+        kv_len_range,
+        proj_range,
+        sinks_range,
+        &mut push,
+    )? {
+        return Ok(());
+    }
+    let (pipeline, grid_y) = if caps.subgroup_arithmetic && caps.subgroup_size_32_control {
+        if call.m >= 8 {
+            (PipelineId::AttnPrefillGqaWave32, m_u32.div_ceil(8))
+        } else {
+            (PipelineId::AttnDecodeGqaWave32, m_u32)
+        }
+    } else {
+        (PipelineId::AttnDecodeGqa, m_u32)
+    };
+    checked_grid_y(grid_x, caps.max_compute_workgroup_count[0], "attn_decode x")?;
+    checked_grid_y(grid_y, caps.max_compute_workgroup_count[1], "attn_decode y")?;
     frame.dispatch(
         context,
         pipeline,
@@ -824,9 +838,85 @@ pub fn attn_decode_gqa(
             sinks_range,
             call.out,
         ],
-        &push,
+        &push[..44],
         [grid_x, grid_y, 1],
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_dispatch_flash_decode(
+    context: &VulkanContext,
+    frame: &VulkanFrame,
+    call: &AttnDecodeCall<'_>,
+    cache_slots: usize,
+    grid_x: u32,
+    kv_len_range: VulkanRange<'_>,
+    proj_range: VulkanRange<'_>,
+    sinks_range: VulkanRange<'_>,
+    push: &mut [u8; 48],
+) -> Result<bool, EngError> {
+    let caps = context.capabilities();
+    if call.m != 1 || !caps.subgroup_arithmetic || !caps.subgroup_size_32_control {
+        return Ok(false);
+    }
+    let Some(partials) = frame.flash_decode_range() else {
+        return Ok(false);
+    };
+    let qualifies = match call.kv_len {
+        DecodeKvLen::Immediate(len) => len >= 256,
+        DecodeKvLen::Device(_) => cache_slots >= 256,
+    };
+    if !qualifies {
+        return Ok(false);
+    }
+    let per_split_bytes = call
+        .n_head
+        .checked_mul(
+            call.head_dim.checked_add(2).ok_or_else(|| {
+                EngError::BadRequest("flash decode head_dim overflows".to_owned())
+            })?,
+        )
+        .and_then(|v| v.checked_mul(4))
+        .map(|v| v as u64)
+        .ok_or_else(|| EngError::BadRequest("flash decode partials size overflows".to_owned()))?;
+    let max_y = caps.max_compute_workgroup_count[1];
+    let Some(n_splits) = [32u32, 16, 8].into_iter().find(|&s| {
+        s <= max_y
+            && per_split_bytes
+                .checked_mul(u64::from(s))
+                .is_some_and(|bytes| bytes <= partials.bytes() as u64)
+    }) else {
+        return Ok(false);
+    };
+    let need = per_split_bytes.saturating_mul(u64::from(n_splits));
+    check_bindings(context, &[("partials", partials, need)])?;
+    checked_grid_y(grid_x, caps.max_compute_workgroup_count[0], "attn_decode x")?;
+    checked_grid_y(n_splits, max_y, "attn_decode n_splits")?;
+    debug_assert_eq!(ATTN_DECODE_GQA_SPLIT_W32.bindings, 6);
+    debug_assert_eq!(ATTN_DECODE_GQA_MERGE_W32.bindings, 4);
+    push[44..48].copy_from_slice(&n_splits.to_le_bytes());
+    frame.dispatch(
+        context,
+        PipelineId::AttnDecodeGqaSplitWave32,
+        &[
+            call.q,
+            call.k_cache,
+            call.v_cache,
+            kv_len_range,
+            sinks_range,
+            partials,
+        ],
+        push,
+        [grid_x, n_splits, 1],
+    )?;
+    frame.dispatch(
+        context,
+        PipelineId::AttnDecodeGqaMergeWave32,
+        &[partials, kv_len_range, proj_range, call.out],
+        push,
+        [grid_x, 1, 1],
+    )?;
+    Ok(true)
 }
 
 #[cfg(test)]

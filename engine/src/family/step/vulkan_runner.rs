@@ -556,7 +556,10 @@ impl VulkanStepRunner {
             .saturating_add(4)
             .saturating_add((dims.attn_query_len.saturating_mul(4)).max(4) as u64)
             .saturating_add(4)
-            .saturating_add(inv_freq_bytes);
+            .saturating_add(inv_freq_bytes)
+            .saturating_add(crate::kernels::vulkan::frame::flash_decode_scratch_bytes(
+                ctx.capabilities(),
+            ));
         let state_layout = build_dense_state_layout(&spec, cache_rows)?;
         let host_staging_bytes = (dims.embed_bytes_len as u64)
             .saturating_mul(3)
@@ -675,6 +678,9 @@ impl VulkanStepRunner {
             attn_query.size(),
             attn_part.size(),
             inv_freq.size(),
+            frame
+                .flash_decode_range()
+                .map_or(0, |range| range.bytes() as u64),
         ]
         .into_iter()
         .fold(0u64, u64::saturating_add);

@@ -1,0 +1,143 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+
+// Pass 2 of 2-pass multi-workgroup Flash-Decoding Split-KV causal GQA attention (m == 1).
+// Grid: (n_head, 1, 1). Requires subgroup_size == 32 with full subgroups (1 warp/WG).
+// Merges per-split (m, l, unnormalized acc) partials with 0B shared memory and 0 barriers.
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PartialsBuf { float partials[]; };
+layout(std430, binding = 1) readonly buffer KvLenBuf { int kv_len[]; };
+layout(std430, binding = 2) readonly buffer ProjBuf { float proj[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n_head;
+    uint n_kv_head;
+    uint head_dim;
+    uint ld;
+    uint cache_rows;
+    uint window;
+    uint ring;
+    uint flags;
+    float scale;
+    int imm_kv_len;
+    uint n_splits;
+} pc;
+
+const uint kFlagGate = 1u << 0u;
+const uint kFlagImmKvLen = 1u << 2u;
+const uint kQuietNaNBits = 0x7fc00000u;
+const uint kMaxKvLen = 0x40000000u;
+
+void store_pair(bool has_gate, uint q_base, uint gate_base, uint idx, vec2 acc, float inv_l) {
+    vec2 v = acc * inv_l;
+    if (has_gate) {
+        float g0 = proj[gate_base + 2u * idx];
+        float g1 = proj[gate_base + 2u * idx + 1u];
+        v.x *= 1.0 / (1.0 + exp(-g0));
+        v.y *= 1.0 / (1.0 + exp(-g1));
+    }
+    out_data[q_base + 2u * idx] = v.x;
+    out_data[q_base + 2u * idx + 1u] = v.y;
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint qh = gl_WorkGroupID.x;
+    if (qh >= pc.n_head || pc.n_splits == 0u) {
+        return;
+    }
+
+    uint q_base = qh * pc.head_dim;
+    int kv_len_val = ((pc.flags & kFlagImmKvLen) != 0u) ? pc.imm_kv_len : kv_len[0];
+    bool bad_kv = (kv_len_val < 1)
+        || (uint(kv_len_val) >= kMaxKvLen)
+        || (pc.ring == 0u && uint(kv_len_val) > pc.cache_rows);
+    if (bad_kv) {
+        float nan_val = uintBitsToFloat(kQuietNaNBits);
+        for (uint d = lane; d < pc.head_dim; d += 32u) {
+            out_data[q_base + d] = nan_val;
+        }
+        return;
+    }
+
+    uint half_dim = pc.head_dim >> 1u;
+    uint idx0 = lane;
+    uint idx1 = lane + 32u;
+    uint idx2 = lane + 64u;
+    uint idx3 = lane + 96u;
+    bool h0 = idx0 < half_dim;
+    bool h1 = idx1 < half_dim;
+    bool h2 = idx2 < half_dim;
+    bool h3 = idx3 < half_dim;
+
+    uint stride = pc.head_dim + 2u;
+    uint head_base = qh * pc.n_splits * stride;
+    float m_tot = -3.402823466e+38;
+    for (uint s = 0u; s < pc.n_splits; ++s) {
+        uint p_base = head_base + s * stride;
+        float ms = partials[p_base];
+        float ls = partials[p_base + 1u];
+        if (ls > 0.0 && ms > -3.402823466e+38) {
+            m_tot = max(m_tot, ms);
+        }
+    }
+
+    float l_tot = 0.0;
+    vec2 o0 = vec2(0.0);
+    vec2 o1 = vec2(0.0);
+    vec2 o2 = vec2(0.0);
+    vec2 o3 = vec2(0.0);
+    for (uint s = 0u; s < pc.n_splits; ++s) {
+        uint p_base = head_base + s * stride;
+        float ms = partials[p_base];
+        float ls = partials[p_base + 1u];
+        if (ls > 0.0 && ms > -3.402823466e+38) {
+            float scale_s = exp(ms - m_tot);
+            l_tot += ls * scale_s;
+            if (h0) {
+                o0 += scale_s * vec2(partials[p_base + 2u + 2u * idx0], partials[p_base + 2u + 2u * idx0 + 1u]);
+            }
+            if (half_dim > 32u) {
+                if (h1) {
+                    o1 += scale_s * vec2(partials[p_base + 2u + 2u * idx1], partials[p_base + 2u + 2u * idx1 + 1u]);
+                }
+            }
+            if (half_dim > 64u) {
+                if (h2) {
+                    o2 += scale_s * vec2(partials[p_base + 2u + 2u * idx2], partials[p_base + 2u + 2u * idx2 + 1u]);
+                }
+            }
+            if (half_dim > 96u) {
+                if (h3) {
+                    o3 += scale_s * vec2(partials[p_base + 2u + 2u * idx3], partials[p_base + 2u + 2u * idx3 + 1u]);
+                }
+            }
+        }
+    }
+
+    float inv_l = (l_tot > 0.0) ? (1.0 / l_tot) : 0.0;
+    bool has_gate = (pc.flags & kFlagGate) != 0u;
+    uint gate_base = qh * 2u * pc.head_dim + pc.head_dim;
+    if (h0) {
+        store_pair(has_gate, q_base, gate_base, idx0, o0, inv_l);
+    }
+    if (half_dim > 32u) {
+        if (h1) {
+            store_pair(has_gate, q_base, gate_base, idx1, o1, inv_l);
+        }
+    }
+    if (half_dim > 64u) {
+        if (h2) {
+            store_pair(has_gate, q_base, gate_base, idx2, o2, inv_l);
+        }
+    }
+    if (half_dim > 96u) {
+        if (h3) {
+            store_pair(has_gate, q_base, gate_base, idx3, o3, inv_l);
+        }
+    }
+}

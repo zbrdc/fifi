@@ -10,10 +10,11 @@ use ash::vk;
 use super::context::VulkanContext;
 use super::device::VulkanRange;
 use super::shader::{
-    ATTN_DECODE_GQA, ATTN_DECODE_GQA_W32, ATTN_PREFILL_GQA_W32, ATTN_PREP_ROPE, DENSE_MATVEC_F32,
-    MATVEC_Q4_K, MATVEC_Q4_K_1, MATVEC_Q4_K_MM_W32, MATVEC_Q4_K_W32, MATVEC_Q6_K, MATVEC_Q6_K_1,
-    MATVEC_Q6_K_MM_W32, MATVEC_Q6_K_W32, MATVEC_Q8_0, MATVEC_Q8_0_1, MATVEC_Q8_0_MM_W32,
-    MATVEC_Q8_0_W32, RMS_NORM_F32, ROW_ADD_F32, SWIGLU_F32, Shader,
+    ATTN_DECODE_GQA, ATTN_DECODE_GQA_MERGE_W32, ATTN_DECODE_GQA_SPLIT_W32, ATTN_DECODE_GQA_W32,
+    ATTN_PREFILL_GQA_W32, ATTN_PREP_ROPE, DENSE_MATVEC_F32, MATVEC_Q4_K, MATVEC_Q4_K_1,
+    MATVEC_Q4_K_MM_W32, MATVEC_Q4_K_W32, MATVEC_Q6_K, MATVEC_Q6_K_1, MATVEC_Q6_K_MM_W32,
+    MATVEC_Q6_K_W32, MATVEC_Q8_0, MATVEC_Q8_0_1, MATVEC_Q8_0_MM_W32, MATVEC_Q8_0_W32, RMS_NORM_F32,
+    ROW_ADD_F32, SWIGLU_F32, Shader,
 };
 use crate::EngError;
 
@@ -337,11 +338,15 @@ pub enum PipelineId {
     AttnDecodeGqaWave32,
     /// Shared-KV tiled Wave32 causal GQA prefill attention over packed fp16 KV cache.
     AttnPrefillGqaWave32,
+    /// Pass 1 of 2-pass multi-workgroup Flash-Decoding Split-KV Wave32 GQA attention.
+    AttnDecodeGqaSplitWave32,
+    /// Pass 2 of 2-pass multi-workgroup Flash-Decoding Split-KV Wave32 GQA attention.
+    AttnDecodeGqaMergeWave32,
 }
 
 impl PipelineId {
     /// Every pipeline of a context, in slot order.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::RowAddF32,
         Self::DenseMatvecF32,
         Self::RmsNormF32,
@@ -362,6 +367,8 @@ impl PipelineId {
         Self::AttnDecodeGqa,
         Self::AttnDecodeGqaWave32,
         Self::AttnPrefillGqaWave32,
+        Self::AttnDecodeGqaSplitWave32,
+        Self::AttnDecodeGqaMergeWave32,
     ];
 
     /// The shader that builds the pipeline.
@@ -387,6 +394,8 @@ impl PipelineId {
             Self::AttnDecodeGqa => &ATTN_DECODE_GQA,
             Self::AttnDecodeGqaWave32 => &ATTN_DECODE_GQA_W32,
             Self::AttnPrefillGqaWave32 => &ATTN_PREFILL_GQA_W32,
+            Self::AttnDecodeGqaSplitWave32 => &ATTN_DECODE_GQA_SPLIT_W32,
+            Self::AttnDecodeGqaMergeWave32 => &ATTN_DECODE_GQA_MERGE_W32,
         }
     }
 
