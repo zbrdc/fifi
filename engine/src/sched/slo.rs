@@ -1333,6 +1333,101 @@ impl SloState {
         });
         id
     }
+
+    /// Projects TTFT for a request at the queue head.
+    fn project_head_ttft(
+        &self,
+        elapsed_ms: f64,
+        prompt: Option<&[u32]>,
+        prompt_tokens: usize,
+        exclude_id: Option<u64>,
+    ) -> HeadTtftProjection {
+        let prefill_rate = self.est_prefill_tok_per_s();
+        let active_decoding = self
+            .entries
+            .iter()
+            .filter(|e| e.decoding && exclude_id != Some(e.id))
+            .count();
+        // At the queue head, restore runs immediately with no intervening jobs ahead.
+        let hint = self.match_prefix(prompt, true, active_decoding);
+        let fresh_tokens = prompt_tokens.saturating_sub(hint.reused_tokens);
+        let own_restore_ms = if hint.reused_tokens > 0 {
+            hint.restore_ms
+        } else {
+            0.0
+        };
+        let own_prefill_ms = own_restore_ms + (fresh_tokens as f64 / prefill_rate) * 1_000.0;
+        let decode_interference_ms = self.est_decode_interference_ms(fresh_tokens, active_decoding);
+        let first_token_ms = if hint.reused_tokens > 0 {
+            let active_rows = (active_decoding + 1).clamp(1, self.max_seqs.max(1));
+            self.est_decode_step_ms(active_rows)
+        } else {
+            0.0
+        };
+        let projected_ttft_ms =
+            elapsed_ms + own_prefill_ms + decode_interference_ms + first_token_ms;
+        HeadTtftProjection {
+            prefill_rate,
+            own_prefill_ms,
+            first_token_ms,
+            projected_ttft_ms,
+        }
+    }
+
+    /// Reports whether an excluded request qualifies for solo-in-flight grace.
+    fn allows_solo_grace(
+        &self,
+        exclude_id: Option<u64>,
+        solo_own_ms: f64,
+        budget: f64,
+        elapsed_ms: f64,
+    ) -> bool {
+        let has_other_in_flight = self.entries.iter().any(|e| exclude_id != Some(e.id));
+        !has_other_in_flight
+            && exclude_id.is_some()
+            && solo_own_ms > budget
+            && elapsed_ms <= budget * 0.25
+    }
+
+    /// Evaluates whether a deadline breach rejects the request.
+    fn should_reject_deadline_breach(
+        &mut self,
+        now: Instant,
+        projected_ttft_ms: f64,
+        budget: f64,
+        count_shadow: bool,
+        already_breached: bool,
+    ) -> bool {
+        match self.config.mode {
+            SloMode::Enforce => true,
+            SloMode::Auto => {
+                if !count_shadow {
+                    return self.auto.enforcing;
+                }
+                if !already_breached {
+                    return self.auto.on_breach(now, projected_ttft_ms, budget);
+                }
+                if !self.auto.enforcing
+                    && budget > 0.0
+                    && projected_ttft_ms >= budget * AUTO_SEVERE_RATIO
+                {
+                    // Realized queue wait pushed a previously mild request into severe
+                    // overload (>= 1.50x): engage enforcement now rather than burning GPU.
+                    self.auto.on_breach(now, projected_ttft_ms, budget)
+                } else {
+                    self.auto.enforcing
+                }
+            }
+            SloMode::Observe | SloMode::Off => false,
+        }
+    }
+}
+
+struct HeadTtftProjection {
+    prefill_rate: f64,
+    own_prefill_ms: f64,
+    first_token_ms: f64,
+    projected_ttft_ms: f64,
 }
 
 /// Shared, thread-safe SLO admission, observation, and adaptive chunking tracker
@@ -2059,89 +2154,48 @@ impl SloTracker {
     ) -> Option<SloReject> {
         let mut state = self.lock();
         let budget = state.config.ttft_slo_ms?;
-        let prefill_rate = state.est_prefill_tok_per_s();
-        let active_decoding = state
-            .entries
-            .iter()
-            .filter(|e| e.decoding && exclude_id != Some(e.id))
-            .count();
-        // At the queue head, restore runs immediately with no intervening jobs ahead.
-        let hint = state.match_prefix(prompt, true, active_decoding);
-        let fresh_tokens = prompt_tokens.saturating_sub(hint.reused_tokens);
-        let own_restore_ms = if hint.reused_tokens > 0 {
-            hint.restore_ms
-        } else {
-            0.0
-        };
         let elapsed_ms = now.saturating_duration_since(arrived_at).as_secs_f64() * 1_000.0;
-        let own_prefill_ms = own_restore_ms + (fresh_tokens as f64 / prefill_rate) * 1_000.0;
-        let decode_interference_ms =
-            state.est_decode_interference_ms(fresh_tokens, active_decoding);
-        let first_token_ms = if hint.reused_tokens > 0 {
-            let active_rows = (active_decoding + 1).clamp(1, state.max_seqs.max(1));
-            state.est_decode_step_ms(active_rows)
-        } else {
-            0.0
-        };
-        let projected_ttft_ms =
-            elapsed_ms + own_prefill_ms + decode_interference_ms + first_token_ms;
-        if projected_ttft_ms > budget {
-            let has_other_in_flight = state.entries.iter().any(|e| exclude_id != Some(e.id));
-            let solo_own_ms = own_prefill_ms + first_token_ms;
-            if !has_other_in_flight
-                && exclude_id.is_some()
-                && solo_own_ms > budget
-                && elapsed_ms <= budget * 0.25
-            {
-                return None;
-            }
-            let already_breached = exclude_id.is_some_and(|id| {
-                state
-                    .entries
-                    .iter()
-                    .any(|e| e.id == id && e.ingress_breached)
-            });
-            let should_reject = match state.config.mode {
-                SloMode::Enforce => true,
-                SloMode::Auto => {
-                    if count_shadow && !already_breached {
-                        state.auto.on_breach(now, projected_ttft_ms, budget)
-                    } else if count_shadow
-                        && already_breached
-                        && !state.auto.enforcing
-                        && budget > 0.0
-                        && projected_ttft_ms >= budget * AUTO_SEVERE_RATIO
-                    {
-                        // Realized queue wait pushed a previously mild request into severe
-                        // overload (>= 1.50x): engage enforcement now rather than burning GPU.
-                        state.auto.on_breach(now, projected_ttft_ms, budget)
-                    } else {
-                        state.auto.enforcing
-                    }
-                }
-                SloMode::Observe | SloMode::Off => false,
-            };
-            if !should_reject {
-                if count_shadow && !already_breached {
-                    state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
-                }
-                return None;
-            }
-            let retry_after_ms = clamp_retry_ms(
-                state
-                    .est_slot_wait_ms(prefill_rate, exclude_id, 0)
-                    .max(own_prefill_ms)
-                    .max(500.0),
-            );
-            state.rejected_deadline = state.rejected_deadline.saturating_add(1);
-            return Some(SloReject {
-                kind: SloRejectKind::QueueDeadline,
-                est_ms: projected_ttft_ms,
-                budget_ms: budget,
-                retry_after_ms,
-            });
+        let projection = state.project_head_ttft(elapsed_ms, prompt, prompt_tokens, exclude_id);
+        let is_breach = projection.projected_ttft_ms > budget;
+        if !is_breach {
+            return None;
         }
-        None
+        let solo_own_ms = projection.own_prefill_ms + projection.first_token_ms;
+        if state.allows_solo_grace(exclude_id, solo_own_ms, budget, elapsed_ms) {
+            return None;
+        }
+        let already_breached = exclude_id.is_some_and(|id| {
+            state
+                .entries
+                .iter()
+                .any(|e| e.id == id && e.ingress_breached)
+        });
+        let should_reject = state.should_reject_deadline_breach(
+            now,
+            projection.projected_ttft_ms,
+            budget,
+            count_shadow,
+            already_breached,
+        );
+        if !should_reject {
+            if count_shadow && !already_breached {
+                state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
+            }
+            return None;
+        }
+        let retry_after_ms = clamp_retry_ms(
+            state
+                .est_slot_wait_ms(projection.prefill_rate, exclude_id, 0)
+                .max(projection.own_prefill_ms)
+                .max(500.0),
+        );
+        state.rejected_deadline = state.rejected_deadline.saturating_add(1);
+        Some(SloReject {
+            kind: SloRejectKind::QueueDeadline,
+            est_ms: projection.projected_ttft_ms,
+            budget_ms: budget,
+            retry_after_ms,
+        })
     }
 
     /// Updates the prefill throughput EWMA from one completed prefill piece.

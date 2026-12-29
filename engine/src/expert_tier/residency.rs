@@ -2104,69 +2104,98 @@ impl LayerBlockTable {
             let Some(desc) = entry else {
                 continue;
             };
-            let place = format!("layer {} slot {slot} ({:?})", self.layer, desc.state);
-            if desc.state == BlockSlotState::Free {
-                return Err(format!("{place} has a Free descriptor"));
-            }
-            if desc.readers != desc.compute_readers.saturating_add(desc.copy_readers) {
-                return Err(format!("{place} reader total disagrees with typed counts"));
-            }
-            if desc.readers > 0
-                && !matches!(
-                    desc.state,
-                    BlockSlotState::Resident | BlockSlotState::Draining
-                )
-            {
-                return Err(format!("{place} holds readers in non-readable state"));
-            }
-            if desc.state == BlockSlotState::Draining && desc.readers == 0 {
-                return Err(format!("{place} is Draining with zero readers"));
-            }
-            if desc.state != BlockSlotState::Staging
-                && (desc.stage_event.is_some() || desc.stage_deadline_ns.is_some())
-            {
-                return Err(format!("{place} keeps a staging event/deadline"));
-            }
-            let block_idx = desc.id.block as usize;
-            if block_idx >= block_to_slot.len() {
-                return Err(format!("{place} block {} out of range", desc.id.block));
-            }
-            if desc.is_owned() {
-                if std::mem::replace(&mut owned_seen[block_idx], true) {
-                    return Err(format!("{place} duplicates owned block {}", desc.id.block));
-                }
-                if desc.state == BlockSlotState::Resident && block_to_slot[block_idx] != slot as i32
-                {
-                    return Err(format!("{place} missing from block_to_slot"));
-                }
-                if desc.state != BlockSlotState::Resident && block_to_slot[block_idx] == slot as i32
-                {
-                    return Err(format!("{place} exposed in block_to_slot before Resident"));
-                }
-            } else if block_to_slot[block_idx] == slot as i32 {
-                return Err(format!("{place} leaked into block_to_slot"));
-            }
+            check_slot_descriptor_invariants(
+                self.layer,
+                slot,
+                desc,
+                block_to_slot,
+                &mut owned_seen,
+            )?;
         }
-        for (block, &mapped) in block_to_slot.iter().enumerate() {
-            if mapped < 0 {
-                continue;
-            }
-            let slot = mapped as usize;
-            let Some(Some(desc)) = slots.get(slot) else {
-                return Err(format!(
-                    "layer {} block {block} maps to empty/invalid slot {slot}",
-                    self.layer
-                ));
-            };
-            if desc.state != BlockSlotState::Resident || desc.id.block as usize != block {
-                return Err(format!(
-                    "layer {} block {block} is a stale block_to_slot entry",
-                    self.layer
-                ));
-            }
-        }
-        Ok(())
+        check_block_to_slot_invariants(self.layer, block_to_slot, slots)
     }
+}
+
+/// Validates slot state, reader counts, and staging fields on one occupied descriptor.
+fn check_slot_state_invariants(place: &str, desc: &BlockDescriptor) -> Result<(), String> {
+    if desc.state == BlockSlotState::Free {
+        return Err(format!("{place} has a Free descriptor"));
+    }
+    if desc.readers != desc.compute_readers.saturating_add(desc.copy_readers) {
+        return Err(format!("{place} reader total disagrees with typed counts"));
+    }
+    if desc.readers > 0
+        && !matches!(
+            desc.state,
+            BlockSlotState::Resident | BlockSlotState::Draining
+        )
+    {
+        return Err(format!("{place} holds readers in non-readable state"));
+    }
+    if desc.state == BlockSlotState::Draining && desc.readers == 0 {
+        return Err(format!("{place} is Draining with zero readers"));
+    }
+    if desc.state != BlockSlotState::Staging
+        && (desc.stage_event.is_some() || desc.stage_deadline_ns.is_some())
+    {
+        return Err(format!("{place} keeps a staging event/deadline"));
+    }
+    Ok(())
+}
+
+/// Validates one occupied slot descriptor and its ownership mapping.
+fn check_slot_descriptor_invariants(
+    layer: u32,
+    slot: usize,
+    desc: &BlockDescriptor,
+    block_to_slot: &[i32],
+    owned_seen: &mut [bool],
+) -> Result<(), String> {
+    let place = format!("layer {layer} slot {slot} ({:?})", desc.state);
+    check_slot_state_invariants(&place, desc)?;
+    let block_idx = desc.id.block as usize;
+    if block_idx >= block_to_slot.len() {
+        return Err(format!("{place} block {} out of range", desc.id.block));
+    }
+    if desc.is_owned() {
+        if std::mem::replace(&mut owned_seen[block_idx], true) {
+            return Err(format!("{place} duplicates owned block {}", desc.id.block));
+        }
+        if desc.state == BlockSlotState::Resident && block_to_slot[block_idx] != slot as i32 {
+            return Err(format!("{place} missing from block_to_slot"));
+        }
+        if desc.state != BlockSlotState::Resident && block_to_slot[block_idx] == slot as i32 {
+            return Err(format!("{place} exposed in block_to_slot before Resident"));
+        }
+    } else if block_to_slot[block_idx] == slot as i32 {
+        return Err(format!("{place} leaked into block_to_slot"));
+    }
+    Ok(())
+}
+
+/// Validates every non-negative reverse mapping entry in `block_to_slot`.
+fn check_block_to_slot_invariants(
+    layer: u32,
+    block_to_slot: &[i32],
+    slots: &[Option<BlockDescriptor>],
+) -> Result<(), String> {
+    for (block, &mapped) in block_to_slot.iter().enumerate() {
+        if mapped < 0 {
+            continue;
+        }
+        let slot = mapped as usize;
+        let Some(Some(desc)) = slots.get(slot) else {
+            return Err(format!(
+                "layer {layer} block {block} maps to empty/invalid slot {slot}"
+            ));
+        };
+        if desc.state != BlockSlotState::Resident || desc.id.block as usize != block {
+            return Err(format!(
+                "layer {layer} block {block} is a stale block_to_slot entry"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The persistent home of an expert, not a temporary streaming bank.

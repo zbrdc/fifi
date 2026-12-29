@@ -65,87 +65,24 @@ impl RopePlan {
         header: &GgufHeader,
         arch: &str,
     ) -> Result<Self, EngError> {
-        let reject = |message: String| EngError::Checkpoint(format!("{arch}: {message}"));
-        let dims = match scalar_meta(header, arch, &format!("{arch}.rope.dimension_count"))? {
-            MetaValue::U32(v) => v as usize,
-            _ => return Err(reject("rope.dimension_count is not a u32".into())),
-        };
-        if dims == 0 || !dims.is_multiple_of(2) {
-            return Err(reject(
-                "rope.dimension_count must be even and positive".into(),
-            ));
-        }
+        let dims = parse_rope_dims(header, arch)?;
         if header
             .meta(&format!("{arch}.rope.scaling.attn_factor"))
             .is_some_and(|value| value != &MetaValue::F32(1.0))
         {
-            return Err(reject(
-                "non-default rope attention scaling is unsupported".into(),
+            return Err(rope_err(
+                arch,
+                "non-default rope attention scaling is unsupported",
             ));
         }
-        let scaling = format!("{arch}.rope.scaling.type");
-        let (factor, original) = if header.meta(&scaling).is_none() {
-            // No scaling block: the trained frequencies run unchanged over the model context.
-            let context = match scalar_meta(header, arch, &format!("{arch}.context_length"))? {
-                MetaValue::U32(v) => v as usize,
-                _ => return Err(reject("context_length is not a u32".into())),
-            };
-            (1.0, context)
-        } else {
-            match scalar_meta(header, arch, &scaling)? {
-                MetaValue::String(kind) if kind == "yarn" => {}
-                _ => return Err(reject("only yarn rope scaling is supported".into())),
-            }
-            let factor = match scalar_meta(header, arch, &format!("{arch}.rope.scaling.factor"))? {
-                MetaValue::F32(v) => v,
-                _ => return Err(reject("rope.scaling.factor is not an f32".into())),
-            };
-            let original = match scalar_meta(
-                header,
-                arch,
-                &format!("{arch}.rope.scaling.original_context_length"),
-            )? {
-                MetaValue::U32(v) => v as usize,
-                _ => {
-                    return Err(reject(
-                        "rope.scaling.original_context_length is not a u32".into(),
-                    ));
-                }
-            };
-            if !(factor.is_finite() && factor > 1.0) || original == 0 {
-                return Err(reject("rope scaling parameters are out of range".into()));
-            }
-            (factor, original)
-        };
+        let (factor, original) = parse_rope_scaling(header, arch)?;
         let freq_base = match scalar_meta(header, arch, &format!("{arch}.rope.freq_base"))? {
             MetaValue::F32(v) => v,
-            _ => return Err(reject("rope.freq_base is not an f32".into())),
+            _ => return Err(rope_err(arch, "rope.freq_base is not an f32")),
         };
-        let meta = match header.meta(&format!("{arch}.rope.dimension_sections")) {
-            Some(MetaValue::Array(meta)) => meta,
-            _ => {
-                return Err(reject(
-                    "rope.dimension_sections is missing or not an array".into(),
-                ));
-            }
-        };
-        if meta.len != 4 || !matches!(meta.elem_type, 4 | 5) {
-            return Err(reject(
-                "rope.dimension_sections must hold four sections".into(),
-            ));
-        }
-        let bytes = meta_array_bytes(weights, meta, 16)?;
-        let mut sections = [0usize; 4];
-        for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-            sections[i] = u32::from_le_bytes(*chunk) as usize;
-        }
-        if sections.iter().sum::<usize>() != dims / 2 {
-            return Err(reject(
-                "rope.dimension_sections must sum to half the rotary dimensions".into(),
-            ));
-        }
+        let sections = parse_rope_sections(weights, header, arch, dims)?;
         if !(factor.is_finite() && freq_base.is_finite() && freq_base > 1.0) {
-            return Err(reject("rope scaling parameters are out of range".into()));
+            return Err(rope_err(arch, "rope scaling parameters are out of range"));
         }
         Ok(Self {
             dims,
@@ -155,6 +92,96 @@ impl RopePlan {
             original_context: original,
         })
     }
+}
+
+fn rope_err(arch: &str, message: &str) -> EngError {
+    EngError::Checkpoint(format!("{arch}: {message}"))
+}
+
+fn parse_rope_dims(header: &GgufHeader, arch: &str) -> Result<usize, EngError> {
+    let dims = match scalar_meta(header, arch, &format!("{arch}.rope.dimension_count"))? {
+        MetaValue::U32(v) => v as usize,
+        _ => return Err(rope_err(arch, "rope.dimension_count is not a u32")),
+    };
+    if dims == 0 || !dims.is_multiple_of(2) {
+        return Err(rope_err(
+            arch,
+            "rope.dimension_count must be even and positive",
+        ));
+    }
+    Ok(dims)
+}
+
+fn parse_rope_scaling(header: &GgufHeader, arch: &str) -> Result<(f32, usize), EngError> {
+    let scaling = format!("{arch}.rope.scaling.type");
+    if header.meta(&scaling).is_none() {
+        // No scaling block: the trained frequencies run unchanged over the model context.
+        let context = match scalar_meta(header, arch, &format!("{arch}.context_length"))? {
+            MetaValue::U32(v) => v as usize,
+            _ => return Err(rope_err(arch, "context_length is not a u32")),
+        };
+        return Ok((1.0, context));
+    }
+    match scalar_meta(header, arch, &scaling)? {
+        MetaValue::String(kind) if kind == "yarn" => {}
+        _ => return Err(rope_err(arch, "only yarn rope scaling is supported")),
+    }
+    let factor = match scalar_meta(header, arch, &format!("{arch}.rope.scaling.factor"))? {
+        MetaValue::F32(v) => v,
+        _ => return Err(rope_err(arch, "rope.scaling.factor is not an f32")),
+    };
+    let original = match scalar_meta(
+        header,
+        arch,
+        &format!("{arch}.rope.scaling.original_context_length"),
+    )? {
+        MetaValue::U32(v) => v as usize,
+        _ => {
+            return Err(rope_err(
+                arch,
+                "rope.scaling.original_context_length is not a u32",
+            ));
+        }
+    };
+    if !(factor.is_finite() && factor > 1.0) || original == 0 {
+        return Err(rope_err(arch, "rope scaling parameters are out of range"));
+    }
+    Ok((factor, original))
+}
+
+fn parse_rope_sections(
+    weights: &GgufWeights,
+    header: &GgufHeader,
+    arch: &str,
+    dims: usize,
+) -> Result<[usize; 4], EngError> {
+    let meta = match header.meta(&format!("{arch}.rope.dimension_sections")) {
+        Some(MetaValue::Array(meta)) => meta,
+        _ => {
+            return Err(rope_err(
+                arch,
+                "rope.dimension_sections is missing or not an array",
+            ));
+        }
+    };
+    if meta.len != 4 || !matches!(meta.elem_type, 4 | 5) {
+        return Err(rope_err(
+            arch,
+            "rope.dimension_sections must hold four sections",
+        ));
+    }
+    let bytes = meta_array_bytes(weights, meta, 16)?;
+    let mut sections = [0usize; 4];
+    for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        sections[i] = u32::from_le_bytes(*chunk) as usize;
+    }
+    if sections.iter().sum::<usize>() != dims / 2 {
+        return Err(rope_err(
+            arch,
+            "rope.dimension_sections must sum to half the rotary dimensions",
+        ));
+    }
+    Ok(sections)
 }
 
 fn scalar_meta(header: &GgufHeader, arch: &str, key: &str) -> Result<MetaValue, EngError> {
