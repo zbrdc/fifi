@@ -11283,7 +11283,7 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
             free as f64 / (1024.0 * 1024.0),
             plan.rows,
             plan.funded_sessions,
-            sessions.max(1),
+            session_limit_label(sessions),
         );
     }
     Ok(PlannedStepRows {
@@ -11294,6 +11294,11 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
         dormant_plan: plan.dormant_plan,
         tier_plan: plan.tier_plan,
     })
+}
+
+/// The session limit as the admission log names it: the global target is no limit; zero prints 1.
+fn session_limit_label(sessions: usize) -> String {
+    crate::family::seq_plan::format_session_target(sessions.max(1), "unbounded")
 }
 
 fn check_step_state_geometry(spec: &StepPlanSpec, state_dims: [usize; 6]) -> Result<(), EngError> {
@@ -11463,6 +11468,13 @@ impl DormantExecConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_limit_label_names_the_unbounded_sentinel() {
+        assert_eq!(session_limit_label(usize::MAX), "unbounded");
+        assert_eq!(session_limit_label(16), "16");
+        assert_eq!(session_limit_label(0), "1");
+    }
 
     fn test_dormant_config(peer: Option<PeerTierConfig>) -> DormantExecConfig {
         DormantExecConfig {
