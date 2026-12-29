@@ -244,7 +244,7 @@ fn gguf_gemm_tiled_matches_single_row_matvec_bit_for_bit_for_all_seven_formats()
         let w_bytes = make_blocks(quant, rows, cols, 7777 + idx as u64 * 131);
         let w_buf = ctx.upload(&w_bytes).unwrap();
 
-        for m in [3usize, 7, 19] {
+        for m in [2usize, 3, 4, 7, 19] {
             let ld_x = cols + 4;
             let ld_y = rows + 3;
             let x: Vec<f32> = (0..m * ld_x)
@@ -279,7 +279,7 @@ fn gguf_gemm_tiled_matches_single_row_matvec_bit_for_bit_for_all_seven_formats()
             let got_tiled = read_f32s(&y_tiled, m * ld_y);
             let y_single = upload_f32s(&ctx, &vec![0.0f32; rows]);
             for t in 0..m {
-                let ref_mode = if quant.block_size() == 32 {
+                let ref_mode = if m <= 4 || quant.block_size() == 32 {
                     MatvecDecodeMode::Vec1
                 } else {
                     MatvecDecodeMode::Scalar
@@ -333,6 +333,237 @@ fn gguf_gemm_tiled_matches_single_row_matvec_bit_for_bit_for_all_seven_formats()
         })
         .expect_err("nonfinite Q4_K scale in tiled gemm16 must fail drain");
     assert!(matches!(err, EngError::BadRequest(_)), "got {err:?}");
+}
+
+#[test]
+fn gguf_matvec_small_m_nonfinite_tail_rows_and_scalar_rollback() {
+    let ctx = MetalContext::new().expect("Metal context");
+    // (a) Non-finite scale refusal for m in {2, 3, 4} under Vec1 leaves the poisoned row unwritten.
+    for (byte_off, label) in [(0usize, "d"), (2usize, "dmin")] {
+        let mut poisoned = make_blocks(MetalQuantType::Q4K, 9, 256, 5151 + byte_off as u64);
+        poisoned[byte_off..byte_off + 2].copy_from_slice(&0x7e00u16.to_le_bytes());
+        let w_bad = ctx.upload(&poisoned).unwrap();
+        for m in [2usize, 3, 4] {
+            let x_buf = upload_f32s(&ctx, &vec![1.0f32; m * 256]);
+            let y_buf = upload_f32s(&ctx, &vec![-123.5f32; m * 9]);
+            let mut frame = ctx.frame();
+            frame
+                .gguf_matvec_mode(
+                    GgufMatvecCall {
+                        shape: DenseGemvShape::packed(m, 9, 256),
+                        quant: MetalQuantType::Q4K,
+                        w: w_bad.range(0, w_bad.bytes()).unwrap(),
+                        x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                        y: y_buf.range(0, y_buf.bytes()).unwrap(),
+                    },
+                    MatvecDecodeMode::Vec1,
+                )
+                .expect("encode poisoned small-m");
+            let err = frame
+                .drain()
+                .expect_err("nonfinite Q4_K scale in small-m must fail drain");
+            assert!(
+                matches!(err, EngError::BadRequest(_)),
+                "{label} m={m} got {err:?}"
+            );
+            let got = read_f32s(&y_buf, m * 9);
+            for t in 0..m {
+                assert_eq!(
+                    got[t * 9],
+                    -123.5f32,
+                    "{label} m={m} t={t} bad row was modified"
+                );
+            }
+        }
+    }
+
+    // (b) Tail rows (1, 7, 9) with padded ld_x/ld_y preserve padding sentinels and match Vec1.
+    let cols = 512usize;
+    for rows in [1usize, 7, 9] {
+        let w_bytes = make_blocks(MetalQuantType::Q4K, rows, cols, 6161 + rows as u64);
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+        let ld_x = cols + 8;
+        let ld_y = rows + 5;
+        for m in [2usize, 3, 4] {
+            let x: Vec<f32> = (0..m * ld_x)
+                .map(|i| (((i * 17 + 5) % 29) as f32 - 14.0) * 0.0625)
+                .collect();
+            let x_buf = upload_f32s(&ctx, &x);
+            let y_buf = upload_f32s(&ctx, &vec![-88.0f32; m * ld_y]);
+            let y_span = ((m - 1) * ld_y + rows) * 4;
+            let mut frame = ctx.frame();
+            frame
+                .gguf_matvec_mode(
+                    GgufMatvecCall {
+                        shape: DenseGemvShape {
+                            m,
+                            rows,
+                            cols,
+                            ld_x,
+                            ld_y,
+                        },
+                        quant: MetalQuantType::Q4K,
+                        w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                        x: x_buf.range(0, ((m - 1) * ld_x + cols) * 4).unwrap(),
+                        y: y_buf.range(0, y_span).unwrap(),
+                    },
+                    MatvecDecodeMode::Vec1,
+                )
+                .expect("small-m tail rows");
+            frame.drain().expect("drain small-m tail rows");
+            let got = read_f32s(&y_buf, m * ld_y);
+            let y_ref = upload_f32s(&ctx, &vec![0.0f32; rows]);
+            for t in 0..m {
+                let mut ref_frame = ctx.frame();
+                ref_frame
+                    .gguf_matvec_mode(
+                        GgufMatvecCall {
+                            shape: DenseGemvShape::packed(1, rows, cols),
+                            quant: MetalQuantType::Q4K,
+                            w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                            x: x_buf.range(t * ld_x * 4, cols * 4).unwrap(),
+                            y: y_ref.range(0, rows * 4).unwrap(),
+                        },
+                        MatvecDecodeMode::Vec1,
+                    )
+                    .expect("ref Vec1");
+                ref_frame.drain().expect("drain ref Vec1");
+                let want = read_f32s(&y_ref, rows);
+                for r in 0..rows {
+                    assert_eq!(
+                        got[t * ld_y + r].to_bits(),
+                        want[r].to_bits(),
+                        "tail Q4K rows={rows} m={m} t={t} r={r}"
+                    );
+                }
+                for pad in rows..ld_y {
+                    assert_eq!(got[t * ld_y + pad], -88.0f32);
+                }
+            }
+        }
+    }
+
+    // (b2) Multi-iteration b += 2u loop (cols=1024, n_blocks=4) for Q4K and Q6K at m in {2, 3, 4}.
+    for (idx, quant) in [MetalQuantType::Q4K, MetalQuantType::Q6K]
+        .into_iter()
+        .enumerate()
+    {
+        let cols = 1024usize;
+        let rows = 9usize;
+        let w_bytes = make_blocks(quant, rows, cols, 6501 + idx as u64 * 23);
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+        for m in [2usize, 3, 4] {
+            let x: Vec<f32> = (0..m * cols)
+                .map(|i| (((i * 19 + 3) % 37) as f32 - 18.0) * 0.05)
+                .collect();
+            let x_buf = upload_f32s(&ctx, &x);
+            let y_buf = upload_f32s(&ctx, &vec![-44.0f32; m * rows]);
+            let mut frame = ctx.frame();
+            frame
+                .gguf_matvec_mode(
+                    GgufMatvecCall {
+                        shape: DenseGemvShape::packed(m, rows, cols),
+                        quant,
+                        w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                        x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                        y: y_buf.range(0, y_buf.bytes()).unwrap(),
+                    },
+                    MatvecDecodeMode::Vec1,
+                )
+                .expect("small-m multi-iter");
+            frame.drain().expect("drain small-m multi-iter");
+            let got = read_f32s(&y_buf, m * rows);
+            let y_ref = upload_f32s(&ctx, &vec![0.0f32; rows]);
+            for t in 0..m {
+                let mut ref_frame = ctx.frame();
+                ref_frame
+                    .gguf_matvec_mode(
+                        GgufMatvecCall {
+                            shape: DenseGemvShape::packed(1, rows, cols),
+                            quant,
+                            w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                            x: x_buf.range(t * cols * 4, cols * 4).unwrap(),
+                            y: y_ref.range(0, rows * 4).unwrap(),
+                        },
+                        MatvecDecodeMode::Vec1,
+                    )
+                    .expect("ref multi-iter Vec1");
+                ref_frame.drain().expect("drain ref multi-iter Vec1");
+                let want = read_f32s(&y_ref, rows);
+                for r in 0..rows {
+                    assert_eq!(
+                        got[t * rows + r].to_bits(),
+                        want[r].to_bits(),
+                        "multi-iter {quant:?} m={m} t={t} r={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    // (c) Scalar rollback for m in {2, 3, 4}: Q4K matches Scalar m=1 bit-for-bit, and Q80
+    // (DotQ80::accum_tile) matches Vec1 m=1 bit-for-bit.
+    for (idx, quant) in [MetalQuantType::Q4K, MetalQuantType::Q80]
+        .into_iter()
+        .enumerate()
+    {
+        let cols = if quant.block_size() == 32 { 288 } else { 512 };
+        let rows = 11usize;
+        let ref_mode = if quant.block_size() == 32 {
+            MatvecDecodeMode::Vec1
+        } else {
+            MatvecDecodeMode::Scalar
+        };
+        let w_bytes = make_blocks(quant, rows, cols, 7171 + idx as u64 * 41);
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+        for m in [2usize, 3, 4] {
+            let x: Vec<f32> = (0..m * cols)
+                .map(|i| (((i * 23 + 9) % 31) as f32 - 15.0) * 0.05)
+                .collect();
+            let x_buf = upload_f32s(&ctx, &x);
+            let y_buf = upload_f32s(&ctx, &vec![-66.0f32; m * rows]);
+            let mut frame = ctx.frame();
+            frame
+                .gguf_matvec_mode(
+                    GgufMatvecCall {
+                        shape: DenseGemvShape::packed(m, rows, cols),
+                        quant,
+                        w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                        x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                        y: y_buf.range(0, y_buf.bytes()).unwrap(),
+                    },
+                    MatvecDecodeMode::Scalar,
+                )
+                .expect("scalar rollback small-m");
+            frame.drain().expect("drain scalar rollback small-m");
+            let got = read_f32s(&y_buf, m * rows);
+            let y_ref = upload_f32s(&ctx, &vec![0.0f32; rows]);
+            for t in 0..m {
+                let mut ref_frame = ctx.frame();
+                ref_frame
+                    .gguf_matvec_mode(
+                        GgufMatvecCall {
+                            shape: DenseGemvShape::packed(1, rows, cols),
+                            quant,
+                            w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                            x: x_buf.range(t * cols * 4, cols * 4).unwrap(),
+                            y: y_ref.range(0, rows * 4).unwrap(),
+                        },
+                        ref_mode,
+                    )
+                    .expect("ref rollback m=1");
+                ref_frame.drain().expect("drain ref rollback m=1");
+                let want = read_f32s(&y_ref, rows);
+                for r in 0..rows {
+                    assert_eq!(
+                        got[t * rows + r].to_bits(),
+                        want[r].to_bits(),
+                        "scalar rollback {quant:?} m={m} t={t} r={r}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -740,6 +971,126 @@ fn gguf_matvec_decode_ab_bandwidth() {
             let us = (gpu_ns as f64 / iters as f64) / 1e3;
             let gbps = (bytes_moved / (us * 1e-6)) / 1e9;
             println!("MATVEC_AB case={label} mode={mname:6} gpu_us={us:8.1} eff_gbps={gbps:6.1}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "prints M4 Max GPU bandwidth A/B for m=1..=4 dot_vec_m vs gguf_gemm4"]
+fn gguf_matvec_small_m_ab_bandwidth() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let cases = [
+        (
+            "muse_ffn_up_19968x6656_q4k",
+            MetalQuantType::Q4K,
+            19968usize,
+            6656usize,
+        ),
+        (
+            "muse_ffn_down_6656x19968_q4k",
+            MetalQuantType::Q4K,
+            6656usize,
+            19968usize,
+        ),
+        (
+            "muse_lmhead_202048x6656_q4k",
+            MetalQuantType::Q4K,
+            202048usize,
+            6656usize,
+        ),
+        (
+            "q36_dense_8192x2048_q80",
+            MetalQuantType::Q80,
+            8192usize,
+            2048usize,
+        ),
+        (
+            "q36_lmhead_248320x2048_q6k",
+            MetalQuantType::Q6K,
+            248320usize,
+            2048usize,
+        ),
+        (
+            "mellum_lmhead_98304x2304_q80",
+            MetalQuantType::Q80,
+            98304usize,
+            2304usize,
+        ),
+    ];
+    let iters = 16usize;
+    {
+        let spin_w = ctx
+            .upload(&make_blocks(MetalQuantType::Q80, 16384, 2048, 777))
+            .unwrap();
+        let spin_x = upload_f32s(&ctx, &vec![0.05f32; 2048]);
+        let spin_y = upload_f32s(&ctx, &vec![0.0f32; 16384]);
+        let mut spin = ctx.frame();
+        for _ in 0..32 {
+            spin.gguf_matvec_mode(
+                GgufMatvecCall {
+                    shape: DenseGemvShape::packed(1, 16384, 2048),
+                    quant: MetalQuantType::Q80,
+                    w: spin_w.range(0, spin_w.bytes()).unwrap(),
+                    x: spin_x.range(0, spin_x.bytes()).unwrap(),
+                    y: spin_y.range(0, spin_y.bytes()).unwrap(),
+                },
+                MatvecDecodeMode::Vec1,
+            )
+            .unwrap();
+        }
+        spin.drain().unwrap();
+    }
+    for (label, quant, rows, cols) in cases {
+        let w_bytes = make_blocks(quant, rows, cols, 54321);
+        let bytes_moved = w_bytes.len() as f64;
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+        let x_buf = upload_f32s(&ctx, &vec![0.05f32; 4 * cols]);
+        let y_buf = upload_f32s(&ctx, &vec![0.0f32; 4 * rows]);
+        let configs: &[(usize, &str, MatvecDecodeMode)] = &[
+            (1, "vec1", MatvecDecodeMode::Vec1),
+            (2, "vec1", MatvecDecodeMode::Vec1),
+            (3, "vec1", MatvecDecodeMode::Vec1),
+            (4, "vec1", MatvecDecodeMode::Vec1),
+            (2, "scalar", MatvecDecodeMode::Scalar),
+            (3, "scalar", MatvecDecodeMode::Scalar),
+            (4, "scalar", MatvecDecodeMode::Scalar),
+        ];
+        for &(m, mname, mode) in configs {
+            let mut warm = ctx.frame();
+            warm.gguf_matvec_mode(
+                GgufMatvecCall {
+                    shape: DenseGemvShape::packed(m, rows, cols),
+                    quant,
+                    w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                    x: x_buf.range(0, m * cols * 4).unwrap(),
+                    y: y_buf.range(0, m * rows * 4).unwrap(),
+                },
+                mode,
+            )
+            .unwrap();
+            warm.drain().unwrap();
+
+            let mut frame = ctx.frame();
+            for _ in 0..iters {
+                frame
+                    .gguf_matvec_mode(
+                        GgufMatvecCall {
+                            shape: DenseGemvShape::packed(m, rows, cols),
+                            quant,
+                            w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                            x: x_buf.range(0, m * cols * 4).unwrap(),
+                            y: y_buf.range(0, m * rows * 4).unwrap(),
+                        },
+                        mode,
+                    )
+                    .unwrap();
+            }
+            let gpu_ns = frame.drain().unwrap();
+            let us = (gpu_ns as f64 / iters as f64) / 1e3;
+            let gbps = (bytes_moved / (us * 1e-6)) / 1e9;
+            println!(
+                "SMALL_M_AB case={label} m={m} mode={mname:6} gpu_us={us:8.1} eff_gbps={gbps:6.1}"
+            );
         }
     }
 }

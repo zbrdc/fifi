@@ -117,6 +117,7 @@ impl MatvecDecodeMode {
 
 struct QuantKernels {
     dense_decode: [&'static str; 4],
+    dense_small_m: [&'static str; 3],
     gemm4: &'static str,
     gemm8: &'static str,
     gemm16: &'static str,
@@ -130,6 +131,11 @@ const QUANT_KERNELS: [QuantKernels; 7] = [
             "gguf_matvec_vec1_q8_0",
             "gguf_matvec_vec2_q8_0",
             "gguf_matvec_vec4_q8_0",
+        ],
+        dense_small_m: [
+            "gguf_matvec_m2_q8_0",
+            "gguf_matvec_m3_q8_0",
+            "gguf_matvec_m4_q8_0",
         ],
         gemm4: "gguf_gemm4_q8_0",
         gemm8: "gguf_gemm8_q8_0",
@@ -148,6 +154,11 @@ const QUANT_KERNELS: [QuantKernels; 7] = [
             "gguf_matvec_vec2_q4_0",
             "gguf_matvec_vec4_q4_0",
         ],
+        dense_small_m: [
+            "gguf_matvec_m2_q4_0",
+            "gguf_matvec_m3_q4_0",
+            "gguf_matvec_m4_q4_0",
+        ],
         gemm4: "gguf_gemm4_q4_0",
         gemm8: "gguf_gemm8_q4_0",
         gemm16: "gguf_gemm16_q4_0",
@@ -164,6 +175,11 @@ const QUANT_KERNELS: [QuantKernels; 7] = [
             "gguf_matvec_vec1_q5_0",
             "gguf_matvec_vec2_q5_0",
             "gguf_matvec_vec4_q5_0",
+        ],
+        dense_small_m: [
+            "gguf_matvec_m2_q5_0",
+            "gguf_matvec_m3_q5_0",
+            "gguf_matvec_m4_q5_0",
         ],
         gemm4: "gguf_gemm4_q5_0",
         gemm8: "gguf_gemm8_q5_0",
@@ -182,6 +198,11 @@ const QUANT_KERNELS: [QuantKernels; 7] = [
             "gguf_matvec_vec2_q4_k",
             "gguf_matvec_vec4_q4_k",
         ],
+        dense_small_m: [
+            "gguf_matvec_m2_q4_k",
+            "gguf_matvec_m3_q4_k",
+            "gguf_matvec_m4_q4_k",
+        ],
         gemm4: "gguf_gemm4_q4_k",
         gemm8: "gguf_gemm8_q4_k",
         gemm16: "gguf_gemm16_q4_k",
@@ -198,6 +219,11 @@ const QUANT_KERNELS: [QuantKernels; 7] = [
             "gguf_matvec_vec1_q5_k",
             "gguf_matvec_vec2_q5_k",
             "gguf_matvec_vec4_q5_k",
+        ],
+        dense_small_m: [
+            "gguf_matvec_m2_q5_k",
+            "gguf_matvec_m3_q5_k",
+            "gguf_matvec_m4_q5_k",
         ],
         gemm4: "gguf_gemm4_q5_k",
         gemm8: "gguf_gemm8_q5_k",
@@ -216,6 +242,11 @@ const QUANT_KERNELS: [QuantKernels; 7] = [
             "gguf_matvec_vec2_q6_k",
             "gguf_matvec_vec4_q6_k",
         ],
+        dense_small_m: [
+            "gguf_matvec_m2_q6_k",
+            "gguf_matvec_m3_q6_k",
+            "gguf_matvec_m4_q6_k",
+        ],
         gemm4: "gguf_gemm4_q6_k",
         gemm8: "gguf_gemm8_q6_k",
         gemm16: "gguf_gemm16_q6_k",
@@ -232,6 +263,11 @@ const QUANT_KERNELS: [QuantKernels; 7] = [
             "gguf_matvec_vec1_mxfp4",
             "gguf_matvec_vec2_mxfp4",
             "gguf_matvec_vec4_mxfp4",
+        ],
+        dense_small_m: [
+            "gguf_matvec_m2_mxfp4",
+            "gguf_matvec_m3_mxfp4",
+            "gguf_matvec_m4_mxfp4",
         ],
         gemm4: "gguf_gemm4_mxfp4",
         gemm8: "gguf_gemm8_mxfp4",
@@ -380,6 +416,9 @@ impl MetalQuantType {
                 1,
                 mode.threadgroup_size(),
             ),
+            2..=4 if !matches!(mode, MatvecDecodeMode::Scalar) => {
+                (k.dense_small_m[m - 2], ROWS_PER_THREADGROUP, m, THREADGROUP)
+            }
             2..=4 => (k.gemm4, ROWS_PER_THREADGROUP, 4, THREADGROUP),
             5..=8 => (k.gemm8, ROWS_PER_THREADGROUP, 8, THREADGROUP),
             48.. if use_mma

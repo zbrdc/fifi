@@ -9,10 +9,12 @@
 //   - Q5_K  (256 vals, 176 bytes/block)
 //   - Q6_K  (256 vals, 210 bytes/block)
 //
-// Single-row decode (`gguf_matvec_*`) uses one SIMD group (32 lanes) per weight row. Multi-row
-// prefill (`gguf_gemm{4,8,16}_*`) caches a BM x 256 activation tile in threadgroup memory and
-// decodes each quantized weight block once across all BM rows in exact single-row FMA order,
-// cutting weight bandwidth by up to 16x while preserving bit-exact parity with m=1 decode.
+// Single-row decode (`gguf_matvec_*`) uses one SIMD group (32 lanes) per weight row. Small-batch
+// decode (`gguf_matvec_m{2,3,4}_*`) stages a BM x 512 activation tile in threadgroup memory and
+// uses vectorized `accum_tile_vec` matching `Vec1` FMA order. Multi-row prefill
+// (`gguf_gemm{4,8,16}_*`) caches a BM x 256 activation tile in threadgroup memory and decodes each
+// quantized weight block once across all BM rows in exact single-row FMA order, cutting weight
+// bandwidth by up to 16x while preserving bit-exact parity with m=1 decode.
 // Non-finite block scales set the frame's nonfinite flag and leave the row unwritten. Out-of-range
 // expert ids (< 0 or >= n_expert) write quiet NaN 0x7fc00000 without touching w_stack.
 
@@ -61,6 +63,7 @@ struct GgufGroupedExpertParams {
 constant constexpr uint kLanes = 32u;
 constant constexpr uint kGroups = 8u;
 constant constexpr uint kTileCols = 256u;
+constant constexpr uint kSmallTileCols = 512u;
 constant constexpr uint kQuietNaNBits = 0x7fc00000u;
 
 static inline float rd_half(device const uchar *p) {
@@ -144,6 +147,33 @@ struct DotQ80 {
         s = fma(float(q4.y), xv.y, s);
         s = fma(float(q4.x), xv.x, s);
         acc[r] = fma(d, s, acc[r]);
+      }
+    }
+  }
+
+  template <uint BM, uint TILE_COLS>
+  static inline void accum_tile_vec(device const uchar *wrow, uint col_base, uint col_rem,
+                                    uint lane, threadgroup const float *x_tile,
+                                    thread float (&acc)[BM], thread bool &bad) {
+    const uint b_base = col_base / 32u;
+    const uint n_sub = col_rem / 32u;
+    const uint blk_in_step = lane >> 3u;
+    const uint q_off = (lane & 7u) * 4u;
+    for (uint sb = blk_in_step; sb < n_sub; sb += 4u) {
+      device const uchar *blk = wrow + size_t(b_base + sb) * 34u;
+      const float d = float(*(device const half *)blk);
+      bad |= !isfinite(d);
+      const ushort2 q16 = ushort2(*(device const packed_ushort2 *)(blk + 2u + q_off));
+      const char4 q4 = as_type<char4>(q16);
+      const uint x_col = sb * 32u + q_off;
+      for (uint t = 0u; t < BM; ++t) {
+        const float4 xv =
+            float4(*(threadgroup const packed_float4 *)(x_tile + t * TILE_COLS + x_col));
+        float s = float(q4.w) * xv.w;
+        s = fma(float(q4.z), xv.z, s);
+        s = fma(float(q4.y), xv.y, s);
+        s = fma(float(q4.x), xv.x, s);
+        acc[t] = fma(d, s, acc[t]);
       }
     }
   }
@@ -286,6 +316,39 @@ struct DotQ40 {
     }
   }
 
+  template <uint BM, uint TILE_COLS>
+  static inline void accum_tile_vec(device const uchar *wrow, uint col_base, uint col_rem,
+                                    uint lane, threadgroup const float *x_tile,
+                                    thread float (&acc)[BM], thread bool &bad) {
+    const uint b_base = col_base / 32u;
+    const uint n_sub = col_rem / 32u;
+    const uint blk_in_step = lane >> 3u;
+    const uint k = lane & 7u;
+    for (uint sb = blk_in_step; sb < n_sub; sb += 4u) {
+      device const uchar *blk = wrow + size_t(b_base + sb) * 18u;
+      const float d = float(*(device const half *)blk);
+      bad |= !isfinite(d);
+      const uint q16 = uint(*(device const ushort *)(blk + 2u + 2u * k));
+      const uint b0 = q16 & 0xFFu;
+      const uint b1 = q16 >> 8u;
+      const float w0 = float(int(b0 & 0x0Fu) - 8);
+      const float w1 = float(int(b1 & 0x0Fu) - 8);
+      const float w2 = float(int(b0 >> 4u) - 8);
+      const float w3 = float(int(b1 >> 4u) - 8);
+      const uint x_col = sb * 32u + 2u * k;
+      for (uint t = 0u; t < BM; ++t) {
+        threadgroup const float *xb = x_tile + t * TILE_COLS + x_col;
+        const float2 x_lo = float2(*(threadgroup const packed_float2 *)xb);
+        const float2 x_hi = float2(*(threadgroup const packed_float2 *)(xb + 16u));
+        float s = w0 * x_lo.x;
+        s = fma(w1, x_lo.y, s);
+        s = fma(w2, x_hi.x, s);
+        s = fma(w3, x_hi.y, s);
+        acc[t] = fma(d, s, acc[t]);
+      }
+    }
+  }
+
   template <uint BM>
   static inline void accum_tile(device const uchar *wrow, uint col_base, uint col_rem, uint lane,
                                 threadgroup const float *x_tile, thread float (&acc)[BM],
@@ -418,6 +481,43 @@ struct DotQ50 {
         s = fma(float(int(v2) - 16), x_hi.x, s);
         s = fma(float(int(v3) - 16), x_hi.y, s);
         acc[r] = fma(d, s, acc[r]);
+      }
+    }
+  }
+
+  template <uint BM, uint TILE_COLS>
+  static inline void accum_tile_vec(device const uchar *wrow, uint col_base, uint col_rem,
+                                    uint lane, threadgroup const float *x_tile,
+                                    thread float (&acc)[BM], thread bool &bad) {
+    const uint b_base = col_base / 32u;
+    const uint n_sub = col_rem / 32u;
+    const uint blk_in_step = lane >> 3u;
+    const uint k = lane & 7u;
+    const uint lo_bit = 2u * k;
+    const uint hi_bit = 16u + 2u * k;
+    for (uint sb = blk_in_step; sb < n_sub; sb += 4u) {
+      device const uchar *blk = wrow + size_t(b_base + sb) * 22u;
+      const float d = float(*(device const half *)blk);
+      bad |= !isfinite(d);
+      const ushort2 qh16 = ushort2(*(device const packed_ushort2 *)(blk + 2u));
+      const uint qh = uint(qh16.x) | (uint(qh16.y) << 16u);
+      const uint q16 = uint(*(device const ushort *)(blk + 6u + 2u * k));
+      const uint b0 = q16 & 0xFFu;
+      const uint b1 = q16 >> 8u;
+      const float w0 = float(int((b0 & 0x0Fu) | (((qh >> lo_bit) & 1u) << 4u)) - 16);
+      const float w1 = float(int((b1 & 0x0Fu) | (((qh >> (lo_bit + 1u)) & 1u) << 4u)) - 16);
+      const float w2 = float(int((b0 >> 4u) | (((qh >> hi_bit) & 1u) << 4u)) - 16);
+      const float w3 = float(int((b1 >> 4u) | (((qh >> (hi_bit + 1u)) & 1u) << 4u)) - 16);
+      const uint x_col = sb * 32u + lo_bit;
+      for (uint t = 0u; t < BM; ++t) {
+        threadgroup const float *xb = x_tile + t * TILE_COLS + x_col;
+        const float2 x_lo = float2(*(threadgroup const packed_float2 *)xb);
+        const float2 x_hi = float2(*(threadgroup const packed_float2 *)(xb + 16u));
+        float s = w0 * x_lo.x;
+        s = fma(w1, x_lo.y, s);
+        s = fma(w2, x_hi.x, s);
+        s = fma(w3, x_hi.y, s);
+        acc[t] = fma(d, s, acc[t]);
       }
     }
   }
@@ -606,6 +706,78 @@ struct DotQ4K {
         acc[r] = fma(d * float(sc_hi), sd_hi, acc[r]);
         acc[r] = fma(-dmin * float(mn_hi), sx_hi, acc[r]);
       }
+    }
+  }
+
+  template <uint BM, uint TILE_COLS>
+  static inline void accum_tile_vec(device const uchar *wrow, uint col_base, uint col_rem,
+                                    uint lane, threadgroup const float *x_tile,
+                                    thread float (&acc)[BM], thread bool &bad) {
+    const uint n_blk = col_rem / 256u;
+    const uint blk_in_step = lane >> 4u;
+    if (blk_in_step >= n_blk) return;
+    const uint b = (col_base / 256u) + blk_in_step;
+    const uint l16 = lane & 15u;
+    const uint pair = l16 >> 2u;       // 0..3 -> sub-blocks (2*pair, 2*pair + 1)
+    const uint off = (l16 & 3u) * 8u;  // 0, 8, 16, 24
+    const uint qs_base = 16u + 32u * pair + off;
+    const uint x_lo_off = (2u * pair) * 32u + off;
+    const uint x_hi_off = x_lo_off + 32u;
+    const bool upper_pair = (pair >= 2u);
+    const uint sh0 = 16u * (pair & 1u);
+    device const uchar *blk = wrow + size_t(b) * 144u;
+    const half2 dd = *(device const half2 *)blk;
+    const float d = float(dd.x);
+    const float dmin = float(dd.y);
+    bad |= !isfinite(d) || !isfinite(dmin);
+    device const uint *sc32 = (device const uint *)(blk + 4u);
+    const uint s0 = sc32[0];
+    const uint s1 = sc32[1];
+    uint sc_lo, mn_lo, sc_hi, mn_hi;
+    if (!upper_pair) {
+      sc_lo = (s0 >> sh0) & 63u;
+      sc_hi = (s0 >> (sh0 + 8u)) & 63u;
+      mn_lo = (s1 >> sh0) & 63u;
+      mn_hi = (s1 >> (sh0 + 8u)) & 63u;
+    } else {
+      const uint s2 = sc32[2];
+      const uint b0_lo = (s0 >> sh0) & 0xFFu;
+      const uint b0_hi = (s0 >> (sh0 + 8u)) & 0xFFu;
+      const uint b1_lo = (s1 >> sh0) & 0xFFu;
+      const uint b1_hi = (s1 >> (sh0 + 8u)) & 0xFFu;
+      const uint b2_lo = (s2 >> sh0) & 0xFFu;
+      const uint b2_hi = (s2 >> (sh0 + 8u)) & 0xFFu;
+      sc_lo = (b2_lo & 0x0Fu) | ((b0_lo >> 6u) << 4u);
+      mn_lo = (b2_lo >> 4u) | ((b1_lo >> 6u) << 4u);
+      sc_hi = (b2_hi & 0x0Fu) | ((b0_hi >> 6u) << 4u);
+      mn_hi = (b2_hi >> 4u) | ((b1_hi >> 6u) << 4u);
+    }
+    const float d_sc_lo = d * float(sc_lo);
+    const float neg_d_mn_lo = -dmin * float(mn_lo);
+    const float d_sc_hi = d * float(sc_hi);
+    const float neg_d_mn_hi = -dmin * float(mn_hi);
+    const uint2 q2 = uint2(*(device const packed_uint2 *)(blk + qs_base));
+    const uchar4 bl0 = as_type<uchar4>(q2.x & 0x0F0F0F0Fu);
+    const uchar4 bl1 = as_type<uchar4>(q2.y & 0x0F0F0F0Fu);
+    const uchar4 bh0 = as_type<uchar4>((q2.x >> 4u) & 0x0F0F0F0Fu);
+    const uchar4 bh1 = as_type<uchar4>((q2.y >> 4u) & 0x0F0F0F0Fu);
+    const uint x_blk_base = blk_in_step * 256u;
+    for (uint t = 0u; t < BM; ++t) {
+      threadgroup const float *xb = x_tile + t * TILE_COLS + x_blk_base;
+      const float4 x_lo0 = float4(*(threadgroup const packed_float4 *)(xb + x_lo_off));
+      const float4 x_lo1 = float4(*(threadgroup const packed_float4 *)(xb + x_lo_off + 4u));
+      const float4 x_hi0 = float4(*(threadgroup const packed_float4 *)(xb + x_hi_off));
+      const float4 x_hi1 = float4(*(threadgroup const packed_float4 *)(xb + x_hi_off + 4u));
+      const float sx_lo = ((x_lo0.x + x_lo0.y) + (x_lo0.z + x_lo0.w)) +
+                          ((x_lo1.x + x_lo1.y) + (x_lo1.z + x_lo1.w));
+      const float sx_hi = ((x_hi0.x + x_hi0.y) + (x_hi0.z + x_hi0.w)) +
+                          ((x_hi1.x + x_hi1.y) + (x_hi1.z + x_hi1.w));
+      const float sd_lo = metal::dot(float4(bl0), x_lo0) + metal::dot(float4(bl1), x_lo1);
+      const float sd_hi = metal::dot(float4(bh0), x_hi0) + metal::dot(float4(bh1), x_hi1);
+      acc[t] = fma(d_sc_lo, sd_lo, acc[t]);
+      acc[t] = fma(neg_d_mn_lo, sx_lo, acc[t]);
+      acc[t] = fma(d_sc_hi, sd_hi, acc[t]);
+      acc[t] = fma(neg_d_mn_hi, sx_hi, acc[t]);
     }
   }
 
@@ -946,6 +1118,65 @@ struct DotQ5K {
     }
   }
 
+  template <uint BM, uint TILE_COLS>
+  static inline void accum_tile_vec(device const uchar *wrow, uint col_base, uint col_rem,
+                                    uint lane, threadgroup const float *x_tile,
+                                    thread float (&acc)[BM], thread bool &bad) {
+    const uint n_blk = col_rem / 256u;
+    const uint sub = lane >> 2u;
+    const uint off = (lane & 3u) * 8u;
+    const uint qh_base = 16u + off;
+    const uint qs_base = 48u + 32u * (sub >> 1u) + off;
+    const uint nib_shift = 4u * (sub & 1u);
+    const uint x_lane_off = sub * 32u + off;
+    for (uint sb = 0u; sb < n_blk; ++sb) {
+      const uint b = (col_base / 256u) + sb;
+      device const uchar *blk = wrow + size_t(b) * 176u;
+      const half2 dd = *(device const half2 *)blk;
+      const float d = float(dd.x);
+      const float dmin = float(dd.y);
+      bad |= !isfinite(d) || !isfinite(dmin);
+      device const uint *sc32 = (device const uint *)(blk + 4u);
+      uint sc = 0u;
+      uint mn = 0u;
+      scale_min_k4_vec(sc32[0], sc32[1], sc32[2], sub, sc, mn);
+      const float d_sc = d * float(sc);
+      const float d_mn = dmin * float(mn);
+      const uint2 qh2 = uint2(*(device const packed_uint2 *)(blk + qh_base));
+      const uint2 qs2 = uint2(*(device const packed_uint2 *)(blk + qs_base));
+      const uchar4 ql = as_type<uchar4>(((qs2.x >> nib_shift) & 0x0F0F0F0Fu) |
+                                        (((qh2.x >> sub) & 0x01010101u) << 4u));
+      const uchar4 qh = as_type<uchar4>(((qs2.y >> nib_shift) & 0x0F0F0F0Fu) |
+                                        (((qh2.y >> sub) & 0x01010101u) << 4u));
+      const uint x_col = sb * 256u + x_lane_off;
+      for (uint t = 0u; t < BM; ++t) {
+        threadgroup const float *xp = x_tile + t * TILE_COLS + x_col;
+        const float4 x0 = float4(*(threadgroup const packed_float4 *)xp);
+        const float4 x1 = float4(*(threadgroup const packed_float4 *)(xp + 4u));
+        float sx = 0.0f;
+        sx += x0.x;
+        sx += x0.y;
+        sx += x0.z;
+        sx += x0.w;
+        sx += x1.x;
+        sx += x1.y;
+        sx += x1.z;
+        sx += x1.w;
+        float sd = 0.0f;
+        sd = fma(float(ql.x), x0.x, sd);
+        sd = fma(float(ql.y), x0.y, sd);
+        sd = fma(float(ql.z), x0.z, sd);
+        sd = fma(float(ql.w), x0.w, sd);
+        sd = fma(float(qh.x), x1.x, sd);
+        sd = fma(float(qh.y), x1.y, sd);
+        sd = fma(float(qh.z), x1.z, sd);
+        sd = fma(float(qh.w), x1.w, sd);
+        acc[t] = fma(d_sc, sd, acc[t]);
+        acc[t] = fma(-d_mn, sx, acc[t]);
+      }
+    }
+  }
+
   template <uint BM>
   static inline void accum_tile(device const uchar *wrow, uint col_base, uint /*col_rem*/,
                                 uint lane, threadgroup const float *x_tile, thread float (&acc)[BM],
@@ -1133,6 +1364,61 @@ struct DotQ6K {
         acc[r] = fma(scale_lo, sd_lo, acc[r]);
         acc[r] = fma(scale_hi, sd_hi, acc[r]);
       }
+    }
+  }
+
+  template <uint BM, uint TILE_COLS>
+  static inline void accum_tile_vec(device const uchar *wrow, uint col_base, uint col_rem,
+                                    uint lane, threadgroup const float *x_tile,
+                                    thread float (&acc)[BM], thread bool &bad) {
+    const uint n_blk = col_rem / 256u;
+    const uint blk_in_step = lane >> 4u;
+    if (blk_in_step >= n_blk) return;
+    const uint b = (col_base / 256u) + blk_in_step;
+    const uint l16 = lane & 15u;
+    const uint h = l16 >> 3u;
+    const uint q01 = (l16 >> 2u) & 1u;
+    const uint off = (l16 & 3u) * 8u;
+    const uint ql_base = 64u * h + 32u * q01 + off;
+    const uint qh_base = 128u + 32u * h + off;
+    const uint qh_shift_lo = 2u * q01;
+    const uint qh_shift_hi = 2u * (q01 + 2u);
+    const uint scale_idx_lo = 8u * h + 2u * q01 + (off >> 4u);
+    const uint scale_idx_hi = scale_idx_lo + 4u;
+    const uint x_lo_off = (4u * h + q01) * 32u + off;
+    const uint x_hi_off = x_lo_off + 64u;
+    device const uchar *blk = wrow + size_t(b) * 210u;
+    const float d = float(*(device const half *)(blk + 208u));
+    bad |= !isfinite(d);
+    const float scale_lo = d * float(as_type<char>(blk[192u + scale_idx_lo]));
+    const float scale_hi = d * float(as_type<char>(blk[192u + scale_idx_hi]));
+    const ushort4 ql4 = ushort4(*(device const packed_ushort4 *)(blk + ql_base));
+    const ushort4 qh4 = ushort4(*(device const packed_ushort4 *)(blk + qh_base));
+    const uint ql_u0 = uint(ql4.x) | (uint(ql4.y) << 16u);
+    const uint ql_u1 = uint(ql4.z) | (uint(ql4.w) << 16u);
+    const uint qh_u0 = uint(qh4.x) | (uint(qh4.y) << 16u);
+    const uint qh_u1 = uint(qh4.z) | (uint(qh4.w) << 16u);
+    const uchar4 bl0 =
+        as_type<uchar4>((ql_u0 & 0x0F0F0F0Fu) | (((qh_u0 >> qh_shift_lo) & 0x03030303u) << 4u));
+    const uchar4 bl1 =
+        as_type<uchar4>((ql_u1 & 0x0F0F0F0Fu) | (((qh_u1 >> qh_shift_lo) & 0x03030303u) << 4u));
+    const uchar4 bh0 = as_type<uchar4>(((ql_u0 >> 4u) & 0x0F0F0F0Fu) |
+                                       (((qh_u0 >> qh_shift_hi) & 0x03030303u) << 4u));
+    const uchar4 bh1 = as_type<uchar4>(((ql_u1 >> 4u) & 0x0F0F0F0Fu) |
+                                       (((qh_u1 >> qh_shift_hi) & 0x03030303u) << 4u));
+    const uint x_blk_base = blk_in_step * 256u;
+    for (uint t = 0u; t < BM; ++t) {
+      threadgroup const float *xb = x_tile + t * TILE_COLS + x_blk_base;
+      const float4 x_lo0 = float4(*(threadgroup const packed_float4 *)(xb + x_lo_off));
+      const float4 x_lo1 = float4(*(threadgroup const packed_float4 *)(xb + x_lo_off + 4u));
+      const float4 x_hi0 = float4(*(threadgroup const packed_float4 *)(xb + x_hi_off));
+      const float4 x_hi1 = float4(*(threadgroup const packed_float4 *)(xb + x_hi_off + 4u));
+      const float sd_lo =
+          metal::dot(float4(bl0) - 32.0f, x_lo0) + metal::dot(float4(bl1) - 32.0f, x_lo1);
+      const float sd_hi =
+          metal::dot(float4(bh0) - 32.0f, x_hi0) + metal::dot(float4(bh1) - 32.0f, x_hi1);
+      acc[t] = fma(scale_lo, sd_lo, acc[t]);
+      acc[t] = fma(scale_hi, sd_hi, acc[t]);
     }
   }
 
@@ -1326,6 +1612,70 @@ struct DotMxfp4 {
     }
   }
 
+  template <uint BM, uint TILE_COLS>
+  static inline void accum_tile_vec(device const uchar *wrow, uint col_base, uint col_rem,
+                                    uint lane, threadgroup const float *x_tile,
+                                    thread float (&acc)[BM], thread bool &bad) {
+    const uint b_base = col_base / 32u;
+    const uint n_sub = col_rem / 32u;
+    const uint blk_in_step = lane >> 3u;
+    const uint k = lane & 7u;
+    float acc_sub[BM];
+    for (uint t = 0u; t < BM; ++t) {
+      acc_sub[t] = 0.0f;
+    }
+    bool has_sub = false;
+    for (uint sb = blk_in_step; sb < n_sub; sb += 4u) {
+      device const uchar *blk = wrow + size_t(b_base + sb) * 17u;
+      const uint e = uint(blk[0]);
+      const uint b0 = uint(blk[1u + 2u * k]);
+      const uint b1 = uint(blk[2u + 2u * k]);
+      const float w0 = kMxfp4Values[b0 & 0x0Fu];
+      const float w1 = kMxfp4Values[b1 & 0x0Fu];
+      const float w2 = kMxfp4Values[b0 >> 4u];
+      const float w3 = kMxfp4Values[b1 >> 4u];
+      const uint x_col = sb * 32u + 2u * k;
+      if (e >= 32u) {
+        const float d = as_type<float>((e - 1u) << 23u);
+        bad |= !isfinite(d);
+        for (uint t = 0u; t < BM; ++t) {
+          threadgroup const float *xb = x_tile + t * TILE_COLS + x_col;
+          const float2 x_lo = float2(*(threadgroup const packed_float2 *)xb);
+          const float2 x_hi = float2(*(threadgroup const packed_float2 *)(xb + 16u));
+          float s = w0 * x_lo.x;
+          s = fma(w1, x_lo.y, s);
+          s = fma(w2, x_hi.x, s);
+          s = fma(w3, x_hi.y, s);
+          acc[t] = fma(d, s, acc[t]);
+        }
+      } else {
+        has_sub = true;
+        const float d_hi = as_type<float>((e + 23u) << 23u);
+        for (uint t = 0u; t < BM; ++t) {
+          threadgroup const float *xb = x_tile + t * TILE_COLS + x_col;
+          const float2 x_lo = float2(*(threadgroup const packed_float2 *)xb);
+          const float2 x_hi = float2(*(threadgroup const packed_float2 *)(xb + 16u));
+          float s = w0 * x_lo.x;
+          s = fma(w1, x_lo.y, s);
+          s = fma(w2, x_hi.x, s);
+          s = fma(w3, x_hi.y, s);
+          acc_sub[t] = fma(d_hi, s, acc_sub[t]);
+        }
+      }
+    }
+    if (simd_any(has_sub)) {
+      for (uint t = 0u; t < BM; ++t) {
+        float sub_sum = acc_sub[t];
+        for (uint mask = kLanes / 2u; mask > 0u; mask >>= 1u) {
+          sub_sum += simd_shuffle_xor(sub_sum, ushort(mask));
+        }
+        if (lane == 0u) {
+          acc[t] += sub_sum * kMxfp4SubInvBoost;
+        }
+      }
+    }
+  }
+
   // Folds `acc_sub * 2^-24` per 256-column tile rather than row-wide like `dot_vec`, which can
   // differ by ~1 ULP on multi-tile rows with `e < 32` scales.
   template <uint BM>
@@ -1495,6 +1845,67 @@ static void gguf_dense_vec_body(device const uchar *w, device const float *x, de
       } else {
         y[size_t(t) * size_t(p.ld_y) + size_t(row0 + r)] = sum;
       }
+    }
+  }
+}
+
+template <typename Dot, uint BM>
+static void gguf_dense_tile_m_body(device const uchar *w, device const float *x, device float *y,
+                                   device atomic_uint *nonfinite, constant GgufDenseParams &p,
+                                   threadgroup float *x_tile, uint lane, uint group, uint tid,
+                                   uint2 gid) {
+  const uint row = gid.x * kGroups + group;
+  const uint t_base = gid.y * BM;
+  const bool row_valid = (row < p.rows);
+  device const uchar *wrow = row_valid ? (w + size_t(row) * size_t(p.row_bytes)) : w;
+
+  float acc[BM];
+  for (uint t = 0u; t < BM; ++t) {
+    acc[t] = 0.0f;
+  }
+  bool bad = false;
+
+  const uint c2 = tid * 2u;
+  for (uint col_base = 0u; col_base < p.cols; col_base += kSmallTileCols) {
+    const uint col_rem = min(kSmallTileCols, p.cols - col_base);
+    for (uint t = 0u; t < BM; ++t) {
+      const uint row_x = t_base + t;
+      threadgroup float *xd = x_tile + t * kSmallTileCols + c2;
+      if (row_x < p.m && c2 < col_rem) {
+        const float2 xv = float2(
+            *(device const packed_float2 *)(x + size_t(row_x) * size_t(p.ld_x) +
+                                            size_t(col_base + c2)));
+        xd[0] = xv.x;
+        xd[1] = xv.y;
+      } else {
+        xd[0] = 0.0f;
+        xd[1] = 0.0f;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row_valid) {
+      Dot::template accum_tile_vec<BM, kSmallTileCols>(wrow, col_base, col_rem, lane, x_tile, acc,
+                                                       bad);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (!row_valid) return;
+  if (simd_any(bad)) {
+    if (lane == 0u) {
+      atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+    }
+    return;
+  }
+  for (uint t = 0u; t < BM; ++t) {
+    const uint row_y = t_base + t;
+    if (row_y >= p.m) break;
+    float sum = acc[t];
+    for (uint mask = kLanes / 2u; mask > 0u; mask >>= 1u) {
+      sum += simd_shuffle_xor(sum, ushort(mask));
+    }
+    if (lane == 0u) {
+      y[size_t(row_y) * size_t(p.ld_y) + size_t(row)] = sum;
     }
   }
 }
@@ -2688,6 +3099,33 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
       constant GgufDenseParams &p [[buffer(4)]], uint lane [[thread_index_in_simdgroup]],          \
       uint group [[simdgroup_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) { \
     gguf_dense_vec_body<DOT, 4u>(w, x, y, nonfinite, p, lane, group, gid);                         \
+  }                                                                                                \
+  kernel void gguf_matvec_m2_##NAME(                                                               \
+      device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],                    \
+      device float *y [[buffer(2)]], device atomic_uint *nonfinite [[buffer(3)]],                  \
+      constant GgufDenseParams &p [[buffer(4)]], uint lane [[thread_index_in_simdgroup]],          \
+      uint group [[simdgroup_index_in_threadgroup]], uint tid [[thread_index_in_threadgroup]],     \
+      uint2 gid [[threadgroup_position_in_grid]]) {                                                \
+    threadgroup float x_tile[2u * kSmallTileCols];                                                 \
+    gguf_dense_tile_m_body<DOT, 2u>(w, x, y, nonfinite, p, x_tile, lane, group, tid, gid);         \
+  }                                                                                                \
+  kernel void gguf_matvec_m3_##NAME(                                                               \
+      device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],                    \
+      device float *y [[buffer(2)]], device atomic_uint *nonfinite [[buffer(3)]],                  \
+      constant GgufDenseParams &p [[buffer(4)]], uint lane [[thread_index_in_simdgroup]],          \
+      uint group [[simdgroup_index_in_threadgroup]], uint tid [[thread_index_in_threadgroup]],     \
+      uint2 gid [[threadgroup_position_in_grid]]) {                                                \
+    threadgroup float x_tile[3u * kSmallTileCols];                                                 \
+    gguf_dense_tile_m_body<DOT, 3u>(w, x, y, nonfinite, p, x_tile, lane, group, tid, gid);         \
+  }                                                                                                \
+  kernel void gguf_matvec_m4_##NAME(                                                               \
+      device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],                    \
+      device float *y [[buffer(2)]], device atomic_uint *nonfinite [[buffer(3)]],                  \
+      constant GgufDenseParams &p [[buffer(4)]], uint lane [[thread_index_in_simdgroup]],          \
+      uint group [[simdgroup_index_in_threadgroup]], uint tid [[thread_index_in_threadgroup]],     \
+      uint2 gid [[threadgroup_position_in_grid]]) {                                                \
+    threadgroup float x_tile[4u * kSmallTileCols];                                                 \
+    gguf_dense_tile_m_body<DOT, 4u>(w, x, y, nonfinite, p, x_tile, lane, group, tid, gid);         \
   }                                                                                                \
   kernel void gguf_gemm4_##NAME(                                                                   \
       device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],                    \

@@ -7309,7 +7309,7 @@ fn encode_metal_attn_chunk(
         sinks,
         out: attended,
     };
-    let n_splits = if p0 + n >= 256 {
+    let n_splits = if n == 1 || p0 + n >= 256 {
         (dims.row_splits / n).max(1)
     } else {
         1
