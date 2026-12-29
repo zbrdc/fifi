@@ -1281,6 +1281,7 @@ mod tests {
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
+    #[derive(Clone, Copy)]
     enum KvVal<'a> {
         Str(&'a str),
         U32(u32),
