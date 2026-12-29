@@ -2128,7 +2128,11 @@ mod tests {
         // whitespace-normalized body and assert the pinned list against the table.
         let mut names = Vec::new();
         for line in source[start..end].lines() {
-            let Some(rest) = line.trim().strip_prefix("pub(crate) ") else {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed
+                .strip_prefix("pub ")
+                .or_else(|| trimmed.strip_prefix("pub(crate) "))
+            else {
                 continue;
             };
             let Some((name, ty)) = rest.split_once(':') else {
