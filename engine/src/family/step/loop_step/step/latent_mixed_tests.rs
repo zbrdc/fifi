@@ -611,6 +611,7 @@ fn latent_mixed_forward_steer_shifts_logits_and_zero_is_bit_exact() {
                     }])
                     .expect("merge steer raw");
             }
+            spec.inv_freq.clear();
             spec.extensions.forward_steer = steer;
             let mut store = None;
             let mut step = LoopStep::open_spec_with(

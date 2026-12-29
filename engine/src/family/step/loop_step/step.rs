@@ -406,6 +406,31 @@ impl StepExtensions {
     }
 }
 
+fn upload_inv_freq(
+    ctx: &CudaContext,
+    family: &str,
+    layers: &[Layer],
+    rot_dims: usize,
+    inv_freq_host: &[f32],
+) -> Result<DeviceBuffer, EngError> {
+    if !inv_freq_host.is_empty() {
+        return ctx.upload(&le_f32(inv_freq_host));
+    }
+    let needs_table = rot_dims > 0
+        && layers.iter().any(|layer| {
+            matches!(
+                &layer.mixer,
+                Mixer::Attend { scoring, .. } if !matches!(scoring, attend::Scoring::Latent(_))
+            )
+        });
+    if needs_table {
+        return Err(EngError::BadRequest(format!(
+            "{family}: empty inv_freq with non-latent rotary attention"
+        )));
+    }
+    ctx.upload(&le_f32(&[0.0]))
+}
+
 fn validate_forward_steer_weights(
     map: &Map<'_>,
     family: &str,
@@ -2083,7 +2108,7 @@ impl<'a> LoopStep<'a> {
             extensions.ngram.clone(),
         )?;
         let ones_router = ctx.upload(&le_f32(&vec![1.0; 2 * h]))?;
-        let inv_freq = ctx.upload(&le_f32(&inv_freq_host))?;
+        let inv_freq = upload_inv_freq(&ctx, family, &layers, attn_dims.rot_dims, &inv_freq_host)?;
         let (rows, moe) = prefill::open_rows_and_moe(
             &ctx,
             &shape,
