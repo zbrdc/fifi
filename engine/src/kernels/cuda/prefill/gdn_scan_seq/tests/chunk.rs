@@ -21,11 +21,11 @@ use crate::kernels::cuda::PREFILL_STATUS_BOUND_VIOLATION;
 use crate::kernels::cuda::native::prefill::gdn_scan_seq::{
     GdnScanSeqRaw, gdn_scan_chunk_fault_bad_bounds,
 };
+#[cfg(feature = "cuda-fault-qualification")]
+use crate::kernels::cuda::prefill::gdn_scan_seq::scan_ints;
 use crate::kernels::cuda::prefill::gdn_scan_seq::{
     GDN_SCAN_EPS, GdnForm, GdnScanSeqCall, ScanWeights, scan_bytes,
 };
-#[cfg(feature = "cuda-fault-qualification")]
-use crate::kernels::cuda::prefill::gdn_scan_seq::{ScanShape, scan_ints};
 use crate::kernels::cuda::testkit;
 
 /// The unit roundoff of f32.

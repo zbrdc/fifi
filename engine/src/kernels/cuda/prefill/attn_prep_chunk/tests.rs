@@ -355,6 +355,7 @@ impl Fx {
             ints,
             eps: self.rope.eps,
             rope_base: self.rope.rope_base,
+            inv_freq: None,
         })
     }
 }
