@@ -200,7 +200,11 @@ pub fn q36_effective(
         ),
         row(
             "max_seqs",
-            settings.max_seqs.to_string(),
+            crate::family::seq_plan::format_derived_session_target(
+                settings.max_seqs,
+                options.max_seqs.is_none(),
+                "auto",
+            ),
             from_host("max_seqs", present(&options.max_seqs)),
         ),
         row(
@@ -1049,5 +1053,52 @@ mod tests {
             super::staging_switch_text(Some(OsStr::new("1")), "prefill"),
             "off (ignored: \"1\" is not prefill)"
         );
+    }
+
+    #[test]
+    fn q36_effective_formats_derived_max_seqs_as_auto_and_keeps_explicit_values() {
+        let host_env = Q36Env {
+            host: Some(crate::family::qwen::qwen36::host_plan::HostFacts {
+                memory_bytes: 36 * (1 << 30),
+                metal_bytes: None,
+                ceiling_bytes: None,
+                model_bytes: 20_401_094_656,
+            }),
+            ..Q36Env::default()
+        };
+        let derived_opts = Q36Options::default();
+        let derived = Q36Settings::new(
+            Path::new("m"),
+            Path::new("t"),
+            Some(&derived_opts),
+            &host_env,
+            Backend::Mlx,
+        )
+        .expect("derived resolves");
+        let derived_rows = q36_effective(&derived_opts, None, Backend::Mlx, &derived);
+        let row = derived_rows.iter().find(|r| r.key == "max_seqs").unwrap();
+        assert_eq!(row.value, "auto");
+        assert!(!row.value.contains("18446744073709551615"));
+        assert_eq!(row.origin, Origin::Derived);
+
+        for explicit in [4usize, usize::MAX] {
+            let explicit_opts = Q36Options {
+                max_seqs: Some(explicit),
+                ..Q36Options::default()
+            };
+            let explicit_settings = Q36Settings::new(
+                Path::new("m"),
+                Path::new("t"),
+                Some(&explicit_opts),
+                &host_env,
+                Backend::Mlx,
+            )
+            .expect("explicit resolves");
+            let explicit_rows =
+                q36_effective(&explicit_opts, None, Backend::Mlx, &explicit_settings);
+            let row = explicit_rows.iter().find(|r| r.key == "max_seqs").unwrap();
+            assert_eq!(row.value, explicit.to_string());
+            assert_eq!(row.origin, Origin::ConfigFile);
+        }
     }
 }

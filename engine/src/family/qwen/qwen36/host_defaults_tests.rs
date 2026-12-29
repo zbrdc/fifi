@@ -504,7 +504,7 @@ fn concurrent_sessions_derive_only_where_the_compiled_start_funds_them() {
     let derived = resolve(None, &env(36)).expect("serves");
     assert_eq!(derived.max_seqs, super::settings::AUTO_MAX_SEQS);
     // A member wins, in either direction.
-    for set in [1usize, 2] {
+    for set in [1usize, 2, usize::MAX] {
         let options = Q36Options {
             max_seqs: Some(set),
             ..Q36Options::default()

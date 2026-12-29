@@ -16,6 +16,28 @@ use crate::EngError;
 /// shared decode-window driver chunks any count above the exact eight-row kernel bound.
 pub(crate) const GLOBAL_SESSION_TARGET: usize = usize::MAX;
 
+/// Formats a session target and maps `GLOBAL_SESSION_TARGET` to `sentinel_label`.
+pub(crate) fn format_session_target(target: usize, sentinel_label: &'static str) -> String {
+    if target == GLOBAL_SESSION_TARGET {
+        sentinel_label.to_owned()
+    } else {
+        target.to_string()
+    }
+}
+
+/// Formats a session target and maps `GLOBAL_SESSION_TARGET` to `sentinel_label` only when `derived` is true.
+pub(crate) fn format_derived_session_target(
+    target: usize,
+    derived: bool,
+    sentinel_label: &'static str,
+) -> String {
+    if derived {
+        format_session_target(target, sentinel_label)
+    } else {
+        target.to_string()
+    }
+}
+
 /// What one more sequence costs beyond the shared weights and scratch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SeqCost {
@@ -70,7 +92,7 @@ pub(crate) struct SeqPlan {
     pub(crate) per_seq: u64,
     /// Bytes the extra sequences charge together.
     pub(crate) extra_bytes: u64,
-    /// Free bytes that would remain if every extra sequence were allocated: a figure of the plan.
+    /// Planned free bytes after every extra sequence takes memory (a figure of the plan).
     pub(crate) free_after: u64,
     pub(crate) bound: Bound,
     inputs: SeqInputs,
@@ -301,5 +323,25 @@ mod tests {
             !line.contains(&plan.extra_bytes.to_string()),
             "no raw byte counts: {line}"
         );
+    }
+
+    #[test]
+    fn format_session_target_maps_only_derived_or_unconditional_sentinels() {
+        assert_eq!(
+            format_session_target(GLOBAL_SESSION_TARGET, "unbounded"),
+            "unbounded"
+        );
+        assert_eq!(format_session_target(GLOBAL_SESSION_TARGET, "auto"), "auto");
+        assert_eq!(format_session_target(1, "unbounded"), "1");
+        assert_eq!(format_session_target(16, "unbounded"), "16");
+        assert_eq!(
+            format_derived_session_target(GLOBAL_SESSION_TARGET, true, "auto"),
+            "auto"
+        );
+        assert_eq!(
+            format_derived_session_target(GLOBAL_SESSION_TARGET, false, "auto"),
+            usize::MAX.to_string()
+        );
+        assert_eq!(format_derived_session_target(4, true, "auto"), "4");
     }
 }

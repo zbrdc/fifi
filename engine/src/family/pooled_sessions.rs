@@ -6853,11 +6853,7 @@ pub(crate) fn format_pooled_sessions_refusal_notice(
     ) {
         return None;
     }
-    let target = if seqs == usize::MAX {
-        "unbounded".to_owned()
-    } else {
-        seqs.to_string()
-    };
+    let target = crate::family::seq_plan::format_session_target(seqs, "unbounded");
     Some(format!(
         "fifi: pooled multi-session serving disabled (requested max_seqs={target}, reason={}). Running single-session executor.",
         refusal.reason(),

@@ -150,7 +150,7 @@ pub(crate) fn open_with_fewer_sessions<T>(
         Err(error @ EngError::MemoryPlan(_)) if derived_and_concurrent => {
             eprintln!(
                 "q36: {} concurrent sessions (derived) do not start: {error:?}; starting one session",
-                settings.max_seqs
+                crate::family::seq_plan::format_session_target(settings.max_seqs, "auto")
             );
             let mut one = settings.clone();
             one.max_seqs = 1;
@@ -1424,11 +1424,11 @@ fn build_host_note(
         ),
         (
             "max_seqs",
-            if max_seqs == AUTO_MAX_SEQS {
-                "auto".into()
-            } else {
-                max_seqs.to_string()
-            },
+            crate::family::seq_plan::format_derived_session_target(
+                max_seqs,
+                options.max_seqs.is_none(),
+                "auto",
+            ),
             src(
                 "max_seqs",
                 options.max_seqs.is_some(),
