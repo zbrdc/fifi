@@ -663,6 +663,334 @@ pub(crate) fn stage_raw_cuda_weights(
     Ok(out)
 }
 
+#[cfg(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(
+        test,
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+))]
+mod gated_plan {
+    use super::{
+        RawStageEntry, RawStageKind, RawTargetDtype, planned_raw_stage_bytes,
+        rewrite_fused_down_inject_half,
+    };
+    use crate::{
+        EngError,
+        family::{
+            recipe::NgramInput,
+            step::{
+                recipe::{Layer, Mixer, Scoring, Site},
+                rows::HyperDtype,
+            },
+        },
+        weights::{GgufHeader, GgufType},
+    };
+
+    /// Planned raw overrides, derived hyper dtypes, BF16 dense promotions, and PLE dtypes for a
+    /// gated hyper-connection checkpoint.
+    pub(crate) struct GatedRawPlan {
+        pub(crate) head_dtype: HyperDtype,
+        pub(crate) layer_dtypes: Vec<[HyperDtype; 2]>,
+        pub(crate) raw_entries: Vec<RawStageEntry>,
+        pub(crate) dense_promote: Vec<String>,
+        pub(crate) ple_dtypes: Option<(GgufType, GgufType)>,
+    }
+
+    fn tensor_type(family: &str, header: &GgufHeader, name: &str) -> Result<GgufType, EngError> {
+        header
+            .tensor(name)
+            .map(|t| t.ggml_type())
+            .ok_or_else(|| EngError::Checkpoint(format!("{family}: missing tensor {name}")))
+    }
+
+    fn push_unique(list: &mut Vec<String>, name: &str) {
+        if !list.iter().any(|existing| existing == name) {
+            list.push(name.to_owned());
+        }
+    }
+
+    fn hyper_dtype_of(family: &str, name: &str, ty: GgufType) -> Result<HyperDtype, EngError> {
+        match ty {
+            GgufType::F16 | GgufType::F32 => Ok(HyperDtype::F16),
+            GgufType::Bf16 => Ok(HyperDtype::Bf16),
+            GgufType::Q80 => Ok(HyperDtype::Q80AndF16),
+            other => Err(EngError::Checkpoint(format!(
+                "{family}: hyper tensor {name} has unsupported dtype {other:?}"
+            ))),
+        }
+    }
+
+    fn hyper_matrix_entry(
+        family: &str,
+        name: &str,
+        ty: GgufType,
+    ) -> Result<(HyperDtype, RawStageEntry), EngError> {
+        let dtype = hyper_dtype_of(family, name, ty)?;
+        let entry = match ty {
+            GgufType::F32 => RawStageEntry::whole(name, RawStageKind::CastF16, RawTargetDtype::F16),
+            _ => RawStageEntry::whole(name, RawStageKind::AsStored, RawTargetDtype::AsStored),
+        };
+        Ok((dtype, entry))
+    }
+
+    fn hyper_norm_target(dtype: HyperDtype) -> RawTargetDtype {
+        match dtype {
+            HyperDtype::Bf16 => RawTargetDtype::Bf16,
+            HyperDtype::F16 | HyperDtype::Q80AndF16 => RawTargetDtype::F16,
+        }
+    }
+
+    fn plan_gated_half(
+        family: &str,
+        header: &GgufHeader,
+        half: &mut [String; 4],
+        rank: u64,
+        branches: u64,
+        raw_entries: &mut Vec<RawStageEntry>,
+    ) -> Result<HyperDtype, EngError> {
+        let up_ty = tensor_type(family, header, &half[2])?;
+        let (up_dtype, up_entry) = hyper_matrix_entry(family, &half[2], up_ty)?;
+        let (down_dtype, mut half_entries) = if half[1] == half[3] {
+            let src = half[1].clone();
+            let (src_ty, entries) =
+                rewrite_fused_down_inject_half(family, header, half, rank, branches, None)?;
+            let mapped = hyper_dtype_of(family, &src, src_ty)?;
+            (mapped, entries)
+        } else {
+            let down_ty = tensor_type(family, header, &half[1])?;
+            let (down_dtype, down_entry) = hyper_matrix_entry(family, &half[1], down_ty)?;
+            let inj_ty = tensor_type(family, header, &half[3])?;
+            let want_inj = hyper_norm_target(down_dtype);
+            let inj_entry = match (inj_ty, want_inj) {
+                (GgufType::F16, RawTargetDtype::F16) | (GgufType::Bf16, RawTargetDtype::Bf16) => {
+                    RawStageEntry::whole(&half[3], RawStageKind::AsStored, RawTargetDtype::AsStored)
+                }
+                (GgufType::F32, RawTargetDtype::F16) => {
+                    RawStageEntry::whole(&half[3], RawStageKind::CastF16, RawTargetDtype::F16)
+                }
+                _ => {
+                    return Err(EngError::Checkpoint(format!(
+                        "{family}: hyper inject {} has dtype {inj_ty:?}, expected {want_inj:?}",
+                        half[3]
+                    )));
+                }
+            };
+            (down_dtype, vec![down_entry, inj_entry])
+        };
+        if down_dtype != up_dtype {
+            return Err(EngError::Checkpoint(format!(
+                "{family}: mixed hyper site dtypes ({down_dtype:?} vs {up_dtype:?} at {})",
+                half[2]
+            )));
+        }
+        let norm_ty = tensor_type(family, header, &half[0])?;
+        if !norm_ty.is_plain_float() {
+            return Err(EngError::Checkpoint(format!(
+                "{family}: hyper norm {} must be plain float, found {norm_ty:?}",
+                half[0]
+            )));
+        }
+        raw_entries.push(RawStageEntry::whole(
+            &half[0],
+            RawStageKind::GammaOnePlusWShift,
+            hyper_norm_target(down_dtype),
+        ));
+        raw_entries.append(&mut half_entries);
+        raw_entries.push(up_entry);
+        Ok(down_dtype)
+    }
+
+    fn plan_indexer_entries(
+        family: &str,
+        header: &GgufHeader,
+        layer: &Layer,
+        raw_entries: &mut Vec<RawStageEntry>,
+        dense_promote: &mut Vec<String>,
+    ) -> Result<(), EngError> {
+        let Mixer::Attend {
+            scoring: Scoring::Sparse { indexer, .. },
+            ..
+        } = &layer.mixer
+        else {
+            return Ok(());
+        };
+        for proj in [&indexer.names.query, &indexer.names.key] {
+            if tensor_type(family, header, proj)? == GgufType::Bf16 {
+                push_unique(dense_promote, proj);
+            }
+        }
+        for norm in [&indexer.names.q_norm, &indexer.names.k_norm] {
+            let ty = tensor_type(family, header, norm)?;
+            if !ty.is_plain_float() {
+                return Err(EngError::Checkpoint(format!(
+                    "{family}: indexer norm {norm} must be plain float, found {ty:?}"
+                )));
+            }
+            raw_entries.push(RawStageEntry::whole(
+                norm,
+                RawStageKind::GammaOnePlusWShift,
+                RawTargetDtype::F32,
+            ));
+        }
+        Ok(())
+    }
+
+    fn plan_ngram_entries(
+        family: &str,
+        header: &GgufHeader,
+        ir: &NgramInput,
+        raw_entries: &mut Vec<RawStageEntry>,
+    ) -> Result<(GgufType, GgufType), EngError> {
+        let key_ty = tensor_type(family, header, &ir.key)?;
+        let value_ty = tensor_type(family, header, &ir.value)?;
+        let conv_ty = tensor_type(family, header, &ir.conv)?;
+        if conv_ty != GgufType::F32 {
+            return Err(EngError::Checkpoint(format!(
+                "{family}: PLE conv tensor {} must be F32, found {conv_ty:?}",
+                ir.conv
+            )));
+        }
+        for name in [&ir.key, &ir.value, &ir.conv] {
+            raw_entries.push(RawStageEntry::whole(
+                name,
+                RawStageKind::AsStored,
+                RawTargetDtype::AsStored,
+            ));
+        }
+        for norm in [&ir.norm_key, &ir.norm_query, &ir.norm_conv] {
+            let ty = tensor_type(family, header, norm)?;
+            if !ty.is_plain_float() {
+                return Err(EngError::Checkpoint(format!(
+                    "{family}: PLE norm {norm} must be plain float, found {ty:?}"
+                )));
+            }
+            raw_entries.push(RawStageEntry::whole(
+                norm,
+                RawStageKind::GammaOnePlusWShift,
+                RawTargetDtype::F32,
+            ));
+        }
+        Ok((key_ty, value_ty))
+    }
+
+    /// Plans raw override entries, derived fused hyper names, per-layer hyper dtypes, and BF16
+    /// dense promotion targets for a gated hyper-connection checkpoint.
+    pub(crate) fn plan_gated_raw_overrides(
+        family: &str,
+        header: &GgufHeader,
+        layers: &mut [Layer],
+        head: &[String; 3],
+        (rank, branches): (u64, u64),
+        input_rows: Option<&NgramInput>,
+    ) -> Result<GatedRawPlan, EngError> {
+        let mut raw_entries = Vec::new();
+        let mut dense_promote = Vec::new();
+        let (head_down_ty, head_down) =
+            hyper_matrix_entry(family, &head[1], tensor_type(family, header, &head[1])?)?;
+        let (head_up_ty, head_up) =
+            hyper_matrix_entry(family, &head[2], tensor_type(family, header, &head[2])?)?;
+        if head_down_ty != head_up_ty {
+            return Err(EngError::Checkpoint(format!(
+                "{family}: mixed head hyper dtypes ({head_down_ty:?} vs {head_up_ty:?})"
+            )));
+        }
+        let head_norm_ty = tensor_type(family, header, &head[0])?;
+        if !head_norm_ty.is_plain_float() {
+            return Err(EngError::Checkpoint(format!(
+                "{family}: head hyper norm {} must be plain float, found {head_norm_ty:?}",
+                head[0]
+            )));
+        }
+        raw_entries.push(RawStageEntry::whole(
+            &head[0],
+            RawStageKind::GammaOnePlusWShift,
+            hyper_norm_target(head_down_ty),
+        ));
+        raw_entries.push(head_down);
+        raw_entries.push(head_up);
+
+        let mut layer_dtypes = Vec::with_capacity(layers.len());
+        for layer in layers.iter_mut() {
+            let Site::Gated { halves } = &mut layer.site else {
+                return Err(EngError::Checkpoint(format!(
+                    "{family}: expected Site::Gated on every layer"
+                )));
+            };
+            let d0 = plan_gated_half(
+                family,
+                header,
+                &mut halves[0],
+                rank,
+                branches,
+                &mut raw_entries,
+            )?;
+            let d1 = plan_gated_half(
+                family,
+                header,
+                &mut halves[1],
+                rank,
+                branches,
+                &mut raw_entries,
+            )?;
+            layer_dtypes.push([d0, d1]);
+            plan_indexer_entries(family, header, layer, &mut raw_entries, &mut dense_promote)?;
+        }
+
+        let ple_dtypes = match input_rows {
+            Some(ir) => Some(plan_ngram_entries(family, header, ir, &mut raw_entries)?),
+            None => None,
+        };
+        Ok(GatedRawPlan {
+            head_dtype: head_down_ty,
+            layer_dtypes,
+            raw_entries,
+            dense_promote,
+            ple_dtypes,
+        })
+    }
+
+    /// Computes exact device byte reserve required for `entries` before loading model weights.
+    pub(crate) fn planned_raw_overrides_bytes(
+        family: &str,
+        header: &GgufHeader,
+        entries: &[RawStageEntry],
+    ) -> Result<u64, EngError> {
+        let mut total = 0u64;
+        for entry in entries {
+            let src = entry.source_name();
+            let info = header
+                .tensor(src)
+                .ok_or_else(|| EngError::Checkpoint(format!("{family}: missing tensor {src}")))?;
+            let bytes = planned_raw_stage_bytes(
+                &entry.name,
+                info.ggml_type(),
+                info.dims(),
+                entry.kind,
+                entry.target,
+                entry.rows,
+            )?;
+            total = total.checked_add(bytes).ok_or_else(|| {
+                EngError::MemoryPlan(format!("{family}: raw override byte total overflows"))
+            })?;
+        }
+        Ok(total)
+    }
+}
+
+#[cfg(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(
+        test,
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+))]
+pub(crate) use self::gated_plan::{plan_gated_raw_overrides, planned_raw_overrides_bytes};
+
 #[cfg(test)]
 mod tests {
     use super::*;
