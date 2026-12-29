@@ -1009,6 +1009,7 @@ fn assert_attn_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
     assert_attn_head_dim_parity(ctx, frame, 96, 96, 3, false);
     assert_attn_head_dim_parity(ctx, frame, 192, 128, 2, true);
     assert_attn_head_dim_parity(ctx, frame, 256, 256, 2, true);
+    assert_attn_split_and_prefill_parity(ctx, frame);
 
     // Out-of-range device position sets status bit 4 and writes quiet NaN.
     let bad_pos = VulkanBuffer::device_local(ctx, 4).expect("bad_pos");
@@ -1049,6 +1050,154 @@ fn assert_attn_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
     assert_eq!(u32_values(&status_bytes)[0] & 4, 4);
     let q_oob = download_f32(ctx, &q_out, n_head * head_dim);
     assert!(q_oob.iter().all(|v| v.is_nan()));
+}
+
+fn assert_attn_split_and_prefill_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
+    let n_head = 8usize;
+    let n_kv_head = 2usize;
+    let head_dim = 128usize;
+    let n_rot = 128usize;
+    let cache_rows = 24usize;
+    let eps = 1e-6f32;
+    let rope_base = 10_000.0f32;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let ld = n_head * 2 * head_dim + 2 * n_kv_head * head_dim;
+    let q_norm = lcg_values(head_dim, 71);
+    let k_norm = lcg_values(head_dim, 72);
+    let sinks: Vec<f32> = (0..n_head).map(|h| -0.6 + h as f32 * 0.15).collect();
+    let proj = lcg_values(21 * ld, 73);
+
+    let qn_buf = upload_f32(ctx, &q_norm);
+    let kn_buf = upload_f32(ctx, &k_norm);
+    let sinks_buf = upload_f32(ctx, &sinks);
+    let kv_bytes = (cache_rows * n_kv_head * head_dim * 2) as u64;
+    let k_buf = VulkanBuffer::device_local(ctx, kv_bytes).expect("k_split");
+    let v_buf = VulkanBuffer::device_local(ctx, kv_bytes).expect("v_split");
+    k_buf.zero(frame).expect("zk_split");
+    v_buf.zero(frame).expect("zv_split");
+    let mut k_ref = vec![f16::ZERO; cache_rows * n_kv_head * head_dim];
+    let mut v_ref = vec![f16::ZERO; cache_rows * n_kv_head * head_dim];
+
+    // m=10 exercises tiled prefill tail warps; p0=10 crosses kTileKv=16; m=1 exercises 8-warp Split-KV.
+    let steps: &[(usize, usize, &[usize])] = &[(0, 10, &[6]), (10, 10, &[0, 6]), (20, 1, &[6, 0])];
+    for &(p0, m, windows) in steps {
+        let step_proj = &proj[p0 * ld..(p0 + m) * ld];
+        let proj_buf = upload_f32(ctx, step_proj);
+        let q_buf =
+            VulkanBuffer::device_local(ctx, (m * n_head * head_dim * 4) as u64).expect("q_split");
+        let o_buf =
+            VulkanBuffer::device_local(ctx, (m * n_head * head_dim * 4) as u64).expect("o_split");
+        attn_prep_rope(
+            ctx,
+            frame,
+            AttnPrepCall {
+                m,
+                n_head,
+                n_kv_head,
+                head_dim,
+                n_rot,
+                ld,
+                rows: cache_rows,
+                ring: 0,
+                has_gate: true,
+                eps,
+                rope_base,
+                proj: VulkanRange::whole(&proj_buf),
+                q_norm: Some(VulkanRange::whole(&qn_buf)),
+                k_norm: Some(VulkanRange::whole(&kn_buf)),
+                inv_freq: None,
+                position: PrepPosition::Immediate(p0 as i32),
+                k_cache: VulkanRange::whole(&k_buf),
+                v_cache: VulkanRange::whole(&v_buf),
+                q_out: VulkanRange::whole(&q_buf),
+            },
+        )
+        .expect("attn_prep split/prefill");
+        let k_base = k_ref.clone();
+        let v_base = v_ref.clone();
+        for (i, &window) in windows.iter().enumerate() {
+            attn_decode_gqa(
+                ctx,
+                frame,
+                AttnDecodeCall {
+                    m,
+                    n_head,
+                    n_kv_head,
+                    head_dim,
+                    ld,
+                    cache_rows,
+                    window,
+                    ring: 0,
+                    scale,
+                    has_gate: true,
+                    kv_len: DecodeKvLen::Immediate((p0 + 1) as i32),
+                    q: VulkanRange::whole(&q_buf),
+                    k_cache: VulkanRange::whole(&k_buf),
+                    v_cache: VulkanRange::whole(&v_buf),
+                    proj: Some(VulkanRange::whole(&proj_buf)),
+                    sinks: Some(VulkanRange::whole(&sinks_buf)),
+                    out: VulkanRange::whole(&o_buf),
+                },
+            )
+            .expect("attn_decode split/prefill");
+            let want = if i == 0 {
+                cpu_attn_prep_decode(
+                    step_proj,
+                    &q_norm,
+                    &k_norm,
+                    Some(&sinks),
+                    &mut k_ref,
+                    &mut v_ref,
+                    m,
+                    n_head,
+                    n_kv_head,
+                    head_dim,
+                    n_rot,
+                    p0,
+                    cache_rows,
+                    window,
+                    0,
+                    true,
+                    eps,
+                    rope_base,
+                )
+            } else {
+                let mut k_tmp = k_base.clone();
+                let mut v_tmp = v_base.clone();
+                cpu_attn_prep_decode(
+                    step_proj,
+                    &q_norm,
+                    &k_norm,
+                    Some(&sinks),
+                    &mut k_tmp,
+                    &mut v_tmp,
+                    m,
+                    n_head,
+                    n_kv_head,
+                    head_dim,
+                    n_rot,
+                    p0,
+                    cache_rows,
+                    window,
+                    0,
+                    true,
+                    eps,
+                    rope_base,
+                )
+            };
+            let label = format!("attn split/prefill p0={p0} m={m} window={window}");
+            assert_close(
+                &download_f32(ctx, &o_buf, m * n_head * head_dim),
+                &want,
+                2e-3,
+                2e-3,
+                &label,
+            );
+        }
+    }
+
+    // m=9 at head_dim=256 exercises tiled prefill tail warps across all four h0..h3 register bands.
+    assert_attn_head_dim_parity(ctx, frame, 256, 256, 9, true);
 }
 
 fn assert_batched_device_contract_parity(ctx: &VulkanContext, frame: &VulkanFrame) {

@@ -8,7 +8,9 @@ use super::context::VulkanContext;
 use super::device::{VulkanRange, check_bindings};
 use super::frame::VulkanFrame;
 use super::pipeline::{PipelineId, checked_workgroups};
-use super::shader::{ATTN_DECODE_GQA, ATTN_DECODE_GQA_W32, ATTN_PREP_ROPE, SWIGLU_F32};
+use super::shader::{
+    ATTN_DECODE_GQA, ATTN_DECODE_GQA_W32, ATTN_PREFILL_GQA_W32, ATTN_PREP_ROPE, SWIGLU_F32,
+};
 use super::weights::{VulkanWeight, VulkanWeightEncoding};
 use crate::EngError;
 
@@ -772,17 +774,22 @@ pub fn attn_decode_gqa(
         ],
     )?;
     let grid_x = checked_u32(call.n_head, "attn_decode heads")?;
-    let grid_y = checked_u32(call.m, "attn_decode tokens")?;
+    let m_u32 = checked_u32(call.m, "attn_decode tokens")?;
     let caps = context.capabilities();
-    checked_grid_y(grid_x, caps.max_compute_workgroup_count[0], "attn_decode x")?;
-    checked_grid_y(grid_y, caps.max_compute_workgroup_count[1], "attn_decode y")?;
     debug_assert_eq!(ATTN_DECODE_GQA.bindings, 7);
     debug_assert_eq!(ATTN_DECODE_GQA_W32.bindings, 7);
-    let pipeline = if caps.subgroup_arithmetic && caps.subgroup_size_32_control {
-        PipelineId::AttnDecodeGqaWave32
+    debug_assert_eq!(ATTN_PREFILL_GQA_W32.bindings, 7);
+    let (pipeline, grid_y) = if caps.subgroup_arithmetic && caps.subgroup_size_32_control {
+        if call.m >= 8 {
+            (PipelineId::AttnPrefillGqaWave32, m_u32.div_ceil(8))
+        } else {
+            (PipelineId::AttnDecodeGqaWave32, m_u32)
+        }
     } else {
-        PipelineId::AttnDecodeGqa
+        (PipelineId::AttnDecodeGqa, m_u32)
     };
+    checked_grid_y(grid_x, caps.max_compute_workgroup_count[0], "attn_decode x")?;
+    checked_grid_y(grid_y, caps.max_compute_workgroup_count[1], "attn_decode y")?;
     let mut push = [0u8; 44];
     push[0..4].copy_from_slice(&checked_u32(call.m, "m")?.to_le_bytes());
     push[4..8].copy_from_slice(&checked_u32(call.n_head, "n_head")?.to_le_bytes());

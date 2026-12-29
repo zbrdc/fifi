@@ -2,11 +2,11 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Zero-barrier Wave32 causal GQA attention over packed fp16 KV cache with online FP32 softmax.
-// Grid: (n_head, m, 1). Requires subgroup_size == 32 with full subgroups.
-// Supports even head_dim <= 256 using 4 vec2 register slots per lane (0B shared memory).
+// 8-warp Split-KV Wave32 causal GQA attention over packed fp16 KV cache with online FP32 softmax.
+// Grid: (n_head, m, 1). Requires subgroup_size == 32 with full subgroups (8 warps per workgroup).
+// Supports even head_dim <= 256 using 4 vec2 register slots per lane (8256B shared memory).
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer QBuf { float q[]; };
 layout(std430, binding = 1) readonly buffer KCacheBuf { uint k_cache[]; };
@@ -36,6 +36,10 @@ const uint kFlagImmKvLen = 1u << 2u;
 const uint kQuietNaNBits = 0x7fc00000u;
 const uint kMaxKvLen = 0x40000000u;
 
+shared float s_m[8];
+shared float s_l[8];
+shared vec2 s_a[8][128];
+
 void store_pair(bool has_gate, uint q_base, uint gate_base, uint idx, vec2 acc, float inv_l) {
     vec2 v = acc * inv_l;
     if (has_gate) {
@@ -49,7 +53,9 @@ void store_pair(bool has_gate, uint q_base, uint gate_base, uint idx, vec2 acc, 
 }
 
 void main() {
+    uint warp = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
+    uint tid = warp * 32u + lane;
     uint qh = gl_WorkGroupID.x;
     uint t = gl_WorkGroupID.y;
     if (qh >= pc.n_head || t >= pc.m) {
@@ -63,7 +69,7 @@ void main() {
     uint q_base = (t * pc.n_head + qh) * pc.head_dim;
     if (bad_kv) {
         float nan_val = uintBitsToFloat(kQuietNaNBits);
-        for (uint d = lane; d < pc.head_dim; d += 32u) {
+        for (uint d = tid; d < pc.head_dim; d += 256u) {
             out_data[q_base + d] = nan_val;
         }
         return;
@@ -116,10 +122,11 @@ void main() {
     vec2 a2 = vec2(0.0);
     vec2 a3 = vec2(0.0);
     bool has_sinks = (pc.flags & kFlagSinks) != 0u;
-    float m_val = has_sinks ? sinks[qh] : -3.402823466e+38;
-    float l_val = has_sinks ? 1.0 : 0.0;
+    // Include the attention sink in warp 0 only so the cross-warp merge counts it once.
+    float m_val = (warp == 0u && has_sinks) ? sinks[qh] : -3.402823466e+38;
+    float l_val = (warp == 0u && has_sinks) ? 1.0 : 0.0;
 
-    for (uint pos = start_pos; pos < end_pos; ++pos) {
+    for (uint pos = start_pos + warp; pos < end_pos; pos += 8u) {
         uint cell = (pc.ring > 0u) ? (pos % pc.ring) : pos;
         uint kv_row = (cell * pc.n_kv_head + kvh) * half_dim;
 
@@ -175,25 +182,88 @@ void main() {
         }
     }
 
-    float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
-    bool has_gate = (pc.flags & kFlagGate) != 0u;
-    uint gate_base = t * pc.ld + qh * 2u * pc.head_dim + pc.head_dim;
+    if (lane == 0u) {
+        s_m[warp] = m_val;
+        s_l[warp] = l_val;
+    }
     if (h0) {
-        store_pair(has_gate, q_base, gate_base, idx0, a0, inv_l);
+        s_a[warp][idx0] = a0;
     }
     if (half_dim > 32u) {
         if (h1) {
-            store_pair(has_gate, q_base, gate_base, idx1, a1, inv_l);
+            s_a[warp][idx1] = a1;
         }
     }
     if (half_dim > 64u) {
         if (h2) {
-            store_pair(has_gate, q_base, gate_base, idx2, a2, inv_l);
+            s_a[warp][idx2] = a2;
         }
     }
     if (half_dim > 96u) {
         if (h3) {
-            store_pair(has_gate, q_base, gate_base, idx3, a3, inv_l);
+            s_a[warp][idx3] = a3;
+        }
+    }
+    barrier();
+
+    if (warp == 0u) {
+        float m_tot = -3.402823466e+38;
+        for (uint w = 0u; w < 8u; ++w) {
+            if (s_l[w] > 0.0 && s_m[w] > -3.402823466e+38) {
+                m_tot = max(m_tot, s_m[w]);
+            }
+        }
+        float l_tot = 0.0;
+        vec2 o0 = vec2(0.0);
+        vec2 o1 = vec2(0.0);
+        vec2 o2 = vec2(0.0);
+        vec2 o3 = vec2(0.0);
+        for (uint w = 0u; w < 8u; ++w) {
+            float lw = s_l[w];
+            float mw = s_m[w];
+            if (lw > 0.0 && mw > -3.402823466e+38) {
+                float scale_w = exp(mw - m_tot);
+                l_tot += lw * scale_w;
+                if (h0) {
+                    o0 += scale_w * s_a[w][idx0];
+                }
+                if (half_dim > 32u) {
+                    if (h1) {
+                        o1 += scale_w * s_a[w][idx1];
+                    }
+                }
+                if (half_dim > 64u) {
+                    if (h2) {
+                        o2 += scale_w * s_a[w][idx2];
+                    }
+                }
+                if (half_dim > 96u) {
+                    if (h3) {
+                        o3 += scale_w * s_a[w][idx3];
+                    }
+                }
+            }
+        }
+        float inv_l = (l_tot > 0.0) ? (1.0 / l_tot) : 0.0;
+        bool has_gate = (pc.flags & kFlagGate) != 0u;
+        uint gate_base = t * pc.ld + qh * 2u * pc.head_dim + pc.head_dim;
+        if (h0) {
+            store_pair(has_gate, q_base, gate_base, idx0, o0, inv_l);
+        }
+        if (half_dim > 32u) {
+            if (h1) {
+                store_pair(has_gate, q_base, gate_base, idx1, o1, inv_l);
+            }
+        }
+        if (half_dim > 64u) {
+            if (h2) {
+                store_pair(has_gate, q_base, gate_base, idx2, o2, inv_l);
+            }
+        }
+        if (half_dim > 96u) {
+            if (h3) {
+                store_pair(has_gate, q_base, gate_base, idx3, o3, inv_l);
+            }
         }
     }
 }

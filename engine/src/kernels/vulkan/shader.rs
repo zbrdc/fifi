@@ -169,7 +169,7 @@ pub const ATTN_DECODE_GQA: Shader = Shader {
     required_subgroup_size: None,
 };
 
-/// Zero-barrier Wave32 causal GQA attention over packed fp16 KV cache.
+/// 8-warp Split-KV Wave32 causal GQA attention over packed fp16 KV cache.
 pub const ATTN_DECODE_GQA_W32: Shader = Shader {
     spirv: include_bytes!(concat!(
         env!("OUT_DIR"),
@@ -177,6 +177,18 @@ pub const ATTN_DECODE_GQA_W32: Shader = Shader {
     )),
     bindings: 7,
     push_constant_bytes: 44,
-    workgroup_size: 32,
+    workgroup_size: 256,
+    required_subgroup_size: Some(32),
+};
+
+/// Shared-KV tiled Wave32 causal GQA prefill attention over packed fp16 KV cache.
+pub const ATTN_PREFILL_GQA_W32: Shader = Shader {
+    spirv: include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/vulkan-spirv/attn_prefill_gqa_w32.spv"
+    )),
+    bindings: 7,
+    push_constant_bytes: 44,
+    workgroup_size: 256,
     required_subgroup_size: Some(32),
 };

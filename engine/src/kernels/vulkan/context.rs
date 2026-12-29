@@ -21,7 +21,7 @@ use crate::EngError;
 const OPERATION: &str = "vulkan context";
 
 /// The number of pipeline slots of a context. It equals the number of [`PipelineId`] values.
-const PIPELINE_SLOTS: usize = 16;
+const PIPELINE_SLOTS: usize = 17;
 const _: () = assert!(PipelineId::ALL.len() == PIPELINE_SLOTS);
 
 /// Builds the `Backend` failure of this module.
@@ -76,7 +76,8 @@ pub struct VulkanCapabilities {
     pub max_subgroup_size: u32,
     /// Whether compute shaders support basic and arithmetic subgroup operations.
     pub subgroup_arithmetic: bool,
-    /// Whether compute pipelines can request a fixed subgroup size of 32 with full subgroups.
+    /// Whether compute pipelines support fixed full subgroups of size 32.
+    /// Requires 8 subgroups, 256 invocations, and 16384 bytes of shared memory.
     pub subgroup_size_32_control: bool,
     /// The largest number of memory allocations that the device supports at once.
     pub max_memory_allocation_count: u32,
@@ -640,7 +641,9 @@ fn read_capabilities(
             .contains(vk::ShaderStageFlags::COMPUTE)
         && size_control.min_subgroup_size <= 32
         && size_control.max_subgroup_size >= 32
-        && size_control.max_compute_workgroup_subgroups >= 4;
+        && size_control.max_compute_workgroup_subgroups >= 8
+        && limits.max_compute_work_group_invocations >= 256
+        && limits.max_compute_shared_memory_size >= 16_384;
     VulkanCapabilities {
         device_name: name,
         device_type: device.device_type,

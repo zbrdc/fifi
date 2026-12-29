@@ -1,0 +1,242 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Shared-KV tiled Wave32 causal GQA prefill attention over packed fp16 KV cache.
+// Grid: (n_head, ceil(m / 8), 1). Requires subgroup_size == 32 with full subgroups (8 warps).
+// Loads 16 KV positions per tile into 16384B of shared memory shared across 8 query tokens.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { float q[]; };
+layout(std430, binding = 1) readonly buffer KCacheBuf { uint k_cache[]; };
+layout(std430, binding = 2) readonly buffer VCacheBuf { uint v_cache[]; };
+layout(std430, binding = 3) readonly buffer KvLenBuf { int kv_len[]; };
+layout(std430, binding = 4) readonly buffer ProjBuf { float proj[]; };
+layout(std430, binding = 5) readonly buffer SinksBuf { float sinks[]; };
+layout(std430, binding = 6) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n_head;
+    uint n_kv_head;
+    uint head_dim;
+    uint ld;
+    uint cache_rows;
+    uint window;
+    uint ring;
+    uint flags;
+    float scale;
+    int imm_kv_len;
+} pc;
+
+const uint kFlagGate = 1u << 0u;
+const uint kFlagSinks = 1u << 1u;
+const uint kFlagImmKvLen = 1u << 2u;
+const uint kQuietNaNBits = 0x7fc00000u;
+const uint kMaxKvLen = 0x40000000u;
+const uint kTileKv = 16u;
+
+shared uint s_k[16u * 128u];
+shared uint s_v[16u * 128u];
+
+uint start_pos_of(uint end_p) {
+    uint s = (pc.window > 0u && end_p > pc.window) ? (end_p - pc.window) : 0u;
+    if (pc.ring > 0u && end_p - s > pc.ring) {
+        s = end_p - pc.ring;
+    }
+    return s;
+}
+
+void store_pair(bool has_gate, uint q_base, uint gate_base, uint idx, vec2 acc, float inv_l) {
+    vec2 v = acc * inv_l;
+    if (has_gate) {
+        float g0 = proj[gate_base + 2u * idx];
+        float g1 = proj[gate_base + 2u * idx + 1u];
+        v.x *= 1.0 / (1.0 + exp(-g0));
+        v.y *= 1.0 / (1.0 + exp(-g1));
+    }
+    out_data[q_base + 2u * idx] = v.x;
+    out_data[q_base + 2u * idx + 1u] = v.y;
+}
+
+void main() {
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint qh = gl_WorkGroupID.x;
+    uint t_base = gl_WorkGroupID.y * 8u;
+    if (qh >= pc.n_head || t_base >= pc.m) {
+        return;
+    }
+
+    uint t = t_base + warp;
+    bool active_t = t < pc.m;
+
+    int kv_len_val = ((pc.flags & kFlagImmKvLen) != 0u) ? pc.imm_kv_len : kv_len[0];
+    bool bad_kv = (kv_len_val < 1)
+        || (uint(kv_len_val) >= kMaxKvLen)
+        || (pc.ring == 0u && uint(kv_len_val) + pc.m - 1u > pc.cache_rows);
+    uint q_base = (t * pc.n_head + qh) * pc.head_dim;
+    if (bad_kv) {
+        if (active_t) {
+            float nan_val = uintBitsToFloat(kQuietNaNBits);
+            for (uint d = lane; d < pc.head_dim; d += 32u) {
+                out_data[q_base + d] = nan_val;
+            }
+        }
+        return;
+    }
+
+    uint group_size = pc.n_head / pc.n_kv_head;
+    uint kvh = qh / group_size;
+    uint half_dim = pc.head_dim >> 1u;
+
+    uint idx0 = lane;
+    uint idx1 = lane + 32u;
+    uint idx2 = lane + 64u;
+    uint idx3 = lane + 96u;
+    bool h0 = idx0 < half_dim;
+    bool h1 = idx1 < half_dim;
+    bool h2 = idx2 < half_dim;
+    bool h3 = idx3 < half_dim;
+
+    vec2 q0 = vec2(0.0);
+    vec2 q1 = vec2(0.0);
+    vec2 q2 = vec2(0.0);
+    vec2 q3 = vec2(0.0);
+    uint end_pos = 0u;
+    uint start_pos = 0u;
+    if (active_t) {
+        if (h0) {
+            q0 = vec2(q[q_base + 2u * idx0], q[q_base + 2u * idx0 + 1u]);
+        }
+        if (half_dim > 32u) {
+            if (h1) {
+                q1 = vec2(q[q_base + 2u * idx1], q[q_base + 2u * idx1 + 1u]);
+            }
+        }
+        if (half_dim > 64u) {
+            if (h2) {
+                q2 = vec2(q[q_base + 2u * idx2], q[q_base + 2u * idx2 + 1u]);
+            }
+        }
+        if (half_dim > 96u) {
+            if (h3) {
+                q3 = vec2(q[q_base + 2u * idx3], q[q_base + 2u * idx3 + 1u]);
+            }
+        }
+        end_pos = uint(kv_len_val) + t;
+        start_pos = start_pos_of(end_pos);
+    }
+
+    vec2 a0 = vec2(0.0);
+    vec2 a1 = vec2(0.0);
+    vec2 a2 = vec2(0.0);
+    vec2 a3 = vec2(0.0);
+    bool has_sinks = (pc.flags & kFlagSinks) != 0u;
+    float m_val = has_sinks ? sinks[qh] : -3.402823466e+38;
+    float l_val = has_sinks ? 1.0 : 0.0;
+
+    uint wg_t_end = min(t_base + 7u, pc.m - 1u);
+    uint wg_start = start_pos_of(uint(kv_len_val) + t_base);
+    uint wg_end = uint(kv_len_val) + wg_t_end;
+
+    for (uint tile = wg_start; tile < wg_end; tile += kTileKv) {
+        uint tile_len = min(kTileKv, wg_end - tile);
+        for (uint j = warp; j < tile_len; j += 8u) {
+            uint pos = tile + j;
+            uint cell = (pc.ring > 0u) ? (pos % pc.ring) : pos;
+            uint kv_row = (cell * pc.n_kv_head + kvh) * half_dim;
+            uint smem_row = j * 128u;
+            for (uint d = lane; d < half_dim; d += 32u) {
+                s_k[smem_row + d] = k_cache[kv_row + d];
+                s_v[smem_row + d] = v_cache[kv_row + d];
+            }
+        }
+        barrier();
+
+        if (active_t) {
+            for (uint j = 0u; j < tile_len; ++j) {
+                uint pos = tile + j;
+                if (pos >= start_pos && pos < end_pos) {
+                    uint smem_row = j * 128u;
+                    float dot_val = 0.0;
+                    if (h0) {
+                        vec2 kv0 = unpackHalf2x16(s_k[smem_row + idx0]);
+                        dot_val += q0.x * kv0.x + q0.y * kv0.y;
+                    }
+                    if (half_dim > 32u) {
+                        if (h1) {
+                            vec2 kv1 = unpackHalf2x16(s_k[smem_row + idx1]);
+                            dot_val += q1.x * kv1.x + q1.y * kv1.y;
+                        }
+                    }
+                    if (half_dim > 64u) {
+                        if (h2) {
+                            vec2 kv2 = unpackHalf2x16(s_k[smem_row + idx2]);
+                            dot_val += q2.x * kv2.x + q2.y * kv2.y;
+                        }
+                    }
+                    if (half_dim > 96u) {
+                        if (h3) {
+                            vec2 kv3 = unpackHalf2x16(s_k[smem_row + idx3]);
+                            dot_val += q3.x * kv3.x + q3.y * kv3.y;
+                        }
+                    }
+
+                    float total_dot = subgroupAdd(dot_val);
+                    float score = total_dot * pc.scale;
+                    float m_new = max(m_val, score);
+                    float alpha = (l_val == 0.0 || m_val <= -3.402823466e+38) ? 0.0 : exp(m_val - m_new);
+                    float beta = (score <= -3.402823466e+38) ? 0.0 : exp(score - m_new);
+                    m_val = m_new;
+                    l_val = l_val * alpha + beta;
+
+                    if (h0) {
+                        a0 = a0 * alpha + beta * unpackHalf2x16(s_v[smem_row + idx0]);
+                    }
+                    if (half_dim > 32u) {
+                        if (h1) {
+                            a1 = a1 * alpha + beta * unpackHalf2x16(s_v[smem_row + idx1]);
+                        }
+                    }
+                    if (half_dim > 64u) {
+                        if (h2) {
+                            a2 = a2 * alpha + beta * unpackHalf2x16(s_v[smem_row + idx2]);
+                        }
+                    }
+                    if (half_dim > 96u) {
+                        if (h3) {
+                            a3 = a3 * alpha + beta * unpackHalf2x16(s_v[smem_row + idx3]);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (active_t) {
+        float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+        bool has_gate = (pc.flags & kFlagGate) != 0u;
+        uint gate_base = t * pc.ld + qh * 2u * pc.head_dim + pc.head_dim;
+        if (h0) {
+            store_pair(has_gate, q_base, gate_base, idx0, a0, inv_l);
+        }
+        if (half_dim > 32u) {
+            if (h1) {
+                store_pair(has_gate, q_base, gate_base, idx1, a1, inv_l);
+            }
+        }
+        if (half_dim > 64u) {
+            if (h2) {
+                store_pair(has_gate, q_base, gate_base, idx2, a2, inv_l);
+            }
+        }
+        if (half_dim > 96u) {
+            if (h3) {
+                store_pair(has_gate, q_base, gate_base, idx3, a3, inv_l);
+            }
+        }
+    }
+}

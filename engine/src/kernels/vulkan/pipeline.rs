@@ -10,9 +10,9 @@ use ash::vk;
 use super::context::VulkanContext;
 use super::device::VulkanRange;
 use super::shader::{
-    ATTN_DECODE_GQA, ATTN_DECODE_GQA_W32, ATTN_PREP_ROPE, DENSE_MATVEC_F32, MATVEC_Q4_K,
-    MATVEC_Q4_K_1, MATVEC_Q4_K_W32, MATVEC_Q6_K, MATVEC_Q6_K_1, MATVEC_Q6_K_W32, MATVEC_Q8_0,
-    MATVEC_Q8_0_1, MATVEC_Q8_0_W32, RMS_NORM_F32, ROW_ADD_F32, SWIGLU_F32, Shader,
+    ATTN_DECODE_GQA, ATTN_DECODE_GQA_W32, ATTN_PREFILL_GQA_W32, ATTN_PREP_ROPE, DENSE_MATVEC_F32,
+    MATVEC_Q4_K, MATVEC_Q4_K_1, MATVEC_Q4_K_W32, MATVEC_Q6_K, MATVEC_Q6_K_1, MATVEC_Q6_K_W32,
+    MATVEC_Q8_0, MATVEC_Q8_0_1, MATVEC_Q8_0_W32, RMS_NORM_F32, ROW_ADD_F32, SWIGLU_F32, Shader,
 };
 use crate::EngError;
 
@@ -326,13 +326,15 @@ pub enum PipelineId {
     AttnPrepRope,
     /// Causal GQA attention over packed fp16 KV cache.
     AttnDecodeGqa,
-    /// Zero-barrier Wave32 causal GQA attention over packed fp16 KV cache.
+    /// 8-warp Split-KV Wave32 causal GQA attention over packed fp16 KV cache.
     AttnDecodeGqaWave32,
+    /// Shared-KV tiled Wave32 causal GQA prefill attention over packed fp16 KV cache.
+    AttnPrefillGqaWave32,
 }
 
 impl PipelineId {
     /// Every pipeline of a context, in slot order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::RowAddF32,
         Self::DenseMatvecF32,
         Self::RmsNormF32,
@@ -349,6 +351,7 @@ impl PipelineId {
         Self::AttnPrepRope,
         Self::AttnDecodeGqa,
         Self::AttnDecodeGqaWave32,
+        Self::AttnPrefillGqaWave32,
     ];
 
     /// The shader that builds the pipeline.
@@ -370,6 +373,7 @@ impl PipelineId {
             Self::AttnPrepRope => &ATTN_PREP_ROPE,
             Self::AttnDecodeGqa => &ATTN_DECODE_GQA,
             Self::AttnDecodeGqaWave32 => &ATTN_DECODE_GQA_W32,
+            Self::AttnPrefillGqaWave32 => &ATTN_PREFILL_GQA_W32,
         }
     }
 
