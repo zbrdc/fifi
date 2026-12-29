@@ -2757,8 +2757,8 @@ fn rows_add_scaled_bias_matches_host_and_rejects_bad_args() {
             .map(|d| ((d % 41) as f32 - 20.0) * 0.0625)
             .collect();
         let scale = 0.05f32;
-        let dx = r.upload(&init);
-        let db = r.upload(&bias);
+        let dx = r.up(&init);
+        let db = r.up(&bias);
         r.ctx
             .block_op(
                 &r.stream,
@@ -2778,7 +2778,7 @@ fn rows_add_scaled_bias_matches_host_and_rejects_bad_args() {
             }
         }
         // scale == 0.0 leaves x bit-identical.
-        let dx0 = r.upload(&init);
+        let dx0 = r.up(&init);
         r.ctx
             .block_op(
                 &r.stream,
