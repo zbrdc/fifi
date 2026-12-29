@@ -560,7 +560,8 @@ pub fn auto_mlx_prefix_reuse(engine: &EngineConfig) -> (bool, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::SloOptions;
+    use super::{EngineConfig, FAKE_FAMILY, SloOptions, collect_engine_family_errors};
+    use std::path::PathBuf;
 
     #[test]
     fn slo_options_resolve_modes_and_reject_invalid_combinations() {
