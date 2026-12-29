@@ -468,15 +468,42 @@ pub fn open_raon_1_mini_preview(
     open_with_spec(path, header_sha256, RAON_1_MINI_PREVIEW)
 }
 
+const NATIVE_BF16_SUFFIXES: [&str; 6] = [
+    "hc_attn_fn.weight",
+    "hc_ffn_fn.weight",
+    "ssm_beta.weight",
+    "ssm_rda.weight",
+    "ssm_f_a.weight",
+    "ssm_f_b.weight",
+];
+
+fn allows_native_bf16(name: &str) -> bool {
+    NATIVE_BF16_SUFFIXES
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
 fn open_with_spec(
     path: &Path,
     header_sha256: Option<&str>,
     spec: Raon1Spec,
 ) -> Result<Raon1Model, EngError> {
-    let weights = GgufWeights::open(path, LIMITS, header_sha256)?;
+    #[cfg_attr(not(feature = "native-cuda"), allow(unused_mut))]
+    let mut weights = GgufWeights::open_any_type(path, LIMITS, header_sha256)?;
     weights.require_single_file("the Raon engine")?;
     check_metadata(weights.header(), spec)?;
     check_tensors(weights.header(), spec)?;
+    #[cfg(feature = "native-cuda")]
+    {
+        let bf16: Vec<String> = weights
+            .header()
+            .tensors()
+            .iter()
+            .filter(|t| t.ggml_type() == GgufType::Bf16 && allows_native_bf16(t.name()))
+            .map(|t| t.name().to_owned())
+            .collect();
+        weights.mark_raw_bf16(bf16.iter().map(String::as_str));
+    }
     Ok(Raon1Model {
         weights: Arc::new(weights),
         spec,
@@ -541,7 +568,19 @@ fn check_metadata(header: &GgufHeader, spec: Raon1Spec) -> Result<(), EngError> 
 }
 
 fn check_tensors(header: &GgufHeader, spec: Raon1Spec) -> Result<(), EngError> {
-    crate::family::gguf_inventory::check_tensors(header, "raon1", &spec.inventory(), reject)
+    use crate::family::gguf_inventory::{check_tensors_with, type_accepted};
+    check_tensors_with(
+        header,
+        "raon1",
+        &spec.inventory(),
+        |expected, found| {
+            type_accepted(expected.ty, found)
+                || (expected.ty == GgufType::F16
+                    && found == GgufType::Bf16
+                    && allows_native_bf16(&expected.name))
+        },
+        reject,
+    )
 }
 
 /// The looped-depth core: layers 12 to 22 (the coda, 23 and 24, is visited once).

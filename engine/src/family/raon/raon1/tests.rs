@@ -1484,3 +1484,104 @@ fn stateful_cpu_reference_and_snapshot_roundtrip_match_full_forward_bit_for_bit(
         "stateful snapshot-resumed CPU Raon-1 must be bit-identical"
     );
 }
+
+#[test]
+fn native_bf16_half_roles_open_decode_and_keep_other_roles_and_effort_steer_rejected() {
+    let spec = tiny_spec();
+    let mut tensors = file_tensors(spec);
+    let bf16_suffixes = [
+        "hc_attn_fn.weight",
+        "hc_ffn_fn.weight",
+        "ssm_beta.weight",
+        "ssm_rda.weight",
+        "ssm_f_a.weight",
+        "ssm_f_b.weight",
+    ];
+    let mut changed = 0usize;
+    for tensor in &mut tensors {
+        if tensor.ty == GgufType::F16 && bf16_suffixes.iter().any(|s| tensor.name.ends_with(s)) {
+            tensor.ty = GgufType::Bf16;
+            changed += 1;
+        }
+    }
+    assert!(changed >= bf16_suffixes.len());
+
+    let path = temp_path("bf16-half-roles");
+    std::fs::write(&path, gguf_file(&metadata(spec, "raon1"), &tensors)).unwrap();
+    let model = open_with_spec(&path, None, spec).expect("BF16 half roles open");
+    let _ = std::fs::remove_file(&path);
+    let (vals, ty) = model
+        .read_f32_typed("blk.0.ssm_f_a.weight")
+        .expect("read bf16 ssm_f_a");
+    assert_eq!(ty, GgufType::Bf16);
+    assert_eq!(vals.len(), (spec.hidden * spec.time_step_rank) as usize);
+    assert!(vals.iter().all(|v| v.is_finite()));
+    reference::forward(&model, &[0, 1], &mut |_, _| {}).expect("bf16 forward");
+
+    // Negative control 1: BF16 on a non-half F32 role is rejected.
+    let mut bad_norm = tensors.clone();
+    replace(
+        &mut bad_norm,
+        "blk.0.attn_norm.weight",
+        GgufType::Bf16,
+        vec![spec.hidden],
+    );
+    let err = rejection(open(&metadata(spec, "raon1"), &bad_norm, spec));
+    assert!(
+        err.contains("blk.0.attn_norm.weight") && err.contains("BF16"),
+        "{err}"
+    );
+
+    // Negative control 2: BF16 on a quantized MoE role is rejected.
+    let mut bad_moe = tensors.clone();
+    replace(
+        &mut bad_moe,
+        "blk.1.ffn_down_exps.weight",
+        GgufType::Bf16,
+        vec![spec.moe_inter, spec.hidden, spec.experts],
+    );
+    let err = rejection(open(&metadata(spec, "raon1"), &bad_moe, spec));
+    assert!(
+        err.contains("blk.1.ffn_down_exps.weight") && err.contains("BF16"),
+        "{err}"
+    );
+
+    // Negative control 3: ffn_effort_steer.weight stays rejected until Slice 2.
+    let mut with_steer = tensors;
+    with_steer.push(FileTensor {
+        name: "blk.1.ffn_effort_steer.weight".to_owned(),
+        ty: GgufType::F32,
+        dims: vec![spec.hidden],
+    });
+    let err = rejection(open(&metadata(spec, "raon1"), &with_steer, spec));
+    assert!(err.contains("blk.1.ffn_effort_steer.weight"), "{err}");
+}
+
+#[test]
+fn reference_bf16_activation_roundtrip_matches_half_bf16() {
+    let x = [0.123_456f32, -1.333_333, 3.25, 0.0];
+    let want: Vec<f32> = x.iter().map(|&v| reference::bf16_roundtrip(v)).collect();
+    for (&raw, &rounded) in x.iter().zip(&want) {
+        assert_eq!(rounded, half::bf16::from_f32(raw).to_f32());
+    }
+    let mut big = vec![0.25f32; 32];
+    big[0] = 0.123_456;
+    let exact_col = reference::quantize_activation_column_for_test(
+        GgufType::Bf16,
+        reference::ActivationRule::Exact,
+        &big,
+    );
+    let q8_col = reference::quantize_activation_column_for_test(
+        GgufType::Bf16,
+        reference::ActivationRule::Q8_1Blocks,
+        &big,
+    );
+    let fork_col = reference::quantize_activation_column_for_test(
+        GgufType::Bf16,
+        reference::ActivationRule::ForkCpu,
+        &big,
+    );
+    assert_eq!(exact_col, big);
+    assert_eq!(q8_col, big);
+    assert_eq!(fork_col[0], half::bf16::from_f32(0.123_456).to_f32());
+}

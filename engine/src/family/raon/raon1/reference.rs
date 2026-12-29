@@ -162,6 +162,12 @@ pub(crate) fn f16_roundtrip(v: f32) -> f32 {
     half::f16::from_f32(v).to_f32()
 }
 
+/// f32 -> bf16 -> f32 through the `half` crate (round-to-nearest-even), matching
+/// the BF16 vec-dot activation rounding.
+pub(crate) fn bf16_roundtrip(v: f32) -> f32 {
+    half::bf16::from_f32(v).to_f32()
+}
+
 /// How the host reference rounds an activation before a quantized dot.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,12 +231,13 @@ fn quantize_activation_column(ty: GgufType, x: &[f32]) -> Vec<f32> {
     }
     #[cfg(test)]
     if ACTIVATION_RULE.with(std::cell::Cell::get) == ActivationRule::Q8_1Blocks
-        && !matches!(ty, GgufType::F16 | GgufType::F32)
+        && !matches!(ty, GgufType::F16 | GgufType::Bf16 | GgufType::F32)
     {
         return quantize_q8_1_blocks(x);
     }
     let mut out = match ty {
         GgufType::F16 => x.iter().map(|&v| f16_roundtrip(v)).collect(),
+        GgufType::Bf16 => x.iter().map(|&v| bf16_roundtrip(v)).collect(),
         _ => x.to_vec(),
     };
     match ty.vec_dot_quant() {
@@ -283,6 +290,18 @@ fn quantize_activation_column(ty: GgufType, x: &[f32]) -> Vec<f32> {
         }
         _ => {}
     }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn quantize_activation_column_for_test(
+    ty: GgufType,
+    rule: ActivationRule,
+    x: &[f32],
+) -> Vec<f32> {
+    let prev = ACTIVATION_RULE.with(|cell| cell.replace(rule));
+    let out = quantize_activation_column(ty, x);
+    ACTIVATION_RULE.with(|cell| cell.set(prev));
     out
 }
 
