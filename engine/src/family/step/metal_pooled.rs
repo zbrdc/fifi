@@ -1734,6 +1734,16 @@ mod tests {
             pooled.restore_prefix(&mut s1, &prompt_a).expect("restore"),
             0
         );
+        assert_eq!(
+            pooled
+                .restore_prefix_under(&mut s1, &prompt_a, 16)
+                .expect("restore_under"),
+            0
+        );
+        assert!(matches!(
+            pooled.start_async_disk_promote(&prompt_a, Some(16), Arc::new(AtomicBool::new(false))),
+            AsyncDiskPromoteStart::NotNeeded
+        ));
         pooled.reset(&mut s1).expect("reset s1");
         pooled.prefill(&mut s1, &prompt_b).expect("prefill s1");
 

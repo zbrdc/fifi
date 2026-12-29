@@ -6168,6 +6168,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::prefix_store_active(&self.step)
     }
 
+    fn prefix_block_spacing(&self) -> Option<usize> {
+        ExecutorOps::prefix_block_spacing(&self.step)
+    }
+
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         ExecutorOps::dormant_report(&self.step)
     }
