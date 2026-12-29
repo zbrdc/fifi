@@ -13,8 +13,8 @@ use crate::{
     family::{
         executor::{ExecutorOps, GenerationState, PrefillPairOutcome, impl_serial_score},
         kv_disk::{AsyncDiskOwner, DiskOwner, HostStoreDisk, PumpPhase, SharedDiskBudget},
-        mlx_budget::{self, RetentionAdmission},
-        mlx_report::MlxExecutionPlan,
+        mlx_budget::{self, DeviceBudget, RetentionAdmission},
+        mlx_report::{MlxExecutionPlan, MlxPrefillMemory},
         sampler::Sampler,
         session::{
             DecodeSession, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper, check_prompt,
@@ -77,6 +77,7 @@ pub(super) struct FlintExecutor {
     pub(super) prefix_retention_cap: u64,
     /// Capability-admitted context limit for this executor instance.
     pub(super) context_limit: u32,
+    pub(super) max_seqs: usize,
 }
 
 pub(super) struct FlintSession {
@@ -87,6 +88,15 @@ pub(super) struct FlintSession {
 }
 
 impl FlintSession {
+    fn empty() -> Self {
+        Self {
+            state: State::new(),
+            core: DecodeSession::default(),
+            request_prefill_piece: None,
+            prefill_pair: false,
+        }
+    }
+
     /// The boundary token a fed prompt left pending. Visible to the prefix
     /// tests because `core` is private to this module.
     #[cfg(test)]
@@ -110,12 +120,7 @@ impl FlintSession {
     /// Constructs a fresh empty session for multi-session test harnesses without exposing fields.
     #[cfg(test)]
     pub(super) fn new_for_test() -> Self {
-        Self {
-            state: State::new(),
-            core: DecodeSession::default(),
-            request_prefill_piece: None,
-            prefill_pair: false,
-        }
+        Self::empty()
     }
 }
 
@@ -225,6 +230,7 @@ impl FlintExecutor {
         eos: Vec<u32>,
         vocab: usize,
         template_sha: [u8; 32],
+        req: usize,
     ) -> Result<(Self, FlintSession)> {
         if vocab == 0
             || vocab > 150_144
@@ -252,7 +258,8 @@ impl FlintExecutor {
         if retention_cap > 0 {
             eprintln!("flint prefix retention cap {retention_cap} bytes");
         }
-        let disk_backed = super::prefix_reuse_opt_in()
+        let disk_backed = req == 1
+            && super::prefix_reuse_opt_in()
             && crate::family::step::state_disk::mlx_canonical_snapshot_flagged()
             && crate::family::kv_disk::plan_explicit_origin(None, "flint")?.is_some();
         let (admitted_limit, reserve) = crate::family::mlx_budget::admit_unified_for_session(
@@ -270,13 +277,14 @@ impl FlintExecutor {
         let max_rows = super::factory::prefill_chunk_rows(super::factory::os_setting(
             std::env::var_os("FIFI_FLINT_MLX_BATCH_PREFILL").as_deref(),
         ));
-        let (prefill_piece, memory, flash_prefill) = if let Some((device, charges, _)) = reserve {
-            let (piece, memory, flash_prefill) =
-                device_prefill_piece(device, &model, max_rows, admitted_limit, &charges)?;
-            (piece, Some(memory), flash_prefill)
+        let (prefill_piece, memory, flash_prefill, max_seqs) = if let Some((dev, ch, _)) = reserve {
+            let (p, m, f, n) =
+                device_prefill_piece(dev, &model, max_rows, admitted_limit, &ch, req)?;
+            (p, Some(m), f, n)
         } else {
-            (max_rows, None, false)
+            (max_rows, None, false, req.max(1))
         };
+        eprintln!("flint: MLX max_seqs={max_seqs} (requested {req})");
         let request_sized_kv = memory.is_some()
             && super::factory::request_sized_kv_enabled(
                 std::env::var_os("FIFI_FLINT_MLX_REQUEST_KV").as_deref(),
@@ -332,17 +340,10 @@ impl FlintExecutor {
             prefix_budget_refusals: 0,
             prefix_retention_cap: retention_cap,
             context_limit: admitted_limit,
+            max_seqs,
         };
         executor.enable_canonical_disk_tier()?;
-        Ok((
-            executor,
-            FlintSession {
-                state: State::new(),
-                core: DecodeSession::default(),
-                request_prefill_piece: None,
-                prefill_pair: false,
-            },
-        ))
+        Ok((executor, FlintSession::empty()))
     }
 }
 
@@ -553,12 +554,13 @@ fn device_session_charges(
 }
 
 fn device_prefill_piece(
-    device: crate::family::mlx_budget::DeviceBudget,
+    device: DeviceBudget,
     model: &Model,
     max_rows: usize,
     context: u32,
     session: &[(&'static str, u64)],
-) -> Result<(usize, crate::family::mlx_report::MlxPrefillMemory, bool)> {
+    req_seqs: usize,
+) -> Result<(usize, MlxPrefillMemory, bool, usize)> {
     // Model::open_for_budget has imported its resident arrays. The allocator
     // count includes those arrays; the prefill reserve separately prices the
     // whole session including the fixed-size rings.
@@ -576,7 +578,13 @@ fn device_prefill_piece(
     device.remaining("Flint MLX", &charges)?;
     // Each batched candidate charges the whole staging set for its own row count.
     charges.pop();
-    let remaining = device.remaining("Flint MLX", &charges)?;
+    let (admitted_max_seqs, remaining) = mlx_budget::admit_extra_sessions(
+        device,
+        &mut charges,
+        "Flint MLX",
+        req_seqs,
+        FLASH_PREFILL_BASE_BYTES,
+    )?;
     // Price by the route the chunk will take: the sink-bearing float-flash
     // kernel unless the live device refuses its threadgroup staging.
     let flash_prefill = model.kernels.float_flash_prefill_available(
@@ -598,6 +606,7 @@ fn device_prefill_piece(
         rows,
         mlx_budget::build_prefill_memory(&device, charges, remaining, staging),
         flash_prefill,
+        admitted_max_seqs,
     ))
 }
 
@@ -765,6 +774,14 @@ fn request_span_admits_a_wider_piece_at_the_same_budget() {
 
 impl ExecutorOps for FlintExecutor {
     type Session = FlintSession;
+
+    fn max_seqs(&self) -> usize {
+        self.max_seqs
+    }
+
+    fn new_session(&mut self) -> Result<Self::Session> {
+        Ok(FlintSession::empty())
+    }
 
     /// Apple MLX output-constraint qualification awaits verified Mac runtime coverage.
     fn enforces_output_constraints(&self) -> bool {

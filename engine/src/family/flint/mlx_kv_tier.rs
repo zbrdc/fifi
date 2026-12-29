@@ -233,7 +233,8 @@ impl FlintExecutor {
                 frame_rows,
                 migrates: frame_rows.map(|_| "whole-layer v2"),
             };
-            mlx_budget::attach_disk_tier(TIER_LABEL, disk, &self.resource_ledger, true, format);
+            let solo = self.max_seqs == 1;
+            mlx_budget::attach_disk_tier(TIER_LABEL, disk, &self.resource_ledger, solo, format);
         }
         Ok(())
     }

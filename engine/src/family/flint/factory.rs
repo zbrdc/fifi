@@ -198,14 +198,17 @@ fn launch(
     tokenizer_dir: &Path,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
+    use super::mlx_executor::FlintExecutor;
     use crate::family::engine_announce::spawn_planned_engine;
+    use crate::family::mlx_budget::{env_mlx_max_seqs, parse_context_limit_strict};
 
-    let _ = crate::family::mlx_budget::parse_context_limit_strict(
+    let _ = parse_context_limit_strict(
         "FIFI_FLINT_MLX_CONTEXT_LIMIT",
         std::env::var_os("FIFI_FLINT_MLX_CONTEXT_LIMIT").as_deref(),
         super::mlx_state::WINDOW,
         super::mlx_state::CONTEXT_CEILING,
     )?;
+    let max_seqs = env_mlx_max_seqs("FIFI_FLINT_MLX_MAX_SEQS")?;
     let bundle = load_tokenizer(tokenizer_dir)?;
     let eos = bundle.eos_token_ids().to_vec();
     let vocab = bundle.vocab_size() as usize;
@@ -213,7 +216,7 @@ fn launch(
     let template_sha = pinned_template_sha();
     let (engine, context_limit) =
         spawn_planned_engine(1, ready_note, "flint mlx", move |_, announce| {
-            let built = super::mlx_executor::FlintExecutor::open(&root, eos, vocab, template_sha)?;
+            let built = FlintExecutor::open(&root, eos, vocab, template_sha, max_seqs)?;
             announce(built.0.context_limit);
             Ok(built)
         })?;

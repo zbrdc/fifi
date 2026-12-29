@@ -372,7 +372,8 @@ pub(crate) fn admit_prefix_save_in_store<S, P: PartialEq>(
     ) -> bool,
 ) -> (RetentionAdmission, u64) {
     let retained: u64 = store.snapshots().map(charge_of).sum();
-    let admission = prefix_save_admission(new_charge, retained, cap, disk_backed);
+    let zero_cow = disk_backed && single_session_exclusive;
+    let admission = prefix_save_admission(new_charge, retained, cap, zero_cow);
     if admission != RetentionAdmission::Refuse {
         return (admission, retained);
     }
@@ -383,7 +384,7 @@ pub(crate) fn admit_prefix_save_in_store<S, P: PartialEq>(
         && let Some((key, kind, snapshot, tenant_scope)) = store.only_lru_entry()
     {
         let key_vec = key.to_vec();
-        let after_evict = prefix_save_admission(new_charge, 0, cap, disk_backed);
+        let after_evict = prefix_save_admission(new_charge, 0, cap, zero_cow);
         let safe_to_release = if disk_backed {
             single_session_exclusive
                 && ensure_durable_and_unshared(&key_vec, kind, snapshot, tenant_scope)
@@ -923,6 +924,126 @@ pub(crate) fn parse_positive_byte_budget(
         .transpose()
 }
 
+/// Default maximum concurrent batch sessions for opted-in MLX multi-session executors.
+#[cfg_attr(
+    not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "consumed by macOS native-mlx multi-session executors"
+    )
+)]
+pub(crate) const MLX_MAX_BATCH_SEQS: usize = 8;
+
+/// Parses an opt-in MLX batch session ceiling (`None`, `""`, `"0"`, or `"1"` returns `1`,
+/// integers `>= 2` clamp to `ceiling.max(1)`, invalid or non-UTF-8 strings return `BadRequest`).
+#[cfg_attr(
+    not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "consumed by macOS native-mlx multi-session executors"
+    )
+)]
+pub(crate) fn parse_mlx_max_seqs(
+    env_name: &str,
+    raw: Option<&std::ffi::OsStr>,
+    ceiling: usize,
+) -> Result<usize, EngError> {
+    let Some(raw_os) = raw else {
+        return Ok(1);
+    };
+    let text = raw_os.to_str().ok_or_else(|| {
+        EngError::BadRequest(format!("{env_name} is set but not valid UTF-8 text"))
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(1);
+    }
+    let parsed = trimmed.parse::<usize>().map_err(|_| {
+        EngError::BadRequest(format!(
+            "{env_name}={trimmed:?} must be a whole number (0 or 1 disables batching)"
+        ))
+    })?;
+    Ok(if parsed <= 1 {
+        1
+    } else {
+        parsed.min(ceiling.max(1))
+    })
+}
+
+/// Clamps extra concurrent MLX sessions to `remaining_bytes` while keeping `min_prefill_headroom`
+/// bytes available for prefill workspace. Returns `(admitted_max_seqs, extra_sessions_bytes)`.
+#[cfg_attr(
+    not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "consumed by macOS native-mlx multi-session executors"
+    )
+)]
+pub(crate) fn clamp_mlx_extra_sessions(
+    requested_max_seqs: usize,
+    session_state_bytes: u64,
+    remaining_bytes: u64,
+    min_prefill_headroom: u64,
+) -> (usize, u64) {
+    if requested_max_seqs <= 1 || session_state_bytes == 0 {
+        return (1, 0);
+    }
+    let usable = remaining_bytes.saturating_sub(min_prefill_headroom);
+    let fit_extra = usize::try_from(usable / session_state_bytes).unwrap_or(usize::MAX);
+    let extra = (requested_max_seqs - 1).min(fit_extra);
+    (1 + extra, session_state_bytes.saturating_mul(extra as u64))
+}
+
+/// Parses an opt-in MLX batch session ceiling directly from the named environment variable.
+#[cfg_attr(
+    not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "consumed by macOS native-mlx multi-session executors"
+    )
+)]
+pub(crate) fn env_mlx_max_seqs(env_name: &str) -> Result<usize, EngError> {
+    parse_mlx_max_seqs(
+        env_name,
+        std::env::var_os(env_name).as_deref(),
+        MLX_MAX_BATCH_SEQS,
+    )
+}
+
+/// Charges clamped extra concurrent MLX sessions using `"session_state_bytes"` from `charges`
+/// and returns `(admitted_max_seqs, remaining_bytes)`.
+#[cfg_attr(
+    not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "consumed by macOS native-mlx multi-session executors"
+    )
+)]
+pub(crate) fn admit_extra_sessions(
+    device: DeviceBudget,
+    charges: &mut Vec<(&'static str, u64)>,
+    family: &str,
+    requested_max_seqs: usize,
+    min_prefill_headroom: u64,
+) -> Result<(usize, u64), EngError> {
+    let mut remaining = device.remaining(family, charges)?;
+    let session_state_bytes = charges
+        .iter()
+        .find(|&&(name, _)| name == "session_state_bytes")
+        .map_or(0, |&(_, bytes)| bytes);
+    let (admitted, extra_bytes) = clamp_mlx_extra_sessions(
+        requested_max_seqs,
+        session_state_bytes,
+        remaining,
+        min_prefill_headroom,
+    );
+    if extra_bytes > 0 {
+        charges.push(("extra_sessions_state_bytes", extra_bytes));
+        remaining = device.remaining(family, charges)?;
+    }
+    Ok((admitted, remaining))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1195,6 +1316,40 @@ mod tests {
         assert_eq!(retained_charge_for(kv_256k, cap, true), 0);
         assert_eq!(retained_charge_for(kv_128k, cap, true), kv_128k);
 
+        // Empty-store multi-session disk-backed save must refuse zero-COW when 2x COW exceeds cap,
+        // and keep RAM retention when 2x COW fits cap.
+        let mut empty_store: crate::family::session::PrefixStore<u64, u8> =
+            crate::family::session::PrefixStore::with_limits(crate::family::session::StoreLimits {
+                roots: 0,
+                entries: 1,
+            });
+        let (empty_refused, empty_retained) = admit_prefix_save_in_store(
+            &mut empty_store,
+            kv_256k,
+            |&b| b,
+            cap,
+            true,
+            false,
+            |_, _, _, _| true,
+        );
+        assert_eq!(
+            (empty_refused, empty_retained),
+            (RetentionAdmission::Refuse, 0)
+        );
+        let (empty_kept, empty_kept_retained) = admit_prefix_save_in_store(
+            &mut empty_store,
+            kv_128k,
+            |&b| b,
+            cap,
+            true,
+            false,
+            |_, _, _, _| true,
+        );
+        assert_eq!(
+            (empty_kept, empty_kept_retained),
+            (RetentionAdmission::KeepInRam, 0)
+        );
+
         let (adm_128k, retained) = admit_ram_save(&mut store, kv_128k, |&b| b, cap);
         assert_eq!(retained, kv_128k);
         assert_eq!(adm_128k, RetentionAdmission::KeepInRam);
@@ -1341,5 +1496,128 @@ mod tests {
             MlxDiskFormat::WHOLE_LAYER,
         );
         assert!(!disk_c.is_single_session_mode());
+    }
+
+    #[test]
+    fn parse_mlx_max_seqs_handles_defaults_clamping_and_invalid_inputs() {
+        assert_eq!(
+            parse_mlx_max_seqs("FIFI_TEST_MAX_SEQS", None, 8).unwrap(),
+            1
+        );
+        for off in ["", "  ", "0", "00", "1", " 1 "] {
+            assert_eq!(
+                parse_mlx_max_seqs("FIFI_TEST_MAX_SEQS", Some(OsStr::new(off)), 8).unwrap(),
+                1,
+                "{off:?}"
+            );
+        }
+        assert_eq!(
+            parse_mlx_max_seqs("FIFI_TEST_MAX_SEQS", Some(OsStr::new("4")), 8).unwrap(),
+            4
+        );
+        assert_eq!(
+            parse_mlx_max_seqs("FIFI_TEST_MAX_SEQS", Some(OsStr::new("100")), 8).unwrap(),
+            8
+        );
+        assert_eq!(
+            parse_mlx_max_seqs("FIFI_TEST_MAX_SEQS", Some(OsStr::new("3")), 0).unwrap(),
+            1
+        );
+        for invalid in ["bogus", "-1", "2.5", "999999999999999999999999"] {
+            assert!(
+                matches!(
+                    parse_mlx_max_seqs("FIFI_TEST_MAX_SEQS", Some(OsStr::new(invalid)), 8),
+                    Err(EngError::BadRequest(_))
+                ),
+                "{invalid:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = OsStr::from_bytes(b"\xff\xfe");
+            assert!(matches!(
+                parse_mlx_max_seqs("FIFI_TEST_MAX_SEQS", Some(bad), 8),
+                Err(EngError::BadRequest(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn clamp_mlx_extra_sessions_reserves_prefill_headroom_and_handles_zero_state() {
+        let state = 256 << 20;
+        let headroom = 64 << 20;
+        assert_eq!(
+            clamp_mlx_extra_sessions(1, state, 4 << 30, headroom),
+            (1, 0)
+        );
+        assert_eq!(
+            clamp_mlx_extra_sessions(0, state, 4 << 30, headroom),
+            (1, 0)
+        );
+        assert_eq!(clamp_mlx_extra_sessions(4, 0, 4 << 30, headroom), (1, 0));
+        assert_eq!(
+            clamp_mlx_extra_sessions(4, state, 4 << 30, headroom),
+            (4, 3 * state)
+        );
+        // Exact boundary for 2 extra sessions plus headroom.
+        assert_eq!(
+            clamp_mlx_extra_sessions(4, state, 2 * state + headroom, headroom),
+            (3, 2 * state)
+        );
+        assert_eq!(
+            clamp_mlx_extra_sessions(4, state, 2 * state + headroom - 1, headroom),
+            (2, state)
+        );
+        assert_eq!(
+            clamp_mlx_extra_sessions(4, state, headroom, headroom),
+            (1, 0)
+        );
+        assert_eq!(
+            clamp_mlx_extra_sessions(4, state, headroom - 1, headroom),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn admit_extra_sessions_and_env_helper_validate_charges_and_default() {
+        let unset = ["UNSET_TEST_MLX", "MAX_SEQS_999"].join("_");
+        assert_eq!(env_mlx_max_seqs(&unset).unwrap(), 1);
+        let device = DeviceBudget::new(4 << 30).unwrap();
+        let state = 256 << 20;
+        let headroom = 384 << 20;
+        let base_charges = vec![("weights", 2 << 30), ("session_state_bytes", state)];
+
+        let mut single = base_charges.clone();
+        let (admitted_1, rem_1) =
+            admit_extra_sessions(device, &mut single, "fixture", 1, headroom).unwrap();
+        assert_eq!((admitted_1, rem_1), (1, (2 << 30) - state));
+        assert_eq!(single.len(), base_charges.len());
+
+        let mut multi = base_charges.clone();
+        let (admitted_4, rem_4) =
+            admit_extra_sessions(device, &mut multi, "fixture", 4, headroom).unwrap();
+        assert_eq!(admitted_4, 4);
+        assert_eq!(rem_4, (2 << 30) - 4 * state);
+        assert_eq!(
+            multi.last().copied(),
+            Some(("extra_sessions_state_bytes", 3 * state))
+        );
+
+        let tight = DeviceBudget::new((2 << 30) + 2 * state + headroom).unwrap();
+        let mut clamped = base_charges.clone();
+        let (admitted_c, rem_c) =
+            admit_extra_sessions(tight, &mut clamped, "fixture", 4, headroom).unwrap();
+        assert_eq!((admitted_c, rem_c), (2, headroom));
+        assert_eq!(
+            clamped.last().copied(),
+            Some(("extra_sessions_state_bytes", state))
+        );
+
+        let mut missing = vec![("weights", 2 << 30)];
+        let (admitted_m, rem_m) =
+            admit_extra_sessions(device, &mut missing, "fixture", 4, headroom).unwrap();
+        assert_eq!((admitted_m, rem_m), (1, 2 << 30));
+        assert_eq!(missing.len(), 1);
     }
 }
