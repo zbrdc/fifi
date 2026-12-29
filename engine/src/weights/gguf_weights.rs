@@ -1100,15 +1100,33 @@ impl GgufWeights {
         ))
     }
 
-    /// Reads an optional GGUF `u32` metadata array with length bounded by `max_len`.
+    /// Reads an optional GGUF `u32` or non-negative `i32` metadata array bounded by `max_len`.
     pub(crate) fn read_meta_u32_array(
         &self,
         key: &str,
         max_len: usize,
     ) -> Result<Option<Vec<u32>>, EngError> {
-        let Some(arr) = self.meta_array(key, 4, max_len)? else {
+        let Some(value) = self.header.meta(key) else {
             return Ok(None);
         };
+        let MetaValue::Array(arr) = value else {
+            return Err(checkpoint(format!(
+                "metadata key {key} is not a GGUF array"
+            )));
+        };
+        if !matches!(arr.elem_type, 4 | 5) {
+            return Err(checkpoint(format!(
+                "metadata key {key} has array elem_type {}, expected 4 or 5",
+                arr.elem_type
+            )));
+        }
+        if arr.len > max_len as u64 {
+            return Err(checkpoint(format!(
+                "metadata key {key} has length {}, above limit {max_len}",
+                arr.len
+            )));
+        }
+        let arr = arr.clone();
         let need = (arr.len as usize)
             .checked_mul(4)
             .ok_or_else(|| checkpoint(format!("metadata key {key} byte length overflows")))?;
@@ -1120,13 +1138,26 @@ impl GgufWeights {
         }
         let mut raw = vec![0u8; need];
         self.read_header_range(arr.byte_range.start, &mut raw)?;
-        Ok(Some(
-            raw.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| u32::from_le_bytes(c))
-                .collect(),
-        ))
+        if arr.elem_type == 4 {
+            return Ok(Some(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_le_bytes(c))
+                    .collect(),
+            ));
+        }
+        let mut out = Vec::with_capacity(arr.len as usize);
+        for &c in raw.as_chunks::<4>().0 {
+            let v = i32::from_le_bytes(c);
+            let u = u32::try_from(v).map_err(|_| {
+                checkpoint(format!(
+                    "metadata key {key} contains negative i32 value {v}"
+                ))
+            })?;
+            out.push(u);
+        }
+        Ok(Some(out))
     }
 
     /// Reads an optional GGUF string metadata array bounded by `max_len` items and `max_bytes`.
@@ -2512,6 +2543,14 @@ mod tests {
         for v in [12u32, 14, 16] {
             u32_bytes.extend_from_slice(&v.to_le_bytes());
         }
+        let mut i32_bytes = Vec::new();
+        for v in [12i32, 14, 16] {
+            i32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut i32_neg_bytes = Vec::new();
+        for v in [12i32, -1] {
+            i32_neg_bytes.extend_from_slice(&v.to_le_bytes());
+        }
         let mut str_bytes = Vec::new();
         for s in ["low", "high"] {
             str_bytes.extend_from_slice(&string(s));
@@ -2519,6 +2558,8 @@ mod tests {
         let kvs = vec![
             kv_arr("k.f32", 6, 3, &f32_bytes),
             kv_arr("k.u32", 4, 3, &u32_bytes),
+            kv_arr("k.i32", 5, 3, &i32_bytes),
+            kv_arr("k.i32_neg", 5, 2, &i32_neg_bytes),
             kv_arr("k.str", 8, 2, &str_bytes),
         ];
         let dir = tempfile::tempdir().unwrap();
@@ -2532,6 +2573,14 @@ mod tests {
             weights.read_meta_u32_array("k.u32", 4).unwrap(),
             Some(vec![12, 14, 16])
         );
+        assert_eq!(
+            weights.read_meta_u32_array("k.i32", 4).unwrap(),
+            Some(vec![12, 14, 16])
+        );
+        assert!(matches!(
+            weights.read_meta_u32_array("k.i32_neg", 4),
+            Err(EngError::Checkpoint(_))
+        ));
         assert_eq!(
             weights.read_meta_string_array("k.str", 4, 64).unwrap(),
             Some(vec!["low".to_owned(), "high".to_owned()])
