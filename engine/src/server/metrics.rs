@@ -118,267 +118,9 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
         &rows,
         |s| s.queued as u64,
     );
-    write_family(
-        &mut out,
-        "fifi_sched_ticks_total",
-        "Batch scheduler ticks that reached the decode phase.",
-        "counter",
-        &rows,
-        |s| s.ticks.ticks,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_windows_total",
-        "Decode windows submitted to the executor.",
-        "counter",
-        &rows,
-        |s| s.ticks.windows,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_decode_rows_total",
-        "Total decode rows executed across all windows.",
-        "counter",
-        &rows,
-        |s| s.ticks.decode_rows,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_prefill_rows_total",
-        "Total prompt prefill rows fed by the scheduler.",
-        "counter",
-        &rows,
-        |s| s.ticks.prefill_rows,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_max_window",
-        "Widest decode window observed since engine startup.",
-        "gauge",
-        &rows,
-        |s| s.ticks.max_window,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_executor_ns_total",
-        "Cumulative nanoseconds spent inside executor calls.",
-        "counter",
-        &rows,
-        |s| s.ticks.executor_ns,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_host_ns_total",
-        "Cumulative nanoseconds spent on host scheduler bookkeeping.",
-        "counter",
-        &rows,
-        |s| s.ticks.host_ns,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_sessions_created_total",
-        "Executor sessions allocated for the batch worker pool.",
-        "counter",
-        &rows,
-        |s| s.ticks.sessions_created,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_sessions_reused_total",
-        "Jobs served by a reused pooled executor session.",
-        "counter",
-        &rows,
-        |s| s.ticks.sessions_reused,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_sessions_trimmed_total",
-        "Pooled executor sessions released after idling.",
-        "counter",
-        &rows,
-        |s| s.ticks.sessions_trimmed,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_sessions_dropped_total",
-        "Finished executor sessions dropped immediately without pooling.",
-        "counter",
-        &rows,
-        |s| s.ticks.sessions_dropped,
-    );
-    if rows.iter().any(|row| {
-        row.snapshot.ticks.coalesced_followers > 0
-            || row.snapshot.ticks.coalesced_leader_fallbacks > 0
-    }) {
-        write_family(
-            &mut out,
-            "fifi_sched_coalesced_followers_total",
-            "Follower jobs that restored a prefix checkpointed by an in-flight cold leader.",
-            "counter",
-            &rows,
-            |s| s.ticks.coalesced_followers,
-        );
-        write_family(
-            &mut out,
-            "fifi_sched_coalesced_tokens_saved_total",
-            "Prompt tokens restored by in-flight coalesced followers instead of redundantly prefilled.",
-            "counter",
-            &rows,
-            |s| s.ticks.coalesced_tokens_saved,
-        );
-        write_family(
-            &mut out,
-            "fifi_sched_coalesced_leader_fallbacks_total",
-            "Coalesced followers released early because their leader cancelled, failed, retried, or skipped saving.",
-            "counter",
-            &rows,
-            |s| s.ticks.coalesced_leader_fallbacks,
-        );
-    }
-    write_family(
-        &mut out,
-        "fifi_sched_admitted_total",
-        "Jobs admitted onto the engine worker.",
-        "counter",
-        &rows,
-        |s| s.admission.admitted,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_deferred_total",
-        "Jobs deferred pending KV or session capacity.",
-        "counter",
-        &rows,
-        |s| s.admission.deferred,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_rejected_total",
-        "Jobs rejected on admission or capacity limits.",
-        "counter",
-        &rows,
-        |s| s.admission.rejected,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_preempted_recompute_total",
-        "Sequences preempted with recompute recovery.",
-        "counter",
-        &rows,
-        |s| s.admission.preempted_recompute,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_preempted_swap_total",
-        "Sequences preempted with host swap recovery.",
-        "counter",
-        &rows,
-        |s| s.admission.preempted_swap,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_mode",
-        "SLO controller mode (0=off, 1=observe, 2=enforce, 3=auto).",
-        "gauge",
-        &rows,
-        |s| s.slo.mode,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_enforcing_active",
-        "Whether SLO HTTP 503 admission enforcement is currently active (1=enforcing, 0=observing/off).",
-        "gauge",
-        &rows,
-        |s| s.slo.enforcing_active,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_auto_transitions_total",
-        "Total Observing<->Enforcing transitions in dynamic auto SLO mode.",
-        "counter",
-        &rows,
-        |s| s.slo.auto_transitions,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_config_generation",
-        "Monotonic SLO configuration generation counter.",
-        "gauge",
-        &rows,
-        |s| s.slo.config_generation,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_rejected_ingress_total",
-        "Jobs rejected at ingress by opt-in SLO admission control.",
-        "counter",
-        &rows,
-        |s| s.slo.rejected_ingress,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_rejected_deadline_total",
-        "Jobs expired at queue head before GPU admission by SLO deadline control.",
-        "counter",
-        &rows,
-        |s| s.slo.rejected_deadline,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_shadow_would_reject_total",
-        "Jobs that would have been rejected under observe-only SLO tracking.",
-        "counter",
-        &rows,
-        |s| s.slo.shadow_would_reject,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_pending_prefill_tokens",
-        "Reserved prompt tokens currently awaiting prefill across queued and live jobs.",
-        "gauge",
-        &rows,
-        |s| s.slo.pending_prefill_tokens,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_active_decode_sessions",
-        "Tracked in-flight sessions currently in the decode phase.",
-        "gauge",
-        &rows,
-        |s| s.slo.active_decode_sessions,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_predicted_queue_wait_ms",
-        "Predicted slot-availability queue wait (ms) for a new arrival.",
-        "gauge",
-        &rows,
-        |s| s.slo.predicted_queue_wait_ms,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_est_prefill_tok_per_s",
-        "EWMA prefill throughput estimate (tokens/s) used by SLO admission.",
-        "gauge",
-        &rows,
-        |s| s.slo.est_prefill_tok_per_s,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_adaptive_chunk_tokens",
-        "Active adaptive prefill chunk cap in tokens (0 when normal/unchunked).",
-        "gauge",
-        &rows,
-        |s| s.slo.adaptive_chunk_tokens,
-    );
-    write_family(
-        &mut out,
-        "fifi_sched_slo_adaptive_chunk_transitions_total",
-        "Total adaptive prefill chunk policy transitions and retunes.",
-        "counter",
-        &rows,
-        |s| s.slo.adaptive_chunk_transitions,
-    );
+    render_scheduler_tick_metrics(&mut out, &rows);
+    render_scheduler_admission_metrics(&mut out, &rows);
+    render_scheduler_slo_metrics(&mut out, &rows);
 
     render_dormant_metrics(&mut out, &rows);
     render_moe_heat_metrics(&mut out, &rows);
@@ -399,6 +141,279 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
     }
 
     out
+}
+
+/// Renders scheduler tick, window, session, and coalescing metrics.
+fn render_scheduler_tick_metrics(out: &mut String, rows: &[EngineRow]) {
+    write_family(
+        out,
+        "fifi_sched_ticks_total",
+        "Batch scheduler ticks that reached the decode phase.",
+        "counter",
+        rows,
+        |s| s.ticks.ticks,
+    );
+    write_family(
+        out,
+        "fifi_sched_windows_total",
+        "Decode windows submitted to the executor.",
+        "counter",
+        rows,
+        |s| s.ticks.windows,
+    );
+    write_family(
+        out,
+        "fifi_sched_decode_rows_total",
+        "Total decode rows executed across all windows.",
+        "counter",
+        rows,
+        |s| s.ticks.decode_rows,
+    );
+    write_family(
+        out,
+        "fifi_sched_prefill_rows_total",
+        "Total prompt prefill rows fed by the scheduler.",
+        "counter",
+        rows,
+        |s| s.ticks.prefill_rows,
+    );
+    write_family(
+        out,
+        "fifi_sched_max_window",
+        "Widest decode window observed since engine startup.",
+        "gauge",
+        rows,
+        |s| s.ticks.max_window,
+    );
+    write_family(
+        out,
+        "fifi_sched_executor_ns_total",
+        "Cumulative nanoseconds spent inside executor calls.",
+        "counter",
+        rows,
+        |s| s.ticks.executor_ns,
+    );
+    write_family(
+        out,
+        "fifi_sched_host_ns_total",
+        "Cumulative nanoseconds spent on host scheduler bookkeeping.",
+        "counter",
+        rows,
+        |s| s.ticks.host_ns,
+    );
+    write_family(
+        out,
+        "fifi_sched_sessions_created_total",
+        "Executor sessions allocated for the batch worker pool.",
+        "counter",
+        rows,
+        |s| s.ticks.sessions_created,
+    );
+    write_family(
+        out,
+        "fifi_sched_sessions_reused_total",
+        "Jobs served by a reused pooled executor session.",
+        "counter",
+        rows,
+        |s| s.ticks.sessions_reused,
+    );
+    write_family(
+        out,
+        "fifi_sched_sessions_trimmed_total",
+        "Pooled executor sessions released after idling.",
+        "counter",
+        rows,
+        |s| s.ticks.sessions_trimmed,
+    );
+    write_family(
+        out,
+        "fifi_sched_sessions_dropped_total",
+        "Finished executor sessions dropped immediately without pooling.",
+        "counter",
+        rows,
+        |s| s.ticks.sessions_dropped,
+    );
+    if rows.iter().any(|row| {
+        row.snapshot.ticks.coalesced_followers > 0
+            || row.snapshot.ticks.coalesced_leader_fallbacks > 0
+    }) {
+        write_family(
+            out,
+            "fifi_sched_coalesced_followers_total",
+            "Follower jobs that restored a prefix checkpointed by an in-flight cold leader.",
+            "counter",
+            rows,
+            |s| s.ticks.coalesced_followers,
+        );
+        write_family(
+            out,
+            "fifi_sched_coalesced_tokens_saved_total",
+            "Prompt tokens restored by in-flight coalesced followers instead of redundantly prefilled.",
+            "counter",
+            rows,
+            |s| s.ticks.coalesced_tokens_saved,
+        );
+        write_family(
+            out,
+            "fifi_sched_coalesced_leader_fallbacks_total",
+            "Coalesced followers released early because their leader cancelled, failed, retried, or skipped saving.",
+            "counter",
+            rows,
+            |s| s.ticks.coalesced_leader_fallbacks,
+        );
+    }
+}
+
+/// Renders scheduler admission and preemption counters.
+fn render_scheduler_admission_metrics(out: &mut String, rows: &[EngineRow]) {
+    write_family(
+        out,
+        "fifi_sched_admitted_total",
+        "Jobs admitted onto the engine worker.",
+        "counter",
+        rows,
+        |s| s.admission.admitted,
+    );
+    write_family(
+        out,
+        "fifi_sched_deferred_total",
+        "Jobs deferred pending KV or session capacity.",
+        "counter",
+        rows,
+        |s| s.admission.deferred,
+    );
+    write_family(
+        out,
+        "fifi_sched_rejected_total",
+        "Jobs rejected on admission or capacity limits.",
+        "counter",
+        rows,
+        |s| s.admission.rejected,
+    );
+    write_family(
+        out,
+        "fifi_sched_preempted_recompute_total",
+        "Sequences preempted with recompute recovery.",
+        "counter",
+        rows,
+        |s| s.admission.preempted_recompute,
+    );
+    write_family(
+        out,
+        "fifi_sched_preempted_swap_total",
+        "Sequences preempted with host swap recovery.",
+        "counter",
+        rows,
+        |s| s.admission.preempted_swap,
+    );
+}
+
+/// Renders scheduler SLO controller gauges and counters.
+fn render_scheduler_slo_metrics(out: &mut String, rows: &[EngineRow]) {
+    write_family(
+        out,
+        "fifi_sched_slo_mode",
+        "SLO controller mode (0=off, 1=observe, 2=enforce, 3=auto).",
+        "gauge",
+        rows,
+        |s| s.slo.mode,
+    );
+    write_family(
+        out,
+        "fifi_sched_slo_enforcing_active",
+        "Whether SLO HTTP 503 admission enforcement is currently active (1=enforcing, 0=observing/off).",
+        "gauge",
+        rows,
+        |s| s.slo.enforcing_active,
+    );
+    write_family(
+        out,
+        "fifi_sched_slo_auto_transitions_total",
+        "Total Observing<->Enforcing transitions in dynamic auto SLO mode.",
+        "counter",
+        rows,
+        |s| s.slo.auto_transitions,
+    );
+    write_family(
+        out,
+        "fifi_sched_slo_config_generation",
+        "Monotonic SLO configuration generation counter.",
+        "gauge",
+        rows,
+        |s| s.slo.config_generation,
+    );
+    write_family(
+        out,
+        "fifi_sched_slo_rejected_ingress_total",
+        "Jobs rejected at ingress by opt-in SLO admission control.",
+        "counter",
+        rows,
+        |s| s.slo.rejected_ingress,
+    );
+    write_family(
+        out,
+        "fifi_sched_slo_rejected_deadline_total",
+        "Jobs expired at queue head before GPU admission by SLO deadline control.",
+        "counter",
+        rows,
+        |s| s.slo.rejected_deadline,
+    );
+    write_family(
+        out,
+        "fifi_sched_slo_shadow_would_reject_total",
+        "Jobs that would have been rejected under observe-only SLO tracking.",
+        "counter",
+        rows,
+        |s| s.slo.shadow_would_reject,
+    );
+    write_family(
+        out,
+        "fifi_sched_slo_pending_prefill_tokens",
+        "Reserved prompt tokens currently awaiting prefill across queued and live jobs.",
+        "gauge",
+        rows,
+        |s| s.slo.pending_prefill_tokens,
+    );
+    write_family(
+        out,
+        "fifi_sched_slo_active_decode_sessions",
+        "Tracked in-flight sessions currently in the decode phase.",
+        "gauge",
+        rows,
+        |s| s.slo.active_decode_sessions,
+    );
+    write_family(
+        out,
+        "fifi_sched_slo_predicted_queue_wait_ms",
+        "Predicted slot-availability queue wait (ms) for a new arrival.",
+        "gauge",
+        rows,
+        |s| s.slo.predicted_queue_wait_ms,
+    );
+    write_family(
+        out,
+        "fifi_sched_slo_est_prefill_tok_per_s",
+        "EWMA prefill throughput estimate (tokens/s) used by SLO admission.",
+        "gauge",
+        rows,
+        |s| s.slo.est_prefill_tok_per_s,
+    );
+    write_family(
+        out,
+        "fifi_sched_slo_adaptive_chunk_tokens",
+        "Active adaptive prefill chunk cap in tokens (0 when normal/unchunked).",
+        "gauge",
+        rows,
+        |s| s.slo.adaptive_chunk_tokens,
+    );
+    write_family(
+        out,
+        "fifi_sched_slo_adaptive_chunk_transitions_total",
+        "Total adaptive prefill chunk policy transitions and retunes.",
+        "counter",
+        rows,
+        |s| s.slo.adaptive_chunk_transitions,
+    );
 }
 
 fn write_decision_metrics(out: &mut String, rows: &[EngineRow]) {
@@ -711,6 +726,213 @@ fn render_dormant_metrics(out: &mut String, rows: &[EngineRow]) {
     }
 }
 
+fn write_moe_heat_u64(
+    out: &mut String,
+    armed: &[&EngineRow],
+    name: &str,
+    help: &str,
+    kind: &str,
+    value: fn(&crate::family::mem::moe_heat::MoeHeatReport) -> u64,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    for r in armed {
+        let h = r.snapshot.moe_heat.as_ref().expect("filtered");
+        let id = escape_label(&r.id);
+        let model = escape_label(&r.model);
+        let _ = writeln!(
+            out,
+            "{name}{{engine=\"{id}\",model=\"{model}\"}} {}",
+            value(h)
+        );
+    }
+}
+
+fn write_moe_heat_pct(
+    out: &mut String,
+    armed: &[&EngineRow],
+    name: &str,
+    help: &str,
+    bps: fn(&crate::family::mem::moe_heat::MoeHeatReport) -> u64,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for r in armed {
+        let h = r.snapshot.moe_heat.as_ref().expect("filtered");
+        let id = escape_label(&r.id);
+        let model = escape_label(&r.model);
+        let _ = writeln!(
+            out,
+            "{name}{{engine=\"{id}\",model=\"{model}\"}} {:.2}",
+            bps(h) as f64 / 100.0
+        );
+    }
+}
+
+fn write_moe_heat_frac_u64(
+    out: &mut String,
+    armed: &[&EngineRow],
+    name: &str,
+    help: &str,
+    kind: &str,
+    value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> u64,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    for r in armed {
+        let h = r.snapshot.moe_heat.as_ref().expect("filtered");
+        let id = escape_label(&r.id);
+        let model = escape_label(&r.model);
+        for f in &h.fractions {
+            let _ = writeln!(
+                out,
+                "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
+                f.evict_pct,
+                value(f)
+            );
+        }
+    }
+}
+
+fn write_moe_heat_frac_f64(
+    out: &mut String,
+    armed: &[&EngineRow],
+    name: &str,
+    help: &str,
+    value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> f64,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for r in armed {
+        let h = r.snapshot.moe_heat.as_ref().expect("filtered");
+        let id = escape_label(&r.id);
+        let model = escape_label(&r.model);
+        for f in &h.fractions {
+            let _ = writeln!(
+                out,
+                "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {:.4}",
+                f.evict_pct,
+                value(f)
+            );
+        }
+    }
+}
+
+fn write_moe_heat_gpu_u64(
+    out: &mut String,
+    armed: &[&EngineRow],
+    name: &str,
+    help: &str,
+    kind: &str,
+    value: fn(&crate::family::mem::moe_heat::MoeHeatGpuStats) -> u64,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    for r in armed {
+        let g = r
+            .snapshot
+            .moe_heat
+            .as_ref()
+            .and_then(|h| h.gpu_stats.as_ref())
+            .expect("filtered");
+        let id = escape_label(&r.id);
+        let model = escape_label(&r.model);
+        let _ = writeln!(
+            out,
+            "{name}{{engine=\"{id}\",model=\"{model}\"}} {}",
+            value(g)
+        );
+    }
+}
+
+fn write_moe_heat_cmp_u64(
+    out: &mut String,
+    armed: &[&EngineRow],
+    name: &str,
+    help: &str,
+    kind: &str,
+    value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> u64,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    for r in armed {
+        let tiers = r
+            .snapshot
+            .moe_heat
+            .as_ref()
+            .and_then(|h| h.epoch_comparison.as_ref())
+            .expect("filtered");
+        let id = escape_label(&r.id);
+        let model = escape_label(&r.model);
+        for t in tiers {
+            let _ = writeln!(
+                out,
+                "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
+                t.evict_pct,
+                value(t)
+            );
+        }
+    }
+}
+
+fn write_moe_heat_cmp_i64(
+    out: &mut String,
+    armed: &[&EngineRow],
+    name: &str,
+    help: &str,
+    value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> i64,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for r in armed {
+        let tiers = r
+            .snapshot
+            .moe_heat
+            .as_ref()
+            .and_then(|h| h.epoch_comparison.as_ref())
+            .expect("filtered");
+        let id = escape_label(&r.id);
+        let model = escape_label(&r.model);
+        for t in tiers {
+            let _ = writeln!(
+                out,
+                "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
+                t.evict_pct,
+                value(t)
+            );
+        }
+    }
+}
+
+fn write_moe_heat_cmp_f64(
+    out: &mut String,
+    armed: &[&EngineRow],
+    name: &str,
+    help: &str,
+    value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> f64,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for r in armed {
+        let tiers = r
+            .snapshot
+            .moe_heat
+            .as_ref()
+            .and_then(|h| h.epoch_comparison.as_ref())
+            .expect("filtered");
+        let id = escape_label(&r.id);
+        let model = escape_label(&r.model);
+        for t in tiers {
+            let _ = writeln!(
+                out,
+                "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {:.4}",
+                t.evict_pct,
+                value(t)
+            );
+        }
+    }
+}
+
 fn render_moe_heat_metrics(out: &mut String, rows: &[EngineRow]) {
     let armed: Vec<&EngineRow> = rows
         .iter()
@@ -719,244 +941,176 @@ fn render_moe_heat_metrics(out: &mut String, rows: &[EngineRow]) {
     if armed.is_empty() {
         return;
     }
-    let write_u64 =
-        |out: &mut String,
-         name: &str,
-         help: &str,
-         kind: &str,
-         value: fn(&crate::family::mem::moe_heat::MoeHeatReport) -> u64| {
-            let _ = writeln!(out, "# HELP {name} {help}");
-            let _ = writeln!(out, "# TYPE {name} {kind}");
-            for r in &armed {
-                let h = r.snapshot.moe_heat.as_ref().expect("filtered");
-                let id = escape_label(&r.id);
-                let model = escape_label(&r.model);
-                let _ = writeln!(
-                    out,
-                    "{name}{{engine=\"{id}\",model=\"{model}\"}} {}",
-                    value(h)
-                );
-            }
-        };
-    let write_pct =
-        |out: &mut String,
-         name: &str,
-         help: &str,
-         bps: fn(&crate::family::mem::moe_heat::MoeHeatReport) -> u64| {
-            let _ = writeln!(out, "# HELP {name} {help}");
-            let _ = writeln!(out, "# TYPE {name} gauge");
-            for r in &armed {
-                let h = r.snapshot.moe_heat.as_ref().expect("filtered");
-                let id = escape_label(&r.id);
-                let model = escape_label(&r.model);
-                let _ = writeln!(
-                    out,
-                    "{name}{{engine=\"{id}\",model=\"{model}\"}} {:.2}",
-                    bps(h) as f64 / 100.0
-                );
-            }
-        };
-    let write_frac_u64 =
-        |out: &mut String,
-         name: &str,
-         help: &str,
-         kind: &str,
-         value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> u64| {
-            let _ = writeln!(out, "# HELP {name} {help}");
-            let _ = writeln!(out, "# TYPE {name} {kind}");
-            for r in &armed {
-                let h = r.snapshot.moe_heat.as_ref().expect("filtered");
-                let id = escape_label(&r.id);
-                let model = escape_label(&r.model);
-                for f in &h.fractions {
-                    let _ = writeln!(
-                        out,
-                        "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
-                        f.evict_pct,
-                        value(f)
-                    );
-                }
-            }
-        };
+    render_moe_heat_base_metrics(out, &armed);
+    render_moe_heat_shadow_metrics(out, &armed);
+    render_moe_heat_gpu_metrics(out, &armed);
+    render_moe_heat_epoch_comparison_metrics(out, &armed);
+}
 
-    write_u64(
+/// Renders base MoE heat counters, gauges, and fraction metrics.
+fn render_moe_heat_base_metrics(out: &mut String, armed: &[&EngineRow]) {
+    write_moe_heat_u64(
         out,
+        armed,
         "fifi_moe_heat_decode_tokens_total",
         "Total generated decode tokens observed by routed-MoE heat telemetry.",
         "counter",
         |h| h.decode_tokens,
     );
-    write_u64(
+    write_moe_heat_u64(
         out,
+        armed,
         "fifi_moe_heat_prefill_tokens_total",
         "Total prompt prefill tokens observed by routed-MoE heat telemetry.",
         "counter",
         |h| h.prefill_tokens,
     );
-    write_u64(
+    write_moe_heat_u64(
         out,
+        armed,
         "fifi_moe_heat_decode_lookups_total",
         "Total routed expert lookups across all layers during decode.",
         "counter",
         |h| h.decode_lookups,
     );
-    write_u64(
+    write_moe_heat_u64(
         out,
+        armed,
         "fifi_moe_heat_prefill_lookups_total",
         "Total routed expert lookups across all layers during prefill.",
         "counter",
         |h| h.prefill_lookups,
     );
-    write_u64(
+    write_moe_heat_u64(
         out,
+        armed,
         "fifi_moe_heat_expert_bytes",
         "Device weight bytes per single routed expert (gate + up + down).",
         "gauge",
         |h| h.expert_bytes,
     );
-    write_u64(
+    write_moe_heat_u64(
         out,
+        armed,
         "fifi_moe_heat_staging_reserve_bytes",
         "Staging and metadata reserve bytes deducted from gross evicted expert bytes.",
         "gauge",
         |h| h.staging_reserve_bytes,
     );
-    write_u64(
+    write_moe_heat_u64(
         out,
+        armed,
         "fifi_moe_heat_kv_bytes_per_cell",
         "Device KV cache bytes per cell for net extra KV cell calculations.",
         "gauge",
         |h| h.kv_bytes_per_cell,
     );
-    write_pct(
+    write_moe_heat_pct(
         out,
+        armed,
         "fifi_moe_heat_unique_decode_experts_pct",
         "Percent of total routed experts touched during decode.",
         |h| h.unique_decode_experts_bps,
     );
-    write_pct(
+    write_moe_heat_pct(
         out,
+        armed,
         "fifi_moe_heat_unique_prefill_experts_pct",
         "Percent of total routed experts touched during prefill.",
         |h| h.unique_prefill_experts_bps,
     );
-    write_pct(
+    write_moe_heat_pct(
         out,
+        armed,
         "fifi_moe_heat_unique_total_experts_pct",
         "Percent of total routed experts touched across decode or prefill.",
         |h| h.unique_total_experts_bps,
     );
-    write_frac_u64(
+    write_moe_heat_frac_u64(
         out,
+        armed,
         "fifi_moe_heat_gross_evicted_bytes",
         "Gross VRAM weight bytes evicted at evict_pct before staging reserve deduction.",
         "gauge",
         |f| f.gross_evicted_bytes,
     );
-    write_frac_u64(
+    write_moe_heat_frac_u64(
         out,
+        armed,
         "fifi_moe_heat_net_reclaimable_bytes",
         "Net VRAM bytes reclaimable at evict_pct after staging reserve deduction.",
         "gauge",
         |f| f.net_reclaimable_bytes,
     );
-    write_frac_u64(
+    write_moe_heat_frac_u64(
         out,
+        armed,
         "fifi_moe_heat_net_extra_kv_cells",
         "Net additional granule-aligned GPU KV cells gained at evict_pct.",
         "gauge",
         |f| f.net_extra_kv_cells,
     );
+}
+
+/// Renders shadow eviction metrics for engines with shadow tracking.
+fn render_moe_heat_shadow_metrics(out: &mut String, armed: &[&EngineRow]) {
     let shadow_armed: Vec<&EngineRow> = armed
         .iter()
         .copied()
         .filter(|r| r.snapshot.moe_heat.as_ref().is_some_and(|h| h.has_shadow))
         .collect();
-    if !shadow_armed.is_empty() {
-        let write_shadow_u64 =
-            |out: &mut String,
-             name: &str,
-             help: &str,
-             kind: &str,
-             value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> u64| {
-                let _ = writeln!(out, "# HELP {name} {help}");
-                let _ = writeln!(out, "# TYPE {name} {kind}");
-                for r in &shadow_armed {
-                    let h = r.snapshot.moe_heat.as_ref().expect("filtered");
-                    let id = escape_label(&r.id);
-                    let model = escape_label(&r.model);
-                    for f in &h.fractions {
-                        let _ = writeln!(
-                            out,
-                            "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
-                            f.evict_pct,
-                            value(f)
-                        );
-                    }
-                }
-            };
-        let write_shadow_f64 =
-            |out: &mut String,
-             name: &str,
-             help: &str,
-             value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> f64| {
-                let _ = writeln!(out, "# HELP {name} {help}");
-                let _ = writeln!(out, "# TYPE {name} gauge");
-                for r in &shadow_armed {
-                    let h = r.snapshot.moe_heat.as_ref().expect("filtered");
-                    let id = escape_label(&r.id);
-                    let model = escape_label(&r.model);
-                    for f in &h.fractions {
-                        let _ = writeln!(
-                            out,
-                            "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {:.4}",
-                            f.evict_pct,
-                            value(f)
-                        );
-                    }
-                }
-            };
-        write_shadow_u64(
-            out,
-            "fifi_moe_heat_decode_misses_total",
-            "Cumulative batch-deduplicated demand-reload misses during decode at evict_pct.",
-            "counter",
-            |f| f.decode_misses,
-        );
-        write_shadow_u64(
-            out,
-            "fifi_moe_heat_prefill_misses_total",
-            "Cumulative batch-deduplicated demand-reload misses during prefill at evict_pct.",
-            "counter",
-            |f| f.prefill_misses,
-        );
-        write_shadow_u64(
-            out,
-            "fifi_moe_heat_decode_miss_bytes_total",
-            "Cumulative PCIe expert weight bytes required for decode reloads at evict_pct.",
-            "counter",
-            |f| f.decode_miss_bytes,
-        );
-        write_shadow_f64(
-            out,
-            "fifi_moe_heat_decode_hit_rate_pct",
-            "Decode-hot expert retention rate (percent of decode lookups hitting shadow VRAM).",
-            |f| f.decode_hit_rate_bps as f64 / 100.0,
-        );
-        write_shadow_f64(
-            out,
-            "fifi_moe_heat_decode_misses_per_token",
-            "Mean demand-reloaded cold-expert misses per generated decode token at evict_pct.",
-            |f| f.decode_misses_per_k_tokens as f64 / 1_000.0,
-        );
-        write_shadow_f64(
-            out,
-            "fifi_moe_heat_est_reload_ms_per_token",
-            "Projected PCIe expert reload milliseconds per generated token at evict_pct.",
-            |f| f.est_decode_reload_us_per_token as f64 / 1_000.0,
-        );
+    if shadow_armed.is_empty() {
+        return;
     }
+    write_moe_heat_frac_u64(
+        out,
+        &shadow_armed,
+        "fifi_moe_heat_decode_misses_total",
+        "Cumulative batch-deduplicated demand-reload misses during decode at evict_pct.",
+        "counter",
+        |f| f.decode_misses,
+    );
+    write_moe_heat_frac_u64(
+        out,
+        &shadow_armed,
+        "fifi_moe_heat_prefill_misses_total",
+        "Cumulative batch-deduplicated demand-reload misses during prefill at evict_pct.",
+        "counter",
+        |f| f.prefill_misses,
+    );
+    write_moe_heat_frac_u64(
+        out,
+        &shadow_armed,
+        "fifi_moe_heat_decode_miss_bytes_total",
+        "Cumulative PCIe expert weight bytes required for decode reloads at evict_pct.",
+        "counter",
+        |f| f.decode_miss_bytes,
+    );
+    write_moe_heat_frac_f64(
+        out,
+        &shadow_armed,
+        "fifi_moe_heat_decode_hit_rate_pct",
+        "Decode-hot expert retention rate (percent of decode lookups hitting shadow VRAM).",
+        |f| f.decode_hit_rate_bps as f64 / 100.0,
+    );
+    write_moe_heat_frac_f64(
+        out,
+        &shadow_armed,
+        "fifi_moe_heat_decode_misses_per_token",
+        "Mean demand-reloaded cold-expert misses per generated decode token at evict_pct.",
+        |f| f.decode_misses_per_k_tokens as f64 / 1_000.0,
+    );
+    write_moe_heat_frac_f64(
+        out,
+        &shadow_armed,
+        "fifi_moe_heat_est_reload_ms_per_token",
+        "Projected PCIe expert reload milliseconds per generated token at evict_pct.",
+        |f| f.est_decode_reload_us_per_token as f64 / 1_000.0,
+    );
+}
 
+/// Renders GPU observer memory, epoch, handoff, and graph metrics.
+fn render_moe_heat_gpu_metrics(out: &mut String, armed: &[&EngineRow]) {
     let gpu_armed: Vec<&EngineRow> = armed
         .iter()
         .copied()
@@ -967,96 +1121,85 @@ fn render_moe_heat_metrics(out: &mut String, rows: &[EngineRow]) {
                 .is_some_and(|h| h.gpu_stats.is_some())
         })
         .collect();
-    if !gpu_armed.is_empty() {
-        let write_gpu_u64 =
-            |out: &mut String,
-             name: &str,
-             help: &str,
-             kind: &str,
-             value: fn(&crate::family::mem::moe_heat::MoeHeatGpuStats) -> u64| {
-                let _ = writeln!(out, "# HELP {name} {help}");
-                let _ = writeln!(out, "# TYPE {name} {kind}");
-                for r in &gpu_armed {
-                    let g = r
-                        .snapshot
-                        .moe_heat
-                        .as_ref()
-                        .and_then(|h| h.gpu_stats.as_ref())
-                        .expect("filtered");
-                    let id = escape_label(&r.id);
-                    let model = escape_label(&r.model);
-                    let _ = writeln!(
-                        out,
-                        "{name}{{engine=\"{id}\",model=\"{model}\"}} {}",
-                        value(g)
-                    );
-                }
-            };
-        write_gpu_u64(
-            out,
-            "fifi_moe_heat_gpu_device_bytes",
-            "Device VRAM bytes allocated for monotonic GPU expert hit counters.",
-            "gauge",
-            |g| g.device_bytes,
-        );
-        write_gpu_u64(
-            out,
-            "fifi_moe_heat_gpu_pinned_bytes",
-            "Double-buffered pinned host bytes allocated for async epoch snapshots.",
-            "gauge",
-            |g| g.pinned_bytes,
-        );
-        write_gpu_u64(
-            out,
-            "fifi_moe_heat_gpu_epochs_enqueued_total",
-            "Total stream-ordered GPU counter epoch snapshots enqueued.",
-            "counter",
-            |g| g.epochs_enqueued,
-        );
-        write_gpu_u64(
-            out,
-            "fifi_moe_heat_gpu_epochs_completed_total",
-            "Total GPU counter epoch snapshots harvested asynchronously.",
-            "counter",
-            |g| g.epochs_completed,
-        );
-        write_gpu_u64(
-            out,
-            "fifi_moe_heat_gpu_epochs_skipped_busy_total",
-            "Epoch boundaries skipped without blocking because both pinned slots were busy.",
-            "counter",
-            |g| g.epochs_skipped_busy,
-        );
-        write_gpu_u64(
-            out,
-            "fifi_moe_heat_gpu_handoff_us_avg",
-            "Average host-side epoch harvest and EMA update duration in microseconds.",
-            "gauge",
-            |g| g.handoff_us_avg,
-        );
-        write_gpu_u64(
-            out,
-            "fifi_moe_heat_gpu_handoff_us_max",
-            "Maximum host-side epoch harvest and EMA update duration in microseconds.",
-            "gauge",
-            |g| g.handoff_us_max,
-        );
-        write_gpu_u64(
-            out,
-            "fifi_moe_heat_gpu_graph_captures_total",
-            "Decode CUDA Graph captures recorded while GPU counter observer was active.",
-            "counter",
-            |g| g.graph_captures,
-        );
-        write_gpu_u64(
-            out,
-            "fifi_moe_heat_gpu_graph_replays_total",
-            "Decode CUDA Graph replays executed while GPU counter observer was active.",
-            "counter",
-            |g| g.graph_replays,
-        );
+    if gpu_armed.is_empty() {
+        return;
     }
+    write_moe_heat_gpu_u64(
+        out,
+        &gpu_armed,
+        "fifi_moe_heat_gpu_device_bytes",
+        "Device VRAM bytes allocated for monotonic GPU expert hit counters.",
+        "gauge",
+        |g| g.device_bytes,
+    );
+    write_moe_heat_gpu_u64(
+        out,
+        &gpu_armed,
+        "fifi_moe_heat_gpu_pinned_bytes",
+        "Double-buffered pinned host bytes allocated for async epoch snapshots.",
+        "gauge",
+        |g| g.pinned_bytes,
+    );
+    write_moe_heat_gpu_u64(
+        out,
+        &gpu_armed,
+        "fifi_moe_heat_gpu_epochs_enqueued_total",
+        "Total stream-ordered GPU counter epoch snapshots enqueued.",
+        "counter",
+        |g| g.epochs_enqueued,
+    );
+    write_moe_heat_gpu_u64(
+        out,
+        &gpu_armed,
+        "fifi_moe_heat_gpu_epochs_completed_total",
+        "Total GPU counter epoch snapshots harvested asynchronously.",
+        "counter",
+        |g| g.epochs_completed,
+    );
+    write_moe_heat_gpu_u64(
+        out,
+        &gpu_armed,
+        "fifi_moe_heat_gpu_epochs_skipped_busy_total",
+        "Epoch boundaries skipped without blocking because both pinned slots were busy.",
+        "counter",
+        |g| g.epochs_skipped_busy,
+    );
+    write_moe_heat_gpu_u64(
+        out,
+        &gpu_armed,
+        "fifi_moe_heat_gpu_handoff_us_avg",
+        "Average host-side epoch harvest and EMA update duration in microseconds.",
+        "gauge",
+        |g| g.handoff_us_avg,
+    );
+    write_moe_heat_gpu_u64(
+        out,
+        &gpu_armed,
+        "fifi_moe_heat_gpu_handoff_us_max",
+        "Maximum host-side epoch harvest and EMA update duration in microseconds.",
+        "gauge",
+        |g| g.handoff_us_max,
+    );
+    write_moe_heat_gpu_u64(
+        out,
+        &gpu_armed,
+        "fifi_moe_heat_gpu_graph_captures_total",
+        "Decode CUDA Graph captures recorded while GPU counter observer was active.",
+        "counter",
+        |g| g.graph_captures,
+    );
+    write_moe_heat_gpu_u64(
+        out,
+        &gpu_armed,
+        "fifi_moe_heat_gpu_graph_replays_total",
+        "Decode CUDA Graph replays executed while GPU counter observer was active.",
+        "counter",
+        |g| g.graph_replays,
+    );
+}
 
+/// Renders comparison metrics between epoch and exact observers.
+fn render_moe_heat_epoch_comparison_metrics(out: &mut String, armed: &[&EngineRow]) {
     let cmp_armed: Vec<&EngineRow> = armed
         .iter()
         .copied()
@@ -1067,144 +1210,75 @@ fn render_moe_heat_metrics(out: &mut String, rows: &[EngineRow]) {
                 .is_some_and(|h| h.epoch_comparison.is_some())
         })
         .collect();
-    if !cmp_armed.is_empty() {
-        let write_cmp_u64 =
-            |out: &mut String,
-             name: &str,
-             help: &str,
-             kind: &str,
-             value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> u64| {
-                let _ = writeln!(out, "# HELP {name} {help}");
-                let _ = writeln!(out, "# TYPE {name} {kind}");
-                for r in &cmp_armed {
-                    let tiers = r
-                        .snapshot
-                        .moe_heat
-                        .as_ref()
-                        .and_then(|h| h.epoch_comparison.as_ref())
-                        .expect("filtered");
-                    let id = escape_label(&r.id);
-                    let model = escape_label(&r.model);
-                    for t in tiers {
-                        let _ = writeln!(
-                            out,
-                            "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
-                            t.evict_pct,
-                            value(t)
-                        );
-                    }
-                }
-            };
-        let write_cmp_i64 =
-            |out: &mut String,
-             name: &str,
-             help: &str,
-             value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> i64| {
-                let _ = writeln!(out, "# HELP {name} {help}");
-                let _ = writeln!(out, "# TYPE {name} gauge");
-                for r in &cmp_armed {
-                    let tiers = r
-                        .snapshot
-                        .moe_heat
-                        .as_ref()
-                        .and_then(|h| h.epoch_comparison.as_ref())
-                        .expect("filtered");
-                    let id = escape_label(&r.id);
-                    let model = escape_label(&r.model);
-                    for t in tiers {
-                        let _ = writeln!(
-                            out,
-                            "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
-                            t.evict_pct,
-                            value(t)
-                        );
-                    }
-                }
-            };
-        let write_cmp_f64 =
-            |out: &mut String,
-             name: &str,
-             help: &str,
-             value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> f64| {
-                let _ = writeln!(out, "# HELP {name} {help}");
-                let _ = writeln!(out, "# TYPE {name} gauge");
-                for r in &cmp_armed {
-                    let tiers = r
-                        .snapshot
-                        .moe_heat
-                        .as_ref()
-                        .and_then(|h| h.epoch_comparison.as_ref())
-                        .expect("filtered");
-                    let id = escape_label(&r.id);
-                    let model = escape_label(&r.model);
-                    for t in tiers {
-                        let _ = writeln!(
-                            out,
-                            "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {:.4}",
-                            t.evict_pct,
-                            value(t)
-                        );
-                    }
-                }
-            };
-        write_cmp_f64(
-            out,
-            "fifi_moe_heat_epoch_cold_overlap_pct",
-            "Percent of exact-observer cold experts also evicted by epoch controller at evict_pct.",
-            |t| t.cold_overlap_bps as f64 / 100.0,
-        );
-        write_cmp_u64(
-            out,
-            "fifi_moe_heat_epoch_false_cold_lookups_total",
-            "Decode lookups hitting an expert evicted by epoch controller while exact kept it resident.",
-            "counter",
-            |t| t.false_cold_decode_lookups,
-        );
-        write_cmp_f64(
-            out,
-            "fifi_moe_heat_epoch_false_cold_rate_pct",
-            "Percent of decode lookups that were false-cold under epoch controller vs exact observer.",
-            |t| t.false_cold_rate_bps as f64 / 100.0,
-        );
-        write_cmp_u64(
-            out,
-            "fifi_moe_heat_epoch_decode_misses_total",
-            "Cumulative decode misses under epoch-driven shadow eviction at evict_pct.",
-            "counter",
-            |t| t.epoch_decode_misses,
-        );
-        write_cmp_u64(
-            out,
-            "fifi_moe_heat_epoch_prefill_misses_total",
-            "Cumulative prefill misses under epoch-driven shadow eviction at evict_pct.",
-            "counter",
-            |t| t.epoch_prefill_misses,
-        );
-        write_cmp_f64(
-            out,
-            "fifi_moe_heat_epoch_decode_hit_rate_pct",
-            "Decode hit rate under epoch-driven shadow eviction at evict_pct.",
-            |t| t.epoch_decode_hit_rate_bps as f64 / 100.0,
-        );
-        write_cmp_f64(
-            out,
-            "fifi_moe_heat_epoch_est_reload_ms_per_token",
-            "Projected decode reload milliseconds per token under epoch-driven shadow eviction.",
-            |t| t.epoch_est_decode_reload_us_per_token as f64 / 1_000.0,
-        );
-        write_cmp_i64(
-            out,
-            "fifi_moe_heat_epoch_extra_decode_pcie_bytes",
-            "Signed extra decode PCIe bytes caused by epoch vs exact eviction disagreements.",
-            |t| t.extra_decode_pcie_bytes,
-        );
-        write_cmp_i64(
-            out,
-            "fifi_moe_heat_epoch_extra_prefill_pcie_bytes",
-            "Signed extra prefill PCIe bytes caused by epoch vs exact eviction disagreements.",
-            |t| t.extra_prefill_pcie_bytes,
-        );
+    if cmp_armed.is_empty() {
+        return;
     }
+    write_moe_heat_cmp_f64(
+        out,
+        &cmp_armed,
+        "fifi_moe_heat_epoch_cold_overlap_pct",
+        "Percent of exact-observer cold experts also evicted by epoch controller at evict_pct.",
+        |t| t.cold_overlap_bps as f64 / 100.0,
+    );
+    write_moe_heat_cmp_u64(
+        out,
+        &cmp_armed,
+        "fifi_moe_heat_epoch_false_cold_lookups_total",
+        "Decode lookups hitting an expert evicted by epoch controller while exact kept it resident.",
+        "counter",
+        |t| t.false_cold_decode_lookups,
+    );
+    write_moe_heat_cmp_f64(
+        out,
+        &cmp_armed,
+        "fifi_moe_heat_epoch_false_cold_rate_pct",
+        "Percent of decode lookups that were false-cold under epoch controller vs exact observer.",
+        |t| t.false_cold_rate_bps as f64 / 100.0,
+    );
+    write_moe_heat_cmp_u64(
+        out,
+        &cmp_armed,
+        "fifi_moe_heat_epoch_decode_misses_total",
+        "Cumulative decode misses under epoch-driven shadow eviction at evict_pct.",
+        "counter",
+        |t| t.epoch_decode_misses,
+    );
+    write_moe_heat_cmp_u64(
+        out,
+        &cmp_armed,
+        "fifi_moe_heat_epoch_prefill_misses_total",
+        "Cumulative prefill misses under epoch-driven shadow eviction at evict_pct.",
+        "counter",
+        |t| t.epoch_prefill_misses,
+    );
+    write_moe_heat_cmp_f64(
+        out,
+        &cmp_armed,
+        "fifi_moe_heat_epoch_decode_hit_rate_pct",
+        "Decode hit rate under epoch-driven shadow eviction at evict_pct.",
+        |t| t.epoch_decode_hit_rate_bps as f64 / 100.0,
+    );
+    write_moe_heat_cmp_f64(
+        out,
+        &cmp_armed,
+        "fifi_moe_heat_epoch_est_reload_ms_per_token",
+        "Projected decode reload milliseconds per token under epoch-driven shadow eviction.",
+        |t| t.epoch_est_decode_reload_us_per_token as f64 / 1_000.0,
+    );
+    write_moe_heat_cmp_i64(
+        out,
+        &cmp_armed,
+        "fifi_moe_heat_epoch_extra_decode_pcie_bytes",
+        "Signed extra decode PCIe bytes caused by epoch vs exact eviction disagreements.",
+        |t| t.extra_decode_pcie_bytes,
+    );
+    write_moe_heat_cmp_i64(
+        out,
+        &cmp_armed,
+        "fifi_moe_heat_epoch_extra_prefill_pcie_bytes",
+        "Signed extra prefill PCIe bytes caused by epoch vs exact eviction disagreements.",
+        |t| t.extra_prefill_pcie_bytes,
+    );
 }
 
 fn render_moe_evict_metrics(out: &mut String, rows: &[EngineRow]) {
@@ -1421,6 +1495,49 @@ fn render_moe_evict_metrics(out: &mut String, rows: &[EngineRow]) {
     );
 }
 
+fn write_sp_scalar<T: std::fmt::Display>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    kind: &str,
+    rows: &[&EngineRow],
+    value: impl Fn(&crate::family::session_park::SessionParkSnapshot) -> T,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    for row in rows {
+        if let Some(sp) = &row.snapshot.session_park {
+            let _ = writeln!(
+                out,
+                "{name}{{{}}} {}",
+                labels(&row.id, &row.model),
+                value(sp)
+            );
+        }
+    }
+}
+
+fn write_sp_labeled<const N: usize, T: std::fmt::Display>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    kind: &str,
+    label_key: &str,
+    rows: &[&EngineRow],
+    series: impl Fn(&crate::family::session_park::SessionParkSnapshot) -> [(&'static str, T); N],
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    for row in rows {
+        if let Some(sp) = &row.snapshot.session_park {
+            let base = labels(&row.id, &row.model);
+            for (lval, val) in series(sp) {
+                let _ = writeln!(out, "{name}{{{base},{label_key}=\"{lval}\"}} {val}");
+            }
+        }
+    }
+}
+
 fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
     let active_rows: Vec<&EngineRow> = rows
         .iter()
@@ -1434,56 +1551,20 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         return;
     }
 
-    fn write_sp_scalar<T: std::fmt::Display>(
-        out: &mut String,
-        name: &str,
-        help: &str,
-        kind: &str,
-        rows: &[&EngineRow],
-        value: impl Fn(&crate::family::session_park::SessionParkSnapshot) -> T,
-    ) {
-        let _ = writeln!(out, "# HELP {name} {help}");
-        let _ = writeln!(out, "# TYPE {name} {kind}");
-        for row in rows {
-            if let Some(sp) = &row.snapshot.session_park {
-                let _ = writeln!(
-                    out,
-                    "{name}{{{}}} {}",
-                    labels(&row.id, &row.model),
-                    value(sp)
-                );
-            }
-        }
-    }
+    render_session_park_lifecycle_metrics(out, &active_rows);
+    render_session_park_anchor_and_arbitrage_metrics(out, &active_rows);
+    render_session_park_shared_disk_metrics(out, &active_rows);
+}
 
-    fn write_sp_labeled<const N: usize, T: std::fmt::Display>(
-        out: &mut String,
-        name: &str,
-        help: &str,
-        kind: &str,
-        label_key: &str,
-        rows: &[&EngineRow],
-        series: impl Fn(&crate::family::session_park::SessionParkSnapshot) -> [(&'static str, T); N],
-    ) {
-        let _ = writeln!(out, "# HELP {name} {help}");
-        let _ = writeln!(out, "# TYPE {name} {kind}");
-        for row in rows {
-            if let Some(sp) = &row.snapshot.session_park {
-                let base = labels(&row.id, &row.model);
-                for (lval, val) in series(sp) {
-                    let _ = writeln!(out, "{name}{{{base},{label_key}=\"{lval}\"}} {val}");
-                }
-            }
-        }
-    }
-
+/// Renders session park, reclaim, pool, block, and restore metrics.
+fn render_session_park_lifecycle_metrics(out: &mut String, active_rows: &[&EngineRow]) {
     write_sp_labeled(
         out,
         "fifi_honeycomb_parked_sessions_total",
         "Idle sessions parked with physical GPU state reclamation, by park reason.",
         "counter",
         "reason",
-        &active_rows,
+        active_rows,
         |sp| {
             [
                 ("idle_turn_end", sp.park_idle_turn_end),
@@ -1499,7 +1580,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "Currently parked 128-token KV blocks resident in each storage tier.",
         "gauge",
         "tier",
-        &active_rows,
+        active_rows,
         |sp| {
             [
                 ("peer", sp.parked_blocks_peer),
@@ -1513,7 +1594,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_reclaimed_vram_bytes_total",
         "Cumulative device KV and GDN buffer bytes reclaimed by session parking.",
         "counter",
-        &active_rows,
+        active_rows,
         |sp| sp.reclaimed_vram_bytes_total,
     );
     write_sp_scalar(
@@ -1521,7 +1602,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_reclaimed_cells_total",
         "Cumulative CellPool cells released by idle-session parking.",
         "counter",
-        &active_rows,
+        active_rows,
         |sp| sp.reclaimed_cells_total,
     );
     write_sp_scalar(
@@ -1529,7 +1610,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_reclaim_duration_seconds_sum",
         "Cumulative wall time spent syncing and reclaiming parked session resources in seconds.",
         "counter",
-        &active_rows,
+        active_rows,
         |sp| format!("{:.9}", (sp.reclaim_duration_ns_total as f64) / 1.0e9),
     );
     write_sp_scalar(
@@ -1537,7 +1618,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_reclaim_count_total",
         "Total idle-session resource reclamation operations completed.",
         "counter",
-        &active_rows,
+        active_rows,
         |sp| sp.reclaim_count_total,
     );
     write_sp_scalar(
@@ -1545,7 +1626,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_peak_allocated_cells",
         "High-water mark of simultaneously leased GPU CellPool cells.",
         "gauge",
-        &active_rows,
+        active_rows,
         |sp| sp.peak_allocated_cells,
     );
     write_sp_scalar(
@@ -1553,7 +1634,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_live_allocated_cells",
         "Currently leased GPU CellPool cells across active sessions.",
         "gauge",
-        &active_rows,
+        active_rows,
         |sp| sp.live_allocated_cells,
     );
     write_sp_scalar(
@@ -1561,7 +1642,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_alloc_deferrals_total",
         "Total session admission or growth refusals caused by exhausted CellPool or VRAM capacity.",
         "counter",
-        &active_rows,
+        active_rows,
         |sp| sp.alloc_deferrals_total,
     );
     write_sp_scalar(
@@ -1569,7 +1650,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_block_dedup_reused_total",
         "Cumulative 128-token KV blocks skipped during parking because identical content-addressed blocks already existed.",
         "counter",
-        &active_rows,
+        active_rows,
         |sp| sp.block_dedup_reused_total,
     );
     write_sp_scalar(
@@ -1577,7 +1658,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_block_writes_total",
         "Cumulative new 128-token KV blocks written to host/tier storage during parking.",
         "counter",
-        &active_rows,
+        active_rows,
         |sp| sp.block_writes_total,
     );
     write_sp_labeled(
@@ -1586,7 +1667,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "Cumulative 128-token KV block restorations by source tier.",
         "counter",
         "tier",
-        &active_rows,
+        active_rows,
         |sp| {
             [
                 ("peer", sp.restore_count_peer),
@@ -1601,7 +1682,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "Cumulative block restoration duration by source tier in seconds.",
         "counter",
         "tier",
-        &active_rows,
+        active_rows,
         |sp| {
             [
                 (
@@ -1619,12 +1700,16 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
             ]
         },
     );
+}
+
+/// Renders GDN anchor and arbitrage metrics for session parking.
+fn render_session_park_anchor_and_arbitrage_metrics(out: &mut String, active_rows: &[&EngineRow]) {
     write_sp_scalar(
         out,
         "fifi_gdn_anchors_live",
         "Currently retained semantic GDN anchors in Host RAM.",
         "gauge",
-        &active_rows,
+        active_rows,
         |sp| sp.gdn_anchors_live,
     );
     write_sp_scalar(
@@ -1632,7 +1717,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_gdn_anchors_bytes",
         "Total Host RAM bytes held by retained semantic GDN recurrent/conv state and tail rows.",
         "gauge",
-        &active_rows,
+        active_rows,
         |sp| sp.gdn_anchors_bytes,
     );
     write_sp_labeled(
@@ -1641,7 +1726,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "Total semantic GDN anchor restoration hits by anchor kind.",
         "counter",
         "kind",
-        &active_rows,
+        active_rows,
         |sp| {
             [
                 ("root", sp.anchor_hits_root),
@@ -1656,7 +1741,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_gdn_anchors_evicted_total",
         "Cumulative semantic GDN anchors retired or evicted under anchor count/byte budgets.",
         "counter",
-        &active_rows,
+        active_rows,
         |sp| sp.gdn_anchors_evicted_total,
     );
     write_sp_labeled(
@@ -1665,7 +1750,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "Shadow-mode KV-vs-expert arbitrage recommendations recorded before warm-idle pressure eviction.",
         "counter",
         "decision",
-        &active_rows,
+        active_rows,
         |sp| {
             [
                 ("park_kv", sp.arbitrage_shadow_park_kv),
@@ -1674,12 +1759,16 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
             ]
         },
     );
+}
+
+/// Renders shared disk and NVMe spill metrics for session parking.
+fn render_session_park_shared_disk_metrics(out: &mut String, active_rows: &[&EngineRow]) {
     write_sp_scalar(
         out,
         "fifi_honeycomb_shared_disk_quota_bytes",
         "Total physical disk quota shared between standard KV disk persistence and Honeycomb NVMe spill.",
         "gauge",
-        &active_rows,
+        active_rows,
         |sp| sp.shared_disk.total_quota_bytes,
     );
     write_sp_scalar(
@@ -1687,7 +1776,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_shared_disk_kv_used_bytes",
         "Current standard KV disk bytes accounted under the shared --kv-cache physical storage budget.",
         "gauge",
-        &active_rows,
+        active_rows,
         |sp| sp.shared_disk.kv_disk_used_bytes,
     );
     write_sp_scalar(
@@ -1695,7 +1784,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_shared_disk_honeycomb_used_bytes",
         "Current Honeycomb NVMe spill bytes accounted under the shared --kv-cache physical storage budget.",
         "gauge",
-        &active_rows,
+        active_rows,
         |sp| sp.shared_disk.honeycomb_used_bytes,
     );
     write_sp_scalar(
@@ -1703,7 +1792,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_nvme_physical_bytes",
         "Physical Honeycomb NVMe slab high-water allocation in bytes (including reusable free slots prior to truncation).",
         "gauge",
-        &active_rows,
+        active_rows,
         |sp| sp.nvme_physical_bytes,
     );
     write_sp_scalar(
@@ -1711,7 +1800,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_shared_disk_kv_in_flight_bytes",
         "In-flight reserved write credits held by active standard KV disk writes.",
         "gauge",
-        &active_rows,
+        active_rows,
         |sp| sp.shared_disk.kv_disk_in_flight_bytes,
     );
     write_sp_scalar(
@@ -1719,7 +1808,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_shared_disk_honeycomb_in_flight_bytes",
         "In-flight reserved write credits held by active Honeycomb NVMe spill writes.",
         "gauge",
-        &active_rows,
+        active_rows,
         |sp| sp.shared_disk.honeycomb_in_flight_bytes,
     );
     write_sp_scalar(
@@ -1727,7 +1816,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_shared_disk_kv_active_readers",
         "Active reader eviction fences currently pinning standard KV disk entries.",
         "gauge",
-        &active_rows,
+        active_rows,
         |sp| sp.shared_disk.kv_disk_active_readers,
     );
     write_sp_scalar(
@@ -1735,7 +1824,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_shared_disk_honeycomb_active_readers",
         "Active reader eviction fences currently pinning Honeycomb NVMe spill blocks.",
         "gauge",
-        &active_rows,
+        active_rows,
         |sp| sp.shared_disk.honeycomb_active_readers,
     );
     write_sp_scalar(
@@ -1743,7 +1832,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_shared_disk_contention_total",
         "Cumulative storage-pressure eviction events across tiers sharing the --kv-cache physical disk budget.",
         "counter",
-        &active_rows,
+        active_rows,
         |sp| sp.shared_disk.contention_events,
     );
     write_sp_scalar(
@@ -1751,7 +1840,7 @@ fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
         "fifi_honeycomb_shared_disk_autowire_failures_total",
         "Cumulative failures to auto-wire the shared Honeycomb NVMe budget; each failure falls back to unpartitioned quotas.",
         "counter",
-        &active_rows,
+        active_rows,
         |sp| sp.shared_disk_autowire_failures,
     );
 }
@@ -2156,145 +2245,155 @@ fn render_nvml_metrics(out: &mut String, snap: &NvmlTelemetrySnapshot) {
         snap.samples_total,
     );
 
-    if !snap.gpus.is_empty() {
-        write_opt_gpu_f64(
-            out,
-            "fifi_gpu_power_watts",
-            "Current GPU board power draw in watts (NVML).",
-            "gauge",
-            snap,
-            |g| g.power_watts,
-        );
-        write_opt_gpu_f64(
-            out,
-            "fifi_gpu_power_limit_watts",
-            "Current enforced GPU power limit in watts (NVML).",
-            "gauge",
-            snap,
-            |g| g.power_limit_watts,
-        );
+    render_nvml_gpu_metrics(out, snap);
+    render_nvml_serving_efficiency_metrics(out, snap);
+}
 
-        let energy_gpus: Vec<_> = snap
-            .gpus
-            .iter()
-            .filter(|g| g.energy_source != crate::capability::nvml::EnergySource::Unavailable)
-            .collect();
-        if !energy_gpus.is_empty() {
+/// Renders per-device NVML telemetry metrics.
+fn render_nvml_gpu_metrics(out: &mut String, snap: &NvmlTelemetrySnapshot) {
+    if snap.gpus.is_empty() {
+        return;
+    }
+    write_opt_gpu_f64(
+        out,
+        "fifi_gpu_power_watts",
+        "Current GPU board power draw in watts (NVML).",
+        "gauge",
+        snap,
+        |g| g.power_watts,
+    );
+    write_opt_gpu_f64(
+        out,
+        "fifi_gpu_power_limit_watts",
+        "Current enforced GPU power limit in watts (NVML).",
+        "gauge",
+        snap,
+        |g| g.power_limit_watts,
+    );
+
+    let energy_gpus: Vec<_> = snap
+        .gpus
+        .iter()
+        .filter(|g| g.energy_source != crate::capability::nvml::EnergySource::Unavailable)
+        .collect();
+    if !energy_gpus.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP fifi_gpu_energy_joules_total Cumulative GPU energy consumed since NVML telemetry startup in joules."
+        );
+        let _ = writeln!(out, "# TYPE fifi_gpu_energy_joules_total counter");
+        for g in &energy_gpus {
             let _ = writeln!(
                 out,
-                "# HELP fifi_gpu_energy_joules_total Cumulative GPU energy consumed since NVML telemetry startup in joules."
-            );
-            let _ = writeln!(out, "# TYPE fifi_gpu_energy_joules_total counter");
-            for g in &energy_gpus {
-                let _ = writeln!(
-                    out,
-                    "fifi_gpu_energy_joules_total{{{},energy_source=\"{}\"}} {:.6}",
-                    gpu_labels(&g.identity),
-                    g.energy_source.as_str(),
-                    g.energy_joules_total,
-                );
-            }
-            write_opt_gpu_f64(
-                out,
-                "fifi_gpu_active_energy_joules_total",
-                "Cumulative GPU energy consumed during active serving ticks in joules.",
-                "counter",
-                snap,
-                |g| {
-                    (g.energy_source != crate::capability::nvml::EnergySource::Unavailable)
-                        .then_some(g.active_energy_joules_total)
-                },
-            );
-            write_opt_gpu_f64(
-                out,
-                "fifi_gpu_idle_energy_joules_total",
-                "Cumulative GPU energy consumed during idle standby ticks in joules.",
-                "counter",
-                snap,
-                |g| {
-                    (g.energy_source != crate::capability::nvml::EnergySource::Unavailable)
-                        .then_some(g.idle_energy_joules_total)
-                },
+                "fifi_gpu_energy_joules_total{{{},energy_source=\"{}\"}} {:.6}",
+                gpu_labels(&g.identity),
+                g.energy_source.as_str(),
+                g.energy_joules_total,
             );
         }
-        write_opt_gpu_u64(
-            out,
-            "fifi_gpu_temperature_celsius",
-            "Current GPU die temperature in degrees Celsius (NVML).",
-            "gauge",
-            snap,
-            |g| g.temperature_celsius.map(u64::from),
-        );
         write_opt_gpu_f64(
             out,
-            "fifi_gpu_utilization_ratio",
-            "Current GPU compute utilization ratio in [0, 1] (NVML).",
-            "gauge",
-            snap,
-            |g| g.gpu_utilization_pct.map(|p| f64::from(p) / 100.0),
-        );
-        write_opt_gpu_f64(
-            out,
-            "fifi_gpu_memory_utilization_ratio",
-            "Current GPU memory controller utilization ratio in [0, 1] (NVML).",
-            "gauge",
-            snap,
-            |g| g.memory_utilization_pct.map(|p| f64::from(p) / 100.0),
-        );
-        write_opt_gpu_u64(
-            out,
-            "fifi_gpu_clock_graphics_mhz",
-            "Current GPU graphics clock in MHz (NVML).",
-            "gauge",
-            snap,
-            |g| g.clock_graphics_mhz.map(u64::from),
-        );
-        write_opt_gpu_u64(
-            out,
-            "fifi_gpu_clock_memory_mhz",
-            "Current GPU memory clock in MHz (NVML).",
-            "gauge",
-            snap,
-            |g| g.clock_memory_mhz.map(u64::from),
-        );
-        write_opt_gpu_u64(
-            out,
-            "fifi_gpu_memory_used_bytes",
-            "Current GPU memory used in bytes (NVML).",
-            "gauge",
-            snap,
-            |g| g.memory_used_bytes,
-        );
-        write_opt_gpu_u64(
-            out,
-            "fifi_gpu_memory_total_bytes",
-            "Total physical GPU memory in bytes (NVML).",
-            "gauge",
-            snap,
-            |g| g.memory_total_bytes,
-        );
-        write_opt_gpu_u64(
-            out,
-            "fifi_gpu_throttle_reasons_mask",
-            "Raw NVML clock throttle reason bitmask.",
-            "gauge",
-            snap,
-            |g| g.throttle.as_ref().map(|t| t.raw_mask),
-        );
-        write_opt_gpu_u64(
-            out,
-            "fifi_gpu_power_thermal_throttled",
-            "Whether GPU clocks are currently throttled by power cap or thermal limits (1=yes, 0=no).",
-            "gauge",
+            "fifi_gpu_active_energy_joules_total",
+            "Cumulative GPU energy consumed during active serving ticks in joules.",
+            "counter",
             snap,
             |g| {
-                g.throttle
-                    .as_ref()
-                    .map(|t| u64::from(t.power_or_thermal_throttled))
+                (g.energy_source != crate::capability::nvml::EnergySource::Unavailable)
+                    .then_some(g.active_energy_joules_total)
+            },
+        );
+        write_opt_gpu_f64(
+            out,
+            "fifi_gpu_idle_energy_joules_total",
+            "Cumulative GPU energy consumed during idle standby ticks in joules.",
+            "counter",
+            snap,
+            |g| {
+                (g.energy_source != crate::capability::nvml::EnergySource::Unavailable)
+                    .then_some(g.idle_energy_joules_total)
             },
         );
     }
+    write_opt_gpu_u64(
+        out,
+        "fifi_gpu_temperature_celsius",
+        "Current GPU die temperature in degrees Celsius (NVML).",
+        "gauge",
+        snap,
+        |g| g.temperature_celsius.map(u64::from),
+    );
+    write_opt_gpu_f64(
+        out,
+        "fifi_gpu_utilization_ratio",
+        "Current GPU compute utilization ratio in [0, 1] (NVML).",
+        "gauge",
+        snap,
+        |g| g.gpu_utilization_pct.map(|p| f64::from(p) / 100.0),
+    );
+    write_opt_gpu_f64(
+        out,
+        "fifi_gpu_memory_utilization_ratio",
+        "Current GPU memory controller utilization ratio in [0, 1] (NVML).",
+        "gauge",
+        snap,
+        |g| g.memory_utilization_pct.map(|p| f64::from(p) / 100.0),
+    );
+    write_opt_gpu_u64(
+        out,
+        "fifi_gpu_clock_graphics_mhz",
+        "Current GPU graphics clock in MHz (NVML).",
+        "gauge",
+        snap,
+        |g| g.clock_graphics_mhz.map(u64::from),
+    );
+    write_opt_gpu_u64(
+        out,
+        "fifi_gpu_clock_memory_mhz",
+        "Current GPU memory clock in MHz (NVML).",
+        "gauge",
+        snap,
+        |g| g.clock_memory_mhz.map(u64::from),
+    );
+    write_opt_gpu_u64(
+        out,
+        "fifi_gpu_memory_used_bytes",
+        "Current GPU memory used in bytes (NVML).",
+        "gauge",
+        snap,
+        |g| g.memory_used_bytes,
+    );
+    write_opt_gpu_u64(
+        out,
+        "fifi_gpu_memory_total_bytes",
+        "Total physical GPU memory in bytes (NVML).",
+        "gauge",
+        snap,
+        |g| g.memory_total_bytes,
+    );
+    write_opt_gpu_u64(
+        out,
+        "fifi_gpu_throttle_reasons_mask",
+        "Raw NVML clock throttle reason bitmask.",
+        "gauge",
+        snap,
+        |g| g.throttle.as_ref().map(|t| t.raw_mask),
+    );
+    write_opt_gpu_u64(
+        out,
+        "fifi_gpu_power_thermal_throttled",
+        "Whether GPU clocks are currently throttled by power cap or thermal limits (1=yes, 0=no).",
+        "gauge",
+        snap,
+        |g| {
+            g.throttle
+                .as_ref()
+                .map(|t| u64::from(t.power_or_thermal_throttled))
+        },
+    );
+}
 
+/// Renders aggregate serving token and efficiency metrics.
+fn render_nvml_serving_efficiency_metrics(out: &mut String, snap: &NvmlTelemetrySnapshot) {
     let eff = &snap.serving_efficiency;
     let tok = &eff.tokens;
     write_scalar_u64(
