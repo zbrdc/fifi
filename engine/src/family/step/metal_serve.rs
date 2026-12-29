@@ -435,15 +435,12 @@ where
             })?;
             let mut host =
                 MetalPartHost::new(exec, eos, sampler_vocab, cache_rows, Arc::clone(&ledger));
-            if let Some(mut limits) = reuse_limits
+            if let Some(limits) = reuse_limits
                 && let Some((state_layout, weights_hex, kv_fmt_tag, supports_full_kv)) = pooled_meta
                 && supports_full_kv
             {
-                if kv_cache.as_ref().is_some_and(|k| k.enabled == Some(true)) {
-                    limits.entries = limits.entries.max(34);
-                }
                 let full_numeric = metal_numeric_path_with_kv(&numeric_path, kv_fmt_tag);
-                let mut reuse = crate::family::step::state_disk::HostSnapshotReuse::open_explicit(
+                let mut reuse = crate::family::step::state_disk::HostSnapshotReuse::open_explicit_with_min_disk_entries(
                     label,
                     family_dir,
                     adapter,
@@ -455,6 +452,7 @@ where
                     &state_layout,
                     full_numeric,
                     limits,
+                    34,
                 )?;
                 reuse.attach_resource_ledger(&ledger);
                 prefix_note = if reuse.has_disk_tier() {

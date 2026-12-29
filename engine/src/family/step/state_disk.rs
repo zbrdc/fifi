@@ -3191,19 +3191,7 @@ impl HostSnapshotReuse {
         numeric_path: String,
         limits: StoreLimits,
     ) -> Result<Self, EngError> {
-        let shape = SnapshotShape::from_layout(layout, 0)?;
-        let longest = layout.rows();
-        let effective_limits = if prefix_reuse {
-            limits
-        } else {
-            StoreLimits::NONE
-        };
-        let slots = effective_limits.roots + effective_limits.entries;
-        let pos_enc = shape
-            .position_encoding
-            .clone()
-            .unwrap_or(PositionEncoding::None);
-        let disk = open_host_store_disk(
+        Self::open_explicit_with_min_disk_entries(
             label,
             family_dir,
             adapter,
@@ -3212,12 +3200,107 @@ impl HostSnapshotReuse {
             prefix_reuse,
             weights_hex,
             text_identity,
-            &shape,
-            &pos_enc,
+            layout,
             numeric_path,
-            slots,
-            false,
-        )?;
+            limits,
+            0,
+        )
+    }
+
+    /// Opens an explicit-opt-in [`HostSnapshotReuse`]. Raises `limits.entries` to at least
+    /// `min_disk_entries` for a disk tier armed by `kv_cache` config or env-only `FIFI_KV_CACHE*`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_explicit_with_min_disk_entries(
+        label: &'static str,
+        family_dir: &'static str,
+        adapter: &'static str,
+        backend_tag: &'static str,
+        kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+        prefix_reuse: bool,
+        weights_hex: String,
+        text_identity: &crate::tokenizer::TokenizerIdentity,
+        layout: &StepStateLayout,
+        numeric_path: String,
+        limits: StoreLimits,
+        min_disk_entries: usize,
+    ) -> Result<Self, EngError> {
+        let env = crate::family::kv_disk::KvEnv::from_process().for_family(family_dir);
+        Self::open_explicit_with_env_and_min_disk_entries(
+            label,
+            adapter,
+            backend_tag,
+            kv_cache,
+            prefix_reuse,
+            weights_hex,
+            text_identity,
+            layout,
+            numeric_path,
+            limits,
+            min_disk_entries,
+            &env,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_explicit_with_env_and_min_disk_entries(
+        label: &'static str,
+        adapter: &'static str,
+        backend_tag: &'static str,
+        kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+        prefix_reuse: bool,
+        weights_hex: String,
+        text_identity: &crate::tokenizer::TokenizerIdentity,
+        layout: &StepStateLayout,
+        numeric_path: String,
+        limits: StoreLimits,
+        min_disk_entries: usize,
+        env: &crate::family::kv_disk::KvEnv,
+    ) -> Result<Self, EngError> {
+        let shape = SnapshotShape::from_layout(layout, 0)?;
+        let longest = layout.rows();
+        let mut effective_limits = if prefix_reuse {
+            limits
+        } else {
+            StoreLimits::NONE
+        };
+        let pos_enc = shape
+            .position_encoding
+            .clone()
+            .unwrap_or(PositionEncoding::None);
+        let disk = if !prefix_reuse {
+            eprintln!("{label}: kv disk tier off: prefix reuse is off");
+            None
+        } else {
+            match crate::family::kv_disk::start_plan_with(
+                kv_cache,
+                None,
+                env,
+                false,
+                crate::family::kv_disk::free_bytes,
+            )? {
+                crate::family::kv_disk::Plan::Off(reason) => {
+                    eprintln!("{label}: kv disk tier off: {reason}");
+                    None
+                }
+                crate::family::kv_disk::Plan::On { resolved, origin } => {
+                    effective_limits.entries = effective_limits.entries.max(min_disk_entries);
+                    let slots = effective_limits.roots + effective_limits.entries;
+                    open_host_store_disk_resolved(
+                        label,
+                        adapter,
+                        backend_tag,
+                        &resolved,
+                        origin,
+                        weights_hex,
+                        text_identity,
+                        &shape,
+                        &pos_enc,
+                        numeric_path,
+                        slots,
+                    )
+                }
+            }
+        };
         let mut reuse = Self::new(effective_limits, disk, shape, longest);
         reuse.log_host_budget();
         Ok(reuse)
@@ -6317,5 +6400,86 @@ mod tests {
         );
         let plan = pooled.disk.expect("pooled disk plan armed");
         assert_eq!(plan.resolved.dir, cache_dir);
+    }
+
+    #[test]
+    fn open_explicit_with_min_disk_entries_applies_floor_for_env_only_kv_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("kv-env");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let layout = StepStateLayout::builder(2_048)
+            .push_attention(AttentionSpec::uniform(
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            ))
+            .position_encoding(test_position())
+            .finalize()
+            .unwrap();
+        let text_id = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [3u8; 32],
+            chat_template_jinja: [2u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+        let base_limits = StoreLimits {
+            roots: 0,
+            entries: 2,
+        };
+        let env_on = crate::family::kv_disk::KvEnv {
+            dir: Some(cache_dir.display().to_string()),
+            quota: Some("1073741824".to_owned()),
+            host_bytes: None,
+            switch: Some("1".to_owned()),
+            xdg_cache_home: None,
+            home: None,
+            family_dir: "mellum",
+        };
+        let opened = HostSnapshotReuse::open_explicit_with_env_and_min_disk_entries(
+            "mellum",
+            "mellum.metal",
+            "metal",
+            None,
+            true,
+            "00".repeat(32),
+            &text_id,
+            &layout,
+            "metal;kv=f16".to_owned(),
+            base_limits,
+            34,
+            &env_on,
+        )
+        .expect("env-only disk open succeeds");
+        assert!(opened.has_disk_tier());
+        assert_eq!(opened.prefix_limits().entries, 34);
+
+        let env_off = crate::family::kv_disk::KvEnv {
+            switch: Some("0".to_owned()),
+            ..env_on
+        };
+        let disabled = HostSnapshotReuse::open_explicit_with_env_and_min_disk_entries(
+            "mellum",
+            "mellum.metal",
+            "metal",
+            None,
+            true,
+            "00".repeat(32),
+            &text_id,
+            &layout,
+            "metal;kv=f16".to_owned(),
+            base_limits,
+            34,
+            &env_off,
+        )
+        .expect("disabled env disk open succeeds");
+        assert!(!disabled.has_disk_tier());
+        assert_eq!(disabled.prefix_limits().entries, 2);
     }
 }
