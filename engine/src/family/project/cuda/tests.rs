@@ -5039,6 +5039,10 @@ fn sequential_upload_order_sorts_by_shard_and_offset_skipping_fused() {
 
 #[test]
 fn merge_raw_and_merge_raw_funded_validate_before_mutating() {
+    const NAME: &str = "merge_raw_and_merge_raw_funded_validate_before_mutating";
+    if !device_present(NAME) {
+        return;
+    }
     use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
     let ctx = std::rc::Rc::new(CudaContext::new().expect("create the CUDA context"));
     let raw_f32 = |name: &str| -> CudaWeight {
