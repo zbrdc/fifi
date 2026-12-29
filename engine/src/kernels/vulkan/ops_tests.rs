@@ -534,6 +534,106 @@ fn cpu_attn_prep_decode(
     out
 }
 
+fn assert_attn_head_dim_parity(
+    ctx: &VulkanContext,
+    frame: &VulkanFrame,
+    head_dim: usize,
+    n_rot: usize,
+    m: usize,
+    has_gate: bool,
+) {
+    let n_head = 8usize;
+    let n_kv_head = 2usize;
+    let cache_rows = m + 2;
+    let eps = 1e-6f32;
+    let rope_base = 10_000.0f32;
+    let q_stride = if has_gate { 2 * head_dim } else { head_dim };
+    let ld = n_head * q_stride + 2 * n_kv_head * head_dim;
+    let q_norm = lcg_values(head_dim, 61);
+    let k_norm = lcg_values(head_dim, 62);
+    let proj = lcg_values(m * ld, 63);
+    let sinks_vec: Vec<f32> = (0..n_head).map(|h| -0.4 + h as f32 * 0.1).collect();
+    let sinks = has_gate.then_some(sinks_vec.as_slice());
+
+    let qn_buf = upload_f32(ctx, &q_norm);
+    let kn_buf = upload_f32(ctx, &k_norm);
+    let proj_buf = upload_f32(ctx, &proj);
+    let sinks_buf = sinks.map(|s| upload_f32(ctx, s));
+    let kv_bytes = (cache_rows * n_kv_head * head_dim * 2) as u64;
+    let k_buf = VulkanBuffer::device_local(ctx, kv_bytes).expect("k_hd");
+    let v_buf = VulkanBuffer::device_local(ctx, kv_bytes).expect("v_hd");
+    k_buf.zero(frame).expect("zk_hd");
+    v_buf.zero(frame).expect("zv_hd");
+    let q_buf = VulkanBuffer::device_local(ctx, (m * n_head * head_dim * 4) as u64).expect("q_hd");
+    let o_buf = VulkanBuffer::device_local(ctx, (m * n_head * head_dim * 4) as u64).expect("o_hd");
+
+    attn_prep_rope(
+        ctx,
+        frame,
+        AttnPrepCall {
+            m,
+            n_head,
+            n_kv_head,
+            head_dim,
+            n_rot,
+            ld,
+            rows: cache_rows,
+            ring: 0,
+            has_gate,
+            eps,
+            rope_base,
+            proj: VulkanRange::whole(&proj_buf),
+            q_norm: Some(VulkanRange::whole(&qn_buf)),
+            k_norm: Some(VulkanRange::whole(&kn_buf)),
+            inv_freq: None,
+            position: PrepPosition::Immediate(0),
+            k_cache: VulkanRange::whole(&k_buf),
+            v_cache: VulkanRange::whole(&v_buf),
+            q_out: VulkanRange::whole(&q_buf),
+        },
+    )
+    .expect("attn_prep head_dim");
+    attn_decode_gqa(
+        ctx,
+        frame,
+        AttnDecodeCall {
+            m,
+            n_head,
+            n_kv_head,
+            head_dim,
+            ld,
+            cache_rows,
+            window: 0,
+            ring: 0,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+            has_gate,
+            kv_len: DecodeKvLen::Immediate(1),
+            q: VulkanRange::whole(&q_buf),
+            k_cache: VulkanRange::whole(&k_buf),
+            v_cache: VulkanRange::whole(&v_buf),
+            proj: has_gate.then(|| VulkanRange::whole(&proj_buf)),
+            sinks: sinks_buf.as_ref().map(VulkanRange::whole),
+            out: VulkanRange::whole(&o_buf),
+        },
+    )
+    .expect("attn_decode head_dim");
+
+    let mut k_ref = vec![f16::ZERO; cache_rows * n_kv_head * head_dim];
+    let mut v_ref = vec![f16::ZERO; cache_rows * n_kv_head * head_dim];
+    let want = cpu_attn_prep_decode(
+        &proj, &q_norm, &k_norm, sinks, &mut k_ref, &mut v_ref, m, n_head, n_kv_head, head_dim,
+        n_rot, 0, cache_rows, 0, 0, has_gate, eps, rope_base,
+    );
+    let label = format!("attn hd={head_dim} rot={n_rot} gate={has_gate}");
+    assert_close(
+        &download_f32(ctx, &o_buf, m * n_head * head_dim),
+        &want,
+        2e-3,
+        2e-3,
+        &label,
+    );
+}
+
 fn assert_attn_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
     let n_head = 8usize;
     let n_kv_head = 2usize;
@@ -904,6 +1004,11 @@ fn assert_attn_parity(ctx: &VulkanContext, frame: &VulkanFrame) {
         2e-3,
         "attn hd64 partial rope inv_freq",
     );
+
+    // Exercise all Wave32 register bands (h0..h3), partial h1 band half_dim=48, partial RoPE, gate, and sinks.
+    assert_attn_head_dim_parity(ctx, frame, 96, 96, 3, false);
+    assert_attn_head_dim_parity(ctx, frame, 192, 128, 2, true);
+    assert_attn_head_dim_parity(ctx, frame, 256, 256, 2, true);
 
     // Out-of-range device position sets status bit 4 and writes quiet NaN.
     let bad_pos = VulkanBuffer::device_local(ctx, 4).expect("bad_pos");

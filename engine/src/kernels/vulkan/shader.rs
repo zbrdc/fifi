@@ -168,3 +168,15 @@ pub const ATTN_DECODE_GQA: Shader = Shader {
     workgroup_size: 128,
     required_subgroup_size: None,
 };
+
+/// Zero-barrier Wave32 causal GQA attention over packed fp16 KV cache.
+pub const ATTN_DECODE_GQA_W32: Shader = Shader {
+    spirv: include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/vulkan-spirv/attn_decode_gqa_w32.spv"
+    )),
+    bindings: 7,
+    push_constant_bytes: 44,
+    workgroup_size: 32,
+    required_subgroup_size: Some(32),
+};

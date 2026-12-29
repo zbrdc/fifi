@@ -1431,4 +1431,125 @@ mod tests {
             );
         }
     }
+
+    fn build_sweep_prompt(
+        bundle: &crate::tokenizer::TokenizerBundle,
+        target_len: usize,
+    ) -> Vec<u32> {
+        let seed = bundle
+            .tokenizer()
+            .encode("The capital of France is Paris. ")
+            .expect("encode sweep seed");
+        assert!(!seed.is_empty(), "empty sweep seed");
+        let mut prompt = Vec::with_capacity(target_len + seed.len());
+        while prompt.len() < target_len {
+            prompt.extend_from_slice(&seed);
+        }
+        prompt.truncate(target_len);
+        prompt
+    }
+
+    fn run_sweep_point(runner: &mut VulkanStepRunner, prompt_ids: &[u32], decode_steps: usize) {
+        assert!(!prompt_ids.is_empty(), "empty sweep prompt");
+        runner.reset().expect("reset sweep kv");
+        runner.reset_submit_count();
+        let last_idx = prompt_ids.len() - 1;
+        let t_prefill = Instant::now();
+        if last_idx > 0 {
+            runner
+                .feed_tokens(&prompt_ids[..last_idx], 0)
+                .expect("sweep prefill");
+        }
+        let first_logits = runner
+            .decode_logits(prompt_ids[last_idx], last_idx)
+            .expect("sweep first logits");
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        let prefill_submits = runner.submit_count();
+        let prefill_tok_s = (prompt_ids.len() as f64) / (prefill_ms / 1000.0).max(1e-9);
+
+        runner.reset_submit_count();
+        let mut generated = Vec::with_capacity(decode_steps + 1);
+        generated.push(argmax(&first_logits));
+        let t_decode = Instant::now();
+        for pos in prompt_ids.len()..prompt_ids.len() + decode_steps {
+            let next_in = *generated.last().expect("last sweep token");
+            let logits = runner
+                .decode_logits(next_in, pos)
+                .expect("sweep decode logits");
+            generated.push(argmax(&logits));
+        }
+        let decode_s = t_decode.elapsed().as_secs_f64();
+        let decode_submits = runner.submit_count();
+        let decode_tok_s = decode_steps as f64 / decode_s.max(1e-9);
+        assert_eq!(generated.len(), decode_steps + 1);
+        assert!(
+            generated.iter().all(|&id| (id as usize) < runner.vocab()),
+            "generated token outside vocab"
+        );
+        let mem = runner.memory_summary();
+        eprintln!(
+            "[vulkan-sweep] prompt_len={} prefill_ms={prefill_ms:.1} prefill_tok_s={prefill_tok_s:.2} prefill_submits={prefill_submits} decode_tok_s={decode_tok_s:.2} decode_submits={decode_submits} weights_bytes={} kv_bytes={} workspace_bytes={} host_staging_bytes={}",
+            prompt_ids.len(),
+            mem.weights_bytes,
+            mem.kv_bytes,
+            mem.workspace_bytes,
+            mem.host_staging_bytes,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU and FIFI_VULKAN_TEST_GGUF pointing to a dense GGUF checkpoint"]
+    fn vulkan_dense_gguf_prefill_sweep_on_selected_device() {
+        let Some(path) = std::env::var_os("FIFI_VULKAN_TEST_GGUF").map(PathBuf::from) else {
+            if std::env::var_os("FIFI_TEST_REQUIRE_DATA").is_some() {
+                panic!("missing FIFI_VULKAN_TEST_GGUF");
+            }
+            eprintln!("skipping: FIFI_VULKAN_TEST_GGUF is unset");
+            return;
+        };
+        if !path.is_file() {
+            if std::env::var_os("FIFI_TEST_REQUIRE_DATA").is_some() {
+                panic!("missing required GGUF checkpoint {}", path.display());
+            }
+            eprintln!("skipping: missing {}", path.display());
+            return;
+        }
+        let ctx = crate::kernels::vulkan::test_context();
+        let headroom_bytes = 1u64 << 30;
+        let slack = 64usize;
+        let decode_steps = 16usize;
+        let mut fitting = Vec::new();
+        for target in [4096usize, 16384, 32768] {
+            if let Ok((_, summary)) = VulkanStepRunner::estimate_gguf_memory_summary(
+                &ctx,
+                &path,
+                target + slack,
+                DEFAULT_MAX_CHUNK,
+            ) && summary.device_used_bytes().saturating_add(headroom_bytes)
+                <= summary.device_local_bytes
+            {
+                fitting.push(target);
+            }
+        }
+        let Some(&max_target) = fitting.last() else {
+            eprintln!(
+                "[vulkan-sweep] skipping: no horizon in [4096, 16384, 32768] fits on {}",
+                ctx.capabilities().summary()
+            );
+            return;
+        };
+        let bundle =
+            crate::tokenizer::gguf::bundle_from_lone_gguf(&path).expect("gguf tokenizer bundle");
+        let mut runner =
+            VulkanStepRunner::open_gguf(ctx, &path, max_target + slack, DEFAULT_MAX_CHUNK)
+                .expect("open sweep runner");
+        eprintln!(
+            "[vulkan-sweep] device={} horizons={fitting:?}",
+            runner.device_summary()
+        );
+        for target in fitting {
+            let prompt_ids = build_sweep_prompt(&bundle, target);
+            run_sweep_point(&mut runner, &prompt_ids, decode_steps);
+        }
+    }
 }

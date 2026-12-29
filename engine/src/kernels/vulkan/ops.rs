@@ -8,7 +8,7 @@ use super::context::VulkanContext;
 use super::device::{VulkanRange, check_bindings};
 use super::frame::VulkanFrame;
 use super::pipeline::{PipelineId, checked_workgroups};
-use super::shader::{ATTN_DECODE_GQA, ATTN_PREP_ROPE, SWIGLU_F32};
+use super::shader::{ATTN_DECODE_GQA, ATTN_DECODE_GQA_W32, ATTN_PREP_ROPE, SWIGLU_F32};
 use super::weights::{VulkanWeight, VulkanWeightEncoding};
 use crate::EngError;
 
@@ -777,6 +777,12 @@ pub fn attn_decode_gqa(
     checked_grid_y(grid_x, caps.max_compute_workgroup_count[0], "attn_decode x")?;
     checked_grid_y(grid_y, caps.max_compute_workgroup_count[1], "attn_decode y")?;
     debug_assert_eq!(ATTN_DECODE_GQA.bindings, 7);
+    debug_assert_eq!(ATTN_DECODE_GQA_W32.bindings, 7);
+    let pipeline = if caps.subgroup_arithmetic && caps.subgroup_size_32_control {
+        PipelineId::AttnDecodeGqaWave32
+    } else {
+        PipelineId::AttnDecodeGqa
+    };
     let mut push = [0u8; 44];
     push[0..4].copy_from_slice(&checked_u32(call.m, "m")?.to_le_bytes());
     push[4..8].copy_from_slice(&checked_u32(call.n_head, "n_head")?.to_le_bytes());
@@ -791,7 +797,7 @@ pub fn attn_decode_gqa(
     push[40..44].copy_from_slice(&imm_kv_len.to_le_bytes());
     frame.dispatch(
         context,
-        PipelineId::AttnDecodeGqa,
+        pipeline,
         &[
             call.q,
             call.k_cache,
