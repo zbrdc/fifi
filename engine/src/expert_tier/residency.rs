@@ -338,35 +338,11 @@ pub struct InPlaceTailEvacuationPlan {
     pub kept_in_place: usize,
 }
 
-/// Computes a zero-replacement-bank, conflict-free in-place compaction or resize plan for a
-/// uniform-stride expert bank (`Group C C4`).
-///
-/// `old_slot_to_expert` describes the current occupant of each physical slot `0..old_slots` (pass
-/// identity `[Some(0), Some(1), ..., Some(n_experts - 1)]` for compacting a `Full` layer).
-/// `target_kept` lists the unique expert IDs that must remain resident in `[0..target_kept.len())`.
-pub fn plan_in_place_tail_evacuation(
+/// Indexes current resident experts by ID after validating each slot entry.
+fn index_resident_experts(
     n_experts: usize,
     old_slot_to_expert: &[Option<u16>],
-    target_kept: &[u16],
-) -> Result<InPlaceTailEvacuationPlan, EngError> {
-    if n_experts > usize::from(u16::MAX) + 1 {
-        return Err(EngError::BadRequest(format!(
-            "in_place_tail_evacuation: n_experts {n_experts} exceeds u16 domain"
-        )));
-    }
-    if old_slot_to_expert.len() > n_experts {
-        return Err(EngError::BadRequest(format!(
-            "in_place_tail_evacuation: old_slots {} > n_experts {n_experts}",
-            old_slot_to_expert.len()
-        )));
-    }
-    if target_kept.len() > n_experts {
-        return Err(EngError::BadRequest(format!(
-            "in_place_tail_evacuation: target_kept {} > n_experts {n_experts}",
-            target_kept.len()
-        )));
-    }
-
+) -> Result<Vec<Option<usize>>, EngError> {
     let mut old_pos: Vec<Option<usize>> = vec![None; n_experts];
     for (slot, &occ) in old_slot_to_expert.iter().enumerate() {
         let Some(e_u16) = occ else {
@@ -385,7 +361,11 @@ pub fn plan_in_place_tail_evacuation(
         }
         old_pos[e] = Some(slot);
     }
+    Ok(old_pos)
+}
 
+/// Builds a boolean mask of wanted expert IDs after validating uniqueness and bounds.
+fn build_wanted_expert_mask(n_experts: usize, target_kept: &[u16]) -> Result<Vec<bool>, EngError> {
     let mut want = vec![false; n_experts];
     for &e_u16 in target_kept {
         let e = usize::from(e_u16);
@@ -401,8 +381,24 @@ pub fn plan_in_place_tail_evacuation(
         }
         want[e] = true;
     }
+    Ok(want)
+}
 
-    let target_slots = target_kept.len();
+struct TailEvacuationPartitions {
+    assigned: Vec<Option<u16>>,
+    free_holes: Vec<usize>,
+    kept_in_place: usize,
+    tail_sources: Vec<(usize, u16)>,
+    missing_experts: Vec<u16>,
+}
+
+/// Partitions target slots into in-place survivors and holes, and lists tail moves and uploads.
+fn collect_tail_evacuation_sources(
+    old_slot_to_expert: &[Option<u16>],
+    old_pos: &[Option<usize>],
+    want: &[bool],
+    target_slots: usize,
+) -> TailEvacuationPartitions {
     let mut assigned: Vec<Option<u16>> = vec![None; target_slots];
     let mut free_holes: Vec<usize> = Vec::new();
     let mut kept_in_place = 0usize;
@@ -435,6 +431,56 @@ pub fn plan_in_place_tail_evacuation(
     }
 
     debug_assert_eq!(tail_sources.len() + missing_experts.len(), free_holes.len());
+
+    TailEvacuationPartitions {
+        assigned,
+        free_holes,
+        kept_in_place,
+        tail_sources,
+        missing_experts,
+    }
+}
+
+/// Computes a zero-replacement-bank, conflict-free in-place compaction or resize plan for a
+/// uniform-stride expert bank (`Group C C4`).
+///
+/// `old_slot_to_expert` describes the current occupant of each physical slot `0..old_slots` (pass
+/// identity `[Some(0), Some(1), ..., Some(n_experts - 1)]` for compacting a `Full` layer).
+/// `target_kept` lists the unique expert IDs that must remain resident in `[0..target_kept.len())`.
+pub fn plan_in_place_tail_evacuation(
+    n_experts: usize,
+    old_slot_to_expert: &[Option<u16>],
+    target_kept: &[u16],
+) -> Result<InPlaceTailEvacuationPlan, EngError> {
+    if n_experts > usize::from(u16::MAX) + 1 {
+        return Err(EngError::BadRequest(format!(
+            "in_place_tail_evacuation: n_experts {n_experts} exceeds u16 domain"
+        )));
+    }
+    if old_slot_to_expert.len() > n_experts {
+        return Err(EngError::BadRequest(format!(
+            "in_place_tail_evacuation: old_slots {} > n_experts {n_experts}",
+            old_slot_to_expert.len()
+        )));
+    }
+    if target_kept.len() > n_experts {
+        return Err(EngError::BadRequest(format!(
+            "in_place_tail_evacuation: target_kept {} > n_experts {n_experts}",
+            target_kept.len()
+        )));
+    }
+
+    let old_pos = index_resident_experts(n_experts, old_slot_to_expert)?;
+    let want = build_wanted_expert_mask(n_experts, target_kept)?;
+
+    let target_slots = target_kept.len();
+    let TailEvacuationPartitions {
+        mut assigned,
+        free_holes,
+        kept_in_place,
+        tail_sources,
+        missing_experts,
+    } = collect_tail_evacuation_sources(old_slot_to_expert, &old_pos, &want, target_slots);
 
     let mut d2d_copies = Vec::with_capacity(tail_sources.len());
     for ((src_slot, e_u16), &dst_slot) in tail_sources.iter().copied().zip(free_holes.iter()) {

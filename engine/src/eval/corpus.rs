@@ -343,9 +343,18 @@ pub fn decontamination_report(
     report
 }
 
-/// Verifies every manifest fact of a corpus directory and the split isolation of its documents.
-pub fn verify_corpus(dir: &Path) -> EvalResult<CorpusVerification> {
-    let (manifest, records) = load_corpus(dir)?;
+struct CorpusTotals {
+    total_bytes: u64,
+    splits: HashMap<String, u64>,
+    domains: HashMap<String, u64>,
+    domain_bytes: HashMap<String, u64>,
+}
+
+/// Checks manifest metadata, document digest, and document count, then returns the digest.
+fn verify_corpus_manifest_header(
+    manifest: &CorpusManifest,
+    records: &[DocumentRecord],
+) -> EvalResult<String> {
     if manifest.schema_version != SCHEMA_VERSION {
         return Err(EvalError(format!(
             "manifest schema_version {} is not {SCHEMA_VERSION}",
@@ -357,7 +366,7 @@ pub fn verify_corpus(dir: &Path) -> EvalResult<CorpusVerification> {
             "corpus_id and version must not be empty".to_string(),
         ));
     }
-    let digest = documents_digest(&records);
+    let digest = documents_digest(records);
     if digest != manifest.documents_digest {
         return Err(EvalError(format!(
             "documents_digest is {}, the manifest says {}",
@@ -371,12 +380,20 @@ pub fn verify_corpus(dir: &Path) -> EvalResult<CorpusVerification> {
             manifest.document_count
         )));
     }
+    Ok(digest)
+}
+
+/// Checks each document against the split policy and collects byte and count totals.
+fn collect_corpus_totals(
+    records: &[DocumentRecord],
+    policy: &SplitPolicy,
+) -> EvalResult<CorpusTotals> {
     let mut seen_ids: HashSet<&str> = HashSet::new();
     let mut total_bytes = 0u64;
     let mut splits: HashMap<String, u64> = HashMap::new();
     let mut domains: HashMap<String, u64> = HashMap::new();
     let mut domain_bytes: HashMap<String, u64> = HashMap::new();
-    for record in &records {
+    for record in records {
         if record.id.trim().is_empty() {
             return Err(EvalError("a document has an empty id".to_string()));
         }
@@ -392,17 +409,15 @@ pub fn verify_corpus(dir: &Path) -> EvalResult<CorpusVerification> {
         if record.text.is_empty() {
             return Err(EvalError(format!("document {} has no text", record.id)));
         }
-        if (record.text.len() as u64) < manifest.split_policy.minimum_document_bytes {
+        if (record.text.len() as u64) < policy.minimum_document_bytes {
             return Err(EvalError(format!(
                 "document {} is {} bytes, below the {}-byte minimum",
                 record.id,
                 record.text.len(),
-                manifest.split_policy.minimum_document_bytes
+                policy.minimum_document_bytes
             )));
         }
-        if record.split != manifest.split_policy.holdout
-            && record.split != manifest.split_policy.development
-        {
+        if record.split != policy.holdout && record.split != policy.development {
             return Err(EvalError(format!(
                 "document {} is in split {}, which the split policy does not declare",
                 record.id, record.split
@@ -413,12 +428,16 @@ pub fn verify_corpus(dir: &Path) -> EvalResult<CorpusVerification> {
         *domains.entry(record.domain.clone()).or_default() += 1;
         *domain_bytes.entry(record.domain.clone()).or_default() += record.bytes();
     }
-    if total_bytes != manifest.total_bytes {
-        return Err(EvalError(format!(
-            "the corpus holds {total_bytes} bytes, the manifest says {}",
-            manifest.total_bytes
-        )));
-    }
+    Ok(CorpusTotals {
+        total_bytes,
+        splits,
+        domains,
+        domain_bytes,
+    })
+}
+
+/// Checks that manifest domain specs match observed counts and cover every observed domain.
+fn verify_domain_totals(manifest: &CorpusManifest, totals: &CorpusTotals) -> EvalResult<()> {
     let mut declared_domains: HashSet<&str> = HashSet::new();
     for spec in &manifest.domains {
         if !declared_domains.insert(spec.domain.as_str()) {
@@ -427,14 +446,14 @@ pub fn verify_corpus(dir: &Path) -> EvalResult<CorpusVerification> {
                 spec.domain
             )));
         }
-        let documents = domains.get(&spec.domain).copied().unwrap_or(0);
+        let documents = totals.domains.get(&spec.domain).copied().unwrap_or(0);
         if documents != spec.documents {
             return Err(EvalError(format!(
                 "domain {} holds {documents} documents, the manifest says {}",
                 spec.domain, spec.documents
             )));
         }
-        let bytes = domain_bytes.get(&spec.domain).copied().unwrap_or(0);
+        let bytes = totals.domain_bytes.get(&spec.domain).copied().unwrap_or(0);
         if bytes != spec.bytes {
             return Err(EvalError(format!(
                 "domain {} holds {bytes} bytes, the manifest says {}",
@@ -442,13 +461,28 @@ pub fn verify_corpus(dir: &Path) -> EvalResult<CorpusVerification> {
             )));
         }
     }
-    for domain in domains.keys() {
+    for domain in totals.domains.keys() {
         if !declared_domains.contains(domain.as_str()) {
             return Err(EvalError(format!(
                 "domain {domain} has documents but no manifest entry"
             )));
         }
     }
+    Ok(())
+}
+
+/// Verifies every manifest fact of a corpus directory and the split isolation of its documents.
+pub fn verify_corpus(dir: &Path) -> EvalResult<CorpusVerification> {
+    let (manifest, records) = load_corpus(dir)?;
+    let digest = verify_corpus_manifest_header(&manifest, &records)?;
+    let totals = collect_corpus_totals(&records, &manifest.split_policy)?;
+    if totals.total_bytes != manifest.total_bytes {
+        return Err(EvalError(format!(
+            "the corpus holds {} bytes, the manifest says {}",
+            totals.total_bytes, manifest.total_bytes
+        )));
+    }
+    verify_domain_totals(&manifest, &totals)?;
     let contamination = split_contamination(&records, &manifest);
     if !contamination.violations.is_empty() {
         return Err(EvalError(format!(
@@ -461,10 +495,10 @@ pub fn verify_corpus(dir: &Path) -> EvalResult<CorpusVerification> {
         corpus_id: manifest.corpus_id,
         version: manifest.version,
         documents: records.len() as u64,
-        total_bytes,
+        total_bytes: totals.total_bytes,
         documents_digest: digest,
-        splits,
-        domains,
+        splits: totals.splits,
+        domains: totals.domains,
         contamination,
     })
 }

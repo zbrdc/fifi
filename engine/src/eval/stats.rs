@@ -263,6 +263,111 @@ fn validate_source_span(
     Ok(())
 }
 
+fn index_documents_by_id(
+    documents: &[DocumentMetrics],
+) -> EvalResult<BTreeMap<&str, &DocumentMetrics>> {
+    let mut index = BTreeMap::new();
+    for document in documents {
+        if index
+            .insert(document.document_id.as_str(), document)
+            .is_some()
+        {
+            return Err(EvalError(format!(
+                "document {} appears more than once in one run",
+                document.document_id
+            )));
+        }
+    }
+    Ok(index)
+}
+
+fn check_same_tokenizer_coverage(
+    id: &str,
+    document: &DocumentMetrics,
+    other: &DocumentMetrics,
+) -> EvalResult<()> {
+    if document.scored_bytes != other.scored_bytes
+        || document.scored_tokens != other.scored_tokens
+        || document.document_bytes != other.document_bytes
+    {
+        return Err(EvalError(format!(
+            "document {id} was scored over {} of {} bytes in {} scored tokens by the reference and {} of {} bytes in {} scored tokens by the candidate; the effective scoring coverage differs",
+            document.scored_bytes,
+            document.document_bytes,
+            document.scored_tokens,
+            other.scored_bytes,
+            other.document_bytes,
+            other.scored_tokens
+        )));
+    }
+    if let Some(span) = document.source_span {
+        validate_source_span(document, span, "reference")?;
+    }
+    if let Some(span) = other.source_span {
+        validate_source_span(other, span, "candidate")?;
+    }
+    if let (Some(left_span), Some(right_span)) = (document.source_span, other.source_span)
+        && left_span != right_span
+    {
+        return Err(EvalError(format!(
+            "document {id} scored source span [{}..{}) in the reference and [{}..{}) in the candidate",
+            left_span.start_byte, left_span.end_byte, right_span.start_byte, right_span.end_byte
+        )));
+    }
+    Ok(())
+}
+
+fn check_cross_tokenizer_coverage(
+    id: &str,
+    document: &DocumentMetrics,
+    other: &DocumentMetrics,
+    raw_representation: bool,
+) -> EvalResult<()> {
+    if document.document_bytes != other.document_bytes {
+        return Err(EvalError(format!(
+            "document {id} has {} document bytes in the reference and {} in the candidate; cross-tokenizer byte-normalized comparisons require identical full-document byte counts",
+            document.document_bytes, other.document_bytes
+        )));
+    }
+    let ref_span = document.source_span.ok_or_else(|| {
+        EvalError(format!(
+            "document {id} in the reference does not record its scored source_span; cross-tokenizer comparisons require explicit source-span evidence"
+        ))
+    })?;
+    let cand_span = other.source_span.ok_or_else(|| {
+        EvalError(format!(
+            "document {id} in the candidate does not record its scored source_span; cross-tokenizer comparisons require explicit source-span evidence"
+        ))
+    })?;
+    validate_source_span(document, ref_span, "reference")?;
+    validate_source_span(other, cand_span, "candidate")?;
+    if ref_span.end_byte != document.document_bytes || cand_span.end_byte != other.document_bytes {
+        return Err(EvalError(format!(
+            "document {id} does not cover through the end of the {}-byte source text (reference ends at {}, candidate ends at {}); truncated source spans are refused",
+            document.document_bytes, ref_span.end_byte, cand_span.end_byte
+        )));
+    }
+    if ref_span.start_byte > MAX_UNSCORED_FIRST_TOKEN_BYTES
+        || cand_span.start_byte > MAX_UNSCORED_FIRST_TOKEN_BYTES
+    {
+        return Err(EvalError(format!(
+            "document {id} skips too much unscored source prefix (reference starts at byte {}, candidate at byte {}, limit {MAX_UNSCORED_FIRST_TOKEN_BYTES}); cross-tokenizer comparisons require full-document suffix coverage after the unscored first token",
+            ref_span.start_byte, cand_span.start_byte
+        )));
+    }
+    if raw_representation {
+        let ref_unscored = document.tokens - document.scored_tokens;
+        let cand_unscored = other.tokens - other.scored_tokens;
+        if ref_unscored != 1 || cand_unscored != 1 {
+            return Err(EvalError(format!(
+                "document {id} left {ref_unscored} unscored tokens in the reference ({}/{}) and {cand_unscored} in the candidate ({}/{}); raw-representation coverage allows only the single unscored first token",
+                document.scored_tokens, document.tokens, other.scored_tokens, other.tokens
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The effective scoring coverage of two paired runs.
 ///
 /// Matching denominator strings or policy fields do not establish comparable coverage.
@@ -281,23 +386,8 @@ pub fn check_scoring_coverage(
     candidate: &[DocumentMetrics],
     mode: CoverageMode,
 ) -> EvalResult<()> {
-    fn index(documents: &[DocumentMetrics]) -> EvalResult<BTreeMap<&str, &DocumentMetrics>> {
-        let mut index = BTreeMap::new();
-        for document in documents {
-            if index
-                .insert(document.document_id.as_str(), document)
-                .is_some()
-            {
-                return Err(EvalError(format!(
-                    "document {} appears more than once in one run",
-                    document.document_id
-                )));
-            }
-        }
-        Ok(index)
-    }
-    let left = index(reference)?;
-    let right = index(candidate)?;
+    let left = index_documents_by_id(reference)?;
+    let right = index_documents_by_id(candidate)?;
     for (id, document) in &left {
         let Some(other) = right.get(id) else {
             return Err(EvalError(format!(
@@ -307,88 +397,9 @@ pub fn check_scoring_coverage(
         validate_document_coverage(document, "reference")?;
         validate_document_coverage(other, "candidate")?;
         match mode {
-            CoverageMode::SameTokenizer => {
-                if document.scored_bytes != other.scored_bytes
-                    || document.scored_tokens != other.scored_tokens
-                    || document.document_bytes != other.document_bytes
-                {
-                    return Err(EvalError(format!(
-                        "document {id} was scored over {} of {} bytes in {} scored tokens by the reference and {} of {} bytes in {} scored tokens by the candidate; the effective scoring coverage differs",
-                        document.scored_bytes,
-                        document.document_bytes,
-                        document.scored_tokens,
-                        other.scored_bytes,
-                        other.document_bytes,
-                        other.scored_tokens
-                    )));
-                }
-                if let Some(span) = document.source_span {
-                    validate_source_span(document, span, "reference")?;
-                }
-                if let Some(span) = other.source_span {
-                    validate_source_span(other, span, "candidate")?;
-                }
-                if let (Some(left_span), Some(right_span)) =
-                    (document.source_span, other.source_span)
-                    && left_span != right_span
-                {
-                    return Err(EvalError(format!(
-                        "document {id} scored source span [{}..{}) in the reference and [{}..{}) in the candidate",
-                        left_span.start_byte,
-                        left_span.end_byte,
-                        right_span.start_byte,
-                        right_span.end_byte
-                    )));
-                }
-            }
+            CoverageMode::SameTokenizer => check_same_tokenizer_coverage(id, document, other)?,
             CoverageMode::CrossTokenizer { raw_representation } => {
-                if document.document_bytes != other.document_bytes {
-                    return Err(EvalError(format!(
-                        "document {id} has {} document bytes in the reference and {} in the candidate; cross-tokenizer byte-normalized comparisons require identical full-document byte counts",
-                        document.document_bytes, other.document_bytes
-                    )));
-                }
-                let ref_span = document.source_span.ok_or_else(|| {
-                    EvalError(format!(
-                        "document {id} in the reference does not record its scored source_span; cross-tokenizer comparisons require explicit source-span evidence"
-                    ))
-                })?;
-                let cand_span = other.source_span.ok_or_else(|| {
-                    EvalError(format!(
-                        "document {id} in the candidate does not record its scored source_span; cross-tokenizer comparisons require explicit source-span evidence"
-                    ))
-                })?;
-                validate_source_span(document, ref_span, "reference")?;
-                validate_source_span(other, cand_span, "candidate")?;
-                if ref_span.end_byte != document.document_bytes
-                    || cand_span.end_byte != other.document_bytes
-                {
-                    return Err(EvalError(format!(
-                        "document {id} does not cover through the end of the {}-byte source text (reference ends at {}, candidate ends at {}); truncated source spans are refused",
-                        document.document_bytes, ref_span.end_byte, cand_span.end_byte
-                    )));
-                }
-                if ref_span.start_byte > MAX_UNSCORED_FIRST_TOKEN_BYTES
-                    || cand_span.start_byte > MAX_UNSCORED_FIRST_TOKEN_BYTES
-                {
-                    return Err(EvalError(format!(
-                        "document {id} skips too much unscored source prefix (reference starts at byte {}, candidate at byte {}, limit {MAX_UNSCORED_FIRST_TOKEN_BYTES}); cross-tokenizer comparisons require full-document suffix coverage after the unscored first token",
-                        ref_span.start_byte, cand_span.start_byte
-                    )));
-                }
-                if raw_representation {
-                    let ref_unscored = document.tokens - document.scored_tokens;
-                    let cand_unscored = other.tokens - other.scored_tokens;
-                    if ref_unscored != 1 || cand_unscored != 1 {
-                        return Err(EvalError(format!(
-                            "document {id} left {ref_unscored} unscored tokens in the reference ({}/{}) and {cand_unscored} in the candidate ({}/{}); raw-representation coverage allows only the single unscored first token",
-                            document.scored_tokens,
-                            document.tokens,
-                            other.scored_tokens,
-                            other.tokens
-                        )));
-                    }
-                }
+                check_cross_tokenizer_coverage(id, document, other, raw_representation)?;
             }
         }
     }
