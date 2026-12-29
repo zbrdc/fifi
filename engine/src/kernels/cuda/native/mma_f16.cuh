@@ -14,6 +14,14 @@ __device__ __forceinline__ unsigned smem_addr(const void *p) {
     return (unsigned)__cvta_generic_to_shared(p);
 }
 
+/* Two 8x8 b16 matrices; lanes 8i..8i+7 (i = 0, 1) give the row addresses of matrix i, and
+ * lane j gets row j/4, columns 2(j%4) and 2(j%4)+1 of each. */
+__device__ __forceinline__ void ldsm_x2(unsigned addr, unsigned (&r)[2]) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1])
+                 : "r"(addr));
+}
+
 /* Four 8x8 b16 matrices; lanes 8i..8i+7 give the row addresses of matrix i, and lane j gets
  * row j/4, columns 2(j%4) and 2(j%4)+1 of each. */
 __device__ __forceinline__ void ldsm_x4(unsigned addr, unsigned (&r)[4]) {

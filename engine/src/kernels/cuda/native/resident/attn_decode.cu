@@ -33,9 +33,13 @@
 #include <cuda_runtime.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <atomic>
+#include <cstdlib>
 
 #include "abi.h"
 #include "resident/attn_decode.h"
+#include "resident/attn_decode_mma.cuh"
+#include "resident/env_switch.cuh"
 #include "resident/kv_decode_primitives.cuh"
 #include "resident/multi_row.h"
 #include "device.h"
@@ -291,6 +295,49 @@ __global__ void __launch_bounds__(256, G == 8 ? 2 : 1) attn_part_k(Args a) {
     }
 }
 
+template <int D, int G>
+__global__ void __launch_bounds__(fifi_attn_mma::kMmaThreads, D == 128 ? 3 : 2)
+attn_part_mma_k(Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int kv_len = *a.kv_len;
+    if (!kv_ok<false>(a, kv_len, a.cache_rows)) {
+        return;
+    }
+    int batch_first, dummy_cnt;
+    visible(a, kv_len, batch_first, dummy_cnt);
+    const int batch_end = kv_len + a.m - 1;
+    int chunk, n_active;
+    split_plan(batch_end - batch_first, a.max_splits, a.min_keys, chunk, n_active);
+    const int kvh = (int)blockIdx.y;
+    const size_t row_stride = (size_t)a.n_kv_head * D;
+    const auto load_kv = [&](__half (&ks)[fifi_attn_mma::kMmaChunk][fifi_attn_mma::DecodeMmaSmem<D>::kLD],
+                             __half (&vs)[fifi_attn_mma::kMmaChunk][fifi_attn_mma::DecodeMmaSmem<D>::kLD],
+                             int base, int p_end, int tid) {
+        constexpr int kVecsPerRow = D / 8;
+        constexpr int kTotalVecs = fifi_attn_mma::kMmaChunk * kVecsPerRow;
+        for (int idx = tid; idx < kTotalVecs; idx += fifi_attn_mma::kMmaThreads) {
+            const int cell = idx / kVecsPerRow;
+            const int d8 = (idx - cell * kVecsPerRow) * 8;
+            const int pos = base + cell;
+            const bool in_bounds = pos < p_end;
+            const size_t row = in_bounds ? (size_t)(a.ring > 0 ? (pos % a.ring) : pos) : 0u;
+            const size_t off = row * row_stride + (size_t)kvh * D + (size_t)d8;
+            const int bytes = in_bounds ? 16 : 0;
+            inference::mma::cp_async16(inference::mma::smem_addr(&ks[cell][d8]), a.k_cache + off, bytes);
+            inference::mma::cp_async16(inference::mma::smem_addr(&vs[cell][d8]), a.v_cache + off, bytes);
+        }
+        inference::mma::cp_async_commit();
+        inference::mma::cp_async_wait_all();
+    };
+    fifi_attn_mma::attn_decode_mma_part_impl<D, G>(
+        a.q, a.part, a.m, a.n_head, a.n_kv_head, a.max_splits, kv_len, a.window,
+        batch_first, batch_end, chunk, n_active, a.scale, load_kv);
+#else
+    (void)a;
+    __trap();
+#endif /* defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 */
+}
+
 // Element of the projection row that holds the gate of (token t, head h, dimension d).
 template <int D>
 __device__ inline size_t gate_index(const Args &a, int t, int h, int d) {
@@ -298,7 +345,7 @@ __device__ inline size_t gate_index(const Args &a, int t, int h, int d) {
     return row + (size_t)h * 2 * D + D + d;
 }
 
-template <int D, int G, bool kMany = false>
+template <int D, int G, bool kMany = false, bool kBatchSplit = false>
 __global__ void __launch_bounds__(D) attn_combine_k(Args a) {
     __shared__ float s_w[kMaxSplits], s_l[kMaxSplits], s_red[D / 32];
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
@@ -310,9 +357,16 @@ __global__ void __launch_bounds__(D) attn_combine_k(Args a) {
         *o = __int_as_float(0x7fc00000);  // NaN: the caller's non-finite check ends the job
         return;
     }
-    const int n_keys = kMany ? kv_len : kv_len + t;
-    int first, count;
-    visible(a, n_keys, first, count);
+    int count;
+    if constexpr (kBatchSplit && !kMany) {
+        int batch_first, dummy_cnt;
+        visible(a, kv_len, batch_first, dummy_cnt);
+        count = (kv_len + a.m - 1) - batch_first;
+    } else {
+        const int n_keys = kMany ? kv_len : kv_len + t;
+        int first;
+        visible(a, n_keys, first, count);
+    }
     int chunk, n_active;
     split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
     const size_t n_cells = (size_t)a.m * a.n_kv_head * a.max_splits;
@@ -340,7 +394,11 @@ __global__ void __launch_bounds__(D) attn_combine_k(Args a) {
         M = fmaxf(M, a.sinks[h]);
     }
     if (d < n_active) {
-        s_w[d] = expf(ms - M);
+        if constexpr (kBatchSplit) {
+            s_w[d] = (ms == -INFINITY) ? 0.f : expf(ms - M);
+        } else {
+            s_w[d] = expf(ms - M);
+        }
     }
     __syncthreads();
     // The zero-value sink enters the denominator once, not once per split; no QK scaling.
@@ -385,13 +443,80 @@ bool valid(const inference_cuda_attn_decode_args *a) {
            aligned_to(a->part, 16) && aligned_to(a->out, 4);
 }
 
+bool mma_enabled() {
+    static const bool enabled = fifi_cuda_env::parse_default_off_named(
+        "FIFI_CUDA_ATTN_DECODE_MMA", std::getenv("FIFI_CUDA_ATTN_DECODE_MMA"));
+    return enabled;
+}
+
+bool device_supports_mma_sm80() {
+    static std::atomic<int> cap[64];  // 0 unknown, 1 supported, -1 unsupported
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const int cached = cap[dev].load(std::memory_order_acquire);
+    if (cached != 0) {
+        return cached > 0;
+    }
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const int ok = (major >= 8) ? 1 : -1;
+    cap[dev].store(ok, std::memory_order_release);
+    return ok > 0;
+}
+
+template <int D, int G>
+void ensure_mma_max_shared_carveout() {
+    static std::atomic<int> carved[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return;
+    }
+    if (carved[dev].load(std::memory_order_acquire) != 0) {
+        return;
+    }
+    const cudaError_t err = cudaFuncSetAttribute(
+        reinterpret_cast<const void *>(attn_part_mma_k<D, G>),
+        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    if (err == cudaSuccess) {
+        carved[dev].store(1, std::memory_order_release);
+        return;
+    }
+    (void)cudaGetLastError();
+    if (err != cudaErrorStreamCaptureUnsupported && err != cudaErrorStreamCaptureInvalidated) {
+        carved[dev].store(-1, std::memory_order_release);
+    }
+}
+
 template <int D, int G, bool kMany = false>
 Failure enqueue(const Args &a, cudaStream_t s) {
     Failure failure;
+    if constexpr (!kMany) {
+        if (a.m >= 2 && mma_enabled() && device_supports_mma_sm80()) {
+            if constexpr (D == 256) {
+                ensure_mma_max_shared_carveout<D, G>();
+            }
+            const int n_tiles = (a.m * G + fifi_attn_mma::kMmaRows - 1) / fifi_attn_mma::kMmaRows;
+            attn_part_mma_k<D, G><<<dim3(a.max_splits, a.n_kv_head, n_tiles),
+                                    fifi_attn_mma::kMmaThreads, 0, s>>>(a);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            if (failure.ok()) {
+                attn_combine_k<D, G, false, true><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
+                failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            }
+            return failure;
+        }
+    }
     attn_part_k<D, G, kMany><<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     if (failure.ok()) {
-        attn_combine_k<D, G, kMany><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
+        attn_combine_k<D, G, kMany, false><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     }
     return failure;
