@@ -2707,7 +2707,7 @@ fn the_mixed_residual_read_bf16_matches_the_host_and_rejects_bad_dtype() {
             Err(EngError::BadRequest(_))
         ));
     }
-    // C adapter also refuses fn_dtype == 2 and non-positive eps without latching TERMINAL.
+    // Host validate_block_op also refuses mutated fn_dtype == 2 and non-positive eps as BadRequest without latching TERMINAL.
     let make_bad = || {
         BlockOp::hc_read(
             1,
@@ -2728,11 +2728,17 @@ fn the_mixed_residual_read_bf16_matches_the_host_and_rejects_bad_dtype() {
     let mut bad = make_bad();
     bad.ints[2] = 2;
     let err = r.ctx.block_op(&r.stream, bad);
-    assert!(err.is_err(), "expected C refusal for fn_dtype=2");
+    assert!(
+        matches!(err, Err(EngError::BadRequest(_))),
+        "expected BadRequest for fn_dtype=2, got {err:?}"
+    );
     assert!(r.ctx.ensure_usable().is_ok());
     let mut bad = make_bad();
     bad.floats[0] = 0.0;
     let err = r.ctx.block_op(&r.stream, bad);
-    assert!(err.is_err(), "expected C refusal for eps=0");
+    assert!(
+        matches!(err, Err(EngError::BadRequest(_))),
+        "expected BadRequest for eps=0, got {err:?}"
+    );
     assert!(r.ctx.ensure_usable().is_ok());
 }

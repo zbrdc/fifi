@@ -68,6 +68,29 @@ pub(crate) enum HcFnDtype {
     Bf16 = 1,
 }
 
+fn validate_hc_read_raw(
+    n: i32,
+    h: i32,
+    fn_dtype: i32,
+    eps: f32,
+    magnitude: f32,
+) -> Result<(), EngError> {
+    if !(1..=65536).contains(&n)
+        || !(64..=8192).contains(&h)
+        || (h & 1) != 0
+        || (fn_dtype != HcFnDtype::F16 as i32 && fn_dtype != HcFnDtype::Bf16 as i32)
+        || !eps.is_finite()
+        || eps <= 0.0
+        || !magnitude.is_finite()
+        || magnitude <= 0.0
+    {
+        return Err(EngError::BadRequest(format!(
+            "invalid hc_read geometry: n={n}, h={h}, fn_dtype={fn_dtype}, eps={eps}, magnitude={magnitude}"
+        )));
+    }
+    Ok(())
+}
+
 impl<'b> BlockOp<'b> {
     fn new(op: i32, ints: &[usize], floats: &[f32]) -> Result<Self, EngError> {
         let mut packed_ints = [0i32; INTS];
@@ -111,18 +134,7 @@ impl<'b> BlockOp<'b> {
         post: DeviceRange<'b>,
         comb: DeviceRange<'b>,
     ) -> Result<Self, EngError> {
-        if !(1..=65536).contains(&n)
-            || !(64..=8192).contains(&h)
-            || !h.is_multiple_of(2)
-            || !eps.is_finite()
-            || eps <= 0.0
-            || !magnitude.is_finite()
-            || magnitude <= 0.0
-        {
-            return Err(EngError::BadRequest(format!(
-                "invalid hc_read geometry: n={n}, h={h}, eps={eps}, magnitude={magnitude}"
-            )));
-        }
+        validate_hc_read_raw(int(n)?, int(h)?, fn_dtype as i32, eps, magnitude)?;
         let width = bytes(&[HC_HEAD, h])?;
         Ok(Self::new(1, &[n, h, fn_dtype as usize], &[eps, magnitude])?
             .read(0, resid, bytes(&[n, width, 4])?)
@@ -1152,6 +1164,15 @@ pub(crate) struct RdaInputs<'b> {
 
 impl CudaContext {
     fn validate_block_op<'b>(&self, call: &BlockOp<'b>) -> Result<BlockOpsRaw<'b>, EngError> {
+        if call.op == 1 {
+            validate_hc_read_raw(
+                call.ints[0],
+                call.ints[1],
+                call.ints[2],
+                call.floats[0],
+                call.floats[1],
+            )?;
+        }
         let mut slots: [Option<SlotRaw<'_>>; PTRS] = std::array::from_fn(|_| None);
         for (index, range, need, written) in &call.slots {
             if slots[*index].is_some() {
@@ -1160,7 +1181,8 @@ impl CudaContext {
                     SLOT_NAMES[*index]
                 )));
             }
-            require_fit(SLOT_NAMES[*index], range, *need, 4)?;
+            let align = if call.op == 1 && *index == 0 { 8 } else { 4 };
+            require_fit(SLOT_NAMES[*index], range, *need, align)?;
             slots[*index] = Some(SlotRaw {
                 range: self.raw_range(range)?,
                 need: *need,
