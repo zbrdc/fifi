@@ -486,9 +486,10 @@ mod tests {
         use super::hybrid_spec_from_mapped;
         use crate::family::MUSE_GLIMMER_PROTOCOL;
         use crate::family::executor::{ExecutorOps, GenerationState, SerialDecode};
-        use crate::family::kv_format::{KV_INT8_G32, KvFormat};
+        use crate::family::kv_format::KvFormat;
         use crate::family::mem::resource_ledger::ResourceLedger;
         use crate::family::session::DecodeSession;
+        use crate::family::step::layout::KV_INT8_G32;
         use crate::family::step::metal_pooled::{MetalPartHost, open_metal_pooled_sessions};
         use crate::family::step::metal_runner::{MetalStepRunner, MetalTokenStepper};
         use crate::tokenizer::{IncrementalDecoder, TokenizerBundle};
