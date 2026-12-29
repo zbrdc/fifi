@@ -751,3 +751,39 @@ fn attention_rows_chained_matches_fenced_across_full_and_swa_wrap() {
         );
     }
 }
+
+#[test]
+fn qmm_row_invariant_solo_matches_two_row_batch() {
+    let _serial = crate::native_test_lock();
+    let mut k = MlxKernels::try_new().unwrap();
+    assert!(!k.row_invariant_products());
+    let w = packed(&mut k, false, 1);
+    let row0: Vec<f32> = (0..64).map(|i| ((i % 13) as f32 - 6.0) * 0.125).collect();
+    let row1: Vec<f32> = (0..64).map(|i| ((i % 11) as f32 - 5.0) * 0.25).collect();
+    let mut pair_vals = row0.clone();
+    pair_vals.extend_from_slice(&row1);
+    let x1 = import_f32(&mut k, &[1, 64], &row0).unwrap();
+    let x2 = import_f32(&mut k, &[2, 64], &pair_vals).unwrap();
+    let y2 = k.qmm(&x2, &w).unwrap();
+    let y2_vals = read(&mut k, &y2);
+    k.set_row_invariant_products(true).unwrap();
+    assert!(k.row_invariant_products());
+    let y1 = k.qmm(&x1, &w).unwrap();
+    let y1_vals = read(&mut k, &y1);
+    k.set_row_invariant_products(false).unwrap();
+    assert!(!k.row_invariant_products());
+    assert_eq!(y1_vals.len(), 64);
+    let max_abs = y1_vals
+        .iter()
+        .zip(&y2_vals[..64])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(max_abs, 0.0, "solo qmm diverged from row 0 of 2-row batch");
+    assert_eq!(
+        y1_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        y2_vals[..64]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+}

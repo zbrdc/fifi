@@ -273,18 +273,18 @@ impl FlintExecutor {
             |ctx| Ok(device_session_charges(ctx, retention_cap, disk_backed)?.to_vec()),
         )?;
         super::factory::set_admitted_context_limit(admitted_limit);
-        let model = Model::open_for_budget(root, reserve.as_ref().map(|(_, _, bytes)| *bytes))?;
+        let mut model = Model::open_for_budget(root, reserve.as_ref().map(|(_, _, bytes)| *bytes))?;
         let max_rows = super::factory::prefill_chunk_rows(super::factory::os_setting(
             std::env::var_os("FIFI_FLINT_MLX_BATCH_PREFILL").as_deref(),
         ));
-        let (prefill_piece, memory, flash_prefill, max_seqs) = if let Some((dev, ch, _)) = reserve {
-            let (p, m, f, n) =
-                device_prefill_piece(dev, &model, max_rows, admitted_limit, &ch, req)?;
-            (p, Some(m), f, n)
-        } else {
-            (max_rows, None, false, req.max(1))
+        let (prefill_piece, memory, flash_prefill, max_seqs) = match reserve {
+            Some((d, c, _)) => device_prefill_piece(d, &model, max_rows, admitted_limit, &c, req)
+                .map(|(p, m, f, n)| (p, Some(m), f, n))?,
+            None => (max_rows, None, false, req.max(1)),
         };
-        eprintln!("flint: MLX max_seqs={max_seqs} (requested {req})");
+        let row_inv = max_seqs > 1;
+        model.kernels.set_row_invariant_products(row_inv)?;
+        eprintln!("flint: MLX max_seqs={max_seqs} (requested {req}, row_invariant={row_inv})");
         let request_sized_kv = memory.is_some()
             && super::factory::request_sized_kv_enabled(
                 std::env::var_os("FIFI_FLINT_MLX_REQUEST_KV").as_deref(),
