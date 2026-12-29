@@ -1894,7 +1894,7 @@ mod tests {
             fn encode_video_frames(
                 &self,
                 _spec: &MmprojSpec,
-                frames: &ImageFrameSequence,
+                frames: &dyn FrameSource,
             ) -> Result<EncodedMedia, EngError> {
                 self.calls.set(self.calls.get() + 1);
                 let n = frames.frame_count();
