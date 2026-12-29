@@ -3408,3 +3408,122 @@ fn attn_decode_q8_with_q8_direct_short_matches_split_across_geometries() {
         }
     }
 }
+
+/// FP16 MMA parity test for `FIFI_CUDA_ATTN_DECODE_Q8_MMA=1` against the `f64` host reference.
+#[test]
+#[ignore = "run with FIFI_CUDA_ATTN_DECODE_Q8_MMA=1 on sm_80+"]
+fn attn_decode_q8_mma_matches_f64_ref() {
+    let flag = std::env::var("FIFI_CUDA_ATTN_DECODE_Q8_MMA").unwrap_or_default();
+    assert!(
+        matches!(
+            flag.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on"
+        ),
+        "set FIFI_CUDA_ATTN_DECODE_Q8_MMA=1 to run this test"
+    );
+    if !testkit::device_present("attn_decode_q8_mma_matches_f64_ref") {
+        return;
+    }
+    let rig = Rig::new().expect("rig");
+    let tol = 5.0e-3f64;
+    let mut specs = Vec::new();
+    for m in [2usize, 3, 4, 8, 16] {
+        specs.push(Spec {
+            head_dim: 128,
+            ..Spec::qwen(m, 130)
+        });
+        specs.push(Spec::qwen(m, 195));
+    }
+    for m in [2usize, 4, 8] {
+        specs.push(Spec {
+            head_dim: 128,
+            n_head: 32,
+            n_kv_head: 2,
+            ..Spec::qwen(m, 130)
+        });
+    }
+    specs.push(Spec {
+        window: 64,
+        ..Spec::qwen(8, 195)
+    });
+    specs.push(Spec {
+        window: 64,
+        ..Spec::qwen(16, 195)
+    });
+    specs.push(Spec {
+        window: 64,
+        ring: 96,
+        cells: 96,
+        ..Spec::qwen(8, 130)
+    });
+    specs.push(Spec {
+        gate: false,
+        ..Spec::qwen(4, 130)
+    });
+    for spec in &specs {
+        let p = problem(spec, false);
+        let group = spec.n_head / spec.n_kv_head;
+        let part_len =
+            spec.m * spec.n_kv_head * spec.split.max_splits * group * (2 + spec.head_dim) * 4;
+        let out_len = spec.m * spec.n_head * spec.head_dim * 4;
+        let ctx = &rig.ctx;
+        let q = upload_f32(ctx, &p.q).expect("q");
+        let proj = spec
+            .gate
+            .then(|| upload_f32(ctx, &p.proj))
+            .transpose()
+            .expect("proj");
+        let k_codes = upload_bytes(ctx, &le_i8(&p.k_codes)).expect("k_codes");
+        let k_scales = upload_bytes(ctx, &le16(&p.k_scales)).expect("k_scales");
+        let v_codes = upload_bytes(ctx, &le_i8(&p.v_codes)).expect("v_codes");
+        let v_scales = upload_bytes(ctx, &le16(&p.v_scales)).expect("v_scales");
+        let word = upload_bytes(ctx, &spec.kv_len.to_le_bytes()).expect("kv_len");
+        let part = upload_bytes(ctx, &part_content(part_len, PartFill::Nan)).expect("part");
+        let out_buf = upload_filled(ctx, 0xFF, out_len).expect("out");
+        let call = AttnDecodeQ8Call {
+            shape: spec.shape(),
+            span: spec.span(),
+            split: spec.split,
+            scale: spec.scale(),
+            q: whole(&q).expect("q r"),
+            proj: proj.as_ref().map(whole).transpose().expect("proj r"),
+            k_codes: whole(&k_codes).expect("kc r"),
+            k_scales: whole(&k_scales).expect("ks r"),
+            v_codes: whole(&v_codes).expect("vc r"),
+            v_scales: whole(&v_scales).expect("vs r"),
+            kv_len: whole(&word).expect("kv r"),
+            part: whole(&part).expect("part r"),
+            out: whole(&out_buf).expect("out r"),
+        };
+        ctx.attn_decode_q8(&rig.stream, call).expect("launch");
+        rig.stream.synchronize().expect("drain");
+        let out = testkit::floats(&read_bytes(ctx, &out_buf, out_len).expect("read out"));
+        let mut worst = 0.0f64;
+        for t in 0..spec.m {
+            for h in 0..spec.n_head {
+                let want = reference(&p, t, h);
+                let got = &out[(t * spec.n_head + h) * spec.head_dim..][..spec.head_dim];
+                assert!(
+                    got.iter().all(|x| x.is_finite()),
+                    "non-finite output at t={t} h={h}: {}",
+                    spec.label()
+                );
+                let top = want.iter().fold(1.0f64, |m, x| m.max(x.abs()));
+                let diff = got
+                    .iter()
+                    .zip(&want)
+                    .fold(0.0f64, |m, (&g, &w)| m.max((f64::from(g) - w).abs()));
+                worst = worst.max(diff / top);
+            }
+        }
+        eprintln!(
+            "attn_decode_q8_mma {}: g={group} worst_rel={worst:.3e}",
+            spec.label()
+        );
+        assert!(
+            worst <= tol,
+            "attn_decode_q8_mma {}: g={group} worst_rel {worst:.3e} > {tol:.3e}",
+            spec.label()
+        );
+    }
+}
