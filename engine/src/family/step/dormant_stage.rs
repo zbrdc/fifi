@@ -63,12 +63,21 @@ pub(crate) type RamColdEntry = (usize, Arc<ParkedPayload>);
 #[cfg(feature = "native-cuda")]
 pub(crate) type RamColdPartition = (Vec<RamColdEntry>, Vec<(usize, ChunkId)>);
 
+/// Pre-verified prefetched cold-block payload `(valid_tokens, bytes)`.
+#[cfg(any(unix, feature = "native-cuda"))]
+pub(crate) type PrefetchedBlockPayload = (usize, crate::family::session_park::VerifiedBlockBytes);
+
+/// Map of pre-verified prefetched cold blocks keyed by `(block_idx, chunk_id)`.
+#[cfg(any(unix, feature = "native-cuda"))]
+pub(crate) type PrefetchedBlocksMap = HashMap<(usize, ChunkId), PrefetchedBlockPayload>;
+
 /// Prepared cold-wave read separating O(1) RAM hits from optional coalesced NVMe batch I/O.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct ColdWaveReadPlan {
     blocks: Vec<(usize, ChunkId)>,
     expected_tokens: Vec<usize>,
     ram_hits: Vec<Option<Arc<ParkedPayload>>>,
+    prefetched_hits: Vec<Option<PrefetchedBlockPayload>>,
     #[cfg(unix)]
     nvme_indices: Vec<usize>,
     #[cfg(unix)]
@@ -1857,6 +1866,87 @@ impl NvmeBatchReadPlan {
     }
 }
 
+/// Cloneable read-only handle executing coalesced slab reads and buffer recycling.
+#[cfg(unix)]
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+#[derive(Clone)]
+pub(crate) struct NvmeSpillReadHandle {
+    file: Arc<File>,
+    direct_file: Option<Arc<File>>,
+    direct_io_report: DirectIoProbeReport,
+    aligned_slot_stride_bytes: usize,
+    read_recycle_pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+impl NvmeSpillReadHandle {
+    /// Executes `plan` under optional shared-disk reader fences and returns verified disk runs.
+    pub(crate) fn execute_plan(
+        &self,
+        plan: &NvmeBatchReadPlan,
+        budget: Option<&SharedDiskBudget>,
+    ) -> Result<crate::family::session_park::CoalescedSlabReadSummary, (Vec<ChunkId>, EngError)>
+    {
+        if plan.disk_items.is_empty() {
+            return Ok(crate::family::session_park::CoalescedSlabReadSummary::default());
+        }
+        let reader_fences: Vec<_> = budget
+            .map(|b| {
+                plan.disk_items
+                    .iter()
+                    .map(|it| {
+                        b.acquire_reader_fence(SharedDiskResource::HoneycombChunk(it.chunk_id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let res = crate::family::session_park::execute_coalesced_slab_reads(
+            self.file.as_ref(),
+            self.direct_file.as_deref(),
+            &self.direct_io_report,
+            self.aligned_slot_stride_bytes,
+            &plan.disk_items,
+            Some(&self.read_recycle_pool),
+            "dormant_stage",
+        );
+        drop(reader_fences);
+        res
+    }
+
+    /// Converts a verified batch summary into zero-copy recyclable block slices.
+    pub(crate) fn summary_to_zero_copy_blocks(
+        &self,
+        plan: &NvmeBatchReadPlan,
+        summary: crate::family::session_park::CoalescedSlabReadSummary,
+    ) -> Vec<(
+        (usize, ChunkId),
+        usize,
+        crate::family::session_park::VerifiedBlockBytes,
+    )> {
+        let mut out = Vec::with_capacity(plan.meta_by_req.len());
+        for run in summary.runs {
+            let shared_run = Arc::new(crate::family::session_park::SlabRunBuffer::new(
+                run.buf,
+                Some(Arc::clone(&self.read_recycle_pool)),
+            ));
+            for (local_idx, off, len) in run.items {
+                let (_req_idx, block_idx, cid, valid_tokens, _digest) = plan.meta_by_req[local_idx];
+                out.push((
+                    (block_idx, cid),
+                    valid_tokens,
+                    crate::family::session_park::VerifiedBlockBytes::SlabSlice {
+                        run: Arc::clone(&shared_run),
+                        off,
+                        len,
+                    },
+                ));
+            }
+        }
+        out
+    }
+}
+
 #[cfg(unix)]
 struct SpillBlockEntry<'a> {
     block_idx: usize,
@@ -2125,6 +2215,47 @@ impl NvmeSpillFile {
             inject_truncate_failure: false,
             #[cfg(test)]
             inject_unlink_failure: false,
+        })
+    }
+
+    /// Returns the currently attached shared disk budget handle.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn shared_budget_arc(&self) -> Option<Arc<SharedDiskBudget>> {
+        self.budget.as_ref().map(Arc::clone)
+    }
+
+    /// Clones slab file descriptors into a read-only handle for background prefetch.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn try_clone_read_handle(&self) -> Result<NvmeSpillReadHandle, EngError> {
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| {
+                EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
+            })?
+            .try_clone()
+            .map_err(|e| {
+                EngError::Checkpoint(format!(
+                    "dormant_stage: clone NVMe spill handle failed: {e}"
+                ))
+            })?;
+        let direct_file = self
+            .direct_file
+            .as_ref()
+            .map(|f| {
+                f.try_clone().map(Arc::new).map_err(|e| {
+                    EngError::Checkpoint(format!(
+                        "dormant_stage: clone direct NVMe spill handle failed: {e}"
+                    ))
+                })
+            })
+            .transpose()?;
+        Ok(NvmeSpillReadHandle {
+            file: Arc::new(file),
+            direct_file,
+            direct_io_report: self.direct_io_report.clone(),
+            aligned_slot_stride_bytes: self.aligned_slot_stride_bytes,
+            read_recycle_pool: Arc::clone(&self.read_recycle_pool),
         })
     }
 
@@ -5438,6 +5569,14 @@ impl DormantRecallStage {
         Ok((total_blocks, total_bytes))
     }
 
+    /// Reports whether a parked block currently resides in host RAM.
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn is_ram_resident(&self, block_idx: usize, chunk_id: ChunkId) -> bool {
+        self.parked.get(&block_idx).is_some_and(|meta| {
+            meta.chunk_id == chunk_id && self.store.peek_exact(&meta.park_key).is_some()
+        })
+    }
+
     /// Immutable cold-wave read plan separating O(1) RAM hits from optional NVMe batch I/O so
     /// the caller can execute NVMe `O_DIRECT` + parallel SHA-256 reads on a scoped worker thread
     /// overlapping GPU attention before packing zero-copy into pinned staging.
@@ -5445,8 +5584,20 @@ impl DormantRecallStage {
         &self,
         blocks: &[(usize, ChunkId)],
     ) -> Result<ColdWaveReadPlan, EngError> {
+        let mut empty = HashMap::new();
+        self.prepare_cold_wave_read_with_prefetched(blocks, &mut empty)
+    }
+
+    /// Prepares a cold wave while reusing pre-verified prefetched blocks.
+    pub(crate) fn prepare_cold_wave_read_with_prefetched(
+        &self,
+        blocks: &[(usize, ChunkId)],
+        prefetched: &mut PrefetchedBlocksMap,
+    ) -> Result<ColdWaveReadPlan, EngError> {
         let mut expected_tokens = Vec::with_capacity(blocks.len());
         let mut ram_hits: Vec<Option<Arc<ParkedPayload>>> = Vec::with_capacity(blocks.len());
+        let mut prefetched_hits: Vec<Option<PrefetchedBlockPayload>> =
+            Vec::with_capacity(blocks.len());
         #[cfg(unix)]
         let mut nvme_indices = Vec::new();
         #[cfg(unix)]
@@ -5456,8 +5607,15 @@ impl DormantRecallStage {
             expected_tokens.push(meta.valid_tokens);
             if let Some(ram_hit) = self.store.peek_exact(&meta.park_key) {
                 ram_hits.push(Some(ram_hit));
+                prefetched_hits.push(None);
+            } else if let Some((vt, bytes)) = prefetched.remove(&(block_idx, chunk_id))
+                && vt == meta.valid_tokens
+            {
+                ram_hits.push(None);
+                prefetched_hits.push(Some((vt, bytes)));
             } else {
                 ram_hits.push(None);
+                prefetched_hits.push(None);
                 #[cfg(unix)]
                 {
                     nvme_indices.push(i);
@@ -5480,6 +5638,7 @@ impl DormantRecallStage {
             blocks: blocks.to_vec(),
             expected_tokens,
             ram_hits,
+            prefetched_hits,
             #[cfg(unix)]
             nvme_indices,
             #[cfg(unix)]
@@ -5530,6 +5689,18 @@ impl DormantRecallStage {
             for &s in stats {
                 spill.record_read_stats(s);
             }
+        }
+    }
+
+    /// Purges failed NVMe slots recorded by an asynchronous prefetch plan.
+    #[cfg(unix)]
+    pub(crate) fn purge_failed_nvme_plan(
+        &mut self,
+        nvme_plan: &NvmeBatchReadPlan,
+        bad_cids: Vec<ChunkId>,
+    ) {
+        if let Some(spill) = self.nvme_spill.as_mut() {
+            spill.purge_failed_batch(nvme_plan, bad_cids);
         }
     }
 
@@ -5660,6 +5831,13 @@ impl DormantRecallStage {
             let valid_tokens = plan.expected_tokens[i];
             let slice: &[u8] = if let Some(ram) = plan.ram_hits[i].as_ref() {
                 ram.kv_rows.as_slice()
+            } else if let Some((prefetched_tokens, bytes)) = plan.prefetched_hits[i].as_ref() {
+                if *prefetched_tokens != valid_tokens {
+                    return Err(EngError::Checkpoint(format!(
+                        "dormant_stage: prefetched valid_tokens mismatch on cold wave block {block_idx}"
+                    )));
+                }
+                bytes.as_slice()
             } else {
                 #[cfg(unix)]
                 {

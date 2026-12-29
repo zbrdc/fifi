@@ -11,18 +11,32 @@
 //! `exact_fallback_misses` so callers fetch them without altering attention semantics.
 
 #![cfg_attr(
-    not(test),
+    not(any(test, feature = "native-cuda")),
     allow(
         dead_code,
-        reason = "staged shared layer-ahead KV prefetch contract until decode loop wires it"
+        reason = "shared layer-ahead KV prefetch contract is wired under native-cuda"
     )
 )]
 
 use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::collections::HashMap;
+#[cfg(unix)]
+use std::sync::{Arc, mpsc};
+#[cfg(unix)]
+use std::thread::JoinHandle;
 
 use crate::EngError;
 use crate::env_switch::{parse_auto_or_bool, parse_auto_or_bool_env};
+#[cfg(unix)]
+use crate::family::kv_disk::SharedDiskBudget;
+#[cfg(unix)]
+use crate::family::session_park::SlabBatchMetrics;
 use crate::family::step::dormant_stage::ChunkId;
+#[cfg(unix)]
+use crate::family::step::dormant_stage::{
+    NvmeBatchReadPlan, NvmeSpillReadHandle, PrefetchedBlocksMap,
+};
 use crate::sched::dormant_recall::{BlockResidency, DormantBlockTracker};
 
 /// Opt-in environment variable for layer-ahead KV block prefetch during decode.
@@ -40,10 +54,6 @@ pub(crate) fn parse_layer_ahead_prefetch_value(raw: Option<&str>) -> Result<bool
 }
 
 /// Reads `FIFI_KV_LAYER_AHEAD_PREFETCH` from the process environment (default off).
-#[allow(
-    dead_code,
-    reason = "production env reader staged for decode-loop wiring"
-)]
 pub(crate) fn parse_layer_ahead_prefetch_env() -> Result<bool, EngError> {
     parse_auto_or_bool_env(KV_LAYER_AHEAD_PREFETCH_VAR)
         .map(|opt| opt.unwrap_or(false))
@@ -622,6 +632,289 @@ fn dedup_missing_entries_into(
     }
 }
 
+/// Failure record captured from a background NVMe prefetch read for deferred slot purging.
+#[cfg(unix)]
+pub(crate) struct PrefetchFailureRecord {
+    pub(crate) target_layer: usize,
+    pub(crate) plan: NvmeBatchReadPlan,
+    pub(crate) bad_cids: Vec<ChunkId>,
+}
+
+#[cfg(unix)]
+struct PrefetchWorkerReq {
+    target_layer: usize,
+    handle: NvmeSpillReadHandle,
+    budget: Option<Arc<SharedDiskBudget>>,
+    plan: NvmeBatchReadPlan,
+    reply_tx: mpsc::SyncSender<PrefetchWorkerResp>,
+}
+
+#[cfg(unix)]
+struct PrefetchWorkerResp {
+    target_layer: usize,
+    handle: NvmeSpillReadHandle,
+    plan: NvmeBatchReadPlan,
+    result: Result<crate::family::session_park::CoalescedSlabReadSummary, (Vec<ChunkId>, EngError)>,
+}
+
+#[cfg(unix)]
+struct PendingPrefetchSubmit {
+    target_layer: usize,
+    handle: NvmeSpillReadHandle,
+    budget: Option<Arc<SharedDiskBudget>>,
+    plan: NvmeBatchReadPlan,
+    entries: Vec<(usize, ChunkId)>,
+}
+
+/// Ticket returned by [`NvmeSpillPrefetchBackend`] for one background batch read.
+#[cfg(unix)]
+pub(crate) struct NvmePrefetchTicket {
+    rx: mpsc::Receiver<PrefetchWorkerResp>,
+    ready_blocks: Vec<usize>,
+}
+
+/// Per-layer batch of committed NVMe slab read metrics.
+#[cfg(unix)]
+pub(crate) type LayerBatchMetrics = (usize, Vec<SlabBatchMetrics>);
+
+/// Persistent single-worker NVMe backend implementing [`PrefetchTierBackend`].
+#[cfg(unix)]
+pub(crate) struct NvmeSpillPrefetchBackend {
+    req_tx: Option<mpsc::Sender<PrefetchWorkerReq>>,
+    worker: Option<JoinHandle<()>>,
+    handles_by_layer: Vec<Option<NvmeSpillReadHandle>>,
+    staged_submit: Option<PendingPrefetchSubmit>,
+    completed_blocks: Vec<PrefetchedBlocksMap>,
+    pending_stats: Vec<Vec<SlabBatchMetrics>>,
+    pending_failures: Vec<PrefetchFailureRecord>,
+}
+
+#[cfg(unix)]
+impl NvmeSpillPrefetchBackend {
+    /// Spawns one background worker thread serving asynchronous NVMe slab prefetch reads.
+    pub(crate) fn new(layers: usize) -> Result<Self, EngError> {
+        let (req_tx, req_rx) = mpsc::channel::<PrefetchWorkerReq>();
+        let worker = std::thread::Builder::new()
+            .name("fifi-kv-prefetch".to_owned())
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let result = req.handle.execute_plan(&req.plan, req.budget.as_deref());
+                    let _ = req.reply_tx.send(PrefetchWorkerResp {
+                        target_layer: req.target_layer,
+                        handle: req.handle,
+                        plan: req.plan,
+                        result,
+                    });
+                }
+            })
+            .map_err(|e| EngError::Checkpoint(format!("kv_prefetch: spawn worker failed: {e}")))?;
+        Ok(Self {
+            req_tx: Some(req_tx),
+            worker: Some(worker),
+            handles_by_layer: (0..layers).map(|_| None).collect(),
+            staged_submit: None,
+            completed_blocks: (0..layers).map(|_| HashMap::new()).collect(),
+            pending_stats: (0..layers).map(|_| Vec::new()).collect(),
+            pending_failures: Vec::new(),
+        })
+    }
+
+    /// Returns a cloned cached read handle for `layer` after lazy open.
+    pub(crate) fn cached_handle(&self, layer: usize) -> Option<NvmeSpillReadHandle> {
+        self.handles_by_layer.get(layer).and_then(Clone::clone)
+    }
+
+    /// Stores a lazily cloned read handle for `layer` to avoid per-step descriptor duplication.
+    pub(crate) fn cache_handle(&mut self, layer: usize, handle: NvmeSpillReadHandle) {
+        if let Some(slot) = self.handles_by_layer.get_mut(layer) {
+            *slot = Some(handle);
+        }
+    }
+
+    /// Stages the prepared NVMe batch plan and live disk budget for the next `submit_missing` call.
+    pub(crate) fn stage_layer_plan(
+        &mut self,
+        target_layer: usize,
+        handle: NvmeSpillReadHandle,
+        budget: Option<Arc<SharedDiskBudget>>,
+        plan: NvmeBatchReadPlan,
+    ) -> Result<(), EngError> {
+        if target_layer >= self.completed_blocks.len() {
+            return Err(rule(format!(
+                "target_layer {target_layer} out of range for {} layers",
+                self.completed_blocks.len()
+            )));
+        }
+        if self.staged_submit.is_some() {
+            return Err(rule("previous staged prefetch submission was not consumed"));
+        }
+        let entries = plan
+            .meta_by_req()
+            .iter()
+            .map(|&(_, block_idx, cid, _, _)| (block_idx, cid))
+            .collect();
+        self.staged_submit = Some(PendingPrefetchSubmit {
+            target_layer,
+            handle,
+            budget,
+            plan,
+            entries,
+        });
+        Ok(())
+    }
+
+    /// Moves all completed zero-copy prefetched blocks for `layer` out of the backend.
+    pub(crate) fn take_completed_blocks(&mut self, layer: usize) -> PrefetchedBlocksMap {
+        self.completed_blocks
+            .get_mut(layer)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Moves pending per-layer NVMe read metrics out for stage telemetry commitment.
+    pub(crate) fn take_pending_stats(&mut self) -> Vec<LayerBatchMetrics> {
+        let mut out = Vec::new();
+        for (layer, stats) in self.pending_stats.iter_mut().enumerate() {
+            if !stats.is_empty() {
+                out.push((layer, std::mem::take(stats)));
+            }
+        }
+        out
+    }
+
+    /// Moves pending failed-read purge records out for stage slot invalidation.
+    pub(crate) fn take_pending_failures(&mut self) -> Vec<PrefetchFailureRecord> {
+        std::mem::take(&mut self.pending_failures)
+    }
+
+    /// Drops any unconsumed staged submission without clearing completed payloads.
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "called by native-cuda dormant_exec; retained for future backends"
+        )
+    )]
+    pub(crate) fn clear_staged_submit(&mut self) {
+        self.staged_submit = None;
+    }
+
+    /// Drops staged submissions and unconsumed completed payloads so buffers recycle promptly.
+    pub(crate) fn clear_completed(&mut self) {
+        self.staged_submit = None;
+        for layer_map in &mut self.completed_blocks {
+            layer_map.clear();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NvmeSpillPrefetchBackend {
+    fn drop(&mut self) {
+        self.clear_completed();
+        drop(self.req_tx.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl PrefetchTierBackend for NvmeSpillPrefetchBackend {
+    type Ticket = NvmePrefetchTicket;
+
+    fn submit_missing(
+        &mut self,
+        _slot: usize,
+        target_layer: usize,
+        misses: &[(usize, ChunkId)],
+    ) -> Result<Self::Ticket, EngError> {
+        let staged = self
+            .staged_submit
+            .take()
+            .ok_or_else(|| rule("submit_missing called without staged NVMe batch plan"))?;
+        if staged.target_layer != target_layer {
+            return Err(rule(format!(
+                "staged layer {} does not match submit target_layer {target_layer}",
+                staged.target_layer
+            )));
+        }
+        if staged.entries != misses {
+            return Err(rule(format!(
+                "staged NVMe plan entries ({}) do not match submitted misses ({})",
+                staged.entries.len(),
+                misses.len()
+            )));
+        }
+        let tx = self
+            .req_tx
+            .as_ref()
+            .ok_or_else(|| EngError::Checkpoint("kv_prefetch: worker shut down".to_owned()))?;
+        let ready_blocks = staged.entries.iter().map(|&(b, _)| b).collect();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(PrefetchWorkerReq {
+            target_layer,
+            handle: staged.handle,
+            budget: staged.budget,
+            plan: staged.plan,
+            reply_tx,
+        })
+        .map_err(|_| EngError::Checkpoint("kv_prefetch: worker channel closed".to_owned()))?;
+        Ok(NvmePrefetchTicket {
+            rx: reply_rx,
+            ready_blocks,
+        })
+    }
+
+    fn wait_ready(
+        &mut self,
+        _slot: usize,
+        ticket: Self::Ticket,
+    ) -> Result<PrefetchCompletion, EngError> {
+        let (resp, late) = match ticket.rx.try_recv() {
+            Ok(resp) => (resp, false),
+            Err(mpsc::TryRecvError::Empty) => {
+                let resp = ticket.rx.recv().map_err(|_| {
+                    EngError::Checkpoint("kv_prefetch: worker exited before reply".to_owned())
+                })?;
+                (resp, true)
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(EngError::Checkpoint(
+                    "kv_prefetch: worker exited before reply".to_owned(),
+                ));
+            }
+        };
+        match resp.result {
+            Ok(summary) => {
+                if let Some(stats) = self.pending_stats.get_mut(resp.target_layer) {
+                    stats.push(summary.metrics());
+                }
+                let zero_copy = resp.handle.summary_to_zero_copy_blocks(&resp.plan, summary);
+                if let Some(dst) = self.completed_blocks.get_mut(resp.target_layer) {
+                    for (key, vt, bytes) in zero_copy {
+                        dst.insert(key, (vt, bytes));
+                    }
+                }
+                Ok(PrefetchCompletion {
+                    ready_blocks: ticket.ready_blocks,
+                    late,
+                })
+            }
+            Err((bad_cids, err)) => {
+                if !bad_cids.is_empty() {
+                    self.pending_failures.push(PrefetchFailureRecord {
+                        target_layer: resp.target_layer,
+                        plan: resp.plan,
+                        bad_cids,
+                    });
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1162,6 +1455,283 @@ mod tests {
             !prefetcher
                 .select_ahead_into(8, 10, &tracker, &[0], |_, _| false, &mut scratch)
                 .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    struct TempSpillDir(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl TempSpillDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "fifi-kv-prefetch-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp spill dir");
+            Self(path)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TempSpillDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_test_spill_block(
+        spill: &mut crate::family::step::dormant_stage::NvmeSpillFile,
+        block_idx: usize,
+        chunk_id: ChunkId,
+        payload: &[u8],
+    ) {
+        use sha2::{Digest, Sha256};
+        let digest: [u8; 32] = Sha256::digest(payload).into();
+        spill
+            .write_chunk(block_idx, chunk_id, 16, payload, &digest)
+            .expect("write spill chunk");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_prefetch_backend_parity_drain_and_corruption() {
+        use crate::family::expert_bank::host_tier::DirectIoRequest;
+        use crate::family::step::dormant_stage::NvmeSpillFile;
+
+        let dir = TempSpillDir::new("backend");
+        let stride = 4096usize;
+        let budget = SharedDiskBudget::partition(16 * 1024 * 1024, None, false);
+        let mut spill = NvmeSpillFile::open_with_budget(
+            &dir.0,
+            1,
+            stride,
+            Some(8 * 1024 * 1024),
+            Some(Arc::clone(&budget)),
+            DirectIoRequest::DefaultOff,
+        )
+        .expect("open temp spill");
+
+        let p1: Vec<u8> = (0..stride).map(|i| (i * 3 + 1) as u8).collect();
+        let p2: Vec<u8> = (0..stride).map(|i| (i * 5 + 7) as u8).collect();
+        let p3: Vec<u8> = (0..stride).map(|i| (i * 7 + 13) as u8).collect();
+        write_test_spill_block(&mut spill, 1, cid(1), &p1);
+        write_test_spill_block(&mut spill, 2, cid(2), &p2);
+        write_test_spill_block(&mut spill, 3, cid(3), &p3);
+
+        let mut tracker = seeded_tracker(6);
+        tracker.mark_capped(1, cid(1));
+        tracker.mark_capped(2, cid(2));
+        tracker.mark_capped(3, cid(3));
+
+        let cfg = PrefetchRingConfig {
+            ring_slots: 2,
+            max_blocks_per_layer: 4,
+            producer: PrefetchProducerMode::PredictiveLeadOne,
+        };
+        let mut prefetcher = LayerAheadPrefetcher::new(cfg).expect("prefetcher");
+        let mut backend = NvmeSpillPrefetchBackend::new(3).expect("backend");
+        let mut scratch = PrefetchScratch::with_capacity(cfg.max_blocks_per_layer);
+        let handle = spill.try_clone_read_handle().expect("clone handle");
+        backend.cache_handle(1, handle.clone());
+
+        // Block 1 is treated as RAM-resident and excluded from NVMe submission.
+        let has_plan = prefetcher
+            .select_ahead_into(0, 3, &tracker, &[1, 2], |b, _| b == 1, &mut scratch)
+            .expect("select_ahead");
+        assert!(has_plan);
+        assert_eq!(scratch.plan.ram_hits, 1);
+        assert_eq!(scratch.plan.nvme_misses, vec![(2, cid(2))]);
+        let plan = spill.prepare_blocks_batch(&scratch.plan.nvme_misses);
+        backend
+            .stage_layer_plan(1, handle.clone(), spill.shared_budget_arc(), plan)
+            .expect("stage plan");
+        prefetcher
+            .submit_missing_from_scratch(&mut backend, &scratch)
+            .expect("submit");
+
+        // Give the background worker time to complete, then verify exact bytes and stats.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        prefetcher
+            .complete_and_bind_into(&mut backend, 1, &[(2, cid(2))], &mut scratch)
+            .expect("complete");
+        assert_eq!(scratch.bound.bound_misses, vec![2]);
+        assert!(scratch.bound.exact_fallback_misses.is_empty());
+        let completed = backend.take_completed_blocks(1);
+        assert_eq!(completed.len(), 1);
+        let (vt, bytes) = completed.get(&(2, cid(2))).expect("block 2 present");
+        assert_eq!(*vt, 16);
+        assert_eq!(bytes.as_slice(), p2.as_slice());
+        drop(completed);
+        let stats = backend.take_pending_stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].0, 1);
+        assert_eq!(stats[0].1[0].logical_read_bytes, stride as u64);
+
+        // Drain clears an occupied slot cleanly without dropping pending reads.
+        assert!(
+            prefetcher
+                .select_ahead_into(0, 3, &tracker, &[1], |_, _| false, &mut scratch)
+                .expect("select drain")
+        );
+        let plan_d = spill.prepare_blocks_batch(&scratch.plan.nvme_misses);
+        backend
+            .stage_layer_plan(1, handle.clone(), spill.shared_budget_arc(), plan_d)
+            .expect("stage drain");
+        prefetcher
+            .submit_missing_from_scratch(&mut backend, &scratch)
+            .expect("submit drain");
+        assert_eq!(prefetcher.drain_all(&mut backend).expect("drain"), 1);
+        backend.clear_completed();
+        assert_eq!(prefetcher.in_flight_count(), 0);
+        assert!(backend.take_completed_blocks(1).is_empty());
+
+        // Corrupt block 3 triggers Checkpoint error and records purge metadata.
+        assert!(spill.corrupt_slot_for_test(3, cid(3)));
+        assert!(
+            prefetcher
+                .select_ahead_into(0, 3, &tracker, &[3], |_, _| false, &mut scratch)
+                .expect("select corrupt")
+        );
+        let plan_c = spill.prepare_blocks_batch(&scratch.plan.nvme_misses);
+        backend
+            .stage_layer_plan(1, handle, spill.shared_budget_arc(), plan_c)
+            .expect("stage corrupt");
+        prefetcher
+            .submit_missing_from_scratch(&mut backend, &scratch)
+            .expect("submit corrupt");
+        let err = prefetcher
+            .complete_and_bind_into(&mut backend, 1, &[(3, cid(3))], &mut scratch)
+            .expect_err("corrupt block must fail");
+        assert!(
+            err.to_string().contains("sha256")
+                || err.to_string().contains("digest")
+                || err.to_string().contains("verification")
+        );
+        let failures = backend.take_pending_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].target_layer, 1);
+        assert_eq!(failures[0].bad_cids, vec![cid(3)]);
+        spill.purge_failed_batch(&failures[0].plan, failures[0].bad_cids.clone());
+        assert!(!spill.contains(3, cid(3)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "measures reactive vs layer-ahead overlapped NVMe read latency"]
+    fn nvme_spill_prefetch_overlap_bench() {
+        use crate::family::expert_bank::host_tier::DirectIoRequest;
+        use crate::family::step::dormant_stage::NvmeSpillFile;
+        use std::time::{Duration, Instant};
+
+        const LAYERS: usize = 8;
+        const BLOCKS_PER_LAYER: usize = 8;
+        const STRIDE: usize = 64 * 1024;
+        let dir = TempSpillDir::new("bench");
+        let budget = SharedDiskBudget::partition(128 * 1024 * 1024, None, false);
+        let mut spills: Vec<NvmeSpillFile> = (0..LAYERS)
+            .map(|l| {
+                let mut s = NvmeSpillFile::open_with_budget(
+                    &dir.0,
+                    (l as u64) + 1,
+                    STRIDE,
+                    Some(16 * 1024 * 1024),
+                    Some(Arc::clone(&budget)),
+                    DirectIoRequest::DefaultOff,
+                )
+                .expect("open bench spill");
+                for b in 0..BLOCKS_PER_LAYER {
+                    let payload = vec![(l * 17 + b) as u8; STRIDE];
+                    write_test_spill_block(&mut s, b, cid((l * 16 + b) as u8), &payload);
+                }
+                s
+            })
+            .collect();
+        let trackers: Vec<DormantBlockTracker> = (0..LAYERS)
+            .map(|l| {
+                let mut t = seeded_tracker(BLOCKS_PER_LAYER);
+                for b in 0..BLOCKS_PER_LAYER {
+                    t.mark_capped(b, cid((l * 16 + b) as u8));
+                }
+                t
+            })
+            .collect();
+        let picked: Vec<usize> = (0..BLOCKS_PER_LAYER).collect();
+        let compute_delay = Duration::from_millis(2);
+
+        let t_reactive = Instant::now();
+        for (l, spill) in spills.iter_mut().enumerate() {
+            std::thread::sleep(compute_delay);
+            let reqs: Vec<(usize, ChunkId)> = (0..BLOCKS_PER_LAYER)
+                .map(|b| (b, cid((l * 16 + b) as u8)))
+                .collect();
+            let got = spill.read_blocks_batch(&reqs).expect("reactive read");
+            assert_eq!(got.len(), BLOCKS_PER_LAYER);
+        }
+        let reactive_ms = t_reactive.elapsed().as_secs_f64() * 1000.0;
+
+        let cfg = PrefetchRingConfig {
+            ring_slots: 2,
+            max_blocks_per_layer: BLOCKS_PER_LAYER,
+            producer: PrefetchProducerMode::PredictiveLeadOne,
+        };
+        let mut prefetcher = LayerAheadPrefetcher::new(cfg).expect("prefetcher");
+        let mut backend = NvmeSpillPrefetchBackend::new(LAYERS).expect("backend");
+        let mut scratch = PrefetchScratch::with_capacity(BLOCKS_PER_LAYER);
+        let t_ahead = Instant::now();
+        for l in 0..LAYERS {
+            let reqs: Vec<(usize, ChunkId)> = (0..BLOCKS_PER_LAYER)
+                .map(|b| (b, cid((l * 16 + b) as u8)))
+                .collect();
+            prefetcher
+                .complete_and_bind_into(&mut backend, l, &reqs, &mut scratch)
+                .expect("complete");
+            if !scratch.bound.exact_fallback_misses.is_empty() {
+                let got = spills[l]
+                    .read_blocks_batch(&scratch.bound.exact_fallback_misses)
+                    .expect("fallback read");
+                assert_eq!(got.len(), scratch.bound.exact_fallback_misses.len());
+            }
+            if l + 1 < LAYERS
+                && prefetcher
+                    .select_ahead_into(
+                        l,
+                        LAYERS,
+                        &trackers[l + 1],
+                        &picked,
+                        |_, _| false,
+                        &mut scratch,
+                    )
+                    .expect("select ahead")
+            {
+                let plan = spills[l + 1].prepare_blocks_batch(&scratch.plan.nvme_misses);
+                let handle = backend.cached_handle(l + 1).unwrap_or_else(|| {
+                    let h = spills[l + 1].try_clone_read_handle().expect("clone handle");
+                    backend.cache_handle(l + 1, h.clone());
+                    h
+                });
+                backend
+                    .stage_layer_plan(l + 1, handle, spills[l + 1].shared_budget_arc(), plan)
+                    .expect("stage");
+                prefetcher
+                    .submit_missing_from_scratch(&mut backend, &scratch)
+                    .expect("submit");
+            }
+            std::thread::sleep(compute_delay);
+            let _ = backend.take_completed_blocks(l);
+        }
+        let ahead_ms = t_ahead.elapsed().as_secs_f64() * 1000.0;
+        let m = prefetcher.metrics();
+        eprintln!(
+            "nvme_prefetch_bench: reactive_ms={reactive_ms:.3} ahead_ms={ahead_ms:.3} plan_hit_rate={:.3} overlap_fraction={:.3} late_waits={}",
+            m.plan_hit_rate(),
+            m.overlap_fraction(),
+            m.late_waits
         );
     }
 }

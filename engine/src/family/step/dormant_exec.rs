@@ -23,6 +23,11 @@ use super::chunk_identity::{
 use super::dormant_stage::{
     AdaptiveTopkPolicy, BlockPlaneLayout, ChunkId, DormantRecallStage, HoneycombStorageConfig,
 };
+#[cfg(unix)]
+use super::kv_prefetch::{
+    LayerAheadPrefetcher, NvmeSpillPrefetchBackend, PrefetchProducerMode, PrefetchRingConfig,
+    PrefetchScratch, parse_layer_ahead_prefetch_env,
+};
 use super::layout::{AttentionSpec, KV_INT8_G32, QsaIndexerSpec, RecurrentKind, StepStateLayout};
 use super::peer_tier::{PeerTierConfig, SharedPeerPool};
 use super::progressive_kv::{
@@ -967,12 +972,47 @@ impl Drop for DormantSessionGuard {
     }
 }
 
+#[cfg(unix)]
+struct DormantPrefetchRuntime {
+    prefetcher: LayerAheadPrefetcher<NvmeSpillPrefetchBackend>,
+    backend: NvmeSpillPrefetchBackend,
+    scratch: PrefetchScratch,
+}
+
+#[cfg(unix)]
+fn init_dormant_prefetch(
+    layers: usize,
+    capacity: usize,
+    block_tokens: usize,
+) -> Result<Option<RefCell<DormantPrefetchRuntime>>, EngError> {
+    if !parse_layer_ahead_prefetch_env()? {
+        return Ok(None);
+    }
+    let max_blocks_per_layer = capacity.div_ceil(block_tokens.max(1)).max(1);
+    let cfg = PrefetchRingConfig {
+        ring_slots: 2,
+        max_blocks_per_layer,
+        producer: PrefetchProducerMode::PredictiveLeadOne,
+    };
+    let prefetcher = LayerAheadPrefetcher::new(cfg)?;
+    let backend = NvmeSpillPrefetchBackend::new(layers)?;
+    let scratch = PrefetchScratch::with_capacity(max_blocks_per_layer);
+    Ok(Some(RefCell::new(DormantPrefetchRuntime {
+        prefetcher,
+        backend,
+        scratch,
+    })))
+}
+
 /// Shared dormant recall executor wired into [`LoopStep`].
 pub(crate) struct StepDormantExecutor {
     config: DormantExecConfig,
     sparse: Option<SparseExec>,
     bounded: Option<BoundedHotExec>,
     cow_backed: bool,
+    // Declare `prefetch` before `stages` so the worker joins and releases cloned fds before slab drop.
+    #[cfg(unix)]
+    prefetch: Option<RefCell<DormantPrefetchRuntime>>,
     stages: RefCell<Vec<DormantRecallStage>>,
     compact: RefCell<Option<Vec<CompactSlot>>>,
     slot_scratch: Vec<SlotScratch>,
@@ -2230,11 +2270,15 @@ impl StepDormantExecutor {
         let current_top_k = config.top_k;
         let prefix_chain = RollingPrefixChain::new(namespace, config.block_tokens)?;
         let full_cache_rows = capacity;
+        #[cfg(unix)]
+        let prefetch = init_dormant_prefetch(layers, capacity, config.block_tokens)?;
         Ok(Self {
             config,
             sparse,
             bounded,
             cow_backed: false,
+            #[cfg(unix)]
+            prefetch,
             stages: RefCell::new(stages),
             compact: RefCell::new(initial_compact),
             slot_scratch,
@@ -2803,11 +2847,170 @@ impl StepDormantExecutor {
         })
     }
 
+    #[cfg(unix)]
+    fn flush_prefetch_side_effects(&self, rt: &mut DormantPrefetchRuntime) {
+        let stats = rt.backend.take_pending_stats();
+        let failures = rt.backend.take_pending_failures();
+        if stats.is_empty() && failures.is_empty() {
+            return;
+        }
+        let mut stages = self.stages.borrow_mut();
+        for (layer, layer_stats) in stats {
+            if let Some(stage) = stages.get_mut(layer) {
+                stage.commit_cold_wave_stats(&layer_stats);
+            }
+        }
+        for failure in failures {
+            if let Some(stage) = stages.get_mut(failure.target_layer) {
+                stage.purge_failed_nvme_plan(&failure.plan, failure.bad_cids);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn drain_layer_ahead_prefetch(&self) -> Result<(), EngError> {
+        let Some(rt_cell) = &self.prefetch else {
+            return Ok(());
+        };
+        let mut rt = rt_cell.borrow_mut();
+        let res = rt.prefetcher.drain_all(&mut rt.backend);
+        rt.backend.clear_completed();
+        self.flush_prefetch_side_effects(&mut rt);
+        res.map(|_| ())
+    }
+
+    #[cfg(unix)]
+    fn complete_layer_ahead_prefetch(
+        &self,
+        layer: usize,
+        cold_blocks: &[(usize, ChunkId)],
+    ) -> Result<super::dormant_stage::PrefetchedBlocksMap, EngError> {
+        let Some(rt_cell) = &self.prefetch else {
+            return Ok(HashMap::new());
+        };
+        let exact_missing: Vec<(usize, ChunkId)> = {
+            let stages = self.stages.borrow();
+            let stage = &stages[layer];
+            cold_blocks
+                .iter()
+                .copied()
+                .filter(|&(b, cid)| !stage.is_ram_resident(b, cid))
+                .collect()
+        };
+        let mut rt = rt_cell.borrow_mut();
+        let res = rt.prefetcher.complete_and_bind_into(
+            &mut rt.backend,
+            layer,
+            &exact_missing,
+            &mut rt.scratch,
+        );
+        self.flush_prefetch_side_effects(&mut rt);
+        res?;
+        Ok(rt.backend.take_completed_blocks(layer))
+    }
+
+    #[cfg(unix)]
+    fn submit_next_layer_prefetch(
+        &self,
+        current_layer: usize,
+        visible_keys: usize,
+    ) -> Result<(), EngError> {
+        let Some(rt_cell) = &self.prefetch else {
+            return Ok(());
+        };
+        let next_layer = current_layer.saturating_add(1);
+        let num_layers = self.stages.borrow().len();
+        if next_layer >= num_layers {
+            return Ok(());
+        }
+        let bt = self.config.block_tokens;
+        let num_blocks = visible_keys.div_ceil(bt);
+        let picked_blocks: Vec<usize> = {
+            let compact = self.compact.borrow();
+            let Some(slots) = compact.as_ref() else {
+                return Ok(());
+            };
+            let cs = &slots[next_layer];
+            let chain = self.prefix_chain.borrow();
+            let stages = self.stages.borrow();
+            let stage = &stages[next_layer];
+            let Some(spill) = stage.nvme_spill() else {
+                return Ok(());
+            };
+            let tracker = stage.tracker();
+            let mut picks = Vec::new();
+            for b in 0..num_blocks {
+                if cs.phys_of(b).is_some() {
+                    continue;
+                }
+                let Some((cid, _)) = chain.id_and_version(b, next_layer) else {
+                    continue;
+                };
+                if matches!(tracker.residency(b), Some(crate::sched::dormant_recall::BlockResidency::CappedStub { chunk_id }) if chunk_id == cid)
+                    && spill.contains(b, cid)
+                {
+                    picks.push(b);
+                }
+            }
+            picks
+        };
+        if picked_blocks.is_empty() {
+            return Ok(());
+        }
+        let mut rt = rt_cell.borrow_mut();
+        let has_plan = {
+            let stages = self.stages.borrow();
+            let stage = &stages[next_layer];
+            rt.prefetcher.select_ahead_into(
+                current_layer,
+                num_layers,
+                stage.tracker(),
+                &picked_blocks,
+                |b, cid| stage.is_ram_resident(b, cid),
+                &mut rt.scratch,
+            )?
+        };
+        if !has_plan || rt.scratch.plan.nvme_misses.is_empty() {
+            return Ok(());
+        }
+        let (handle, budget, plan) = {
+            let stages = self.stages.borrow();
+            let Some(spill) = stages[next_layer].nvme_spill() else {
+                return Ok(());
+            };
+            let plan = spill.prepare_blocks_batch(&rt.scratch.plan.nvme_misses);
+            if plan.meta_by_req().len() != rt.scratch.plan.nvme_misses.len() {
+                return Ok(());
+            }
+            let handle = match rt.backend.cached_handle(next_layer) {
+                Some(h) => h,
+                None => {
+                    let h = spill.try_clone_read_handle()?;
+                    rt.backend.cache_handle(next_layer, h.clone());
+                    h
+                }
+            };
+            (handle, spill.shared_budget_arc(), plan)
+        };
+        rt.backend
+            .stage_layer_plan(next_layer, handle, budget, plan)?;
+        if let Err(err) = rt
+            .prefetcher
+            .submit_missing_from_scratch(&mut rt.backend, &rt.scratch)
+        {
+            rt.backend.clear_staged_submit();
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub(crate) fn select_session(&self, session_id: u64) -> Result<(), EngError> {
         let prev_sid = self.active_session_id.get();
         if session_id == prev_sid {
             return Ok(());
         }
+        #[cfg(unix)]
+        self.drain_layer_ahead_prefetch()?;
         let next_exec = self
             .exec_sessions
             .borrow_mut()
@@ -2850,6 +3053,8 @@ impl StepDormantExecutor {
     }
 
     pub(crate) fn release_session(&self, session_id: u64) {
+        #[cfg(unix)]
+        let _ = self.drain_layer_ahead_prefetch();
         if session_id == self.active_session_id.get() {
             self.prefix_chain.borrow_mut().reset();
             *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
@@ -2869,6 +3074,8 @@ impl StepDormantExecutor {
         if self.prefix_chain.borrow().namespace() == ns {
             return Ok(());
         }
+        #[cfg(unix)]
+        self.drain_layer_ahead_prefetch()?;
         self.prefix_chain.borrow_mut().set_namespace(ns);
         for sess in self.exec_sessions.borrow_mut().values_mut() {
             sess.prefix_chain.set_namespace(ns);
@@ -5356,6 +5563,10 @@ impl StepDormantExecutor {
             .map(|chunk| chunk.to_vec())
             .collect();
 
+        #[cfg(unix)]
+        let mut prefetched_hits =
+            self.complete_layer_ahead_prefetch(cache.slot, &gpu_cold_blocks)?;
+
         let num_hot_ranges = hot_ranges.len();
         let num_cold_waves = cold_waves.len();
         if num_hot_ranges + num_cold_waves + host_slots == 0
@@ -5405,6 +5616,9 @@ impl StepDormantExecutor {
         if planned_hot_active + reserved_cold_slots > PAGED_SPLITS {
             return Ok(false);
         }
+
+        #[cfg(unix)]
+        self.submit_next_layer_prefetch(cache.slot, visible_keys)?;
 
         let q_row_bytes = hq * hd * 4;
         let proj_gate_bytes = hq * hd * 2 * 4;
@@ -5525,6 +5739,16 @@ impl StepDormantExecutor {
                 // enqueue its H2D immediately before hot-pool attention.
                 if !cold_waves.is_empty() {
                     let t0 = Instant::now();
+                    #[cfg(unix)]
+                    let plan0 = if prefetched_hits.is_empty() {
+                        stage.prepare_cold_wave_read(&cold_waves[0])?
+                    } else {
+                        stage.prepare_cold_wave_read_with_prefetched(
+                            &cold_waves[0],
+                            &mut prefetched_hits,
+                        )?
+                    };
+                    #[cfg(not(unix))]
                     let plan0 = stage.prepare_cold_wave_read(&cold_waves[0])?;
                     #[cfg(unix)]
                     let nvme_spill = stage.nvme_spill().filter(|_| plan0.nvme_plan().is_some());
@@ -5666,6 +5890,16 @@ impl StepDormantExecutor {
                     if w + 1 < num_cold_waves {
                         let nxt = (w + 1) & 1;
                         let t_nxt = Instant::now();
+                        #[cfg(unix)]
+                        let plan_nxt = if prefetched_hits.is_empty() {
+                            stage.prepare_cold_wave_read(&cold_waves[w + 1])?
+                        } else {
+                            stage.prepare_cold_wave_read_with_prefetched(
+                                &cold_waves[w + 1],
+                                &mut prefetched_hits,
+                            )?
+                        };
+                        #[cfg(not(unix))]
                         let plan_nxt = stage.prepare_cold_wave_read(&cold_waves[w + 1])?;
                         #[cfg(unix)]
                         let nvme_spill = stage
@@ -7660,6 +7894,8 @@ impl StepDormantExecutor {
         stream: &DeviceStream,
         state: &mut State,
     ) -> Result<(), EngError> {
+        #[cfg(unix)]
+        self.drain_layer_ahead_prefetch()?;
         if !self.cow_backed
             && let Some(bounded) = &self.bounded
         {
@@ -7828,6 +8064,8 @@ impl StepDormantExecutor {
     }
 
     pub(crate) fn reset_running(&self) -> Result<(), EngError> {
+        #[cfg(unix)]
+        self.drain_layer_ahead_prefetch()?;
         // Preserve KV planes, cold tiers, `prefix_chain`, and `sketch_prefix` until the caller
         // either calls `put_back(&kept)` or starts a fresh sequence at position 0.
         self.explicit_token_range.set((0, 0));
@@ -7956,6 +8194,8 @@ impl StepDormantExecutor {
         state: &mut State,
         kept_rows: usize,
     ) -> Result<(), EngError> {
+        #[cfg(unix)]
+        self.drain_layer_ahead_prefetch()?;
         self.explicit_token_range.set((0, 0));
         self.pending_running_reset.set(false);
         self.force_adaptive_next.set(true);
