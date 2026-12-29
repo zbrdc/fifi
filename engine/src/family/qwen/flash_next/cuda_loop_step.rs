@@ -328,7 +328,7 @@ mod launch {
         }
         let (loader_names, deduped_overrides) =
             partition_raw_overrides(&all_names, &raw_plan.raw_entries)?;
-        let ngram_spec = match (plan.input_rows, raw_plan.ple_dtypes) {
+        let ngram_meta = match (plan.input_rows, raw_plan.ple_dtypes) {
             (Some(ir), Some((key_ty, value_ty))) => {
                 let table = model.weights.header().tensor(&ir.table).ok_or_else(|| {
                     EngError::Checkpoint(format!("{FAMILY_LABEL}: missing {}", ir.table))
@@ -343,22 +343,14 @@ mod launch {
                     eos: d.eos,
                     eps: d.eps,
                 };
-                let rows = model.ngram()?;
-                let row_bytes = rows.row_bytes();
-                Some(LoopStepNgramSpec {
-                    layer: ir.layer as usize,
-                    branches: d.branches as usize,
-                    hidden: d.hidden as usize,
-                    embed: d.ple_embed as usize,
-                    rows_per_token: d.ple_heads as usize,
-                    row_dim: table.dims()[0] as usize,
-                    row_bytes,
-                    conv_kernel: d.ple_conv as usize,
-                    ngram: d.ngram as usize,
-                    scale: 1.0,
-                    key_dtype: ple_dense_dtype(&ir.key, key_ty)?,
-                    value_dtype: ple_dense_dtype(&ir.value, value_ty)?,
-                    names: [
+                let key_dtype = ple_dense_dtype(&ir.key, key_ty)?;
+                let value_dtype = ple_dense_dtype(&ir.value, value_ty)?;
+                Some((
+                    ir.layer as usize,
+                    table.dims()[0] as usize,
+                    key_dtype,
+                    value_dtype,
+                    [
                         ir.key,
                         ir.value,
                         ir.norm_key,
@@ -366,12 +358,12 @@ mod launch {
                         ir.norm_conv,
                         ir.conv,
                     ],
-                    source: Arc::new(rows.source(ple_dims)),
-                })
+                    ple_dims,
+                ))
             }
             _ => None,
         };
-        let has_ngram = ngram_spec.is_some();
+        let has_ngram = ngram_meta.is_some();
         if prefix_reuse && has_ngram {
             eprintln!(
                 "qwen4 loop_step: prefix reuse disabled for n-gram PLE checkpoint (keep/put_back unsupported)"
@@ -411,14 +403,43 @@ mod launch {
             ],
             None,
         );
+        let head_dim = d.head_dim as usize;
+        let moe_inter = d.moe_inter as usize;
+        let experts = d.experts as usize;
+        let used = d.top_k as usize;
+        let ple_embed = d.ple_embed as usize;
+        let ple_heads = d.ple_heads as usize;
         let mut guard = acquire_card_guard()?;
         let (engine, context_limit) =
             spawn_planned_engine(piece_rows, ready_note, "the card", move |_, announce| {
                 let began = Instant::now();
                 let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
                 let gguf = Arc::clone(&model.weights);
+                let ngram_spec = match ngram_meta {
+                    Some((layer, row_dim, key_dtype, value_dtype, names, ple_dims)) => {
+                        let rows = model.ngram()?;
+                        let row_bytes = rows.row_bytes();
+                        Some(LoopStepNgramSpec {
+                            layer,
+                            branches: ple_dims.branches as usize,
+                            hidden: ple_dims.hidden as usize,
+                            embed: ple_embed,
+                            rows_per_token: ple_heads,
+                            row_dim,
+                            row_bytes,
+                            conv_kernel: ple_dims.conv_kernel as usize,
+                            ngram: ple_dims.ngram as usize,
+                            scale: 1.0,
+                            key_dtype,
+                            value_dtype,
+                            names,
+                            source: Arc::new(rows.source(ple_dims)),
+                        })
+                    }
+                    None => None,
+                };
                 let (keep_free, _) = embed_table_keep_free(&gguf, true);
-                let fuses = gate_fuses(&plan.layers, d.head_dim as usize);
+                let fuses = gate_fuses(&plan.layers, head_dim);
                 let init_spec = build_step_spec(
                     &model,
                     rewrite_planned_layers(&model, &head_names)?,
@@ -453,9 +474,9 @@ mod launch {
                     fuses: &fuses,
                     dims: moe::Dims {
                         hidden,
-                        inner: d.moe_inter as usize,
-                        experts: d.experts as usize,
-                        used: d.top_k as usize,
+                        inner: moe_inter,
+                        experts,
+                        used,
                         gated_shared: true,
                     },
                     join: ffn::Join::Swiglu,

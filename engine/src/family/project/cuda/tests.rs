@@ -5222,8 +5222,8 @@ fn raw_bf16_opt_in_plans_and_uploads_while_unmarked_bf16_matrix_stays_rejected()
 
 #[test]
 fn merge_raw_funded_commits_and_releases_ledger_on_drop() {
-    if !crate::kernels::cuda::device_present() {
-        eprintln!("SKIPPED: merge_raw_funded_commits_and_releases_ledger_on_drop (no CUDA device)");
+    if !crate::kernels::cuda::device_present("merge_raw_funded_commits_and_releases_ledger_on_drop")
+    {
         return;
     }
     use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
