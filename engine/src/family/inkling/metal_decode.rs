@@ -83,9 +83,9 @@ pub(super) struct VisitConvBufs {
 
 /// Persistent GPU scratch, cached 1D weights, and per-visit conv histories for single-frame decode.
 pub(super) struct InklingResidentDecode {
-    n_visits: usize,
-    hidden: usize,
-    kv_ch: usize,
+    pub(super) n_visits: usize,
+    pub(super) hidden: usize,
+    pub(super) kv_ch: usize,
     pub(super) n_pairs: usize,
     pub(super) weights_cached: bool,
     pub(super) conv_synced: bool,
@@ -154,8 +154,37 @@ fn pack_conv_history(rows: &[Vec<f32>], width: usize) -> Vec<u8> {
     bytes
 }
 
+/// Allocates zeroed per-visit convolution history buffers for `n_visits` visit slots.
+pub(super) fn allocate_visit_convs(
+    ctx: &MetalContext,
+    n_visits: usize,
+    hidden: usize,
+    kv_ch: usize,
+) -> Result<Vec<VisitConvBufs>, EngError> {
+    let kv_bytes = SCONV_PAST
+        .checked_mul(kv_ch)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| EngError::BadRequest("visit conv KV byte size overflow".to_owned()))?;
+    let h_bytes = SCONV_PAST
+        .checked_mul(hidden)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| EngError::BadRequest("visit conv hidden byte size overflow".to_owned()))?;
+    let alloc_zero =
+        |bytes: usize| -> Result<DeviceBuffer, EngError> { ctx.upload(&vec![0u8; bytes]) };
+    let mut visit_convs = Vec::with_capacity(n_visits);
+    for _ in 0..n_visits {
+        visit_convs.push(VisitConvBufs {
+            k_hist: alloc_zero(kv_bytes)?,
+            v_hist: alloc_zero(kv_bytes)?,
+            attn_hist: alloc_zero(h_bytes)?,
+            mlp_hist: alloc_zero(h_bytes)?,
+        });
+    }
+    Ok(visit_convs)
+}
+
 impl InklingResidentDecode {
-    fn new(
+    pub(super) fn new(
         ctx: &MetalContext,
         cfg: &InklingDecodeConfig<'_>,
         n_pairs: usize,
@@ -169,15 +198,7 @@ impl InklingResidentDecode {
             let zeros = vec![0u8; bytes];
             ctx.upload(&zeros)
         };
-        let mut visit_convs = Vec::with_capacity(cfg.visits.len());
-        for _ in 0..cfg.visits.len() {
-            visit_convs.push(VisitConvBufs {
-                k_hist: alloc_zero(SCONV_PAST * kv_ch * 4)?,
-                v_hist: alloc_zero(SCONV_PAST * kv_ch * 4)?,
-                attn_hist: alloc_zero(SCONV_PAST * h * 4)?,
-                mlp_hist: alloc_zero(SCONV_PAST * h * 4)?,
-            });
-        }
+        let visit_convs = allocate_visit_convs(ctx, cfg.visits.len(), h, kv_ch)?;
         let prep_status_words = 1 + 2 * (cfg.q_heads + cfg.kv_heads);
         Ok(Self {
             n_visits: cfg.visits.len(),

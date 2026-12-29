@@ -1334,28 +1334,160 @@ impl MetalSafetensorsProjection {
         self.project_moe_experts(file_bytes, input, hidden, caps, &items)
             .map(Some)
     }
+}
 
-    /// Allocates persistent Metal F16 KV rings for every Inkling visit slot.
+/// Owned per-session Metal KV rings and short-conv histories for Inkling 2 Mini.
+pub(crate) struct MetalRelativePart {
+    pub(super) rings: Vec<RelativeRing>,
+    pub(super) convs: Vec<super::metal_decode::VisitConvBufs>,
+    pub(super) conv_synced: bool,
+}
+
+fn allocate_relative_rings(
+    ctx: &MetalContext,
+    shapes: &[RelativeAttentionShape],
+) -> Result<Vec<RelativeRing>, EngError> {
+    let mut rings = Vec::with_capacity(shapes.len());
+    for &shape in shapes {
+        let Some(bytes) = shape.region_bytes() else {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal relative attention shape: {shape:?}"
+            )));
+        };
+        let k_cache = ctx.allocate(bytes[1])?;
+        let v_cache = ctx.allocate(bytes[2])?;
+        rings.push(RelativeRing {
+            shape,
+            k_cache,
+            v_cache,
+        });
+    }
+    Ok(rings)
+}
+
+impl MetalSafetensorsProjection {
+    /// Allocates persistent Metal KV rings for every Inkling visit slot.
     pub(crate) fn init_relative_rings(
         &self,
         shapes: &[RelativeAttentionShape],
     ) -> Result<(), EngError> {
-        let mut rings = Vec::with_capacity(shapes.len());
-        for &shape in shapes {
-            let Some(bytes) = shape.region_bytes() else {
-                return Err(EngError::BadRequest(format!(
-                    "invalid Metal relative attention shape: {shape:?}"
-                )));
-            };
-            let k_cache = self.ctx.allocate(bytes[1])?;
-            let v_cache = self.ctx.allocate(bytes[2])?;
-            rings.push(RelativeRing {
-                shape,
-                k_cache,
-                v_cache,
-            });
-        }
+        let rings = allocate_relative_rings(&self.ctx, shapes)?;
         *self.rel_rings.borrow_mut() = rings;
+        Ok(())
+    }
+
+    /// Allocates an isolated per-session KV-ring and conv-history set for Inkling Metal serving.
+    pub(crate) fn allocate_relative_part(
+        &self,
+        shapes: &[RelativeAttentionShape],
+        hidden: usize,
+        kv_ch: usize,
+    ) -> Result<MetalRelativePart, EngError> {
+        if shapes.is_empty() || hidden == 0 || kv_ch == 0 {
+            return Err(EngError::BadRequest(
+                "Inkling Metal part requires non-empty shapes and positive dims".to_owned(),
+            ));
+        }
+        let head_dim = crate::kernels::metal::RELATIVE_HEAD_DIM;
+        for (i, shape) in shapes.iter().enumerate() {
+            let expected = shape.kv_heads.checked_mul(head_dim);
+            if expected != Some(kv_ch) {
+                return Err(EngError::BadRequest(format!(
+                    "Inkling Metal part visit {i} kv_ch mismatch: got {kv_ch}, expected {expected:?}"
+                )));
+            }
+        }
+        let rings = allocate_relative_rings(&self.ctx, shapes)?;
+        let convs =
+            super::metal_decode::allocate_visit_convs(&self.ctx, shapes.len(), hidden, kv_ch)?;
+        Ok(MetalRelativePart {
+            rings,
+            convs,
+            conv_synced: false,
+        })
+    }
+
+    /// Atomically swaps `part` with the active session KV rings and conv histories.
+    ///
+    /// Rejects shape, count, or byte-size mismatches before modifying active state. Keep
+    /// `part.conv_synced` false before resident decode initializes so no synced state is lost.
+    pub(crate) fn swap_relative_part(&self, part: &mut MetalRelativePart) -> Result<(), EngError> {
+        let mut active_rings = self
+            .rel_rings
+            .try_borrow_mut()
+            .map_err(|_| EngError::BadRequest("Inkling Metal rings already borrowed".to_owned()))?;
+        let mut rd_opt = self.resident_decode.try_borrow_mut().map_err(|_| {
+            EngError::BadRequest("Inkling resident decode already borrowed".to_owned())
+        })?;
+        let n = active_rings.len();
+        if n == 0 || n != part.rings.len() || part.convs.len() != n {
+            return Err(EngError::BadRequest(format!(
+                "Inkling Metal part count mismatch: active {n}, rings {}, convs {}",
+                part.rings.len(),
+                part.convs.len()
+            )));
+        }
+        let head_bytes = super::metal_decode::SCONV_PAST
+            .checked_mul(4)
+            .ok_or_else(|| EngError::BadRequest("conv header byte overflow".to_owned()))?;
+        let head_dim = crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let rd_dims = match rd_opt.as_ref() {
+            Some(rd) if rd.n_visits == n && rd.visit_convs.len() == n => Some((
+                rd.kv_ch.checked_mul(head_bytes),
+                rd.hidden.checked_mul(head_bytes),
+            )),
+            Some(_) => {
+                return Err(EngError::BadRequest(
+                    "Inkling Metal part visit count mismatches resident decode".to_owned(),
+                ));
+            }
+            None if part.conv_synced => {
+                return Err(EngError::BadRequest(
+                    "Inkling Metal part holds synced convs without active resident decode"
+                        .to_owned(),
+                ));
+            }
+            None => None,
+        };
+        for ((active, cand), conv) in active_rings
+            .iter()
+            .zip(part.rings.iter())
+            .zip(part.convs.iter())
+        {
+            if active.shape != cand.shape {
+                return Err(EngError::BadRequest(
+                    "Inkling Metal part visit shape mismatch".to_owned(),
+                ));
+            }
+            let shape_kv = cand
+                .shape
+                .kv_heads
+                .checked_mul(head_dim)
+                .and_then(|w| w.checked_mul(head_bytes));
+            let kv_ok = shape_kv == Some(conv.k_hist.bytes())
+                && shape_kv == Some(conv.v_hist.bytes())
+                && rd_dims.is_none_or(|(rd_kv, _)| rd_kv == shape_kv);
+            let h_ok = match rd_dims {
+                Some((_, rd_h)) => {
+                    rd_h == Some(conv.attn_hist.bytes()) && rd_h == Some(conv.mlp_hist.bytes())
+                }
+                None => {
+                    conv.attn_hist.bytes() > 0
+                        && conv.attn_hist.bytes() == conv.mlp_hist.bytes()
+                        && conv.attn_hist.bytes().is_multiple_of(head_bytes)
+                }
+            };
+            if !kv_ok || !h_ok {
+                return Err(EngError::BadRequest(
+                    "Inkling Metal part conv buffer size mismatch".to_owned(),
+                ));
+            }
+        }
+        std::mem::swap(&mut *active_rings, &mut part.rings);
+        if let Some(rd) = rd_opt.as_mut() {
+            std::mem::swap(&mut rd.visit_convs, &mut part.convs);
+            std::mem::swap(&mut rd.conv_synced, &mut part.conv_synced);
+        }
         Ok(())
     }
 
@@ -3605,5 +3737,239 @@ mod tests {
             got.extend_from_slice(&buf.read(0, rem_rows * span.row_bytes).expect("read wrap"));
             assert_eq!(got.as_slice(), &slab[span.slab_start..span.slab_end]);
         }
+    }
+
+    #[repr(C, align(16384))]
+    struct AlignedPage([u8; 16384]);
+
+    #[test]
+    fn metal_relative_part_swap_isolates_kv_rings_and_refuses_mismatch() {
+        use crate::kernels::metal::RelativeKvFormat;
+
+        let backing = Box::new(AlignedPage([0u8; 16384]));
+        let proj = MetalSafetensorsProjection::open(&backing.0).expect("open proj");
+        let head_dim = crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let shape_f16 = RelativeAttentionShape {
+            query_heads: 2,
+            kv_heads: 1,
+            relative_dims: 4,
+            relative_extent: 8,
+            capacity: 4,
+            format: RelativeKvFormat::F16,
+        };
+        let shape_i8 = RelativeAttentionShape {
+            format: RelativeKvFormat::Int8,
+            ..shape_f16
+        };
+        let shapes = [shape_f16, shape_i8];
+        let kv_ch = shape_f16.kv_heads * head_dim;
+        let hidden = 16usize;
+
+        let mut before_init = proj
+            .allocate_relative_part(&shapes, hidden, kv_ch)
+            .expect("alloc before init");
+        assert!(proj.swap_relative_part(&mut before_init).is_err());
+
+        proj.init_relative_rings(&shapes).expect("init rings");
+        let a_k0 = vec![0x11u8; proj.rel_rings.borrow()[0].k_cache.bytes()];
+        let a_v1 = vec![0x22u8; proj.rel_rings.borrow()[1].v_cache.bytes()];
+        proj.rel_rings.borrow()[0]
+            .k_cache
+            .write(0, &a_k0)
+            .expect("write A k0");
+        proj.rel_rings.borrow()[1]
+            .v_cache
+            .write(0, &a_v1)
+            .expect("write A v1");
+
+        assert!(proj.allocate_relative_part(&[], hidden, kv_ch).is_err());
+        assert!(
+            proj.allocate_relative_part(&shapes, hidden, kv_ch + 1)
+                .is_err()
+        );
+        let mut part_b = proj
+            .allocate_relative_part(&shapes, hidden, kv_ch)
+            .expect("alloc part B");
+
+        let mut wrong_count = proj
+            .allocate_relative_part(&[shape_f16], hidden, kv_ch)
+            .expect("alloc 1-visit");
+        assert!(proj.swap_relative_part(&mut wrong_count).is_err());
+
+        let mut wrong_shape = proj
+            .allocate_relative_part(&[shape_f16, shape_f16], hidden, kv_ch)
+            .expect("alloc wrong fmt");
+        assert!(proj.swap_relative_part(&mut wrong_shape).is_err());
+
+        let mut synced_without_rd = proj
+            .allocate_relative_part(&shapes, hidden, kv_ch)
+            .expect("alloc synced");
+        synced_without_rd.conv_synced = true;
+        assert!(proj.swap_relative_part(&mut synced_without_rd).is_err());
+
+        assert_eq!(
+            proj.rel_rings.borrow()[0]
+                .k_cache
+                .read(0, a_k0.len())
+                .expect("read A k0 intact"),
+            a_k0
+        );
+
+        proj.swap_relative_part(&mut part_b).expect("swap in B");
+        let b_k0 = vec![0xAAu8; proj.rel_rings.borrow()[0].k_cache.bytes()];
+        let b_v1 = vec![0xBBu8; proj.rel_rings.borrow()[1].v_cache.bytes()];
+        proj.rel_rings.borrow()[0]
+            .k_cache
+            .write(0, &b_k0)
+            .expect("write B k0");
+        proj.rel_rings.borrow()[1]
+            .v_cache
+            .write(0, &b_v1)
+            .expect("write B v1");
+
+        proj.swap_relative_part(&mut part_b).expect("swap back A");
+        assert_eq!(
+            proj.rel_rings.borrow()[0]
+                .k_cache
+                .read(0, a_k0.len())
+                .expect("read A k0"),
+            a_k0
+        );
+        assert_eq!(
+            proj.rel_rings.borrow()[1]
+                .v_cache
+                .read(0, a_v1.len())
+                .expect("read A v1"),
+            a_v1
+        );
+        assert_eq!(
+            part_b.rings[0]
+                .k_cache
+                .read(0, b_k0.len())
+                .expect("read B k0"),
+            b_k0
+        );
+        assert_eq!(
+            part_b.rings[1]
+                .v_cache
+                .read(0, b_v1.len())
+                .expect("read B v1"),
+            b_v1
+        );
+    }
+
+    #[test]
+    fn metal_relative_part_swap_isolates_visit_convs_and_synced_flag() {
+        use crate::family::inkling::inkling2::{Attention, LayerVisit};
+        use crate::kernels::metal::RelativeKvFormat;
+
+        let backing = Box::new(AlignedPage([0u8; 16384]));
+        let proj = MetalSafetensorsProjection::open(&backing.0).expect("open proj");
+        let head_dim = crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let shape = RelativeAttentionShape {
+            query_heads: 2,
+            kv_heads: 1,
+            relative_dims: 4,
+            relative_extent: 8,
+            capacity: 4,
+            format: RelativeKvFormat::F16,
+        };
+        let kv_ch = shape.kv_heads * head_dim;
+        let hidden = 16usize;
+        let visits = [LayerVisit {
+            weight_layer: 0,
+            state_slot: 0,
+            attention: Attention::Local,
+        }];
+        let cfg = super::super::metal_decode::InklingDecodeConfig {
+            visits: &visits,
+            core_start: 0,
+            core_end: 0,
+            num_passes: 1,
+            n_layers_per_attn_res_block: 1,
+            hidden,
+            gate_rank: 4,
+            q_heads: shape.query_heads,
+            kv_heads: shape.kv_heads,
+            d_rel: shape.relative_dims,
+            rel_extent: shape.relative_extent,
+            n_routed_experts: 2,
+            top_k: 1,
+            vocab: 8,
+            rms_norm_eps: 1e-6,
+            qk_l2_clip: 0.0,
+            rel_l2_clip: 0.0,
+            log_floor: 0,
+            log_alpha: 0.0,
+            mlp_caps: [0.0, 0.0],
+            route_scale: 1.0,
+            final_logit_softcap: 0.0,
+        };
+        proj.init_relative_rings(&[shape]).expect("init ring");
+        let mut rd = super::super::metal_decode::InklingResidentDecode::new(&proj.ctx, &cfg, 4)
+            .expect("init resident decode");
+        let kv_bytes = rd.visit_convs[0].k_hist.bytes();
+        let h_bytes = rd.visit_convs[0].attn_hist.bytes();
+        let a_kv = vec![0x33u8; kv_bytes];
+        let a_h = vec![0x44u8; h_bytes];
+        rd.visit_convs[0].k_hist.write(0, &a_kv).expect("A k_hist");
+        rd.visit_convs[0].v_hist.write(0, &a_kv).expect("A v_hist");
+        rd.visit_convs[0].attn_hist.write(0, &a_h).expect("A attn");
+        rd.visit_convs[0].mlp_hist.write(0, &a_h).expect("A mlp");
+        rd.conv_synced = true;
+        *proj.resident_decode.borrow_mut() = Some(rd);
+
+        let mut bad_conv = proj
+            .allocate_relative_part(&[shape], hidden + 4, kv_ch)
+            .expect("alloc wrong hidden");
+        assert!(proj.swap_relative_part(&mut bad_conv).is_err());
+        assert!(proj.resident_decode_convs_active());
+
+        let mut part_b = proj
+            .allocate_relative_part(&[shape], hidden, kv_ch)
+            .expect("alloc part B");
+        proj.swap_relative_part(&mut part_b).expect("swap in B");
+        assert!(!proj.resident_decode_convs_active());
+        assert!(part_b.conv_synced);
+        let b_kv = vec![0xCCu8; kv_bytes];
+        let b_h = vec![0xDDu8; h_bytes];
+        {
+            let mut rd_opt = proj.resident_decode.borrow_mut();
+            let rd = rd_opt.as_mut().expect("active rd");
+            assert_eq!(
+                rd.visit_convs[0].k_hist.read(0, kv_bytes).expect("zero B"),
+                vec![0u8; kv_bytes]
+            );
+            rd.visit_convs[0].k_hist.write(0, &b_kv).expect("B k_hist");
+            rd.visit_convs[0].attn_hist.write(0, &b_h).expect("B attn");
+            rd.conv_synced = true;
+        }
+
+        proj.swap_relative_part(&mut part_b).expect("swap back A");
+        assert!(proj.resident_decode_convs_active());
+        assert!(part_b.conv_synced);
+        let rd_opt = proj.resident_decode.borrow();
+        let rd = rd_opt.as_ref().expect("active rd");
+        assert_eq!(
+            rd.visit_convs[0].k_hist.read(0, kv_bytes).expect("A k"),
+            a_kv
+        );
+        assert_eq!(
+            rd.visit_convs[0].v_hist.read(0, kv_bytes).expect("A v"),
+            a_kv
+        );
+        assert_eq!(
+            rd.visit_convs[0].attn_hist.read(0, h_bytes).expect("A a"),
+            a_h
+        );
+        assert_eq!(
+            rd.visit_convs[0].mlp_hist.read(0, h_bytes).expect("A m"),
+            a_h
+        );
+        assert_eq!(part_b.convs[0].k_hist.read(0, kv_bytes).expect("B k"), b_kv);
+        assert_eq!(
+            part_b.convs[0].attn_hist.read(0, h_bytes).expect("B a"),
+            b_h
+        );
     }
 }
