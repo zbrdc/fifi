@@ -127,6 +127,25 @@ __device__ __forceinline__ uint16_t ld_u16_ldg_opt(const uint16_t *p, bool evict
     return evict_first ? ld_u16_nc_l2ef(p) : __ldg(p);
 }
 
+__device__ __forceinline__ uint32_t ld_u32_ldg_opt(const uint32_t *p, bool evict_first) {
+    return evict_first ? fifi_l2::ld_u32_nc_evict_first(p) : __ldg(p);
+}
+
+/* Branchless 8-byte load from a 2-byte-aligned address strictly within [p, p + 8):
+ * emits one aligned u32 load plus two u16 loads instead of four u16 loads. */
+__device__ __forceinline__ void load_u32x2_align2_ldg_opt(const unsigned char *p, uint32_t &q0,
+                                                          uint32_t &q1, bool evict_first) {
+    const uintptr_t off2 = reinterpret_cast<uintptr_t>(p) & 2u;
+    const uint32_t mid =
+        ld_u32_ldg_opt(reinterpret_cast<const uint32_t *>(p + off2), evict_first);
+    const uint32_t lo = static_cast<uint32_t>(
+        ld_u16_ldg_opt(reinterpret_cast<const uint16_t *>(off2 ? p : (p + 4)), evict_first));
+    const uint32_t hi = static_cast<uint32_t>(
+        ld_u16_ldg_opt(reinterpret_cast<const uint16_t *>(p + 6), evict_first));
+    q0 = off2 ? (lo | (mid << 16)) : mid;
+    q1 = (off2 ? (mid >> 16) : lo) | (hi << 16);
+}
+
 /* Opt-in switch for L2 evict-first (__ldcs) on unshared resident matvec weight payloads.
  * Default off during qualification; reuses fifi_cuda_env::parse_default_off_named
  * (1/true/on enables, 0/false/off or unset disables, malformed warns and fails closed).

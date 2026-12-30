@@ -1,7 +1,8 @@
 /*
  * In-house routed-expert q8_1 matvec for thirteen native GGUF formats (Q4_K, Q5_0, Q6_K, Q8_0,
- * IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS). No vendored headers, no
- * shared memory, no block-level barriers, and no constant-bank or static device lookup tables.
+ * IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS). No vendored headers and no
+ * constant-bank or static device lookup tables. No shared memory or block-level barriers except the
+ * 2 KiB IQ3_S grid table staged in expert_iq3s_plain and expert_iq3s_glu.
  *
  * Geometry:
  * - Standard quantized formats (Q4_K, Q5_0, Q6_K, Q8_0) run 4 warps per CTA (128 threads) with
@@ -953,6 +954,14 @@ __device__ __forceinline__ uint32_t unpack_ksigns7(uint32_t v7) {
     return s * 0x01010101u;
 }
 
+/* Negates each packed byte of g where the matching low-nibble bit of nib is set.
+ * Callers require every byte of g in [1, 255] so (~byte) + 1 cannot carry across bytes. */
+__device__ __forceinline__ int apply_signs4(uint32_t g, uint32_t nib) {
+    const uint32_t b = ((nib & 0x0Fu) * 0x00204081u) & 0x01010101u;
+    const uint32_t m = b * 0xFFu;
+    return static_cast<int>((g ^ m) + b);
+}
+
 template <bool EvictFirst>
 __device__ __forceinline__ float iq2xxs_win_dot(const unsigned char *blk, int sub8,
                                                 const uint2 *__restrict__ grid_ptr,
@@ -1384,8 +1393,8 @@ __device__ __forceinline__ float iq4xs_win_dot(const unsigned char *blk, int sub
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int2 v = iq4nl_lookup8(
-            fifi_matvec::u32_align2_ldg_opt(blk + 8 + 16 * sub8 + 4 * i, EvictFirst));
+        const int2 v = iq4nl_lookup8(fifi_matvec::ld_u32_ldg_opt(
+            reinterpret_cast<const uint32_t *>(blk + 8 + 16 * sub8 + 4 * i), EvictFirst));
         sumi = __dp4a(v.x, a[i], sumi);
         sumi = __dp4a(v.y, a[4 + i], sumi);
     }
@@ -1460,8 +1469,8 @@ __device__ __forceinline__ float iq3xxs_win_dot(const unsigned char *blk, int su
                                                 const uint32_t *__restrict__ grid_ptr,
                                                 const int (&a)[8], float dx) {
     const float d = half_at(blk);
-    const uint32_t q0 = fifi_matvec::u32_align2_ldg_opt(blk + 2 + 8 * sub8, EvictFirst);
-    const uint32_t q1 = fifi_matvec::u32_align2_ldg_opt(blk + 6 + 8 * sub8, EvictFirst);
+    uint32_t q0, q1;
+    fifi_matvec::load_u32x2_align2_ldg_opt(blk + 2 + 8 * sub8, q0, q1, EvictFirst);
     const uint32_t aux32 = fifi_matvec::u32_align2_ldg_opt(blk + 66 + 4 * sub8, EvictFirst);
     uint2 gp[4];
 #pragma unroll
@@ -1473,11 +1482,10 @@ __device__ __forceinline__ float iq3xxs_win_dot(const unsigned char *blk, int su
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint32_t signs = unpack_ksigns7(aux32 >> (7 * l));
-        const uint32_t s0 = __vcmpne4(signs & 0x08040201u, 0u);
-        const uint32_t s1 = __vcmpne4(signs & 0x80402010u, 0u);
-        const int g0 = static_cast<int>(__vsub4(gp[l].x ^ s0, s0));
-        const int g1 = static_cast<int>(__vsub4(gp[l].y ^ s1, s1));
+        const uint32_t v = (aux32 >> (7 * l)) & 0x7Fu;
+        const uint32_t sg = v | ((static_cast<uint32_t>(__popc(static_cast<int>(v))) & 1u) << 7);
+        const int g0 = apply_signs4(gp[l].x, sg);
+        const int g1 = apply_signs4(gp[l].y, sg >> 4);
         sumi = __dp4a(g0, a[2 * l], sumi);
         sumi = __dp4a(g1, a[2 * l + 1], sumi);
     }
@@ -1551,11 +1559,11 @@ expert_iq3xxs(const unsigned char *__restrict__ w_stack,
 
 template <bool EvictFirst>
 __device__ __forceinline__ float iq3s_win_dot(const unsigned char *blk, int sub8,
-                                              const uint32_t *__restrict__ grid_ptr,
+                                              const uint32_t *__restrict__ s_grid,
                                               const int (&a)[8], float dx) {
     const float d = half_at(blk);
-    const uint32_t q0 = fifi_matvec::u32_align2_ldg_opt(blk + 2 + 8 * sub8, EvictFirst);
-    const uint32_t q1 = fifi_matvec::u32_align2_ldg_opt(blk + 6 + 8 * sub8, EvictFirst);
+    uint32_t q0, q1;
+    fifi_matvec::load_u32x2_align2_ldg_opt(blk + 2 + 8 * sub8, q0, q1, EvictFirst);
     const uint32_t qh = static_cast<uint32_t>(__ldg(&blk[66 + sub8]));
     const uint32_t signs_w = fifi_matvec::u32_align2_ldg_opt(blk + 74 + 4 * sub8, EvictFirst);
     const uint32_t sc_byte = static_cast<uint32_t>(__ldg(&blk[106 + (sub8 >> 1)]));
@@ -1566,17 +1574,14 @@ __device__ __forceinline__ float iq3s_win_dot(const unsigned char *blk, int sub8
         const uint32_t idx_pair = (l < 2 ? q0 : q1) >> (16 * (l & 1));
         const uint32_t i1 = (idx_pair & 0xFFu) | ((qh << (8 - 2 * l)) & 256u);
         const uint32_t i2 = ((idx_pair >> 8) & 0xFFu) | ((qh << (7 - 2 * l)) & 256u);
-        gp[l].x = __ldg(&grid_ptr[i1]);
-        gp[l].y = __ldg(&grid_ptr[i2]);
+        gp[l].x = s_grid[i1];
+        gp[l].y = s_grid[i2];
     }
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint32_t sb_byte = (signs_w >> (8 * l)) & 0xFFu;
-        const uint32_t s0 = __vcmpne4(((sb_byte & 0x03u) << 7) | ((sb_byte & 0x0Cu) << 21), 0u);
-        const uint32_t s1 = __vcmpne4(((sb_byte & 0x30u) << 3) | ((sb_byte & 0xC0u) << 17), 0u);
-        const int g0 = static_cast<int>(__vsub4(gp[l].x ^ s0, s0));
-        const int g1 = static_cast<int>(__vsub4(gp[l].y ^ s1, s1));
+        const int g0 = apply_signs4(gp[l].x, signs_w >> (8 * l));
+        const int g1 = apply_signs4(gp[l].y, signs_w >> (8 * l + 4));
         sumi = __dp4a(g0, a[2 * l], sumi);
         sumi = __dp4a(g1, a[2 * l + 1], sumi);
     }
@@ -1618,6 +1623,13 @@ expert_iq3s_plain(const unsigned char *__restrict__ w_stack,
         }
         return;
     }
+    __shared__ uint32_t s_grid[512];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int idx = static_cast<int>(threadIdx.x) + i * 64;
+        s_grid[idx] = __ldg(&grid_ptr[idx]);
+    }
+    __syncthreads();
     if (row0 >= rows) {
         return;
     }
@@ -1643,8 +1655,8 @@ expert_iq3s_plain(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(sb) * 110u;
-        acc0 += iq3s_win_dot<EvictFirst>(w0 + off, sub, grid_ptr, a, dx);
-        acc1 += iq3s_win_dot<EvictFirst>(w1 + off, sub, grid_ptr, a, dx);
+        acc0 += iq3s_win_dot<EvictFirst>(w0 + off, sub, s_grid, a, dx);
+        acc1 += iq3s_win_dot<EvictFirst>(w1 + off, sub, s_grid, a, dx);
     }
 
     finish_row2_lanes8(0xFFu << (group * 8), sub, acc0, acc1, yslot, row0, live1);
@@ -1680,6 +1692,13 @@ expert_iq3s_glu(const unsigned char *__restrict__ w_stack,
         }
         return;
     }
+    __shared__ uint32_t s_grid[512];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = static_cast<int>(threadIdx.x) + i * 128;
+        s_grid[idx] = __ldg(&grid_ptr[idx]);
+    }
+    __syncthreads();
     if (row >= rows) {
         return;
     }
@@ -1702,8 +1721,8 @@ expert_iq3s_glu(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(sb) * 110u;
-        acc += iq3s_win_dot<EvictFirst>(w_row + off, sub, grid_ptr, a, dx);
-        gate_acc += iq3s_win_dot<EvictFirst>(g_row + off, sub, grid_ptr, a, dx);
+        acc += iq3s_win_dot<EvictFirst>(w_row + off, sub, s_grid, a, dx);
+        gate_acc += iq3s_win_dot<EvictFirst>(g_row + off, sub, s_grid, a, dx);
     }
 
     finish_row<8, true>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
