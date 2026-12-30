@@ -5792,12 +5792,16 @@ impl CompactedExpertStore {
     /// bytes of current `ResourceLedger` commitments.
     ///
     /// CONTRACT: caller MUST have invalidated every CUDA Graph referencing this store (active step
-    /// AND every inactive `LoopPart`) and synchronized `stream` before calling this method.
-    /// `protected_commitments` MUST be the outstanding commitment in bytes that the migration
-    /// must leave free.
+    /// AND every inactive `LoopPart`) before calling this method. `protected_commitments` MUST be
+    /// the outstanding commitment in bytes that the migration must leave free. The method
+    /// synchronizes `stream` itself before it changes residency, so a caller needs no sync of its
+    /// own.
     ///
-    /// Returns `Ok((migration, partial_err))` after layer iteration so callers ALWAYS reconcile
-    /// `CellPool` against any layers committed before a partial failure (`partial_err.is_some()`).
+    /// Returns `Ok((migration, partial_err))` after layer iteration. `apply_reclaim` and
+    /// `apply_restore` take the cell counts from `migration`, and `PooledSessions` reconciles
+    /// `CellPool` with them after a partial failure too (`partial_err.is_some()`). The
+    /// `evict_whole_layers_for_headroom`, `promote_whole_layers_for_headroom` and
+    /// `evict_specific_layers` callers do not reconcile `CellPool`.
     pub(crate) fn apply_plan_with_protected(
         &mut self,
         ctx: &CudaContext,
