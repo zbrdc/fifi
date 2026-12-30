@@ -428,6 +428,56 @@ pub(crate) trait TokenStepper {
         _ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     ) {
     }
+    /// Reports whether this stepper supports token scoring.
+    fn supports_score(&self) -> bool {
+        true
+    }
+    /// Checks scoring eligibility before the executor resets the session.
+    fn check_score_support(&self) -> Result<()> {
+        if self.supports_score() {
+            Ok(())
+        } else {
+            Err(EngError::BadRequest(
+                "score: unsupported by this stepper".to_string(),
+            ))
+        }
+    }
+    /// Runs right before decode checks cancellation and feeds the next token.
+    fn stepper_before_decode(&mut self) {}
+    /// Runs after each prefill chunk completes or returns an error.
+    fn after_prefill_chunk(&mut self, _tokens: usize) {}
+    /// Runs after each decode batch completes or returns an error.
+    fn after_decode_batch(&mut self) {}
+    /// Reports the configured limits of a stepper-owned direct prefix store.
+    fn direct_park_prefix_limits(&self) -> StoreLimits {
+        StoreLimits {
+            roots: 4,
+            entries: 16,
+        }
+    }
+    /// Saves the current session prefix into a stepper-owned direct store.
+    fn direct_park_save_session(
+        &mut self,
+        st: &DecodeSession,
+        key: &[u32],
+        kind: SaveKind,
+    ) -> Result<bool> {
+        let _ = st.prepare_prefix_save(key, self.fed())?;
+        self.direct_park_save(key, kind)
+    }
+    /// Restores the longest matching prefix below `tip` from a stepper-owned direct store.
+    fn direct_park_restore_session(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+        tip: usize,
+    ) -> Result<usize> {
+        let Some(key_len) = self.direct_park_restore(prompt, tip)? else {
+            return Ok(0);
+        };
+        st.apply_restored_prefix(&prompt[..key_len]);
+        Ok(key_len)
+    }
 }
 
 /// The part of a model state that cannot be cut back to an earlier position, after `rows`

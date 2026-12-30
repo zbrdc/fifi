@@ -287,7 +287,7 @@ fn check_card_chunk(
             compare_async,
         )
         .expect("the rig session");
-    assert_eq!(ExecutorOps::prefill_piece(&session), None);
+    assert_eq!(TokenStepper::stepper_prefill_piece(&session), None);
     let spec = rig_spec();
     let inv = Inventory::for_spec(&spec).expect("inventory");
     let shape = HostShape::from_spec(&spec, 64).expect("shape");
@@ -481,7 +481,7 @@ fn check_card_chunk(
     let long_control = TokenStepper::logits(&mut session, *last).expect("long control logits");
     TokenStepper::reset(&mut session).expect("reset long chunk");
     session.set_chunk_for_test(chunk);
-    assert_eq!(ExecutorOps::prefill_piece(&session), Some(rows));
+    assert_eq!(TokenStepper::stepper_prefill_piece(&session), Some(rows));
 
     // The embedding table has a final padded row outside the sampler vocabulary.
     // Refuse invalid IDs anywhere in the input, including a later piece and the
@@ -524,7 +524,7 @@ fn check_card_chunk(
         (got_best - want_best).abs() <= slack && (got_runner - want_runner).abs() <= slack,
         "{NAME}: margins after multiple chunks exceed {slack:.5}"
     );
-    let executor = session;
+    let executor = session.into_serial_decode(Vec::new());
     assert_eq!(ExecutorOps::prefill_piece(&executor), Some(rows));
     println!("{NAME}: {rows} rows, winner {want_tok}, chunk margin {got_best:.4}/{got_runner:.4}");
     expected
@@ -594,55 +594,62 @@ fn chunk_prefix_turn_chain_diagnostic_on_physical_peers() {
     // This test-only sequence bypasses the production construction gate:
     // the prefix store already exists when the chunk is attached.
     session.set_chunk_for_test(chunk);
-    assert_eq!(ExecutorOps::prefix_limits(&session), limits);
+    let mut exec = session.into_serial_decode(Vec::new());
+    assert_eq!(ExecutorOps::prefix_limits(&exec), limits);
     let path = CudaPrefillPath::ChunkedForTest(KvMode::Int8G32, 32);
     let wrong_rows = CudaPrefillPath::ChunkedForTest(KvMode::Int8G32, 16);
-    session.set_prefix_path_for_test(path);
+    exec.step_mut().set_prefix_path_for_test(path);
     let tokens: Vec<u32> = (0..100).map(|i| (i * 11 + 3) % 900).collect();
     let mut st = DecodeSession::default();
     let mut natural_reference = Vec::new();
 
     for cut in [31, 32, 33, 59] {
-        ExecutorOps::reset(&mut session, &mut st).expect("reset before save");
+        ExecutorOps::reset(&mut exec, &mut st).expect("reset before save");
         for piece in tokens[..cut].chunks(32) {
-            ExecutorOps::prefill(&mut session, &mut st, piece).expect("prefix prefill");
+            ExecutorOps::prefill(&mut exec, &mut st, piece).expect("prefix prefill");
         }
         assert!(
-            ExecutorOps::save_prefix(&mut session, &st, &tokens[..cut], SaveKind::Tip)
+            ExecutorOps::save_prefix(&mut exec, &st, &tokens[..cut], SaveKind::Tip)
                 .expect("save prefix"),
             "{NAME}: cut {cut} must save"
         );
         for other in [CudaPrefillPath::Steps(KvMode::Int8G32), wrong_rows] {
-            ExecutorOps::reset(&mut session, &mut st).expect("reset before path miss");
-            session.set_prefix_path_for_test(other);
+            ExecutorOps::reset(&mut exec, &mut st).expect("reset before path miss");
+            exec.step_mut().set_prefix_path_for_test(other);
             assert_eq!(
-                ExecutorOps::restore_prefix(&mut session, &mut st, &tokens).expect("path miss"),
+                ExecutorOps::restore_prefix(&mut exec, &mut st, &tokens).expect("path miss"),
                 0,
                 "{NAME}: a different numeric identity must miss"
             );
         }
-        ExecutorOps::reset(&mut session, &mut st).expect("reset before restore");
-        session.set_prefix_path_for_test(path);
+        ExecutorOps::reset(&mut exec, &mut st).expect("reset before restore");
+        exec.step_mut().set_prefix_path_for_test(path);
         let covered =
-            ExecutorOps::restore_prefix(&mut session, &mut st, &tokens).expect("restore prefix");
+            ExecutorOps::restore_prefix(&mut exec, &mut st, &tokens).expect("restore prefix");
         assert_eq!(covered, cut, "{NAME}: restore the intended cut");
         for piece in tokens[covered..].chunks(32) {
-            ExecutorOps::prefill(&mut session, &mut st, piece).expect("restored tail");
+            ExecutorOps::prefill(&mut exec, &mut st, piece).expect("restored tail");
         }
-        let restored =
-            TokenStepper::logits(&mut session, *tokens.last().unwrap()).expect("restored logits");
-        let restored_states = session.export_states_for_test().expect("restored states");
+        let restored = TokenStepper::logits(exec.step_mut(), *tokens.last().unwrap())
+            .expect("restored logits");
+        let restored_states = exec
+            .step()
+            .export_states_for_test()
+            .expect("restored states");
 
         // Match the exact save-point split when recomputing from scratch.
-        ExecutorOps::reset(&mut session, &mut st).expect("reset aligned control");
+        ExecutorOps::reset(&mut exec, &mut st).expect("reset aligned control");
         for span in [&tokens[..cut], &tokens[cut..]] {
             for piece in span.chunks(32) {
-                ExecutorOps::prefill(&mut session, &mut st, piece).expect("aligned control");
+                ExecutorOps::prefill(&mut exec, &mut st, piece).expect("aligned control");
             }
         }
         let aligned =
-            TokenStepper::logits(&mut session, *tokens.last().unwrap()).expect("aligned logits");
-        let aligned_states = session.export_states_for_test().expect("aligned states");
+            TokenStepper::logits(exec.step_mut(), *tokens.last().unwrap()).expect("aligned logits");
+        let aligned_states = exec
+            .step()
+            .export_states_for_test()
+            .expect("aligned states");
         assert_eq!(restored.len(), aligned.len());
         assert_eq!(
             restored.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -676,12 +683,12 @@ fn chunk_prefix_turn_chain_diagnostic_on_physical_peers() {
 
         // A fresh request without that save-point split can group rows
         // differently. Report its drift instead of assuming equivalence.
-        ExecutorOps::reset(&mut session, &mut st).expect("reset natural control");
+        ExecutorOps::reset(&mut exec, &mut st).expect("reset natural control");
         for piece in tokens.chunks(32) {
-            ExecutorOps::prefill(&mut session, &mut st, piece).expect("natural control");
+            ExecutorOps::prefill(&mut exec, &mut st, piece).expect("natural control");
         }
         let natural =
-            TokenStepper::logits(&mut session, *tokens.last().unwrap()).expect("natural logits");
+            TokenStepper::logits(exec.step_mut(), *tokens.last().unwrap()).expect("natural logits");
         assert!(natural.iter().chain(&restored).all(|v| v.is_finite()));
         let changed = natural
             .iter()
@@ -715,17 +722,17 @@ fn chunk_prefix_turn_chain_diagnostic_on_physical_peers() {
     for token in &mut altered[..59] {
         *token = (*token + 137) % 900;
     }
-    ExecutorOps::reset(&mut session, &mut st).expect("reset altered control");
+    ExecutorOps::reset(&mut exec, &mut st).expect("reset altered control");
     assert_eq!(
-        ExecutorOps::restore_prefix(&mut session, &mut st, &altered).expect("changed-key miss"),
+        ExecutorOps::restore_prefix(&mut exec, &mut st, &altered).expect("changed-key miss"),
         0,
         "{NAME}: a changed prefix must miss"
     );
     for piece in altered.chunks(32) {
-        ExecutorOps::prefill(&mut session, &mut st, piece).expect("altered context");
+        ExecutorOps::prefill(&mut exec, &mut st, piece).expect("altered context");
     }
     let altered_logits =
-        TokenStepper::logits(&mut session, *altered.last().unwrap()).expect("altered logits");
+        TokenStepper::logits(exec.step_mut(), *altered.last().unwrap()).expect("altered logits");
     assert_eq!(natural_reference.len(), altered_logits.len());
     assert!(altered_logits.iter().all(|v| v.is_finite()));
     let changed = natural_reference

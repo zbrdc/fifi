@@ -48,6 +48,7 @@ use crate::{
     EngError,
     family::{
         QWEN_PROTOCOL, QWEN3_6_35B_A3B,
+        executor::SerialDecode,
         gguf_model::{GgufModel, Inventory, open_qwen3_6_35b_a3b},
         mem::Facts,
         project::cuda::{
@@ -1142,7 +1143,7 @@ fn make_multi(
     rules: QwenRules,
     plan: StartupPlan,
     mut guard: BuildGuard,
-) -> Result<(CardSession, DecodeSession), EngError> {
+) -> Result<(SerialDecode<CardSession>, DecodeSession), EngError> {
     if settings.tiered.is_some() {
         return Err(EngError::BadRequest(
             "cuda_devices: multi-device serving refuses the tiered expert banks".into(),
@@ -1382,7 +1383,6 @@ fn make_multi(
         &inventory,
         &dims,
         &options,
-        rules.eos,
         rules.sampler_vocab,
         // The identity half of the prefix path (see `gguf_prefix_identity`).
         gguf_prefix_identity(&model.weights, &gguf, settings.gguf_sha256.as_deref())?,
@@ -1412,7 +1412,8 @@ fn make_multi(
     // leaked weights the session holds, so the chunk models live beside
     // the session in the enum. A refusal logs and leaves the per-token
     // path in place.
-    Ok((session, DecodeSession::default()))
+    let exec = session.into_serial_decode(rules.eos.to_vec());
+    Ok((exec, DecodeSession::default()))
 }
 
 /// Multi-device serving refuses the GDN input-projection fusion. The fused `attn_qkv` matrix is a

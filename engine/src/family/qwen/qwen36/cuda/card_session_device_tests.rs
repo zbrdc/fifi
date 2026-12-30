@@ -6,7 +6,6 @@
 //! card token rig's proof; this rig proves the session wrapper: the step
 //! params of the first token, the token-word writes of the later ones, the
 //! status fold, the vocabulary-shard concat, and the turn reset.
-use std::sync::Arc;
 
 use super::card_block_device_tests::{FileEntry, write_gguf};
 use super::card_session::CardSession;
@@ -325,7 +324,6 @@ pub(super) fn build_routed_rig(
     );
     let stack: &'static CardStack = Box::leak(Box::new(stack));
     let table_static: &'static LayerTable = Box::leak(Box::new(table_layers));
-    let eos: Arc<[u32]> = Arc::from(vec![7u32]);
     let mut session = CardSession::new(
         stack,
         states,
@@ -334,7 +332,6 @@ pub(super) fn build_routed_rig(
         &inv,
         &d,
         &options,
-        eos,
         vocab,
         Default::default(),
         prefix_limits,
@@ -852,7 +849,7 @@ fn run_card_cut_chain(name: &'static str, devices: [usize; 2]) {
     use crate::family::session::{DecodeSession, SaveKind, TokenStepper};
     const PIECE: usize = 1_024;
     const SPACING: usize = 4_096;
-    let (mut session, _stack, _loaded, _names, vocab) = build_rig_session(
+    let (session, _stack, _loaded, _names, vocab) = build_rig_session(
         devices,
         5_500,
         crate::family::session::StoreLimits {
@@ -864,6 +861,7 @@ fn run_card_cut_chain(name: &'static str, devices: [usize; 2]) {
         false,
     )
     .expect("the rig session");
+    let mut exec = session.into_serial_decode(vec![7]);
 
     // One growing conversation: the first turn ends at the off-lattice tip 2,099
     // (2,099 = 2 x 1,024 + 51), the extension pushes the new tip to 5,000, and the plan
@@ -927,12 +925,12 @@ fn run_card_cut_chain(name: &'static str, devices: [usize; 2]) {
         // Turn 1: prefill t1 piecewise and save the anchor - the tip, or the root with the
         // tip saved above it (the root-bearing plan's first turn).
         let mut st = DecodeSession::default();
-        ExecutorOps::reset(&mut session, &mut st).expect("reset 1");
+        ExecutorOps::reset(&mut exec, &mut st).expect("reset 1");
         for piece in t1[..anchor].chunks(PIECE) {
-            ExecutorOps::prefill(&mut session, &mut st, piece).expect("prefill t1");
+            ExecutorOps::prefill(&mut exec, &mut st, piece).expect("prefill t1");
         }
         let saved = ExecutorOps::save_prefix(
-            &mut session,
+            &mut exec,
             &st,
             &t1[..anchor],
             if rooted {
@@ -945,9 +943,9 @@ fn run_card_cut_chain(name: &'static str, devices: [usize; 2]) {
         assert!(saved, "{name}/{phase}: the anchor save must succeed");
         if rooted {
             for piece in t1[anchor..tip1].chunks(PIECE) {
-                ExecutorOps::prefill(&mut session, &mut st, piece).expect("prefill t1 tip");
+                ExecutorOps::prefill(&mut exec, &mut st, piece).expect("prefill t1 tip");
             }
-            let saved = ExecutorOps::save_prefix(&mut session, &st, &t1[..tip1], SaveKind::Tip)
+            let saved = ExecutorOps::save_prefix(&mut exec, &st, &t1[..tip1], SaveKind::Tip)
                 .expect("the tip save call");
             assert!(saved, "{name}/{phase}: the tip save must succeed");
         }
@@ -955,9 +953,9 @@ fn run_card_cut_chain(name: &'static str, devices: [usize; 2]) {
         // The extension turn: the anchor restores (the seam refuses the tip in the root
         // phase), the pieces run from the off-lattice cursor, the cut's piece splits at
         // the true boundary, and the turn's own Block and Tip save there and at the new tip.
-        ExecutorOps::reset(&mut session, &mut st).expect("reset 2");
+        ExecutorOps::reset(&mut exec, &mut st).expect("reset 2");
         let covered =
-            ExecutorOps::restore_prefix(&mut session, &mut st, &c).expect("the restore call");
+            ExecutorOps::restore_prefix(&mut exec, &mut st, &c).expect("the restore call");
         assert_eq!(
             covered, anchor,
             "{name}/{phase}: the anchor serves the extension"
@@ -965,24 +963,24 @@ fn run_card_cut_chain(name: &'static str, devices: [usize; 2]) {
         let mut pos = covered;
         while pos < cut {
             let end = (pos + PIECE).min(cut);
-            ExecutorOps::prefill(&mut session, &mut st, &c[pos..end]).expect("prefill to cut");
+            ExecutorOps::prefill(&mut exec, &mut st, &c[pos..end]).expect("prefill to cut");
             pos = end;
         }
         // The save key carries its pending token (the contract: fed + 1 == key.len()),
         // so the mid-turn Block save at the cut keys c[..cut] exactly as the pieces left
         // it - the state the split piece produced.
-        let saved = ExecutorOps::save_prefix(&mut session, &st, &c[..cut], SaveKind::Block)
+        let saved = ExecutorOps::save_prefix(&mut exec, &st, &c[..cut], SaveKind::Block)
             .expect("the block save call");
         assert!(saved, "{name}/{phase}: the split piece saves the cut");
         // The tail runs to the conversation's end so the last token, c[tip2], stays
         // pending - the position the worker's turn ends at.
         while pos < c.len() {
             let end = (pos + PIECE).min(c.len());
-            ExecutorOps::prefill(&mut session, &mut st, &c[pos..end]).expect("prefill to tip");
+            ExecutorOps::prefill(&mut exec, &mut st, &c[pos..end]).expect("prefill to tip");
             pos = end;
         }
-        let saved = ExecutorOps::save_prefix(&mut session, &st, &c, SaveKind::Tip)
-            .expect("the tip save call");
+        let saved =
+            ExecutorOps::save_prefix(&mut exec, &st, &c, SaveKind::Tip).expect("the tip save call");
         assert!(saved, "{name}/{phase}: the turn tip saves");
         assert_eq!(
             st.pending(),
@@ -990,21 +988,27 @@ fn run_card_cut_chain(name: &'static str, devices: [usize; 2]) {
             "{name}/{phase}: restored pending token"
         );
         assert_eq!(
-            TokenStepper::fed(&session),
+            TokenStepper::fed(exec.step()),
             c.len() - 1,
             "{name}/{phase}: restored prefill count"
         );
-        let restored_row = TokenStepper::logits(&mut session, c[tip2]).expect("logits");
-        let restored_export = session.export_states_for_test().expect("export restored");
+        let restored_row = TokenStepper::logits(exec.step_mut(), c[tip2]).expect("logits");
+        let restored_export = exec
+            .step()
+            .export_states_for_test()
+            .expect("export restored");
 
         // Control: the same tokens fed from scratch through the conversation's end,
         // no restore.
-        ExecutorOps::reset(&mut session, &mut st).expect("reset 3");
+        ExecutorOps::reset(&mut exec, &mut st).expect("reset 3");
         for piece in c[..c.len()].chunks(PIECE) {
-            ExecutorOps::prefill(&mut session, &mut st, piece).expect("prefill control");
+            ExecutorOps::prefill(&mut exec, &mut st, piece).expect("prefill control");
         }
-        let control_row = TokenStepper::logits(&mut session, c[tip2]).expect("logits");
-        let control_export = session.export_states_for_test().expect("export control");
+        let control_row = TokenStepper::logits(exec.step_mut(), c[tip2]).expect("logits");
+        let control_export = exec
+            .step()
+            .export_states_for_test()
+            .expect("export control");
 
         assert_eq!(
             restored_row.len(),
@@ -1092,7 +1096,7 @@ fn card_prefix_turn_chain_restores_bitwise_on_peer_gpus() {
 fn run_card_prefix_turn_chain(name: &'static str, devices: [usize; 2]) {
     use crate::family::executor::ExecutorOps;
     use crate::family::session::{DecodeSession, SaveKind, TokenStepper};
-    let (mut session, _stack, _loaded, _names, vocab) = build_rig_session(
+    let (session, _stack, _loaded, _names, vocab) = build_rig_session(
         devices,
         256,
         crate::family::session::StoreLimits {
@@ -1104,6 +1108,7 @@ fn run_card_prefix_turn_chain(name: &'static str, devices: [usize; 2]) {
         false,
     )
     .expect("the rig session");
+    let mut exec = session.into_serial_decode(vec![7]);
 
     // t1 is a strict prefix of t2 (the growing-conversation shape).
     let t1: Vec<u32> = (0..60).map(|i| (i * 7 + 1) % 900).collect();
@@ -1113,28 +1118,31 @@ fn run_card_prefix_turn_chain(name: &'static str, devices: [usize; 2]) {
     // Turn 1: prefill t1 piecewise and save at the boundary, exactly like
     // the worker's save points.
     let mut st = DecodeSession::default();
-    ExecutorOps::reset(&mut session, &mut st).expect("reset 1");
+    ExecutorOps::reset(&mut exec, &mut st).expect("reset 1");
     for piece in t1[..59].chunks(16) {
-        ExecutorOps::prefill(&mut session, &mut st, piece).expect("prefill t1");
+        ExecutorOps::prefill(&mut exec, &mut st, piece).expect("prefill t1");
     }
-    let saved = ExecutorOps::save_prefix(&mut session, &st, &t1[..59], SaveKind::Tip)
+    let saved = ExecutorOps::save_prefix(&mut exec, &st, &t1[..59], SaveKind::Tip)
         .expect("the save call itself");
     assert!(saved, "{name}: the boundary save must succeed");
-    let shards = session.export_states_for_test().expect("two card exports");
+    let shards = exec
+        .step()
+        .export_states_for_test()
+        .expect("two card exports");
     let committed_bytes: u64 = shards.iter().map(|state| state.payload_bytes()).sum();
     assert!(shards.iter().all(|state| state.payload_bytes() > 0));
 
     // Turn 2 through the restore: same tokens, covered prefix.
-    ExecutorOps::reset(&mut session, &mut st).expect("reset 2");
+    ExecutorOps::reset(&mut exec, &mut st).expect("reset 2");
     let covered =
-        ExecutorOps::restore_prefix(&mut session, &mut st, &t2).expect("the restore call itself");
+        ExecutorOps::restore_prefix(&mut exec, &mut st, &t2).expect("the restore call itself");
     assert_eq!(covered, 59, "{name}: the restore covers t1's saved prefix");
     assert_eq!(
-        session.prefix_report().unwrap().hit,
+        exec.prefix_report().unwrap().hit,
         crate::sched::job::PrefixHit::Tip
     );
     for piece in t2[covered..].chunks(16) {
-        ExecutorOps::prefill(&mut session, &mut st, piece).expect("prefill t2 tail");
+        ExecutorOps::prefill(&mut exec, &mut st, piece).expect("prefill t2 tail");
     }
     assert_eq!(
         st.pending(),
@@ -1142,17 +1150,20 @@ fn run_card_prefix_turn_chain(name: &'static str, devices: [usize; 2]) {
         "{name}: restored pending token"
     );
     assert_eq!(
-        TokenStepper::fed(&session),
+        TokenStepper::fed(exec.step()),
         t2.len() - 1,
         "{name}: restored prefill count"
     );
-    let restored_row = TokenStepper::logits(&mut session, t2[t2.len() - 1]).expect("logits");
-    let restored_export = session.export_states_for_test().expect("export restored");
+    let restored_row = TokenStepper::logits(exec.step_mut(), t2[t2.len() - 1]).expect("logits");
+    let restored_export = exec
+        .step()
+        .export_states_for_test()
+        .expect("export restored");
 
     // Control: the same tokens fed from scratch, no restore.
-    ExecutorOps::reset(&mut session, &mut st).expect("reset 3");
+    ExecutorOps::reset(&mut exec, &mut st).expect("reset 3");
     for piece in t2.chunks(16) {
-        ExecutorOps::prefill(&mut session, &mut st, piece).expect("prefill control");
+        ExecutorOps::prefill(&mut exec, &mut st, piece).expect("prefill control");
     }
     assert_eq!(
         st.pending(),
@@ -1160,14 +1171,16 @@ fn run_card_prefix_turn_chain(name: &'static str, devices: [usize; 2]) {
         "{name}: control pending token"
     );
     assert_eq!(
-        TokenStepper::fed(&session),
+        TokenStepper::fed(exec.step()),
         t2.len() - 1,
         "{name}: control prefill count"
     );
-    let control_row = TokenStepper::logits(&mut session, t2[t2.len() - 1]).expect("logits");
-    let control_export = session.export_states_for_test().expect("export control");
-    let served = session;
-    let report = served.prefix_report().expect("served peer-prefix report");
+    let control_row = TokenStepper::logits(exec.step_mut(), t2[t2.len() - 1]).expect("logits");
+    let control_export = exec
+        .step()
+        .export_states_for_test()
+        .expect("export control");
+    let report = exec.prefix_report().expect("served peer-prefix report");
     assert_eq!((report.entries, report.bytes), (1, committed_bytes));
     assert_eq!(
         report.hit,

@@ -4,6 +4,7 @@ use super::super::{
     native_device_rig::device_present,
 };
 use super::*;
+use crate::family::executor::{ExecutorOps, GenerationState};
 use crate::family::qwen::qwen36::host::HostShape;
 use crate::kernels::cuda::peer_ring::RingTransport;
 use crate::tokenizer::{DecodeBatch, DecodeFinish, IncrementalDecoder, Tokenizer};
@@ -96,7 +97,7 @@ fn check_batches(got: &[DecodeBatch], cold: &[DecodeBatch]) {
 
 fn interleave(devices: [usize; 2], route: RingTransport) -> Result<(), EngError> {
     const CAP: usize = 32;
-    let (mut exec, stack, _, _, _) = build_routed_rig(
+    let (mut session, stack, _, _, _) = build_routed_rig(
         devices,
         CAP,
         StoreLimits::default(),
@@ -109,62 +110,62 @@ fn interleave(devices: [usize; 2], route: RingTransport) -> Result<(), EngError>
     let tokenizer = Tokenizer::from_bytes(include_bytes!(
         "../../../../server/testdata/tokenizer/tokenizer.json"
     ))?;
-    exec.sampler_vocab = 128; // Every sampled id belongs to the byte tokenizer.
-    exec.eos = Arc::from([127]);
+    session.sampler_vocab = 128; // Every sampled id belongs to the byte tokenizer.
+    let mut exec = session.into_serial_decode(vec![127]);
     let (mut a, mut b) = (DecodeSession::default(), DecodeSession::default());
 
     ExecutorOps::reset(&mut exec, &mut a)?;
     exec.prefill(&mut a, SHARED)?;
     assert!(exec.save_prefix(&a, SHARED, SaveKind::Tip)?);
     exec.prefill(&mut a, &[22, 23])?;
-    std::mem::swap(&mut parked, &mut exec.sequence);
+    std::mem::swap(&mut parked, &mut exec.step_mut().sequence);
     ExecutorOps::reset(&mut exec, &mut b)?;
     assert_eq!(exec.restore_prefix(&mut b, PROMPT_B)?, SHARED.len());
     exec.prefill(&mut b, &PROMPT_B[SHARED.len()..])?;
-    assert!(exec.prefix.evict_lru_one(None));
-    assert_eq!(exec.prefix.key_len(), None);
+    assert!(exec.step_mut().prefix.evict_lru_one(None));
+    assert_eq!(exec.step().prefix.key_len(), None);
 
     // A malformed final shard must leave the earlier shard in B's state.
-    let before = exec.export_states_for_test()?;
+    let before = exec.step().export_states_for_test()?;
     let mut invalid = before.clone();
     let first = &mut invalid[0].delta[0].recurrent[0];
     *first = if *first == 0.0 { 1.0 } else { 0.0 };
     invalid[1].kv[0].planes[0].pop();
     assert!(matches!(
-        exec.import_prefix_shards(&invalid),
+        exec.step_mut().import_prefix_shards(&invalid),
         Err(EngError::Checkpoint(_))
     ));
     assert!(
-        exec.export_states_for_test()? == before,
+        exec.step().export_states_for_test()? == before,
         "a refused tail shard changed live state"
     );
-    assert!(!exec.poisoned);
+    assert!(!exec.step().poisoned);
 
-    std::mem::swap(&mut parked, &mut exec.sequence);
+    std::mem::swap(&mut parked, &mut exec.step_mut().sequence);
     cancel(&mut exec, &mut a, &tokenizer)?;
-    assert_eq!(exec.fed(), 0);
-    std::mem::swap(&mut parked, &mut exec.sequence);
+    assert_eq!(exec.step().fed(), 0);
+    std::mem::swap(&mut parked, &mut exec.step_mut().sequence);
 
     let got = decode_three(&mut exec, &mut b, &tokenizer)?;
-    let got_state = exec.export_states_for_test()?;
+    let got_state = exec.step().export_states_for_test()?;
     ExecutorOps::reset(&mut exec, &mut b)?;
     exec.prefill(&mut b, PROMPT_B)?;
     let cold = decode_three(&mut exec, &mut b, &tokenizer)?;
     check_batches(&got, &cold);
     assert!(
-        got_state == exec.export_states_for_test()?,
+        got_state == exec.step().export_states_for_test()?,
         "resumed state differs from cold recomputation"
     );
     // A partially copied group can only be used after the shared ring and all shards reset.
-    exec.poisoned = true;
+    exec.step_mut().poisoned = true;
     assert!(matches!(
-        exec.import_prefix_shards(&before),
+        exec.step_mut().import_prefix_shards(&before),
         Err(EngError::Backend { .. })
     ));
-    assert!(exec.export_states_for_test()? == got_state);
+    assert!(exec.step().export_states_for_test()? == got_state);
     ExecutorOps::reset(&mut exec, &mut b)?;
-    assert_eq!(exec.fed(), 0);
-    assert!(!exec.poisoned);
+    assert_eq!(exec.step().fed(), 0);
+    assert!(!exec.step().poisoned);
     Ok(())
 }
 

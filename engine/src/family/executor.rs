@@ -1456,6 +1456,10 @@ fn prefill_score_range<E: ExecutorOps>(
 /// Implements `ExecutorOps::supports_score` and `ExecutorOps::score` for a serial executor
 /// whose scoring path reuses its [`TokenStepper`] through [`score_serial_session`] and
 /// [`score_serial_rows`].
+#[allow(
+    unused_macros,
+    reason = "re-exported via pub(crate) use for sibling executors across backends"
+)]
 macro_rules! impl_serial_score {
     ($session:ty, |$this:ident, $st:ident| $stepper:expr) => {
         fn supports_score(&self) -> bool {
@@ -2005,7 +2009,9 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         let start = st.history().len();
         let fed_before = self.step.fed();
         let began = std::time::Instant::now();
-        st.prefill(&mut self.step, toks, self.context_limit)?;
+        let result = st.prefill(&mut self.step, toks, self.context_limit);
+        self.step.after_prefill_chunk(toks.len());
+        result?;
         let elapsed_ms = began.elapsed().as_secs_f64() * 1_000.0;
         let fed_rows = self.step.fed().saturating_sub(fed_before);
         if let Some(reuse) = self.reuse.as_mut() {
@@ -2026,6 +2032,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         st: &mut Self::Session,
         generation: &mut GenerationState,
     ) -> Result<DecodeBatch> {
+        self.step.stepper_before_decode();
         let batch = st.decode(
             &mut self.step,
             generation,
@@ -2035,6 +2042,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
                 context_limit: self.context_limit,
             },
         );
+        self.step.after_decode_batch();
         match &batch {
             Ok(b) => match b.finish {
                 Some(crate::tokenizer::DecodeFinish::Cancelled) => self.step.on_turn_end(true),
@@ -2046,9 +2054,21 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         batch
     }
 
-    impl_serial_score!(DecodeSession, |this, _st, req, cancel| {
-        score_serial_rows(&mut this.step, req, cancel, this.sampler_vocab)
-    });
+    fn supports_score(&self) -> bool {
+        self.step.supports_score()
+    }
+
+    fn score(
+        &mut self,
+        st: &mut DecodeSession,
+        request: &ScoreRequest,
+        cancel: &AtomicBool,
+    ) -> Result<ScoreOutput> {
+        self.step.check_score_support()?;
+        score_serial_session(self, st, request, cancel, |this, _st, req, cancel| {
+            score_serial_rows(&mut this.step, req, cancel, this.sampler_vocab)
+        })
+    }
 
     fn after_emit(&mut self) -> Result<()> {
         if let Some(disk_tier) = self
@@ -2138,10 +2158,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     fn prefix_limits(&self) -> StoreLimits {
         match &self.reuse {
             Some(reuse) => reuse.limits,
-            None if self.step.has_direct_park_store() => StoreLimits {
-                roots: 4,
-                entries: 16,
-            },
+            None if self.step.has_direct_park_store() => self.step.direct_park_prefix_limits(),
             None => StoreLimits::default(),
         }
     }
@@ -2150,7 +2167,8 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         self.reuse
             .as_ref()
             .is_some_and(|reuse| reuse.limits.entries > 0)
-            || self.step.has_direct_park_store()
+            || (self.step.has_direct_park_store()
+                && self.step.direct_park_prefix_limits().entries > 0)
     }
 
     fn set_tenant_scope(&mut self, scope: Option<&str>) {
@@ -2208,8 +2226,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     /// attached, eligible saves are queued for non-blocking background spill.
     fn save_prefix(&mut self, st: &Self::Session, key: &[u32], kind: SaveKind) -> Result<bool> {
         if self.step.has_direct_park_store() {
-            let _ = st.prepare_prefix_save(key, self.step.fed())?;
-            return self.step.direct_park_save(key, kind);
+            return self.step.direct_park_save_session(st, key, kind);
         }
         let (Some(reuse), Some(incoming)) = (self.reuse.as_mut(), self.step.kept_bytes()) else {
             return Ok(false);
@@ -2301,11 +2318,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         tip: usize,
     ) -> Result<usize> {
         if self.step.has_direct_park_store() {
-            let Some(key_len) = self.step.direct_park_restore(prompt, tip)? else {
-                return Ok(0);
-            };
-            st.apply_restored_prefix(&prompt[..key_len]);
-            return Ok(key_len);
+            return self.step.direct_park_restore_session(st, prompt, tip);
         }
         let Some(reuse) = self.reuse.as_mut() else {
             return Ok(0);
@@ -5669,6 +5682,251 @@ mod tests {
         assert_eq!(rep.hit, PrefixHit::Tip);
         assert_eq!(rep.tier.source, crate::sched::job::PrefixSource::Disk);
         assert_eq!(rep.tier.disk_bytes, 4096);
+    }
+
+    #[test]
+    fn serial_decode_forwards_stepper_score_refusal_before_reset() {
+        use crate::family::scoring::ScoreRequest;
+        use std::sync::atomic::AtomicBool;
+
+        struct UnscorableStepper {
+            fed: usize,
+            resets: usize,
+        }
+        impl TokenStepper for UnscorableStepper {
+            const OPERATION: &'static str = "unscorable_test";
+            fn feed(&mut self, _token: u32) -> super::Result<()> {
+                self.fed += 1;
+                Ok(())
+            }
+            fn logits(&mut self, _token: u32) -> super::Result<Vec<f32>> {
+                self.fed += 1;
+                Ok(vec![0.0, 1.0, 0.0, 0.0])
+            }
+            fn fed(&self) -> usize {
+                self.fed
+            }
+            fn reset(&mut self) -> super::Result<()> {
+                self.resets += 1;
+                self.fed = 0;
+                Ok(())
+            }
+            fn supports_score(&self) -> bool {
+                false
+            }
+            fn check_score_support(&self) -> super::Result<()> {
+                Err(EngError::BadRequest(
+                    "score: custom mixed-cc refusal".into(),
+                ))
+            }
+        }
+        let mut exec = SerialDecode::new(UnscorableStepper { fed: 0, resets: 0 }, vec![3], 4, 64);
+        let mut st = DecodeSession::default();
+        exec.prefill(&mut st, &[1, 2]).unwrap();
+        assert!(!exec.supports_score());
+        let err = exec
+            .score(
+                &mut st,
+                &ScoreRequest {
+                    prompt: vec![1, 2],
+                    continuation: vec![1],
+                    top_n: 0,
+                    include_prompt_logprobs: false,
+                },
+                &AtomicBool::new(false),
+            )
+            .expect_err("stepper must refuse score");
+        assert!(
+            err.describe().contains("custom mixed-cc refusal"),
+            "{err:?}"
+        );
+        assert_eq!(exec.step().resets, 0, "refusal must precede session reset");
+    }
+
+    #[test]
+    fn serial_decode_invokes_before_decode_and_telemetry_hooks() {
+        use std::sync::atomic::AtomicBool;
+
+        struct HookStepper {
+            fed: usize,
+            cancel: Arc<AtomicBool>,
+            events: Vec<&'static str>,
+            prefill_tokens: Vec<usize>,
+            fail_prefill: bool,
+        }
+        impl TokenStepper for HookStepper {
+            const OPERATION: &'static str = "hook_test";
+            fn feed(&mut self, _token: u32) -> super::Result<()> {
+                if self.fail_prefill {
+                    return Err(EngError::BadRequest("prefill boom".into()));
+                }
+                self.fed += 1;
+                Ok(())
+            }
+            fn logits(&mut self, _token: u32) -> super::Result<Vec<f32>> {
+                self.fed += 1;
+                Ok(vec![0.0, 1.0, 0.0, 0.0])
+            }
+            fn fed(&self) -> usize {
+                self.fed
+            }
+            fn reset(&mut self) -> super::Result<()> {
+                self.fed = 0;
+                Ok(())
+            }
+            fn stepper_before_decode(&mut self) {
+                self.events.push("stepper_before_decode");
+                self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            fn after_prefill_chunk(&mut self, tokens: usize) {
+                self.events.push("after_prefill_chunk");
+                self.prefill_tokens.push(tokens);
+            }
+            fn after_decode_batch(&mut self) {
+                self.events.push("after_decode_batch");
+            }
+        }
+        let tok = crate::tokenizer::Tokenizer::from_bytes(include_bytes!(
+            "../server/testdata/tokenizer/tokenizer.json"
+        ))
+        .unwrap();
+        let mut generation = GenerationState::new(crate::tokenizer::IncrementalDecoder::new(&tok))
+            .with_max_tokens(1);
+        let cancel = Arc::clone(&generation.cancel);
+        let mut exec = SerialDecode::new(
+            HookStepper {
+                fed: 0,
+                cancel,
+                events: Vec::new(),
+                prefill_tokens: Vec::new(),
+                fail_prefill: false,
+            },
+            vec![3],
+            4,
+            64,
+        );
+        let mut st = DecodeSession::default();
+        exec.prefill(&mut st, &[1, 2, 1]).unwrap();
+        let batch = exec.decode(&mut st, &mut generation).unwrap();
+        assert_eq!(
+            batch.finish,
+            Some(crate::tokenizer::DecodeFinish::Cancelled)
+        );
+        assert!(batch.tokens.is_empty());
+        assert_eq!(
+            exec.step().events,
+            vec![
+                "after_prefill_chunk",
+                "stepper_before_decode",
+                "after_decode_batch"
+            ]
+        );
+        assert_eq!(exec.step().prefill_tokens, vec![3]);
+        // Telemetry hook still fires when prefill fails.
+        exec.step_mut().fail_prefill = true;
+        assert!(exec.prefill(&mut st, &[1, 2]).is_err());
+        assert_eq!(exec.step().prefill_tokens, vec![3, 2]);
+    }
+
+    #[test]
+    fn serial_decode_forwards_direct_park_limits_and_session_hooks() {
+        struct SessionParkStepper {
+            fed: usize,
+            limits: StoreLimits,
+            saved: Vec<(Vec<u32>, SaveKind, usize)>,
+            restored_tip: Option<usize>,
+        }
+        impl TokenStepper for SessionParkStepper {
+            const OPERATION: &'static str = "session_park_test";
+            fn feed(&mut self, _token: u32) -> super::Result<()> {
+                self.fed += 1;
+                Ok(())
+            }
+            fn logits(&mut self, _token: u32) -> super::Result<Vec<f32>> {
+                self.fed += 1;
+                Ok(vec![0.0, 1.0, 0.0, 0.0])
+            }
+            fn fed(&self) -> usize {
+                self.fed
+            }
+            fn reset(&mut self) -> super::Result<()> {
+                self.fed = 0;
+                Ok(())
+            }
+            fn has_direct_park_store(&self) -> bool {
+                self.limits.entries > 0 || self.limits.roots > 0
+            }
+            fn direct_park_prefix_limits(&self) -> StoreLimits {
+                self.limits
+            }
+            fn direct_park_save_session(
+                &mut self,
+                st: &DecodeSession,
+                key: &[u32],
+                kind: SaveKind,
+            ) -> super::Result<bool> {
+                self.saved.push((key.to_vec(), kind, st.history().len()));
+                Ok(true)
+            }
+            fn direct_park_restore_session(
+                &mut self,
+                st: &mut DecodeSession,
+                prompt: &[u32],
+                tip: usize,
+            ) -> super::Result<usize> {
+                self.restored_tip = Some(tip);
+                let covered = tip.min(prompt.len()).min(2);
+                self.fed = covered - 1;
+                st.apply_restored_prefix(&prompt[..covered]);
+                Ok(covered)
+            }
+        }
+        let mut exec = SerialDecode::new(
+            SessionParkStepper {
+                fed: 0,
+                limits: StoreLimits {
+                    roots: 2,
+                    entries: 0,
+                },
+                saved: Vec::new(),
+                restored_tip: None,
+            },
+            vec![3],
+            4,
+            64,
+        );
+        assert_eq!(
+            exec.prefix_limits(),
+            StoreLimits {
+                roots: 2,
+                entries: 0
+            }
+        );
+        assert!(!exec.prefix_store_active());
+        exec.step_mut().limits = StoreLimits {
+            roots: 1,
+            entries: 3,
+        };
+        assert_eq!(
+            exec.prefix_limits(),
+            StoreLimits {
+                roots: 1,
+                entries: 3
+            }
+        );
+        assert!(exec.prefix_store_active());
+        let mut st = DecodeSession::default();
+        exec.prefill(&mut st, &[1, 2, 1]).unwrap();
+        assert!(exec.save_prefix(&st, &[1, 2, 1], SaveKind::Tip).unwrap());
+        assert_eq!(exec.step().saved, vec![(vec![1, 2, 1], SaveKind::Tip, 3)]);
+        exec.reset(&mut st).unwrap();
+        assert_eq!(
+            exec.restore_prefix_under(&mut st, &[1, 2, 1, 2], 3)
+                .unwrap(),
+            2
+        );
+        assert_eq!(exec.step().restored_tip, Some(3));
+        assert_eq!(st.history(), &[1, 2]);
     }
 
     #[test]

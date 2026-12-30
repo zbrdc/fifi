@@ -213,7 +213,6 @@ pub(crate) fn load(
         &rig.inv,
         &rig.dims,
         &options,
-        vec![7].into(),
         rig.dims.shape.vocab,
         Default::default(),
         StoreLimits {
@@ -226,7 +225,8 @@ pub(crate) fn load(
         false,
     )?;
     session.arm_growth(&rig.dims, rig_options(PAIRED_CONTEXT_ROWS));
-    if crate::family::executor::ExecutorOps::has_disk_tier(&session) {
+    let exec = session.into_serial_decode(vec![7]);
+    if crate::family::executor::ExecutorOps::has_disk_tier(&exec) {
         return Err(EngError::Checkpoint(
             "paired fixture requires a nonpersistent executor".into(),
         ));
@@ -234,7 +234,7 @@ pub(crate) fn load(
     verified
         .send(measured)
         .map_err(|_| EngError::Checkpoint("paired receiver gone".into()))?;
-    Ok((session, DecodeSession::default()))
+    Ok((exec, DecodeSession::default()))
 }
 pub(crate) fn vocab() -> u32 {
     rig_spec().vocab

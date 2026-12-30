@@ -40,18 +40,14 @@ use crate::sched::job::PrefixReport;
 
 use crate::EngError;
 use crate::family::AttentionKind;
-use crate::family::executor::{
-    ExecutorOps, GenerationState, score_serial_rows, score_serial_session,
-};
 use crate::family::gguf_model::{Inventory, Role};
 use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::project::cuda::{CudaWeight, CudaWeights, WeightLayout};
 use crate::family::qwen::qwen36::cuda::rules::check_token_id;
 use crate::family::sampler::Sampler;
-use crate::family::scoring::{DeviceSetScoring, ScoreOutput, ScoreRequest};
+use crate::family::scoring::DeviceSetScoring;
 use crate::family::session::{
-    DecodeSession, Limits, PrefixIdentity, PrefixSlot, SaveKind, StoreLimits, TokenStepper,
-    check_prompt, sample_logits,
+    DecodeSession, PrefixIdentity, PrefixSlot, SaveKind, StoreLimits, TokenStepper, sample_logits,
 };
 use crate::family::state_words::Word;
 use crate::family::step::tail::{
@@ -108,7 +104,6 @@ pub(crate) struct CardSession {
     pub(super) compact_draws: usize,
     #[cfg(all(test, target_os = "linux"))]
     growth: Option<(StepDims, StepOptions)>,
-    eos: Arc<[u32]>,
     sampler_vocab: usize,
     /// The start-time score capability of this device set: a heterogeneous (mixed
     /// compute-capability) set does not score.
@@ -156,7 +151,6 @@ impl CardSession {
         inventory: &Inventory,
         dims: &StepDims,
         options: &StepOptions,
-        eos: Arc<[u32]>,
         sampler_vocab: usize,
         identity: PrefixIdentity,
         prefix_limits: StoreLimits,
@@ -365,13 +359,22 @@ impl CardSession {
             numerical_terms,
             chunk,
             prefix_lookup: PrefixReport::default(),
-            eos,
             sampler_vocab,
             scoring: DeviceSetScoring::new(homogeneous_cc),
             ledger,
         })
     }
 
+    pub(crate) fn into_serial_decode(
+        self,
+        eos: Vec<u32>,
+    ) -> crate::family::executor::SerialDecode<Self> {
+        let vocab = self.sampler_vocab;
+        let limit = self.context_limit;
+        crate::family::executor::SerialDecode::new(self, eos, vocab, limit)
+    }
+
+    #[cfg(test)]
     pub(crate) fn context_limit(&self) -> usize {
         self.context_limit
     }
@@ -1021,26 +1024,6 @@ impl TokenStepper for CardSession {
     ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         Some(Arc::clone(&self.ledger))
     }
-}
-
-impl ExecutorOps for CardSession {
-    type Session = DecodeSession;
-
-    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
-        self.numerical_terms.clone()
-    }
-
-    fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
-        check_prompt(prompt_tokens, self.context_limit)
-    }
-
-    fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
-        st.history()
-    }
-
-    fn reset(&mut self, st: &mut DecodeSession) -> Result<(), EngError> {
-        st.reset(self)
-    }
 
     /// A heterogeneous card set does not score. The refusal precedes the session reset. The
     /// capability is withdrawn so the routes and the worker never dispatch a score here.
@@ -1048,57 +1031,36 @@ impl ExecutorOps for CardSession {
         self.scoring.supports_score()
     }
 
-    fn score(
-        &mut self,
-        st: &mut DecodeSession,
-        request: &ScoreRequest,
-        cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<ScoreOutput, EngError> {
+    fn check_score_support(&self) -> Result<(), EngError> {
         // TODO(wfix-q1): device test of the mixed-CC refusal wiring on a two-card
         // mixed-compute-capability rig
-        self.scoring.check()?;
-        score_serial_session(self, st, request, cancel, |this, _st, req, cancel| {
-            let vocab = this.sampler_vocab;
-            score_serial_rows(this, req, cancel, vocab)
-        })
+        self.scoring.check()
     }
 
-    fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<(), EngError> {
-        let out = st.prefill(self, toks, self.context_limit);
+    /// Advertise the admitted chunk size only with experimental card chunking active. Otherwise the
+    /// worker keeps its existing per-token-path fallback.
+    fn stepper_prefill_piece(&self) -> Option<usize> {
+        self.chunk.as_ref().map(|chunk| chunk.rows())
+    }
+
+    fn stepper_before_decode(&mut self) {
+        #[cfg(all(test, target_os = "linux"))]
+        super::paired_fixture::before_decode();
+    }
+
+    fn after_prefill_chunk(&mut self, tokens: usize) {
         let stack = self.stack;
         if let Some(line) = self
             .marks
-            .sample_prefill(toks.len(), std::time::Instant::now(), || {
+            .sample_prefill(tokens, std::time::Instant::now(), || {
                 stack.least_free_vram()
             })
         {
             eprintln!("q36 cuda: {line}");
         }
-        out
     }
 
-    /// Advertise the admitted chunk size only with experimental card chunking active. Otherwise the
-    /// worker keeps its existing per-token-path fallback.
-    fn prefill_piece(&self) -> Option<usize> {
-        self.chunk.as_ref().map(|chunk| chunk.rows())
-    }
-
-    fn decode(
-        &mut self,
-        st: &mut DecodeSession,
-        generation: &mut GenerationState,
-    ) -> Result<crate::tokenizer::DecodeBatch, EngError> {
-        // The ids are shared, so the limits do not borrow the session that
-        // `decode` borrows mutably.
-        let eos = Arc::clone(&self.eos);
-        let limits = Limits {
-            eos: &eos,
-            sampler_vocab: self.sampler_vocab,
-            context_limit: self.context_limit,
-        };
-        #[cfg(all(test, target_os = "linux"))]
-        super::paired_fixture::before_decode();
-        let batch = st.decode(self, generation, &limits);
+    fn after_decode_batch(&mut self) {
         let stack = self.stack;
         if let Some(line) = self
             .marks
@@ -1108,31 +1070,27 @@ impl ExecutorOps for CardSession {
         {
             eprintln!("q36 cuda: {line}");
         }
-        batch
     }
 
-    fn boundary(&mut self, _st: &mut DecodeSession) {}
+    fn has_direct_park_store(&self) -> bool {
+        let limits = self.prefix.limits();
+        limits.entries > 0 || limits.roots > 0
+    }
 
-    fn prefix_limits(&self) -> StoreLimits {
+    fn direct_park_prefix_limits(&self) -> StoreLimits {
         self.prefix.limits()
     }
 
-    fn set_tenant_scope(&mut self, scope: Option<&str>) {
+    fn direct_park_set_tenant_scope(&mut self, scope: Option<&str>) {
         self.prefix.set_tenant_scope(scope);
     }
 
-    fn resource_ledger_arc(
-        &self,
-    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
-        Some(Arc::clone(&self.ledger))
-    }
-
-    fn prefix_report(&self) -> Option<PrefixReport> {
+    fn direct_park_prefix_report(&self) -> Option<PrefixReport> {
         (self.prefix.limits().entries > 0)
             .then(|| stored_prefix_report(&self.prefix, self.prefix_lookup))
     }
 
-    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+    fn direct_park_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
         let limits = self.prefix.limits();
         if limits.entries == 0 && limits.roots == 0 {
             return Vec::new();
@@ -1144,7 +1102,7 @@ impl ExecutorOps for CardSession {
     /// Snapshots every card's state (its sliced KV planes plus its DeltaNet slots) into the host
     /// store under the shared session rules. An entry is one `ExportedState` per card, so restoring
     /// hands each card back its own slice. The recorded slice identity refuses a mismatched deal.
-    fn save_prefix(
+    fn direct_park_save_session(
         &mut self,
         st: &DecodeSession,
         key: &[u32],
@@ -1195,24 +1153,26 @@ impl ExecutorOps for CardSession {
         saved
     }
 
-    fn restore_prefix(
+    fn direct_park_restore_session(
         &mut self,
         st: &mut DecodeSession,
         prompt: &[u32],
+        tip: usize,
     ) -> Result<usize, EngError> {
         if self.prefix.limits().entries == 0 {
             return Ok(0);
         }
+        let below = &prompt[..tip.min(prompt.len())];
         let mut slot = std::mem::take(&mut self.prefix);
         let covered = st.restore_prefix(
             &mut slot,
-            prompt,
+            below,
             (self.prefix_path, self.identity.clone()),
             |saved| self.import_prefix_shards(saved),
         );
         self.prefix = slot;
         let covered = covered?;
-        self.prefix_lookup = prefix_lookup(&self.prefix, prompt, covered);
+        self.prefix_lookup = prefix_lookup(&self.prefix, below, covered);
         Ok(covered)
     }
 }
