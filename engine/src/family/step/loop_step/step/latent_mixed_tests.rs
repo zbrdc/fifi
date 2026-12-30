@@ -777,14 +777,18 @@ fn latent_mixed_dynamic_effort_swaps_parts_and_validates() {
     // Per-part scale preservation across swap_part and heterogeneous window refusal.
     let mut p1 = step.new_part(CACHE_ROWS).expect("p1");
     let mut p2 = step.new_part(CACHE_ROWS).expect("p2");
+    let mut p3 = step.new_part(CACHE_ROWS).expect("p3");
     step.swap_part(&mut p1);
     let p1_low = run_eff(&mut step, Some(ReasoningEffort::Low));
     step.swap_part(&mut p1);
     step.swap_part(&mut p2);
     let _p2_max = run_eff(&mut step, Some(ReasoningEffort::Max));
     step.swap_part(&mut p2);
+    step.swap_part(&mut p3);
+    let _p3_max = run_eff(&mut step, Some(ReasoningEffort::Max));
+    step.swap_part(&mut p3);
     assert!(!step.parts_share_forward_steer(&[&p1, &p2], false));
-    assert!(step.parts_share_forward_steer(&[&p1, &p1], false));
+    assert!(step.parts_share_forward_steer(&[&p2, &p3], false));
     let sampler =
         crate::family::sampler::Sampler::new(crate::family::sampler::SamplingParams::greedy(), 0);
     let res = step.step_parts_drawn(
@@ -795,7 +799,19 @@ fn latent_mixed_dynamic_effort_swaps_parts_and_validates() {
         |_| Ok(vec![0.0; 2 * HIDDEN]),
     );
     assert!(matches!(res, Err(crate::EngError::BadRequest(_))));
+    // While p1 (Low) is resident, stepping [p2, p3] (Max) must restore p1's scale even on error.
     step.swap_part(&mut p1);
+    let _ = step.step_parts_drawn(
+        &mut [&mut p2, &mut p3],
+        &[0, 1],
+        &[&sampler, &sampler],
+        VOCAB,
+        |_| Ok(vec![0.0; 2 * HIDDEN]),
+    );
+    assert_eq!(
+        step.forward_steer.as_ref().unwrap().scale.to_bits(),
+        0.3f32.to_bits()
+    );
     step.reset().expect("reset p1");
     step.decode(&embed, 0).expect("decode p1 low");
     let p1_again = read_logits(&step);

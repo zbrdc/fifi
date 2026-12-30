@@ -1457,7 +1457,7 @@ impl LoopStep<'_> {
             self.window_kv_scratch = Some((a.zeroed(kv_bytes)?, a.zeroed(kv_bytes)?));
         }
 
-        if let Some(fs) = self.forward_steer.as_mut() {
+        let prev_steer_scale = if let Some(fs) = self.forward_steer.as_mut() {
             use crate::family::step::recipe::ForwardSteerConfig;
             let common = parts
                 .first()
@@ -1474,28 +1474,38 @@ impl LoopStep<'_> {
                     self.family
                 )));
             }
-            if ForwardSteerConfig::normalized_scale_bits(fs.scale) != common_bits {
+            let prev = fs.scale;
+            if ForwardSteerConfig::normalized_scale_bits(prev) != common_bits {
                 fs.scale = common;
                 if let Some(spec) = self.verify_spec.as_mut() {
                     spec.clear_graphs();
                 }
             }
+            Some(prev)
+        } else {
+            None
+        };
+        let drawn_res = (|| -> Result<Vec<u32>, EngError> {
+            let mut drawn = Vec::with_capacity(total);
+            for (start, len) in window_chunk_ranges(total, direct) {
+                let chunk_embeds = gather_embeds(&tokens[start..start + len])?;
+                let chunk = self.step_window_sub(
+                    &mut parts[start..start + len],
+                    &tokens[start..start + len],
+                    &chunk_embeds,
+                    &positions[start..start + len],
+                    &step_params[start..start + len],
+                    &samplers[start..start + len],
+                    sampler_vocab,
+                )?;
+                drawn.extend(chunk);
+            }
+            Ok(drawn)
+        })();
+        if let (Some(fs), Some(prev)) = (self.forward_steer.as_mut(), prev_steer_scale) {
+            fs.scale = prev;
         }
-        let mut drawn = Vec::with_capacity(total);
-        for (start, len) in window_chunk_ranges(total, direct) {
-            let chunk_embeds = gather_embeds(&tokens[start..start + len])?;
-            let chunk = self.step_window_sub(
-                &mut parts[start..start + len],
-                &tokens[start..start + len],
-                &chunk_embeds,
-                &positions[start..start + len],
-                &step_params[start..start + len],
-                &samplers[start..start + len],
-                sampler_vocab,
-            )?;
-            drawn.extend(chunk);
-        }
-        Ok(drawn)
+        drawn_res
     }
 
     #[allow(clippy::too_many_arguments)]

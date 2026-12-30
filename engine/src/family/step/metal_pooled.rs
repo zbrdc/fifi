@@ -68,6 +68,7 @@ pub(crate) struct MetalPart {
     fed: usize,
     failed: bool,
     generation: u64,
+    forward_steer_scale: Option<f32>,
     streaming_restore: Option<RowStreamingReassembler>,
     ngram: Option<MetalNgramState>,
 }
@@ -631,6 +632,7 @@ impl PartHost for MetalPartHost {
             fed: 0,
             failed: false,
             generation: 0,
+            forward_steer_scale: self.runner().default_forward_steer_scale(),
             streaming_restore: None,
             ngram,
         })
@@ -646,7 +648,12 @@ impl PartHost for MetalPartHost {
             &mut part.failed,
         ) {
             eprintln!("metal pooled: swap_part failed: {}", err.describe());
+            return;
         }
+        self.serial
+            .step_mut()
+            .runner_mut()
+            .swap_forward_steer_scale(&mut part.forward_steer_scale);
     }
 
     fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<(), EngError> {
@@ -701,6 +708,10 @@ impl PartHost for MetalPartHost {
 
     fn batched(&self) -> bool {
         self.batched_window && self.runner().supports_batched_window()
+    }
+
+    fn parts_can_batch_together(&self, _parts: &[&Self::Part], _includes_active: bool) -> bool {
+        !self.runner().has_forward_steer()
     }
 
     fn draws_on_device(&self) -> bool {

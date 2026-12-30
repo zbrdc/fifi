@@ -1777,13 +1777,20 @@ fn run_serial_job<E: ExecutorOps>(
     tracing::info!("job started");
     let events = current.insert(events);
     let apply_effort = decision.is_none() && score.is_none();
-    let next = if let Err(error) = prepare_single_slot_effort(
-        executor,
-        session,
-        tenant_scope.as_deref(),
-        reasoning_effort,
-        apply_effort,
-    ) {
+    let effort_err = if apply_effort {
+        prepare_single_slot_effort(
+            executor,
+            session,
+            tenant_scope.as_deref(),
+            reasoning_effort,
+            true,
+        )
+        .err()
+    } else {
+        executor.set_tenant_scope(tenant_scope.as_deref());
+        None
+    };
+    let next = if let Some(error) = effort_err {
         send_terminal(events, JobEvent::Error(error));
         EngineState::Ready
     } else if let Some(decision) = decision {
@@ -2412,7 +2419,8 @@ pub(super) fn effective_cache_scope<'a, E: ExecutorOps>(
     };
     let base = tenant_scope.unwrap_or("");
     Ok(Some(std::borrow::Cow::Owned(format!(
-        "t:{base}|steer:{bits:08x}"
+        "steer:{bits:08x}:len:{}:{base}",
+        base.len()
     ))))
 }
 

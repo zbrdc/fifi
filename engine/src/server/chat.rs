@@ -2986,6 +2986,7 @@ mod tests {
                     testkit::script("ok"),
                     testkit::script("ok"),
                     testkit::script("ok"),
+                    testkit::script("ok"),
                 ],
                 &[testkit::EOS],
                 100_000,
@@ -3063,12 +3064,30 @@ mod tests {
         .await;
         assert_eq!(s_max, StatusCode::OK, "{}", String::from_utf8_lossy(&b_max));
 
+        let (s_anth, _, b_anth) = post(
+            "/v1/messages",
+            serde_json::json!({
+                "model": "raon",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "disabled"}
+            }),
+        )
+        .await;
+        assert_eq!(
+            s_anth,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&b_anth)
+        );
+
         assert_eq!(
             *seen.lock().expect("seen lock"),
             vec![
                 Some(ReasoningEffort::Low),
                 Some(ReasoningEffort::None),
                 Some(ReasoningEffort::Max),
+                Some(ReasoningEffort::None),
             ]
         );
     }

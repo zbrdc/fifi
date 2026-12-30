@@ -1188,24 +1188,7 @@ fn dispatch_pooled_score<E: ExecutorOps>(
     };
     let cancel = Arc::clone(&job.generation.cancel);
     shared.set_state(EngineState::Busy);
-    let score_scope = match super::effective_cache_scope(
-        executor,
-        job.tenant_scope.as_deref(),
-        job.reasoning_effort,
-    ) {
-        Ok(scope) => scope,
-        Err(error) => {
-            pool.give(session);
-            unregister_cancel(shared, &cancel);
-            let _ = job
-                .state
-                .send(JobState::at_job_end(&job.generation.sampler, None, None));
-            let _ = score.reply.send(Err(error.clone()));
-            send_terminal(&job.events, JobEvent::Error(error));
-            return EngineState::Ready;
-        }
-    };
-    executor.set_tenant_scope(score_scope.as_deref());
+    executor.set_tenant_scope(job.tenant_scope.as_deref());
     let state = super::run_score_job(
         executor,
         &mut session,

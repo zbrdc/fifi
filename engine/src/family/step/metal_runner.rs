@@ -2422,6 +2422,21 @@ impl MetalStepRunner {
         Ok(())
     }
 
+    pub(crate) fn has_forward_steer(&self) -> bool {
+        self.forward_steer.is_some()
+    }
+
+    pub(crate) fn default_forward_steer_scale(&self) -> Option<f32> {
+        self.forward_steer.as_ref().map(|fs| fs.default_scale)
+    }
+
+    pub(crate) fn swap_forward_steer_scale(&mut self, part_scale: &mut Option<f32>) {
+        if let Some(fs) = self.forward_steer.as_mut() {
+            let slot = part_scale.get_or_insert(fs.default_scale);
+            std::mem::swap(&mut fs.scale, slot);
+        }
+    }
+
     pub(crate) fn embed_norm_eps(&self) -> Option<f32> {
         self.embed_norm_eps
     }
@@ -3099,9 +3114,11 @@ impl MetalStepRunner {
         super::metal_window::supports_batched_window(
             self.max_chunk,
             self.is_derived_enabled(),
-            self.ngram
-                .as_ref()
-                .is_none_or(|ng| ng.spec.layer <= self.layers.len())
+            self.forward_steer.is_none()
+                && self
+                    .ngram
+                    .as_ref()
+                    .is_none_or(|ng| ng.spec.layer <= self.layers.len())
                 && (!has_gated || self.gated.is_some())
                 && (!has_sparse || self.indexer_scratch.is_some())
                 && (!has_mixed || self.mixed_site.is_some())
