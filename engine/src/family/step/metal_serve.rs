@@ -3,7 +3,8 @@
 //!
 //! Per-family selection policies and launchers live in their family trees:
 //! `family::qwen::qwen36::metal_serve`, `family::mellum::serve`, `family::flint::metal_serve`,
-//! `family::muse_glimmer::metal_serve`, and `family::inkling::inkling2_mini::metal_serve`.
+//! `family::muse_glimmer::metal_serve`, `family::raon::raon1::serve`,
+//! `family::qwen::flash_next::metal_serve`, and `family::inkling::inkling2_mini::metal_serve`.
 //! On the qualified Apple M4 Max profile (`>= 28 GiB` Metal working set), Qwen3.6-35B-A3B GGUF
 //! (`<= 262_144`), Mellum 2.1 GGUF (`<= 32_768`), Flint v1.1 GGUF (`<= 128_000`), and Inkling 2
 //! Mini safetensors (`<= 262_144`, F16 KV) promote to native Metal by default, with explicit
