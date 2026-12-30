@@ -822,4 +822,3 @@ pub(crate) fn check_greedy_replay(
     record_device_test_passed(name);
     Ok(())
 }
-
