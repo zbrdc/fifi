@@ -445,22 +445,19 @@ pub fn default_prefix_reuse_reason(
         feature = "native-mlx",
         target_os = "macos",
         target_arch = "aarch64"
-    )) {
-        if engine.family == Q36_FAMILY {
-            return auto_mlx_prefix_reuse(engine);
-        }
+    )) && engine.family == Q36_FAMILY
+    {
+        return auto_mlx_prefix_reuse(engine);
+    }
+    // The family has no backend qualified for prefix reuse in this build: an MLX build reaches
+    // this for every family but Qwen3.6, and a build without CUDA (Vulkan, CPU) for all of them.
+    if !cfg!(all(feature = "native-cuda", target_os = "linux")) {
         return (
             false,
             format!(
                 "{} is not qualified for prefix reuse on this build",
                 engine.family
             ),
-        );
-    }
-    if !cfg!(all(feature = "native-cuda", target_os = "linux")) {
-        return (
-            false,
-            "this build has no CUDA backend, so reuse stays off".to_string(),
         );
     }
     match engine.family.as_str() {
