@@ -1008,12 +1008,9 @@ pub(crate) trait ExecutorOps {
 /// The rows a cache holds by position stay on the device, so one sequence is held at a time.
 /// The model counts a generation up when a sequence starts at position 0, and a restore drops
 /// every longer entry before a row is written over.
-fn aligned_piece_for(
-    piece: Option<usize>,
-    has_kept_bytes: bool,
-    has_disk_tier: bool,
-) -> Option<usize> {
-    if !has_kept_bytes || !has_disk_tier {
+/// Both save paths refuse a key off the lattice with or without a disk tier (#521).
+fn aligned_piece_for(piece: Option<usize>, has_kept_bytes: bool) -> Option<usize> {
+    if !has_kept_bytes {
         return None;
     }
     piece.filter(|&p| p > 1)
@@ -2058,7 +2055,6 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         aligned_piece_for(
             self.reuse.as_ref().map(|r| r.piece),
             self.step.kept_bytes().is_some(),
-            self.has_disk_tier(),
         )
     }
 
@@ -2669,7 +2665,6 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         aligned_piece_for(
             self.reuse.as_ref().map(|r| r.piece),
             self.model.kept_bytes().is_some(),
-            self.has_disk_tier(),
         )
     }
 
@@ -5914,10 +5909,11 @@ mod tests {
         let mut exec = SerialDecode::new(LatticeStepper::default(), vec![], 8, 256)
             .with_reuse_limits(8, None, |_| Ok(()), limits);
         let mut st = DecodeSession::default();
-        // When persistence (`StepDiskTier`) is not armed, `aligned_tip_checkpoint_piece` stays
-        // `None` to leave RAM-only lattice behavior untouched; when `StepDiskTier` is armed (or
-        // on explicit lattice save points), `aligned_tip_checkpoint_piece` reports the piece.
-        assert_eq!(exec.aligned_tip_checkpoint_piece(), None);
+        // No disk tier is armed here. The piece is reported all the same: the save path refuses
+        // a key off the lattice with or without one, so the worker has to end the deepest
+        // checkpoint below an unaligned boundary at a multiple of the piece (#521).
+        assert!(!exec.has_disk_tier());
+        assert_eq!(exec.aligned_tip_checkpoint_piece(), Some(8));
         let prompt1: Vec<u32> = (1..=30).collect();
         exec.reset(&mut st).unwrap();
         exec.prefill(&mut st, &prompt1[..24]).unwrap();
@@ -5938,6 +5934,14 @@ mod tests {
         let prompt2: Vec<u32> = (1..=35).collect();
         exec.reset(&mut st).unwrap();
         assert_eq!(exec.restore_prefix(&mut st, &prompt2).unwrap(), 24);
+    }
+
+    #[test]
+    fn aligned_piece_needs_kept_states_and_a_piece_above_one() {
+        assert_eq!(super::aligned_piece_for(Some(8), true), Some(8));
+        assert_eq!(super::aligned_piece_for(Some(1), true), None);
+        assert_eq!(super::aligned_piece_for(None, true), None);
+        assert_eq!(super::aligned_piece_for(Some(8), false), None);
     }
 
     #[test]

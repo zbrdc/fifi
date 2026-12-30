@@ -392,6 +392,7 @@ struct Served {
     engine: Engine,
     ran: Arc<Mutex<Ran>>,
     bundle: crate::tokenizer::TokenizerBundle,
+    piece: usize,
 }
 
 impl Served {
@@ -429,6 +430,7 @@ impl Served {
             engine,
             ran,
             bundle,
+            piece,
         }
     }
 
@@ -484,8 +486,9 @@ fn same_bits(a: &Ran, b: &Ran) -> bool {
 }
 
 /// The promise, served: request 1, then request 2 = request 1, its completion and a new turn,
-/// both with their boundary mark. Request 2 starts from the state kept at the last block
-/// boundary below request 1's tip and feeds only the rows above it. Every prompt chunk it runs
+/// both with their boundary mark. Request 2 starts from the deepest state kept below request
+/// 1's tip, its piece-aligned tip or the last block boundary, and feeds only the rows above
+/// it. Every prompt chunk it runs
 /// is a chunk of its cold start, with the logits row of that chunk bit for bit; every decoded
 /// token comes from the same logits row and is the same token, on the host sampler's path and
 /// on the device pick. The cold start itself repeats bit for bit, also over the rows another
@@ -530,10 +533,19 @@ fn a_reused_turn_has_the_bits_of_its_cold_start_with_the_same_boundary_mark() {
     );
     let warm = served.request(&second, true);
     let tip = first.len() - TAIL;
-    let kept = (tip - 1) / block_spacing_for(tip, 4_096) * block_spacing_for(tip, 4_096);
+    let block = (tip - 1) / block_spacing_for(tip, 4_096) * block_spacing_for(tip, 4_096);
+    // The deepest key the store holds below request 1's tip: the block boundary when it lies
+    // on the piece, and the piece-aligned tip the worker ends there (#521).
+    let on_piece_block = if block.is_multiple_of(served.piece) {
+        block
+    } else {
+        0
+    };
+    let kept = on_piece_block.max(tip / served.piece * served.piece);
     assert_eq!(
         warm.reused, kept,
-        "the block boundary below request 1's tip"
+        "the deepest key below request 1's tip: block {block}, piece {}",
+        served.piece
     );
     assert_eq!(
         warm.ran.chunks.first().map(|chunk| chunk.0),
