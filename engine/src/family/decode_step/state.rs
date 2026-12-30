@@ -448,7 +448,7 @@ impl ResidentState {
         ))
     }
 
-    /// Opens a fresh ledger after state allocation for fixed loads.
+    /// Opens a ledger after state allocation for static loads.
     pub(crate) fn bind_after_load(
         &self,
         ctx: &CudaContext,
