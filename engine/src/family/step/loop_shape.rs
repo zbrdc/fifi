@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// Model dimensions consumed by the shared `LoopStep` runtime and KV structural keys.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub(crate) struct LoopShape {
     pub(crate) hidden: usize,
     pub(crate) feed_forward: usize,
@@ -46,7 +46,7 @@ impl LoopShape {
 }
 
 /// YaRN-scaled MRoPE geometry of full-attention layers.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct RopePlan {
     /// Rotary dimension count (even), the first dimensions of each head.
     pub(crate) dims: usize,

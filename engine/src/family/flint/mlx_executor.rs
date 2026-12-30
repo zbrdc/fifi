@@ -77,6 +77,8 @@ pub(super) struct FlintExecutor {
     /// Capability-admitted context limit for this executor instance.
     pub(super) context_limit: u32,
     pub(super) max_seqs: usize,
+    /// Lazily resolved pack fingerprint hex for `numerical_terms`. Remains empty on default startup.
+    weights_sha: std::sync::OnceLock<Option<String>>,
 }
 
 pub(super) struct FlintSession {
@@ -349,6 +351,7 @@ impl FlintExecutor {
             prefix_retention_cap: retention_cap,
             context_limit: admitted_limit,
             max_seqs,
+            weights_sha: std::sync::OnceLock::new(),
         };
         executor.enable_canonical_disk_tier()?;
         Ok((executor, FlintSession::empty()))
@@ -1121,6 +1124,15 @@ impl ExecutorOps for FlintExecutor {
     /// The prefix-store facts of one job: entries and their charged KV bytes after the job's save
     /// points. The facts also cover the job's own restore hit and its uncached-shared observation,
     /// taken at the restore that saw the prompt, not a stale 0.
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        let weights_sha = self.weights_sha.get_or_init(|| {
+            super::park_identity::pack_fingerprint(&self.root)
+                .ok()
+                .map(|digest| crate::weights::sha256_hex(&digest))
+        });
+        flint_numerical_terms(weights_sha.as_deref(), &self.prefix_path().env)
+    }
+
     fn prefix_report(&self) -> Option<PrefixReport> {
         let stored = self.prefix.roots_len() + self.prefix.entries_len();
         let entries = u32::try_from(stored).unwrap_or(u32::MAX);
@@ -1205,6 +1217,34 @@ pub(super) struct FlintEnv {
     pub(super) coalesce_residual: bool,
     pub(super) compact_kv: bool,
     pub(super) row_invariant: bool,
+}
+
+/// Builds canonical numerical identity terms for Flint MLX from a precomputed weights digest and
+/// the effective numeric environment flags. Returns `None` without a non-empty weights digest.
+pub(super) fn flint_numerical_terms(
+    weights_sha: Option<&str>,
+    env: &FlintEnv,
+) -> Option<crate::family::execution_identity::NumericalTerms> {
+    let weights = weights_sha.filter(|sha| !sha.is_empty())?.to_owned();
+    let shape = super::mlx_state::mlx_canonical_snapshot_shape().ok()?;
+    let switches = vec![
+        format!("async_chain={}", env.async_chain),
+        format!("batch_prefill={}", env.batch_prefill),
+        format!("coalesce_residual={}", env.coalesce_residual),
+        format!("compact_kv={}", env.compact_kv),
+        format!("compile_layer={}", env.compile_layer),
+        format!("decode_attn={}", env.decode_attn),
+        format!("prefill_chain={}", env.prefill_chain),
+        format!("ring_view={}", env.ring_view),
+        format!("row_invariant={}", env.row_invariant),
+        format!("t1_flash={}", env.t1_flash),
+    ];
+    Some(shape.numerical_terms(
+        weights,
+        "flint-mlx".to_owned(),
+        crate::family::step::snapshot::StepEncoding::Canonical,
+        switches,
+    ))
 }
 
 /// The numeric-path fingerprint a stored Flint prefix binds: the context

@@ -99,6 +99,10 @@ impl LoopWeights {
         GgufProjector::new(std::sync::Arc::clone(&self.gguf))
     }
 
+    pub(crate) fn sampled_identity(&self) -> Option<String> {
+        self.gguf.sampled_identity()
+    }
+
     pub(crate) fn shape(&self) -> &LoopShape {
         &self.shape
     }

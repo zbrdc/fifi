@@ -1516,3 +1516,49 @@ fn flint_mlx_live_decode_window_parity_and_ab() {
         failures.join(" | ")
     );
 }
+
+#[test]
+fn numerical_terms_bind_weights_and_arithmetic_switches() {
+    use crate::family::execution_identity::EngineNumericalIdentity;
+    use crate::family::flint::mlx_executor::{FlintEnv, flint_numerical_terms};
+    let base_env = FlintEnv {
+        batch_prefill: 1024,
+        decode_attn: true,
+        ring_view: false,
+        prefill_chain: false,
+        compile_layer: false,
+        t1_flash: false,
+        async_chain: false,
+        coalesce_residual: false,
+        compact_kv: false,
+        row_invariant: false,
+    };
+    assert!(flint_numerical_terms(None, &base_env).is_none());
+    assert!(flint_numerical_terms(Some(""), &base_env).is_none());
+
+    let base =
+        EngineNumericalIdentity::new(flint_numerical_terms(Some("weights-a"), &base_env).unwrap());
+    let repeat =
+        EngineNumericalIdentity::new(flint_numerical_terms(Some("weights-a"), &base_env).unwrap());
+    let other_weights =
+        EngineNumericalIdentity::new(flint_numerical_terms(Some("weights-b"), &base_env).unwrap());
+    let mut compact_env = base_env.clone();
+    compact_env.compact_kv = true;
+    let diff_compact = EngineNumericalIdentity::new(
+        flint_numerical_terms(Some("weights-a"), &compact_env).unwrap(),
+    );
+    let mut row_env = base_env.clone();
+    row_env.row_invariant = true;
+    let diff_row =
+        EngineNumericalIdentity::new(flint_numerical_terms(Some("weights-a"), &row_env).unwrap());
+    let mut flash_env = base_env.clone();
+    flash_env.t1_flash = true;
+    let diff_flash =
+        EngineNumericalIdentity::new(flint_numerical_terms(Some("weights-a"), &flash_env).unwrap());
+
+    assert_eq!(base.digest, repeat.digest);
+    assert_ne!(base.digest, other_weights.digest);
+    assert_ne!(base.digest, diff_compact.digest);
+    assert_ne!(base.digest, diff_row.digest);
+    assert_ne!(base.digest, diff_flash.digest);
+}

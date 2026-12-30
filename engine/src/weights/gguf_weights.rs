@@ -552,7 +552,6 @@ impl GgufWeights {
 
     /// Optional reporting only. Do not reopen a path after the load. Do not name
     /// a partial set after a change to any backing file.
-    #[cfg(any(test, feature = "native-cuda"))]
     pub(crate) fn sampled_identity(&self) -> Option<String> {
         let unchanged = || {
             self.files.iter().enumerate().all(|(i, file)| {

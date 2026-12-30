@@ -48,7 +48,7 @@ pub(crate) const TRUNK_LAYERS: usize = 56;
 pub(crate) const PHYSICAL_LAYERS: usize = 32;
 
 /// Layer geometry and the Loop/mHC execution plan.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct LoopPlan {
     /// First loop layer (logical), inclusive.
     pub(crate) loop_start: usize,

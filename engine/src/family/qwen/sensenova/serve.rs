@@ -193,6 +193,32 @@ impl TokenStepper for HostLoopStep {
         self.pos = 0;
         Ok(())
     }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        host_numerical_terms(
+            self.weights.sampled_identity(),
+            self.weights.shape(),
+            self.weights.plan(),
+            self.weights.rope(),
+        )
+    }
+}
+
+fn host_numerical_terms(
+    weights_sha: Option<String>,
+    shape: &crate::family::step::loop_shape::LoopShape,
+    plan: &super::LoopPlan,
+    rope: &crate::family::step::loop_shape::RopePlan,
+) -> Option<crate::family::execution_identity::NumericalTerms> {
+    use crate::family::execution_identity::{NumericalTerms, digest_of};
+    let weights = weights_sha.filter(|sha| !sha.is_empty())?;
+    Some(NumericalTerms {
+        weights: Some(weights),
+        numeric_path: Some("sensenova-host-f32".to_owned()),
+        kv: Some(digest_of("sensenova-host-kv-v1", &(rope, shape))),
+        recurrence: Some(digest_of("sensenova-host-recurrence-v1", plan)),
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
@@ -229,5 +255,70 @@ mod tests {
         assert_eq!(header.header_len(), length);
         let err = select_gguf(&path).unwrap_err();
         assert!(err.describe().contains("exceeds 32 MiB"), "{err:?}");
+    }
+
+    #[test]
+    fn host_numerical_terms_bind_weights_rope_and_loop_count() {
+        use crate::family::execution_identity::EngineNumericalIdentity;
+        use crate::family::step::loop_shape::{LoopShape, RopePlan};
+        let shape = LoopShape {
+            hidden: 8,
+            feed_forward: 16,
+            heads_q: 2,
+            heads_kv: 1,
+            head_dim: 4,
+            delta_key_heads: 1,
+            delta_key_dim: 2,
+            delta_value_heads: 2,
+            delta_value_dim: 2,
+            conv_kernel: 2,
+            vocab: 11,
+            context: 512,
+            eps: 1e-6,
+        };
+        let plan = super::super::LoopPlan {
+            loop_start: 4,
+            loop_end: 28,
+            loop_count: 2,
+            mhc_start: 4,
+            mhc_end: 28,
+            mhc_iterations: 20,
+            mhc_pre_scale: 1.0,
+            mhc_fixed_identity: false,
+            recurrent: vec![true; 56],
+        };
+        let rope = RopePlan {
+            dims: 4,
+            sections: [1, 1, 0, 0],
+            freq_base: 10_000.0,
+            factor: 1.0,
+            original_context: 512,
+        };
+        assert!(host_numerical_terms(None, &shape, &plan, &rope).is_none());
+        assert!(host_numerical_terms(Some(String::new()), &shape, &plan, &rope).is_none());
+
+        let base = EngineNumericalIdentity::new(
+            host_numerical_terms(Some("weights-a".into()), &shape, &plan, &rope).unwrap(),
+        );
+        let repeat = EngineNumericalIdentity::new(
+            host_numerical_terms(Some("weights-a".into()), &shape, &plan, &rope).unwrap(),
+        );
+        let other_weights = EngineNumericalIdentity::new(
+            host_numerical_terms(Some("weights-b".into()), &shape, &plan, &rope).unwrap(),
+        );
+        let mut other_rope = rope.clone();
+        other_rope.freq_base = 1_000_000.0;
+        let diff_rope = EngineNumericalIdentity::new(
+            host_numerical_terms(Some("weights-a".into()), &shape, &plan, &other_rope).unwrap(),
+        );
+        let mut other_plan = plan.clone();
+        other_plan.loop_count = 3;
+        let diff_loop = EngineNumericalIdentity::new(
+            host_numerical_terms(Some("weights-a".into()), &shape, &other_plan, &rope).unwrap(),
+        );
+        assert_eq!(base.digest, repeat.digest);
+        assert_ne!(base.digest, other_weights.digest);
+        assert_ne!(base.digest, diff_rope.digest);
+        assert_ne!(base.digest, diff_loop.digest);
     }
 }
