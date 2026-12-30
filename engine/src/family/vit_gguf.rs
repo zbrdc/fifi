@@ -2216,13 +2216,16 @@ mod tests {
             assert_eq!(snap.reserved_credits_bytes, 0);
             assert_eq!(snap.backed_bytes, 0);
         };
-        let budget = |ledger: &Arc<ResourceLedger>, owner: ResourceOwnerId| {
+        fn budget(
+            ledger: &Arc<ResourceLedger>,
+            owner: ResourceOwnerId,
+        ) -> Option<VitLedgerBudget<'_>> {
             Some(VitLedgerBudget {
                 ledger,
                 owner,
                 domain: PhysicalMemoryDomain::DiscreteDevice,
             })
-        };
+        }
 
         let custom_mean = [0.1f32, 0.2, 0.3];
         let custom_std = [0.4f32, 0.5, 0.6];
