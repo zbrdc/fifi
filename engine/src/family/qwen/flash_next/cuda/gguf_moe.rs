@@ -1,12 +1,13 @@
-//! The MoE block of a Flash-Next GGUF on the card: the shared native block
-//! (`decode_step::moe_launch::run_moe_block`: the router, the merged expert matvecs over device ids,
-//! the batched SwiGLU and q8_1 quantize, the shared expert and the combine) over this family's
-//! buffers.
+//! The MoE block of a Flash-Next GGUF on the card. It runs the shared native block
+//! (`decode_step::moe_launch::run_moe_block`) over this family's buffers. That block runs the
+//! router, merged expert matvecs over device ids, batched SwiGLU and q8_1 quantize, shared expert
+//! and combine.
 //!
-//! The Flash-Next step hands the block the hyper-mixed row as F32 (`norm_row`) in the buffers of
-//! its own plan; the native block reads that row as a q8_1 pack, so the first launch quantizes it
-//! into a pack this struct owns, with the packs of the expert down projections and the shared
-//! expert. The routed experts are native stacks held on the card (`trunk::expert_key`).
+//! The Flash-Next step hands the block the hyper-mixed row as F32 (`norm_row`) in the buffers
+//! of its own plan. The native block reads that row as a q8_1 pack. Thus the first launch
+//! quantizes the row into a pack this struct owns. This struct also owns the packs of the
+//! expert down projections and the shared expert. The routed experts are native stacks held on
+//! the card (`trunk::expert_key`).
 
 use super::{
     gguf_stream::{ExpertCache, StreamTotals},
@@ -42,7 +43,8 @@ pub(in crate::family::qwen::flash_next) struct GgufMoe<'w> {
     moe: DeviceBuffer,
     down: DeviceBuffer,
     shared: DeviceBuffer,
-    /// The cache of the experts when they do not all fit the card; `None` when they do.
+    /// The expert cache for the case where not all experts fit the card. It is `None` where they
+    /// all fit.
     cache: Option<ExpertCache>,
     /// The phase clock of the decode step (the profile switch).
     clock: Marks,
@@ -97,7 +99,7 @@ impl<'w> GgufMoe<'w> {
         self.cache.as_ref().and_then(ExpertCache::mailbox_totals)
     }
 
-    /// What the staging has moved and used so far, when any layer streams.
+    /// What the staging moved and used so far, for runs where any layer streams.
     pub(in crate::family::qwen::flash_next) fn stream_totals(&self) -> Option<StreamTotals> {
         self.cache.as_ref().map(ExpertCache::totals)
     }

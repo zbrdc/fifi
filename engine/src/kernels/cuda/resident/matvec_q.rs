@@ -1,6 +1,6 @@
-//! The dense quantized matvec against native GGUF-layout weights: [`CudaContext::matvec_q`] queues
-//! one launch of the in-house matvec kernel for the format and returns when it is queued. It
-//! allocates nothing, copies nothing and never synchronizes.
+//! The dense quantized matvec against native GGUF-layout weights. [`CudaContext::matvec_q`] queues
+//! one launch of the in-house matvec kernel for the format and returns immediately after queuing
+//! it. It allocates nothing, copies nothing, and never synchronizes.
 //!
 //! `w` holds the file's native blocks (`[rows][k / block_size]`, one [`QuantType`] for the whole
 //! stack), `x_q8` the padded `quantize_q8_1` output of `ncols` activation rows, `y` the f32 result
@@ -8,11 +8,11 @@
 //! (the column-invariance contract: column `j` of an `ncols` launch is bit-identical to a 1-column
 //! launch).
 //!
-//! Every refusal is a `BadRequest` and happens before any native call. In order: the backend is
-//! usable; `k` is a positive multiple of the type's block size; `rows` is positive; `ncols` is in
-//! `1..=16` for Q4_K, Q5_0, Q6_K and Q8_0 (or `1..=8` for the other formats); `w`, `x_q8` and `y`
-//! hold the bytes the call uses and are 4-byte aligned; `y` overlaps neither `w` nor `x_q8`. A
-//! refused call changes nothing.
+//! Every refusal is a `BadRequest` and happens before any native call. The rules run in this order.
+//! First, the backend is usable. Second, `k` is a positive multiple of the type's block size.
+//! Third, `rows` is positive. Fourth, `ncols` is in `1..=16` for Q4_K, Q5_0, Q6_K, and Q8_0 (or
+//! `1..=8` for the other formats). Fifth, `w`, `x_q8`, and `y` hold the bytes the call uses and are
+//! 4-byte aligned. Sixth, `y` overlaps neither `w` nor `x_q8`. A refused call changes nothing.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{
@@ -35,13 +35,14 @@ use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 #[cfg(test)]
 use crate::kernels::cuda::{ADAPTER_OPERATION, TERMINAL, native_error};
 
-/// The weight formats the matvec serves; [`QuantType::ggml`] is each one's GGUF tensor type id.
-/// The dense matvec runs Q4_K, Q5_0, Q6_K, Q8_0, Q5_K, Q4_0 and Q3_K on their in-house kernels
-/// (`native/resident/matvec_q{4k,50,6k,80,5k,40,3k}.cu`), and `Iq4Xs`, `Iq4Nl`, `Iq2S`, `Iq3Xxs`,
-/// `Iq2Xxs`, `Q20`, `Iq2Xs`, `Iq3S`, `Q2K`, `Iq1S`, `Iq1M` and `Mxfp4` on the in-house codebook
-/// matvec (`native/resident/matvec_gguf.cu`), which also has the codebook arms of the dequantizing
-/// GEMM. The routed-expert matvec routes each format to either the in-house sub-warp kernel
-/// (`matvec_expert_q.cu`) or the in-house window kernel (`matvec_gguf.cu`).
+/// The weight formats that the matvec serves. [`QuantType::ggml`] is each format's GGUF tensor
+/// type id. The dense matvec runs Q4_K, Q5_0, Q6_K, Q8_0, Q5_K, Q4_0, and Q3_K on their
+/// in-house kernels (`native/resident/matvec_q{4k,50,6k,80,5k,40,3k}.cu`). It runs `Iq4Xs`,
+/// `Iq4Nl`, `Iq2S`, `Iq3Xxs`, `Iq2Xxs`, `Q20`, `Iq2Xs`, `Iq3S`, `Q2K`, `Iq1S`, `Iq1M`,
+/// and `Mxfp4` on the in-house codebook matvec (`native/resident/matvec_gguf.cu`).
+/// That codebook matvec also has the codebook arms of the dequantizing GEMM. The routed-expert
+/// matvec routes each format to either the in-house sub-warp kernel (`matvec_expert_q.cu`)
+/// or the in-house window kernel (`matvec_gguf.cu`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuantType {
     Q4K,
@@ -117,9 +118,9 @@ impl QuantType {
         )
     }
 
-    /// True for the types whose prefill GEMM is the in-house dequantizing GEMM, dense and routed:
-    /// it reads the f32 activation rows directly, so no q8_1 quantize pass feeds the role and it
-    /// imposes no q8_1 layout on a buffer it shares with vendored siblings.
+    /// True for types whose dense and routed prefill GEMM is the in-house dequantizing GEMM. It
+    /// reads the f32 activation rows directly, so no q8_1 quantize pass feeds the role. Thus it
+    /// imposes no q8_1 layout on a buffer that it shares with vendored siblings.
     pub(crate) fn uses_dequantizing_gemm(self) -> bool {
         matches!(self, Self::Q40 | Self::Q3K) || self.is_codebook()
     }
@@ -169,12 +170,13 @@ impl QuantType {
         }
     }
 
-    /// Bytes per block: Q4_K 144, Q5_0 22, Q6_K 210, Q8_0 34 (ggml-common.h static_asserts);
-    /// Q5_K 176 (d, dmin, 12 scale bytes, 32 qh bytes, 128 qs bytes); Q4_0 18 (f16 scale and
-    /// 16 code bytes); Q3_K 110 (32 hmask, 64 qs, 12 packed 6-bit scales, f16 d);
-    /// IQ4_XS 136 (f16 d, u16 scales_h, scales_l[4], 128 qs); IQ4_NL 18 and Q2_0 18 (f16 d and
-    /// 16 code bytes); IQ2_XXS 66, IQ2_XS 74, IQ2_S 82, IQ3_XXS 98, IQ3_S 110, Q2_K 84, IQ1_S 50, IQ1_M 56 (the block
-    /// layouts of `weights/gguf.rs`, the CPU oracle's sizes).
+    /// Bytes per block. Q4_K is 144, Q5_0 is 22, Q6_K is 210, and Q8_0 is 34 (ggml-common.h
+    /// static_asserts). Q5_K is 176 (d, dmin, 12 scale bytes, 32 qh bytes, 128 qs bytes). Q4_0 is
+    /// 18 (f16 scale and 16 code bytes). Q3_K is 110 (32 hmask, 64 qs, 12 packed 6-bit scales, f16
+    /// d). IQ4_XS is 136 (f16 d, u16 scales_h, scales_l[4], 128 qs). IQ4_NL is 18 and Q2_0 is 18
+    /// (f16 d and 16 code bytes). IQ2_XXS is 66, IQ2_XS is 74, IQ2_S is 82, and IQ3_XXS is 98.
+    /// IQ3_S is 110, Q2_K is 84, IQ1_S is 50, and IQ1_M is 56. These last two sentences list the
+    /// block layouts of `weights/gguf.rs`, the CPU oracle's sizes.
     pub(crate) fn block_bytes(self) -> usize {
         match self {
             Self::Q4K => 144,
@@ -247,7 +249,7 @@ pub(crate) struct MatvecCall<'b> {
     pub(crate) ncols: usize,
 }
 
-/// Validated raw ranges and dimensions of one dense matvec call.
+/// Checked raw ranges and dimensions of one dense matvec call.
 pub(super) struct PlannedMatvec<'b> {
     w: RawRange<'b>,
     x_q8: RawRange<'b>,
@@ -280,9 +282,9 @@ impl CudaContext {
         self.matvec_q_impl(stream, call)
     }
 
-    /// Column-invariant alias for [`Self::matvec_q`]: every in-house matvec kernel computes
-    /// column `j` identically regardless of `ncols` (`1..=16` for Q4_K, Q5_0, Q6_K, Q8_0;
-    /// `1..=8` for Q5_K, Q4_0, Q3_K, and codebook formats).
+    /// Column-invariant alias for [`Self::matvec_q`]. Every in-house matvec kernel computes column
+    /// `j` identically regardless of `ncols`. The range is `1..=16` for Q4_K, Q5_0, Q6_K, and Q8_0.
+    /// It is `1..=8` for Q5_K, Q4_0, Q3_K, and codebook formats.
     pub(crate) fn matvec_q_invariant(
         &self,
         stream: &DeviceStream,
@@ -486,9 +488,10 @@ impl CudaContext {
     }
 
     /// Test support of the matvec microbench: records a raw timing event behind the work queued on
-    /// `stream` and returns its opaque handle, for [`native::resident::event_elapsed_ms_raw`].
-    /// The handle is destroyed by [`Self::bench_destroy`]. This rides `launch_on` so the raw
-    /// stream never leaves the native tree; it queues nothing but the event record.
+    /// `stream`. It returns the event's opaque handle for
+    /// [`native::resident::event_elapsed_ms_raw`]. [`Self::bench_destroy`] destroys the handle.
+    /// This rides `launch_on` so the raw stream never leaves the native tree. It queues nothing
+    /// except the event record.
     #[cfg(test)]
     pub(crate) fn bench_mark(&self, stream: &DeviceStream) -> Result<usize, EngError> {
         self.launch_on(stream, |raw| {

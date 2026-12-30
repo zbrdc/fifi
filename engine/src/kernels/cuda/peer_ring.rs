@@ -1,13 +1,12 @@
 //! The peer mailbox ring: one mailbox allocation per device, and the
 //! exchange that turns per-device partial rows into the replicated row.
 //!
-//! The protocol and slot layout are stated in `native/abi_ring.h`; this
-//! module owns the layout arithmetic (pure, in [`MailboxLayout`]) and the
-//! mailbox allocations. An exchange publishes every device's partial into
-//! every peer's slot, then each device waits and sums locally, so a
-//! finished exchange leaves the identical full row on every device. The
-//! sequence advances once per exchange and the slot parity follows it, so
-//! a slot is only reused two exchanges later and never needs clearing.
+//! The protocol and slot layout are stated in `native/abi_ring.h`. This module owns the layout
+//! arithmetic (pure, in [`MailboxLayout`]) and the mailbox allocations. An exchange publishes
+//! every device's partial into every peer's slot. Then each device waits and sums locally, so a
+//! finished exchange leaves the identical full row on every device. The sequence advances once per
+//! exchange and the slot parity follows it. Thus a slot is only reused two exchanges later
+//! and never needs clearing.
 //!
 //! Slot reuse requires the stream contract stated in `native/abi_ring.h`:
 //! all ring work for one device is queued in exchange order on one stream.
@@ -17,14 +16,12 @@
 //! card stack's callers offer opt-in host or cross-device event
 //! synchronization for this case.
 //!
-//! [`PeerRing::reset`] re-zeroes every mailbox and restarts the sequence;
-//! it is the session boundary. It also serves the (practically unreachable)
-//! sequence exhaustion, which `exchange_sum` refuses rather than wrapping
-//! into a slot a peer might still read. Construction does not enable peer
-//! access: `peer::enable_peer_access` runs first, at engine start. Two
-//! contexts on one physical device are a legal ring (the addresses are
-//! ordinary allocations then), which is how the protocol is tested on a
-//! single-card box.
+//! [`PeerRing::reset`] re-zeroes every mailbox and restarts the sequence. It is the session
+//! boundary. It also serves the (practically unreachable) sequence exhaustion, which `exchange_sum`
+//! refuses rather than wrapping into a slot a peer might still read. Construction does not enable
+//! peer access: `peer::enable_peer_access` runs first, at engine start. Two contexts on one
+//! physical device are a legal ring (the addresses are ordinary allocations then). This is how the
+//! protocol is tested on a single-card box.
 
 #![cfg_attr(
     not(test),
@@ -65,9 +62,9 @@ const VALUE_BYTES: usize = 4;
 /// the status word says so instead of hanging the device.
 pub(crate) const TIMEOUT_CYCLES: u64 = 1_700_000_000;
 
-/// The status bit a wait sets when a peer never published.
+/// The status bit a wait sets for a peer that never published.
 pub(crate) const STATUS_TIMEOUT: u32 = native::peer_ring::STATUS_TIMEOUT;
-/// The status bit a wait sets when a received fp16 payload overflowed.
+/// The status bit a wait sets for a received fp16 payload that overflowed.
 pub(crate) const STATUS_OVERFLOW: u32 = native::peer_ring::STATUS_OVERFLOW;
 
 fn bad(message: String) -> EngError {
@@ -333,8 +330,8 @@ struct HostStagingBuffers {
 /// Transactional pinned + device staging owner for host-staged peer routes.
 ///
 /// Acquires host and device `ResourceLedger` reservations (`ResourceCategory::StagingBuffers`)
-/// and fail-closed `HostFacts::admit_payload` approval before allocating buffers, settles actual
-/// materialized backing without double-counting, and drains every queued asynchronous transfer
+/// and fail-closed `HostFacts::admit_payload` approval before allocating buffers. Settles actual
+/// materialized backing without double-counting. Drains every queued asynchronous transfer
 /// before releasing commitments on drop.
 struct HostStaging {
     buffers: RefCell<HostStagingBuffers>,
@@ -616,9 +613,9 @@ pub(crate) struct PeerRing {
     host_staging: Option<HostStaging>,
 }
 
-/// Resolves whether the paired MoE sum exchange (`INFERENCE_CUDA_P2P_COMBINE_MOE_SUM`)
-/// is enabled. Opt-in (`=1`/`true`/`on`/`yes`) and default-off (`false`) until physical
-/// 2-/3-GPU qualification; `=0` rolls back explicitly.
+/// Resolves whether the paired MoE sum exchange (`INFERENCE_CUDA_P2P_COMBINE_MOE_SUM`) is enabled.
+/// Opt-in (`=1`/`true`/`on`/`yes`) and default-off (`false`) until physical 2-/3-GPU qualification.
+/// `=0` rolls back explicitly.
 pub(crate) fn combine_moe_sum_for(raw: Option<&std::ffi::OsStr>) -> bool {
     raw.and_then(|v| v.to_str())
         .and_then(crate::env_switch::parse_bool_word_yes_no)
@@ -662,8 +659,8 @@ impl PeerRing {
         Self::new_with_routes(contexts, max_values, routes)
     }
 
-    /// Allocates and zeroes one mailbox per context using directional per-pair routes,
-    /// constructing a fresh [`ResourceLedger`] if host staging is needed.
+    /// Allocates and zeroes one mailbox per context using directional per-pair routes. Constructs a
+    /// fresh [`ResourceLedger`] for any required host staging.
     pub(crate) fn new_with_routes(
         contexts: &[CudaContext],
         max_values: usize,
@@ -1167,17 +1164,14 @@ impl PeerRing {
         Ok(())
     }
 
-    /// Queues one exchange: every device publishes `partials[i]` to its
-    /// peers, then waits and writes the full sum to `outs[i]`. All slices are
-    /// per-device, in ring order; every buffer must hold `count` f32 values
-    /// (and each `statuses[i]` one u32, zeroed by the caller, which the wait
-    /// ORs its outcome into). The caller MUST read every status word before
-    /// using any `outs[i]`: on timeout the wait writes nothing, so the row
-    /// still holds a previous exchange's valid result, and an overflow bit
-    /// means a peer partial saturated in fp16. Any nonzero status poisons
-    /// the token; there is no valid row. On one device the exchange
-    /// degenerates to the wait-sum over zero peers, an in-order copy of the
-    /// partial row.
+    /// Queues one exchange: every device publishes `partials[i]` to its peers, then waits
+    /// and writes the full sum to `outs[i]`. All slices are per-device, in ring order. Every buffer
+    /// must hold `count` f32 values (and each `statuses[i]` one u32, zeroed by the caller,
+    /// which the wait ORs its outcome into). The caller MUST read every status word before using
+    /// any `outs[i]`. On timeout the wait writes nothing, so the row still holds a previous
+    /// exchange's valid result. An overflow bit means a peer partial saturated in fp16. Any nonzero
+    /// status poisons the token. There is no valid row. On one device the exchange degenerates to
+    /// the wait-sum over zero peers, an in-order copy of the partial row.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn exchange_sum(
         &self,
@@ -1340,12 +1334,11 @@ impl PeerRing {
         Ok(())
     }
 
-    /// Queues one broadcast: device `source_card` publishes `count` f32
-    /// values of `src` into every device's mailbox (its own included), and
-    /// every device copies them to `outs[i]`. The copy is bit-exact, so
-    /// integer payloads (router picks) ride bit-cast through f32. Status
-    /// handling is the exchange's: read every `statuses[i]` before using
-    /// any output; a timeout leaves the previous contents in place.
+    /// Queues one broadcast: device `source_card` publishes `count` f32 values of `src` into every
+    /// device's mailbox (its own included). Every device then copies them to `outs[i]`. The copy is
+    /// bit-exact, so integer payloads (router picks) ride bit-cast through f32. Status handling is
+    /// the exchange's: read every `statuses[i]` before using any output. A timeout leaves the
+    /// previous contents in place.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn broadcast(
         &self,
@@ -1399,13 +1392,11 @@ impl PeerRing {
         Ok(())
     }
 
-    /// Queues one all-gather of a row dealt across devices: device `i`
-    /// computed the values `ranges[i]` of a `total` row (its new K or V
-    /// slice, say) in `parts[i]`; afterwards every `outs[i]` holds the full
-    /// row, each slice at its range offset. Only the new row moves —
-    /// anything accumulated from earlier rows already lives in every
-    /// replica. Ranges must be in ring order and exactly tile `total`.
-    /// Status handling is the exchange's.
+    /// Queues one all-gather of a row dealt across devices. Device `i` computed the values
+    /// `ranges[i]` of a `total` row (its new K or V slice, say) in `parts[i]`. Afterwards every
+    /// `outs[i]` holds the full row, each slice at its range offset. Only the new row moves —
+    /// anything accumulated from earlier rows already lives in every replica. Ranges must be in
+    /// ring order and exactly tile `total`. Status handling is the exchange's.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn all_gather_row(
         &self,
@@ -1529,8 +1520,8 @@ impl PeerTransportGroup {
     }
 
     /// Opens a peer transport group sharing an optional caller-supplied [`ResourceLedger`]
-    /// (for example from `ResidencyManager` or `TierPlan`), falling back to one ledger over
-    /// the opened CUDA contexts when none is supplied.
+    /// (for example from `ResidencyManager` or `TierPlan`). Without a supplied ledger, the call
+    /// falls back to one ledger over the opened CUDA contexts.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with_ledger(
         devices: &[usize],

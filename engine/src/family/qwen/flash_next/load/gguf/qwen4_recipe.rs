@@ -1,19 +1,20 @@
 //! The published Qwen4 checkpoint as the shared recipe's layer list.
 //!
 //! This is the descriptor half of the execution-inheritance migration recorded in
-//! `docs/plans/qwen-family-unification.md`: the shared step takes `family::step::recipe::Layer`s,
-//! and this module builds them for `qwen4exp` from the family spec and the file's own tensor
-//! table. It is host-only and reads no weights, so it answers what the shared path can express
-//! for Qwen4 before any device work depends on the answer.
+//! `docs/plans/qwen-family-unification.md`. The shared step takes `family::step::recipe::Layer`s.
+//! This module builds them for `qwen4exp` from the family spec and the file's own tensor table. It
+//! is host-only and reads no weights. Thus it answers what the shared path can express for Qwen4
+//! before any device work depends on the answer.
 //!
-//! The recipe-and-map side is already proven: `tests.rs::the_published_file_serves_the_qwen4_recipe`
-//! checks every role against the published file with n-gram rows folded in, and every one of its
-//! 882 tensors is named by the map. What nothing proves yet is that `Recipe::layers` — the list
-//! the shared step actually runs — builds for this file, and what it refuses.
+//! The recipe-and-map side is already proven.
+//! `tests.rs::the_published_file_serves_the_qwen4_recipe` checks every role against the published
+//! file with n-gram rows folded in. The map names every one of its 882 tensors. What nothing proves
+//! yet is that `Recipe::layers` — the list the shared step actually runs — builds for this file,
+//! and what it refuses.
 //!
-//! What the shared recipe already carries for this checkpoint: forty visits with a QSA layer
-//! every fourth, the gated hyper-connection site over `hc_*`, the fused delta inputs, the routed
-//! feed-forward over `ffn_*`, and the indexer's projections and norms.
+//! What the shared recipe already carries for this checkpoint: forty visits with a QSA layer every
+//! fourth, and the gated hyper-connection site over `hc_*`. It also carries the fused delta inputs,
+//! the routed feed-forward over `ffn_*`, and the indexer's projections and norms.
 //! [`step::qwen4_step_plan`] resolves both the forty shared layers and the layer-1 n-gram input
 //! rows. [`step::qwen4_input_rows`] names the input rows on their own.
 
@@ -64,8 +65,8 @@ mod step {
         recipe_for(model)?.layers(model.map())
     }
 
-    /// What a step stages to fold Qwen4's n-gram rows in: the six PLE tensors of the file's
-    /// configured PLE layer and the table their rows come from.
+    /// What a step stages to fold Qwen4's n-gram rows in. This covers the six PLE tensors of the
+    /// file's configured PLE layer and the table their rows come from.
     pub(in super::super::super) fn qwen4_input_rows(
         model: &GgufModel,
     ) -> Result<NgramInput, EngError> {

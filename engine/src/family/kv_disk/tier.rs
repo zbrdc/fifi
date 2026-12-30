@@ -1,9 +1,8 @@
-//! The tier that sits between a family's host prefix store and the disk cache: when to spill
-//! (only past a watermark of the store), how a held slot is copied out in chunks between the
-//! engine's other work, what a graceful stop writes and how long it may wait, when writes back
-//! off, and how a verified read lands in a slot. The family supplies the slot bytes
-//! (`SlotBytes`), the layout of an entry (`SlabLayout`) and its own prefix store; the tier owns
-//! the queue, the counters and the policy, so every family that wires it behaves the same.
+//! The tier between a family's host prefix store and the disk cache. It governs spilling (only past
+//! a store watermark), chunked slot copies between other engine work, and graceful-stop writes
+//! and wait limits. It also governs write backoff and how a verified read lands in a slot. The
+//! family supplies slot bytes (`SlotBytes`), entry layout (`SlabLayout`), and its own prefix store.
+//! The tier owns the queue, the counters, and the policy, so every wired family behaves the same.
 
 use super::{
     CHUNK_BYTES, Candidate, Capture, KvDisk, OpenReport, Push, Put, ReadStats, Resolved, Run,
@@ -32,8 +31,8 @@ pub(crate) const PUMP_EMIT_BYTES: usize = 4 << 20;
 pub(crate) const PUMP_EMIT_MIN_BYTES: usize = 1 << 20;
 /// Bytes copied per idle poll (upper bound).
 pub(crate) const PUMP_IDLE_BYTES: usize = 64 << 20;
-/// Tri-state override for adaptive phase-aware spill-drain emission budgets (`=0` rolls back to
-/// fixed `PUMP_EMIT_BYTES` across all phases; default enabled on qualified paths).
+/// Tri-state override for adaptive phase-aware spill-drain emission budgets. `=0` rolls back to
+/// fixed `PUMP_EMIT_BYTES` across all phases. Default enabled on qualified paths.
 pub(crate) const KV_DISK_ADAPTIVE_PUMP_VAR: &str = "FIFI_KV_DISK_ADAPTIVE_PUMP";
 
 /// Execution phase controlling how aggressively background spill writes may advance.
@@ -57,15 +56,15 @@ pub(crate) struct AdaptivePumpInputs {
     pub(crate) write_bps: f64,
     /// Current storage contention or runtime degradation state.
     pub(crate) contention: crate::family::mem::resource_cost::ContentionState,
-    /// True when host RAM headroom is tight.
+    /// True for tight host RAM headroom.
     pub(crate) memory_short: bool,
     /// Tri-state switch (`env_override.unwrap_or(qualified_default)`).
     pub(crate) adaptive_enabled: bool,
 }
 
-/// Whether adaptive phase-aware spill draining is enabled. An unset variable keeps the
-/// qualified default on; an unrecognized or non-UTF-8 value fails closed to disabled and
-/// warns once, so a typo can never silently enable the adaptive pump.
+/// Whether adaptive phase-aware spill draining is enabled. An unset variable keeps the qualified
+/// default on. An unrecognized or non-UTF-8 value fails closed to disabled and warns once. Thus a
+/// typo can never silently enable the adaptive pump.
 pub(crate) fn adaptive_pump_enabled() -> bool {
     crate::env_switch::rollback_default_on(KV_DISK_ADAPTIVE_PUMP_VAR)
 }
@@ -201,12 +200,12 @@ const WRITE_FAILURES_BEFORE_PAUSE: u32 = 3;
 const WRITE_PAUSE: Duration = Duration::from_secs(600);
 /// Rolling window for detecting disk-cache write/eviction thrashing.
 const THRASH_WINDOW: Duration = Duration::from_secs(60);
-/// Cooldown applied to background (`Watermark`/`Budget`) spills when eviction-storm thrashing fires.
+/// Cooldown applied to background (`Watermark`/`Budget`) spills during eviction-storm thrashing.
 const THRASH_COOLDOWN: Duration = Duration::from_secs(30);
 /// Evictions within `THRASH_WINDOW` alongside `> quota / 2` written bytes that trigger cooldown.
 const THRASH_EVICTION_THRESHOLD: u64 = 4;
-/// Minimum write throughput (50 MiB/s) required to allow background `Periodic` spills; slower or
-/// severely throttled drives skip periodic intermediates and persist tips only.
+/// Minimum write throughput (50 MiB/s) required to allow background `Periodic` spills. Slower
+/// or severely throttled drives skip periodic intermediates and persist tips only.
 pub(super) const SLOW_DISK_PERIODIC_FLOOR_BPS: f64 = 50.0 * 1024.0 * 1024.0;
 pub(super) use super::HEALTHY_DEFAULT_PROBE_FLOOR_BPS;
 
@@ -255,7 +254,7 @@ impl ThrashGuard {
     }
 }
 
-/// Why an entry goes to disk. The disk is used only when pinned memory is short.
+/// Why an entry goes to disk. The disk serves only under short pinned memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reason {
     /// The store passed its watermark: this is one of the entries the next saves push out.
@@ -277,7 +276,7 @@ impl Reason {
 }
 
 /// The bytes of a held slot, read without moving them. The pinned buffer is the only production
-/// source; a test supplies memory.
+/// source. A test supplies memory.
 pub(crate) trait SlotBytes {
     fn read(&self, at: usize, out: &mut [u8]) -> Result<(), EngError>;
 }
@@ -398,7 +397,7 @@ pub(crate) struct DiskTier {
     paused_until: Option<Instant>,
     /// Sliding-window anti-thrash guard for background spills.
     thrash: ThrashGuard,
-    /// Outcome recorded by the latest graceful-stop drain, if any.
+    /// Outcome recorded by the latest graceful-stop drain, as an option.
     pub(crate) last_drain_outcome: Option<DrainOutcome>,
 }
 
@@ -483,9 +482,9 @@ impl DiskTier {
         }
     }
 
-    /// Records one failed write; invalidates any cached healthy probe and marks runtime storage
-    /// degraded immediately, and after `WRITE_FAILURES_BEFORE_PAUSE` in a row drops what waits
-    /// and pauses, with one line instead of one per save.
+    /// Records one failed write. It invalidates any cached healthy probe and marks runtime storage
+    /// degraded immediately. After `WRITE_FAILURES_BEFORE_PAUSE` failures in a row, it drops
+    /// waiting spills, pauses, and emits one line instead of one per save.
     pub(crate) fn note_failure(&mut self, now: Instant) {
         let label = self.label;
         self.counters.failed += 1;
@@ -504,8 +503,9 @@ impl DiskTier {
         }
     }
 
-    /// When no pinned slot is free and spills hold them, drops the spills (counted) so a save or
-    /// a restore can take a slot instead of failing or waiting. Returns how many were dropped.
+    /// Drops queued and in-progress spills (counted) where no pinned slot is free and spills hold
+    /// them. A save or restore can then take a slot instead of failing or waiting. Returns how many
+    /// spills were dropped.
     pub(crate) fn drop_spills_for_slots(&mut self, free_slots: usize, needed_by: &str) -> usize {
         let label = self.label;
         if free_slots > 0 {
@@ -970,10 +970,10 @@ impl DiskTier {
         }
     }
 
-    /// Reads `candidate` from disk, handing every verified byte to `place` (slab offset, bytes).
-    /// A miss is logged and counted. The error says whether the entry was damaged or gone and
-    /// has been removed, so another lookup may name a shorter stored prefix; any other miss
-    /// leaves the prompt to a cold prefill.
+    /// Reads `candidate` from disk, handing every verified byte to `place` (slab offset, bytes). A
+    /// miss is logged and counted. The error states whether the entry was damaged or gone and has
+    /// been removed, letting another lookup name a shorter stored prefix. Any other miss leaves the
+    /// prompt to a cold prefill.
     pub(crate) fn read_into(
         &mut self,
         candidate: &Candidate,
@@ -1188,10 +1188,10 @@ impl DiskTier {
         false
     }
 
-    /// Adds a spill behind the copy in progress, returning `true` when queued. A waiting tip that
-    /// the new tip extends is dead; a full queue drops its least valuable entry (a periodic one
-    /// before a tip, oldest first), or the offer itself when it is a periodic entry and every
-    /// waiter is a tip.
+    /// Adds a spill behind the copy in progress, returning `true` on enqueue. A waiting tip
+    /// extended by the new tip is dead. A full queue drops its least valuable entry (periodic
+    /// before tip, oldest first). A periodic offer into a full queue of only tips is
+    /// dropped instead.
     pub(crate) fn enqueue(&mut self, offer: Held) -> bool {
         if self.has_scoped(&offer.key, offer.tenant_scope.as_deref()) {
             return false;
@@ -1318,8 +1318,8 @@ pub(crate) fn spill_picks_shared(entries: &[SharedStored<'_>], want: usize) -> V
     (0..limit).filter(|&at| !dead[at]).collect()
 }
 
-/// Which stored entries a graceful stop writes: the live tips, newest first. What is not a tip is
-/// left out; a tip that a longer tip extends is dead.
+/// Which stored entries a graceful stop writes: the live tips, newest first. Non-tips are left out.
+/// A tip extended by a longer tip is dead.
 pub(crate) fn stop_picks(entries: &[Stored<'_>]) -> Vec<usize> {
     let dead = dead_tip_flags_with(
         entries.len(),
@@ -1353,18 +1353,18 @@ pub(crate) fn stop_picks_shared(entries: &[SharedStored<'_>]) -> Vec<usize> {
         .collect()
 }
 
-/// Whether the host's memory is short: `available`, the host memory a stored entry may still
-/// take as the family reads it (`HostFamily::host_available`: the room a save of an entry is
-/// admitted against, bounded by a budget of the family's own where it keeps one), is under
-/// `reserve` (the headroom the start plan keeps) plus one more entry.
-/// A host whose memory cannot be read counts as short, so no entry is lost for lack of a look.
+/// Reports whether `available`, the host memory a stored entry may still take, is under `reserve`
+/// (headroom kept by the start plan) plus one more entry. The family reads that memory via
+/// `HostFamily::host_available`. The family admits a save against that memory, bounded by its own
+/// budget where it keeps one. A host whose memory cannot be read counts as short, so no entry is
+/// lost for lack of a look.
 pub(crate) fn host_memory_is_short(available: Option<u64>, reserve: u64, entry_bytes: u64) -> bool {
     available.is_none_or(|available| available < reserve.saturating_add(entry_bytes))
 }
 
-/// Runs `once` up to `attempts` times, again only while it reports that the entry it tried was
-/// damaged and removed, so a damaged tip falls back to the next stored prefix and not to a cold
-/// prefill. Returns how many lookups ran.
+/// Runs `once` up to `attempts` times, repeating only while it reports a damaged and removed entry.
+/// Thus a damaged tip falls back to the next stored prefix, not a cold prefill. Returns how many
+/// lookups ran.
 pub(crate) fn retry_while_removed(attempts: usize, mut once: impl FnMut() -> bool) -> usize {
     let mut ran = 0;
     while ran < attempts {
@@ -1376,8 +1376,9 @@ pub(crate) fn retry_while_removed(attempts: usize, mut once: impl FnMut() -> boo
     ran
 }
 
-/// The first line of a started tier: where it lives, how much it may hold, what it found, what it
-/// keeps (the conversations' exact tokens), how to turn it off, and how long a stop may wait.
+/// The first line of a started tier: location, capacity, existing state, and contents (the
+/// conversations' exact tokens). It also states how to turn the tier off and how long a stop
+/// may wait.
 pub(crate) fn start_line(
     label: &str,
     resolved: &Resolved,
@@ -1410,10 +1411,10 @@ pub(crate) fn start_line(
     )
 }
 
-/// The tier facts of a restore that covered `covered` tokens, for the request log: the lifetime
-/// totals of the disk tier (written, dropped, missed, failed), and the source of the restore. `source` is the memory tier that
-/// served it (`None` when the family does not say, which reads as `fallback`); a restore that
-/// promoted a disk entry names the disk and what the read cost.
+/// Tier facts for a restore covering `covered` tokens, for the request log. Reports lifetime
+/// disk-tier totals (written, dropped, missed, failed) and the restore source. `source` names the
+/// memory tier that served the restore (`None` leaves it unspecified and reads as `fallback`).
+/// A restore that promoted a disk entry names the disk and read cost.
 pub(crate) fn restore_report(
     disk: Option<&mut DiskTier>,
     covered: usize,
@@ -1452,8 +1453,8 @@ pub(crate) fn restore_report(
     tier
 }
 
-/// What a stop that waits `bound` runs into: the shortest stop timeouts of the usual service
-/// managers, whose kill would come first and leave the newest tip unwritten.
+/// What a stop waiting `bound` runs into: the shortest timeouts of usual service managers. Their
+/// kill would come first and leave the newest tip unwritten.
 pub(crate) fn stop_timeout_note(bound: Duration) -> String {
     if bound > Duration::from_secs(90) {
         "; longer than systemd's default 90 s and Docker's default 10 s stop timeouts, which would end the process first".to_owned()
@@ -1498,8 +1499,8 @@ impl Counters {
     }
 }
 
-/// Reads the next chunk of at most `max` bytes from the held slot into a namespace-scoped
-/// recycled `CHUNK_BYTES` buffer when available. Returns `(buffer, valid_len, done)`.
+/// Reads the next chunk of at most `max` bytes from the held slot into a namespace-scoped recycled
+/// `CHUNK_BYTES` buffer where available. Returns `(buffer, valid_len, done)`.
 fn copy_chunk(
     cache: &KvDisk,
     copying: &mut Copying,

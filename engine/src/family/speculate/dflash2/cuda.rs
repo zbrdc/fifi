@@ -1,12 +1,12 @@
 //! GPU-resident CUDA execution backend for the shared DFlash2 block drafter.
 //!
 //! Uploads all `2 + 9 * block_count` projection matrices (`fc.weight`, `selector_hidden.weight`,
-//! and per-layer attention/FFN/conv projections) plus the `2 + 6 * block_count` F32 norm and
-//! `conv_base` tensors, along with per-layer device ring KV caches and reusable scratch buffers.
+//! and per-layer attention/FFN/conv projections). Also uploads the `2 + 6 * block_count` F32 norm
+//! and `conv_base` tensors, per-layer device ring KV caches, and reusable scratch buffers.
 //! [`Dflash2Cuda::enqueue_hidden_and_selector`] runs the full multi-layer DFlash2 forward pass
-//! and `selector_hidden` projection on a single CUDA stream with zero inter-layer host
-//! round-trips, signaling `hidden_ready` right after `output_norm` so the target head stream can
-//! consume `self.ws.x` without a D2H/H2D round-trip.
+//! and `selector_hidden` projection on a single CUDA stream with zero inter-layer host round-trips.
+//! It signals `hidden_ready` right after `output_norm` so the target head stream can consume
+//! `self.ws.x` without a D2H/H2D round-trip.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -665,10 +665,10 @@ impl Dflash2Cuda {
         Ok(())
     }
 
-    /// Runs the full GPU-resident DFlash2 forward pass with incremental device KV caching and
-    /// computes `selector_hidden` for the `count` draft positions (`1..=count`), recording
-    /// `hidden_ready` immediately after `output_norm` so the draft head can consume `self.ws.x`
-    /// on its own stream while `selector_hidden` executes on `self.stream`.
+    /// Runs the full GPU-resident DFlash2 forward pass with incremental device KV caching
+    /// and computes `selector_hidden` for the `count` draft positions (`1..=count`). Records
+    /// `hidden_ready` immediately after `output_norm` so the draft head can consume `self.ws.x` on
+    /// its own stream while `selector_hidden` executes on `self.stream`.
     pub(crate) fn enqueue_hidden_and_selector(
         &mut self,
         cuda: &CudaContext,
@@ -1138,10 +1138,11 @@ impl Dflash2Cuda {
             .collect())
     }
 
-    /// Consumes `self.ws.x[1..=count]` directly on `output`'s stream via `hidden_ready` when
-    /// supported, avoiding the hidden-state D2H/H2D round-trip. Falls back to reading `self.ws.x`
-    /// only when `project_device_top_k` returns `Ok(None)`. Always drains `self.stream` before
-    /// returning so `self.ws.x` and `self.ws.sel` are quiescent for the next step.
+    /// Where supported, consumes `self.ws.x[1..=count]` directly on `output`'s stream via
+    /// `hidden_ready`, avoiding the hidden-state D2H/H2D round-trip. Falls back to reading
+    /// `self.ws.x` only for an `Ok(None)` result from `project_device_top_k`. Always drains
+    /// `self.stream` before returning so `self.ws.x` and `self.ws.sel` are quiescent for the
+    /// next step.
     pub(crate) fn project_draft_top_k_and_read_selector(
         &self,
         config: &Dflash2Config,

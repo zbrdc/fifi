@@ -1,4 +1,4 @@
-//! Device tests (3090) of the router wrapper at seam 1: the Rust wrapper against the C entry
+//! Device tests (3090) of the router wrapper at seam 1. Tests the Rust wrapper against the C entry
 //! against the kernels, checked against two host references written here. `ref_f64` is the rule in
 //! f64 (logits, softmax, rank by logit then lower index, weights, gate). `route_f32` is the f32
 //! rule of `route_experts` (libm `exp`, sequential sums) applied to the logits the device wrote.
@@ -597,9 +597,9 @@ fn router_breaks_ties_to_the_lower_index() {
     assert_eq!(rig.read_weights()[0], 1.0, "underflow: weight of the first");
 }
 
-/// 512 experts (16 per lane): ties across lanes and across the two halves of a lane's slots go
-/// to the lower index, experts in the upper half are found, and a non-finite logit in the upper
-/// half or in the partial slot of 257 experts faults the row.
+/// 512 experts (16 per lane): ties across lanes and across the two halves of a lane's slots go to
+/// the lower index. Experts in the upper half are found. A non-finite logit in the upper half or in
+/// the partial slot of 257 experts faults the row.
 #[test]
 fn router_ranks_and_flags_512_experts() {
     if !testkit::device_present("router_ranks_and_flags_512_experts") {
@@ -648,8 +648,9 @@ fn whole_range(buffer: &DeviceBuffer) -> Result<DeviceRange<'_>, EngError> {
     buffer.range(0, buffer.bytes())
 }
 
-/// The f32 sigmoid rule of the split select: `p = 1 / (1 + exp(-x))`, the top `k` by `p` (the
-/// lower index on a tie), weights `p_i` over the sequential sum of the selected `p` in rank order.
+/// The f32 sigmoid rule of the split select: `p = 1 / (1 + exp(-x))`, and the top `k` by `p` (the
+/// lower index on a tie). The weights are `p_i` over the sequential sum of the selected `p` in
+/// rank order.
 fn sigmoid_route(logits: &[f32], top_k: usize) -> (Vec<i32>, Vec<f32>) {
     let p: Vec<f32> = logits.iter().map(|x| 1.0 / (1.0 + (-x).exp())).collect();
     let mut order: Vec<usize> = (0..p.len()).collect();
@@ -694,10 +695,10 @@ fn select_on_device(
     ))
 }
 
-/// The split sigmoid select (`router_sigmoid_select_rows`) above 256 experts, where a lane holds
-/// 16: three rows of distinct logits 1/64 apart at 300 and 512 experts against the f32 rule
-/// (ids equal in rank order, weights within the R1 bound), and a NaN logit at expert 299 or 511
-/// in row 1 faults that row only.
+/// The split sigmoid select (`router_sigmoid_select_rows`) above 256 experts, where a lane
+/// holds 16. Tests three rows of distinct logits 1/64 apart at 300 and 512 experts against the
+/// f32 rule. The ids are equal in rank order, and weights stay within the R1 bound. A NaN logit
+/// at expert 299 or 511 in row 1 faults that row only.
 #[test]
 fn router_sigmoid_select_ranks_and_flags_above_256_experts() -> Result<(), EngError> {
     if !testkit::device_present("router_sigmoid_select_ranks_and_flags_above_256_experts") {
@@ -874,8 +875,8 @@ fn router_sigmoid_select_ranks_by_bias_under_both_profiles() -> Result<(), EngEr
     Ok(())
 }
 
-/// Multi-warp fast biased sigmoid selectors (32 < n_expert <= 256, MaxPer 1..=4 covering
-/// 33/8 Inkling-2, 40/4, 128/16, 160/16 MiniCPM5, 256/16, and 256/32) match host top-k ranking
+/// Multi-warp fast biased sigmoid selectors cover 32 < n_expert <= 256 with MaxPer 1..=4 (33/8
+/// Inkling-2, 40/4, 128/16, 160/16 MiniCPM5, 256/16, and 256/32). They match host top-k ranking
 /// (including ties, logit=1.0f exp(-1) precision, and extreme -200.0 underflow) and weight
 /// normalization under both KernelRounded and HostRounded (bit-exact for HostRounded).
 #[test]
@@ -1176,8 +1177,8 @@ fn router_is_deterministic() {
 
 // ---------------------------------------------------------------- T8
 
-/// Gaussian values, about one in 32 of them scaled up or down by 1000, so that a sum loses
-/// different bits in different orders and a change of summation order shows in the logits.
+/// Gaussian values, about one in 32 of them scaled up or down by 1000. Thus a sum loses
+/// different bits in different orders, so a change of summation order shows in the logits.
 fn wide(rng: &mut Rng, len: usize, scale: f64) -> Vec<f32> {
     (0..len)
         .map(|_| {
@@ -1239,9 +1240,9 @@ fn logits_by_single_rows(rig: &Rig<'_>, rows: usize) -> Vec<u8> {
 }
 
 /// The logits of the first `m` rows of the rig from one call: the tiled kernel from 8 rows on.
-/// The whole logits buffer is poisoned first and must still be poison past the `m` rows of the
-/// call, so a store for a token past `m` (the last tile of tokens is partial) is caught. A rig with
-/// more rows than `m` therefore gives that check real room.
+/// First, the whole logits buffer is poisoned and must stay poison past the `m` call rows. Thus a
+/// store for a token past `m` (the last tile of tokens is partial) is caught. A rig with more rows
+/// than `m` therefore gives that check real room.
 fn logits_by_one_call(rig: &Rig<'_>, m: usize) -> Vec<u8> {
     let s = rig.shape;
     let batch = shape(s.hidden, s.n_expert, s.top_k, m);
@@ -1275,8 +1276,9 @@ fn logits_by_one_call(rig: &Rig<'_>, m: usize) -> Vec<u8> {
 /// The largest row count of the sweep of the Qwen3.6 test: a chunk of the largest prefill tier.
 const SWEEP_MAX: usize = 2048;
 
-/// The row counts of a sweep up to `max`: every count from 1 to 64, then the edges of the warp tile
-/// (8 tokens) and of the block tile (16 tokens) at larger sizes, and the prefill chunk sizes.
+/// The row counts of a sweep up to `max`. Includes every count from 1 to 64. Then includes the
+/// edges of the warp tile (8 tokens) and block tile (16 tokens) at larger sizes, and the prefill
+/// chunk sizes.
 fn swept_row_counts(max: usize) -> Vec<usize> {
     let mut counts: Vec<usize> = (1..=64).collect();
     for (tokens, tiles) in [(8, [10, 16, 32, 64, 128]), (16, [8, 16, 32, 64, 128])] {
@@ -1297,13 +1299,13 @@ fn first_logit_difference(a: &[u8], b: &[u8], columns: usize) -> Option<(usize, 
     Some((word / columns, word % columns))
 }
 
-/// T8: the logits of a prefill chunk (the tiled kernel) are byte for byte those of single-row
-/// calls (the decode kernel), for the row counts of `swept_row_counts` up to 2048 at the Qwen3.6
-/// shape, and both equal the documented summation order computed on the host. Rows below 8 take
-/// the decode kernel in both runs; 8 and more take the tiled kernel, with every tail of its 4 by 8
-/// tile. Byte equality holds here because hidden / 4 is 512: the one exception, the sign of an
-/// exact zero, needs padded columns in the decode kernel (see `router.cu`), and this data has no
-/// product that underflows either.
+/// T8: the logits of a prefill chunk (the tiled kernel) are byte for byte those of single-row calls
+/// (the decode kernel). This holds for the row counts of `swept_row_counts` up to 2048 at the
+/// Qwen3.6 shape. Both runs equal the documented summation order computed on the host. Rows below
+/// 8 take the decode kernel in both runs. Rows of 8 and more take the tiled kernel, with every tail
+/// of its 4 by 8 tile. Byte equality holds here because hidden / 4 is 512. The one exception is the
+/// sign of an exact zero. That case needs padded columns in the decode kernel (see `router.cu`).
+/// This data has no product that underflows either.
 #[test]
 fn tiled_logits_equal_the_decode_kernel_bit_for_bit() {
     if !testkit::device_present("tiled_logits_equal_the_decode_kernel_bit_for_bit") {
@@ -1355,11 +1357,12 @@ fn tiled_logits_equal_the_decode_kernel_bit_for_bit() {
     assert_eq!(rig.read_status(), 0, "status");
 }
 
-/// T8 on shapes that are not the Qwen3.6 one: a hidden size that is not a multiple of 128 (the
-/// last column step is partial), expert counts that leave a partial tile of rows of W, with and
-/// without the shared row. The rig holds 128 rows and no call takes more than 100, so every call
-/// has room past its rows. The data has no product that underflows, so the sign of an exact zero
-/// (see `router.cu`) cannot differ and the byte comparison is exact.
+/// T8 on shapes that are not the Qwen3.6 one, with and without the shared row. These shapes use a
+/// hidden size that is not a multiple of 128. The last column step is partial. They also use expert
+/// counts that leave a partial tile of rows of W. The rig holds 128 rows and no call takes more
+/// than 100, so every call has room past its rows. The data has no product that underflows.
+/// Thus the sign of an exact zero (see `router.cu`) cannot differ, so the byte comparison
+/// is exact.
 #[test]
 fn tiled_logits_equal_the_decode_kernel_on_odd_shapes() {
     if !testkit::device_present("tiled_logits_equal_the_decode_kernel_on_odd_shapes") {
@@ -1784,8 +1787,8 @@ fn no_pins() -> CapturePlan<'static> {
     }
 }
 
-/// Rewrites every byte the router call writes with the poison byte, so a replayed graph must
-/// write every byte again (the slack of each buffer keeps its poison).
+/// Rewrites every byte the router call writes with the poison byte. Thus a replayed graph must
+/// write every byte again. The slack of each buffer keeps its poison.
 fn repoison(rig: &Rig<'_>) {
     let s = rig.shape;
     let picks = s.m * s.top_k * 4;

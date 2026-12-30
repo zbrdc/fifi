@@ -1,17 +1,17 @@
-//! The host side of a resident decode step, with no model in it: the failure rule of a step, how a
-//! token is read back, the report of a run, and the types a step shares with its callers (the
-//! cache form, the chunk-gate verdict). A child supplies its kernels and its state; what the host
-//! does around a graph launch is here, once.
+//! The host side of a resident decode step holds no model. It defines the failure rule of a step,
+//! how the host reads back a token, and the report of a run. It also defines the types a step
+//! shares with its callers: the cache form and the chunk-gate verdict. A child supplies its kernels
+//! and its state. What the host does around a graph launch is here, once.
 
 pub(crate) use crate::family::step_dims::KvMode;
 
 /// The typed verdict of the chunk gate: whether `feed_rows` may run the chunk path for this
-/// session. Every refusal keeps the per-token prompt path; the run report records the reason.
+/// session. Every refusal keeps the per-token prompt path. The run report records the reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChunkVerdict {
-    /// The session may use the chunk path. `m_sess` is the ADMITTED `M_sess`, one of
-    /// `M_LADDER` (`PrefillArena::m_sess`), never the raw cap: the arena admission narrows the
-    /// cap of `set_m_sess_cap` to the largest ladder size whose device sum fits the budget.
+    /// The session may use the chunk path. `m_sess` is the ADMITTED `M_sess`, one of `M_LADDER`
+    /// (`PrefillArena::m_sess`), never the raw cap. The arena admission narrows the cap of
+    /// `set_m_sess_cap` to the largest ladder size whose device sum fits the budget.
     Ready {
         /// The first reader is the chunk list of the prefill driver.
         m_sess: usize,
@@ -20,11 +20,11 @@ pub(crate) enum ChunkVerdict {
     TiledLayout,
     /// The `Int8G32` session has no explicit chunk-prefill opt-in and keeps per-token prefill.
     Kv8,
-    /// The session is tiered: `chunk_ready` sends tiered sessions to the per-token loop; no
-    /// batched tiered prefill exists yet.
+    /// The session is tiered. `chunk_ready` sends tiered sessions to the per-token loop. No batched
+    /// tiered prefill exists yet.
     Tiered,
-    /// The session admitted no prefill arena (no `M` of the ladder fits the budget, or
-    /// `admit_prefill` was not called); the session keeps the per-token path.
+    /// The session admitted no prefill arena (no `M` of the ladder fits the budget,
+    /// or `admit_prefill` was not called). The session keeps the per-token path.
     NoArena,
 }
 

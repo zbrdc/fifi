@@ -3,31 +3,31 @@
 //! WHAT: [`TokenDriver`] runs the sequence of the host reference (`family/qwen/flash_next/step.rs`) over
 //! two collaborators and owns the position, the poison flag and the fed count:
 //!
-//! 1. [`TokenFeeds::begin`]: the embedding row repeated over the branches (the initial stream) and
-//!    the PLE embedding of the token, both host work (`feeds`, `embedding`, `ple_feed`).
+//! 1. [`TokenFeeds::begin`]: the embedding row repeated over the branches (the initial stream),
+//!    plus the PLE embedding of the token. Both are host work (`feeds`, `embedding`, `ple_feed`).
 //! 2. [`write_start`] to the device: the step parameters (token and position) and the stream.
 //! 3. The layers before the PLE layer.
-//! 4. The PLE block: the stream comes back to the host, [`TokenFeeds::ple_update`] returns the
-//!    update, and the sum goes back to the device (the host reference adds it to the stream before
-//!    the PLE layer's attention read).
+//! 4. The PLE block: the stream returns to the host, and [`TokenFeeds::ple_update`] returns the
+//!    update. The sum then goes back to the device. The host reference adds it to the stream
+//!    before the PLE layer's attention read.
 //! 5. The remaining layers.
 //! 6. With logits wanted: the final mixer, `lm_head` and the read-back of the logits row.
 //! 7. The health check (status word and the sticky arithmetic flag) and the position advance.
 //!
-//! The device half is [`TokenDevice`] (the decode step and its MoE block on a card), the host half is
-//! [`TokenFeeds`] (the pack's embedding and the PLE feed). The traits exist so that the sequence,
-//! the poison rule and the executor on top of it run in host tests against fakes; the card
-//! implementations are `device.rs` and `pack_feeds.rs`.
+//! The device half is [`TokenDevice`] (the decode step and its MoE block on a card). The host half
+//! is [`TokenFeeds`] (the pack's embedding and the PLE feed). The traits let host tests run the
+//! sequence, the poison rule, and the executor against fakes. The card implementations are
+//! `device.rs` and `pack_feeds.rs`.
 //!
-//! The fed rule of `TokenStepper`: `fed` advances when, and only when, the model state consumed the
-//! token. A failure anywhere after the first write to the card poisons the driver: every later
-//! feed is refused until `reset`, as the host reference does after a failed step.
+//! The fed rule of `TokenStepper`: `fed` advances solely for tokens that the model state consumed.
+//! A failure anywhere after the first write to the card poisons the driver. The driver refuses
+//! every later feed until `reset`, as the host reference does after a failed step.
 //!
-//! Sampling is the shared one: [`TokenStepper::next_token`] takes the 8-byte device greedy argmax
-//! path when the device advertises [`TokenDevice::takes_tokens`] and the sampler permits it (after
-//! the first token latches its top-2 margin); otherwise it reads the logits row and
-//! `sample_logits` draws from the first `sampler_vocab` values, so the padded ids of the head
-//! (above the tokenizer's vocabulary) are never drawn.
+//! Sampling uses the shared path. With [`TokenDevice::takes_tokens`] advertised and sampler
+//! permission (after the first token latches its top-2 margin), [`TokenStepper::next_token`] takes
+//! the 8-byte device greedy argmax path. Otherwise it reads the logits row and `sample_logits`
+//! draws from the first `sampler_vocab` values. Thus the padded ids of the head (above the
+//! tokenizer's vocabulary) are never drawn.
 
 use std::{
     ops::Range,
@@ -69,10 +69,10 @@ pub(in crate::family::qwen::flash_next) struct DriverShape {
     pub(in crate::family::qwen::flash_next) start: StartShape,
 }
 
-/// Where the wall time of the last token went. The layer launches are queued, but each MoE block
-/// waits on the host for its classify log, so a phase holds the device work it had to wait for; the
-/// work still queued when a phase ends is paid by the next call that waits (the stream read-back
-/// or the logits read-back).
+/// Where the wall time of the last token went. The driver queues the layer calls, but each MoE
+/// block waits on the host for its classify log. Thus a phase holds the device work it waited for.
+/// The next waiting call (the stream read-back or the logits read-back) pays for work still queued
+/// at the end of the phase.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct TokenTimes {
     /// The embedding row, the n-gram plan and the n-gram row reads.
@@ -135,11 +135,12 @@ impl std::fmt::Display for FeedProfile {
 
 /// The host side of a token: the embedding table and the PLE feed.
 pub(in crate::family::qwen::flash_next) trait TokenFeeds {
-    /// The start vectors of `token`. Reads the pack and the n-gram table; changes no state.
+    /// The start vectors of `token`. Reads the pack and the n-gram table. Changes no state.
     fn begin(&mut self, token: u32) -> Result<StartVectors>;
     /// The start vectors of a whole chunk, in order. The default reads one token at a time,
-    /// which serves a stateless feed; a feed whose `ple_update` consumes per-token rows must
-    /// override it, because the plain `begin` holds one pending row set at a time.
+    /// which serves a stateless feed. A feed whose `ple_update` consumes per-token rows must
+    /// override this method. The reason is that the plain `begin` holds one pending row set at
+    /// a time.
     fn begin_chunk(&mut self, tokens: &[u32], _profile: bool) -> Result<Vec<StartVectors>> {
         tokens.iter().map(|&token| self.begin(token)).collect()
     }
@@ -184,18 +185,18 @@ pub(in crate::family::qwen::flash_next) trait TokenFeedsFork:
     fn fork_fresh(&self) -> Self;
 }
 
-/// The fixed device state a resume saves: one raw byte image per copied slot (the GDN recurrent
-/// states, their conv rings, the PLE device ring AND the QSA raw-key ring — its slots hold the
-/// open block's accumulated raw keys, which the saving job's own continuation overwrites), the
-/// position the model had consumed, and the PLE feed's host half. The QSA K/V planes and the
-/// indexer keys are not here: they stay in place on the card and a restore rewinds the valid
-/// length onto them.
+/// A resume saves this fixed device state: one raw byte image per copied slot, the consumed
+/// position, and the PLE feed's host half. Those slots are the GDN recurrent states, their conv
+/// rings, the PLE device ring, AND the QSA raw-key ring. The QSA raw-key ring slots hold the open
+/// block's accumulated raw keys, which the saving job's own continuation overwrites. The QSA K/V
+/// planes and the indexer keys are not here. They stay in place on the card, and a restore rewinds
+/// the valid length onto them.
 #[derive(Clone)]
 pub(in super::super) struct ResumeSnapshot {
     /// `(slot, bytes)` for every copied slot (the GDN recurrent states, their conv rings, the
     /// PLE device ring, the QSA raw-key ring).
     pub(in super::super) parts: Vec<(StateSlot, Vec<u8>)>,
-    /// Tokens the model had consumed when the boundary was saved (the pending token excluded).
+    /// Tokens the model consumed at the saved boundary (the pending token excluded).
     pub(in super::super) pos: usize,
     /// The PLE feed's token history at the boundary.
     pub(in super::super) ple_history: Vec<u32>,
@@ -222,9 +223,9 @@ pub(crate) trait StateIo {
     /// The bytes [`Self::read_fixed_state`] will produce, without reading them: the host
     /// charge of one snapshot's fixed part.
     fn fixed_state_bytes(&self) -> u64;
-    /// Installs every copied slot, ordered before the next launch.
+    /// Installs every copied slot, ordered before the next kernel call.
     fn write_fixed_state(&mut self, parts: &[(StateSlot, Vec<u8>)]) -> Result<()>;
-    /// Canonical `step-state-v2` shape when this device backs full-arena persistence.
+    /// Canonical `step-state-v2` shape for a device that backs full-arena persistence.
     fn device_snapshot_shape(
         &self,
         _tail_bytes: usize,
@@ -374,9 +375,9 @@ pub(in super::super) trait ResumesState: StepperPositions + Owner {
             "this driver does not support full state snapshots".to_string(),
         ))
     }
-    /// The arena generation the driver is in: one advance per fresh sequence. The executor
-    /// stamps it into the prefix store's path, so a restore at any other generation never
-    /// matches the entry — the rows it left in place may have been overwritten meanwhile.
+    /// The arena generation the driver is in: one advance per fresh sequence. The executor stamps
+    /// it into the prefix store's path, so a restore at any other generation never matches the
+    /// entry. The rows that entry left in place may have been overwritten meanwhile.
     fn resume_generation(&self) -> u64;
     /// Preferred prefill chunk width reported through [`TokenStepper::stepper_prefill_piece`].
     fn prefill_piece(&self) -> Option<usize> {
@@ -446,19 +447,19 @@ pub(in super::super) trait TokenDevice: StartSink + Owner {
     fn head(&mut self) -> Result<()>;
     /// The logits row of the last head, behind the queued work.
     fn read_logits(&mut self) -> Result<Vec<f32>>;
-    /// The width of the resident logits row when this device can score it without a readback.
-    /// The default is `None`: a device without a resident row reports no compact capability.
+    /// The width of the resident logits row for a device that can score it without a readback. The
+    /// default is `None`: a device without a resident row reports no compact capability.
     fn compact_vocab(&self) -> Option<usize> {
         None
     }
-    /// Whether [`Self::compact_row`] can report the shared reduction. A device reports it only
-    /// when its logits slot and the shared row-score kernel are both available.
+    /// Whether [`Self::compact_row`] can report the shared reduction. A device reports it only with
+    /// both its logits slot and the shared row-score kernel available.
     fn supports_compact_scoring(&self) -> bool {
         self.compact_vocab().is_some()
     }
-    /// Scores the resident row after [`Self::head`] for `selected` over the first
-    /// `sampler_vocab` ids. The default is `None`; a caller chooses this path only after
-    /// [`Self::supports_compact_scoring`] says yes.
+    /// Scores the resident row after [`Self::head`] for `selected` over the first `sampler_vocab`
+    /// ids. The default is `None`. A caller chooses this path only
+    /// after [`Self::supports_compact_scoring`] says yes.
     fn compact_row(&mut self, _selected: u32, _sampler_vocab: usize) -> Result<Option<CompactRow>> {
         Ok(None)
     }
@@ -467,8 +468,8 @@ pub(in super::super) trait TokenDevice: StartSink + Owner {
     fn takes_tokens(&self) -> bool {
         false
     }
-    /// Runs device greedy selection after [`Self::head`] over the first `sampler_vocab` logits and
-    /// validates the device status word carried in the 8-byte result pair.
+    /// Runs device greedy selection after [`Self::head`] over the first `sampler_vocab` logits
+    /// and checks the device status word carried in the 8-byte result pair.
     fn greedy_token(&mut self, _sampler_vocab: usize) -> Result<Option<u32>> {
         Ok(None)
     }
@@ -494,11 +495,11 @@ pub(in super::super) trait TokenDevice: StartSink + Owner {
     ) -> Result<Option<u32>> {
         Ok(None)
     }
-    /// Drains and validates token health after a [`HeadRequest::Resident`] step without `&mut self`.
+    /// Drains and checks token health after a [`HeadRequest::Resident`] step without `&mut self`.
     fn finish_resident_head(&self) -> Result<()> {
         Ok(())
     }
-    /// Reads the status word and the arithmetic flag; refuses a token that set either.
+    /// Reads the status word and the arithmetic flag. Refuses a token that set either.
     fn check_health(&mut self) -> Result<()>;
     /// Zeroes the persistent state: a new sequence.
     fn reset(&mut self) -> Result<()>;
@@ -511,16 +512,16 @@ pub(in super::super) trait TokenDevice: StartSink + Owner {
     fn bank_snapshot(&self) -> Option<crate::sched::job::PrefillBankReport> {
         None
     }
-    /// Opens device phase `phase` of the token's phase clock (the profile switch), for a device
-    /// that carries the clock; any other device does nothing.
+    /// Opens device phase `phase` of the token's phase clock (the profile switch) for a device
+    /// that carries the clock. Any other device does nothing.
     fn mark(&mut self, _phase: usize) -> Result<()> {
         Ok(())
     }
     /// Adds the host time the driver spent in host phase `phase`, for a device that carries the
     /// clock.
     fn host_phase(&mut self, _phase: Phases, _spent: Duration) {}
-    /// Names the step: `sampled` when it ends in the head and the logits row, for a device that
-    /// carries the phase clock; any other device does nothing.
+    /// Names the step for a device that carries the phase clock: `sampled` for a step ending in the
+    /// head and the logits row. Any other device does nothing.
     fn step_kind(&mut self, _sampled: bool) {}
 }
 
@@ -541,7 +542,7 @@ pub(crate) trait FlashStateDevice: TokenDevice {
     fn swap_state_part(&mut self, part: &mut Self::StatePart);
     /// Allocated bytes of one persistent state part.
     fn state_bytes(&self) -> u64;
-    /// Free device memory, when queryable.
+    /// Free device memory, for devices that support the query.
     fn free_device_bytes(&self) -> Option<u64> {
         None
     }
@@ -555,7 +556,7 @@ pub(crate) trait FlashStateDevice: TokenDevice {
     fn batched(&self) -> bool {
         false
     }
-    /// The allocated direct GGUF decode width; the pooled host chunks larger windows exactly.
+    /// The allocated direct GGUF decode width. The pooled host chunks larger windows exactly.
     fn direct_window_rows(&self) -> usize {
         2
     }
@@ -578,8 +579,9 @@ pub(crate) trait FlashStateDevice: TokenDevice {
     }
 }
 
-/// One sequence's mutable Flash-Next state hosted by a pooled executor: its persistent state
-/// arena, its host PLE feed, allocated cells, the shared stepper cursor and snapshot slot tags.
+/// One sequence's mutable Flash-Next state hosted by a pooled executor. It holds the persistent
+/// state arena, the host PLE feed, allocated cells, the shared stepper cursor, and snapshot
+/// slot tags.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct FlashPart<P, F> {
     pub(super) state: P,
@@ -598,10 +600,10 @@ pub(in crate::family::qwen::flash_next) struct TokenDriver<D: TokenDevice, F: To
     /// Tokens the state has consumed: the next position.
     pos: usize,
     poisoned: bool,
-    /// Advances once per fresh sequence (at the ATTEMPT of its first row, so a failed or
-    /// partial first write also advances it; the row never needs to commit): the
-    /// in-place rows a resume leaves on the card belong to the generation that wrote them, so a
-    /// snapshot saved at another generation is structurally unusable and never matches.
+    /// Advances once per fresh sequence at the ATTEMPT of its first row. Thus a failed or partial
+    /// first write also advances it, and the row never needs to commit. The in-place rows a resume
+    /// leaves on the card belong to the generation that wrote them. Thus a snapshot saved at
+    /// another generation is structurally unusable and never matches.
     generation: u64,
     times: TokenTimes,
 }
@@ -650,7 +652,7 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
         self.shape.positions
     }
 
-    /// The device, shared with the routing-diagnostics reads; tests also poke it directly.
+    /// The device, shared with the routing-diagnostics reads. Tests also poke it directly.
     pub(in super::super) fn device(&self) -> &D {
         &self.device
     }
@@ -1072,12 +1074,12 @@ forward_owner!([D: TokenDevice + StateIo, F: TokenFeeds] TokenDriver<D, F>, devi
 /// Shared-device adapter for a Flash-Next token driver hosted by the shared
 /// [`PooledStepHost`](crate::family::step::pooled_host::PooledStepHost).
 ///
-/// The step keeps the loaded weights, scratch and one stream; sequence parts swap only the
-/// persistent state arena, per-session PLE feed, slot tags and the stepper cursor. With a
+/// The step keeps the loaded weights, scratch, and one stream. Sequence parts swap only the
+/// persistent state arena, per-session PLE feed, slot tags, and the stepper cursor. With a
 /// multi-row step plan, `PooledSessions` steps an exact window of up to eight rows through
-/// `step_parts_drawn`: the plan's slots are row-indexed, stateless projections, hyper reads,
-/// the router and the head run over the rows, and stateful mixer work stays per row with that
-/// row's state part swapped in. A one-row step keeps the original single-row path.
+/// `step_parts_drawn`. The plan's slots are row-indexed. Stateless projections, hyper reads, the
+/// router, and the head run over the rows. Stateful mixer work stays per row with that row's state
+/// part swapped in. A one-row step keeps the original single-row path.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct FlashDeviceStep<D, F>
 where

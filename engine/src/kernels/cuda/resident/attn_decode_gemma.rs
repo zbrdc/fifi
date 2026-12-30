@@ -1,25 +1,27 @@
-//! The Gemma 4 Humanizer decode attention over the KV8 planes: one single-pass
-//! launch per call. GQA maps query head h to kv head h*n_kv_head/n_q_head (2:1 on
-//! local layers, 16:1 on global layers of the Humanizer, 4:1 on the Bolt layers);
-//! head_dim is 256 local or 512 global; the
-//! window cuts the keys to the last W positions (0 means all); the scale is a
-//! parameter (Gemma uses 1.0); there is no output gate. The device kv_len word is
-//! authoritative: token t sees keys 0..kv_len+t-1, out is NaN and status bit 4 is
-//! set when kv_len is out of range. `split: None` runs the v0 single-pass kernel;
-//! `Some((part, max_splits, min_keys))` runs the part+combine split path over
-//! `part` (sized by attn_decode_gemma_part_floats), which changes the softmax
-//! summation order and is not bit-identical to the single-pass kernel.
+//! The Gemma 4 Humanizer decode attention over the KV8 planes uses one single-pass launch per call.
+//! GQA maps query head h to kv head h*n_kv_head/n_q_head. That ratio is 2:1 on local layers, 16:1
+//! on global layers of the Humanizer, and 4:1 on the Bolt layers. head_dim is 256 local or 512
+//! global. The window cuts the keys to the last W positions (0 means all). The scale is a parameter
+//! (Gemma uses 1.0), and there is no output gate. The device kv_len word is authoritative: token t
+//! sees keys 0..kv_len+t-1. For out-of-range kv_len, out is NaN and status bit 4 is set.
+//! `split: None` runs the v0 single-pass kernel. `Some((part, max_splits, min_keys))` runs the
+//! part+combine split path over `part` (sized by attn_decode_gemma_part_floats). That split path
+//! changes the softmax summation order and is not bit-identical to the single-pass kernel.
 //!
-//! [CudaContext::attn_decode_gemma] queues the kernel on a [DeviceStream] and
-//! returns when it is queued. It allocates nothing, copies nothing and never
-//! synchronizes.
+//! [CudaContext::attn_decode_gemma] queues the kernel on a [DeviceStream] and returns after queuing
+//! it. It allocates nothing, copies nothing, and never synchronizes.
 //!
-//! Every refusal is a BadRequest and happens before any native call: the backend is
-//! usable; m is in 1..=64; query/kv heads (16,1), (16,8), (8,2), (32,16), or (32,4);
-//! head_dim is 256 or
-//! 512; cells is positive; the scale is finite below 1e30 in magnitude; every range
-//! holds its bytes at 4-byte alignment; out overlaps none of q, the K code plane or
-//! the V code plane. A refused call changes nothing.
+//! Every refusal is a BadRequest and happens before any native call. The admitted rules are:
+//! - The backend is usable.
+//! - m is in 1..=64.
+//! - Query/kv heads are (16,1), (16,8), (8,2), (32,16), or (32,4).
+//! - head_dim is 256 or 512.
+//! - cells is positive.
+//! - The scale is finite below 1e30 in magnitude.
+//! - Every range holds its bytes at 4-byte alignment.
+//! - out overlaps none of q, the K code plane, or the V code plane.
+//!
+//! A refused call changes nothing.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{
@@ -31,9 +33,9 @@ use crate::kernels::cuda::native::resident::attn_decode_gemma::{
 };
 use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 
-/// The split plan of a call that opted into the split path: the partial buffer,
-/// its split capacity and the keys-per-split floor. `part` must be 16-byte
-/// aligned and sized by [attn_decode_gemma_part_floats]; the resident owns it.
+/// The split plan of a call that opted into the split path: the partial buffer, its split capacity,
+/// and the keys-per-split floor. `part` must be 16-byte aligned and sized by
+/// [attn_decode_gemma_part_floats]. The resident owns it.
 #[derive(Clone, Copy)]
 pub(crate) struct AttnDecodeGemmaSplit<'b> {
     pub(crate) part: DeviceRange<'b>,
@@ -56,17 +58,18 @@ pub(crate) struct AttnDecodeGemmaCall<'b> {
     pub(crate) head_dim: usize,
     pub(crate) cells: usize,
     pub(crate) window: usize,
-    /// 0: cell = position. R > 0: the key at position p is in cell p % R (needs a window and
-    /// `window + m - 1 <= R <= cells`); `kv_len` is then bounded by the position range, not by `cells`.
+    /// 0: cell = position. R > 0: the key at position p is in cell p % R (needs a window
+    /// and `window + m - 1 <= R <= cells`). `kv_len` is then bounded by the position range, not
+    /// by `cells`.
     pub(crate) ring: usize,
     pub(crate) scale: f32,
     pub(crate) split: Option<AttnDecodeGemmaSplit<'b>>,
 }
 
-/// The query/kv head shapes the Gemma attention and RoPE kernels admit: 16 query
-/// heads with 1 or 8 kv heads (the Humanizer local/global layers), 8 with 2
-/// (the Bolt layers), or 32 with 16 or 4 (31B local/global). Pure geometry checked before any native call, so the
-/// admission is testable on the host.
+/// The query/kv head shapes the Gemma attention and RoPE kernels admit. Admitted pairs of query
+/// and kv heads are 16 with 1 or 8 (Humanizer local/global layers). They also include 8 with 2
+/// (Bolt layers), or 32 with 16 or 4 (31B local/global). This pure geometry is checked before any
+/// native call, so admission is testable on the host.
 pub(crate) fn admit_gemma_heads(n_q_head: usize, n_kv_head: usize) -> Result<(), EngError> {
     if !matches!(
         (n_q_head, n_kv_head),
@@ -89,7 +92,7 @@ impl CudaContext {
         self.attn_decode_gemma_with_q8(stream, call, None)
     }
 
-    /// Runs `attn_decode_gemma` and, when `out_q8` is `Some`, packs `block_q8_1` output rows in
+    /// Runs `attn_decode_gemma`. For `out_q8` set to `Some`, it packs `block_q8_1` output rows in
     /// the same single-pass or combine launch (`(n_q_head * head_dim) % 512 == 0`).
     pub(crate) fn attn_decode_gemma_with_q8(
         &self,

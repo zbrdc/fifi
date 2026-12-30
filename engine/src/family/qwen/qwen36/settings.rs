@@ -26,17 +26,17 @@ use crate::{EngError, tensor::Dtype, tokenizer::TokenizerPin};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// Rotary dimension of the pinned model (head_dim 256 times the partial-rotary factor 0.25);
-/// the GGUF carries no config.json, and the resident-step test fixtures name the same 64.
-/// The single pinned fact: `cuda/pinned.rs` and the EXL3 pack walk alias this constant so the
-/// loader's walk and the preflight estimate cannot drift apart.
+/// Rotary dimension of the pinned model (head_dim 256 times the partial-rotary factor 0.25). The
+/// GGUF carries no config.json, and the resident-step test fixtures name the same 64. This is the
+/// single pinned fact. `cuda/pinned.rs` and the EXL3 pack walk alias this constant so the loader's
+/// walk and the preflight estimate cannot drift apart.
 pub(crate) const ROTARY_DIM: u32 = 64;
 
 /// Vocabulary size of the pinned `tokenizer.json` with its added tokens.
 const TOKENIZER_VOCAB_SIZE: u32 = 248_077;
 /// Positions of the default context limit of the CUDA arm. The CUDA arm sizes its default F32 cache
-/// by the limit, so it keeps 32,768 until the 8-bit cache becomes its default form (it builds the
-/// 8-bit cache when `kv_dtype` is `q8`).
+/// by the limit, so it keeps 32,768 until the 8-bit cache becomes its default form. For `kv_dtype`
+/// set to `q8`, the CUDA arm builds the 8-bit cache.
 pub(crate) const DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 /// Positions of the default context limit of the MLX arm: 262,144. The 8-bit cache holds them in
 /// 2.85 GB (10,880 bytes per position with BF16 scales). A qualification run measured the fit, the
@@ -44,19 +44,19 @@ pub(crate) const DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 /// the 8-bit cache, so the limit belongs to that form: an explicit `kv_dtype` of `f32` needs an
 /// explicit `context_limit` and `session_cap_bytes` too.
 pub(crate) const MLX_DEFAULT_CONTEXT_LIMIT: u32 = 262_144;
-/// The default cache cap of the MLX arm: 4 GiB admits 262,144 positions of the 8-bit form
+/// The default cache cap of the MLX arm is 4 GiB. It admits 262,144 positions of the 8-bit form
 /// (2,852,126,720 bytes with BF16 scales, 3,019,898,880 with F32 scales) plus the DeltaNet state
 /// (65,863,680 bytes). The F32 form at 32,768 positions (1,342,177,280 bytes) fits as well.
 pub(crate) const DEFAULT_SESSION_CAP: u64 = 4 << 30;
-/// The largest chunk that the prefill plan may pick when `prefill_budget_bytes` is set. One chunk
+/// The largest chunk that the prefill plan may pick with `prefill_budget_bytes` set. One chunk
 /// takes about 0.9 s at 290 tok/s, so a cancellation waits that long at most. The plan result sets
-/// the worker piece (`ExecutorOps::prefill_piece`). Without a plan, or when the plan admits no
+/// the worker piece (`ExecutorOps::prefill_piece`). Without a plan, or with a plan that admits no
 /// chunk, the piece is `NO_BUDGET_PIECE`.
 pub(crate) const DEFAULT_PREFILL_CHUNK: u32 = 256;
-/// The default chunk of a BF16 engine: 256, the same as an F32 engine. An earlier fix had pinned it
-/// to 1 (no chunked prefill) while the chunk-size dependence of the BF16 prefill was open; the
-/// serving shapes (chunk 256 and the tails after a 256 head) measured inside the range of mlx-lm,
-/// and the pin cost about 14x on prompt speed. The constant stays separate so that a re-pin is a
+/// The default chunk of a BF16 engine is 256, the same as an F32 engine. An earlier fix had pinned
+/// it to 1 (no chunked prefill) while the chunk-size dependence of the BF16 prefill was open. The
+/// serving shapes (chunk 256 and the tails after a 256 head) measured inside the range of mlx-lm.
+/// That pin cost about 14x on prompt speed. The constant stays separate so that a re-pin is a
 /// one-line change. An explicit `prefill_chunk` in the config always wins.
 pub(crate) const BF16_DEFAULT_PREFILL_CHUNK: u32 = 256;
 /// The fallback worker piece for an executor that plans no chunk: no budget, or a plan that admits
@@ -64,7 +64,7 @@ pub(crate) const BF16_DEFAULT_PREFILL_CHUNK: u32 = 256;
 /// The worker checks the cancel flag only between pieces. At about 62 tok/s, a piece of 16 waits
 /// about 0.26 s, and a piece of 256 would wait about 4.1 s.
 pub(crate) const NO_BUDGET_PIECE: u32 = 16;
-/// The largest accepted prefill chunk. It matches the decoder's `MAX_CHUNK_ROWS`; 2048 is opt-in
+/// The largest accepted prefill chunk. It matches the decoder's `MAX_CHUNK_ROWS`. 2048 is opt-in
 /// (the default stays `DEFAULT_PREFILL_CHUNK`). On the M4 Max it shortened a 49K prefill by 4%.
 pub(crate) const MAX_PREFILL_CHUNK: u32 = 2048;
 /// The CUDA arm cap of M_sess: the largest chunk the prefill ladder admits, independent of the MLX
@@ -97,13 +97,13 @@ const PREFIX_STORE_LIMITS: StoreLimits = StoreLimits {
 };
 
 /// The prefix-store limits of an engine with the given process-wide `prefix_reuse` flag (the one
-/// mapping the MLX rules build on, `start::rules_of`): the worker plans intermediate save points
-/// only when the store holds at least two LRU entries, and the engine's ready note reports that
-/// same limit from the built executor. The DEFAULT for every spec stays six entries (an entry's
-/// real cost grows with its depth - a snapshot holds a zero-copy share of the attention buffers and
-/// owns a depth-sized copy after the next append, while its own charge is the DeltaNet state only -
-/// so a budget-derived default waits for the replay measurement); `entries_override` is the
-/// operator's exact opt-in count, honored for every spec that reaches the store.
+/// mapping the MLX rules build on, `start::rules_of`). The worker plans intermediate save points
+/// only for a store that holds at least two LRU entries. The engine's ready note reports that same
+/// limit from the built executor. The DEFAULT for every spec stays six entries. An entry's real
+/// cost grows with its depth. A snapshot holds a zero-copy share of the attention buffers and owns
+/// a depth-sized copy after the next append. Its own charge is the DeltaNet state only, so a
+/// budget-derived default waits for the replay measurement. `entries_override` is the operator's
+/// exact opt-in count, honored for every spec that reaches the store.
 pub(crate) fn prefix_store_limits_of(
     prefix_reuse: bool,
     entries_override: Option<usize>,
@@ -117,8 +117,9 @@ pub(crate) fn prefix_store_limits_of(
     }
 }
 
-/// The kept-state store of the single-session shared CUDA executor: `None` when `prefix_reuse` is
-/// off (it keeps no prompt states), otherwise the executor's own minimum
+/// The kept-state store of the single-session shared CUDA executor. With `prefix_reuse` off,
+/// this function returns `None`, and the executor keeps no prompt states. Otherwise it returns
+/// the executor's own minimum
 /// ([`crate::family::executor::KEPT_LIMITS`]) with the operator's `entries_override` honored.
 pub(crate) fn plain_prefix_limits_of(
     prefix_reuse: bool,
@@ -131,13 +132,13 @@ pub(crate) fn plain_prefix_limits_of(
     })
 }
 
-/// The concurrent sessions a start derives for itself when `max_seqs` is not set: the global
-/// memory-funded target. The host plan and the executor's memory admission fund the actual
-/// count, and the shared decode-window driver chunks it at the exact eight-row bound.
+/// The concurrent sessions a start derives for itself with `max_seqs` unset: the global
+/// memory-funded target. The host plan and the executor's memory admission fund the actual count,
+/// and the shared decode-window driver chunks it at the exact eight-row bound.
 pub(crate) const AUTO_MAX_SEQS: usize = crate::family::seq_plan::GLOBAL_SESSION_TARGET;
 
-/// Opens an engine under `settings`, and when its `max_seqs` was derived and the memory plan
-/// refuses it (`MemoryPlan`), opens one session instead (and says so): concurrent sessions the
+/// Opens an engine under `settings`. For a derived `max_seqs` that the memory plan refuses
+/// (`MemoryPlan`), it opens one session instead and logs a message. Concurrent sessions that the
 /// start chose for itself are an optimization, never a reason to refuse. Any other error (a bad
 /// shard, a failed import) is not about the session count and stands, as does a value the
 /// operator set.
@@ -175,12 +176,11 @@ pub struct Q36Options {
     /// The bytes of session state that the engine admits. Q36 defaults to 4 GiB.
     /// The dense family requires an explicit cap covering its configured context.
     pub(crate) session_cap_bytes: Option<u64>,
-    /// The prompt tokens per `prefill` call, from 1 to 1024. The default is 256 for an F32 engine and
-    /// for a BF16 engine (`BF16_DEFAULT_PREFILL_CHUNK`). It is the largest
-    /// chunk that the planner may choose; the worker piece is the planned chunk, or 16
-    /// (`NO_BUDGET_PIECE`) when no chunk is planned: no budget, or a budget that admits none.
-    /// CUDA: ignored with one start line until the chunked CUDA prefill accepts it as the cap of
-    /// `M_sess`.
+    /// The prompt tokens per `prefill` call, from 1 to 1024. The default is 256 for an F32 engine
+    /// and for a BF16 engine (`BF16_DEFAULT_PREFILL_CHUNK`). It is the largest chunk that the
+    /// planner may choose. The worker piece is the planned chunk. With no chunk planned (no budget,
+    /// or a budget that admits none), the piece is 16 (`NO_BUDGET_PIECE`). CUDA: ignored with one
+    /// start line until the chunked CUDA prefill accepts it as the cap of `M_sess`.
     pub(crate) prefill_chunk: Option<u32>,
     /// The engine memory budget in bytes for the admission of the chunked prefill, from 1. Absent
     /// means off: every prompt token is one step. The executor picks the largest chunk of at most
@@ -191,39 +191,39 @@ pub struct Q36Options {
     /// without it. A value of 0 is allowed and admits a larger chunk than the memory plan allows.
     pub(crate) prefill_session_reserve_bytes: Option<u64>,
     /// The dtype of the decode activations: `f32` or `bf16`. The default is `bf16`. It also picks
-    /// the scale storage: `bf16` keeps the stored BF16 scales and biases, `f32` keeps the scales
-    /// widened to F32, and the decoder constructor refuses any other pairing.
+    /// the scale storage. `bf16` keeps the stored BF16 scales and biases, and `f32` keeps the
+    /// scales widened to F32. The decoder constructor refuses any other pairing.
     pub(crate) activation_dtype: Option<String>,
-    /// The form of the attention KV cache: `f32`, the pair of F32 capacity buffers, or `q8`, the
-    /// 8-bit affine codes with scales and biases of the activation dtype. The default is `q8` on
-    /// the MLX arm, where the 8-bit cache passed its quality gate, and `f32` on the CUDA arm until
-    /// it passes there; the CUDA arm builds the 8-bit cache (Int8G32) when the value is `q8`. `f32`
-    /// stays the control on the MLX arm.
+    /// The form of the attention KV cache: `f32` (a pair of F32 capacity buffers) or `q8`.
+    /// The latter holds 8-bit affine codes with scales and biases of the activation dtype. The
+    /// default is `q8` on the MLX arm, where the 8-bit cache passed its quality gate. The default
+    /// is `f32` on the CUDA arm until the eight-bit cache passes there. For the value `q8`, the
+    /// CUDA arm builds the 8-bit cache (Int8G32). `f32` stays the control on the MLX arm.
     pub(crate) kv_dtype: Option<String>,
     /// Opt-in host-backed CUDA Q8 KV budget, including pinned staging and owned metadata.
     pub(crate) kv_offload_host_bytes: Option<u64>,
-    /// Graph capture of the CUDA arm (default true on the CUDA arm for every weights format;
-    /// `"capture": false` rolls back to the eager step); the MLX arm ignores it.
+    /// Graph capture of the CUDA arm. The default is true on the CUDA arm for every weights format.
+    /// `"capture": false` rolls back to the eager step. The MLX arm ignores it.
     pub(crate) capture: Option<bool>,
-    /// `mlx_compile` on the Q36 DeltaNet and device-routed MoE decode blocks: the engine traces
+    /// `mlx_compile` on the Q36 DeltaNet and device-routed MoE decode blocks. The engine traces
     /// both blocks once after the weights load and runs every one-token decode step through the
-    /// compiled closures, which gains 9.6 to 13.0 percent of decode speed (measured at depths
-    /// 30,000 to 16) and moves F32 logits by at most 5e-5 (compile is deterministic run to run but
-    /// not bit-identical to the uncompiled path). The default is `false`; the shipped Mac config
-    /// sets `true`. The MLX arm reads it; the CUDA arm records it as ignored.
+    /// compiled closures. This gains 9.6 to 13.0 percent of decode speed (measured at depths
+    /// 30,000 to 16). It moves F32 logits by at most 5e-5. Compile is deterministic run to run,
+    /// but not bit-identical to the uncompiled path. The default is `false`, and the shipped Mac
+    /// config sets `true`. The MLX arm reads it. The CUDA arm records it as ignored.
     pub(crate) compile: Option<bool>,
     /// MLX-only distinct compiled programs per adapter, positive and addressable. Default 8.
     /// Raising this budget is opt-in and does not enable compilation.
     pub(crate) compile_program_limit: Option<usize>,
     /// Concurrent sessions, from 1 or more on CUDA (bounded by the pool and context planner)
-    /// and from 1 to 8 on MLX. The default is 1; larger windows require compile.
+    /// and from 1 to 8 on MLX. The default is 1. Larger windows require compile.
     pub(crate) max_seqs: Option<usize>,
     /// The exact LRU entry count of the prefix store of a `prefix_reuse` engine, as the operator's
-    /// OPT-IN override. The default for every spec stays the fixed six - an entry's real cost grows
-    /// with its depth (a snapshot holds a share of the attention buffers and owns a depth-sized
-    /// copy after the next append; its own charge is the DeltaNet state only), so a budget-derived
-    /// default waits for the replay measurement. Validated from 1 to 4096 at parse; ignored with a
-    /// start line when `prefix_reuse` is off, and by the CUDA arm (an MLX key).
+    /// OPT-IN override. The default for every spec stays the fixed six. An entry's real cost grows
+    /// with its depth. A snapshot holds a share of the attention buffers and owns a depth-sized
+    /// copy after the next append. Its own charge is the DeltaNet state only, so a budget-derived
+    /// default waits for the replay measurement. Checked from 1 to 4096 at parse. It is ignored
+    /// with a start line for `prefix_reuse` off, and by the CUDA arm (an MLX key).
     pub(crate) prefix_store_entries: Option<usize>,
     /// The tiered expert mode of the CUDA arm. Absent means off: the routed experts are all
     /// resident on the device, as before. The MLX arm refuses the member.
@@ -231,16 +231,15 @@ pub struct Q36Options {
     /// The checkpoint format `model_dir` holds: `gguf`, which is also the default. Any other value
     /// is refused.
     pub(crate) weight_format: Option<String>,
-    /// The CUDA devices this engine spans, as explicit ordinals in strictly ascending order.
-    /// Absent means `[0]`: the first device only, as before. A CUDA member; the MLX arm
-    /// refuses it. More than one device is refused with `weight_format` `exl3`, `tiered`,
-    /// `kv_offload_host_bytes`, and `capture` (the resolved flag: unset means the CUDA arm's
-    /// default, on), each by name.
+    /// The CUDA devices this engine spans, as explicit ordinals in strictly ascending order. Absent
+    /// means `[0]`: the first device only, as before. This is a CUDA member. The MLX arm refuses
+    /// it. More than one device refuses `weight_format` `exl3`, `tiered`, `kv_offload_host_bytes`,
+    /// and `capture`, each by name. For the capture flag, unset means the CUDA arm's default, on.
     pub(crate) cuda_devices: Option<Vec<u32>>,
     /// Where speculative drafts come from: `disabled` (the default), `ngram` or `mtp`. The
     /// CUDA arm (`weight_format` `exl3`) and the MLX resident arm (`gguf`) take `ngram`.
     pub(crate) draft_mode: Option<String>,
-    /// The most drafts of one verify window, from 1 to 16. The default is 2.
+    /// The most drafts of one check window, from 1 to 16. The default is 2.
     pub(crate) num_draft_tokens: Option<u32>,
     /// Shorten each window from the calibrated chance that its drafts are accepted. Default false.
     /// The calibration reads the MTP head's confidence, so `ngram` ignores it.
@@ -248,23 +247,24 @@ pub struct Q36Options {
     /// The running product of acceptance chances below which a draft is dropped, above 0 and
     /// below 1. The default is 0.4. Used with `dynamic_draft_tokens`.
     pub(crate) draft_confidence: Option<f64>,
-    /// The most rows of one verify window, the pending token included, from 2 to 64. The default
-    /// is 8. An enabled `draft_mode` refuses more than 8 (`QWEN36_MAX_WINDOW_ROWS`); 8 is a cap,
+    /// The most rows of one check window, the pending token included, from 2 to 64. The default
+    /// is 8. An enabled `draft_mode` refuses more than 8 (`QWEN36_MAX_WINDOW_ROWS`). 8 is a cap,
     /// not a D1 qualification.
     pub(crate) draft_max_rows: Option<u32>,
-    /// When the context repeats an earlier passage for this many tokens, draft that many tokens of
-    /// it in one window. 0 (the default) is off; otherwise from `ngram_match_min` to 256.
+    /// For a context that repeats an earlier passage for this many tokens, draft that many tokens
+    /// of it in one window. 0 (the default) is off. Otherwise the range is `ngram_match_min`
+    /// to 256.
     pub(crate) hybrid_draft_tokens: Option<u32>,
     /// The shortest repeated tail that an n-gram draft needs, from 1 to 64. The default is 2.
     pub(crate) ngram_match_min: Option<u32>,
     /// The directory of the pack that holds the MTP head. Required by `draft_mode` `mtp`.
     pub(crate) mtp_model_dir: Option<PathBuf>,
-    /// How a verify window is rolled back after a partial accept: `host`, which is also the
-    /// default (the whole committed state is copied to the host before the window and written
-    /// back, then the kept rows are fed again). Any other value is refused.
+    /// How a check window rolls back after a partial accept: `host`, which is also the default. The
+    /// engine copies the whole committed state to the host before the window, writes it back,
+    /// and feeds the kept rows again. Any other value is refused.
     pub(crate) draft_rollback: Option<String>,
-    /// How a verify window runs its rows: `eager`, which is also the default (the one-row step
-    /// once per row). Any other value is refused.
+    /// How a check window runs its rows: `eager`, which is also the default (the one-row step once
+    /// per row). Any other value is refused.
     pub(crate) draft_verify: Option<String>,
     /// The on-disk prefix cache: saved prefixes that survive a restart and an
     /// eviction from pinned host memory. Absent means the default (see `kv_disk::KV_CACHE_DEFAULT_ON`).
@@ -287,7 +287,7 @@ fn kv_cache_settings(
     cache.checked().map(Some).map_err(bad)
 }
 
-/// `draft_verify` takes `eager` only: a verify window feeds its rows through the one-row step.
+/// `draft_verify` takes `eager` only: a check window feeds its rows through the one-row step.
 fn check_draft_verify(options: &Q36Options) -> Result<(), EngError> {
     match options.draft_verify.as_deref() {
         None | Some("eager") => Ok(()),
@@ -321,8 +321,8 @@ impl Q36Options {
     }
 }
 
-/// `weight_format` takes `gguf` only; absent is the same. An EXL3 pack is refused by name, and so is
-/// anything else, a different case or padding included.
+/// `weight_format` takes `gguf` only. Absent is the same. An EXL3 pack is refused by name,
+/// and so is anything else, a different case or padding included.
 pub(crate) fn check_weight_format(text: Option<&str>) -> Result<(), EngError> {
     match text {
         None | Some("gguf") => Ok(()),
@@ -333,8 +333,8 @@ pub(crate) fn check_weight_format(text: Option<&str>) -> Result<(), EngError> {
     }
 }
 
-/// What a Qwen3.6 CUDA start or check refuses by name before any weight is read: the speculative
-/// verify window, which returns through the step's many-rows path.
+/// What a Qwen3.6 CUDA start or check refuses by name before it reads any weight. It refuses the
+/// speculative check window, which returns through the step's many-rows path.
 pub(crate) fn check_cuda_serves(settings: &Q36Settings) -> Result<(), EngError> {
     if settings.speculation.enabled() {
         return Err(EngError::BadRequest(
@@ -350,13 +350,12 @@ pub(crate) fn check_cuda_serves(settings: &Q36Settings) -> Result<(), EngError> 
 /// enforces the same bound against the visible devices at engine start.
 pub(crate) const MAX_CUDA_DEVICES: usize = 4;
 
-/// The checked `cuda_devices` list: `[0]` when the member is absent. The list
-/// is a shape contract only — that the ordinals are visible devices is the
-/// CUDA start's probe, which names both numbers. More than one device
-/// refuses the combinations the multi-device step does not run, each by name:
-/// the EXL3 pack (its shard slicing is unproven), tiered experts and
-/// host-paged KV (both read whole GGUF blocks on one device), and graph
-/// capture (the capture window owns one stream).
+/// The checked `cuda_devices` list: `[0]` for an absent member. The list is a shape contract only.
+/// The CUDA start's probe checks that the ordinals are visible devices and names both numbers. More
+/// than one device refuses the combinations the multi-device step does not run, each by name. It
+/// refuses the EXL3 pack, because its shard slicing is unproven. It refuses tiered experts
+/// and host-paged KV, because both read whole GGUF blocks on one device. It refuses graph capture,
+/// because the capture window owns one stream.
 fn cuda_devices_of(options: &Q36Options, backend: Backend) -> Result<Vec<usize>, EngError> {
     let Some(list) = &options.cuda_devices else {
         return Ok(vec![0]);
@@ -397,16 +396,16 @@ fn cuda_devices_of(options: &Q36Options, backend: Backend) -> Result<Vec<usize>,
     Ok(list.iter().map(|&device| device as usize).collect())
 }
 
-/// The most rows a Qwen3.6 speculative verify window may have, the pending token included.
+/// The most rows a Qwen3.6 speculative check window may have, the pending token included.
 ///
-/// This is a CAP, not a qualification, and a precaution for a future K-row verify path. Today's
-/// eager window feeds every row through the one-row `run_token`, so it uses no multi-row
-/// projection kernel at any row count. The EXL3 projections switch from the rows kernel to the
-/// unsplit kernel at 9 or more rows (`exl3_linear`), and no test shows that path bitwise equal to
-/// a one-row step, so the limit keeps a K-row path from reaching it unexamined. Rows 2 to 8 are
-/// accepted by the config; whether they are D1-qualified is decided by the device tests of
-/// `speculate::d1_oracle`, which have not run on a device yet. The limit belongs to this family:
-/// the generic `SpecConfig` range (2 to 64), prefill and chunked feed are unchanged.
+/// This is a CAP, not a qualification, and a precaution for a future K-row check path. Today's
+/// eager window feeds every row through the one-row `run_token`, so it uses no multi-row projection
+/// kernel at any row count. The EXL3 projections switch from the rows kernel to the unsplit kernel
+/// at 9 or more rows (`exl3_linear`). No test shows that path bitwise equal to a one-row step,
+/// so the limit keeps a K-row path from reaching it unexamined. The config accepts rows 2 to 8.
+/// The device tests of `speculate::d1_oracle`, which have not run on a device yet, decide whether
+/// those rows are D1-qualified. The limit belongs to this family. The generic `SpecConfig` range
+/// (2 to 64), prefill, and chunked feed stay unchanged.
 pub(crate) const QWEN36_MAX_WINDOW_ROWS: usize = 8;
 
 /// Refuses an enabled speculative configuration whose windows could exceed
@@ -426,9 +425,9 @@ pub(crate) fn check_window_rows(config: &SpecConfig) -> Result<(), EngError> {
     Ok(())
 }
 
-/// The speculative step a config asks for. Free of any device so that the refusals are tested on
-/// the host. The settings parser refuses a window of more than 8 rows already; a step built from a
-/// hand-made config meets the same cap here, before the mode is looked at. The CUDA step's
+/// The speculative step a config asks for. It needs no device, so the host tests the refusals. The
+/// settings parser already refuses a window of more than 8 rows. A step built from a hand-made
+/// config meets the same cap here, before the code inspects the mode. The CUDA step's
 /// `set_speculation` is this function plus an assignment.
 #[cfg(any(
     test,
@@ -445,7 +444,7 @@ pub(crate) fn speculator_of(
     )
 }
 
-/// The speculation members. An enabled mode needs an arm that has a verify window: the MLX
+/// The speculation members. An enabled mode needs an arm that has a check window: the MLX
 /// resident arm.
 fn speculation_of(options: &Q36Options, backend: Backend) -> Result<SpecConfig, EngError> {
     let config = SpecConfig::new(&options.spec_options())?;
@@ -462,10 +461,10 @@ fn speculation_of(options: &Q36Options, backend: Backend) -> Result<SpecConfig, 
     Ok(config)
 }
 
-/// The `tiered` member of the `qwen36` object. The CPU tier maps the model file read-only for the whole
-/// serve, so the operator's contract is that the model file must not change while it is served: no
-/// truncation (the next touch of a lost page faults with SIGBUS) and no in-place overwrite (the CPU tier
-/// would read the new bytes without any fault).
+/// The `tiered` member of the `qwen36` object. The CPU tier maps the model file read-only for the
+/// whole serve. Thus the operator must not change the model file during serving. There must be no
+/// truncation, because the next touch of a lost page faults with SIGBUS. There must be no in-place
+/// overwrite, because the CPU tier would read the new bytes without any fault.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TieredOptions {
@@ -477,8 +476,8 @@ pub struct TieredOptions {
     /// default is 10,000.
     pub(crate) timeout_ms: Option<u32>,
     /// Fill every layer's bank with its lowest-numbered experts before the first token, so the
-    /// start reports ready with every funded slot occupied. The default is true; false starts
-    /// the banks empty and lets policy P fill them from the first requests.
+    /// start reports ready with every funded slot occupied. The default is true. False starts the
+    /// banks empty and lets policy P fill them from the first requests.
     pub(crate) preload: Option<bool>,
     /// Bank swaps per token, in thousandths, from 0 to 8000. The default 250 buys one
     /// promotion per four tokens model-wide — sized for the blocking fill path.
@@ -522,11 +521,11 @@ impl TieredSettings {
 pub(crate) struct Q36Env {
     /// `Q36_CACHE_LIMIT`, a byte count.
     pub(crate) cache_limit: Option<String>,
-    /// `Q36_KV_GEOMETRIC`, `1` arming the geometric KV capacity law (the raw value;
-    /// `resident::state::geometric_growth` remains the parse authority).
+    /// `Q36_KV_GEOMETRIC`, `1` arming the geometric KV capacity law. This is the raw value,
+    /// and `resident::state::geometric_growth` remains the parse authority.
     pub(crate) kv_geometric: Option<String>,
-    /// `Q36_SPEC_STEP_WINDOW`, `2` arming the checkpoint-window verify path (the raw
-    /// value; `resident::executor`'s one-shot readers remain the parse authority).
+    /// `Q36_SPEC_STEP_WINDOW`, `2` arming the checkpoint-window check path. This is the raw value,
+    /// and `resident::executor`'s one-shot readers remain the parse authority.
     pub(crate) spec_step_window: Option<String>,
     /// The host memory and the model's shard bytes, for the MLX values that no member and no
     /// variable sets (`host_plan`). `None` keeps every such value required, as before.
@@ -534,15 +533,16 @@ pub(crate) struct Q36Env {
     /// The routed expert bytes of the checkpoint, for a Mac start whose resident model does not
     /// fit the host and streams its experts instead.
     pub(crate) experts: Option<host_plan::ExpertFacts>,
-    /// `FIFI_Q36_MLX_DISK_EXPERTS`: automatic unless set to `0` or `1`.
+    /// `FIFI_Q36_MLX_DISK_EXPERTS`: automatic for an unset value or any value other than `0`
+    /// or `1`.
     pub(crate) disk_experts: DiskExperts,
 }
 
 impl Q36Env {
-    /// The environment of this process and the host it runs on: the three allowlisted variables
-    /// and, for the model under `model_dir`, the facts the host-derived defaults read. The one
-    /// constructor every start, preflight and effective-configuration view calls, so they resolve
-    /// the same settings.
+    /// The environment of this process and the host it runs on. It holds the three allowlisted
+    /// variables and, for the model under `model_dir`, the facts the host-derived defaults read.
+    /// Every start, preflight, and effective-configuration view calls this one constructor, so they
+    /// resolve the same settings.
     pub(crate) fn from_process(model_dir: &Path) -> Self {
         Self {
             cache_limit: std::env::var("Q36_CACHE_LIMIT").ok(),
@@ -556,14 +556,13 @@ impl Q36Env {
     }
 }
 
-/// The checkpoint-window verify path (`Q36_SPEC_STEP_WINDOW=2`) commits at the NEXT
-/// driver cycle, and under the geometric KV law (`Q36_KV_GEOMETRIC=1`) the interleaved
-/// plain rows grow the shared caches before the commit fires, so the deferred commit's
-/// restore adopts the checkpoint's frozen capacities - an extent no reserve taken at the
-/// window can bound (measured on the Mac: a commit at live position 257 adopted 524,288
-/// bytes with 281,616 available). Engine open refuses the combination until the
-/// deferred commit is fixed; each variable alone still opens. The armed conditions
-/// mirror the one-shot readers in the resident modules (`Some("1")`, `Some("2")`).
+/// The checkpoint-window check path (`Q36_SPEC_STEP_WINDOW=2`) commits at the NEXT driver cycle.
+/// Under the geometric KV law (`Q36_KV_GEOMETRIC=1`), the interleaved plain rows grow the shared
+/// caches before the commit fires. Thus the deferred commit's restore adopts the checkpoint's
+/// frozen capacities, an extent no reserve taken at the window can bound. Measured on the Mac: a
+/// commit at live position 257 adopted 524,288 bytes with 281,616 available. Engine open refuses
+/// the combination until a fix lands for the deferred commit. Each variable alone still opens. The
+/// armed conditions mirror the one-shot readers in the resident modules (`Some("1")`, `Some("2")`).
 fn geometric_checkpoint_window(env: &Q36Env) -> Result<(), EngError> {
     if env.kv_geometric.as_deref() == Some("1") && env.spec_step_window.as_deref() == Some("2") {
         return Err(bad(
@@ -575,9 +574,9 @@ fn geometric_checkpoint_window(env: &Q36Env) -> Result<(), EngError> {
     Ok(())
 }
 
-/// Parses the `Q36_KV_GEOMETRIC` value: absent or `0` is the quantum law (false), `1`
-/// is the geometric law (true), anything else is an error naming the value. Pure, so a
-/// host test pins every arm; `state::geometric_growth` applies it once per process.
+/// Parses the `Q36_KV_GEOMETRIC` value. Absent or `0` is the quantum law (false), `1` is the
+/// geometric law (true), and anything else is an error naming the value. This function is pure,
+/// so a host test pins every arm. `state::geometric_growth` applies it once per process.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -595,8 +594,8 @@ pub(crate) fn parse_kv_geometric(
 }
 
 /// The LOGICAL bytes that one more position adds to the cache of ONE attention layer, from the
-/// cache form and the activation dtype — the one byte authority: `attn::growth_bytes` (which
-/// `state::kv_growth_bytes` calls) and `cache_growth_per_position` reach it.
+/// cache form and the activation dtype. This is the one byte authority. `attn::growth_bytes`
+/// (called by `state::kv_growth_bytes`) and `cache_growth_per_position` reach it.
 ///
 /// - `F32`: keys and values `[1, KVH, 1, D]` F32, `KVH * D * 2 * 4` bytes. The real model
 ///   (KVH 2, D 256) adds 4,096 bytes per layer and position and 40,960 over its 10 attention
@@ -648,11 +647,11 @@ pub(crate) fn activation_of(text: Option<&str>) -> Result<Activation, EngError> 
     }
 }
 
-/// The scale-pairing rule: the stored scales and biases (counted by
+/// The scale-pairing rule. The stored scales and biases (counted by
 /// `ResidentWeights::scale_census`) must all have the dtype that matches `activation`, because the
-/// setting is one lever. A `bf16` engine over F32 scales promotes every `qmm` back to F32, and an
-/// `f32` engine over BF16 scales makes MLX cast the scales on every call (about 31.6 tok/s).
-/// Returns the refusal text of a mismatched pair.
+/// setting is one lever. A `bf16` engine over F32 scales promotes every `qmm` back to F32. An `f32`
+/// engine over BF16 scales makes MLX cast the scales on every call (about 31.6 tok/s). Returns the
+/// refusal text of a mismatched pair.
 pub(crate) fn scale_pairing_error(
     weights: u64,
     f32_parts: u64,
@@ -672,9 +671,9 @@ pub(crate) fn scale_pairing_error(
     })
 }
 
-/// The served identity of a resolved LoopStep pair. The CUDA LoopStep never
-/// resolves BF16; the non-int8 arm is the 2-byte F16 plane, while any lossy pair is
-/// reported as `Q8` at the settings level with the exact pair tag and transform alongside.
+/// The served identity of a resolved LoopStep pair. The CUDA LoopStep never resolves BF16. The
+/// non-int8 arm is the 2-byte F16 plane. Any lossy pair reports as `Q8` at the settings level with
+/// the exact pair tag and transform alongside.
 pub(crate) fn served_kv_identity(
     pair: &crate::family::kv_format::KvPlanePair,
 ) -> (KvDtype, String, String) {
@@ -692,9 +691,9 @@ pub(crate) fn mlx_f16_refused() -> EngError {
     bad("kv_dtype f16 names a CUDA LoopStep plane; the MLX arm has no F16 KV cache form".into())
 }
 
-/// The cache form of `text`, the raw member value. `None` is the default of the arm: the 8-bit
-/// cache on the MLX arm, where it passed its quality gate, and the F32 cache on the CUDA arm until
-/// it passes there. An explicit `q8` is valid on both arms.
+/// The cache form of `text`, the raw member value. `None` is the default of the arm. That default
+/// is the 8-bit cache on the MLX arm, where it passed its quality gate. It is the F32 cache on the
+/// CUDA arm until the eight-bit cache passes there. An explicit `q8` is valid on both arms.
 pub(crate) fn kv_dtype_of(text: Option<&str>, backend: Backend) -> Result<KvDtype, EngError> {
     match (text, backend) {
         (Some("f16" | "fp16"), Backend::Mlx) => Err(mlx_f16_refused()),
@@ -704,12 +703,12 @@ pub(crate) fn kv_dtype_of(text: Option<&str>, backend: Backend) -> Result<KvDtyp
     }
 }
 
-/// Whether the chunked prefill may run with the activation dtype `act`: the chunk path is dtype
-/// aware — its blocks run the same boundary casts as the decode step and the chunk loop guards
-/// every dtype — so both activation dtypes plan a chunk and only the budget and the largest chunk
-/// can keep one out. This is the one authority for the rule: `Q36Executor::plan_prefill` asks it
-/// with `Consts::act`, and the start-up line of `start::plan_prefill` follows the plan and names no
-/// dtype rule.
+/// Whether the chunked prefill may run with the activation dtype `act`. The chunk path is dtype
+/// aware: its blocks run the same boundary casts as the decode step and the chunk loop guards
+/// every dtype. Thus both activation dtypes plan a chunk, and only the budget and the largest
+/// chunk can keep one out. This is the one authority for the rule. `Q36Executor::plan_prefill`
+/// asks it with `Consts::act`. The start-up line of `start::plan_prefill` follows the plan
+/// and names no dtype rule.
 pub(crate) fn chunked_prefill_allowed(act: Dtype) -> bool {
     matches!(act, Dtype::F32 | Dtype::Bf16)
 }
@@ -731,13 +730,13 @@ pub struct Q36Settings {
     /// The bytes of cache growth that the engine admits.
     pub(crate) session_cap: u64,
     /// The prompt tokens per `prefill` call. MLX: with a budget it is also the largest planned
-    /// chunk. CUDA: always 0 (the key is ignored with one start line until the chunked CUDA prefill
-    /// accepts it); the chunk cap the step holds is `DEFAULT_CUDA_PREFILL_CHUNK`, set through
-    /// `QwenResidentStep::set_m_sess_cap`.
+    /// chunk. CUDA: always 0. The CUDA arm ignores the key with one start line until the chunked
+    /// CUDA prefill accepts it. The chunk cap the step holds is `DEFAULT_CUDA_PREFILL_CHUNK`, set
+    /// through `QwenResidentStep::set_m_sess_cap`.
     pub(crate) prefill_chunk: u32,
-    /// The budget of the chunked prefill, or `None` when the chunked prefill is off.
+    /// The budget of the chunked prefill, or `None` for the chunked prefill off.
     pub(crate) prefill_budget: Option<u64>,
-    /// The bytes that the planner keeps free. It is used only when `prefill_budget` is set.
+    /// The bytes that the planner keeps free. Only a set `prefill_budget` uses this value.
     pub(crate) prefill_reserve: u64,
     /// The dtype of the decode activations, which also picks the scale storage. The default is
     /// `bf16`.
@@ -751,66 +750,65 @@ pub struct Q36Settings {
     /// The authoritative KV transform tag (`"none"`, `"q8_dh256"`, ...), recorded for served
     /// telemetry. `None` on the MLX arm and before a CUDA start resolves it.
     pub(crate) kv_transform: Option<String>,
-    /// A CUDA GGUF start whose config names no `kv_dtype`: the start picks the form from the free
-    /// card after the weights (see `admission_sketch::choose_cuda_fit`); `kv` is the fallback
-    /// when the card cannot be read.
+    /// A CUDA GGUF start whose config names no `kv_dtype`. The start picks the form from the free
+    /// card after the weights (see `admission_sketch::choose_cuda_fit`). `kv` is the fallback for
+    /// an unreadable card.
     pub(crate) kv_auto: bool,
-    /// A CUDA GGUF start whose config names no `context_limit`: the start picks the largest
-    /// context the free card carries; `context_limit` is the fallback when the card cannot be
-    /// read.
+    /// A CUDA GGUF start whose config names no `context_limit`. The start picks the largest context
+    /// the free card carries. `context_limit` is the fallback for an unreadable card.
     pub(crate) context_auto: bool,
-    /// Host-backed CUDA Q8 KV is disabled when this budget is absent.
+    /// An absent budget disables host-backed CUDA Q8 KV.
     pub(crate) kv_offload_host_bytes: Option<u64>,
-    /// Graph capture of the CUDA arm; the MLX arm ignores it with one start line.
+    /// Graph capture of the CUDA arm. The MLX arm ignores it with one start line.
     pub(crate) capture: bool,
-    /// `mlx_compile` on the DeltaNet and device-routed MoE decode blocks.
-    /// The default is `false`; the MLX arm reads it, admits the model at load, and warms one
-    /// program per distinct compiled block, and the CUDA arm records the key as ignored.
+    /// `mlx_compile` on the DeltaNet and device-routed MoE decode blocks. The default is `false`.
+    /// The MLX arm reads it, admits the model at load, and warms one program per distinct compiled
+    /// block. The CUDA arm records the key as ignored.
     pub(crate) compile: bool,
     pub(crate) compile_program_limit: crate::kernels::ProgramLimit,
     /// Maximum concurrent sessions. One preserves the original single-job worker.
     pub(crate) max_seqs: usize,
-    /// Whether the config named `max_seqs`. The CUDA arm sizes its sessions from the cache pool
-    /// when it did not; a named count is a cap on that. The MLX arm derives its count from the host
-    /// plan when it did not (`max_seqs_derived`).
+    /// Whether the config named `max_seqs`. Without a named value, the CUDA arm sizes its
+    /// sessions from the cache pool. A named count is a cap on that size. Without a named count,
+    /// the MLX arm derives its count from the host plan (`max_seqs_derived`).
     pub(crate) max_seqs_set: bool,
     /// The exact LRU entry count override of the prefix store, or `None` for the default cap of
-    /// six. Validated by the parse; `prefix_store_limits_of` applies it.
+    /// six. The parse checks it, and `prefix_store_limits_of` applies it.
     pub(crate) prefix_store_entries: Option<usize>,
     /// The backend these settings were read for. The `prefix_reuse` cap rule applies to the MLX
     /// arm only.
     pub(crate) backend: Backend,
-    /// The process-wide `prefix_reuse` flag, set by the factory after `new`: with the flag on, this
-    /// engine's prefix store keeps two pinned roots and six LRU entries; with it off, the one-entry
-    /// store (zero roots, one entry). No config member reads it: the flag belongs to the server
-    /// configuration file, and `new` leaves it false.
+    /// The process-wide `prefix_reuse` flag, set by the factory after `new`. With the flag on, this
+    /// engine's prefix store keeps two pinned roots and six LRU entries. With the flag off, it
+    /// keeps the one-entry store (zero roots, one entry). No config member reads it. The flag
+    /// belongs to the server configuration file, and `new` leaves it false.
     pub(crate) prefix_reuse: bool,
     /// The tiered expert mode, or `None` for the plain engine. Never on without the member.
     pub(crate) tiered: Option<TieredSettings>,
-    /// Checked lowercase content pin for CUDA GGUF; absent preserves legacy verification.
+    /// Checked lowercase content pin for CUDA GGUF. Absent preserves the legacy check.
     pub(crate) gguf_sha256: Option<String>,
-    /// Speculative decoding. Disabled unless `draft_mode` says otherwise.
+    /// Speculative decoding. Disabled except as set by `draft_mode`.
     pub(crate) speculation: SpecConfig,
-    /// The CUDA device ordinals this engine spans, strictly ascending. `[0]` unless the
-    /// `cuda_devices` member said otherwise. Inert on the MLX arm, which refuses the member.
+    /// The CUDA device ordinals this engine spans, strictly ascending. It defaults to `[0]` without
+    /// another value in `cuda_devices`. It is inert on the MLX arm, which refuses the member.
     pub(crate) cuda_devices: Vec<usize>,
-    /// The on-disk prefix cache, or `None` when the member is absent.
+    /// The on-disk prefix cache, or `None` for an absent member.
     pub(crate) kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
-    /// The MLX allocator and session keys the CUDA arm ignores (the KV cache is sized by
-    /// `context_limit` alone, the prefill runs one token per step): the start logs one line each.
-    /// Empty on the MLX arm. `prefill_chunk` is among them until the chunked CUDA prefill accepts
-    /// it as the cap of `M_sess`.
+    /// The MLX allocator and session keys the CUDA arm ignores. The CUDA arm sizes the KV cache by
+    /// `context_limit` alone, and runs the prefill one token per step. The start logs one line for
+    /// each ignored key. Empty on the MLX arm. `prefill_chunk` is among them until the chunked CUDA
+    /// prefill accepts it as the cap of `M_sess`.
     pub(crate) ignored_mlx_keys: Vec<&'static str>,
-    /// The keys whose value came from the host facts (`host_plan`): `cache_limit_bytes`,
-    /// `prefill_budget_bytes`, `compile` and `context_limit` (the largest context that fits the
-    /// derived budget); not from a member, a variable or a fixed default. Empty when nothing was
-    /// derived.
+    /// The keys whose value came from the host facts (`host_plan`), not from a member, a
+    /// variable, or a fixed default. These are `cache_limit_bytes`, `prefill_budget_bytes`,
+    /// `compile`, and `context_limit` (the largest context that fits the derived budget). Empty
+    /// with nothing derived.
     pub(crate) derived: Vec<&'static str>,
-    /// The one startup line that names the host facts and the source of each value; present only
-    /// when at least one value was derived.
+    /// The one startup line that names the host facts and the source of each value. Present only
+    /// with at least one derived value.
     pub(crate) host_note: Option<String>,
-    /// Set when the resident model does not fit the host memory but its experts streamed from
-    /// disk do: the Mac start then streams them, under this many bytes of host budget.
+    /// Set for a resident model that does not fit the host memory, whose experts streamed from disk
+    /// do fit. The Mac start then streams those experts, under this many bytes of host budget.
     pub(crate) mlx_staged_cap: Option<u64>,
 }
 
@@ -875,20 +873,17 @@ fn at_least_one(key: &str, value: Option<u64>) -> Result<Option<u64>, EngError> 
         .transpose()
 }
 
-/// The pressure margin of a derived prefill reserve: the same 1 GiB the
-/// shipped Mac Studio profile carries on top of its plan sum (the
-/// constants test pins that sum byte for byte).
+/// The pressure margin of a derived prefill reserve. It is the same 1 GiB the shipped Mac Studio
+/// profile carries on top of its plan sum. The constants test pins that sum byte for byte.
 const DERIVED_RESERVE_MARGIN_BYTES: u64 = crate::family::mem::DEVICE.unified_pressure_margin;
 
-/// What becomes of the chunked-prefill reserve. A reserve without a
-/// budget is a mistake, because nothing would read it. A budget without
-/// a reserve derives one (below) instead of demanding arithmetic the
-/// planner's own authorities already know: the attention cache at the
-/// context limit, the fixed DeltaNet state, the allocator cache limit,
-/// and the pressure margin — the composition the shipped profile was
-/// hand-summed from. An explicit member always wins, byte for byte.
-/// With neither, the prefill runs one token at a time, nothing reads
-/// the reserve, and it stays 0.
+/// What becomes of the chunked-prefill reserve. A reserve without a budget is a mistake,
+/// because nothing would read it. A budget without a reserve derives one (below) instead of
+/// demanding arithmetic the planner's own authorities already know. That sum covers the attention
+/// cache at the context limit, the fixed DeltaNet state, the allocator cache limit, and the
+/// pressure margin. This is the composition the shipped profile was hand-summed from. An explicit
+/// member always wins, byte for byte. With neither, the prefill runs one token at a time, nothing
+/// reads the reserve, and it stays 0.
 enum ReservePlan {
     Explicit(u64),
     Derive,
@@ -906,10 +901,9 @@ fn reserve_plan(options: &Q36Options, budget: Option<u64>) -> Result<ReservePlan
     }
 }
 
-/// The derived reserve. It is a plan sum, not a measurement: what the
-/// chunked prefill must keep free while it runs — one full session of
-/// cache growth, the recurrent state, the allocator's retained cache,
-/// and the margin. Checked throughout; an overflow refuses like the
+/// The derived reserve. It is a plan sum, not a measurement. The chunked prefill must keep this
+/// free while it runs. It covers one full session of cache growth, the recurrent state, the
+/// allocator's retained cache, and the margin. Checked throughout. An overflow refuses like the
 /// session-cap rules do.
 fn derived_reserve(
     spec: &FamilySpec,
@@ -961,12 +955,12 @@ pub(crate) fn delta_state_bytes(spec: &FamilySpec) -> Result<u64, EngError> {
         .ok_or_else(|| bad("the DeltaNet state bytes overflow u64".into()))
 }
 
-/// The cache bytes that one position adds over every full-attention layer, in the cache form `kv`:
-/// the F32 control is keys and values `[1, heads_kv, 1, head_dim]` F32, and the Q8 form is the
-/// 8-bit codes beside scales and biases of the activation dtype (`kv_growth_per_position`, the one
-/// authority). It is derived from the family spec, never a literal: `QWEN3_6_35B_A3B` adds 40,960
-/// bytes per position in its 10 attention layers in the F32 form, 10,880 at Q8 with BF16 scales,
-/// and 11,520 at Q8 with F32 scales.
+/// The cache bytes that one position adds over every full-attention layer, in the cache form `kv`.
+/// The F32 control is keys and values `[1, heads_kv, 1, head_dim]` F32. The Q8 form is the 8-bit
+/// codes beside scales and biases of the activation dtype (`kv_growth_per_position`, the one
+/// authority). The value comes from the family spec, never a literal. `QWEN3_6_35B_A3B` adds
+/// 40,960 bytes per position in its 10 attention layers in the F32 form. It adds 10,880 bytes at Q8
+/// with BF16 scales, and 11,520 bytes at Q8 with F32 scales.
 pub(crate) fn cache_growth_per_position(
     spec: &FamilySpec,
     kv: KvDtype,
@@ -984,10 +978,11 @@ pub(crate) fn cache_growth_per_position(
         .ok_or_else(|| bad("the cache growth per position overflows u64".into()))
 }
 
-/// The tiered member, checked: CUDA only, `slots` required, no capture (the tiered step waits for
-/// the host inside every layer, which a captured graph cannot do), no chunked prefill (the CUDA
-/// arm refuses the budget keys by name above, and the tiered prefill runs one token per step;
-/// `chunk_ready` keeps a tiered session off the chunk path).
+/// The tiered member, checked: CUDA only, `slots` required, no capture, and no chunked prefill. No
+/// capture is allowed because the tiered step waits for the host inside every layer, which a
+/// captured graph cannot do. No chunked prefill is allowed because the CUDA arm refuses the budget
+/// keys by name above. The tiered prefill runs one token per step, and `chunk_ready` keeps a tiered
+/// session off the chunk path.
 fn tiered_settings(
     options: &Q36Options,
     backend: Backend,
@@ -1039,8 +1034,8 @@ fn tiered_settings(
     Ok(Some(built))
 }
 
-/// Refuses one MLX chunked-prefill key on the CUDA arm, naming it: the arm prefills one token
-/// per step until CPF lands, so accepting the key would promise a speed it does not have.
+/// Refuses one MLX chunked-prefill key on the CUDA arm, naming it. The arm prefills one token per
+/// step until CPF lands, so accepting the key would promise a speed it does not have.
 fn refuse_cuda_key(key: &str, value: Option<u64>) -> Result<(), EngError> {
     if value.is_some() {
         return Err(bad(format!(
@@ -1050,11 +1045,11 @@ fn refuse_cuda_key(key: &str, value: Option<u64>) -> Result<(), EngError> {
     Ok(())
 }
 
-/// The MLX allocator, compile, and session keys the CUDA arm ignores (the KV cache is sized by
-/// `context_limit` alone, the prefill runs one token per step, and the CUDA arm does not build the
-/// MLX compile seam): the start logs one line each. `prefill_chunk` stays ignored until the chunked
-/// CUDA prefill accepts it as the cap of `M_sess`: until then the key would promise a speed the arm
-/// does not have.
+/// The MLX allocator, compile, and session keys the CUDA arm ignores. The CUDA arm sizes the KV
+/// cache by `context_limit` alone. The prefill runs one token per step, and the CUDA arm does not
+/// build the MLX compile seam. The start logs one line for each ignored key. `prefill_chunk` stays
+/// ignored until the chunked CUDA prefill accepts it as the cap of `M_sess`. Until then the key
+/// would promise a speed the arm does not have.
 fn ignored_mlx_keys_of(options: &Q36Options) -> Vec<&'static str> {
     [
         (options.cache_limit_bytes.is_some(), "cache_limit_bytes"),
@@ -1460,10 +1455,10 @@ impl Q36Settings {
     pub(crate) fn max_seqs_derived(&self) -> bool {
         !self.max_seqs_set && self.backend == Backend::Mlx && self.max_seqs > 1
     }
-    /// Checks the entry and its `qwen36` object (absent means all members absent); the config
-    /// value wins over the environment. The backend fixes which keys are read: `Cuda` refuses
-    /// the chunked-prefill budget keys by name and makes the allocator and session keys
-    /// optional (ignored, recorded for the start lines); `Mlx` reads them all.
+    /// Checks the entry and its `qwen36` object (absent means all members absent). The config value
+    /// wins over the environment. The backend fixes which keys are read. `Cuda` refuses the
+    /// chunked-prefill budget keys by name and makes the allocator and session keys optional
+    /// (ignored, recorded for the start lines). `Mlx` reads them all.
     pub(crate) fn new(
         model_dir: &Path,
         tokenizer_dir: &Path,
@@ -1585,20 +1580,20 @@ impl Q36Settings {
         })
     }
 
-    /// The `prefix_reuse` cap rule.
-    /// With the process-wide `prefix_reuse` flag on, one saved entry and the live session share
-    /// this engine's `SessionBudget`: the entry charges its attention caches plus the fixed
-    /// DeltaNet state, and the live session can hold the same caches again up to the context
-    /// limit. The cap must therefore cover `2 * growth_per_position * context_limit +
-    /// fixed_bytes` (2,750,218,240 bytes at the default context limit of 32,768 in the default
-    /// F32 cache form; the growth follows `kv_dtype`, so a Q8 engine with BF16 scales needs
-    /// 2 * 10,880 * 32,768 + 65,863,680), or a later job fails with `MemoryPlan` although the
-    /// same job succeeds with `prefix_reuse` off. Engine start refuses a smaller cap and answers
-    /// with the cap, the requirement, the context limit, and the hint `raise session_cap_bytes`.
-    /// With the flag off the rule does not apply. It does not apply to the CUDA arm either: that
-    /// arm ignores `session_cap_bytes` (the value is 0), and its entry lives in host RAM bounded by
-    /// `context_limit`. Roots and periodic entries do not raise this requirement: they are best
-    /// effort inside the cap, a denied save skips only that save, and the requirement keeps
+    /// The `prefix_reuse` cap rule. With the process-wide `prefix_reuse` flag on, one saved entry
+    /// and the live session share this engine's `SessionBudget`. The entry charges its attention
+    /// caches plus the fixed DeltaNet state. The live session can hold the same caches again up to
+    /// the context limit. The cap must therefore cover
+    /// `2 * growth_per_position * context_limit + fixed_bytes`. That is 2,750,218,240 bytes at the
+    /// default context limit of 32,768 in the default F32 cache form. The growth follows
+    /// `kv_dtype`, so a Q8 engine with BF16 scales needs 2 * 10,880 * 32,768 + 65,863,680. With a
+    /// smaller cap, a later job fails with `MemoryPlan`, although the same job succeeds with
+    /// `prefix_reuse` off. Engine start refuses a smaller cap and answers with the cap, the
+    /// requirement, the context limit, and the hint `raise session_cap_bytes`. With the flag off
+    /// the rule does not apply. It does not apply to the CUDA arm either. That arm ignores
+    /// `session_cap_bytes` (the value is 0), and its entry lives in host RAM bounded by
+    /// `context_limit`. Roots and periodic entries do not raise this requirement. They are best
+    /// effort inside the cap, and a denied save skips only that save. The requirement keeps
     /// covering exactly the live session plus the one tip entry at the context limit.
     pub(crate) fn check_prefix_reuse_cap(&self, prefix_reuse: bool) -> Result<(), EngError> {
         if prefix_reuse && self.kv_offload_host_bytes.is_some() {
@@ -1621,8 +1616,8 @@ impl Q36Settings {
         Ok(())
     }
 
-    /// The cache bytes per position, the fixed DeltaNet bytes, and the session cap that the live
-    /// session plus one saved entry need at the context limit.
+    /// The cache bytes per position, the fixed DeltaNet bytes, and the session cap needed at the
+    /// context limit. That cap covers the live session plus one saved entry.
     fn prefix_reuse_requirement(&self) -> Result<(u64, u64, u64), EngError> {
         let growth = cache_growth_per_position(&self.spec, self.kv, self.activation)?;
         let fixed = delta_state_bytes(&self.spec)?;
@@ -1685,8 +1680,8 @@ pub(crate) fn tokenizer_pin() -> Result<TokenizerPin, EngError> {
 }
 
 /// The MLX family selects its own bundle. Dense uses the official tokenizer JSON and the
-/// mlx-community conversion's config and template; its release template uses an unsupported
-/// Jinja statement. CUDA supports only Qwen3.6 and calls `tokenizer_pin` directly.
+/// mlx-community conversion's config and template. Its release template uses an unsupported Jinja
+/// statement. CUDA supports only Qwen3.6 and calls `tokenizer_pin` directly.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -1831,9 +1826,9 @@ impl Q36Settings {
     }
 }
 
-/// The FIFI_Q36_MLX_DISK_EXPERTS override of where the routed experts live on the Mac.
-/// Automatic (unset) streams them from disk when the resident model does not fit; `1` says the
-/// same explicitly; `0` keeps them resident and refuses a start that does not fit.
+/// The FIFI_Q36_MLX_DISK_EXPERTS override of where the routed experts live on the Mac. Automatic
+/// (unset) streams them from disk for a resident model that does not fit. `1` says the same
+/// explicitly. `0` keeps them resident and refuses a start that does not fit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DiskExperts {
     #[default]
@@ -4166,8 +4161,8 @@ mod tests {
     }
 }
 
-/// The step-side half of the cap: `speculator_of` is what the CUDA step's `set_speculation` calls,
-/// and it needs no device, so its refusals run in the host test gate.
+/// The step-side half of the cap. `speculator_of` is what the CUDA step's `set_speculation` calls.
+/// It needs no device, so its refusals run in the host test gate.
 #[cfg(test)]
 mod speculation_arming {
     use super::speculator_of;

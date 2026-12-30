@@ -31,7 +31,7 @@ enum DeviceHandoff {
     SameStream,
 }
 
-/// Runs `project` and reads its host outputs back; without host outputs, follows `handoff`
+/// Runs `project` and reads its host outputs back. Without host outputs, follows `handoff`
 /// (same-stream no-op or host stream fence).
 fn project_and_read(
     stream: &DeviceStream,
@@ -106,8 +106,8 @@ impl PrefillProjection<'_> {
         self.tile_from(Source::Host(inputs), first.map(<[f32]>::len), keep, None)
     }
 
-    /// Single-stream device-input projection executing directly on `stream`: when no host outputs
-    /// are read back, leaves work queued on `stream` with zero host fence.
+    /// Single-stream device-input projection executing directly on `stream`. With no host outputs
+    /// read back, leaves work queued on `stream` with zero host fence.
     #[allow(clippy::type_complexity)]
     pub(in crate::family::inkling::inkling2) fn tile_device_on(
         &self,
@@ -215,7 +215,7 @@ impl<const N: usize> Layout<N> {
         Self { input, host, side }
     }
 
-    /// The `m` host rows of `values`, which are empty when every output stays on the device.
+    /// The `m` host rows of `values`. With every output kept on the device, these rows are empty.
     fn host_rows<'a>(
         &'a self,
         values: &'a [f32],
@@ -267,8 +267,8 @@ impl DenseStep {
         Ok(Some(rows))
     }
 
-    /// Queues a group of prompt projections through [`q8_row_reuse::project_prompt`], the
-    /// exact calls with the Q8 row reuse of `stage` when one is named.
+    /// Queues a group of prompt projections through [`q8_row_reuse::project_prompt`]. These are the
+    /// exact calls, with the Q8 row reuse of `stage` for a named stage.
     pub(super) fn project_prompt_group(
         &self,
         context: &CudaContext,

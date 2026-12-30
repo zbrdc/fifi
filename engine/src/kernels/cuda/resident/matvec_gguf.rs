@@ -1,20 +1,20 @@
-//! Device tests (3090) of the in-house codebook matvec (`native/resident/matvec_gguf.cu`):
-//! IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, Q2_0 densely and through the expert launch,
-//! and IQ4_XS through the expert launch. The CPU oracle is `weights/gguf_dequant.rs`. Device
-//! tests are `#[ignore]`d (run them with `--ignored --test-threads=1`) and skip when no device
-//! is visible. The host tests at the top need no card.
+//! Device tests (3090) of the in-house codebook matvec (`native/resident/matvec_gguf.cu`). They
+//! cover IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, and Q2_0 densely and through the expert
+//! launch. They also cover IQ4_XS through the expert launch. The CPU oracle is
+//! `weights/gguf_dequant.rs`. Device tests are `#[ignore]`d (run them with
+//! `--ignored --test-threads=1`) and skip with no visible device. The host tests at the top need
+//! no card.
 //!
-//! Accumulation order and the matvec tolerance. A lane adds one term per window to a running
-//! f32 sum, `acc = fma(d8, fma(s0, i0, s1 * i1), acc)`, where `i0` and `i1` are exact integer
-//! sums of 16 int8 products (below 2^24, so exact in f32). Each window therefore adds three
-//! roundings (the `s1 * i1` product, the inner fma, the outer fma), the 32 lane sums meet in a
-//! five-level butterfly (five more roundings per output), and the CPU reference weights are
-//! themselves one f32 rounding away from the exact `scale * grid` product the kernel
-//! multiplies through. Each rounding is at most 2^-24 of the magnitude it rounds, which is at
-//! most the sum of the absolute terms. The per-output bound used here is
-//! `(4 * steps + 8) * 2^-24 * sum(|w * x|)` with `steps = ceil(k / 32 / 32)` windows per lane,
-//! which covers `3 * steps + 5 + 1` roundings with margin; the measured max error over the
-//! bound is printed.
+//! Accumulation order and the matvec tolerance. A lane adds one term per window to a running f32
+//! sum: `acc = fma(d8, fma(s0, i0, s1 * i1), acc)`. Here `i0` and `i1` are exact integer sums of
+//! 16 int8 products (below 2^24, so exact in f32). Each window therefore adds three roundings: the
+//! `s1 * i1` product, the inner fma, and the outer fma. The 32 lane sums meet in a five-level
+//! butterfly, adding five more roundings per output. The CPU reference weights are also one f32
+//! rounding away from the exact `scale * grid` product the kernel uses. Each rounding is at most
+//! 2^-24 of the magnitude it rounds, bounded by the sum of absolute terms. The per-output bound is
+//! `(4 * steps + 8) * 2^-24 * sum(|w * x|)` with `steps = ceil(k / 32 / 32)` windows per lane. This
+//! covers `3 * steps + 5 + 1` roundings with margin. The test prints the measured max error over
+//! the bound.
 
 use super::matvec_expert::{ExpertKernel, ExpertMatvecCall};
 use super::matvec_q::tests::{assert_bad_request, bench, nan_filled};
@@ -43,9 +43,9 @@ const DENSE_TYPES: [(QuantType, GgufType); 12] = [
     (QuantType::Mxfp4, GgufType::Mxfp4),
 ];
 
-/// Every type the window decoders serve: the codebook types, then the K-quants, Q4_0, Q5_0 and
-/// Q8_0, whose dense decode and prefill ride their own kernels but whose expert matvec and
-/// embedding gather are the window kernel.
+/// Every type the window decoders serve: the codebook types, then the K-quants, Q4_0, Q5_0,
+/// and Q8_0. Dense decode and prefill for the latter use their own kernels. Their expert matvec
+/// and embedding gather use the window kernel.
 const WINDOW_TYPES: [(QuantType, GgufType); 19] = [
     (QuantType::Iq4Nl, GgufType::Iq4Nl),
     (QuantType::Iq2S, GgufType::Iq2S),
@@ -68,8 +68,8 @@ const WINDOW_TYPES: [(QuantType, GgufType); 19] = [
     (QuantType::Q6K, GgufType::Q6K),
 ];
 
-/// The types whose routed-expert matvec is the window kernel: the dense list and the three
-/// types without a vendored expert arm that have a dense kernel of their own.
+/// The types whose routed-expert matvec uses the window kernel. This includes the dense list. It
+/// also includes the three types with dense kernels of their own and no vendored expert arm.
 const EXPERT_TYPES: [(QuantType, GgufType); 15] = [
     (QuantType::Iq4Nl, GgufType::Iq4Nl),
     (QuantType::Iq2S, GgufType::Iq2S),
@@ -89,9 +89,9 @@ const EXPERT_TYPES: [(QuantType, GgufType); 15] = [
 ];
 
 /// The Flash-Next routed-expert shapes (config.json: hidden 2560, moe_intermediate 640, 512
-/// experts, 10 used): gate and up are `k = 2560, rows = 640`, down is `k = 640, rows = 2560`.
-/// The down shape is off the 256-value block grid, which is why the 32- and 64-value block types
-/// appear in the expert tensors of the public dynamic quantizations.
+/// experts, 10 used). Gate and up are `k = 2560, rows = 640`, and down is `k = 640, rows = 2560`.
+/// The down shape is off the 256-value block grid. That is why 32- and 64-value block types appear
+/// in expert tensors of public dynamic quantizations.
 const FN_GATE_UP: (usize, usize) = (2560, 640);
 const FN_DOWN: (usize, usize) = (640, 2560);
 const FN_EXPERTS: usize = 512;
@@ -119,8 +119,8 @@ fn sign_bytes_are_the_seven_bit_index_with_its_parity() {
     }
 }
 
-/// The kernel negates four packed grid bytes as `(g ^ m) + (m & 0x01010101)`, which is exact
-/// when no byte is zero and no byte exceeds 127 (the byte is read as a signed int8 by the dot).
+/// The kernel negates four packed grid bytes as `(g ^ m) + (m & 0x01010101)`. This is exact
+/// for nonzero bytes up to 127. The dot reads each byte as a signed int8.
 #[test]
 fn grid_bytes_are_in_the_range_the_sign_step_needs() {
     let mut seen = 0usize;
@@ -171,9 +171,9 @@ fn quant_types_match_the_oracle_block_geometry() {
 // Test data and the CPU reference.
 // ---------------------------------------------------------------------------------------------
 
-/// Writes the f16 scale `d_bits` into a block: at offset 0 for most types; Q2_K keeps `d` at 80
-/// and `dmin` (set to the same bits) at 82; IQ1_M has no field, its four scale words carry the
-/// bits in their top nibbles.
+/// Writes the f16 scale `d_bits` into a block at offset 0 for most types. Q2_K keeps `d` at 80
+/// and `dmin` (set to the same bits) at 82. IQ1_M has no field. Its four scale words carry the bits
+/// in their top nibbles.
 fn set_scales(ty: QuantType, block: &mut [u8], d_bits: u16) {
     match ty {
         QuantType::Q2K => {
@@ -349,10 +349,10 @@ impl CudaContext {
 // (a) Device dequant against the CPU oracle, bit for bit.
 // ---------------------------------------------------------------------------------------------
 
-/// Blocks that reach the corners: all-zero and all-ones bodies (zero scales and indices, maximal
-/// indices, scales and sign fields) under several scales, ramp bodies that put every byte value at
-/// every position, and f16 scales that are zero, negative zero, the smallest subnormal and the
-/// largest finite value.
+/// Blocks that reach the corners. They include all-zero and all-ones bodies (zero scales
+/// and indices, or maximal indices, scales, and sign fields) under several scales. They include
+/// ramp bodies that put every byte value at every position. They also include f16 scales: zero,
+/// negative zero, smallest subnormal, and largest finite value.
 fn edge_blocks(ty: QuantType, rng: &mut testkit::Rng) -> Vec<u8> {
     let bb = ty.block_bytes();
     let mut out = Vec::new();
@@ -494,7 +494,7 @@ fn run_dense_on(
     }
 }
 
-/// Compares a dense run with the reference; returns the max of error over tolerance.
+/// Compares a dense run with the reference. Returns the max of error over tolerance.
 fn check_dense(
     ty: QuantType,
     gt: GgufType,
@@ -528,10 +528,10 @@ fn check_dense(
     worst
 }
 
-/// The dense shapes of one type: Flash-Next's two expert shapes where the type's blocks allow,
-/// a row count off every grid (13, 1), column counts that are not powers of two, a `k` that is
-/// not a multiple of the 512 activation padding, and a `k` large enough that the activation
-/// no longer fits shared memory (the global-read path).
+/// The dense shapes of one type. These cover Flash-Next's two expert shapes where block sizes
+/// allow, plus off-grid row counts (13, 1) and non-power-of-two column counts. They also cover a
+/// `k` off the 512 activation padding multiple. Finally, they cover a `k` too large for shared
+/// memory (the global-read path).
 fn dense_shapes(ty: QuantType) -> Vec<(usize, usize, usize)> {
     let bs = ty.block_size();
     let mut shapes: Vec<(usize, usize, usize)> = vec![
@@ -573,11 +573,11 @@ fn gguf_dense_matvec_matches_the_cpu_reference() {
     }
 }
 
-/// The tensors of the real Flash-Next pack, one per stored type and role, through the dense
-/// matvec against the oracle: the pack's bytes (not random blocks) at the shapes the model
-/// uses. Reads rows from the first, a middle and the last expert of a stack, so an offset or a
-/// layout difference of the file shows. Skips when the pack is not on this host
-/// (`FLASH_NEXT_GGUF_DIR` names a directory with its first shard).
+/// Runs tensors of the real Flash-Next pack through the dense matvec against the oracle, one per
+/// stored type and role. It uses the pack's bytes (not random blocks) at the model's shapes. It
+/// reads rows from the first, a middle, and the last expert of a stack, so file offset or layout
+/// differences show. Skips without the pack on this host (`FLASH_NEXT_GGUF_DIR` names a directory
+/// with its first shard).
 #[test]
 #[ignore = "device: needs the card and the Flash-Next GGUF pack"]
 fn gguf_matvec_matches_the_oracle_on_the_real_flash_next_pack() {
@@ -655,8 +655,8 @@ fn gguf_matvec_matches_the_oracle_on_the_real_flash_next_pack() {
     );
 }
 
-/// Column `j` of an `ncols` launch equals a one-column launch over the same bytes, bit for bit
-/// (the lane arithmetic of a column does not depend on how many columns ride along).
+/// Column `j` of an `ncols` launch equals a one-column launch over the same bytes, bit for bit. The
+/// lane arithmetic of a column does not depend on how many columns ride along.
 #[test]
 #[ignore = "device: needs the card"]
 fn gguf_dense_columns_do_not_depend_on_ncols() {
@@ -868,7 +868,7 @@ fn silu(x: f64) -> f64 {
     x / (1.0 + (-x).exp())
 }
 
-/// One expert launch against the reference; returns the max of error over tolerance.
+/// Runs one expert launch against the reference. Returns the max of error over tolerance.
 fn run_expert(ctx: &CudaContext, stream: &DeviceStream, case: &ExpertCase, seed: u64) -> f64 {
     let ExpertCase {
         ty,
@@ -1092,8 +1092,8 @@ fn gguf_expert_matvec_matches_the_cpu_reference() {
     }
 }
 
-/// On the window kernel (`matvec_gguf.cu`), an expert slot equals the dense matvec over that
-/// expert's rows, bit for bit: the two launches run the same lane arithmetic. Pins
+/// On the window kernel (`matvec_gguf.cu`), an expert slot equals the dense matvec over
+/// that expert's rows, bit for bit. Both launches run the same lane arithmetic. Pins
 /// `ExpertKernel::Window` explicitly because `ExpertKernel::of` routes 8 of 12 `DENSE_TYPES`
 /// to `matvec_expert_q.cu`, which uses a different reduction order.
 #[test]
@@ -1270,8 +1270,8 @@ fn gguf_matvec_refuses_bad_shapes_before_the_adapter() {
     stream.synchronize().expect("drain");
 }
 
-/// The dense and the expert launch record into a captured graph and replay to the same bytes
-/// as eager launches: the table rides the kernel arguments, which a graph node keeps.
+/// The dense and expert launches record into a captured graph and replay to the same bytes as eager
+/// launches. The table rides the kernel arguments, which a graph node keeps.
 #[test]
 #[ignore = "device: needs the card"]
 fn gguf_matvec_inside_a_capture_equals_eager() {
@@ -1776,8 +1776,8 @@ fn gguf_window_gemm_q80_q6k_capture_matches_eager() {
     }
 }
 
-/// The prefill GEMM throughput of every dense type at one prefill-sized shape, beside the Q5_K
-/// arm of the same kernel as the reference point (its decoder is the longest-serving one).
+/// The prefill GEMM throughput of every dense type at one prefill-sized shape. Uses the Q5_K arm of
+/// the same kernel as the reference point (its decoder is the longest-serving one).
 #[test]
 #[ignore = "bench: exclusive timing slot"]
 fn gguf_prefill_gemm_report_tflops() {
@@ -1841,9 +1841,9 @@ struct GroupedCase {
     k: usize,
 }
 
-/// The host ids of a routing: token `t` picks `top_k` distinct experts; compact columns are the
-/// slots grouped by expert in slot order. Expert 0 is never picked when `skip_first`, so an
-/// empty expert stands between full ones.
+/// The host ids of a routing: token `t` picks `top_k` distinct experts. Compact columns are the
+/// slots grouped by expert in slot order. With `skip_first`, expert 0 is never picked, so an empty
+/// expert stands between full ones.
 fn grouped_ids(
     case: &GroupedCase,
     rng: &mut testkit::Rng,
@@ -1875,10 +1875,10 @@ fn grouped_ids(
     (ids_dst, bounds)
 }
 
-/// The grouped dequantizing GEMM against an f64 reference over the oracle's dequantized weights
-/// rounded to f16 and f16-rounded f32 activations, for the gate/up form (token rows) and the
-/// down form (slot rows). Every output cell of every slot is checked; the `ld - rows` pad
-/// floats of each output row must stay untouched.
+/// Runs the grouped dequantizing GEMM for the gate/up form (token rows) and down form (slot rows).
+/// The f64 reference uses oracle dequantized weights rounded to f16 and f16-rounded f32
+/// activations. The test checks every output cell of every slot. The `ld - rows` pad floats of each
+/// output row must stay untouched.
 #[test]
 #[ignore = "device: needs the card"]
 fn gguf_grouped_prefill_gemm_matches_the_cpu_reference() {
@@ -2093,10 +2093,10 @@ fn dot_ref_f64(w: &[f64], x: &[f64]) -> (f64, f64) {
     (dot, abs)
 }
 
-/// The grouped GEMM over the three expert stacks of one Qwen3.6-shaped MoE layer (256 experts,
-/// top 8, hidden 2048, expert width 512: gate and up `k 2048, n 512`, down `k 512, n 2048`) at
-/// 1,024, 2,048 and 4,096 tokens, uniform random routing: milliseconds per layer, times 40
-/// layers, and the TFLOP/s of the three launches.
+/// Measures the grouped GEMM over the three expert stacks of one Qwen3.6-shaped MoE layer. Layer
+/// shape: 256 experts, top 8, hidden 2048, expert width 512. Gate and up use `k 2048, n 512`,
+/// and down uses `k 512, n 2048`. Runs at 1,024, 2,048, and 4,096 tokens with uniform random
+/// routing. Prints milliseconds per layer, times 40 layers, and the TFLOP/s of the three launches.
 #[test]
 #[ignore = "bench: exclusive timing slot"]
 fn gguf_grouped_prefill_report_layer_ms() {
@@ -2236,8 +2236,8 @@ fn gguf_grouped_prefill_report_layer_ms() {
 // The embedding row gather over the window decoders.
 // ---------------------------------------------------------------------------------------------
 
-/// The native gather of every window type against the CPU decoder, bit for bit, including the
-/// first and last row, repeated ids and the two invalid ids (a row of NaN and the status bit).
+/// Tests the native gather of every window type against the CPU decoder, bit for bit. It covers the
+/// first and last row, repeated ids, and the two invalid ids (NaN row and status bit).
 #[test]
 #[ignore = "device: needs the card"]
 fn gguf_embedding_gather_is_bit_identical_to_the_cpu_oracle() {
@@ -2319,10 +2319,9 @@ fn gguf_embedding_gather_is_bit_identical_to_the_cpu_oracle() {
 // Real blocks: the first rows of every native-type tensor of a published GGUF set.
 // ---------------------------------------------------------------------------------------------
 
-/// A published dynamic-quant GGUF set kept on the host: the device dequant of the first rows of
-/// one tensor of every native type, and the embedding gather over the first rows of the token
-/// table, equal the CPU decoder bit for bit on the blocks as the file stores them. The test is
-/// skipped without `FIFI_TEST_GGUF_SET`.
+/// Tests a published dynamic-quant GGUF set on the host on its stored blocks. The device dequant of
+/// the first rows of one tensor per native type equals the CPU decoder bit for bit. The embedding
+/// gather over the first rows of the token table matches too. Skips without `FIFI_TEST_GGUF_SET`.
 #[test]
 #[ignore = "device: needs the card and a local model set"]
 fn gguf_real_set_blocks_decode_like_the_cpu_decoder() {

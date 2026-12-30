@@ -1,30 +1,29 @@
-//! Safe launch wrapper of the sparse-attention decode: attention over the SELECTED cells
-//! only — the union of the top-K picks, the sink cells and the recent window written by
-//! [`CudaContext::sparse_topk`] — with the exact Q8 arithmetic of the production decode
-//! (`attn_decode_q8.cu`): int8 codes with one fp16 scale per 32 values, dequantized in
-//! registers as `f32(scale) * code`, q pre-scaled once, f32 `fmaf` dots in the production
-//! fixed order, 64-cell tiles under an online softmax. Sparsity changes which tokens are
-//! attended, never how Q8 attention computes over them.
+//! Safe launch wrapper of the sparse-attention decode over the SELECTED cells only. These cells
+//! are the union of the top-K picks, the sink cells, and the recent window written by
+//! [`CudaContext::sparse_topk`]. The kernel follows the exact Q8 arithmetic of the production
+//! decode (`attn_decode_q8.cu`). It reads int8 codes with one fp16 scale per 32 values, dequantized
+//! in registers as `f32(scale) * code`. It pre-scales q once and computes f32 `fmaf` dots in the
+//! production fixed order, with 64-cell tiles under an online softmax. Sparsity changes
+//! which tokens are attended, never how Q8 attention computes over them.
 //!
-//! [`CudaContext::sparse_decode`] queues one kernel — a single block of 256 threads per KV
-//! head, one warp per query head (the production GQA mapping `out[kvh * G + g]`) — and
-//! returns; it allocates nothing, copies nothing and never synchronizes. `out` is normalized
-//! per head (`acc / l`); a zero count writes zeros, not NaN.
+//! [`CudaContext::sparse_decode`] queues one kernel and returns. It queues a single block of 256
+//! threads per KV head, with one warp per query head (the production GQA mapping
+//! `out[kvh * G + g]`). The call allocates nothing, copies nothing, and never synchronizes. The
+//! kernel normalizes `out` per head (`acc / l`). A zero count writes zeros, not NaN.
 //!
-//! The selection is trusted as a SET: `sparse_topk` guarantees the picked range is disjoint
-//! from sinks and the recent window, so no token contributes twice. The device words decide
-//! the rest, under the poison rule: this head's `counts[head]` and every `indices[head][i]`
-//! are validated against `row` and `cells` BEFORE any write (block-uniformly — a divergent
-//! early return in front of a barrier is undefined); a violation writes nothing except mask 4
-//! OR-ed into the status word. `count > row` is refused, never truncated. Range validity of
-//! the physical cell is all this proves; logical-position identity (paging, prefix restore)
-//! is owned by the selection and pinned by its tests.
+//! The selection is trusted as a SET. `sparse_topk` guarantees the picked range is disjoint from
+//! sinks and the recent window, so no token contributes twice. The device words decide the rest,
+//! under the poison rule. The kernel checks this head's `counts[head]` and every `indices[head][i]`
+//! against `row` and `cells` BEFORE any write, block-uniformly. A divergent early return in front
+//! of a barrier is undefined. A violation writes nothing except mask 4 OR-ed into the status word.
+//! `count > row` is refused, never truncated. Range validity of the physical cell is all this
+//! proves. The selection owns logical-position identity (paging, prefix restore), and its tests pin
+//! that identity.
 //!
-//! Every argument is checked here, before any native call, mirroring the `valid_args`
-//! function of `sparse_decode.cu`, so the native entry cannot return `INVALID_ARGUMENT`
-//! (which would latch the backend). Local rules carry the tag `sparse_decode: <rule>`; size,
-//! alignment and overlap are refused by `require_fit` and `require_apart` with their own
-//! texts.
+//! Every argument is checked here, before any native call, mirroring the `valid_args` function of
+//! `sparse_decode.cu`. Thus the native entry cannot return `INVALID_ARGUMENT` (which would latch
+//! the backend). Local rules carry the tag `sparse_decode: <rule>`. `require_fit`
+//! and `require_apart` refuse size, alignment, and overlap with their own texts.
 use std::ffi::c_int;
 
 use super::sparse_topk::{MAX_CELLS, MAX_N_KV_HEAD, MAX_TOP_K};
@@ -53,11 +52,11 @@ pub(crate) fn sparse_decode_part_bytes(
         .ok_or_else(|| rule("part buffer size overflow"))
 }
 
-/// Geometry of one sparse-decode launch: `n_kv_head` KV heads, `n_head` query heads
-/// (`n_head / n_kv_head` per KV head, 1 to 8 for `head_dim = 256` or 1 to 16 for
-/// `head_dim = 128`), `head_dim` 128 or 256, `cells` plane cells per head, `row` indices
-/// capacity per head (`top_k + sink + recent` of the selection), and the production
-/// attention `scale`.
+/// Geometry of one sparse-decode launch. It sets `n_kv_head` KV heads and `n_head` query heads
+/// (`n_head / n_kv_head` per KV head). That ratio is 1 to 8 for `head_dim = 256`, or 1 to 16 for
+/// `head_dim = 128`. `head_dim` is 128 or 256, with `cells` plane cells per head. It also holds
+/// `row`, the indices capacity per head (`top_k + sink + recent` of the selection), and the
+/// production attention `scale`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SparseDecodeShape {
     pub(crate) n_kv_head: usize,
@@ -114,8 +113,8 @@ pub(crate) struct SparseDecodeData<'b> {
     pub(crate) indices: DeviceRange<'b>,
     pub(crate) counts: DeviceRange<'b>,
     pub(crate) out: DeviceRange<'b>,
-    /// Optional sigmoid gate `[n_head][2 * head_dim]` f32 (the production `proj` view);
-    /// `None` leaves the output ungated.
+    /// Optional sigmoid gate `[n_head][2 * head_dim]` f32 (the production `proj` view). `None`
+    /// leaves the output ungated.
     pub(crate) proj: Option<DeviceRange<'b>>,
     pub(crate) status: DeviceRange<'b>,
 }
@@ -125,12 +124,11 @@ fn rule(detail: &str) -> EngError {
 }
 
 /// Post-synchronize interpretation of the status word. Bit 2 (mask 4,
-/// `INFERENCE_CUDA_STATUS_INVALID_STEP_STATE`) means at least one head refused
-/// its selection — per-head refusal — and the whole result is unusable: the
-/// caller takes the dense Q8 fallback. A zero word is the only good outcome;
-/// counts of zero under a zero word are the legitimate empty selection (zeros
-/// out). Reading `out` or `counts` without this check conflates an invalid
-/// selection with an empty one and silently substitutes an empty attention set
+/// `INFERENCE_CUDA_STATUS_INVALID_STEP_STATE`) means at least one head refused its selection
+/// (per-head refusal). The whole result is then unusable, and the caller takes the dense Q8
+/// fallback. A zero word is the only good outcome. Counts of zero under a zero word are the
+/// legitimate empty selection (zeros out). Reading `out` or `counts` without this check conflates
+/// an invalid selection with an empty one. Such a read silently substitutes an empty attention set
 /// for an invalid one.
 pub(crate) fn status_refused(word: u32) -> bool {
     word & 4 != 0
@@ -187,19 +185,19 @@ fn check_shape(shape: &SparseDecodeShape) -> Result<SparseDecodeInts, EngError> 
 }
 
 impl CudaContext {
-    /// Queues the sparse-attention decode of `data` on `stream`: one block of 256 threads per
-    /// KV head attends over this head's selected indices (picks ascending, then sinks, then
-    /// the recent window) at length `counts[head]`. Returns when the kernel is queued; `out`
+    /// Queues the sparse-attention decode of `data` on `stream`. One block of 256 threads per KV
+    /// head attends over this head's selected indices at length `counts[head]`. The indices hold
+    /// picks ascending, then sinks, then the recent window. Returns after queuing the kernel. `out`
     /// is valid after the stream drained.
     ///
-    /// The device words are authoritative: a count above `row`, or any index at or above
-    /// `cells`, makes the launch write nothing except mask 4 OR-ed into the status word (the
-    /// host takes the dense fallback instead of launching then).
+    /// The device words are authoritative. A count above `row`, or any index at or above `cells`,
+    /// makes the launch write nothing except mask 4 OR-ed into the status word. The host takes the
+    /// dense fallback instead of launching then.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a
-    /// buffer or stream of another context, a freed buffer, a shape the kernel refuses, a
-    /// range that is too short or misaligned, and a written range that overlaps another range
-    /// of the call.
+    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a buffer
+    /// or stream of another context or a freed buffer. It also refuses a shape the kernel refuses,
+    /// or a range that is too short or misaligned. It refuses a written range that overlaps another
+    /// range of the call.
     #[cfg_attr(
         not(test),
         allow(

@@ -5,13 +5,13 @@ use crate::family::inkling::inkling2::{TextSpec, gguf_weights::GgufTextWeights, 
 use std::time::{Duration, Instant};
 
 /// Extra VRAM headroom requested above the shared [`crate::family::mem::DEVICE`]
-/// `runtime_overhead_floor` (`384 MiB`) when prefill workspaces are not yet pooled
-/// (`384 MiB + 128 MiB = 512 MiB`, matching `DEVICE_HEADROOM`).
+/// `runtime_overhead_floor` (`384 MiB`) for unpooled prefill workspaces. The sum matches
+/// `DEVICE_HEADROOM` (`384 MiB + 128 MiB = 512 MiB`).
 pub(in crate::family::inkling::inkling2) const PREFILL_WORKSPACE_HEADROOM_BYTES: u64 = 128 << 20;
-/// Periodic decode-step stride for probing runtime VRAM pressure when opt-in
-/// `FIFI_MOE_EVICT=1` is armed (amortizes `cuMemGetInfo` to <5 us/tok).
+/// Periodic decode-step stride for probing runtime VRAM pressure with opt-in `FIFI_MOE_EVICT=1`
+/// armed. It amortizes `cuMemGetInfo` to <5 us/tok.
 const DECODE_PRESSURE_PROBE_STRIDE: u32 = 32;
-/// Minimum interval between idle-worker VRAM slack probes when evicted experts await restoration.
+/// Minimum interval between idle-worker VRAM slack probes for evicted experts awaiting restoration.
 const IDLE_RESTORE_PROBE_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Pure runtime pressure decision coordinated with the shared R17 device floor.
@@ -117,9 +117,10 @@ impl CpuForward {
     ///
     /// Reclamation priority order (coordinated with R17 shared `DEVICE.runtime_overhead_floor`,
     /// never releasing `ResidentAttention` KV rings):
-    /// 1. Release transient `PrefillPool` and `ResidentToken` workspaces first, then re-probe VRAM.
-    /// 2. Only if free VRAM remains below `DEVICE.runtime_overhead_floor + needed_bytes`, invoke
-    ///    the shared `MoeEvictController` to compact cold MoE experts.
+    /// 1. Release transient `PrefillPool` and `ResidentToken` workspaces first, then
+    ///    re-probe VRAM.
+    /// 2. Invoke the shared `MoeEvictController` to compact cold MoE experts only while free VRAM
+    ///    remains below `DEVICE.runtime_overhead_floor + needed_bytes`.
     pub(in crate::family::inkling::inkling2) fn maybe_reclaim_for_vram_pressure(
         &mut self,
         needed_bytes: u64,
@@ -165,7 +166,7 @@ impl CpuForward {
         self.restore_experts_on_slack(slack_bytes, prefill_active)
     }
 
-    /// Periodic decode-path VRAM pressure probe (strictly no-op when `FIFI_MOE_EVICT` is off).
+    /// Periodic decode-path VRAM pressure probe (strictly no-op with `FIFI_MOE_EVICT` off).
     pub(in crate::family::inkling::inkling2) fn maybe_probe_decode_vram_pressure(
         &mut self,
     ) -> Result<(), EngError> {
@@ -180,8 +181,9 @@ impl CpuForward {
         Ok(())
     }
 
-    /// Turn-end runtime maintenance: releases tight prefill workspaces, resets decode probe state,
-    /// and attempts idle-slack restoration (or pressure reclamation if still tight) when armed.
+    /// Turn-end runtime maintenance: releases tight prefill workspaces. It resets decode probe
+    /// state. While armed, it attempts idle-slack restoration, or pressure reclamation
+    /// for still-tight VRAM.
     pub(in crate::family::inkling::inkling2) fn on_serve_turn_end(&mut self) {
         self.release_prefill_pool_if_tight(true);
         self.decode_pressure_probe_tick = 0;
@@ -431,8 +433,8 @@ impl CpuForward {
 
 impl CpuForward {
     /// Brings rows that only the device holds back to the host state: those of a chain token
-    /// and the K/V of device prompt visits. Every host-orchestrated consumer calls it first; it
-    /// is a no-op while no visit is resident or ring-only.
+    /// and the K/V of device prompt visits. Every host-orchestrated consumer calls this method
+    /// first. It is a no-op while no visit is resident or ring-only.
     pub(in crate::family::inkling::inkling2::cpu_forward) fn materialize_resident(
         &mut self,
     ) -> Result<(), EngError> {
@@ -474,7 +476,7 @@ impl CpuForward {
         Ok(())
     }
 
-    /// Brings the rows of a chain token back to the host state; ring-only visits stay so.
+    /// Brings the rows of a chain token back to the host state. Ring-only visits stay ring-only.
     pub(in crate::family::inkling::inkling2::cpu_forward) fn materialize_token_rows(
         &mut self,
     ) -> Result<(), EngError> {

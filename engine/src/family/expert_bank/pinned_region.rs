@@ -4,9 +4,9 @@
 //! A read-only mapping of the file cannot be page-locked in place: the driver refuses the
 //! registration of file-backed pages. [`PinnedRegion`] therefore copies the bytes once into
 //! anonymous memory and registers that. Both readers of a cold expert then see stable resident
-//! memory: the CPU pool no longer faults through the page cache, which other tenants can evict
-//! to the SSD, and a host-to-device copy of a slice runs as a direct DMA instead of through the
-//! driver's staging buffer (about 22 GB/s against 13 GB/s for a 1.7 MB slice, measured).
+//! memory. The CPU pool no longer faults through the page cache, which other tenants can evict to
+//! the SSD. A host-to-device copy of a slice runs as a direct DMA instead of through the driver's
+//! staging buffer. That path measured about 22 GB/s against 13 GB/s for a 1.7 MB slice.
 //!
 //! The copy is admitted against the host budget before it is made. A host that cannot hold the
 //! file beside the OS floor keeps serving from the mapping.
@@ -24,7 +24,7 @@ pub(crate) struct PinnedRegion {
 }
 
 impl PinnedRegion {
-    /// Copies `source` into page-locked memory when `facts` admit its size. `what` names the
+    /// Copies `source` into page-locked memory for a size that `facts` admit. `what` names the
     /// store in the refusal.
     pub(crate) fn copy_of(source: &[u8], facts: &HostFacts, what: &str) -> Result<Self, EngError> {
         let len = u64::try_from(source.len()).unwrap_or(u64::MAX);
@@ -110,8 +110,8 @@ impl RoutedPicks {
     }
 }
 
-/// Reusable pinned-memory bridge for overlapping router pick D2H, CPU LRU/miss staging, and
-/// remapped slot-ID H2D on a dedicated copy stream concurrently with independent GPU compute
+/// Reusable pinned-memory bridge that overlaps router pick D2H, CPU LRU/miss staging, and remapped
+/// slot-ID H2D on a dedicated copy stream. This work runs concurrently with independent GPU compute
 /// (such as the shared expert) on the main compute stream.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 struct RouteBridge {
@@ -191,7 +191,7 @@ impl PinnedMissStager {
     }
 
     /// Adopts a startup [`crate::family::mem::fill::TierReceipt`] onto a new CUDA
-    /// [`crate::family::mem::ResourceLedger`] and binds `self` when present.
+    /// [`crate::family::mem::ResourceLedger`] and binds `self` for a present stager.
     pub(crate) fn adopt_cuda_receipt(
         stager: Option<(
             &mut Self,
@@ -250,8 +250,9 @@ impl PinnedMissStager {
         self.cursor = 0;
     }
 
-    /// Physical CUDA page-locked host bytes held by the double-buffered async uploader (zero when
-    /// created via [`Self::empty`]). Accounted as software `pinned_bytes` in `ResourceLedger`.
+    /// Physical CUDA page-locked host bytes held by the double-buffered async uploader.
+    /// The count is zero for an instance created via [`Self::empty`]. Accounted as software
+    /// `pinned_bytes` in `ResourceLedger`.
     #[allow(dead_code)]
     pub(crate) fn pinned_host_bytes(&self) -> u64 {
         let up = self
@@ -332,7 +333,7 @@ impl PinnedMissStager {
     }
 
     /// Records `router_done` on `compute`, orders `copy` after it, and starts an asynchronous D2H
-    /// readback of `ids` into a reusable pinned buffer so `compute` can immediately execute
+    /// readback of `ids` into a reusable pinned buffer. Thus `compute` can immediately execute
     /// independent work (such as the shared expert) while picks arrive on the host.
     pub(crate) fn begin_picks_readback(
         &mut self,
@@ -408,9 +409,9 @@ impl PinnedMissStager {
         RoutedPicks::parse_i32_le(&bridge.raw_picks[..bridge.in_flight_bytes], experts)
     }
 
-    /// Overlapped 3-stack miss pass plus async slot-ID upload onto `copy`, synchronized back to
-    /// `compute` via a GPU-only event wait (`compute.wait(copied)`) so pinned misses require zero
-    /// host blocking while the GPU executes independent shared-expert work.
+    /// Overlapped 3-stack miss pass plus async slot-ID upload onto `copy`. A GPU-only event wait
+    /// (`compute.wait(copied)`) synchronizes the pass back to `compute`. Thus pinned misses require
+    /// zero host blocking while the GPU executes independent shared-expert work.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_three_stack_pass_overlapped(
         &mut self,
@@ -596,9 +597,9 @@ pub(crate) fn read_pinned_buf(
     Ok(buffer)
 }
 
-/// Uploads `0..prefix_bytes` into a new device buffer either straight from the pinned copy loaded
-/// via [`read_pinned_buf`] (when `pin_host` is true: zero disk re-read, zero bounce heap copy) or
-/// from a temporary `prefix_bytes` read buffer (when `pin_host` is false).
+/// Uploads `0..prefix_bytes` into a new device buffer. With `pin_host` true, uploads straight from
+/// the pinned copy loaded via [`read_pinned_buf`], with zero disk re-read and zero bounce heap
+/// copy. With `pin_host` false, uploads from a temporary `prefix_bytes` read buffer.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_pinned_or_file_prefix(
@@ -828,9 +829,8 @@ pub(crate) struct ExpertProjectionInputs<'a> {
 }
 
 impl<'a> ExpertProjection<'a> {
-    /// Attaches `gate` for shared `glu_gate` fusion (`y = up * silu(gate)`) when both stacks
-    /// match encoding, geometry, slot count, and byte span; returns `Err(self)` for separate
-    /// fallback.
+    /// Attaches `gate` for shared `glu_gate` fusion (`y = up * silu(gate)`) for two stacks matching
+    /// encoding, geometry, slot count, and byte span. Returns `Err(self)` for separate fallback.
     pub(crate) fn fuse_gate(mut self, gate: &Self) -> Result<Self, Self> {
         if (self.ty, self.k, self.rows, self.slots, self.weights.bytes())
             == (gate.ty, gate.k, gate.rows, gate.slots, gate.weights.bytes())
@@ -842,7 +842,7 @@ impl<'a> ExpertProjection<'a> {
         }
     }
 
-    /// Queue native indexed q8_1 matvec chunks; normal stream and input-lifetime rules apply.
+    /// Queue native indexed q8_1 matvec chunks. Normal stream and input-lifetime rules apply.
     pub(crate) fn launch(
         self,
         ctx: &crate::kernels::cuda::CudaContext,
@@ -993,9 +993,9 @@ impl LayerHostCache {
 ///
 /// Cold experts are loaded from local storage once into lazily allocated page-locked slabs capped
 /// by [`HostFacts::payload_spare`] (preserving an additional 4 GiB unpinned buffer). Subsequent
-/// VRAM misses stream directly via PCIe DMA without file I/O or host copies. When host budget is
-/// zero or exhausted before any slab is admitted for a layer, [`Self::fetch_or_load`] returns
-/// `Ok(false)` so the caller falls back cleanly to [`PinnedStageRing`].
+/// VRAM misses stream directly via PCIe DMA without file I/O or host copies. With a zero host
+/// budget, or one exhausted before any slab is admitted for a layer, [`Self::fetch_or_load`]
+/// returns `Ok(false)`. Thus the caller falls back cleanly to [`PinnedStageRing`].
 pub(crate) struct PinnedHostExpertCache {
     layers: Vec<LayerHostCache>,
     n_expert: usize,
@@ -1095,10 +1095,10 @@ impl PinnedHostExpertCache {
         (self.hits, self.misses, self.allocated_bytes)
     }
 
-    /// Serves `(layer_idx, expert)` from page-locked host RAM if cached, or fills a slab slot on
-    /// demand and invokes `upload_from_pinned(slab_buf, slot_byte_offset)`. Returns `Ok(false)`
-    /// when no host cache slot is available for `layer_idx` so the caller can stream via
-    /// [`PinnedStageRing`].
+    /// Serves a cached `(layer_idx, expert)` from page-locked host RAM. For an uncached expert,
+    /// fills a slab slot on demand and invokes `upload_from_pinned(slab_buf, slot_byte_offset)`.
+    /// Without an available host cache slot for `layer_idx`, returns `Ok(false)` so the caller can
+    /// stream via [`PinnedStageRing`].
     pub(crate) fn fetch_or_load<F, U>(
         &mut self,
         ctx: &crate::kernels::cuda::CudaContext,

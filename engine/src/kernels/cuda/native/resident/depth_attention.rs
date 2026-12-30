@@ -77,7 +77,7 @@ unsafe extern "C" {
 /// The most states one launch takes (one CUDA block each).
 pub(crate) const MAX_STATES: usize = 65535;
 
-/// `rows` stream states, each starting `stride` rows of the width after the previous one.
+/// `rows` stream states, each placed `stride` rows of the width after the previous one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct States {
     pub(crate) rows: usize,
@@ -93,8 +93,8 @@ impl States {
         }
     }
 
-    /// The bytes from the first state's start to the end of the last state's `used` rows, when
-    /// the count and stride are valid.
+    /// For a valid count and stride, the byte span from the first state to the end of the last
+    /// state's `used` rows.
     pub(crate) fn bytes(self, used: usize, width: usize) -> Option<usize> {
         if !(1..=MAX_STATES).contains(&self.rows)
             || self.stride < used
@@ -125,8 +125,8 @@ pub(in crate::kernels::cuda) struct MixJobRaw<'a> {
     pub(in crate::kernels::cuda) blocks: usize,
 }
 
-/// [`mix`] of each job in one launch, a block per job; the jobs share `health`. Every output and
-/// `health` share no byte with a row any job reads or with each other.
+/// [`mix`] of each job in one launch, a block per job. The jobs share `health`. Every output
+/// and `health` share no byte with a row any job reads or with each other.
 pub(in crate::kernels::cuda) fn mix_jobs(
     stream: &RawStream,
     jobs: &[MixJobRaw<'_>],
@@ -192,9 +192,9 @@ pub(in crate::kernels::cuda) fn mix_jobs(
     checked(status, stage)
 }
 
-/// Ranges of a mix: `state` holds the current row and `blocks` sealed rows of each state; `out`
-/// takes `Stream::mix(first_block, query)` of each. `query` absent takes the raw current row,
-/// `gamma` present normalizes the mix and scales it (`CpuForward::norm`).
+/// Ranges of a mix: `state` holds the current row and `blocks` sealed rows of each state. `out`
+/// takes `Stream::mix(first_block, query)` of each state. An absent `query` takes the raw current
+/// row. A present `gamma` normalizes the mix and scales it (`CpuForward::norm`).
 pub(in crate::kernels::cuda) struct MixRaw<'a> {
     pub(in crate::kernels::cuda) state: RawRange<'a>,
     pub(in crate::kernels::cuda) query: Option<RawRange<'a>>,
@@ -390,9 +390,9 @@ pub(in crate::kernels::cuda) struct NormRowRaw<'a> {
     pub(in crate::kernels::cuda) health: RawRange<'a>,
 }
 
-/// `dst = src * rms_scale(src)` of each row in one launch, a block per row. Every output shares no byte with a
-/// source or another output, and every health word none with a source or an output; rows may
-/// share one health word.
+/// `dst = src * rms_scale(src)` of each row in one launch, a block per row. Every output shares no
+/// byte with a source or another output. Every health word shares no byte with a source or an
+/// output. Rows may share one health word.
 pub(in crate::kernels::cuda) fn norm_rows(
     stream: &RawStream,
     rows: &[NormRowRaw<'_>],

@@ -1,37 +1,36 @@
-//! `QwenResidentStep`: the resident Qwen3.6 decode step on the CUDA backend. One token is the
-//! launch list of `step_ops.rs` queued on ONE owned stream: `step_begin`, the embedding, the 40
-//! layers (the mixer block, then the MoE block), the final norm, the `lm_head` projection,
-//! `argmax`, `step_advance`. Then the host reads the result pair (and, when asked, the 993 KB
-//! logits row) with ONE blocking wait.
+//! `QwenResidentStep`: the resident Qwen3.6 decode step on the CUDA backend. One token queues the
+//! op list of `step_ops.rs` on ONE owned stream. The list holds `step_begin`, the embedding, the 40
+//! layers (mixer block then MoE block), the final norm, the `lm_head` projection, `argmax`,
+//! and `step_advance`. Then the host reads the result pair with ONE blocking wait. On request, it
+//! also reads the 993 KB logits row with that wait.
 //!
 //! # Structure of a token
 //!
-//! 1. a host start-block write (`write_start`: one blocking host-to-device copy);
-//! 2. the private `run_body`, which only enqueues launches and the section marks' event
-//!    records (its doc states the contract);
-//! 3. the read-back, the event and ONE blocking wait (`read_back`).
+//! 1. A host start-block write (`write_start`: one blocking host-to-device copy).
+//! 2. The private `run_body`, which only queues ops and the section marks' event records. Its doc
+//!    states the contract.
+//! 3. The read-back, the event and ONE blocking wait (`read_back`).
 //!
-//! The body of a token runs in one of three modes (the pure `next_mode` rule of
-//! `family::graph_state`): eager (the
-//! warm-up token, every fallback and every plain session), captured (one capture, then
-//! replays), or eager-after-refusal. A refused capture is STICKY for the whole step
-//! construction: later tokens stay eager and keep reporting `RefusedFellBackToEager`, across
-//! `reset_state` and `import_state`, which are `ResidentState` methods and cannot touch the
-//! step's own flags.
+//! The body of a token runs in one of three modes under the pure `next_mode` rule of
+//! `family::graph_state`. The modes are eager (warm-up token, every fallback, every plain session),
+//! captured (one capture, then replays), and eager-after-refusal. A refused capture is STICKY for
+//! the whole step construction. Later tokens stay eager and keep reporting `RefusedFellBackToEager`
+//! across `reset_state` and `import_state`. Those two are `ResidentState` methods and cannot touch
+//! the step's own flags.
 //!
 //! # Call order and errors
 //!
 //! Per token: `write_step_params`, `enqueue_rows`, the body (`run_block` for each layer), then
 //! `commit_step(accepted, status)` with the pair's status. A failure of the first op of the body
-//! takes the step back (`cancel_enqueue`); any later failure, any error of the read-back and any
-//! non-zero status bit poisons the state. Poisoned means: only `reset` or a full reset-equivalent
-//! `import_state` leaves it.
+//! takes the step back (`cancel_enqueue`). Any later failure, any read-back error, and any non-zero
+//! status bit poisons the state. Only `reset` or a full reset-equivalent `import_state` leaves the
+//! poisoned state.
 //!
 //! One row only: `m = 1` everywhere (the MoE block takes one row).
 //!
-//! Drop order: the captured graph first (it keeps the holds of its capture and covers the state
-//! buffers by drop order), then the borrowed weights and views, the state, the pinned word, the
-//! event and the stream; `Drop` synchronizes the stream first.
+//! Drop order: first the captured graph (it keeps its capture holds and covers the state buffers by
+//! drop order). Then drop the borrowed weights and views, the state, the pinned word, the event,
+//! and the stream. `Drop` synchronizes the stream first.
 
 use std::sync::Arc;
 
@@ -111,36 +110,38 @@ const F32: usize = size_of::<f32>();
 #[path = "prefill_kv8_target_device_tests.rs"]
 mod kv8_target;
 
-/// Capture settings of the step; distinct from `dims::StepOptions` (the dimensions options of
-/// `new`).
+/// Capture settings of the step. Distinct from `dims::StepOptions` (the dimensions options
+/// of `new`).
 pub(crate) struct CaptureConfig {
     pub(crate) capture: bool,
     /// Whether the step records in-graph section-timing marks: a timing-event pair per section of
-    /// the token body, recorded with the external-record flag so a capture turns them into
-    /// event-record nodes that every replay re-fires. Off by default; the default path queues
+    /// the token body. The step records them with the external-record flag so a capture turns them
+    /// into event-record nodes that every replay re-fires. Off by default. The default path queues
     /// nothing extra.
     pub(crate) section_marks: bool,
 }
 
-/// The timing events of the section marks, created by `set_capture_config` before the first token
-/// so their addresses are stable across the capture and every replay. Pairs: the whole token, the
-/// embedding, one per marked run of identical layers (`section_timing::section_plan`), and the
-/// tail; the tail's end is the whole token's end, so the last two share one event. The section
-/// algebra and the DeepInfer citation live in `section_timing`.
+/// The timing events of the section marks, created by `set_capture_config` before the
+/// first token. Early creation keeps their addresses stable across the capture and every
+/// replay. Pairs cover the whole token, the embedding, one per marked run of identical
+/// layers (`section_timing::section_plan`), and the tail. The tail's end is the whole
+/// token's end, so the last two share one event. The section algebra and the DeepInfer
+/// citation live in `section_timing`.
 struct SectionMarks {
     plan: SectionPlan,
     whole_start: TimingEvent,
     embed_start: TimingEvent,
     embed_end: TimingEvent,
     groups: Vec<(TimingEvent, TimingEvent)>,
-    /// The finer split (`FineSplit`): one event per marked group, recorded at the `Moe` start
-    /// (= the mixer half's end), the `LmHead` pair, and the attention-core pair inside the
-    /// mixer half (the `Conv`/`AttnPrep` start to the `Delta`/`AttnDecode` end).
+    /// The finer split (`FineSplit`): one event per marked group. The step records events at the
+    /// `Moe` start (= the mixer half's end) and at the `LmHead` pair. It also records the
+    /// attention-core pair inside the mixer half (the `Conv`/`AttnPrep` start to the
+    /// `Delta`/`AttnDecode` end).
     mixer_end: Vec<TimingEvent>,
     core: Vec<(TimingEvent, TimingEvent)>,
     /// The finer MoE split: one event per marked group at the `Router` end and one at the
-    /// `ExpertDownQ` end, recorded through `run_moe_block_marked`'s hook. Armed only for the
-    /// native resident path (`moe_subs`); other layouts never record these events, and a
+    /// `ExpertDownQ` end. The step records them through `run_moe_block_marked`'s hook. Armed only
+    /// for the native resident path (`moe_subs`). Other layouts never record these events, and a
     /// never-recorded event must never be queried.
     router_end: Vec<TimingEvent>,
     experts_end: Vec<TimingEvent>,
@@ -151,10 +152,10 @@ struct SectionMarks {
     head_end: TimingEvent,
     tail_start: TimingEvent,
     end: TimingEvent,
-    /// Whether the last token's marks were all recorded and its read-back completed: the
-    /// elapsed queries are legal only then (a query on unfinished or never-recorded events
-    /// fails with 600/400 and latches the backend terminal), so `section_times` refuses by
-    /// this host flag before any native call. Every write happens under `&mut self`.
+    /// Whether the last token's marks were all recorded and its read-back completed. The elapsed
+    /// queries are legal only then. A query on unfinished or never-recorded events fails with
+    /// 600/400 and latches the backend terminal. So `section_times` refuses by this host flag
+    /// before any native call. Every write happens under `&mut self`.
     readable: bool,
 }
 
@@ -198,9 +199,9 @@ impl SectionMarks {
         })
     }
 
-    /// Records the opening event of the section `op` starts, if it starts one. Inside a capture
-    /// window the external record becomes an event-record node; outside one it records eagerly
-    /// (the eager fallback of a refused capture runs the same body).
+    /// Records the opening event of any section that `op` starts. Inside a capture window, the
+    /// external record becomes an event-record node. Outside a capture window, it records eagerly.
+    /// The eager fallback of a refused capture runs the same body.
     fn record_before(&self, op: StepOp, stream: &DeviceStream) -> Result<(), EngError> {
         let event = match op {
             StepOp::Begin => &self.whole_start,
@@ -262,12 +263,12 @@ impl SectionMarks {
 
 use crate::family::graph_state::{Mode, next_mode};
 
-/// The pure part of `capture_once`: what to do with the result of the capture attempt.
-/// `Ok(Some(graph))`: the capture succeeded, the caller stores and replays the graph. `Ok(None)`:
-/// the device refused the capture, so the attempt's op count is discarded (`entered` back to 0,
-/// the failure rule must judge the rerun alone), the sticky refusal is set (`refused`) and the
-/// caller reruns the body eagerly. `Err`: any other error comes back unchanged, with `entered`
-/// and `refused` untouched, for the caller to fail on.
+/// The pure part of `capture_once`: handles the result of the capture attempt. `Ok(Some(graph))`:
+/// the capture succeeded, and the caller stores and replays the graph. `Ok(None)`: the device
+/// refused the capture. That path discards the attempt's op count (`entered` back to 0) so the
+/// failure rule judges the rerun alone. It also sets the sticky refusal (`refused`), and the caller
+/// reruns the body eagerly. `Err`: any other error returns unchanged, with `entered` and `refused`
+/// untouched, for the caller to fail on.
 pub(super) fn fold_capture<G>(
     attempt: Result<(G, ()), EngError>,
     is_refusal: fn(&EngError) -> bool,
@@ -292,8 +293,8 @@ pub(super) enum HowRan {
     Refused,
 }
 
-/// The outcome one token reports: after a refusal every later token keeps reporting the
-/// fallback (sticky outcome), so the one-read gate FAILs the silent fallback with no new field.
+/// The outcome one token reports. After a refusal, every later token keeps reporting the fallback
+/// (sticky outcome). So the one-read gate FAILs the silent fallback with no new field.
 pub(super) fn reported_outcome(ran: HowRan, refused: bool) -> CaptureOutcome {
     match ran {
         HowRan::Eager if refused => CaptureOutcome::RefusedFellBackToEager,
@@ -341,69 +342,69 @@ fn sync_each_from_env() -> Result<bool, EngError> {
 pub(crate) struct QwenResidentStep<'a> {
     // Declaration order is drop order: the graph first, then the borrows, the stream last.
     /// The leaked pin slice of the weights and the arena slot: one leaked slice per new step (one
-    /// step per session); the graph bakes their addresses in.
+    /// step per session). The graph bakes their addresses in.
     pins: &'a [&'a DeviceBuffer],
-    /// The replayable body, once a capture has succeeded. Declared BEFORE the state field: the
-    /// graph (which keeps the arena holds and borrows the pin slice) drops first, and that
-    /// covers the state buffers by drop order -- they live inside the step and never move
-    /// after they are built, so the pin list need not name them.
+    /// The replayable body after a capture succeeds. Declared BEFORE the state field: the graph
+    /// (which keeps the arena holds and borrows the pin slice) drops first. That drop order covers
+    /// the state buffers. Those buffers live inside the step and never move after construction,
+    /// so the pin list need not name them.
     graph: Option<GraphExec<'a>>,
     #[cfg(feature = "research-activation")]
     activation: std::cell::RefCell<Option<super::super::activation::Capture>>,
-    /// The section-timing marks: `None` unless the capture config asked for them. Declared after
-    /// the graph (which drops first, synchronizing the device) and before the stream: the timing
-    /// events drop while the stream is still alive.
+    /// The section-timing marks: `None` without a request from the capture config. Declared
+    /// after the graph (which drops first, synchronizing the device) and before the stream: the
+    /// timing events drop while the stream is still alive.
     marks: Option<SectionMarks>,
     context: &'a CudaContext,
     res: &'a StepResources,
     mixers: Mixers<'a>,
     moe: Vec<MoeLayerWeights<'a>>,
-    /// The tiered mode: the options asked for it. The routed expert stacks are then not loaded,
-    /// `moe` is empty and every layer's MoE block runs through `tiered`. Cost: each layer of each
-    /// token syncs with the host: about 0.8 ms per token over the plain step when every expert is
-    /// resident (3090, 256 slots, measured), and about 18 ms per step with most picks on the CPU
-    /// (slots 40 with preload, measured). A prompt takes the chunked tiered prefill by default
-    /// (`Q36_TIERED_CHUNK`); `0` keeps one token per step.
+    /// The tiered mode: the options asked for it. In tiered mode, the routed expert stacks are
+    /// not loaded, `moe` is empty, and every layer's MoE block runs through `tiered`. Cost: each
+    /// layer of each token syncs with the host. Measured cost is about 0.8 ms per token over the
+    /// plain step with every expert resident (3090, 256 slots). Measured cost is about 18 ms per
+    /// step with most picks on the CPU (slots 40 with preload). A prompt takes the chunked tiered
+    /// prefill by default (`Q36_TIERED_CHUNK`). `0` keeps one token per step.
     tiered_mode: bool,
     /// The tiered session takes the chunked prefill arm (`tiered_load::tiered_chunk_arm`).
     tiered_chunk: bool,
     /// The router and shared weights of each layer, held until `attach_tiered` builds the runtime.
     tiered_parts: Option<Vec<LayerParts<'a>>>,
-    /// The tiered runtime; interior mutability because the token body takes `&self`.
+    /// The tiered runtime. It uses interior mutability because the token body takes `&self`.
     tiered: Option<std::cell::RefCell<TieredRuntime<'a>>>,
     tiered_report: TokenReport,
-    /// The sessions the card-short planner funded beside the banks; `None` on every other start.
+    /// The sessions the card-short planner funded beside the banks. `None` on every other start.
     sessions_funded: Option<usize>,
-    /// The most cells a session may grow to when the step's own state is built smaller than the
-    /// context (the state grows on demand); `None` when the state is the context.
+    /// The most cells a session may grow to for a step whose state is smaller than the context. The
+    /// state grows on demand. `None` for a step whose state is the context.
     ceiling_cells: Option<usize>,
-    /// The least free VRAM seen while serving: the first prefill, the first decode and every
-    /// later new low, so the headroom constants can be judged against what the engine measured.
+    /// The least free VRAM seen while serving: the first prefill, the first decode, and every later
+    /// new low. The headroom constants can be judged against what the engine measured.
     free_marks: crate::family::mem::fill::FreeMarks,
     globals: GlobalWeights<'a>,
     /// The layout the step runs: the loaded weights' own layout, checked against the options at
     /// construction.
     layout: WeightLayout,
     moe_dims: MoeDims,
-    /// Reusable device scratch for batched multi-sequence decode windows (allocated lazily on the
-    /// first multi-sequence window; zero overhead when serving one stream).
+    /// Reusable device scratch for batched multi-sequence decode windows. The step allocates it
+    /// lazily on the first multi-sequence window, with zero overhead for one stream.
     window: Option<crate::family::decode_step::window::WindowScratch>,
     batched_window: bool,
     /// The prefill arena of the session: admitted ONCE by `admit_prefill` after the step is built
-    /// and the cap is set, and only for a session whose pre-arena verdict passes (`needs_arena`).
-    /// Declared BEFORE the state: the arena drops before the state's buffers by drop order.
+    /// and the cap is set. Only a session whose pre-arena verdict passes (`needs_arena`) admits
+    /// one. Declared BEFORE the state: the arena drops before the state's buffers by drop order.
     prefill: Option<PrefillArena>,
     pub(super) state: ResidentState,
     word: PinnedWord,
     event: DeviceEvent,
     stream: DeviceStream,
     sync_each: bool,
-    /// Set once a token has passed the host checks (token id, read-back plan) and is about to
-    /// write its start block, succeeded or not: the capture mode is fixed from then on. A token
-    /// the host refuses before that has no device effect and does not freeze the mode.
+    /// Set after a token passes the host checks (token id, read-back plan) and is about to write
+    /// its start block. Succeeded or not, the capture mode is fixed from then on. A token the host
+    /// refuses before that has no device effect and does not freeze the mode.
     started: bool,
-    /// Set only at the end of a fully successful eager token (a failed first token does not
-    /// warm; the warm-up retries).
+    /// Set only at the end of a fully successful eager token. A failed first token does not warm,
+    /// so the warm-up retries.
     warmed: bool,
     capture_on: bool,
     /// The sticky refusal flag: set only by a refused capture, never cleared -- `reset_state`
@@ -413,8 +414,8 @@ pub(crate) struct QwenResidentStep<'a> {
     /// The sampler widths the step wires in (see `rules::StepWidths`): the argmax `n` and the
     /// verdict width, both the sampler vocabulary, never the padded head width.
     widths: StepWidths,
-    /// The cap of `M_sess`, set by `set_m_sess_cap`; the value is the no-cap default until a
-    /// later change wires the config member `qwen36.prefill_chunk` into it.
+    /// The cap of `M_sess`, set by `set_m_sess_cap`. The value is the no-cap default until a later
+    /// change wires the config member `qwen36.prefill_chunk` into it.
     m_sess_cap: u32,
     kv8_chunked_prefill: bool,
     #[cfg(test)]
@@ -442,24 +443,24 @@ pub(crate) struct QwenResidentStep<'a> {
     /// The engine's one host-backed prefix entry.
     /// The pinned pool keeps its backing alive across entry eviction.
     pub(super) prefix: PrefixSlot<CudaSavedPrefix, (CudaPrefillPath, PrefixIdentity)>,
-    /// The weights, tokenizer and template digests of this load, the identity half of every
-    /// prefix key. Empty until `set_prefix_identity`; an entry is persisted only when none is empty.
+    /// The weights, tokenizer, and template digests of this load: the identity half of every prefix
+    /// key. Empty until `set_prefix_identity`. An entry persists only with no empty digest.
     prefix_identity: PrefixIdentity,
     prefix_pins: Option<super::state::pinned::PrefixPinPool>,
-    /// The disk tier behind the pinned entries, when the cache directory opened.
+    /// The disk tier behind the pinned entries, present for an opened cache directory.
     pub(super) disk: Option<crate::family::kv_disk::HostStoreDisk>,
-    /// When the last background failure was logged (see `note_background_error`).
+    /// The time of the last logged background failure (see `note_background_error`).
     background_error_at: Option<std::time::Instant>,
-    /// The tier of the last restore from memory, taken when its report is built.
+    /// The tier of the last restore from memory, taken at report construction.
     restore_source: Option<crate::sched::job::PrefixSource>,
     device_tip: Option<super::state::device_tip::DeviceTip>,
-    /// The options asked for experts on branch streams (refused in stage 1 at resource creation,
-    /// and refused again when the device rollback is armed, which orders its copies on one stream).
+    /// The options asked for experts on branch streams. Stage 1 refuses that at resource creation.
+    /// Arming the device rollback also refuses it. The rollback orders its copies on one stream.
     forked_experts: bool,
     pending_prefix: Option<PendingPrefix>,
     pub(super) park: Option<crate::family::session_park::SessionParkStore>,
     pub(super) ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
-    /// This step's owner accounting publication point; see [`AccountingSlot`].
+    /// This step's owner accounting publication point. See [`AccountingSlot`].
     accounting: crate::family::mem::accounting_report::AccountingSlot,
 }
 
@@ -474,8 +475,8 @@ pub(super) struct ChunkFacts {
     /// The cap of `M_sess` (`qwen36.prefill_chunk` on the CUDA arm). It stays beside the
     /// admitted size: the run report needs both.
     pub(super) m_sess_cap: u32,
-    /// The admitted `M_sess` of the prefill arena (`PrefillArena::m_sess`); `None` until
-    /// `admit_prefill` admits one, so the gate answers `NoArena`.
+    /// The admitted `M_sess` of the prefill arena (`PrefillArena::m_sess`). `None`
+    /// until `admit_prefill` admits one, so the gate answers `NoArena`.
     pub(super) arena: Option<usize>,
 }
 
@@ -507,12 +508,12 @@ pub(super) fn chunk_verdict(facts: &ChunkFacts) -> ChunkVerdict {
     ChunkVerdict::Ready { m_sess }
 }
 
-/// The capture-preserving routing stage (`Q36_ROUTE_STAGE`, `route_stage`): a staging buffer
-/// beside the arena whose address a captured graph bakes in, so the per-layer D2D copies that
-/// fill it — launch-only, enqueued in the plain-MoE arm — become graph nodes a replay refreshes
-/// every step. The host reads it back once per token, after the step's own read-back (the stream
-/// is drained by then, so the copy rides that sync). Leaked like `pins`: the buffer is pinned
-/// for the graph's life, 40 layers x 68 bytes, once per engine.
+/// The capture-preserving routing stage (`Q36_ROUTE_STAGE`, `route_stage`): a staging buffer beside
+/// the arena whose address a captured graph bakes in. The per-layer D2D copies that fill it —
+/// enqueue-only, queued in the plain-MoE arm — become graph nodes a replay refreshes every step.
+/// The host reads it back once per token, after the step's own read-back. The stream is drained by
+/// then, so the copy rides that sync. Leaked like `pins`: the buffer is pinned for the graph's
+/// life, 40 layers x 68 bytes, once per engine.
 struct RouteStage {
     buffer: &'static DeviceBuffer,
     /// Bytes per layer: ids `[top_k]` i32, weights `[top_k]` f32, gate f32.
@@ -554,8 +555,8 @@ fn new_route_stage(
     })
 }
 
-/// The staging copies of one layer: three launch-only D2D enqueues from the layer's router
-/// ranges into the stage at `layer * stride` (ids, then weights, then gate). Inside a capture
+/// The staging copies of one layer: three enqueue-only D2D copies from the layer's router ranges.
+/// They write into the stage at `layer * stride` (ids, then weights, then gate). Inside a capture
 /// window each becomes a memcpy node of the graph.
 fn stage_route_layer(
     ctx: &CudaContext,
@@ -579,8 +580,8 @@ fn stage_route_layer(
 }
 
 /// The per-token host readback of the whole stage, decoded into one `LayerPicks` per layer in
-/// launch order. The caller runs it after the step's own read-back, so the single `read_at` is
-/// hot (the stream is already drained).
+/// enqueue order. The caller runs it after the step's own read-back, so the single `read_at` is hot
+/// (the stream is already drained).
 fn read_staged_route(
     stage: &mut RouteStage,
     stream: &DeviceStream,
@@ -610,17 +611,17 @@ impl<'a> QwenResidentStep<'a> {
     /// Builds the step: stream, event, pinned word, resident state, and every weight lookup. All
     /// allocation of a session happens here.
     ///
-    /// Lifetime. The step borrows the context, the resources and the weights, and `spawn_engine`
-    /// needs an executor without a lifetime. Stage 1 takes the pattern of the Flash-Next
-    /// executor (`flash_next/resident/executor.rs`): the engine thread leaks what the step
-    /// borrows (`Box::leak` of the projector, the loaded weights and the resources) inside the
-    /// `make` closure. Its documented limit applies unchanged: every engine open leaks one handle,
-    /// so every reload leaks one more. An owning `Arc` of the three is the clean fix; the types
-    /// allow it (nothing here needs a borrow longer than the step), and it is left for a later
-    /// change.
+    /// Lifetime. The step borrows the context, the resources, and the weights. `spawn_engine` needs
+    /// an executor without a lifetime. Stage 1 takes the pattern of the Flash-Next executor
+    /// (`flash_next/resident/executor.rs`). The engine thread leaks what the step borrows
+    /// (`Box::leak` of the projector, the loaded weights, and the resources) inside the `make`
+    /// closure. Its documented limit applies unchanged: every engine open leaks one handle,
+    /// so every reload leaks one more. An owning `Arc` of the three is the clean fix. The types
+    /// allow it (nothing here needs a borrow longer than the step), and a later change holds
+    /// that work.
     ///
-    /// The pin slice of the graph is built here too, beside that limit: one leaked slice of
-    /// the weight buffers and the arena slot per new step (one step per session), stored for
+    /// The pin slice of the graph is built here too, beside that limit. It leaks one slice of the
+    /// weight buffers and the arena slot per new step (one step per session). That slice lasts for
     /// the whole life of the step and of any graph it captures.
     pub(crate) fn new(
         context: &'a CudaContext,
@@ -828,7 +829,7 @@ impl<'a> QwenResidentStep<'a> {
         Ok(step)
     }
 
-    /// Sets the capture settings; refuses after the first token and refuses
+    /// Sets the capture settings. It refuses after the first token and refuses
     /// `INFERENCE_CUDA_SYNC_EACH=1` together with a capture (`check_mode`'s first caller).
     pub(crate) fn set_capture_config(&mut self, config: CaptureConfig) -> Result<(), EngError> {
         check_mode(self.sync_each, config.capture)?;
@@ -866,10 +867,10 @@ impl<'a> QwenResidentStep<'a> {
         Ok(())
     }
 
-    /// Sets the cap of `M_sess` (one of 128, 256, 512, 1,024 and 2,048 once the config is
-    /// wired). The serve start calls this once at session build, beside `set_capture_config`;
-    /// until the CUDA arm accepts `qwen36.prefill_chunk` (it ignores the key), the call passes
-    /// the no-cap default, and `chunk_ready` carries the cap only in its accept verdict.
+    /// Sets the cap of `M_sess` (one of 128, 256, 512, 1,024 and 2,048 after the config is wired).
+    /// The serve start calls this once at session build, beside `set_capture_config`. Until the
+    /// CUDA arm accepts `qwen36.prefill_chunk` (it ignores the key), the call passes the no-cap
+    /// default. `chunk_ready` carries the cap only in its accept verdict.
     pub(crate) fn set_m_sess_cap(&mut self, m_sess_cap: u32) {
         self.m_sess_cap = if self.kv8_chunked_prefill {
             // The KV8 chunk domain (KV8_BULK_ROWS in prefill.rs); raising the env's
@@ -903,19 +904,20 @@ impl<'a> QwenResidentStep<'a> {
         )
     }
 
-    /// Admits the session's prefill arena: the two guards first (before the first token, at most
-    /// once — `admit_guard`), then the pre-arena verdict — a session whose layout, KV mode, tier
-    /// flag refuses the chunk path gets its refusal verdict back with NOTHING
-    /// allocated and no device fact even queried — then the MMQ device facts, the ladder costs and
-    /// [`admit_m_sess`] with the REAL state term. An admitted `M` allocates the [`PrefillArena`]
-    /// (the whole-arena zero fill runs here, ONCE per session); `None` allocates nothing. Both
-    /// outcomes return `chunk_ready()`: `Ready` with the admitted `M_sess`, or `NoArena`.
+    /// Admits the session's prefill arena. It runs the two guards first (before the first token, at
+    /// most once — `admit_guard`). Then it checks the pre-arena verdict. A session whose layout, KV
+    /// mode, or tier flag refuses the chunk path gets its refusal verdict back. That refusal
+    /// allocates NOTHING and queries no device fact. Otherwise it gathers the MMQ device facts
+    /// and the ladder costs, then calls [`admit_m_sess`] with the REAL state term. An admitted `M`
+    /// allocates the [`PrefillArena`], and the whole-arena zero fill runs here, ONCE per session.
+    /// `None` allocates nothing. Both outcomes return `chunk_ready()`: `Ready` with the admitted
+    /// `M_sess`, or `NoArena`.
     ///
-    /// A `MemoryPlan` from `PrefillArena::allocate` after a passing admission fails the
-    /// start: the budget snapshot is stale (another process took VRAM between the load and
-    /// here), and failing loud matches the free-after-load floor of `make`. The partly
-    /// built arena is dropped before the error returns — `allocate` fills the arena before
-    /// it takes `part`, and nothing of it survives a refusal.
+    /// A `MemoryPlan` from `PrefillArena::allocate` after a passing admission fails the start.
+    /// That means the budget snapshot is stale (another process took VRAM between the load
+    /// and here). Failing loud matches the free-after-load floor of `make`. The partly built arena
+    /// drops before the error returns. `allocate` fills the arena before it takes `part`,
+    /// and nothing of it survives a refusal.
     ///
     /// The tiered attach of `make` never meets an arena: `needs_arena` is false for a
     /// tiered session, so the refusal returns before any allocation.
@@ -1152,10 +1154,10 @@ impl<'a> QwenResidentStep<'a> {
     }
 
     /// The chunk-gate verdict of this session: whether `feed_rows` may run the chunk path. The
-    /// conditions, in order: the Native layout, `Fp16` KV, a non-tiered session, and an ADMITTED
-    /// prefill arena — until `admit_prefill` admits one, an
-    /// otherwise-ready session answers `NoArena` and keeps the per-token path. The accept verdict
-    /// carries the admitted `M_sess` of the arena, never the raw cap.
+    /// conditions, in order, are the Native layout, `Fp16` KV, a non-tiered session, and an
+    /// ADMITTED prefill arena. Until `admit_prefill` admits one, an otherwise-ready session answers
+    /// `NoArena` and keeps the per-token path. The accept verdict carries the admitted `M_sess` of
+    /// the arena, never the raw cap.
     pub(super) fn chunk_ready(&self) -> ChunkVerdict {
         chunk_verdict(&ChunkFacts {
             layout: self.layout,
@@ -1173,9 +1175,9 @@ impl<'a> QwenResidentStep<'a> {
         self.report
     }
 
-    /// The resident state of the step, for the device tests' direct writes and reads (the poison
-    /// NaN through `delta_rec`, the stale word through `word`): the production surface keeps the
-    /// state private, so the rows reach it through this test-only borrow. Test builds only.
+    /// The resident state of the step, for direct writes and reads in device tests (the poison NaN
+    /// through `delta_rec`, the stale word through `word`). The production surface keeps the state
+    /// private, so the rows reach it through this test-only borrow. Test builds only.
     #[cfg(test)]
     pub(super) fn state_for_tests(&self) -> &ResidentState {
         &self.state
@@ -1219,7 +1221,7 @@ impl<'a> QwenResidentStep<'a> {
         Ok(())
     }
 
-    /// Fills the tiered banks before the first token; returns the number of fills. Refuses a
+    /// Fills the tiered banks before the first token and returns the number of fills. Refuses a
     /// step without an attached tiered runtime.
     pub(crate) fn preload_tiered(&mut self) -> Result<usize, EngError> {
         let runtime = self.tiered.as_ref().ok_or_else(|| {
@@ -1239,8 +1241,8 @@ impl<'a> QwenResidentStep<'a> {
         self.sessions_funded = Some(sessions);
     }
 
-    /// The free VRAM now, or `None` when the card cannot be read (a read during graph capture
-    /// refuses, and a failed read is not worth failing a token over).
+    /// The free VRAM now, or `None` for an unreadable card. A read during graph capture refuses,
+    /// and a failed read is not worth failing a token over.
     fn read_free_vram(context: &CudaContext) -> Option<u64> {
         context
             .memory_info()
@@ -1255,8 +1257,8 @@ impl<'a> QwenResidentStep<'a> {
         }
     }
 
-    /// A throttled reading at `label`: the first time it is reached, then at most every few
-    /// seconds, so a decode loop pays a clock read per token.
+    /// A throttled reading at `label`: on first reach, then at most every few seconds. Thus a
+    /// decode loop pays a clock read per token.
     pub(crate) fn mark_free_vram(&mut self, label: &str) {
         let context = &self.context;
         if let Some(line) = self
@@ -1269,7 +1271,7 @@ impl<'a> QwenResidentStep<'a> {
         }
     }
 
-    /// A reading after a prefill piece of `rows` rows: at once when it is the largest yet.
+    /// A reading after a prefill piece of `rows` rows, taken at once for the largest piece yet.
     pub(crate) fn mark_prefill_vram(&mut self, rows: usize) {
         let context = &self.context;
         if let Some(line) = self
@@ -1282,7 +1284,7 @@ impl<'a> QwenResidentStep<'a> {
         }
     }
 
-    /// The host bytes the tiered runtime pins (the staging ring and the route scratch); zero
+    /// The host bytes the tiered runtime pins (the staging ring and the route scratch). Zero
     /// without a tiered runtime.
     pub(crate) fn tiered_pinned_bytes(&self) -> u64 {
         self.tiered
@@ -1304,8 +1306,8 @@ impl<'a> QwenResidentStep<'a> {
     }
 
     /// Publishes what this step can prove from its private resident state at a turn boundary:
-    /// physical backing, materialized occupancy and liveness. Shared/paged states state backing
-    /// absent; figures no owner tracks stay absent rather than zero.
+    /// physical backing, materialized occupancy, and liveness. Shared/paged states state backing
+    /// absent. Figures no owner tracks stay absent rather than zero.
     pub(crate) fn publish_accounting_if_dirty(&self) -> bool {
         use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
         use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
@@ -1361,10 +1363,10 @@ impl<'a> QwenResidentStep<'a> {
         self.state.tokens()
     }
 
-    /// Feeds prompt rows through the chunk plan: a multi-row step runs as one chunk, a one-row step
-    /// through the per-token feed. The chunk protocol records its own step; this closure records
-    /// only the feed steps. start_rows is taken at the first chunked call of a reset or import
-    /// epoch.
+    /// Feeds prompt rows through the chunk plan: a multi-row step runs as one chunk, and a one-row
+    /// step runs through the per-token feed. The chunk protocol records its own step. This closure
+    /// records only the feed steps. start_rows is taken at the first chunked call of a reset
+    /// or import epoch.
     pub(super) fn feed_rows_chunked(
         &mut self,
         tokens: &[u32],
@@ -1555,7 +1557,7 @@ impl<'a> QwenResidentStep<'a> {
         Ok(())
     }
 
-    /// Turns the chunked prefill arm of a tiered session on or off; the start sets it before the
+    /// Turns the chunked prefill arm of a tiered session on or off. The start sets it before the
     /// arena is admitted.
     pub(crate) fn set_tiered_chunk(&mut self, on: bool) {
         self.tiered_chunk = on;
@@ -1570,8 +1572,8 @@ impl<'a> QwenResidentStep<'a> {
         &self.prefill_report
     }
 
-    /// The session's admitted prefill arena (test-only): the golden arms read `m_sess` and the
-    /// built table through it, so the verdict and the real arena are asserted to agree.
+    /// The session's admitted prefill arena (test-only). The golden arms read `m_sess` and the
+    /// built table through it to assert that the verdict and the real arena agree.
     #[cfg(test)]
     pub(super) fn test_prefill_arena(&self) -> Option<&PrefillArena> {
         self.prefill.as_ref()
@@ -1612,7 +1614,7 @@ impl<'a> QwenResidentStep<'a> {
     }
 
     /// Load-time numerical terms derived from the bound weights, canonical per-visit layout,
-    /// transform metadata, RoPE/YaRN parameters, and kernel switches without depending on KV
+    /// transform metadata, RoPE/YaRN parameters, and kernel switches. They do not depend on KV
     /// capacity, disk/park tiers, or pinned pools. An empty weights identity returns `None`.
     pub(super) fn numerical_terms(
         &self,
@@ -1633,7 +1635,7 @@ impl<'a> QwenResidentStep<'a> {
         )
     }
 
-    /// Zeroes the session state (see `ResidentState::reset`) and leaves it `Valid`; only a device
+    /// Zeroes the session state (see `ResidentState::reset`) and leaves it `Valid`. Only a device
     /// write that failed in the middle of the reset leaves it `Poisoned`.
     pub(crate) fn reset_state(&mut self) -> Result<(), EngError> {
         // Exempt from `state_usable`: the one recovery of a failed commit must not be refused by
@@ -1679,8 +1681,8 @@ impl<'a> QwenResidentStep<'a> {
         Ok(())
     }
 
-    /// Whether this load overrode the head to tiles (the decode-only hybrid): the final norm
-    /// then emits the tiled pack and the vendored head matmul reads it.
+    /// Whether this load overrode the head to tiles (the decode-only hybrid). With that override,
+    /// the final norm emits the tiled pack and the vendored head matmul reads it.
     fn head_is_tiled(&self) -> bool {
         matches!(self.globals.head, HeadWeight::Tiled(_))
     }
@@ -1710,8 +1712,8 @@ impl<'a> QwenResidentStep<'a> {
         })
     }
 
-    /// Whether this load overrode the expert stacks to tiles (the tiled-experts hybrid): the
-    /// MoE blocks then run the Tiled per-slot form over the plan's fp16 packs.
+    /// Whether this load overrode the expert stacks to tiles (the tiled-experts hybrid). With
+    /// that override, the MoE blocks run the Tiled per-slot form over the plan's fp16 packs.
     fn moe_is_tiled(&self) -> bool {
         self.moe
             .first()
@@ -1750,17 +1752,17 @@ impl<'a> QwenResidentStep<'a> {
     }
 
     /// Runs one token: feeds `token` at the next position, optionally reads the logits row back,
-    /// and returns the token the device argmax chose. The row is in [`Self::row_bytes`] afterwards
-    /// when `want_logits` was true. A `token` outside the sampler vocabulary (a padding row of
-    /// the padded head) is refused before any device write, so the state stays idle.
+    /// and returns the device argmax token. With `want_logits` true, the row is in
+    /// [`Self::row_bytes`] afterwards. The call refuses a `token` outside the sampler vocabulary (a
+    /// padding row of the padded head) before any device write, so the state stays idle.
     pub(crate) fn run_token(&mut self, token: u32, want_logits: bool) -> Result<u32, EngError> {
         self.run_token_output(token, want_logits, false)
     }
 
-    /// Feeds `token` without reading the row back and scores the device row for `selected`
-    /// through the shared compact row-score kernel. One 60-byte readback and one synchronization,
-    /// the same contract as every other compact stepper; the vocabulary row stays on the card.
-    /// Refuses a sampler width outside `2..=vocab` before the token has any device effect.
+    /// Feeds `token` without reading the row back and scores the device row for `selected` through
+    /// the shared compact row-score kernel. One 60-byte readback and one synchronization, the same
+    /// contract as every other compact stepper. The vocabulary row stays on the card. Refuses a
+    /// sampler width outside `2..=vocab` before the token has any device effect.
     pub(super) fn compact_score_row(
         &mut self,
         token: u32,
@@ -1999,8 +2001,8 @@ impl<'a> QwenResidentStep<'a> {
         ReadbackPlan::new(self.res.dims.shape.vocab, want_logits)
     }
 
-    /// The marked groups of the section plan, for the report lines of the device rows; empty when
-    /// the step runs without marks.
+    /// The marked groups of the section plan, for the report lines of the device rows. Empty for a
+    /// step without marks.
     pub(super) fn marked_groups(&self) -> &[MarkedGroup] {
         self.marks
             .as_ref()
@@ -2008,9 +2010,9 @@ impl<'a> QwenResidentStep<'a> {
             .unwrap_or(&[])
     }
 
-    /// The section readings of the last completed token, or `None` when the step runs without
-    /// marks. Valid once a token's read-back has completed: the replay (or the eager body) that
-    /// recorded the timing events has then finished, so the elapsed queries find completed records.
+    /// The section readings of the last completed token, or `None` for a step without marks. Valid
+    /// after a token's read-back completes. The replay (or the eager body) that recorded the timing
+    /// events has then finished, so the elapsed queries find completed records.
     pub(super) fn section_times(&self) -> Result<Option<SectionTimes>, EngError> {
         let Some(marks) = &self.marks else {
             return Ok(None);
@@ -2112,21 +2114,23 @@ impl<'a> QwenResidentStep<'a> {
         }
     }
 
-    /// The body of a token. CONTRACT: it only ENQUEUES launches of `step_ops::token_ops` on the
-    /// owned stream, through the launch-only wrappers. It makes no device allocation, copies
-    /// nothing to or from the host, reads no device word and waits for nothing (it does allocate on
-    /// the HOST: the op list and the two sets of views are built per call, which does not touch the
-    /// stream and is not captured). The named exceptions are the `INFERENCE_CUDA_SYNC_EACH` branch
-    /// (eager debug mode, refused together with a capture by `readback::check_mode`) and the
-    /// section marks: `record_timing` and its `is_capturing` query run in the body — inside a
-    /// capture window the record becomes an event-record node of the graph, outside one an eager
-    /// record. The start block is written before it and the read-back follows it. `entered` counts
-    /// the ops that were entered, the failing one included. Opt-in research activation capture is
-    /// another eager-only exception: one synchronous read after Moe(19), before arena reuse. The
-    /// capture-preserving stage (`Q36_ROUTE_STAGE`, `route_stage`) is launch-only like the rest
-    /// of the body: its per-layer D2D staging copies enqueue on the owned stream and become
-    /// memcpy nodes of a captured graph (the host readback runs after the body, beside
-    /// `read_back`), so it does NOT force eager and is the production shape.
+    /// The body of a token. CONTRACT: it only ENQUEUES ops of `step_ops::token_ops` on the owned
+    /// stream, through the enqueue-only wrappers. It makes no device allocation, copies nothing to
+    /// or from the host, reads no device word, and waits for nothing. It does allocate on the HOST:
+    /// each call builds the op list and the two sets of views. Those host allocations do not touch
+    /// the stream and stay uncaptured. One named exception is the `INFERENCE_CUDA_SYNC_EACH`
+    /// branch, an eager debug mode. `readback::check_mode` refuses that mode together with a
+    /// capture. Another named exception is the section marks. `record_timing` and its
+    /// `is_capturing` query run in the body. Inside a capture window, the record becomes an
+    /// event-record node of the graph. Outside a capture window, it becomes an eager record. The
+    /// start block is written before the
+    /// body, and the read-back follows it. `entered` counts the ops entered, the failing one
+    /// included. Opt-in research activation capture is another eager-only exception: one
+    /// synchronous read after Moe(19), before arena reuse. The capture-preserving stage
+    /// (`Q36_ROUTE_STAGE`, `route_stage`) is enqueue-only like the rest of the body. Its per-layer
+    /// D2D staging copies enqueue on the owned stream and become memcpy nodes of a captured graph.
+    /// The host readback runs after the body, beside `read_back`. Thus it does NOT force eager
+    /// and is the production shape.
     fn run_body(
         &self,
         admit_pos: usize,
@@ -2165,13 +2169,13 @@ impl<'a> QwenResidentStep<'a> {
         Ok(())
     }
 
-    /// Attempts the one capture of the body: the holds are a local here (the returned graph
-    /// keeps them for its life; eager tokens hold nothing), the body runs inside the window
-    /// through the launch-only wrappers, and a succeeded capture stores the graph and replays
-    /// it in the same token (a capture records but does not run). A refused capture (the one
-    /// non-terminal refusal of the device capture) discards the attempt's op count, reruns the
-    /// body eagerly in the same token (which re-records any events) and sets the sticky
-    /// refusal; every other error is the caller's to fail on.
+    /// Attempts the one capture of the body. The holds are a local here: the returned graph keeps
+    /// them for its life, and eager tokens hold nothing. The body runs inside the window through
+    /// the enqueue-only wrappers. A succeeded capture stores the graph and replays it in the same
+    /// token, because a capture records but does not run. A refused capture (the one non-terminal
+    /// refusal of the device capture) discards the attempt's op count. It also reruns the body
+    /// eagerly in the same token (re-recording any events) and sets the sticky refusal. Every other
+    /// error goes back to the caller to fail on.
     fn capture_once(&mut self, admit_pos: usize, entered: &mut usize) -> Result<HowRan, EngError> {
         let holds = vec![self.res.arena.hold(), self.context.workspace_hold()?];
         crate::family::mem::alloc_sampler::sample_once("q36_graph_before");
@@ -2211,10 +2215,10 @@ impl<'a> QwenResidentStep<'a> {
         }
     }
 
-    /// The trace dump of one decode layer: the post-mixer, pre-MoE residual row
-    /// (`resid_in` of the MoE buffers, f32 `[hidden]`) as `step{S}_layer{L}.f32`. Runs only
-    /// under `Q36_LAYER_TRACE_DIR` (the caller holds the `Option`); `read_at` orders the copy
-    /// on the stream, so the row is final when it returns.
+    /// The trace dump of one decode layer: the post-mixer, pre-MoE residual row (`resid_in` of the
+    /// MoE buffers, f32 `[hidden]`) as `step{S}_layer{L}.f32`. It runs only under
+    /// `Q36_LAYER_TRACE_DIR` (the caller holds the `Option`). `read_at` orders the copy on the
+    /// stream, so the row is final on return.
     fn trace_moe_row(
         &self,
         launch: &Launch<'_>,
@@ -2459,8 +2463,8 @@ impl<'a> QwenResidentStep<'a> {
         }
     }
 
-    /// The defined read-back point: queue the pair copy and its event, read the logits row when
-    /// wanted (this call waits for the stream), then read the pair (its event is complete).
+    /// The defined read-back point: queue the pair copy and its event. Read the logits row on
+    /// request (this call waits for the stream). Then read the pair (its event is complete).
     fn read_back(&mut self, plan: &ReadbackPlan) -> Result<ResultPair, EngError> {
         if plan.shortlist {
             self.context.shortlist(
@@ -2524,9 +2528,9 @@ impl<'a> QwenResidentStep<'a> {
         })
     }
 
-    /// Queues the draw from the ranked shortlist into the result pair: the drawn id replaces the
-    /// argmax in the pair's token word, the status bits are OR-ed into its status word, and the
-    /// log probability goes to the four spare bytes after the mass partials of the scratch.
+    /// Queues the draw from the ranked shortlist into the result pair. The drawn id replaces the
+    /// argmax in the pair's token word. The status bits are OR-ed into its status word. The log
+    /// probability goes to the four spare bytes after the mass partials of the scratch.
     fn queue_draw(&mut self, draw: ShortlistDraw) -> Result<(), EngError> {
         let pair = self.state.word(Word::ResultPair)?;
         let part = self.view(Slot::ArgmaxPart)?;
@@ -2551,7 +2555,7 @@ impl<'a> QwenResidentStep<'a> {
         self.context.sample_shortlist(&self.stream, call)
     }
 
-    /// Returns None before any step when the request needs the full host sampler.
+    /// Returns None before any step for a request that needs the full host sampler.
     pub(super) fn try_device_shortlist_token(
         &mut self,
         token: u32,
@@ -2616,8 +2620,8 @@ impl<'a> QwenResidentStep<'a> {
         Ok(Some(drawn))
     }
 
-    /// One open-vocabulary token: the device ranks the top twenty and adds the softmax mass of
-    /// the row, and the sampler draws from them, reading the full logits row only for a draw its
+    /// One open-vocabulary token: the device ranks the top twenty and adds the softmax mass of the
+    /// row. The sampler draws from them. It reads the full logits row only for a draw its
     /// certificate cannot settle.
     fn open_device_token(
         &mut self,
@@ -2698,8 +2702,8 @@ impl<'a> QwenResidentStep<'a> {
         })
         .map(Some)
     }
-    /// The last logits row as values (a new vector). Needs a run with `want_logits`; otherwise
-    /// it holds the bytes of an earlier run.
+    /// The last logits row as values (a new vector). Needs a run with `want_logits`, or it holds
+    /// the bytes of an earlier run.
     pub(super) fn logits_values(&self) -> Vec<f32> {
         let (values, _) = self.logits_bytes.as_chunks::<F32>();
         values
@@ -2721,8 +2725,8 @@ impl<'a> QwenResidentStep<'a> {
         })
     }
 
-    /// Whether this step can run batched multi-sequence decode windows (enabled by default;
-    /// opt-out via `Q36_BATCHED_WINDOW=0`/`false`/`off`/`no`).
+    /// Whether this step can run batched multi-sequence decode windows. Enabled by default, with
+    /// opt-out via `Q36_BATCHED_WINDOW=0`/`false`/`off`/`no`.
     pub(super) fn can_batch_window(&self) -> bool {
         #[cfg(feature = "research-activation")]
         if self.activation.borrow().is_some() {
@@ -2748,8 +2752,8 @@ impl<'a> QwenResidentStep<'a> {
             && !super::super::trace::trace_enabled()
     }
 
-    /// Steps two or more sequence parts together in exact chunks at the runtime direct width
-    /// and draws each sequence's next token on the device from its own sampler.
+    /// Steps two or more sequence parts together in exact chunks at the runtime direct width. Draws
+    /// each sequence's next token on the device from its own sampler.
     pub(super) fn step_parts_drawn_impl(
         &mut self,
         parts: &mut [&mut seq_part::SeqPart<'a>],

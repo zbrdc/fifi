@@ -1,6 +1,6 @@
-//! One opt-in cross-pass local decode visit. The host owns request state at the
-//! boundary; within the visit, one stream orders depth mixing, attention, expert
-//! routing and the residual updates without a host wait between them.
+//! One opt-in cross-pass local decode visit. The host owns request state at the boundary. Within
+//! the visit, one stream orders depth mixing, attention, expert routing and the residual updates
+//! without a host wait between them.
 
 use crate::family::inkling::inkling2::switches::Switch;
 use std::sync::Once;
@@ -618,13 +618,13 @@ struct Shared<'a> {
     depth: DeviceRange<'a>,
     bank: DeviceRange<'a>,
     pos: DeviceRange<'a>,
-    /// The rows of the shared walk, when it drives the visit.
+    /// The rows of the shared walk for a visit that the walk drives.
     walk: Option<WalkRows<'a>>,
 }
 
-/// Where a visit driven by the shared walk reads and writes: both depth mixes land in `input`,
-/// the attention output in `mix_out` and the convolved MLP output in `forward_out`; the walk
-/// returns both to the depth states.
+/// Where a visit driven by the shared walk reads and writes. Both depth mixes land in `input`, the
+/// attention output in `mix_out`, and the convolved MLP output in `forward_out`. The walk returns
+/// both outputs to the depth states.
 #[derive(Clone, Copy)]
 struct WalkRows<'a> {
     input: DeviceRange<'a>,

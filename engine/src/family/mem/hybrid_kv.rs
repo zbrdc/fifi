@@ -1,11 +1,11 @@
 //! Hybrid full-attention + sliding-window KV8 cache and decode-window session sizing over
 //! [`FamilySpec`].
 //!
-//! Models whose [`FamilySpec`] mixes full-attention layers with sliding-window layers (and
-//! optionally trailing KV-sharing layers) keep linear KV8 planes only on the physical
-//! full-attention layers and fixed-size KV8 rings on the physical sliding layers. Every formula
-//! here derives directly from the family's [`FamilySpec`] and shared [`kv_ring`](crate::family::kv_ring)
-//! arithmetic.
+//! Some models have a [`FamilySpec`] that mixes full-attention layers with sliding-window layers
+//! (and optionally trailing KV-sharing layers). Those models keep linear KV8 planes only on the
+//! physical full-attention layers and fixed-size KV8 rings on the physical sliding layers. Every
+//! formula here derives directly from the family's [`FamilySpec`] and shared
+//! [`kv_ring`](crate::family::kv_ring) arithmetic.
 
 use crate::family::device_budget::KvPlan;
 use crate::family::executor::{BatchPolicy, DEFAULT_SESSION_IDLE_TRIM, IDLE_PIECES_PER_TICK};
@@ -13,8 +13,8 @@ use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::seq_plan::SeqCost;
 use crate::family::spec::{AttentionKind, FamilySpec};
 
-/// KV8 bytes one context position costs on one layer: one int8 code byte per K and V value plus
-/// one fp16 scale per 32-value block of each plane.
+/// KV8 bytes one context position costs on one layer. This equals one int8 code byte per K and V
+/// value plus one fp16 scale per 32-value block of each plane.
 pub(crate) fn kv8_layer_bytes(heads: u32, head: u32) -> Option<u64> {
     KvFormat::INT8_G32
         .layer_position_bytes(KvRowShape {
@@ -60,7 +60,7 @@ pub(crate) fn spec_full_kv8_bytes_per_position(spec: &FamilySpec) -> Option<u64>
     Some(total)
 }
 
-/// Cells of one sliding layer's ring when a step appends at most `rows` tokens.
+/// Cells of one sliding layer's ring for a step that appends at most `rows` tokens.
 pub(crate) fn spec_ring_cells(spec: &FamilySpec, rows: usize) -> Option<usize> {
     crate::family::kv_ring::ring_cells(spec.sliding_window as usize, rows)
 }
@@ -139,11 +139,11 @@ pub(crate) fn window_batch_policy() -> BatchPolicy {
     }
 }
 
-/// Descending `[64, 32, 16, 8]` prefill chunk ladder; its bottom rung is the kernel window width.
+/// Descending `[64, 32, 16, 8]` prefill chunk ladder. Its bottom rung is the kernel window width.
 pub(crate) const WINDOW_PREFILL_LADDER_64_TO_8: &[usize] = &[64, 32, 16, 8];
 
-/// Resolved session count (`None` = auto, `Some(n)` = fixed) and optional startup log note when
-/// a single-session decode-graph flag interacts with `max_seqs`.
+/// Resolved session count (`None` = auto, `Some(n)` = fixed) and optional startup log note for a
+/// single-session decode-graph flag interacting with `max_seqs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GraphSessionChoice {
     pub(crate) explicit_seqs: Option<usize>,

@@ -77,12 +77,12 @@ impl DenseStep {
     }
 }
 
-/// The device rows of one enqueue-only controlled routed layer. Every row lives in an
-/// allocation other than this step's arena (the copies refuse two ranges of one allocation)
-/// and holds exactly the floats of its role: `input`, `message` and `gamma` are the
-/// controller's raw rows (`gamma` is the MLP norm weight), `bias` the router bias, `out`
-/// receives the expert sum, `health` is one controller float, `gate_health` is one sticky
-/// float for both gate halves and `status` is one router word.
+/// The device rows of one enqueue-only controlled routed layer. Every row lives in an allocation
+/// other than this step's arena, because the copies refuse two ranges of one allocation. Each row
+/// holds exactly the floats of its role. `input`, `message` and `gamma` are the controller's raw
+/// rows, and `gamma` is the MLP norm weight. `bias` is the router bias, and `out` receives the
+/// expert sum. `health` is one controller float, `gate_health` is one sticky float for both gate
+/// halves, and `status` is one router word.
 pub(in crate::family::inkling::inkling2::cuda_projection) struct RoutedRows<'a> {
     pub input: DeviceRange<'a>,
     pub message: DeviceRange<'a>,
@@ -226,14 +226,14 @@ impl DenseStep {
             .is_ok_and(|layout| self.routed_workspace(&layout, weights).is_ok())
     }
 
-    /// Enqueue-only form of [`Self::run_controlled_routed_layer`] for the resident decode
-    /// token: no pinned buffer, no synchronize, no host finite check, and every launch on
-    /// `stream`. The caller's raw rows and bias are copied into the arena, the two gate halves
-    /// are normalized on the device with `MIX_EPS` (the host's eps for the gate halves) and
-    /// the controller runs as in the host entry; the expert sum lands in `rows.out`.
+    /// Enqueue-only form of [`Self::run_controlled_routed_layer`] for the resident decode token.
+    /// This form uses no pinned buffer, no synchronize, and no host finite check, with every launch
+    /// on `stream`. The step copies the caller's raw rows and bias into the arena. The device
+    /// normalizes the two gate halves with `MIX_EPS` (the host's eps for the gate halves). The
+    /// controller runs as in the host entry, and the expert sum lands in `rows.out`.
     ///
-    /// Gate arithmetic sets sticky NaN in `rows.gate_health`; the controller writes its
-    /// own result to `rows.health` and the router writes `rows.status`.
+    /// Gate arithmetic sets sticky NaN in `rows.gate_health`. The controller writes its own result
+    /// to `rows.health`, and the router writes `rows.status`.
     pub(in crate::family::inkling::inkling2::cuda_projection) fn enqueue_controlled_routed_layer(
         &self,
         context: &CudaContext,

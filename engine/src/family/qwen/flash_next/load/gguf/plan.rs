@@ -1,19 +1,19 @@
-//! The memory plan of a Flash-Next GGUF: the sizes the tensor map gives, joined to the context
-//! budget and the expert tier planner the EXL3 pack uses.
+//! The memory plan of a Flash-Next GGUF. It joins the sizes from the tensor map to the context
+//! budget and the expert tier planner that the EXL3 pack uses.
 //!
-//! What differs from the pack is the expert size. A pack stores every routed expert in one
-//! format, so every expert has one size. A GGUF quantizes each layer's expert matrices on
-//! their own (a 3-bit mixed-quant file mixes IQ2_S, IQ3_XXS, IQ4_XS, IQ4_NL and Q2_0 across layers),
-//! so the size of an expert differs between layers. The planner's uniform slot is the rounded-up
-//! mean expert size. Part-major stacks can add up to six bytes of alignment padding per layer;
-//! the planner reserves that worst case separately from free VRAM. The staged `ExpertAllocation`
-//! computes exact stack sizes but is not yet wired into this planner. The disk-tier staging ring
-//! is charged for the largest record.
+//! What differs from the pack is the expert size. A pack stores every routed expert in one format,
+//! so every expert has one size. A GGUF quantizes each layer's expert matrices independently. A
+//! 3-bit mixed-quant file mixes IQ2_S, IQ3_XXS, IQ4_XS, IQ4_NL, and Q2_0 across layers. Thus the
+//! expert size differs between layers. The planner's uniform slot is the rounded-up mean expert
+//! size. Part-major stacks can add up to six bytes of alignment padding per layer. The planner
+//! reserves that worst case separately from free VRAM. The staged `ExpertAllocation` computes exact
+//! stack sizes. This planner is not yet wired to use it. The plan charges the disk-tier staging
+//! ring for the largest record.
 //!
-//! The tiers: expert slots in video memory first (the same count in every layer), the rest in
-//! pinned host memory while the host's budget carries it, and otherwise read from the GGUF
-//! files on a miss through the staging ring. A host that cannot pin the cold experts of an
-//! 83.6 GB model therefore plans the disk tier and does not refuse.
+//! The first tier puts expert slots in video memory with the same count in every layer. The
+//! remaining experts sit in pinned host memory while the host's budget carries them. Otherwise, a
+//! miss reads them from the GGUF files through the staging ring. Thus a host that cannot pin the
+//! cold experts of an 83.6 GB model plans the disk tier. It does not refuse.
 
 use super::{
     GgufModel,
@@ -60,9 +60,9 @@ pub(in crate::family::qwen::flash_next) struct GgufSizes {
     pub(in crate::family::qwen::flash_next) record_bytes_max: u64,
     /// The routed experts of all layers, as stored.
     pub(in crate::family::qwen::flash_next) expert_bytes: u64,
-    /// Bytes of one expert record in each layer. The tier shape's uniform expert is the mean
-    /// of these, so the plan's bank bytes are exact only for a bank whose slots in each layer
-    /// hold that layer's own record size.
+    /// Bytes of one expert record in each layer. The tier shape's uniform expert is the mean of
+    /// these sizes. Thus the plan's bank bytes are exact only for a bank whose layer slots hold
+    /// that layer's own record size.
     pub(in crate::family::qwen::flash_next) layer_record_bytes: Vec<u64>,
 }
 
@@ -157,9 +157,10 @@ impl GgufModel {
         })
     }
 
-    /// The host terms of the plan: the default heap, the two host F32 PLE projections (the
-    /// bytes the pack start charges for its own) and the expert cache's pinned bounce buffer
-    /// (one pass of the largest layer's records), all read from the plan's own numbers.
+    /// The host terms of the plan come from the plan's own numbers. They include the default
+    /// heap and the two host F32 PLE projections (the bytes that the pack start charges for its
+    /// own). They also include the expert cache's pinned bounce buffer (one pass of the largest
+    /// layer's records).
     pub(in super::super::super) fn host_terms(
         &self,
         sizes: &GgufSizes,
@@ -179,8 +180,8 @@ impl GgufModel {
         })
     }
 
-    /// Stage a decode-only load plan after reserving the complete aligned GGUF step arena.
-    /// Rebuild per context; this is not a prefill plan or production executor admission.
+    /// Stage a decode-only load plan after reserving the complete aligned GGUF step arena. Rebuild
+    /// per context. This is not a prefill plan or production executor admission.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn load_plan_with_decode_arena(
         &self,
@@ -217,8 +218,8 @@ impl GgufModel {
         Ok((self.load_plan_staged(Card { free_vram, ..card })?, bytes))
     }
 
-    /// The load plan on `card`. The disk tier is offered (the staging ring is charged), so a
-    /// host that cannot pin the cold experts plans the tier that reads them from the files.
+    /// The load plan on `card`. The plan offers the disk tier and charges the staging ring. Thus a
+    /// host that cannot pin cold experts plans the tier to read them from files.
     pub(in super::super::super) fn load_plan(&self, card: Card) -> Result<FlashLoadPlan, EngError> {
         self.plan_on(card, self.sizes()?)
     }

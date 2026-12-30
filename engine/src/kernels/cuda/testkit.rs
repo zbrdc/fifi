@@ -1,6 +1,6 @@
-//! Helpers shared by the tests of the resident-decode owners: the device check, the
-//! upload helper, and the weight, input and read-back helpers that the launch tests and
-//! the other owner tests share. Helpers that only one test file uses stay in that file.
+//! Helpers shared by the tests of the resident-decode owners: the device check and the upload
+//! helper. The launch tests and the other owner tests also share the weight, input and read-back
+//! helpers. Helpers that only one test file uses stay in that file.
 
 use super::{
     CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceRange, DeviceStream, QuantTensor, TiledWeight,
@@ -19,9 +19,9 @@ pub(crate) fn record_gpu_passed(test: &str) {
 #[cfg(feature = "cuda-arms-qualification")]
 const LATCHING_CHILD: &str = "INFERENCE_CUDA_LATCHING_CHILD";
 
-/// A latching test's child must finish within this long; on expiry the helper kills the child
-/// and fails the test. It is the same bound the other child helpers use (`resident_ops.rs:1612`,
-/// `step.rs:769`).
+/// A latching test's child must finish within this long. On expiry the helper kills the child
+/// and fails the test. It is the same bound the other child helpers use
+/// (`resident_ops.rs:1612`, `step.rs:769`).
 #[cfg(feature = "cuda-arms-qualification")]
 const LATCHING_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
 
@@ -38,14 +38,13 @@ fn drain<R: std::io::Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHan
 
 /// Runs a test whose body deliberately triggers a native refusal in a child process of the test
 /// executable. A native refusal latches the CUDA backend terminal for the whole process
-/// (`native.rs`), so in a one-process suite run every later device test would fail on the
-/// latch. The pattern is `fault.rs:105`'s `run_child`
-/// (CUDA) and `resident_ops.rs:1624`'s `delegated_to_child` (MLX): re-run the test executable on
-/// this one test.
+/// (`native.rs`). Thus, in a one-process suite run, every later device test would fail on the
+/// latch. The pattern is `fault.rs:105`'s `run_child` (CUDA) and `resident_ops.rs:1624`'s
+/// `delegated_to_child` (MLX): re-run the test executable on this one test.
 ///
 /// `path` is the test's full path below the crate. Returns `true` in the child, where the caller
-/// runs its body. In the parent it runs the child with `--exact path` under a deadline, checks
-/// that the child passed and printed every string of `expect` (the refusal text), prints the
+/// runs its body. In the parent, it runs the child with `--exact path` under a deadline. It checks
+/// that the child passed and printed every string of `expect` (the refusal text). It prints the
 /// child's output so the text reaches the suite log, and returns `false`.
 #[cfg(feature = "cuda-arms-qualification")]
 pub(super) fn latching_test_in_child(path: &str, expect: &[&str]) -> bool {
@@ -101,9 +100,9 @@ pub(super) fn latching_test_in_child(path: &str, expect: &[&str]) -> bool {
     false
 }
 
-/// Deterministic xorshift64* generator for the test data of the resident kernels. The
-/// kernel test modules draw from it instead of keeping local copies; one seed always gives one
-/// sequence, so a failing case replays.
+/// Deterministic xorshift64* generator for the test data of the resident kernels. The kernel test
+/// modules draw from it instead of keeping local copies. One seed always gives one sequence, so a
+/// failing case replays.
 pub(crate) struct Rng(u64);
 
 impl Rng {
@@ -154,10 +153,10 @@ impl Rng {
 }
 
 /// `value` as IEEE binary16 bits, rounded to nearest with ties to the even significand. It is
-/// written from the bit fields, like the oracle `f32_to_f16_rne` in `context/tests.rs`
-/// (bc7f391, lines 26 to 85), whose logic it repeats because that test module is private.
-/// NaN gives 0x7e00, overflow gives infinity, and values below half of the smallest fp16
-/// subnormal give a signed zero.
+/// written from the bit fields, like the oracle `f32_to_f16_rne` in `context/tests.rs` (bc7f391,
+/// lines 26 to 85). It repeats that oracle's logic because that test module is private. NaN gives
+/// 0x7e00, overflow gives infinity, and values below half of the smallest fp16 subnormal give a
+/// signed zero.
 #[allow(
     dead_code,
     reason = "shared by the resident kernel tests; each test file draws with a subset"
@@ -221,8 +220,8 @@ fn f16_subnormal(sign: u16, e: i32, full: u32) -> u16 {
     sign | m as u16
 }
 
-/// The f32 value of the binary16 `bits`: the decoder `f16_to_f32` of `context.rs` that the
-/// production scale checks use, so the tests and those checks read fp16 the same way.
+/// The f32 value of the binary16 `bits`: the decoder `f16_to_f32` of `context.rs`. The production
+/// scale checks use this decoder, so the tests and those checks read fp16 the same way.
 #[allow(
     dead_code,
     reason = "shared by the resident kernel tests; each test file draws with a subset"
@@ -250,7 +249,7 @@ pub(super) fn softplus_f64(x: f64) -> f64 {
 }
 
 /// The little-endian f32 values of the file at `path`, for fixtures and oracle dumps. An error
-/// names the path; a length that is not a multiple of 4 is an error.
+/// names the path. A length that is not a multiple of 4 is an error.
 #[allow(
     dead_code,
     reason = "shared by the resident kernel tests; each test file draws with a subset"
@@ -282,9 +281,9 @@ pub(super) fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Binary16 bits of `value` rounded to nearest, ties to even, straight from the f64 (no f32 step, so
-/// no double rounding). Overflow (a magnitude of 65520 or more, and infinity) gives the signed
-/// infinity, subnormals are kept, NaN gives 0x7e00 and the sign of zero is kept.
+/// Binary16 bits of `value` rounded to nearest, ties to even, straight from the f64 (no f32 step,
+/// so no double rounding). Overflow (a magnitude of 65520 or more, and infinity) gives the signed
+/// infinity. Subnormals are kept. NaN gives 0x7e00 and the sign of zero is kept.
 #[allow(
     dead_code,
     reason = "shared by the resident kernel tests; each test file draws with a subset"
@@ -319,8 +318,8 @@ pub(super) fn f64_to_f16_bits(value: f64) -> u16 {
     sign | (((exponent + 15) as u16) << 10) | (significand as u16 - 1024)
 }
 
-/// The value of binary16 `bits` as an ordered f64; an infinity counts as 65536 (the next binade),
-/// so that the midpoint of 65504 and infinity is 65520, the overflow threshold of round to nearest.
+/// The value of binary16 `bits` as an ordered f64. An infinity counts as 65536 (the next binade).
+/// Thus the midpoint of 65504 and infinity is 65520, the overflow threshold of round to nearest.
 fn f16_ordered(bits: u16) -> f64 {
     if bits & 0x7fff == 0x7c00 {
         return if bits & 0x8000 != 0 {
@@ -358,11 +357,11 @@ pub(super) fn e2_holds(bits: u16, reference: f64) -> bool {
 }
 
 /// The binary16 bits of the matmul input `xf` as a row-major `[m][k]` table. `xf` holds the bytes
-/// of a pack (little-endian uint4 words): fragment order for `m <= 16` (token `t` of tile `t / 8`,
-/// lane `(t % 8 & 3) + 4 q + 16 (t % 8 >> 2)`, one uint4 per (tile, block of 256, wi, lane) with
-/// the values `base .. base + 3` and `base + 32 .. base + 35`, `base = 256 ib + 64 q + 4 wi`) and
-/// row-major fp16 `[m][k]` above 16 tokens, exactly as `write_xf` in the vendored
-/// `frag_layout.cuh` writes them. `k` is a multiple of 256.
+/// of a pack (little-endian uint4 words). For `m <= 16`, it uses fragment order: token `t` of tile
+/// `t / 8`, lane `(t % 8 & 3) + 4 q + 16 (t % 8 >> 2)`. It stores one uint4 per (tile, block of
+/// 256, wi, lane) with values `base .. base + 3` and `base + 32 .. base + 35`,
+/// `base = 256 ib + 64 q + 4 wi`. Above 16 tokens, it uses row-major fp16 `[m][k]`. Both layouts
+/// match `write_xf` in the vendored `frag_layout.cuh` exactly. `k` is a multiple of 256.
 #[allow(
     dead_code,
     reason = "shared by the resident kernel tests; each test file draws with a subset"
@@ -403,9 +402,9 @@ pub(super) fn unpack_xf(xf: &[u8], m: usize, k: usize) -> Vec<u16> {
     out
 }
 
-/// The squares of `x` summed in the lane order of `native/resident/lane_sum.cuh`: 256 lanes each
-/// add every 256th element in order from +0.0, each warp of 32 lanes folds by halving shuffles,
-/// and the eight warp sums add in warp order. The resident Inkling row norms give these bits.
+/// The squares of `x` summed in the lane order of `native/resident/lane_sum.cuh`. Each of 256 lanes
+/// adds every 256th element in order from +0.0. Each warp of 32 lanes folds by halving shuffles.
+/// The eight warp sums add in warp order. The resident Inkling row norms give these bits.
 pub(crate) fn lane_squares(x: &[f32]) -> f32 {
     let mut lanes = [0.0f32; 256];
     for (i, v) in x.iter().enumerate() {
@@ -425,11 +424,11 @@ fn warp_fold(warp: &mut [f32]) -> f32 {
     warp[0]
 }
 
-/// `Stream::mix(first_block, query)` in the order of the device mix (`depth_attention.cu`):
-/// the current row's scale in the lane order, each row scored by 32 lanes that add every 32nd
-/// product `(value * scale) * query` in order from -0.0 and fold by halving, the softmax on one
-/// lane, and each column's weighted sum over the rows in mix order. `sealed` is as stored, oldest
-/// first; the device mix gives these bits.
+/// `Stream::mix(first_block, query)` in the order of the device mix (`depth_attention.cu`). The
+/// current row's scale uses the lane order. For each row, 32 lanes score it: they add every 32nd
+/// product `(value * scale) * query` in order from -0.0 and fold by halving. One lane computes the
+/// softmax. Each column uses the weighted sum over the rows in mix order. `sealed` is as stored,
+/// oldest first. The device mix gives these bits.
 pub(crate) fn lane_mix(
     current: &[f32],
     sealed: &[&[f32]],
@@ -480,8 +479,8 @@ pub(crate) fn lane_mix(
         .collect()
 }
 
-/// `x * rms_scale(x)`, then times `gamma` when given, with the squares in the lane order
-/// ([`lane_squares`]): the bits of the resident Inkling row norms.
+/// `x * rms_scale(x)`, then times an optional `gamma`, with the squares in the lane order
+/// ([`lane_squares`]). These are the bits of the resident Inkling row norms.
 pub(crate) fn lane_norm(x: &[f32], gamma: Option<&[f32]>, eps: f32) -> Vec<f32> {
     let scale = (lane_squares(x) / x.len() as f32 + eps).sqrt().recip();
     match gamma {
@@ -605,7 +604,8 @@ pub(super) fn blocking(
 }
 
 pub(super) const REPEATS: usize = 1_000;
-/// Repeats queued, synchronized and compared together; bounds the host and device memory of a run.
+/// Repeats queued, synchronized and compared together. This bounds the host and device memory of
+/// a run.
 const REPEAT_CHUNK: usize = 100;
 
 /// The first run that differs from repeat 0, and the first differing byte of its output.
@@ -615,7 +615,7 @@ pub(super) struct Mismatch {
     pub(super) index: usize,
 }
 
-/// Index of the first byte where the slices differ; a length difference counts at the shorter
+/// Index of the first byte where the slices differ. A length difference counts at the shorter
 /// length. Bytes are compared, not floats, so NaN payloads and signed zeros count.
 pub(super) fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     if let Some(at) = a.iter().zip(b).position(|(x, y)| x != y) {
@@ -626,12 +626,12 @@ pub(super) fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
 
 /// Queues `REPEATS` runs through `queue(repeat, y)`, `REPEAT_CHUNK` at a time, on `stream`.
 ///
-/// One buffer holds a chunk of slots (a slot is `out_bytes` rounded up to 256). Per chunk the
-/// slots are first written with a stale pattern, f32 `repeat + 1` repeated, so an output that
-/// depends on the old content of `y` differs between repeats. Then each repeat is queued into
-/// the first `out_bytes` bytes of its slot, the stream is synchronized, the chunk is read back
-/// and every slot is compared with repeat 0. Padding bytes are never compared. Returns the bytes
-/// of repeat 0, or the first mismatch. `queue` must `expect` its own launches.
+/// One buffer holds a chunk of slots (a slot is `out_bytes` rounded up to 256). Per chunk, the
+/// helper writes a stale pattern into the slots first: f32 `repeat + 1` repeated. Thus an output
+/// that depends on the old content of `y` differs between repeats. Then the helper queues each
+/// repeat into the first `out_bytes` bytes of its slot and synchronizes the stream. It reads back
+/// the chunk and compares every slot with repeat 0. Padding bytes are never compared. Returns the
+/// bytes of repeat 0, or the first mismatch. `queue` must `expect` its own launches.
 pub(super) fn run_repeats(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -689,8 +689,9 @@ fn compare_chunk(
     Ok(())
 }
 
-/// `source` without its `//` and `/* */` comments: commenting a statement out must not satisfy a source pin. (Limits: a
-/// backslash-continued `//` comment and `#if 0` blocks are not recognised; the compiled pins see both.)
+/// `source` without its `//` and `/* */` comments: commenting a statement out must not satisfy a
+/// source pin. (Limits: a backslash-continued `//` comment and `#if 0` blocks are not recognised.
+/// The compiled pins see both.)
 pub(super) fn without_comments(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut chars = source.chars().peekable();
@@ -740,10 +741,11 @@ pub(super) fn assert_in_order(text: &str, steps: &[&str], what: &str) {
     }
 }
 
-/// The trimmed PTX lines of the kernel whose entry name contains `kernel`, compiled by nvcc (`-arch=sm_80 -O2`) from the
-/// embedded `files` (path under a scratch directory, text; `main` is the one to compile). `None`, with a note on stderr,
-/// when nvcc is not found, unless `INFERENCE_CUDA_REQUIRE_DEVICE` is set (then it fails). `NVCC` names the compiler like
-/// build.rs does. The scratch directory is always removed.
+/// The trimmed PTX lines of the kernel whose entry name contains `kernel`, compiled by nvcc
+/// (`-arch=sm_80 -O2`). It compiles from the embedded `files` (path under a scratch directory
+/// and text). `main` is the one to compile. With nvcc missing, it returns `None` and writes a note
+/// on stderr. Setting `INFERENCE_CUDA_REQUIRE_DEVICE` makes a missing nvcc fail instead. `NVCC`
+/// names the compiler like build.rs does. The scratch directory is always removed.
 pub(super) fn kernel_ptx(kernel: &str, main: &str, files: &[(&str, &str)]) -> Option<Vec<String>> {
     let dir = std::env::temp_dir().join(format!("tcap-ptx-{kernel}-{}", std::process::id()));
     for (name, text) in files {

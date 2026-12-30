@@ -1,11 +1,11 @@
 //! Shared committed target-feature tap recorder for model-conditioned drafters.
 //!
-//! DSpark and DFlash2 drafters condition on hidden-state taps exported at specific target visits
-//! (e.g. `[2, 7, 12, 17, 22]` for Raon-1, `[4, 28, 52, 55, 1000]` for SenseNova-Loop where `1000`
-//! denotes the post-final-norm hidden state). [`FeatureTapBuffer`] records multi-row chunks,
-//! concatenates the tapped visit vectors per token position in the exact order requested by the
-//! drafter, truncates cleanly on speculative rollback or prefix restore, and advances a lineage
-//! token whenever committed positions are rewritten.
+//! DSpark and DFlash2 drafters condition on hidden-state taps exported at specific target visits.
+//! Examples are `[2, 7, 12, 17, 22]` for Raon-1 and `[4, 28, 52, 55, 1000]` for SenseNova-Loop.
+//! Here `1000` denotes the post-final-norm hidden state. [`FeatureTapBuffer`] records multi-row
+//! chunks and concatenates the tapped visit vectors per token position in the exact order requested
+//! by the drafter. It truncates cleanly on speculative rollback or prefix restore. It also advances
+//! a lineage token on any rewrite of committed positions.
 
 #![cfg_attr(
     not(test),
@@ -145,9 +145,9 @@ impl TargetTapSpec {
 
 /// Compact, position-aligned snapshot of [`FeatureTapBuffer`]'s retained trailing window.
 ///
-/// Prefix rows outside the retained tail are represented by `tail_start` and reconstructed with
-/// the buffer's shared empty placeholder on restore, while the retained tail rows share immutable
-/// `Arc<[f32]>` storage with zero memcpy and zero GPU VRAM overhead.
+/// `tail_start` represents prefix rows outside the retained tail. On restore, the buffer
+/// reconstructs those rows with its shared empty placeholder. The retained tail rows share
+/// immutable `Arc<[f32]>` storage. This storage uses zero memcpy and zero GPU VRAM overhead.
 #[derive(Clone, Debug)]
 pub(crate) struct TapSnapshot {
     total_rows: usize,
@@ -174,9 +174,9 @@ impl TapSnapshot {
 
 /// Position-aligned buffer of committed target feature vectors plus an in-flight chunk staging area.
 ///
-/// When [`Self::with_retain_tail`] is used, committed positions older than the trailing
-/// `retain_tail` window are replaced with a shared empty `Arc<[f32]>` placeholder so host RAM stays
-/// O(`retain_tail`) even on 128K-token contexts while preserving exact position indexing.
+/// With [`Self::with_retain_tail`], the buffer replaces committed positions older than the trailing
+/// `retain_tail` window with a shared empty `Arc<[f32]>` placeholder. Host RAM thus stays
+/// O(`retain_tail`) even on 128K-token contexts, and exact position indexing stays intact.
 pub(crate) struct FeatureTapBuffer {
     spec: TargetTapSpec,
     committed: Vec<Arc<[f32]>>,
@@ -286,7 +286,7 @@ impl FeatureTapBuffer {
         self.bump_lineage();
     }
 
-    /// Truncates committed features to `committed_rows`, bumping lineage if any row was dropped.
+    /// Truncates committed features to `committed_rows` and bumps lineage on any dropped row.
     pub(crate) fn truncate(&mut self, committed_rows: usize) {
         self.staging.clear();
         self.staging_mask.fill(false);
@@ -328,8 +328,9 @@ impl FeatureTapBuffer {
         Ok(())
     }
 
-    /// Commits the first `keep_rows` staged rows (or all staged rows when `keep_rows == staging.len()`)
-    /// into the committed buffer. Verifies every required tap slot was recorded.
+    /// Commits the first `keep_rows` staged rows into the committed buffer. Passing
+    /// `keep_rows == staging.len()` commits all staged rows. Verifies that the staging chunk
+    /// recorded every required tap slot.
     pub(crate) fn finish_chunk(&mut self, keep_rows: usize) -> Result<(), EngError> {
         if keep_rows > self.staging.len() {
             return Err(EngError::BadRequest(format!(

@@ -1,6 +1,6 @@
-//! Device tests of the block_ops row operations against host references, at ragged shapes
-//! (one row, seven rows, row strides wider than the row, a cache position past zero, split keys).
-//! Device runs go through the card lease only, one test thread.
+//! Device tests compare the block_ops row operations against host references at ragged shapes.
+//! Those shapes include one row, seven rows, row strides wider than the row, a cache position past
+//! zero, and split keys. Device runs go through the card lease only, with one test thread.
 use super::*;
 use crate::kernels::cuda::prefill::gdn_scan_seq::{
     GDN_SCAN_EPS, GdnChannelScanCall, GdnForm, GdnGate, GdnKeyHeads, GdnL2, ScanShape,
@@ -679,9 +679,9 @@ fn the_latent_attention_matches_the_host_with_split_keys() {
     assert_close("project", &r.read(&out, n * heads * v_dim), &want, 1e-4);
 }
 
-/// The chunk score against the row score over the same queries and cache: a ragged chunk (a
-/// last query tile of five rows), two head groups, three key splits of which the last ends
-/// inside a tile, and a chunk that starts at position zero.
+/// Compares the chunk score against the row score over the same queries and cache. The test covers
+/// a ragged chunk (a last query tile of five rows), two head groups, and a chunk that starts at
+/// position zero. It also covers three key splits of which the last ends inside a tile.
 #[test]
 fn the_chunk_latent_score_matches_the_row_score() {
     let Some(r) = rig("block_ops mla chunk score") else {
@@ -943,9 +943,9 @@ fn the_stream_broadcast_copies_each_row_into_every_stream_bit_for_bit() {
     }
 }
 
-/// The single-row shared-KV decode score (with both host and device positions, including empty
-/// splits at small depth and multi-tile splits at depth) against the row score, plus device-pos
-/// KV prep against host-pos KV prep.
+/// Compares the single-row shared-KV decode score against the row score for both host and device
+/// positions. Those positions include empty splits at small depth and multi-tile splits at depth.
+/// The test also compares device-pos KV prep against host-pos KV prep.
 #[test]
 fn the_decode_latent_score_and_step_kv_prep_match_the_row_path() {
     let Some(r) = rig("block_ops mla decode score") else {
@@ -1165,8 +1165,9 @@ fn the_f16_gemm_matches_the_host_across_aligned_and_ragged_shapes() {
     }
 }
 
-/// Batched tf32 tensor-core MLA absorb and project against the scalar row ops, covering full
-/// aligned chunks, ragged token counts, odd multi-tile head value widths, and 4B-aligned slices.
+/// Compares batched tf32 tensor-core MLA absorb and project against the scalar row ops. The test
+/// covers full aligned chunks, ragged token counts, odd multi-tile head value widths,
+/// and 4B-aligned slices.
 #[test]
 fn the_chunk_latent_absorb_and_project_match_the_row_path() {
     let Some(r) = rig("block_ops mla chunk gemm") else {
@@ -1265,9 +1266,9 @@ fn the_chunk_latent_absorb_and_project_match_the_row_path() {
     }
 }
 
-/// Tiled unabsorbed latent KV expansion and FlashAttention against the absorbed row path across
-/// single-tile and multi-tile non-aligned causal schedules, with NaN-poisoned future cache rows
-/// and NaN-initialized output/state buffers.
+/// Compares tiled unabsorbed latent KV expansion and FlashAttention against the absorbed row path.
+/// It covers single-tile and multi-tile non-aligned causal schedules. Future cache rows are
+/// NaN-poisoned, and output/state buffers are NaN-initialized.
 #[test]
 fn the_unabsorbed_latent_expand_and_attention_match_the_absorbed_path() {
     let Some(r) = rig("block_ops mla unabsorbed") else {
@@ -1464,7 +1465,7 @@ fn the_unabsorbed_latent_expand_and_attention_match_the_absorbed_path() {
 }
 
 /// Pipelined 128x128 unabsorbed KV expand matches the legacy 64x64 kernel bit-for-bit across
-/// partial and multi-tile `k_len`, and 2-stage `ex2.approx` unabsorbed attention matches the
+/// partial and multi-tile `k_len`. Also, 2-stage `ex2.approx` unabsorbed attention matches the
 /// legacy unabsorbed attention across 1-, 2-, and multi-stage key loops (and `scale == 0`).
 #[test]
 fn the_unabsorbed_latent_fast_kernels_match_legacy() {

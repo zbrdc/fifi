@@ -3,14 +3,14 @@
 //! attn_decode_gemma.h). Child of native::resident.
 //!
 //! Safety invariants this module relies on:
-//! - RawRange::new proved each range in bounds. This module re-proves the code, scale,
-//!   q, out and kv_len sizes and alignment, and that out, which the kernel writes,
-//!   shares no byte with q, the code planes or the scale planes. The C entry repeats
-//!   the checks on the addresses.
-//! - Launch-only: a fault surfaces at the next synchronize; allocations stay valid
-//!   until then because inference_cuda_free synchronizes the device first.
-//! - Every call runs under the process dispatch guard on the owning thread
-//!   (decisions 0023 and 0024). No raw pointer leaves this module.
+//! - RawRange::new proved each range in bounds. This module re-proves the code, scale, q, out
+//!   and kv_len sizes and alignment. It also proves that out, which the kernel writes, shares
+//!   no byte with q, the code planes or the scale planes. The C entry repeats the checks on
+//!   the addresses.
+//! - Launch-only: a fault surfaces at the next synchronize. Allocations stay valid until then
+//!   because inference_cuda_free synchronizes the device first.
+//! - Every call runs under the process dispatch guard on the owning thread (decisions 0023
+//!   and 0024). No raw pointer leaves this module.
 
 use std::ffi::{c_int, c_void};
 use std::mem::offset_of;
@@ -65,8 +65,8 @@ pub(in crate::kernels::cuda) fn attn_decode_gemma_part_floats(
     (floats > 0).then_some(floats)
 }
 
-/// Host mirror of the device split plan; pins to the same (chunk, n_active) as the
-/// kernels. Returns `None` when the FFI refuses the arguments.
+/// Host mirror of the device split plan. It pins to the same (chunk, n_active) as the kernels.
+/// Returns `None` for arguments that the FFI refuses.
 pub(in crate::kernels::cuda) fn attn_decode_gemma_split_plan(
     n_keys: usize,
     max_splits: usize,

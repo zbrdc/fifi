@@ -5,15 +5,15 @@
 //! The packed-int8 layout follows Strata's laguna_kv8 flash decode.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns
-//!   the context and under the dispatch guard.
-//! - Every range is a `RawRange`, proved inside a live allocation. Sizes, alignment and
-//!   disjointness (`super::Span`) are proved again here before the call. The C entry checks
-//!   its available pointer/scalar/alignment conditions, not allocation extents or overlap.
-//! - The C struct is built in one `unsafe` block that cites those checks.
-//! - Allocations stay valid until a synchronize: `inference_cuda_free` synchronizes the device
-//!   first.
-//! - The `extern` declarations, the `repr(C)` mirror and every raw pointer are private to this
+//! - Only `CudaContext::launch_on` calls the launch entry, on the owning thread and under the
+//!   dispatch guard.
+//! - Every range is a `RawRange`, proved inside a live allocation. Before the call, this file
+//!   proves sizes, alignment, and disjointness (`super::Span`) again. The C entry checks its
+//!   available pointer/scalar/alignment conditions, not allocation extents or overlap.
+//! - One `unsafe` block builds the C struct and cites those checks.
+//! - Allocations stay valid until a synchronize because `inference_cuda_free` synchronizes the
+//!   device first.
+//! - The `extern` declarations, the `repr(C)` mirror, and every raw pointer stay private to this
 //!   file. Nothing is re-exported.
 
 use std::ffi::{c_int, c_void};
@@ -139,8 +139,8 @@ pub(in crate::kernels::cuda) fn attn_decode_q8_kernel_identity_reset() -> Result
     if code == 0 { Ok(()) } else { Err(code) }
 }
 
-/// Which kernel last wrote its identity ON DEVICE (1 legacy, 2 prefetch, 3 peak): unlike the
-/// host dispatch tag, a launch that resolves to the wrong kernel cannot produce this.
+/// Which kernel last wrote its identity ON DEVICE (1 legacy, 2 prefetch, 3 peak). Unlike the host
+/// dispatch tag, a launch that resolves to the wrong kernel cannot produce this.
 #[cfg(all(test, feature = "cuda-arms-qualification"))]
 pub(in crate::kernels::cuda) fn attn_decode_q8_kernel_identity() -> Result<i32, i32> {
     let mut ran: c_int = 0;
@@ -195,9 +195,9 @@ pub(in crate::kernels::cuda) fn attn_decode_q8_set_arms(prefetch: i32) -> Result
 }
 
 /// The register count and static shared-memory bytes of one D=256 register-V instantiation
-/// (test-only): the fixture asserts the legacy and prefetch arms are two DIFFERENT kernels
-/// before comparing their outputs, so an arm toggle that silently compares a kernel with
-/// itself fails instead of passing vacuously.
+/// (test-only). The fixture asserts the legacy and prefetch arms are two DIFFERENT kernels
+/// before comparing their outputs. Thus an arm toggle that silently compares a kernel with itself
+/// fails instead of passing vacuously.
 #[cfg(all(test, feature = "cuda-arms-qualification"))]
 pub(in crate::kernels::cuda) fn attn_decode_q8_arm_attrs(
     prefetch: i32,
@@ -211,7 +211,7 @@ pub(in crate::kernels::cuda) fn attn_decode_q8_arm_attrs(
     Ok((regs, smem))
 }
 
-/// The exact (chunk, n_active) split plan the kernel will use (test-only): the fixture pins
+/// The exact (chunk, n_active) split plan the kernel will use (test-only). The fixture pins
 /// that the caps 64/61/41 give distinct plans at 65,536 keys before any device leg.
 #[cfg(all(test, feature = "cuda-arms-qualification"))]
 pub(in crate::kernels::cuda) fn attn_decode_q8_split_plan(
@@ -485,7 +485,7 @@ fn launch_inner(
     checked(status, stage)
 }
 
-/// Actual read/write ranges of one local-page partial; no unused output or length buffer.
+/// Actual read/write ranges of one local-page partial. It holds no unused output or length buffer.
 pub(in crate::kernels::cuda) struct AttnQ8PartialRaw<'a> {
     pub(in crate::kernels::cuda) q: RawRange<'a>,
     pub(in crate::kernels::cuda) k_codes: RawRange<'a>,
@@ -516,7 +516,7 @@ pub(in crate::kernels::cuda) struct AttnQ8PartialRangeRaw<'a> {
     pub(in crate::kernels::cuda) scale: f32,
 }
 
-/// Actual inputs/output of the final merge; no unused query or KV allocations.
+/// Actual inputs/output of the final merge. It holds no unused query or KV allocations.
 pub(in crate::kernels::cuda) struct AttnQ8CombineRaw<'a> {
     pub(in crate::kernels::cuda) part: RawRange<'a>,
     pub(in crate::kernels::cuda) proj: Option<RawRange<'a>>,

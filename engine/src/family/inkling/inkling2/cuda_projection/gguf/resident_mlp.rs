@@ -26,10 +26,11 @@ use crate::{
     },
 };
 
-/// One enqueue-only controlled MLP visit. The rows are the caller's, as `RoutedRows` documents:
-/// `input`, `message`, `gamma` (the MLP norm weight), `bias` (the layer's `mlp.gate.bias`),
-/// `out`, `health`, `gate_health` and `status`. `dtypes` are the packed GGUF kinds of the layer's expert
-/// gate and down stacks; `controller` names the `down`, `gain` and `forget` projections.
+/// One enqueue-only controlled MLP visit. The rows are the caller's, as `RoutedRows` documents.
+/// They are `input`, `message`, `gamma` (the MLP norm weight), `bias` (the layer's
+/// `mlp.gate.bias`), `out`, `health`, `gate_health` and `status`. `dtypes` are the packed GGUF
+/// kinds of the layer's expert gate and down stacks. `controller` names the `down`, `gain`
+/// and `forget` projections.
 pub(in crate::family::inkling::inkling2) struct ResidentMlpRequest<'a> {
     pub layer: u32,
     pub caps: [f32; 2],
@@ -100,9 +101,9 @@ impl GgufCuda {
         })
     }
 
-    /// Whether [`Self::enqueue_controlled_mlp`] runs for `layer` with the controller
-    /// `names`: a resident route, an F32 router of `hidden` floats, controller weights of
-    /// shapes `[rank, 2h]` and `[h, rank]`, and room in the arena for `hidden` floats.
+    /// Whether [`Self::enqueue_controlled_mlp`] runs for `layer` with the controller `names`.
+    /// Requires a resident route, an F32 router of `hidden` floats, and room in the arena for
+    /// `hidden` floats. Also requires controller weights of shapes `[rank, 2h]` and `[h, rank]`.
     /// The expert dtypes are the caller's to check through `resident_expert_dtypes`.
     pub(in crate::family::inkling::inkling2) fn resident_mlp_supported(
         &self,
@@ -127,10 +128,10 @@ impl GgufCuda {
         })
     }
 
-    /// Enqueue the whole MLP half of one visit on `stream`, from the caller's device rows:
-    /// `DenseStep::enqueue_controlled_routed_layer` over the controller, then the router
-    /// (logits, sigmoid bias, top-k) and the expert GEMVs straight into `request.out`.
-    /// Refuses with an error when anything the chain needs is missing; never a host fallback.
+    /// Enqueue the whole MLP half of one visit on `stream`, from the caller's device rows. Runs
+    /// `DenseStep::enqueue_controlled_routed_layer` over the controller, then the router (logits,
+    /// sigmoid bias, top-k). Runs the expert GEMVs straight into `request.out`. Refuses with an
+    /// error for any missing chain requirement. Never uses a host fallback.
     pub(in crate::family::inkling::inkling2) fn enqueue_controlled_mlp(
         &self,
         stream: &DeviceStream,

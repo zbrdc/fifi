@@ -1,24 +1,24 @@
-//! The on-disk tier of a family's prefix store: saved prefixes that outlive a restart and an
-//! eviction from host memory. Shared by every family that wires it; a family supplies the
-//! identity of its loads (`LoadIdentity`), where an entry's bytes sit in its slab (`SlabLayout`)
-//! and the calls into its own prefix store, and takes the policy (when to spill, how long a stop
-//! may wait, the quota and the directory) and the files from here.
+//! The on-disk tier of a family's prefix store holds saved prefixes that outlive a restart and host
+//! memory eviction. Every family that wires it shares this module. A family supplies its load
+//! identity (`LoadIdentity`), byte layout in its slab (`SlabLayout`), and calls into its own prefix
+//! store. From here it takes the policy (spill timing, stop wait time, quota, and directory)
+//! and the files.
 //!
-//! An entry holds zero or more fixed-state objects (such as recurrent state of a hybrid model)
-//! followed by one or more attention-layer objects (whole-prefix `Pages` or block-aligned
-//! `PageChunk` position frames). Identical objects within an entry or across entries are stored
-//! once under their content digest.
+//! An entry holds zero or more fixed-state objects, such as the recurrent state of a hybrid model.
+//! One or more attention-layer objects follow them: whole-prefix `Pages` or block-aligned
+//! `PageChunk` position frames. Identical objects within an entry or across entries are stored once
+//! under their content digest.
 //!
-//! The module is host-only and holds no CUDA type, so its tests run without the card. An entry is
-//! a sequence of byte objects (any fixed-state objects first, then attention-layer page objects)
-//! under the record envelope of `expert_bank::disk_store`: staged, fsynced and linked under a
-//! content name, then published by renaming a manifest that carries the exact tokens, the
-//! identity of the load and a CRC32C and SHA256 per object. A read verifies every byte before the
-//! caller sees an `Ok`, so a truncated, flipped or foreign entry is a typed miss and never state.
+//! This module is host-only and holds no CUDA type, so its tests run without the card. An entry is
+//! a sequence of byte objects under the record envelope of `expert_bank::disk_store`, with
+//! fixed-state objects before attention-layer page objects. Each object is staged, fsynced,
+//! and linked under a content name. Publishing renames a manifest carrying the exact tokens, the
+//! load identity, and a CRC32C and SHA256 per object. A read verifies every byte before returning
+//! `Ok`. Thus a truncated, flipped, or foreign entry is a typed miss and never state.
 //!
-//! One process owns a cache directory (an advisory lock on `LOCK`), one writer thread streams
-//! chunks to disk behind the request path, and one index in memory answers lookups. The byte quota
-//! covers manifests and objects; the least recently used entry goes first.
+//! One process owns a cache directory via an advisory lock on `LOCK`. One writer thread streams
+//! chunks to disk behind the request path, and one in-memory index answers lookups. The byte quota
+//! covers manifests and objects. The least recently used entry goes first.
 
 mod config;
 pub(crate) mod cost;
@@ -87,8 +87,8 @@ use std::{
 /// Entries below this many committed positions are not written: a prefill of fewer tokens costs
 /// about what reading the fixed DeltaNet state does.
 pub(crate) const MIN_POSITIONS: usize = 1_024;
-/// Subdirectory under a resolved `--kv-cache` directory where Honeycomb spills evicted blocks
-/// when `FIFI_HONEYCOMB_NVME_DIR` is unset.
+/// Subdirectory under a resolved `--kv-cache` directory where Honeycomb spills evicted blocks for
+/// an unset `FIFI_HONEYCOMB_NVME_DIR`.
 pub(crate) const HONEYCOMB_PARK_SUBDIR: &str = "honeycomb-park";
 /// Prefix of the Honeycomb slab files in [`HONEYCOMB_PARK_SUBDIR`].
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -96,7 +96,7 @@ pub(crate) const HONEYCOMB_SLAB_PREFIX: &str = "fifi-session-park-";
 /// Sidecar lock that serializes slab-directory sweeps and opens.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const SLAB_SWEEP_LOCK_FILE: &str = ".fifi-slab-sweep.lock";
-/// Ledger of slab files a process failed to unlink; the next open retries it before sweeping.
+/// Ledger of slab files a process failed to unlink. The next open retries it before sweeping.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const SLAB_UNLINK_LEDGER_FILE: &str = ".fifi-unreclaimed.tsv";
 /// The largest share of the cache directory's free space the default quota takes, as a divisor.
@@ -109,14 +109,14 @@ pub(crate) const QUOTA_FLOOR_BYTES: u64 = 4 << 30;
 pub(crate) const QUOTA_EXPLICIT_MIN_BYTES: u64 = 1 << 30;
 /// One read or write chunk, in bytes. A multiple of the sector.
 pub(crate) const CHUNK_BYTES: usize = 8 << 20;
-/// Free space the cache filesystem must keep beyond an entry's bytes: a write that would leave
-/// less is skipped, so the cache never takes the last bytes of a shared disk.
+/// Free space the cache filesystem must keep beyond an entry's bytes. The cache skips any write
+/// that would leave less, so it never takes the last bytes of a shared disk.
 pub(crate) const MIN_FREE_RESERVE: u64 = crate::family::mem::DEVICE.disk_free_reserve;
 /// The rows the envelope hashes in one block: a property of the envelope, not of a family.
 const BLOCK_ROWS: u64 = 256;
 /// High-bit tag applied to `ObjectRole::Pages` layer indices in mixed `Pages` + `PageChunk`
-/// manifests (such as sliding-window + full-attention hybrids) so whole-layer windowed objects
-/// never collide with framed `PageChunk` layer indices during incremental reuse.
+/// manifests, such as sliding-window + full-attention hybrids. Whole-layer windowed objects
+/// thus never collide with framed `PageChunk` layer indices during incremental reuse.
 const WHOLE_LAYER_PAGE_FLAG: u32 = 0x8000_0000;
 /// Bytes the start-up probe writes to time the disk.
 const PROBE_BYTES: usize = 8 << 20;
@@ -157,8 +157,8 @@ const PROBE_CACHE_VERSION: u32 = 3;
 const PROFILE_WRITE_MIN_BYTES: u64 = 4 << 20;
 /// EWMA smoothing factor for persisted observed sustained write throughput.
 const PROFILE_WRITE_EWMA_ALPHA: f64 = 0.30;
-/// Minimum interval (seconds) between routine profile re-writes unless throughput shifts >= 10%
-/// or degradation state changes.
+/// Minimum interval (seconds) between routine profile re-writes absent a >= 10% throughput shift
+/// or a degradation-state change.
 const PROFILE_PERSIST_MIN_INTERVAL_SECS: u64 = 10;
 /// Minimum startup probe throughput (100 MiB/s) required to report a drive healthy for default-on
 /// and to persist a healthy startup seed in `.direct-probe-cache.json`.
@@ -173,7 +173,7 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     hasher.finalize()
 }
 
-/// Which save point wrote an entry; the manifest stores it as `capture_kind`.
+/// Which save point wrote an entry. The manifest stores it as `capture_kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Capture {
     Tip,
@@ -197,29 +197,29 @@ impl Capture {
     }
 }
 
-/// The version of the numeric recipe that produces the state an entry holds: the kernels, their
-/// precision and the order of their arithmetic. It enters the namespace of every entry, so a
-/// change of it makes the old entries unreachable instead of restoring state the current kernels
-/// would not have produced. Bump it with any change that can alter a prefill's output bits
-/// (a kernel rewrite, a different accumulation order, a new KV storage format, a new
-/// quantisation of the cached state). Changes that leave the output bits alone need no bump.
+/// The version of the numeric recipe that produces an entry's state: kernels, precision,
+/// and arithmetic order. It enters the namespace of every entry. Changing it makes old entries
+/// unreachable rather than restoring state the current kernels would not produce. Bump it for any
+/// change that can change a prefill's output bits. Examples include a kernel rewrite, a different
+/// accumulation order, a new KV storage format, or a new quantisation of cached state. Changes
+/// that leave the output bits alone need no bump.
 pub(crate) const NUMERIC_RECIPE_VERSION: u32 = 1;
 
-/// What a looped-depth load walks: `passes` over the layers `core.0..=core.1` and the
-/// digest of the adapter (the trained per-pass tensors; empty when the load carries none).
-/// The stock walk is one pass over no core with no adapter.
+/// What a looped-depth load walks: `passes` over the layers `core.0..=core.1` and the digest
+/// of the adapter (the trained per-pass tensors). That digest is empty for a load without an
+/// adapter. The stock walk is one pass over no core with no adapter.
 ///
-/// A non-stock descriptor is part of the execution-state compatibility of a load, the facts its
-/// cached state was built under, and never of its weight residency: the base weights are the
-/// same bytes at every depth, so a residency holder keys on [`LoadIdentity::weights`] alone and
-/// a depth change reloads nothing. A stock descriptor renders into no identity text, so a stock
-/// load keeps the identity it had before this contract existed.
+/// A non-stock descriptor belongs to a load's execution-state compatibility, never to its weight
+/// residency. The base weights hold the same bytes at every depth. A residency holder therefore
+/// keys on [`LoadIdentity::weights`] alone, so a depth change reloads nothing. A stock
+/// descriptor renders no identity text. A stock load thus keeps its identity from before this
+/// contract existed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RecurrenceDescriptor {
     pub(crate) passes: usize,
     /// The first and last layer of the looped core, inclusive.
     pub(crate) core: (usize, usize),
-    /// SHA-256 of the adapter tensors (empty when the load carries none).
+    /// SHA-256 of the adapter tensors (empty for a load without one).
     pub(crate) adapter: String,
 }
 
@@ -256,11 +256,11 @@ impl RecurrenceDescriptor {
     }
 }
 
-/// What a cache entry was built under. Two loads that differ in any field never share an entry.
-/// The identity carries three separable facts: the immutable base-weight residency identity
-/// (`weights`, keyed on by every weight holder; no depth or adapter enters it), the adapter
-/// identity (the digest inside `recurrence`) and the execution-state compatibility (everything
-/// else, the numeric path and the per-visit layout included).
+/// What a cache entry was built under. Two loads that differ in any field never share an entry. The
+/// identity carries three separable facts. First is the immutable base-weight residency identity
+/// (`weights`), keyed on by every weight holder without depth or adapter. Second is the adapter
+/// identity (the digest inside `recurrence`). Third is the execution-state compatibility, including
+/// the numeric path and per-visit layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LoadIdentity {
     /// The weights digest of the loader (`PrefixIdentity::weights`).
@@ -271,11 +271,11 @@ pub(crate) struct LoadIdentity {
     pub(crate) numeric_path: String,
     /// The capacity-independent shape of an entry (layer counts, state sizes, KV geometry).
     pub(crate) layout: String,
-    /// The family and backend that wrote the entry, the schema of its saved state, the layout of
-    /// its payload bytes and its rule for token positions. Each names a contract: an entry is
-    /// read only by a load that names the same one.
+    /// The family and backend that wrote the entry, its saved-state schema, its payload byte
+    /// layout, and its token-position rule. Each names a contract. Only a load that names the same
+    /// contract reads the entry.
     pub(crate) family: FamilyContract,
-    /// Optional canonical tenant or trusted shared-namespace scope (empty when unscoped).
+    /// Optional canonical tenant or trusted shared-namespace scope (empty for unscoped loads).
     pub(crate) tenant_scope: String,
     /// The looped-depth walk the entry was built under (stock for every unlooped load).
     pub(crate) recurrence: RecurrenceDescriptor,
@@ -354,7 +354,7 @@ impl LoadIdentity {
         copy
     }
 
-    /// False when any digest is missing: such a load must not read or write the cache.
+    /// False for any missing digest. Such a load must not read or write the cache.
     pub(crate) fn is_complete(&self) -> bool {
         [&self.weights, &self.tokenizer, &self.template]
             .iter()
@@ -363,7 +363,8 @@ impl LoadIdentity {
             && !self.layout.is_empty()
     }
 
-    /// The namespace of every entry of this load: two loads share an entry only when this is equal.
+    /// The namespace of every entry of this load. Two loads share an entry only for
+    /// equal namespaces.
     pub(crate) fn namespace(&self) -> [u8; 32] {
         self.record().namespace()
     }
@@ -531,8 +532,8 @@ enum Command {
 /// Receives an entry's bytes as `(object, offset, bytes)` while it is read.
 pub(crate) type ObjectSink<'a> = dyn FnMut(usize, u64, &[u8]) -> Result<(), DiskMiss> + 'a;
 
-/// Minimum interval between disk mtime updates (`touch_entry`) per live record so repeated read
-/// hits and duplicate-write checks avoid inode metadata writes while preserving cross-restart LRU.
+/// Minimum interval between disk mtime updates (`touch_entry`) per live record. Repeated read hits
+/// and duplicate-write lookups thus avoid inode metadata writes while keeping cross-restart LRU.
 const TOUCH_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// Largest object buffered/hashed in RAM prior to `begin_object()` to skip duplicate SSD writes,
@@ -561,14 +562,14 @@ enum UnreclaimedKind {
 }
 
 struct State {
-    /// Jobs the engine thread cancelled; the writer drops each when it next looks.
+    /// Jobs cancelled by the engine thread. The writer drops each on its next look.
     aborted: HashSet<u64>,
     records: Vec<Record>,
     clock: u64,
     /// Bytes promised to saves in flight.
     reserved: u64,
-    /// Entries currently streamed by active sync/async reads (refcounted for K >= 2 readers);
-    /// eviction and stale-tip pruning skip every pinned SHA.
+    /// Entries currently streamed by active sync/async reads (refcounted for K >= 2 readers).
+    /// Eviction and stale-tip pruning skip every pinned SHA.
     reading: std::collections::HashMap<[u8; 32], usize>,
     quota: u64,
     /// Entries removed to stay inside the quota since open.
@@ -578,32 +579,34 @@ struct State {
     namespace: [u8; 32],
     legacy_namespace: Option<[u8; 32]>,
     identity: Identity,
-    /// Objects the save in flight has installed, with how many saves hold each. An installed
-    /// object may be one an older entry already names (identical bytes are stored once); eviction
-    /// must not remove it from under the manifest that is about to name it.
+    /// Objects installed by the in-flight save, with the count of saves holding each. An older
+    /// entry may already name an installed object, since identical bytes are stored once. Eviction
+    /// must not remove it from under the manifest about to name it.
     pinned: std::collections::HashMap<[u8; 32], usize>,
     /// Unique object byte sizes retained on disk solely by `pinned` after LRU or stale-tip
     /// removed every manifest that previously named them. Prevents `State::used()` and
     /// [`SharedDiskBudget`] from dropping credit while the pinned physical object still exists.
     pinned_retained: std::collections::HashMap<[u8; 32], u64>,
-    /// Byte size recorded for each currently pinned object so failed unlinks during abort/release
-    /// never lose the object's size even if no manifest ever named it.
+    /// Byte size recorded for each currently pinned object. Failed unlinks during abort/release
+    /// thus never lose the object's size, even with no manifest ever naming it.
     pinned_bytes: std::collections::HashMap<[u8; 32], u64>,
     /// Manifest or object files whose unlink failed during eviction, abort, or purge. Retains their
     /// on-disk byte charges in `State::used()` and [`SharedDiskBudget`] until a later unlink succeeds.
     unreclaimed_files: std::collections::HashMap<(UnreclaimedKind, [u8; 32]), u64>,
-    /// Paths and sizes of unattributable backing present at open (incompatible/unreadable
-    /// manifests, objects shielded by incompatible manifests, or non-standard files), retained on
-    /// disk and reconciled against the filesystem at lifecycle points.
+    /// Paths and sizes of unattributable backing present at open. This covers
+    /// incompatible/unreadable manifests, objects shielded by incompatible manifests,
+    /// and non-standard files. These stay on disk and reconcile against the filesystem at
+    /// lifecycle points.
     retained_foreign: Vec<(PathBuf, u64)>,
     retained_foreign_bytes: u64,
-    /// Staging files whose unlink failed during abort/finish/publish/open; refreshed from `DiskRoot`.
+    /// Staging files whose unlink failed during abort/finish/publish/open. Refreshed
+    /// from `DiskRoot`.
     staging_unreclaimed_bytes: u64,
     /// Stable canonical root key used for persistent [`SharedDiskBudget`] accounting across close/reopen.
     root_key: [u8; 32],
-    /// Active entries that tested corrupt or missing while another concurrent reader held an
-    /// active fence. Purged once every reader fence drops so committed budget is never reclaimed
-    /// prematurely.
+    /// Active entries that tested corrupt or missing while another concurrent reader held an active
+    /// fence. They are purged after every reader fence drops, so committed budget is never
+    /// reclaimed prematurely.
     deferred_corrupt_entries: Vec<H64>,
     /// Verified-corrupt shared objects whose full manifest purge was deferred while another
     /// concurrent reader or writer still held a reference. Retried as soon as any reader or writer
@@ -615,14 +618,14 @@ struct State {
     unique_object_bytes: u64,
     /// Reference counts and first-seen byte sizes of object IDs named by live `records`.
     object_refs: std::collections::HashMap<[u8; 32], (usize, u64)>,
-    /// Objects verified byte-for-byte in this live process (via write install or full read).
-    /// Starts empty on [`KvDisk::open`] so unread offline corruption is still repaired on rewrite.
+    /// Objects verified byte-for-byte in this live process (via write install or full read). Starts
+    /// empty on [`KvDisk::open`] so rewrite still fixes unread offline corruption.
     verified_live: HashSet<[u8; 32]>,
     /// Open-fd `(dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)` captured on full
     /// `SHA-256 + CRC32C` verification for opt-in `FIFI_KV_DISK_WARM_CRC_ONLY=1` re-reads. Empty on [`KvDisk::open`].
     #[cfg(unix)]
     verified_live_stamps: std::collections::HashMap<[u8; 32], disk_store::LiveFileStamp>,
-    /// True when at least one object was newly installed or corrupt-repaired since the last
+    /// True after at least one object was newly installed or fixed for corruption since the last
     /// successful [`DiskRoot::sync_objects`] barrier.
     objects_dirty: bool,
     /// Reference counts of manifest SHAs present in live `records`.
@@ -879,8 +882,8 @@ impl State {
     }
 }
 
-/// Whether a retained foreign path still occupies a directory entry. Only `NotFound` proves it
-/// is gone; permission and I/O errors retain the charge rather than silently dropping it.
+/// Whether a retained foreign path still occupies a directory entry. Only `NotFound` proves it is
+/// gone. Permission and I/O errors retain the charge rather than silently dropping it.
 fn retained_path_present(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(_) => true,
@@ -895,11 +898,11 @@ struct Shared {
     legacy_base_load: Option<LoadIdentity>,
     /// Filesystem- and core-bounded concurrent `ObjectWriter::finish_batched` limit for saves.
     finish_max_workers: usize,
-    /// True when the backing cache directory resides on Linux `btrfs`.
+    /// True for a backing cache directory on Linux `btrfs`.
     is_btrfs: bool,
-    /// Platform-, filesystem-, and calibration-bounded parallel read worker cap (`12` Apple,
-    /// `8` Linux `btrfs` or healthy measured `>= 2.5 GB/s` NVMe, `4` elsewhere). Updated
-    /// dynamically when live restore telemetry crosses `FAST_NVME_READ_FLOOR_BPS` or degrades.
+    /// Platform-, filesystem-, and calibration-bounded parallel read worker cap (`12` Apple, `8`
+    /// Linux `btrfs` or healthy measured `>= 2.5 GB/s` NVMe, `4` elsewhere). Live restore telemetry
+    /// updates it as throughput crosses `FAST_NVME_READ_FLOOR_BPS` or runtime degradation toggles.
     read_max_workers: AtomicUsize,
     state: Mutex<State>,
     /// Lazy bounded extra read rings for solo full-pool restores (`<= 64.03 MiB` Apple,
@@ -1213,8 +1216,8 @@ impl Shared {
         }
     }
 
-    /// Releases one pin hold per object in `ids`, unlinking any object no longer named by a live
-    /// manifest or held by another save and dropping any retained eviction accounting for it.
+    /// Releases one pin hold per object in `ids`. Unlinks any object no longer named by a live
+    /// manifest or held by another save, and drops its retained eviction accounting.
     fn release_pinned_objects(&self, state: &mut State, ids: &[H64]) {
         for id in ids {
             let mut size_hint = 0u64;
@@ -1233,10 +1236,10 @@ impl Shared {
         }
     }
 
-    /// Purges every idle manifest that references a verified-corrupt or missing shared object and
-    /// unlinks the damaged object file once no active reader or writer still holds it. If another
-    /// concurrent reader or writer still holds a reference, records `corrupt_id` in
-    /// `state.deferred_corrupt_objects` so the purge completes as soon as that hold releases.
+    /// Purges every idle manifest referencing a verified-corrupt or missing shared object. Unlinks
+    /// the damaged object file with no active reader or writer holding it. While another concurrent
+    /// reader or writer holds a reference, records `corrupt_id` in
+    /// `state.deferred_corrupt_objects`. The purge then completes as soon as that hold releases.
     fn purge_corrupt_object(&self, state: &mut State, corrupt_id: &H64) {
         state.verified_live.remove(&corrupt_id.0);
         #[cfg(unix)]
@@ -1509,8 +1512,8 @@ pub(crate) struct Candidate {
     /// The key length: positions + 1, the tokens a restore covers.
     pub(crate) key_len: usize,
     pub(crate) capture: Capture,
-    /// True when this candidate belongs to `legacy_base_load` and must be migrated
-    /// losslessly into the current canonical representation before restoring.
+    /// True for a candidate belonging to `legacy_base_load`. The loader must migrate it losslessly
+    /// into the current canonical representation before restoring.
     pub(crate) legacy: bool,
     namespace: [u8; 32],
 }
@@ -1536,19 +1539,19 @@ pub(crate) struct IndexConsistencyReport {
 /// 2 concurrent background NVMe readers. Slower/nearly-full drives stay clamped to 1 reader
 /// so concurrent reads never thrash drive IOPS.
 pub(crate) const CONCURRENT_READ_RATE_FLOOR: f64 = 250.0 * 1024.0 * 1024.0;
-/// Minimum calibrated storage throughput (600 MiB/s) required to check out up to `READ_WORKERS`
+/// Minimum calibrated storage throughput (600 MiB/s) required to acquire up to `READ_WORKERS`
 /// parallel `ODirectRing`s for a single large asynchronous read.
 pub(crate) const FAST_PARALLEL_READ_RATE_FLOOR: f64 = 600.0 * 1024.0 * 1024.0;
-/// Minimum entry payload size (16 MiB) before checking out multiple `ODirectRing`s for an
-/// asynchronous read so small entries avoid thread-scope overhead.
+/// Minimum entry payload size (16 MiB) before acquiring multiple `ODirectRing`s for an asynchronous
+/// read so small entries avoid thread-scope overhead.
 pub(crate) const PARALLEL_READ_MIN_BYTES: usize = 16 << 20;
 
 /// Optional override for maximum concurrent async NVMe readers (`1..=READ_WORKERS`).
 pub(crate) const ASYNC_DISK_MAX_READERS_VAR: &str = "FIFI_ASYNC_DISK_MAX_READERS";
-/// Tri-state override for adaptive multi-ring checkout on async NVMe reads (`=0` rolls back to
-/// single-ring checkout per async read; default enabled on qualified paths).
+/// Tri-state override for adaptive multi-ring checkout on async NVMe reads. `=0` rolls back to
+/// single-ring checkout per async read. Default is enabled on qualified paths.
 pub(crate) const ASYNC_DISK_ADAPTIVE_RINGS_VAR: &str = "FIFI_ASYNC_DISK_ADAPTIVE_RINGS";
-/// Optional explicit upper bound (`1..=READ_WORKERS`) on `ODirectRing`s checked out per async read.
+/// Optional explicit upper bound (`1..=READ_WORKERS`) on `ODirectRing`s acquired per async read.
 pub(crate) const ASYNC_DISK_MAX_RINGS_PER_READ_VAR: &str = "FIFI_ASYNC_DISK_MAX_RINGS_PER_READ";
 
 pub(crate) fn adaptive_rings_enabled() -> bool {
@@ -1584,7 +1587,7 @@ pub(crate) struct KvDisk {
     commands: SyncSender<Command>,
     events: Receiver<WriteEvent>,
     writer: Option<JoinHandle<()>>,
-    /// One read ring per reader thread (checked out one-per-job into `async_reads` while active).
+    /// One read ring per reader thread (acquired one-per-job into `async_reads` while active).
     rings: Vec<ODirectRing>,
     async_reads: Vec<ActiveAsyncRead>,
     next_read_id: u64,
@@ -1595,8 +1598,8 @@ pub(crate) struct KvDisk {
     saved_total: std::sync::atomic::AtomicU64,
     /// The write rate the start-up probe measured, in bytes per second.
     probe_rate: f64,
-    /// Calibrated verified read+landing throughput (bytes/sec) loaded from the persisted device
-    /// profile on open, if fresh and device-matched.
+    /// Calibrated verified read+landing throughput (bytes/sec) loaded on open from a fresh,
+    /// device-matched persisted device profile.
     calibrated_read_bps: Option<f64>,
     /// Persisted EWMA mean absolute deviation of verified read throughput (bytes/sec).
     calibrated_read_dev_bps: Option<f64>,
@@ -1608,8 +1611,8 @@ pub(crate) struct KvDisk {
     calibrated_read_age_secs: u64,
     /// Largest payload size (bytes) observed during persisted read calibration.
     calibrated_read_max_bytes: u64,
-    /// Calibrated sustained KV save write throughput (bytes/sec) loaded from the persisted device
-    /// profile on open, if fresh and device-matched.
+    /// Calibrated sustained KV save write throughput (bytes/sec) loaded on open from a fresh,
+    /// device-matched persisted device profile.
     calibrated_write_bps: Option<f64>,
     /// Persisted EWMA mean absolute deviation of sustained write throughput (bytes/sec).
     calibrated_write_dev_bps: Option<f64>,
@@ -1621,16 +1624,17 @@ pub(crate) struct KvDisk {
     sector_baseline_ms: Option<f64>,
     /// Persisted consecutive degraded-read streak loaded across short-lived workers.
     initial_degraded_streak: u32,
-    /// True when `TEST_PROBE_RATE` bypassed live probing in tests (skips mutating profile file).
+    /// True for tests where `TEST_PROBE_RATE` bypassed live probing (skips mutating the
+    /// profile file).
     synthetic_probe: bool,
     /// Last profile persist timestamp + `(read_bps, write_bps, degraded_streak)` for write debouncing.
     last_profile_write: std::sync::Mutex<Option<LastProfileWrite>>,
-    /// Set when runtime write failures or sustained read degradation are observed on this handle,
-    /// tightening live admission/concurrency without waiting for a restart.
+    /// Set on observed runtime write failures or sustained read degradation on this handle.
+    /// Tightens live admission/concurrency without waiting for a restart.
     runtime_degraded: AtomicBool,
-    /// The directory, for the free-space check before a write.
+    /// The directory, for the free-space verification before a write.
     dir: PathBuf,
-    /// Free space a write must leave behind (`MIN_FREE_RESERVE`; a test sets another).
+    /// Free space a write must leave behind (`MIN_FREE_RESERVE`). A test sets another value.
     min_free: u64,
     // Held for the lifetime of the cache: the advisory lock names this process the owner.
     _lock: std::fs::File,
@@ -1700,20 +1704,20 @@ const LOCK_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_millis(
 /// The pause between two attempts within [`LOCK_RETRY_BUDGET`].
 const LOCK_RETRY_SLEEP: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Creates `dir` (0700) when missing and takes the exclusive advisory lock on `dir/LOCK`.
+/// Creates a missing `dir` (0700) and takes the exclusive advisory lock on `dir/LOCK`.
 ///
 /// A refusal is retried for [`LOCK_RETRY_BUDGET`]. `Command::spawn` in another thread copies the
-/// process's descriptor table into the child at `clone`, and the copy lives until the child's
-/// `execve`: a handle's drop does not release the lock while that copy exists, and a reopen
-/// within microseconds is refused by a child that never uses the directory. That window is one
-/// scheduler latency. A holder that outlasts the budget fails closed with the errno kept.
+/// process descriptor table into the child at `clone`, and the copy lives until `execve`. Dropping
+/// a handle does not release the lock while that copy exists. A reopen within microseconds is
+/// therefore refused by a child that never uses the directory. That window is one scheduler
+/// latency. A holder that outlasts the budget fails closed with the errno kept.
 fn lock_dir(dir: &Path) -> Result<std::fs::File, String> {
     lock_dir_within(dir, LOCK_RETRY_BUDGET)
 }
 
-/// [`lock_dir`] with the retry budget named. A test whose holder releases within the budget
-/// gives it seconds: under the full parallel suite a sleep of milliseconds can outlast 250 ms, and
-/// that case must not depend on scheduling latency.
+/// [`lock_dir`] with the retry budget named. A test whose holder releases within the budget gives
+/// it seconds. Under the full parallel suite a sleep of milliseconds can outlast 250 ms. That case
+/// must not depend on scheduling latency.
 fn lock_dir_within(dir: &Path, budget: std::time::Duration) -> Result<std::fs::File, String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     std::fs::DirBuilder::new()
@@ -1804,13 +1808,14 @@ mod lock_retry_tests {
     }
 }
 
-/// Writes `PROBE_BYTES` to a scratch file in `dir` with uncached I/O (`O_DIRECT` on Linux and
-/// Android, `F_NOCACHE` on Apple platforms), syncs it, reads a sector back the same way, and
-/// returns the measured write rate in bytes per second. A directory whose filesystem refuses
-/// direct I/O (some tmpfs, overlay and encrypted home directories) could take writes and then
-/// fail every verified read, filling the quota with entries that never restore, so the cache
-/// stays off there. The rate is what a graceful stop plans its first wait from, before any entry
-/// has been written. Other platforms have no uncached open here: the cache stays off.
+/// Writes `PROBE_BYTES` to a scratch file in `dir` with uncached I/O (`O_DIRECT` on Linux
+/// and Android, `F_NOCACHE` on Apple platforms). Syncs it, reads a sector back the same way,
+/// and returns the measured write rate in bytes per second. A directory whose filesystem refuses
+/// direct I/O could take writes and fail every verified read. That would fill the quota with
+/// unrestorable entries, so the cache stays off there. Examples include some tmpfs, overlay, and
+/// encrypted home directories. A graceful stop plans its first wait from this rate before any
+/// entry is written. Other platforms have no uncached open here, so the cache
+/// stays off.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 fn probe_direct_io(_dir: &Path) -> Result<f64, String> {
     Err("uncached I/O is not available on this platform, which the verified reads need".into())
@@ -1847,9 +1852,9 @@ struct DirectProbeCache {
     dev: u64,
     ino: u64,
     rate_bps: f64,
-    /// True only when `rate_bps >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS` at measurement time.
-    /// Degraded entries are never treated as a healthy startup seed; they only carry a bounded
-    /// re-probe cooldown to prevent probe storms under sustained contention.
+    /// True only for `rate_bps >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS` at measurement time. Degraded
+    /// entries are never treated as a healthy startup seed. They only carry a bounded re-probe
+    /// cooldown to prevent probe storms under sustained contention.
     healthy: bool,
     ts: u64,
     /// Persisted observed verified read+landing throughput EWMA (bytes/sec).
@@ -2205,9 +2210,9 @@ fn open_direct_probe_file(path: &Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-/// Fast single-sector uncached open + write + readback (without `sync_all`) used when reusing a
-/// cached probe rate: confirms the filesystem still supports direct I/O without paying the full
-/// `PROBE_BYTES` + `fsync` cost on every model switch, returning wall latency in milliseconds.
+/// Fast single-sector uncached open + write + readback (without `sync_all`) run before reusing a
+/// cached probe rate. Verifies the filesystem still supports direct I/O without paying the full
+/// `PROBE_BYTES` + `fsync` cost on every model switch. Returns wall latency in milliseconds.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn verify_direct_io_sector(dir: &Path) -> Result<f64, String> {
     use std::os::unix::fs::FileExt;
@@ -2560,8 +2565,8 @@ fn probe_direct_io_core(
     })
 }
 
-/// Synthetic startup direct-I/O probe rate (500 MiB/s) representing healthy NVMe when unit tests
-/// inject deterministic probe throughput instead of benchmarking shared-host NVMe write speed.
+/// Synthetic startup direct-I/O probe rate (500 MiB/s) representing healthy NVMe. Unit tests inject
+/// this deterministic probe throughput instead of benchmarking shared-host NVMe write speed.
 #[cfg(test)]
 pub(crate) const HEALTHY_TEST_PROBE_RATE_BPS: f64 = 500.0 * 1024.0 * 1024.0;
 
@@ -2621,8 +2626,8 @@ pub(crate) fn with_test_probe_rate<T>(rate_bps: f64, body: impl FnOnce() -> T) -
 }
 
 impl KvDisk {
-    /// Opens (or creates) the cache under `dir` for this load. Entries of other loads stay and
-    /// age out by use order; entries that fail to parse or lack an object are removed.
+    /// Opens (or creates) the cache under `dir` for this load. Entries of other loads stay and age
+    /// out by use order. Entries that fail to parse or lack an object are removed.
     pub(crate) fn open(
         dir: &Path,
         quota_bytes: u64,
@@ -2928,13 +2933,13 @@ impl KvDisk {
         self.shared.lock().quota
     }
 
-    /// Startup O_DIRECT probe throughput (bytes/sec) measured when this cache opened.
+    /// Startup O_DIRECT probe throughput (bytes/sec) measured at cache open.
     pub(crate) fn probe_rate(&self) -> f64 {
         self.probe_rate
     }
 
-    /// Persisted observed verified read+landing throughput (bytes/sec) loaded at open, if fresh
-    /// and matched to this cache directory's `(st_dev, st_ino)`.
+    /// Persisted observed verified read+landing throughput (bytes/sec) loaded at open. Requires
+    /// freshness and a match to this cache directory's `(st_dev, st_ino)`.
     pub(crate) fn calibrated_read_bps(&self) -> Option<f64> {
         self.calibrated_read_bps
     }
@@ -2959,7 +2964,8 @@ impl KvDisk {
         self.calibrated_read_max_bytes
     }
 
-    /// Persisted observed sustained KV write throughput (bytes/sec) loaded at open, if fresh.
+    /// Persisted observed sustained KV write throughput (bytes/sec) loaded at open for a fresh
+    /// write calibration.
     pub(crate) fn calibrated_write_bps(&self) -> Option<f64> {
         self.calibrated_write_bps
     }
@@ -3016,9 +3022,9 @@ impl KvDisk {
         self.runtime_degraded.load(Ordering::Relaxed)
     }
 
-    /// Marks the persisted device profile unhealthy (or removes it when uncalibrated) so future
-    /// starts re-probe live storage rather than trusting a stale optimistic startup seed, while
-    /// preserving any learned real-workload read calibration on the same device.
+    /// Marks the persisted device profile unhealthy (or removes it as uncalibrated) so future
+    /// starts re-probe live storage. This avoids trusting a stale optimistic startup seed. Any
+    /// learned real-workload read calibration on the same device stays preserved.
     pub(crate) fn invalidate_probe_cache(&self) {
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
@@ -3049,8 +3055,8 @@ impl KvDisk {
     }
 
     /// Persists an observed verified read+landing throughput EWMA (`bytes/sec`), deviation EWMA,
-    /// empirical P95 slow-tail rate, max observed payload size, and degradation streak into the
-    /// device-scoped profile (debounced to avoid write amplification).
+    /// and empirical P95 slow-tail rate into the device-scoped profile. Also stores max observed
+    /// payload size and degradation streak. Debounced to avoid write amplification.
     pub(crate) fn record_observed_read_bps(
         &self,
         read_bps: f64,
@@ -3252,12 +3258,12 @@ impl KvDisk {
         let _ = sample_bps;
     }
 
-    /// Maximum concurrent background NVMe readers permitted for this drive (`1` on slow/degraded
-    /// drives to prevent IOPS thrashing, `DEFAULT_CONCURRENT_ASYNC_READS` (2) on healthy NVMe,
-    /// or `1..=READ_WORKERS` when explicitly overridden via `FIFI_ASYNC_DISK_MAX_READERS`).
-    /// Delegates to [`cost_model::StorageDeviceProfile::recommended_read_concurrency`], preserving
-    /// the conservative NAND write-GC clamp by default while allowing controlled opt-in evaluation via
-    /// `FIFI_KV_CACHE_GC_ALLOW_CONCURRENT_READS=1`.
+    /// Maximum concurrent background NVMe readers permitted for this drive. Value is `1` on
+    /// slow/degraded drives to prevent IOPS thrashing, `DEFAULT_CONCURRENT_ASYNC_READS` (2)
+    /// on healthy NVMe, or `1..=READ_WORKERS` with explicit `FIFI_ASYNC_DISK_MAX_READERS`.
+    /// Delegates to [`cost_model::StorageDeviceProfile::recommended_read_concurrency`].
+    /// Keeps the conservative NAND write-GC clamp by default and allows opt-in evaluation
+    /// via `FIFI_KV_CACHE_GC_ALLOW_CONCURRENT_READS=1`.
     pub(crate) fn max_concurrent_async_reads(&self) -> usize {
         if let Ok(raw) = std::env::var(ASYNC_DISK_MAX_READERS_VAR)
             && let Ok(n) = raw.trim().parse::<usize>()
@@ -3270,7 +3276,7 @@ impl KvDisk {
         )
     }
 
-    /// Total `ODirectRing`s currently checked out across all in-flight asynchronous NVMe reads.
+    /// Total `ODirectRing`s currently acquired across all in-flight asynchronous NVMe reads.
     pub(crate) fn active_checked_out_rings(&self) -> usize {
         self.async_reads.iter().map(|r| r.checked_out_rings).sum()
     }
@@ -3281,9 +3287,9 @@ impl KvDisk {
         self.rings.len()
     }
 
-    /// Selects how many `ODirectRing`s (`0..=READ_WORKERS`) to check out for a new asynchronous
-    /// NVMe read of `object_count` objects (`landing_len` bytes), bounded by the global
-    /// `READ_WORKERS` pool and guided by F3d / `ResourceCostEstimator` throughput and contention.
+    /// Selects how many `ODirectRing`s (`0..=READ_WORKERS`) to acquire for a new asynchronous NVMe
+    /// read of `object_count` objects (`landing_len` bytes). Bounded by the global `READ_WORKERS`
+    /// pool. Guided by F3d / `ResourceCostEstimator` throughput and contention.
     pub(crate) fn select_async_read_rings(
         &self,
         object_count: usize,
@@ -3422,8 +3428,8 @@ impl KvDisk {
             .map_or(0, super::prefix_index::TokenPrefixIndex::len)
     }
 
-    /// The longest stored key that is a strict prefix of `prompt`. When both canonical and
-    /// configured legacy entries exist at equal length, canonical always wins.
+    /// The longest stored key that is a strict prefix of `prompt`. Canonical always wins over
+    /// configured legacy entries at equal length.
     pub(crate) fn lookup(&self, prompt: &[u32]) -> Option<Candidate> {
         let state = self.shared.lock();
         Self::lookup_in_namespaces(&state, state.namespace, state.legacy_namespace, prompt)
@@ -3524,8 +3530,8 @@ impl KvDisk {
         Self::matching_candidates(&state, state.namespace, state.legacy_namespace, prompt)
     }
 
-    /// Scoped variant of [`Self::lookup_all`]. When `tenant_scope` is `None`, resolves to the
-    /// load's unscoped root namespace.
+    /// Scoped variant of [`Self::lookup_all`]. For `tenant_scope` of `None`, resolves to the load's
+    /// unscoped root namespace.
     pub(crate) fn lookup_all_in_scope(
         &self,
         prompt: &[u32],
@@ -3536,8 +3542,8 @@ impl KvDisk {
         Self::matching_candidates(&state, namespace, legacy_namespace, prompt)
     }
 
-    /// Validated disk-resident catalog entries for this load's namespace whose manifest and
-    /// referenced object files are present on disk with exact expected sizes and whose position
+    /// Verified disk-resident catalog entries for this load's namespace. Their manifest
+    /// and referenced object files exist on disk with exact expected sizes, and their position
     /// count fits `max_positions`. Never advertises foreign, stale, or corrupt disk entries.
     pub(crate) fn verified_catalog_entries(
         &self,
@@ -3592,9 +3598,9 @@ impl KvDisk {
         entries
     }
 
-    /// Verifies every indexed entry against manifest and object files currently present on disk,
-    /// dropping stale keys whose manifest or referenced objects are missing or wrong-sized and
-    /// removing unreferenced orphan objects.
+    /// Verifies every indexed entry against manifest and object files currently present on disk.
+    /// Drops stale keys with missing or wrong-sized manifests or referenced objects. Removes
+    /// unreferenced orphan objects.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn verify_index_consistency(&self) -> Result<IndexConsistencyReport, String> {
         let mut state = self.shared.lock();
@@ -3638,10 +3644,10 @@ impl KvDisk {
         Ok(report)
     }
 
-    /// Streams the entry into `sink(object, offset, bytes)` in object order, every byte verified
-    /// against the manifest's CRC32C and SHA256 before the call returns `Ok`. The sink's bytes
-    /// are provisional until then: a caller discards them on `Err`. An entry that fails its own
-    /// integrity is removed; a transient refusal keeps it.
+    /// Streams the entry into `sink(object, offset, bytes)` in object order, with every byte
+    /// verified against the manifest's CRC32C and SHA256 before returning `Ok`. The sink's bytes
+    /// stay provisional until then, and a caller discards them on `Err`. An entry that fails its
+    /// own integrity is removed. A transient refusal keeps it.
     pub(crate) fn read(
         &mut self,
         candidate: &Candidate,
@@ -3663,11 +3669,11 @@ impl KvDisk {
     }
 
     /// Reads the entry directly into disjoint `(slab_offset, &mut [u8])` destination slices in
-    /// parallel according to `shape`, eliminating intermediate chunk buffers, mutexes, and copy
+    /// parallel according to `shape`. Eliminates intermediate chunk buffers, mutexes, and copy
     /// stages while preserving full SHA-256 and CRC32C verification before returning `Ok`.
-    /// Requires `targets` to cover every non-empty run of `shape` without overlaps; returns
-    /// `Err(DiskMiss::Refused)` before spawning I/O otherwise. Note that target slice slots are
-    /// moved out during intersection (callers release them after return) and discarded on `Err`.
+    /// `targets` must cover every non-empty run of `shape` without overlaps. Otherwise returns
+    /// `Err(DiskMiss::Refused)` before spawning I/O. Note that target slice slots are moved out
+    /// during intersection (callers release them after return) and discarded on `Err`.
     pub(crate) fn read_into_targets(
         &mut self,
         candidate: &Candidate,
@@ -3688,11 +3694,11 @@ impl KvDisk {
         )
     }
 
-    /// Reads the entry directly into `target` in parallel according to `shape`, eliminating the
-    /// intermediate per-chunk copy, recycle mutex, and single-threaded scatter bottleneck while
-    /// preserving full SHA-256 and CRC32C verification before returning `Ok`. Falls back cleanly
-    /// to [`Self::read`] if `shape` contains overlapping slab runs. Callers discard `target` on
-    /// any `Err`.
+    /// Reads the entry directly into `target` in parallel according to `shape`. Eliminates the
+    /// intermediate per-chunk copy, recycle mutex, and single-threaded scatter bottleneck
+    /// while preserving full SHA-256 and CRC32C verification before returning `Ok`. Falls back
+    /// cleanly to [`Self::read`] for `shape` with overlapping slab runs. Callers discard `target`
+    /// on any `Err`.
     pub(crate) fn read_into_slice(
         &mut self,
         candidate: &Candidate,
@@ -3713,12 +3719,12 @@ impl KvDisk {
         )
     }
 
-    /// Starts an asynchronous background NVMe read + SHA-256 verification into a freshly allocated
-    /// host `Vec<u8>` laid out by `shape`, keeping both page-faulting and disk I/O off the caller
-    /// thread. Checks out `1..=READ_WORKERS` `ODirectRing`s adaptively based on F3d / estimator
-    /// throughput, contention, and competing-reader reservation. Returns `Ok(read_id)` when
-    /// started, or `Err(DiskMiss::Refused)` if the drive's concurrent reader cap
-    /// (`max_concurrent_async_reads()`) is full.
+    /// Starts an asynchronous background NVMe read and SHA-256 verification into a freshly
+    /// allocated host `Vec<u8>` laid out by `shape`. Keeps both page-faulting and disk I/O
+    /// off the caller thread. Acquires `1..=READ_WORKERS` `ODirectRing`s adaptively from
+    /// F3d / estimator throughput, contention, and competing-reader reservation. Returns
+    /// `Ok(read_id)` on start, or `Err(DiskMiss::Refused)` for a full concurrent reader
+    /// cap (`max_concurrent_async_reads()`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_async_read_slab(
         &mut self,
@@ -3859,8 +3865,8 @@ impl KvDisk {
         !self.async_reads.is_empty()
     }
 
-    /// Cancels one specific active asynchronous NVMe read by `read_id`, leaving any other
-    /// concurrent reader untouched and reclaiming all `ODirectRing`s checked out by it.
+    /// Cancels one specific active asynchronous NVMe read by `read_id`. Other concurrent readers
+    /// stay untouched, and the call reclaims all `ODirectRing`s acquired by that read.
     pub(crate) fn cancel_async_read_by_id(&mut self, read_id: u64) {
         let Some(pos) = self.async_reads.iter().position(|r| r.read_id == read_id) else {
             return;
@@ -4377,10 +4383,10 @@ fn read_inner_on(
 }
 
 /// Reads and verifies every dependency directly into disjoint caller `(slab_offset, &mut [u8])`
-/// slices across all active reader workers, eliminating intermediate chunk buffers, recycle
-/// mutexes, channel hops, and single-threaded scatter bottlenecks. When `allow_overlap_fallback`
-/// is true (single contiguous slab slice at offset 0), overlapping slab runs fall back cleanly
-/// to [`read_inner_on`]; otherwise overlaps or incomplete target coverage fail closed with
+/// slices across all active reader workers. Eliminates intermediate chunk buffers, recycle mutexes,
+/// channel hops, and single-threaded scatter bottlenecks. For true `allow_overlap_fallback` (single
+/// contiguous slab slice at offset 0), overlapping slab runs fall back cleanly to
+/// [`read_inner_on`]. Otherwise overlaps or incomplete target coverage fail closed with
 /// `DiskMiss::Refused` before spawning I/O.
 #[allow(clippy::too_many_arguments)]
 fn read_inner_on_targets(
@@ -4647,8 +4653,8 @@ fn try_read_single_direct_buffered(
     }
 }
 
-/// Reads a full `0..dep.file_bytes` target directly via `try_read_single_direct_buffered` and,
-/// only after integrity verification succeeds, copies overlapping byte ranges into any duplicate
+/// Reads a full `0..dep.file_bytes` target directly via `try_read_single_direct_buffered`. Only
+/// after integrity verification succeeds, copies overlapping byte ranges into duplicate
 /// or secondary target slices in memory without re-reading disk or allocating staging buffers.
 /// Returns `(outcome, fallback_allow_page_cache)`.
 #[allow(clippy::too_many_arguments)]
@@ -4854,9 +4860,9 @@ fn read_objects_direct(
 
 impl KvDisk {
     /// Returns verified on-disk [`Dependency`] objects for full, block-aligned `PageChunk` frames
-    /// already persisted by the stored entry of this load (or tenant scope) sharing the longest
-    /// common fed prefix with `tokens` (including growing turns whose previous tip ended with a
-    /// short divergent suffix and forked branches sharing an immutable prefix). Reusing these
+    /// already persisted by the stored entry of this load (or tenant scope). That entry shares the
+    /// longest common fed prefix with `tokens`. This covers growing turns with a short divergent
+    /// previous-tip suffix and forked branches sharing an immutable prefix. Reusing these
     /// dependencies avoids device readback, staging, hashing, and NVMe writes for immutable prefix
     /// frames. Any missing or size-mismatched object is omitted fail-closed.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -5187,8 +5193,8 @@ impl KvDisk {
         self.push_chunk(job, bytes, len)
     }
 
-    /// Offers the leading `len` valid bytes of `bytes` to the writer, recycling `bytes` on
-    /// completion when it came from this job's namespace-scoped `CHUNK_BYTES` pool.
+    /// Offers the leading `len` valid bytes of `bytes` to the writer. Recycles `bytes` on
+    /// completion for buffers from this job's namespace-scoped `CHUNK_BYTES` pool.
     pub(crate) fn push_chunk(&self, job: &WriteJob, bytes: Vec<u8>, len: usize) -> Push {
         debug_assert!(len <= bytes.len());
         let len = len.min(bytes.len());
@@ -5211,8 +5217,8 @@ impl KvDisk {
 
     /// Cancels a save: staged bytes are discarded and its reservation is released.
     ///
-    /// The cancel is recorded in the shared state, which the writer reads, so a full command queue
-    /// cannot lose it; the command only wakes a writer that is waiting.
+    /// The cancel is recorded in the shared state read by the writer, so a full command queue
+    /// cannot lose it. The command only wakes a waiting writer.
     pub(crate) fn abort(&self, job: &WriteJob) {
         self.shared.lock().aborted.insert(job.id);
         let _ = self.commands.try_send(Command::Abort { id: job.id });
@@ -5252,13 +5258,12 @@ impl KvDisk {
         }
     }
 
-    /// The write rate in bytes per second that a stop plans with, and where it comes from. Once
-    /// 16 MiB have been written in total it is the rate of the most recent saves (bytes over the
-    /// time from their start to their report, syncs and publication included; aborted saves do
-    /// not count): the lower of the rate over the last `RECENT_SAVES` saves and the newest save's
-    /// rate, so a disk that has just slowed down is believed at once and one that has just sped
-    /// up is not. Before that it is the rate the start-up probe measured. Never below
-    /// `WRITE_RATE_FLOOR`.
+    /// The write rate in bytes per second that a stop plans with, and its source. After 16 MiB are
+    /// written in total, it uses the rate of the most recent saves. That rate is bytes over time
+    /// from start to report, including syncs and publication. Aborted saves do not count. It is the
+    /// lower of the rate over the last `RECENT_SAVES` saves and the newest save's rate. Thus a disk
+    /// that just slowed down is believed immediately, while one that just sped up is not.
+    /// Before that, it uses the start-up probe rate. Never below `WRITE_RATE_FLOOR`.
     pub(crate) fn write_rate(&self) -> (f64, RateSource) {
         if self.saved_total.load(std::sync::atomic::Ordering::Relaxed) >= MIN_RATE_BYTES {
             let recent = self
@@ -5333,9 +5338,10 @@ impl Drop for KvDisk {
 const DEFAULT_CONCURRENT_ASYNC_READS: usize = 2;
 
 const READ_WORKERS: usize = 4;
-/// Upper bound on parallel read workers on Apple Silicon solo full-pool restores (measured peak
-/// at `w=12` across `120x560 KiB`, `49x4 MiB`, `32x8 MiB`, and `64x8 MiB` `CRC32C`-only `67.9 GB/s`;
-/// `w=14` regressed `64x8 MiB` `CRC32C`-only `7.903 -> 8.508 ms` and default `striped_read_and_dedup_probe`).
+/// Upper bound on parallel read workers on Apple Silicon solo full-pool restores. Measured
+/// peak is at `w=12` across `120x560 KiB`, `49x4 MiB`, `32x8 MiB`, and `64x8 MiB`
+/// `CRC32C`-only `67.9 GB/s`. `w=14` regressed `64x8 MiB` `CRC32C`-only `7.903 -> 8.508 ms`
+/// and default `striped_read_and_dedup_probe`.
 const APPLE_MAX_READ_WORKERS: usize = 12;
 /// Upper bound on parallel verified read workers on Linux `btrfs` or fast measured NVMe drives
 /// (`calibrated_read_bps >= FAST_NVME_READ_FLOOR_BPS`). Measured `O_DIRECT` + SHA-256 scaling:
@@ -5360,10 +5366,10 @@ fn read_worker_limit(apple: bool, is_btrfs: bool, calibrated_read_bps: Option<f6
     }
 }
 
-/// Bounds dynamic read-worker expansion for non-`btrfs` Linux `O_DIRECT` restores, where
+/// Bounds dynamic read-worker expansion for non-`btrfs` Linux `O_DIRECT` restores. There
 /// `8 x 8 MiB` concurrent direct reads regressed `ext4` NVMe bandwidth (`3,190 -> 2,527 MB/s`,
-/// `+26.21%` latency), while keeping `w=8` for `RWF_NOWAIT` page-cache reads (`5,060 -> 6,147 MB/s`),
-/// Linux `btrfs`, and `w=12` for Apple Silicon.
+/// `+26.21%` latency). Keeps `w=8` for `RWF_NOWAIT` page-cache reads (`5,060 -> 6,147 MB/s`)
+/// and Linux `btrfs`, and `w=12` for Apple Silicon.
 fn read_worker_cap_for_mode(
     apple: bool,
     is_btrfs: bool,
@@ -5425,13 +5431,13 @@ fn recycle_chunk_buf(pool: &std::sync::Mutex<Vec<Vec<u8>>>, buf: Vec<u8>) {
 /// - `0`/`false`/`off`/`no`: force pure `O_DIRECT` (Linux) / `F_NOCACHE` (Apple).
 /// - `1`/`true`/`on`/`yes`: enable buffered page-cache reads (Apple) or `preadv2(RWF_NOWAIT)`
 ///   warm-hit with `O_DIRECT` fallback (Linux).
-/// - unset/`auto`: enabled on unpressured Apple Silicon APFS (`room >= 2 * total_bytes + 2 GiB`);
-///   stays off on Linux until `btrfs` + `ext4` end-to-end qualification completes.
+/// - unset/`auto`: enabled on unpressured Apple Silicon APFS (`room >= 2 * total_bytes + 2 GiB`).
+///   Stays off on Linux until `btrfs` + `ext4` end-to-end qualification completes.
 pub(crate) const KV_DISK_BUFFERED_READ_VAR: &str = "FIFI_KV_DISK_BUFFERED_READ";
-/// Opt-in experimental switch (`=1`/`true`/`on`/`yes`): on live-process re-reads whose open-fd
+/// Opt-in experimental switch (`=1`/`true`/`on`/`yes`). On live-process re-reads whose open-fd
 /// `(dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)` matches an earlier full
-/// `SHA-256 + CRC32C` check, verifies exact length + hardware `CRC32C` only. Default/unset/`auto`/
-/// `0`/malformed stays on full `SHA-256 + CRC32C`.
+/// `SHA-256 + CRC32C` pass, it verifies exact length + hardware `CRC32C` only.
+/// Default/unset/`auto`/`0`/malformed stays on full `SHA-256 + CRC32C`.
 pub(crate) const KV_DISK_WARM_CRC_ONLY_VAR: &str = "FIFI_KV_DISK_WARM_CRC_ONLY";
 
 fn resolve_warm_crc_only() -> bool {
@@ -5476,9 +5482,8 @@ fn resolve_buffered_read_for_entry(total_bytes: u64) -> Result<bool, DiskMiss> {
     ))
 }
 
-/// Reads objects `next` hands out, one at a time, verifying each against its manifest entry and
-/// sending its chunks on using recycled buffers from `recycle`. Stops at once when `stop` or
-/// `cancel` is set.
+/// Reads objects `next` hands out, one at a time. Verifies each against its manifest entry
+/// and sends its chunks using recycled buffers from `recycle`. Stops at once on `stop` or `cancel`.
 #[allow(clippy::too_many_arguments)]
 fn read_objects(
     root: &DiskRoot,
@@ -6023,8 +6028,9 @@ fn compute_object_digest(
     )
 }
 
-/// Checks if `sha` is already verified in this live process and intact on disk; if so, pins it
-/// atomically before releasing the lock for `metadata` so eviction cannot unlink it underneath us.
+/// Tests whether `sha` is already verified in this live process and intact on disk. For a match,
+/// pins it atomically before releasing the lock for `metadata` so eviction cannot unlink it
+/// underneath us.
 fn try_dedup_verified_live(
     shared: &Shared,
     sha: [u8; 32],
@@ -6222,7 +6228,7 @@ struct Current {
     reused_pinned: Vec<H64>,
     /// Newly written (or hash-deduped) dependencies pinned during `feed`.
     newly_pinned: Vec<H64>,
-    /// Physical object bytes newly written or repaired on disk by this save.
+    /// Physical object bytes newly written or fixed on disk by this save.
     written_bytes: u64,
     writer: Option<disk_store::ObjectWriter>,
     /// RAM staging buffer for straddling objects `<= HASH_FIRST_DEDUP_MAX_BYTES`.
@@ -6543,7 +6549,7 @@ fn release(shared: &Shared, mut job: Current, finisher: &mut Option<FinishPool>)
 }
 
 /// Appends `bytes` across object boundaries, skipping pre-verified reused `PageChunk` dependencies.
-/// Returns `Ok(true)` once all objects have been finished and linked under `objects/`.
+/// Returns `Ok(true)` after all objects finish and link under `objects/`.
 fn feed(
     shared: &Arc<Shared>,
     job: &mut Current,
@@ -7007,8 +7013,8 @@ pub(crate) struct PurgeReport {
     pub(crate) honeycomb_slabs: usize,
     /// Bytes in those Honeycomb slab files.
     pub(crate) honeycomb_bytes: u64,
-    /// Per-file removal failures that did not abort the purge. The purge is preflight-validated
-    /// but not atomic across directories; these names say exactly what remains.
+    /// Per-file removal failures that did not abort the purge. The purge is preflight-verified
+    /// but not atomic across directories. These names say exactly what remains.
     pub(crate) errors: Vec<String>,
 }
 
@@ -7125,9 +7131,9 @@ pub(crate) fn purge(dir: &Path) -> Result<PurgeReport, String> {
     Ok(report)
 }
 
-/// Removes one locked Honeycomb slab only if the path still names the preflight identity. On a
-/// mismatch or removal failure it publishes the preflight identity in the ledger so the next
-/// purge vetoes a replacement. Returns `Ok(true)` when removed, `Ok(false)` when left alone.
+/// Removes one locked Honeycomb slab only for a path still naming the preflight identity. On a
+/// mismatch or removal failure it publishes the preflight identity in the ledger so the next purge
+/// vetoes a replacement. Returns `Ok(true)` for a removal and `Ok(false)` for a slab left alone.
 #[cfg(unix)]
 fn remove_honeycomb_slab(
     path: &Path,
@@ -7163,18 +7169,18 @@ fn remove_honeycomb_slab(
     }
 }
 
-/// A validated Honeycomb slab directory held for purge. The sweep-lock file is deliberately left
-/// in place: it is the authoritative synchronization mechanism for concurrent openers.
+/// A verified Honeycomb slab directory held for purge. The sweep-lock file stays in place: it is
+/// the authoritative synchronization mechanism for concurrent openers.
 #[cfg(unix)]
 struct HoneycombPurge {
     sweep: std::fs::File,
     slabs: Vec<(PathBuf, std::fs::File, u64, (u64, u64))>,
 }
 
-/// Validates the derived `honeycomb-park` directory and takes every slab's exclusive `flock`.
-/// A foreign entry, a symlink, or a slab held by a live process refuses the purge before the KV
-/// entries are touched. The sweep lock and the slab handles stay open while the caller removes
-/// the slab files, so a concurrent opener cannot create or reclaim a slab in between.
+/// Verifies the derived `honeycomb-park` directory and takes every slab's exclusive `flock`. A
+/// foreign entry, a symlink, or a slab held by a live process refuses the purge before touching the
+/// KV entries. The sweep lock and slab handles stay open while the caller removes the slab files. A
+/// concurrent opener thus cannot create or reclaim a slab in between.
 #[cfg(unix)]
 fn inspect_honeycomb_park(dir: &Path) -> Result<Option<HoneycombPurge>, String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -7277,8 +7283,9 @@ pub(crate) struct Wanted {
 pub(crate) struct Resolved {
     pub(crate) dir: PathBuf,
     pub(crate) quota_bytes: u64,
-    /// The operator's bound on the bytes of snapshots the host store holds (`FIFI_KV_CACHE_HOST_BYTES`);
-    /// without it the family's planner, or the machine's memory, sets the bound.
+    /// The operator's bound on the bytes of snapshots held by the host store
+    /// (`FIFI_KV_CACHE_HOST_BYTES`). Without it, the family's planner or the machine's memory sets
+    /// the bound.
     pub(crate) host_bytes: Option<u64>,
 }
 
@@ -7298,7 +7305,7 @@ pub(crate) enum SharedDiskResource {
     HoneycombChunk([u8; 32]),
 }
 
-/// Reason a [`SharedDiskBudget::try_reserve_write`] admission check refused credits.
+/// Reason a [`SharedDiskBudget::try_reserve_write`] admission test refused credits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiskReservationErr {
     /// Requested reservation exceeds the tier's or shared budget's configured capacity.
@@ -7390,10 +7397,9 @@ struct FilesystemGuard {
 }
 
 impl FilesystemGuard {
-    /// Physical bytes still available to this budget, or zero when the path is gone, the
-    /// filesystem identity changed, or `statvfs` cannot answer. Both `st_dev` and
-    /// `statvfs.f_fsid` must match: a remount can preserve the device number while
-    /// presenting a different filesystem.
+    /// Physical bytes still available to this budget, or zero for a missing path, a changed
+    /// filesystem identity, or a `statvfs` failure. Both `st_dev` and `statvfs.f_fsid` must match:
+    /// a remount can preserve the device number while presenting a different filesystem.
     fn headroom(&self) -> u64 {
         let Ok((device, fsid)) = disk_ledger::filesystem_identity(&self.dir) else {
             return 0;
@@ -7415,9 +7421,9 @@ struct SharedDiskBudgetInner {
     active_reader_refs: HashMap<SharedDiskResource, usize>,
     active_reader_bytes: HashMap<SharedDiskResource, u64>,
     kv_root_committed: HashMap<[u8; 32], u64>,
-    /// Honeycomb charges retained after a failed unlink, keyed by the backing identity captured
-    /// when the spill file was opened. They are reconciled on admission and snapshot; the
-    /// on-disk ledger never supplies a byte credit.
+    /// Honeycomb charges retained after a failed unlink, keyed by the backing identity captured at
+    /// spill-file open. Admission and snapshot reconcile them. The on-disk ledger never supplies a
+    /// byte credit.
     failed_unlinks: Vec<FailedUnlinkCharge>,
     filesystem_guard: Option<FilesystemGuard>,
     ledger: Option<Arc<disk_ledger::DiskLedger>>,
@@ -7514,9 +7520,9 @@ impl SharedDiskBudgetInner {
 
 /// RAII reservation guard for an in-flight disk write under [`SharedDiskBudget`].
 ///
-/// Credits remain accounted as `in_flight_bytes` until either committed into durable tier usage
-/// (`commit` / `commit_reconciled`) or released cleanly on failure, cancellation, or drop so
-/// cancelled or failed writes can never leak credits.
+/// Credits stay accounted as `in_flight_bytes` until committed into durable tier usage (`commit` /
+/// `commit_reconciled`) or released cleanly. Release happens on failure, cancellation, or drop,
+/// so cancelled or failed writes can never leak credits.
 #[derive(Debug)]
 pub(crate) struct DiskWriteReservation {
     budget: Arc<SharedDiskBudget>,
@@ -7691,10 +7697,10 @@ impl SharedDiskBudget {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Partitions `total_quota_bytes` into non-overlapping sub-quotas for standard KV disk and
-    /// Honeycomb NVMe spill. When `share_with_kv_disk` is true and `honeycomb_override_bytes` is
-    /// `None`, splits capacity evenly (`50/50`); when an explicit Honeycomb cap is provided, it
-    /// is bounded by `total_quota_bytes` and subtracted from `kv_disk_quota_bytes`.
+    /// Partitions `total_quota_bytes` into non-overlapping sub-quotas for standard KV disk
+    /// and Honeycomb NVMe spill. For true `share_with_kv_disk` and `honeycomb_override_bytes` equal
+    /// to `None`, splits capacity evenly (`50/50`). An explicit Honeycomb cap is bounded by
+    /// `total_quota_bytes` and subtracted from `kv_disk_quota_bytes`.
     pub(crate) fn partition(
         total_quota_bytes: u64,
         honeycomb_override_bytes: Option<u64>,
@@ -7890,9 +7896,9 @@ impl SharedDiskBudget {
         self.sync_resource_ledger();
     }
 
-    /// Records the physical filesystem backing `dir` and the host reserve that must remain free
-    /// on it. Every later reservation is checked against that filesystem's actual free space in
-    /// addition to the logical tier quota, so external consumption cannot hide behind an unfilled
+    /// Records the physical filesystem backing `dir` and the host reserve that must stay free on
+    /// it. Every later reservation is verified against that filesystem's actual free space in
+    /// addition to the logical tier quota. External consumption thus cannot hide behind an unfilled
     /// quota. A remount or a replaced path fails closed.
     pub(crate) fn attach_filesystem_guard(
         &self,
@@ -7923,7 +7929,7 @@ impl SharedDiskBudget {
         Ok(())
     }
 
-    /// Physical headroom on the guarded filesystem, or `None` when no guard is attached.
+    /// Physical headroom on the guarded filesystem, or `None` with no guard attached.
     pub(crate) fn filesystem_headroom_bytes(&self) -> Option<u64> {
         self.lock()
             .filesystem_guard
@@ -7931,10 +7937,9 @@ impl SharedDiskBudget {
             .map(FilesystemGuard::headroom)
     }
 
-    /// Attaches the cross-process ledger rooted at `dir`. Every later reservation
-    /// is admitted under the ledger's exclusive lock after scanning peer records
-    /// and dead-owner orphans, so separate processes cannot oversubscribe the
-    /// filesystem's unmaterialized headroom.
+    /// Attaches the cross-process ledger rooted at `dir`. Every later reservation is admitted under
+    /// the ledger's exclusive lock after scanning peer records and dead-owner orphans. Separate
+    /// processes thus cannot oversubscribe the filesystem's unmaterialized headroom.
     pub(crate) fn attach_cross_process_ledger(
         &self,
         dir: impl Into<PathBuf>,
@@ -7964,10 +7969,10 @@ impl SharedDiskBudget {
         Ok(())
     }
 
-    /// Binds both the physical filesystem guard (with `reserve_bytes` host floor)
-    /// and a per-`(st_dev, fsid)` cross-process ledger under `HostLedger::shared_directory()`
-    /// to `backing_dir`, so sibling directories on the same filesystem coordinate
-    /// physical headroom without writing ledger files into `backing_dir`.
+    /// Binds the physical filesystem guard (with `reserve_bytes` host floor) to `backing_dir`. Also
+    /// binds a per-`(st_dev, fsid)` cross-process ledger under `HostLedger::shared_directory()`.
+    /// Sibling directories on the same filesystem thus coordinate physical headroom without writing
+    /// ledger files into `backing_dir`.
     pub(crate) fn attach_local_storage_backing_if_unset(
         &self,
         backing_dir: &Path,
@@ -8197,7 +8202,7 @@ impl SharedDiskBudget {
         released
     }
 
-    /// Seeds initial committed usage when attaching an already-populated tier store.
+    /// Seeds initial committed usage while attaching an already-populated tier store.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn seed_tier(&self, tier: SharedDiskTier, used_bytes: u64, evictions: u64) {
         let mut inner = self.lock();
@@ -8208,7 +8213,7 @@ impl SharedDiskBudget {
         inner.sync_ledger_committed();
     }
 
-    /// Reconciles delta changes from a keyed persistent `KvDisk` root without altering active
+    /// Reconciles delta changes from a keyed persistent `KvDisk` root without changing active
     /// in-flight write reservations.
     pub(crate) fn reconcile_kv_root(
         &self,
@@ -8229,8 +8234,8 @@ impl SharedDiskBudget {
         self.sync_resource_ledger();
     }
 
-    /// Reconciles delta changes from a tier (adding newly committed bytes or releasing evicted ones)
-    /// without altering active in-flight write reservations.
+    /// Reconciles delta changes from a tier (adding newly committed bytes or releasing evicted
+    /// ones) without changing active in-flight write reservations.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn reconcile_tier(
         &self,
@@ -8458,7 +8463,7 @@ pub(crate) fn parse_proc_self_io_bytes(text: &str) -> Option<(u64, u64)> {
 }
 
 /// Best-effort snapshot of Linux `/proc/self/io` `(read_bytes, write_bytes)` block-layer counters.
-/// Returns `None` off Linux or when `/proc/self/io` is unavailable.
+/// Returns `None` off Linux or for an unavailable `/proc/self/io`.
 #[cfg_attr(
     not(any(test, feature = "native-cuda")),
     allow(
@@ -8505,7 +8510,7 @@ pub(crate) fn default_dir(xdg_cache_home: Option<&str>, home: Option<&str>) -> O
     Some(base.join("fifi").join("kv"))
 }
 
-/// `dir` for one family: a subdirectory when the family names one.
+/// `dir` for one family: a subdirectory for a family that names one.
 pub(crate) fn in_family(dir: PathBuf, family_dir: &str) -> PathBuf {
     if family_dir.is_empty() {
         dir
@@ -8514,8 +8519,8 @@ pub(crate) fn in_family(dir: PathBuf, family_dir: &str) -> PathBuf {
     }
 }
 
-/// The default quota for `free_bytes` of free space: a quarter of it, at most 64 GiB, and `None`
-/// (the tier stays off) when that is under 4 GiB.
+/// The default quota for `free_bytes` of free space is a quarter of it, at most 64 GiB. For a
+/// result under 4 GiB, returns `None` and the tier stays off.
 pub(crate) fn default_quota(free_bytes: u64) -> Option<u64> {
     let quota = (free_bytes / QUOTA_FREE_DIVISOR).min(QUOTA_CAP_BYTES);
     (quota >= QUOTA_FLOOR_BYTES).then_some(quota)
@@ -8534,7 +8539,7 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
 
 /// The slab capacity for `max_bytes` given `free` bytes on the filesystem. An unconfigured store
 /// gets the same quarter-of-free-space share as the KV cache default, capped at
-/// [`QUOTA_CAP_BYTES`]; an explicit cap is clamped to the space above [`MIN_FREE_RESERVE`]. Zero
+/// [`QUOTA_CAP_BYTES`]. An explicit cap is clamped to the space above [`MIN_FREE_RESERVE`]. Zero
 /// fails closed so an unconfigured store can never exhaust a shared filesystem.
 pub(crate) fn slab_capacity_from_free(max_bytes: Option<u64>, free: u64) -> Result<u64, EngError> {
     let usable = free.saturating_sub(MIN_FREE_RESERVE);
@@ -8561,8 +8566,8 @@ pub(crate) fn slab_capacity_from_free(max_bytes: Option<u64>, free: u64) -> Resu
     Ok(bounded)
 }
 
-/// Resolves the slab capacity against the live filesystem, failing closed when the free space is
-/// unknown or below the reserve.
+/// Resolves the slab capacity against the live filesystem. Fails closed for unknown free space
+/// or space below the reserve.
 pub(crate) fn bounded_slab_max_bytes(dir: &Path, max_bytes: Option<u64>) -> Result<u64, EngError> {
     let free = free_bytes(dir).ok_or_else(|| {
         EngError::MemoryPlan(format!(
@@ -8591,8 +8596,8 @@ pub(crate) fn held_bytes(dir: &Path) -> u64 {
 }
 
 /// Resolves the wanted directory and quota against the host. `Err` names why the tier stays off.
-/// The default quota counts the bytes the directory already holds as available: they belong to
-/// the cache, so a disk that has since filled up does not strand them.
+/// The default quota counts bytes already held by the directory as available, because they belong
+/// to the cache. A disk that filled up since then thus does not strand them.
 pub(crate) fn resolve(
     wanted: &Wanted,
     xdg_cache_home: Option<&str>,
@@ -8631,9 +8636,9 @@ pub(crate) fn resolve(
     })
 }
 
-/// The number of entries a pinned store of `retained` slots may hold before the disk tier
-/// starts to take its least recently used ones: all but one of the slots (a pool of one or two
-/// uses them all), so the eviction a save causes never waits for a write.
+/// The number of entries a pinned store of `retained` slots may hold before the disk tier starts
+/// taking its least recently used ones. That number is all but one of the slots (a pool of one
+/// or two uses them all). The eviction a save causes thus never waits for a write.
 pub(crate) fn watermark(retained: usize) -> usize {
     if retained <= 2 {
         retained.max(1)
@@ -8642,8 +8647,8 @@ pub(crate) fn watermark(retained: usize) -> usize {
     }
 }
 
-/// How many of the least recently used entries to write now, with `entries` stored: those the
-/// next saves would push out once the count reaches the watermark.
+/// How many least recently used entries to write now, with `entries` stored. These are the entries
+/// the next saves would push out after the count reaches the watermark.
 pub(crate) fn spill_candidates(entries: usize, retained: usize) -> usize {
     (entries + 1)
         .saturating_sub(watermark(retained))
@@ -8677,8 +8682,8 @@ impl RateSource {
     }
 }
 
-/// The write rate from `saves` (bytes, milliseconds; oldest first): the lower of their average
-/// and the newest save's rate, never below `WRITE_RATE_FLOOR`. `None` without a timed save.
+/// The write rate from `saves` (bytes, milliseconds, oldest first). It is the lower of their
+/// average and the newest save's rate, never below `WRITE_RATE_FLOOR`. `None` without a timed save.
 pub(crate) fn rate_of_recent_saves<'a>(
     saves: impl IntoIterator<Item = &'a (u64, u64)>,
 ) -> Option<f64> {
@@ -8696,14 +8701,14 @@ pub(crate) fn rate_of_recent_saves<'a>(
     Some(rate.max(WRITE_RATE_FLOOR))
 }
 
-/// The write rate assumed before one is measured, in bytes per second: a busy shared disk,
-/// measured at 25 to 40 MB/s for a verified write during a build.
+/// The write rate assumed before measurement, in bytes per second. A busy shared disk measured
+/// 25 to 40 MB/s for a verified write during a build.
 pub(crate) const ASSUMED_WRITE_RATE: f64 = 20e6;
 
-/// How long a graceful stop waits for `remaining` bytes of tip saves: the time they need at the
-/// write rate of the most recent saves (or the assumed one before any) three times over, which
-/// covers the copy out of memory and the syncs the busy-time rate leaves out, and 10 s more,
-/// between 15 s and 300 s.
+/// How long a graceful stop waits for `remaining` bytes of tip saves. It multiplies the time
+/// needed at the recent saves' rate (or the assumed one before any) by three. That factor
+/// covers the copy out of memory and the syncs omitted by the busy-time rate. It then adds
+/// 10 s and clamps the total between 15 s and 300 s.
 pub(crate) fn drain_bound(remaining: u64, rate: Option<f64>) -> Duration {
     let rate = rate
         .filter(|rate| rate.is_finite() && *rate > 0.0)
@@ -8712,8 +8717,8 @@ pub(crate) fn drain_bound(remaining: u64, rate: Option<f64>) -> Duration {
     Duration::from_secs_f64(seconds.clamp(15.0, 300.0))
 }
 
-/// Set by the second stop signal of the process: a graceful stop that is still writing prefixes to
-/// disk gives up at once instead of waiting out its bound.
+/// Set by the second stop signal of the process. A graceful stop still writing prefixes to disk
+/// gives up at once rather than waiting out its bound.
 static HURRY: AtomicBool = AtomicBool::new(false);
 
 /// Asks every stop that is flushing prefixes to give up now.
@@ -8771,7 +8776,7 @@ impl KvEnv {
 }
 
 /// The directory `--purge-kv-cache` empties for one engine: the environment's, else the config
-/// member's, else the default location. `None` when none can be named.
+/// member's, else the default location. `None` for none that can be named.
 pub(crate) fn purge_dir(
     options: Option<&KvCacheOptions>,
     env: &KvEnv,
@@ -8794,7 +8799,7 @@ pub(crate) fn purge_dir(
 pub(crate) enum Plan {
     /// Off, and why (one start line says it).
     Off(String),
-    /// On at this directory and quota; `origin` says what asked for it.
+    /// On at this directory and quota. `origin` says what asked for it.
     On {
         resolved: Resolved,
         origin: &'static str,
@@ -8932,10 +8937,10 @@ pub(crate) fn plan(
     }
 }
 
-/// Plans the disk tier of one start of `family_key`'s engines under the process environment and
-/// the build default: off with `blocker` when the family names a reason the start keeps no prefix
-/// entries to persist, otherwise as [`plan`] decides. A malformed override is a `BadRequest`, so a
-/// typo never silently turns the cache off, points it elsewhere or picks a backend.
+/// Plans the disk tier of one start of `family_key`'s engines under the process environment and the
+/// build default. Off with `blocker` for a family naming a reason the start keeps no prefix entries
+/// to persist. Otherwise [`plan`] decides. A malformed override is a `BadRequest`. A typo
+/// thus never silently turns the cache off, points it elsewhere, or picks a backend.
 pub(crate) fn start_plan(
     config: Option<&KvCacheSettings>,
     family_key: &'static str,

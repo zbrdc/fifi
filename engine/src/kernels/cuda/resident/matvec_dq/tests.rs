@@ -1,6 +1,6 @@
-//! The decode dq matvec against the CPU dequant reference of `resident/matvec_q/tests.rs`: every
-//! weight value decoded on the host in f64, times the same f32 row, within `64 * 2^-24 * sum |w x|`
-//! (the tolerance style of the int8 matvec tests).
+//! The decode dq matvec against the CPU dequant reference of `resident/matvec_q/tests.rs`. Every
+//! weight value is decoded on the host in f64 and multiplied by the same f32 row. Results stay
+//! within `64 * 2^-24 * sum |w x|` (the tolerance style of the int8 matvec tests).
 
 use crate::kernels::cuda::NativeWeight;
 use crate::kernels::cuda::context::{CudaContext, DeviceStream};
@@ -69,7 +69,7 @@ fn call<'b>(
     }
 }
 
-/// One launch over the rig into a fresh zeroed `y`; the stream drains and `y` comes back.
+/// One launch over the rig into a fresh zeroed `y`. The stream drains and `y` comes back.
 fn launch(ctx: &CudaContext, stream: &DeviceStream, rig: &Rig) -> Vec<f32> {
     let w_bytes = rig.ty.weight_bytes(rig.rows, rig.k).expect("size");
     let y_bytes = rig.rows * F32;
@@ -88,8 +88,8 @@ fn launch(ctx: &CudaContext, stream: &DeviceStream, rig: &Rig) -> Vec<f32> {
     testkit::floats(&testkit::read_bytes(ctx, &y, y_bytes))
 }
 
-/// Every row of `got` against the f64 dot of the rig's decoded weights and its x, within
-/// `64 * 2^-24 * sum |w x|`; `max_ratio` keeps the worst error over tolerance.
+/// Compares every row of `got` against the f64 dot of the rig's decoded weights and its x, within
+/// `64 * 2^-24 * sum |w x|`. `max_ratio` keeps the worst error over tolerance.
 fn check_rows(rig: &Rig, got: &[f32], max_ratio: &mut f64) {
     let (ty, k, rows) = (rig.ty, rig.k, rig.rows);
     let row_bytes = ty.weight_bytes(1, k).expect("row bytes");
@@ -143,7 +143,7 @@ fn matvec_dq_matches_the_cpu_dequantized_reference() {
     println!("matvec dq: max tolerance ratio {max_ratio:.3}");
 }
 
-/// 37 rows leave the third block's warps wholly or partly without rows: a canary of 64 bytes
+/// 37 rows leave the third block's warps wholly or partly without rows. A canary of 64 bytes
 /// after y must stay as it was, and the 37 rows must be written.
 #[test]
 fn matvec_dq_writes_only_its_rows() {
@@ -204,9 +204,10 @@ fn matvec_dq_gives_the_same_bits_on_every_launch() {
     }
 }
 
-/// The wrapper's refusals, each a BadRequest before any native call: the shape, the three
-/// ranges' sizes and alignments, and y sharing a byte with w or x. The native entry's own
-/// refusals (null pointers included) are pinned in `native/resident/matvec_dq.rs`.
+/// The wrapper returns BadRequest before any native call for the refused cases. Those cases are
+/// the shape, the three ranges' sizes and alignments, and y sharing a byte with w or x.
+/// `native/resident/matvec_dq.rs`
+/// pins the native refusals, including null pointers.
 #[test]
 fn matvec_dq_refuses_bad_arguments_before_the_adapter() {
     if !testkit::device_present("matvec_dq_refuses_bad_arguments_before_the_adapter") {
@@ -324,9 +325,8 @@ fn matvec_dq_refuses_bad_arguments_before_the_adapter() {
     );
 }
 
-/// The dq route's entry over a resident weight keeps the matvec's refusal: a weight of a type
-/// the kernel does not serve is a `BadRequest` before any launch, and `y` keeps its zeros:
-/// nothing runs in its place.
+/// The dq route's entry over a resident weight keeps the matvec's refusal. A weight of an unserved
+/// type returns `BadRequest` before any launch. `y` keeps its zeros, and nothing runs in its place.
 #[test]
 fn matvec_dq_native_refuses_a_weight_the_kernel_does_not_serve() {
     if !testkit::device_present("matvec_dq_native_refuses_a_weight_the_kernel_does_not_serve") {
@@ -515,9 +515,9 @@ fn matvec_dq_cols_matches_single_column_bit_exact() {
 }
 
 /// Small-shape twin of `matvec_dq_cols_matches_single_column_bit_exact`: k 256 (one super-block)
-/// onto a handful of rows, which is what a synthetic step fixture projects. A verify window of
-/// five or more rows was seen to diverge from the one-row steps on its last row alone, so every
-/// (type, rows, ncols, column) whose bits differ from the single-column launch is printed.
+/// onto a handful of rows, matching a synthetic step fixture. A verify window of five or more rows
+/// was seen to diverge from the one-row steps on its last row alone. Thus the test prints every
+/// (type, rows, ncols, column) whose bits differ from the single-column launch.
 #[test]
 fn matvec_dq_cols_small_shapes_match_single_column_bit_exact() {
     if !testkit::device_present("matvec_dq_cols_small_shapes_match_single_column_bit_exact") {
@@ -592,13 +592,13 @@ fn matvec_dq_cols_small_shapes_match_single_column_bit_exact() {
     );
 }
 
-/// Stage 2's decider on the first shape that made the dq route slow: k 4096, 12288 rows, Q6_K
-/// (18 weights of the step have it). The one-column matvec and the new kernel on the same weight
-/// in the same process, one sample of each interleaved with the first arm alternated, medians
-/// of 100 after one dropped sample. Queued: 16 launches and one drain, per launch, which is the
-/// kernel's own cost. Drained: one launch and one drain, which is what a drain point pays. A
-/// microbenchmark, not a gate: it asserts nothing beyond the launch results. The Q4_K arm of
-/// the same shape follows the Q6_K arm.
+/// Stage 2's decider on the first shape that made the dq route slow: k 4096, 12288 rows, Q6_K (18
+/// weights of the step have it). It runs the one-column matvec and the new kernel on the same
+/// weight in the same process. It interleaves one sample of each with the first arm alternated,
+/// taking medians of 100 after one dropped sample. Queued: 16 launches and one drain, per launch,
+/// which is the kernel's own cost. Drained: one launch and one drain, which is what a drain point
+/// pays. This is a microbenchmark, not a gate: it asserts nothing beyond the launch results. The
+/// Q4_K arm of the same shape follows the Q6_K arm.
 #[test]
 #[ignore = "bench: exclusive timing slot"]
 fn matvec_dq_first_shape_against_the_matvec_bench() {

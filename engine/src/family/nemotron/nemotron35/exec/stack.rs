@@ -47,8 +47,8 @@ const ROOT: &str = "language_model.backbone.";
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 mod chunk;
 
-/// Wall-time totals per phase, filled only when NEM35_PHASE_TIMING is set.
-/// shortcut: diagnostic probe; remove once the per-phase target is chosen.
+/// Wall-time totals per phase, filled only with NEM35_PHASE_TIMING set.
+/// shortcut: diagnostic probe. Remove this probe after the per-phase target is chosen.
 static PHASES: std::sync::Mutex<[u128; 4]> = std::sync::Mutex::new([0; 4]);
 
 fn phase_record(phase: usize, elapsed: std::time::Duration) {
@@ -133,8 +133,8 @@ impl Projector for StackProjector {
     }
 }
 
-/// Reports whether NEM35_DECODED_A_B=1 forces the decoded route for one
-/// measurement run. Diagnostic only; the default stays the device route.
+/// Reports whether NEM35_DECODED_A_B=1 forces the decoded route for one measurement run. Diagnostic
+/// only. The default stays the device route.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn decoded_ab_override() -> bool {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -157,8 +157,8 @@ impl StackProjector {
         }
     }
 
-    /// Head projection step. In greedy mode the host arm keeps its row while the device arm returns
-    /// only the winning index without a vocabulary copy; when `want_logits` is true both arms
+    /// Head projection step. In greedy mode, the host arm keeps its row, while the device arm
+    /// returns only the winning index without a vocabulary copy. With `want_logits` true, both arms
     /// return the full logits row.
     fn head(
         &mut self,
@@ -281,7 +281,7 @@ fn host_head_logits(weight: &Tensor, input: &[f32]) -> Result<Vec<f32>, EngError
     Ok(logits)
 }
 
-/// The two largest logits with their ids; the lowest id wins a tie, like the greedy head.
+/// The two largest logits with their ids. The lowest id wins a tie, like the greedy head.
 #[derive(Debug, PartialEq)]
 struct TopTwo {
     best: u32,
@@ -315,12 +315,12 @@ fn top_two(logits: &[f32]) -> Option<TopTwo> {
 }
 
 /// Token-by-token Nemotron execution. Each successful step publishes one complete session state.
-/// Block math and state remain on the host; the selected projector runs matrix projections.
-/// Dense weights are retained once fetched for the stack lifetime; experts are fetched through
-/// the source on every use, so the source's cache alone bounds expert residency.
-/// Each expert projection is validated against the execution geometry once per run, not per use:
-/// the checkpoint is read-only and identity-bound at admission, so a key that validated once
-/// keeps immutable bytes for the whole run. No backend activation quantization is performed.
+/// Block math and state remain on the host. The selected projector runs matrix projections. Dense
+/// weights are retained for the stack lifetime after fetch. Experts are fetched through the source
+/// on every use, so the source's cache alone bounds expert residency. Each expert projection is
+/// validated against the execution geometry once per run, not per use. The checkpoint is read-only
+/// and identity-bound at admission, so a key that validated once keeps immutable bytes for the
+/// whole run. No backend activation quantization is performed.
 struct BatchUndo {
     part: usize,
     visit: usize,
@@ -332,8 +332,8 @@ struct BatchUndo {
 pub(crate) struct NemotronShared<S> {
     source: RefCell<S>,
     dense: RefCell<HashMap<String, Tensor>>,
-    /// Names that went FP8/BF16 device-resident: dense_weight caches a
-    /// dummy (not the decoded F32) for these; linear_by_name handles compute.
+    /// Names that went FP8/BF16 device-resident. dense_weight caches a dummy (not the decoded F32)
+    /// for these. linear_by_name handles compute.
     resident_loaded: RefCell<std::collections::HashSet<String>>,
     trusted_experts: RefCell<HashSet<(u32, ExpertIndex, ExpertProjection)>>,
     /// Cached expert weight tensors (shared expert etc.) — eliminates the
@@ -415,14 +415,14 @@ pub struct NemotronStack<S> {
         allow(dead_code, reason = "populated by CUDA compact scoring")
     )]
     compact_row: Option<crate::family::scoring::CompactRow>,
-    /// Post-`norm_f` hidden row saved when CUDA greedy argmax runs without downloading logits,
-    /// allowing exact on-demand `lm_head` projection if the job transitions to host sampling or
-    /// grammar masking before the next forward pass.
+    /// Post-`norm_f` hidden row saved for a CUDA greedy argmax run that skips downloading logits.
+    /// This row allows exact on-demand `lm_head` projection for a job that transitions to host
+    /// sampling or grammar masking before the next forward pass.
     head_hidden: Option<Vec<f32>>,
     next_id: Option<u32>,
     greedy_head_control: GreedyHeadControl,
     resident_guard_fired: bool,
-    /// The qualified direct exact-body width; the executor chunks larger caller windows here.
+    /// The qualified direct exact-body width. The executor chunks larger caller windows here.
     direct_window_rows: usize,
 }
 
@@ -490,7 +490,8 @@ impl<S: WeightSource> NemotronStack<S> {
     }
 
     /// Like [`Self::new_cuda`], with the routed experts on the CPU kernel and a few layers
-    /// resident on the device (decode on the 3090 of a checkpoint that does not fit it).
+    /// resident on the device. This supports decode on the 3090 of a checkpoint that does not fit
+    /// the device.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn new_cuda_hybrid(
         spec: NemotronExecSpec,
@@ -585,7 +586,7 @@ impl<S: WeightSource> NemotronStack<S> {
         self.direct_window_rows = rows;
     }
 
-    /// True when this stack can step several session parts together exactly (no hybrid tier).
+    /// Reports whether this stack can step several session parts together exactly (no hybrid tier).
     pub(crate) fn supports_exact_batch(&self) -> bool {
         self.shared.hybrid.borrow().is_none()
     }
@@ -697,9 +698,9 @@ impl<S: WeightSource> NemotronStack<S> {
         self.head_hidden.is_some()
     }
 
-    /// Test seam: the expert weight cache otherwise makes a warm decode skip
-    /// `WeightSource::expert` entirely, so executor tests clear it to inject
-    /// decode-time failures and count per-token fetches.
+    /// Test seam. Without clearing it, the expert weight cache makes a warm decode skip
+    /// `WeightSource::expert` entirely. Executor tests clear the cache to inject decode-time
+    /// failures and count per-token fetches.
     #[cfg(test)]
     pub(crate) fn clear_expert_cache(&mut self) {
         self.shared.expert_cache.borrow_mut().clear();
@@ -717,8 +718,9 @@ impl<S: WeightSource> NemotronStack<S> {
         self.logits.as_deref()
     }
 
-    /// Materializes full vocabulary logits from the saved post-`norm_f` hidden row when the last
-    /// head pass only fetched a device argmax token. Preserves `head_hidden` if projection fails.
+    /// Materializes full vocabulary logits from the saved post-`norm_f` hidden row for a missing
+    /// logits cache left by a greedy device argmax pass. Preserves `head_hidden` on
+    /// projection failure.
     pub(in super::super) fn ensure_logits(&mut self) -> Result<&[f32], EngError> {
         if self.logits.is_none() {
             let hidden_row = self.head_hidden.take().ok_or_else(|| {
@@ -1163,8 +1165,8 @@ impl<S: WeightSource> NemotronStack<S> {
         outcome
     }
 
-    /// Consume the previous prediction and return the new greedy prediction.
-    /// Stop-token handling belongs to the caller; prefill or step must run first.
+    /// Consume the previous prediction and return the new greedy prediction. Stop-token handling
+    /// belongs to the caller. Prefill or step must run first.
     pub fn next_token(&mut self) -> Result<u32, EngError> {
         let token = self
             .next_id
@@ -1177,14 +1179,14 @@ impl<S: WeightSource> NemotronStack<S> {
         self.step_for_decode(token, false)
     }
 
-    /// True when this stack can score tokens on CUDA without transferring full logits rows.
+    /// Reports whether this stack can score tokens on CUDA without transferring full logits rows.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn supports_compact_scoring(&self) -> bool {
         matches!(&*self.shared.projector.borrow(), StackProjector::Cuda(_))
     }
 
     /// Consume one token and score `selected` on CUDA without transferring full vocabulary logits.
-    /// Returns `Ok(None)` without mutating state when compact CUDA scoring is unsupported.
+    /// Returns `Ok(None)` without mutating state for unsupported compact CUDA scoring.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn step_for_compact(
         &mut self,
@@ -1271,7 +1273,7 @@ impl<S: WeightSource> NemotronStack<S> {
         }
     }
 
-    /// Emits the per-token block read delta only when `FIFI_TRACE` enables `TRACE` level.
+    /// Emits the per-token block read delta only with `FIFI_TRACE` enabling `TRACE` level.
     fn report_io(&self, before: Option<u64>) {
         let Some(before) = before else {
             return;
@@ -1285,10 +1287,9 @@ impl<S: WeightSource> NemotronStack<S> {
         }
     }
 
-    /// Startup guard: with NEM35_RESIDENT_DENSE=1,
-    /// logs the resident dense count/bytes after the first forward and
-    /// warns if any F32 dense cache remains (weights that failed to go
-    /// resident and still upload as F32 every call).
+    /// Startup guard with NEM35_RESIDENT_DENSE=1. Logs the resident dense count/bytes after the
+    /// first forward. Warns for any remaining F32 dense cache (weights that failed to go resident
+    /// and still upload as F32 every call).
     fn resident_guard(&mut self, mamba_before: u64) {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
@@ -1629,9 +1630,9 @@ impl<S: WeightSource> NemotronStack<S> {
         Ok(best)
     }
 
-    /// Diagnostics view of one attention block's key cache (row p holds
-    /// the projection written when position p was consumed). Returns None
-    /// for non-attention blocks (their cache is empty by construction).
+    /// Diagnostics view of one attention block's key cache (row p holds the projection written
+    /// as position p was consumed). Returns None for non-attention blocks (their cache is empty
+    /// by construction).
     #[doc(hidden)]
     pub fn attention_keys(&self, block: usize) -> Option<&[f32]> {
         let visit = (*self.attn_visit_of_block.get(block)?)?;
@@ -2399,9 +2400,9 @@ fn routed_per_pair(no_batch: bool, hybrid_batch: Option<bool>, grouped: bool) ->
     no_batch || (hybrid_batch == Some(false) && !grouped)
 }
 
-/// Stable identity of one packed expert projection in an immutable checkpoint.
-/// Layer and routed ids stay far below their field widths, so the packing is
-/// injective; the bit layout is private to this module.
+/// Stable identity of one packed expert projection in an immutable checkpoint. Layer and routed ids
+/// stay far below their field widths, so the packing is injective. The bit layout is private to
+/// this module.
 fn packed_cache_key(layer: u32, index: ExpertIndex, which: ExpertProjection) -> u64 {
     let expert = match index {
         ExpertIndex::Routed(id) => 1u64 << 32 | u64::from(id),
@@ -2471,8 +2472,8 @@ impl StackProjector {
         }
     }
 
-    /// One projection of a device-resident expert, or `None` when the key is not resident (and
-    /// always on the host projector).
+    /// One projection of a device-resident expert, or `None` for a non-resident key (and always on
+    /// the host projector).
     fn resident_matvec(
         &mut self,
         key: u64,

@@ -1,19 +1,17 @@
 //! Bounded disk-record envelope for shared-KV persistence.
 //!
-//! Host-only and UNWIRED: no configuration keys, no session or executor
-//! integration, and deliberately none of the lease machinery — no lease, no
-//! `ACCOUNTING` baseline, no recovery fence, no touches/retired/quarantine
-//! directories. A root created here is therefore not yet a production root
-//! for writes; that arrives when the lease machinery is wired. This module
-//! exists so the manifest schema, publication order and O_DIRECT read path
-//! can be qualified independently of it.
+//! Host-only and UNWIRED: no configuration keys, and no session or executor integration. It
+//! deliberately omits the lease machinery: no lease, no `ACCOUNTING` baseline, no recovery fence,
+//! and no touches/retired/quarantine directories. A root created here is therefore not yet a
+//! production root for writes. Production writes arrive after the lease machinery is wired. This
+//! module exists so the manifest schema, publication order, and O_DIRECT read path can be qualified
+//! independently of the lease machinery.
 //!
-//! Privacy: files carry prompt-derived state and exact tokens, so every
-//! directory is created 0700 and every file 0600, and this module's own
-//! miss reasons are opaque — no token text, no manifest strings, no paths.
-//! Two non-promises: io::Error values from the kernel can still carry a
-//! path some OTHER layer added (nothing here adds one), and the root's
-//! owner can read the bytes by design — the modes keep everyone else out.
+//! Privacy: files carry prompt-derived state and exact tokens. Thus this module creates every
+//! directory 0700 and every file 0600. This module's own miss reasons are opaque: no token text,
+//! no manifest strings, and no paths. Two non-promises apply. First, io::Error values from the
+//! kernel can still carry a path some OTHER layer added, though nothing here adds one. Second,
+//! the root's owner can read the bytes by design. The modes keep everyone else out.
 
 use std::{
     fmt,
@@ -28,12 +26,11 @@ use super::host_tier::{ODirectRing, SECTOR, Slot};
 
 /// The byte cap on one manifest before anything is parsed.
 const MANIFEST_BYTE_CAP: u64 = 32 * 1024 * 1024;
-/// Objects are 1..=1 GiB; larger snapshots must be split by a
-/// registered adapter, and this envelope refuses to stage one read that
-/// could not have been written.
+/// Objects are 1..=1 GiB. A registered adapter must split larger snapshots. This envelope refuses
+/// to stage a read that could not have been written.
 const OBJECT_BYTE_MAX: u64 = 1_073_741_824;
-/// One dependency may reference at most this many objects; the count is
-/// checked before any file is opened.
+/// One dependency may reference at most this many objects. The count is checked before any file
+/// is opened.
 const DEPENDENCY_MAX: usize = 256;
 const PAGE_VERSION_MAX: usize = 65_536;
 const FIXED_STATE_MAX: usize = 4_096;
@@ -281,10 +278,9 @@ pub(crate) struct Dependency {
     pub(crate) billing_engine: H64,
 }
 
-/// `ring_origin` must be PRESENT as either a u64 or JSON null; omitting
-/// the field is rejected. `Option<Option<u64>>` cannot express that
-/// (serde defaults any Option field to None when absent), so the field is
-/// a plain untagged enum: absent → "missing field", `null` → `Null`,
+/// `ring_origin` must be PRESENT as either a u64 or JSON null. Omitting the field causes rejection.
+/// `Option<Option<u64>>` cannot express that requirement because serde defaults an absent Option
+/// field to None. So the field is a plain untagged enum: absent → "missing field", `null` → `Null`,
 /// a number → `Pos`.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(untagged)]
@@ -320,9 +316,8 @@ pub(crate) struct FixedState {
     pub(crate) schema: String,
 }
 
-/// Manifest version 1, field-for-field. Serialized with the
-/// declaration order above, which is the manifest's canonical order; the
-/// entry filename is the SHA256 of these exact bytes.
+/// Manifest version 1, field-for-field. Serialization uses the declaration order above, which is
+/// the manifest's canonical order. The entry filename is the SHA256 of these exact bytes.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
@@ -372,12 +367,10 @@ impl std::fmt::Debug for Manifest {
 }
 
 impl Manifest {
-    /// Strict parse: byte cap, BOM and trailing-content rejection happen
-    /// before serde; `deny_unknown_fields`, the typed digests and the
-    /// non-optional scalars make serde itself refuse unknown/extra fields,
-    /// duplicate keys, floats and negative or overflowing numbers. Every
-    /// cross-field rule then runs in [`Self::check`], before any
-    /// caller opens a payload file.
+    /// Strict parse: byte cap, BOM, and trailing-content rejection happen before serde.
+    /// `deny_unknown_fields`, the typed digests, and the non-optional scalars make serde itself
+    /// refuse unknown/extra fields, duplicate keys, floats, and negative or overflowing numbers.
+    /// Every cross-field rule then runs in [`Self::check`] before any caller opens a payload file.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, DiskMiss> {
         if bytes.len() as u64 > MANIFEST_BYTE_CAP {
             return Err(corrupt(format!(
@@ -656,14 +649,15 @@ impl Manifest {
         Ok(())
     }
 
-    /// Hashes accelerate lookup; they never replace the equality check
-    ///. `true` only on exact stored-token equality.
+    /// Hashes accelerate lookup. They never replace the equality check. Returns `true` only on
+    /// exact stored-token equality.
     pub(crate) fn tokens_equal(&self, other: &[u32]) -> bool {
         self.tokens == other
     }
 
-    /// `true` when this manifest holds strictly more tokens than `prefix` (leaving at least one
-    /// trailing pending token) and its leading `prefix.len()` fed tokens match `prefix` exactly.
+    /// Returns `true` for a manifest with strictly more tokens than `prefix` whose leading
+    /// `prefix.len()` fed tokens match `prefix` exactly. The extra count leaves at least one
+    /// trailing pending token.
     pub(crate) fn tokens_prefix_equal(&self, prefix: &[u32]) -> bool {
         self.tokens.len() > prefix.len() && self.tokens[..prefix.len()] == *prefix
     }
@@ -681,10 +675,9 @@ struct RootMarker {
     billing_engine: H64,
 }
 
-/// An opened (or freshly created) bounded record root. Creation makes the
-/// root, `objects/`, `entries/` and `staging/` 0700 and the marker 0600;
-/// `touches/`, `retired/`, `quarantine/`, the lease and `ACCOUNTING` are
-/// retirement machinery this module intentionally does not create.
+/// An opened or freshly created bounded record root. Creation makes the root, `objects/`,
+/// `entries/`, and `staging/` 0700, and the marker 0600. This module intentionally does not create
+/// the retirement machinery: `touches/`, `retired/`, `quarantine/`, the lease, and `ACCOUNTING`.
 pub(crate) struct DiskRoot {
     path: PathBuf,
     marker: RootMarker,
@@ -772,8 +765,8 @@ impl std::fmt::Debug for DiskRoot {
     }
 }
 
-/// `path` with the symbolic links of its parent directories resolved and its last component kept:
-/// the real location of a root that is not itself a link.
+/// `path` with the symbolic links of its parent directories resolved and its last component kept.
+/// This is the real location of a root that is not itself a link.
 #[cfg(unix)]
 fn resolved_root(path: &Path) -> Result<PathBuf, DiskMiss> {
     let name = path.file_name().ok_or_else(|| {
@@ -793,10 +786,10 @@ fn resolved_root(path: &Path) -> Result<PathBuf, DiskMiss> {
 }
 
 impl DiskRoot {
-    /// Opens an existing root or creates one. A root that is itself a symbolic link, or a marker
-    /// whose credential scope does not match, is refused (the error names the path, and the link
-    /// target): a different credential may not adopt a root just because
-    /// the Unix UID matches.
+    /// Opens an existing root or creates one. A root that is itself a symbolic link is refused.
+    /// For a symlink root, the error names the path and the link target. A marker whose credential
+    /// scope does not match is also refused. A different credential may not adopt a root just
+    /// because the Unix UID matches.
     pub(crate) fn open_or_create(
         path: &Path,
         credential_scope: H32,
@@ -1109,15 +1102,13 @@ pub(crate) struct PendingObject<'a> {
     pub(crate) bytes: &'a [u8],
 }
 
-/// Publishes one entry exactly: stage and fsync every
-/// object, verify the complete bytes against the manifest, install under
-/// the content name without replacing anything, fsync `objects/`, stage
-/// and fsync the manifest, rename it into `entries/`, then fsync both
-/// directories. Any error abandons the save — staging is discarded, never
-/// resumed — and nothing under `entries/` is ever overwritten in place.
-/// Test-only write path: no lease, no accounting, and the name says so.
-/// A production root is never written through this entry point; when the
-/// wiring lands, the accounted writer is a separate function.
+/// Publishes one entry in exact order. Stage and fsync every object, then check the complete bytes
+/// against the manifest. Install each object under its content name without replacing anything,
+/// then fsync `objects/`. Stage and fsync the manifest, rename the manifest into `entries/`, then
+/// fsync both directories. Any error abandons the save: staging is discarded, never resumed,
+/// and nothing under `entries/` is ever overwritten in place. Test-only write path: no lease, no
+/// accounting, and the name says so. A production root is never written through this entry point.
+/// After the wiring lands, the accounted writer is a separate function.
 #[cfg(test)]
 pub(crate) fn write_entry_unaccounted(
     root: &DiskRoot,
@@ -1257,17 +1248,15 @@ pub(crate) fn write_entry_unaccounted(
     root.stage_and_rename(&manifest.canonical_bytes())
 }
 
-/// Completes or discards interrupted installs. A crash between an
-/// object's hard link and its staging unlink leaves the content name with
-/// two links plus a dead `.part`; anything else in `staging/` is a write
-/// that never reached its link. Each leftover is unlinked from staging
-/// only — never from `objects/` — so the content name returns to one link
-/// and the root reopens instead of wedging behind the single-link rule.
+/// Completes or discards interrupted installs. A crash between an object's hard link and its
+/// staging unlink leaves the content name with two links plus a dead `.part`. Anything else in
+/// `staging/` is a write that never reached its link. Each leftover is unlinked from staging only,
+/// never from `objects/`. Thus the content name returns to one link, and the root reopens instead
+/// of wedging behind the single-link rule.
 ///
-/// A second opener while a first is writing ABORTS the first's live
-/// save: this sweep unlinks its in-flight staging file, so the first
-/// writer's install or rename fails and the save is refused. One writer
-/// per root at a time is the contract until the lease machinery lands.
+/// A second opener while a first is writing ABORTS the first's live save. This sweep unlinks the
+/// first writer's in-flight staging file. Thus the first writer's install or rename fails, and the
+/// save is refused. One writer per root at a time is the contract until the lease machinery lands.
 fn sweep_staging(
     path: &Path,
     owner_uid: u32,
@@ -1305,16 +1294,15 @@ fn sweep_staging(
     Ok(unreclaimed)
 }
 
-/// Opens one file of the root with `O_NOFOLLOW`, validates uid, mode, link
-/// count and regularity on the open descriptor, and returns both the file and
-/// that validated `Metadata` so callers avoid a redundant `fstat(2)` syscall.
-/// A path check cannot give this — a plain `File::open` follows a symlink
-/// swapped in after it.
+/// Opens one file of the root with `O_NOFOLLOW`, and checks uid, mode, link count, and regularity
+/// on the open descriptor. Returns both the file and that checked `Metadata` so callers avoid a
+/// redundant `fstat(2)` syscall. A path check cannot give this guarantee. A plain `File::open`
+/// follows a symlink swapped in after the path check.
 fn open_owned(path: &Path, owner_uid: u32) -> Result<(std::fs::File, std::fs::Metadata), DiskMiss> {
     open_owned_with(path, owner_uid, OFlags::NOFOLLOW)
 }
 
-/// `open_owned` with `O_DIRECT` (Linux) or `F_NOCACHE` (Apple when `!allow_page_cache`).
+/// `open_owned` with `O_DIRECT` (Linux) or `F_NOCACHE` (Apple with `!allow_page_cache`).
 fn open_owned_read(
     path: &Path,
     owner_uid: u32,
@@ -1412,10 +1400,10 @@ fn resident_prefix_bytes(file: &std::fs::File, file_len: u64) -> u64 {
     ((first_missing as u64).saturating_mul(page_size as u64)).min(file_len)
 }
 
-/// Reads already-resident OS page-cache bytes into `dst` (callers on Linux guard offsets with
-/// [`resident_prefix_bytes`] first so cold/partial misses never trigger kernel readahead).
-/// Returns `Ok(n)` where `n < dst.len()` signals a cache miss (`EAGAIN`/`EWOULDBLOCK`/`EOPNOTSUPP`
-/// or `EINVAL`), letting the caller fall back seamlessly to `O_DIRECT` from `offset + n`.
+/// Reads already-resident OS page-cache bytes into `dst`. Callers on Linux guard offsets with
+/// [`resident_prefix_bytes`] first so cold/partial misses never trigger kernel readahead. Returns
+/// `Ok(n)`, where `n < dst.len()` signals a cache miss (`EAGAIN`/`EWOULDBLOCK`/`EOPNOTSUPP`
+/// or `EINVAL`). Thus the caller can fall back to `O_DIRECT` from `offset + n`.
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 fn try_preadv2_nowait_exact(
     file: &std::fs::File,
@@ -1476,9 +1464,8 @@ fn open_owned_with(
     Ok((file, meta))
 }
 
-/// The file is a regular single-link owner-only file (`None` when absent)
-/// — symlinks, special files, group or other access bits, extra links and
-/// foreign owners are refused before they are ever opened.
+/// The file is a regular single-link owner-only file (`None` on absence). Symlinks, special files,
+/// group or other access bits, extra links, and foreign owners are refused before opening.
 fn regular_file(path: &Path, owner_uid: u32) -> Result<Option<()>, DiskMiss> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -1499,10 +1486,9 @@ fn regular_file(path: &Path, owner_uid: u32) -> Result<Option<()>, DiskMiss> {
     }
 }
 
-/// A directory this credential owns alone: not a symlink, no group or
-/// other access bits, owned by `owner_uid`.
-/// The effective uid, read from the kernel's own entry for this process;
-/// `u32::MAX` when unreadable, so any owner comparison refuses.
+/// A directory this credential owns alone: not a symlink, no group or other access bits, owned by
+/// `owner_uid`. The effective uid, read from the kernel's own entry for this process. Returns
+/// `u32::MAX` on read failure, so any owner comparison refuses.
 #[cfg(target_os = "linux")]
 pub(crate) fn effective_uid() -> u32 {
     use std::os::unix::fs::MetadataExt;
@@ -1525,9 +1511,9 @@ fn owned_dir(path: &Path, owner_uid: u32) -> Result<(), DiskMiss> {
 
 /// Minimum object size that overlaps `read` + CRC32C against a `FastSha256` worker.
 const VERIFY_PARALLEL_MIN_BYTES: u64 = 1 << 20;
-/// Stack buffer size for small objects and fallback serial verification.
+/// Stack buffer size for small objects and fallback serial checking.
 const VERIFY_SERIAL_CHUNK_BYTES: usize = 64 * 1024;
-/// L2-resident ping-pong buffer size for parallel object verification.
+/// L2-resident ping-pong buffer size for parallel object checking.
 const VERIFY_PARALLEL_CHUNK_BYTES: usize = 256 << 10;
 
 fn verify_object_bytes_serial(
@@ -1745,15 +1731,13 @@ fn verify_object_bytes(
     verify_object_bytes_stamped(path, id, file_bytes, crc, owner_uid).map(|_| ())
 }
 
-/// Stages the exact wanted bytes of one dependency into a ring slot via
-/// the shared O_DIRECT reader, and returns where they landed inside the
-/// slot. The bytes are NOT identity-checked here: the manifest's hash and
-/// CRC32C cover the whole file, so a span cannot be verified in isolation
-/// — callers treat what lands in the slot as unverified until the owning
-/// restore path validates the state it builds from it. Padding beyond EOF
-/// is tolerated; the wanted span is not. The open itself carries the
-/// shape check — regular, single-link, owner-only, no symlink — on the
-/// descriptor, and a file shorter than the manifest says is `Corrupt`.
+/// Stages the exact wanted bytes of one dependency into a ring slot via the shared O_DIRECT reader,
+/// and returns their offset inside the slot. The bytes are NOT identity-checked here. The
+/// manifest's hash and CRC32C cover the whole file, so a span cannot be checked in isolation.
+/// Callers treat what lands in the slot as unchecked until the owning restore path checks the state
+/// it builds from those bytes. Padding beyond EOF is tolerated. The wanted span is not. The open
+/// itself carries the shape check on the descriptor: regular, single-link, owner-only, no symlink.
+/// A file shorter than the manifest says is `Corrupt`.
 pub(crate) fn read_unverified_span(
     root: &DiskRoot,
     dep: &Dependency,
@@ -1806,11 +1790,10 @@ pub(crate) type DetailedListing = (
     Vec<(PathBuf, u64)>,
 );
 
-/// Verifies one dependency end-to-end through the O_DIRECT ring — the
-/// same read path a restore will use — by streaming its exact bytes in
-/// sector-sized chunks and checking SHA256 and CRC32C against the
-/// manifest. A flipped bit is a typed `Corrupt` miss, decided before any
-/// caller interprets the payload.
+/// Checks one dependency end-to-end through the O_DIRECT ring, the same read path a restore will
+/// use. Streams the dependency's exact bytes in sector-sized chunks and checks SHA256 and CRC32C
+/// against the manifest. A flipped bit is a typed `Corrupt` miss, decided before any caller
+/// interprets the payload.
 pub(crate) fn verify_dependency(
     root: &DiskRoot,
     dep: &Dependency,
@@ -1820,10 +1803,10 @@ pub(crate) fn verify_dependency(
     read_object_verified(root, dep, ring, slot, &mut |_, _| Ok(()))
 }
 
-/// [`verify_dependency`] that also hands every chunk to `sink` as `(offset, bytes)` in file
-/// order. The sink sees bytes before the whole-file hash and CRC32C have been checked, so what it
-/// receives is unverified until this function returns `Ok`: a caller that stages the bytes
-/// somewhere must discard them on any `Err` and may use them only after `Ok`.
+/// [`verify_dependency`] that also hands every chunk to `sink` as `(offset, bytes)` in file order.
+/// The sink sees bytes before the whole-file hash and CRC32C are checked. So the bytes received are
+/// unchecked until this function returns `Ok`. A caller that stages the bytes somewhere must
+/// discard them on any `Err` and may use them only after `Ok`.
 pub(crate) fn read_object_verified(
     root: &DiskRoot,
     dep: &Dependency,
@@ -1972,7 +1955,7 @@ fn read_object_verified_direct_buffered_impl(
     Ok(Some(DirectReadStamp { stamp, crc_only }))
 }
 
-/// Fast-path verified buffered read straight into a caller-owned full-object destination buffer,
+/// Fast-path checked buffered read straight into a caller-owned full-object destination buffer,
 /// bypassing the staging `ODirectRing` copy and per-chunk `std::thread::scope` sink hop.
 ///
 /// Opens with [`open_owned`] (keeps `O_NOFOLLOW`, regularity, single-link, and owner-only checks).
@@ -1996,12 +1979,11 @@ pub(crate) fn read_object_verified_direct_buffered(
 ///
 /// Always enforces `open_owned` (`O_NOFOLLOW`, regular, single-link, owner-only), exact file
 /// length, cooperative stop checks, and full hardware `CRC32C`. On Linux this checks
-/// [`resident_prefix_bytes`] first and returns `Ok(None)` on any cold or partial miss so
-/// `preadv2(RWF_NOWAIT)` never triggers kernel readahead. Skips `SHA-256` solely when
-/// `expected_stamp` matches the open descriptor's
-/// `(dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)`; any
-/// cold open, external touch, chmod, inode swap, or size change transparently falls back to full
-/// `SHA-256 + CRC32C`.
+/// [`resident_prefix_bytes`] first and returns `Ok(None)` on any cold or partial miss
+/// so `preadv2(RWF_NOWAIT)` never triggers kernel readahead. Skips `SHA-256` solely on a match
+/// between `expected_stamp` and the open descriptor's
+/// `(dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)`. Any cold open, external touch,
+/// chmod, inode swap, or size change transparently falls back to full `SHA-256 + CRC32C`.
 #[cfg(unix)]
 pub(crate) fn read_object_verified_direct_buffered_with_stamp(
     root: &DiskRoot,
@@ -2014,7 +1996,7 @@ pub(crate) fn read_object_verified_direct_buffered_with_stamp(
 }
 
 /// Reads any contiguous OS-page-cache-resident prefix of `path` on Linux using `mincore(2)` +
-/// `preadv2(RWF_NOWAIT)` into `ring[slot]`, feeding verified chunks to `verify_and_sink`. Returns
+/// `preadv2(RWF_NOWAIT)` into `ring[slot]`, feeding checked chunks to `verify_and_sink`. Returns
 /// `(bytes_done, Some((dev, ino)))` so the caller can resume via `O_DIRECT` after identity check.
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 fn read_warm_nowait_prefix(
@@ -2068,9 +2050,9 @@ fn read_warm_nowait_prefix(
     Ok((done, Some((meta.dev(), meta.ino()))))
 }
 
-/// Like [`read_object_verified_pipelined`], optionally reading through the OS page cache when
-/// `allow_page_cache` is true (skipping `F_NOCACHE` on unpressured Apple Silicon, and probing
-/// resident pages via `preadv2(RWF_NOWAIT)` with seamless `O_DIRECT` fallback on Linux).
+/// Like [`read_object_verified_pipelined`], optionally reads through the OS page cache for true
+/// `allow_page_cache`. Skips `F_NOCACHE` on unpressured Apple Silicon. On Linux, probes resident
+/// pages via `preadv2(RWF_NOWAIT)` with `O_DIRECT` fallback.
 pub(crate) fn read_object_verified_pipelined_with_mode(
     root: &DiskRoot,
     dep: &Dependency,
@@ -2290,9 +2272,9 @@ type ShaReq = (
 );
 type CrcReq = (u32, std::sync::Arc<Vec<u8>>, std::ops::Range<usize>);
 
-/// Persistent two-thread SHA-256 + CRC32C helper reused across [`ObjectWriter::write_arc`]
-/// calls so multi-object saves spawn verification threads once per writer loop instead of twice
-/// per chunk (`>= 1 MiB`). Drops senders and joins both workers cleanly on drop.
+/// Persistent two-thread SHA-256 + CRC32C helper reused across [`ObjectWriter::write_arc`] calls
+/// so multi-object saves spawn checking threads once per writer loop instead of twice per chunk
+/// (`>= 1 MiB`). Drops senders and joins both workers cleanly on drop.
 pub(crate) struct WriteVerifyPool {
     sha_tx: Option<std::sync::mpsc::SyncSender<ShaReq>>,
     sha_rx: std::sync::mpsc::Receiver<crate::digest::FastSha256>,
@@ -2457,9 +2439,9 @@ impl ObjectWriter {
         Ok(())
     }
 
-    /// Writes `buf[range]` while reusing a persistent [`WriteVerifyPool`] for chunks `>= 1 MiB`
-    /// to avoid spawning two OS threads per chunk. Falls back cleanly to serial [`Self::write`]
-    /// for smaller chunks or if no healthy pool is supplied.
+    /// Writes `buf[range]` while reusing a persistent [`WriteVerifyPool`] for chunks `>= 1 MiB` to
+    /// avoid spawning two OS threads per chunk. Falls back cleanly to serial [`Self::write`] for
+    /// smaller chunks or without a healthy pool.
     pub(crate) fn write_arc(
         &mut self,
         buf: &std::sync::Arc<Vec<u8>>,
@@ -2559,9 +2541,9 @@ impl ObjectWriter {
         Ok(())
     }
 
-    /// Syncs the staged bytes when installing or repairing, names the object by their SHA256 and
-    /// links it into `objects/` without replacing anything. When an identical verified object
-    /// already exists on disk, skips `sync_all()` and discards the staging file.
+    /// Syncs the staged bytes during an install or a corrupt-object replacement. Names the object
+    /// by its SHA256 and links it into `objects/` without replacing anything. For an identical
+    /// checked object already on disk, skips `sync_all()` and discards the staging file.
     pub(crate) fn finish(self, root: &DiskRoot) -> Result<Dependency, DiskMiss> {
         self.finish_inner(root, false).map(|(dep, _)| dep)
     }
@@ -2570,14 +2552,15 @@ impl ObjectWriter {
     /// `F_FULLFSYNC` on new installs so multi-object saves coalesce hardware cache flushes.
     ///
     /// Callers MUST invoke [`DiskRoot::sync_objects`] (`F_FULLFSYNC` on Apple platforms) strictly
-    /// before publishing any manifest referencing the returned dependency. Corrupt repairs and
-    /// non-Apple targets retain `file.sync_all()`.
+    /// before publishing any manifest referencing the returned dependency. Corrupt replacements
+    /// and non-Apple targets retain `file.sync_all()`.
     pub(crate) fn finish_batched(self, root: &DiskRoot) -> Result<Dependency, DiskMiss> {
         self.finish_inner(root, true).map(|(dep, _)| dep)
     }
 
-    /// Like [`Self::finish_batched`], also reporting `true` only when the object was newly
-    /// installed or corrupt-repaired (`false` when an identical verified object already existed).
+    /// Like [`Self::finish_batched`], also reporting `true` only for a newly installed object
+    /// or a replacement after corruption. Reports `false` for an identical checked object
+    /// that already existed.
     #[cfg_attr(unix, allow(dead_code))]
     pub(crate) fn finish_batched_status(
         self,
@@ -2586,8 +2569,8 @@ impl ObjectWriter {
         self.finish_inner(root, true)
     }
 
-    /// Like [`Self::finish_batched_status`], also returning the post-install [`LiveFileStamp`]
-    /// on Unix (`open_owned` `fstat` on dedup hits, `symlink_metadata` after install or repair).
+    /// Like [`Self::finish_batched_status`], also returning the post-install [`LiveFileStamp`] on
+    /// Unix (`open_owned` `fstat` on dedup hits, `symlink_metadata` after install or replacement).
     #[cfg(unix)]
     pub(crate) fn finish_batched_status_stamped(
         self,
@@ -2857,8 +2840,9 @@ impl DiskRoot {
         Ok(())
     }
 
-    /// Publishes a manifest whose objects are all installed: the manifest must pass the same
-    /// checks its reader applies, and is renamed into `entries/` under the SHA256 of its bytes.
+    /// Publishes a manifest whose objects are all installed. The manifest must pass the same
+    /// checks its reader applies. The method renames the manifest into `entries/` under the SHA256
+    /// of its bytes.
     #[cfg(test)]
     pub(crate) fn publish_manifest(&self, manifest: &Manifest) -> Result<H64, DiskMiss> {
         let (entry_sha, bytes_len) = self.stage_and_rename_deferred(manifest)?;
@@ -3136,13 +3120,14 @@ impl DiskRoot {
             .sum()
     }
 
-    /// Removes one entry file. Its objects stay until [`Self::remove_object`].
-    /// Returns `true` when the file is gone (or already absent), `false` if unlink failed.
+    /// Removes one entry file. Its objects stay until [`Self::remove_object`]. Returns `true` for a
+    /// gone or already absent file, or `false` on unlink failure.
     pub(crate) fn remove_entry(&self, id: &H64) -> bool {
         self.unlink_or_absent(&self.entry_path(id))
     }
 
-    /// Removes one object file. Returns `true` when gone (or already absent), `false` on error.
+    /// Removes one object file. Returns `true` for a gone or already absent file, or `false`
+    /// on error.
     pub(crate) fn remove_object(&self, id: &H64) -> bool {
         self.unlink_or_absent(&self.object_path(id))
     }

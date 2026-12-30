@@ -1,8 +1,8 @@
 //! One speculative decode step: draft, run a window, accept, commit.
 //!
 //! The step replaces `DecodeSession::decode` for a job whose engine has speculation on. It
-//! publishes the same tokens a one-row `decode` loop would, several per call. When there is no
-//! draft, or no room for one, it calls the one-row `decode`, so a stand-down is the plain path.
+//! publishes the same tokens a one-row `decode` loop would, several per call. Without a draft,
+//! or without room for one, it calls the one-row `decode`. Thus a stand-down is the plain path.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -33,7 +33,7 @@ type Result<T> = std::result::Result<T, EngError>;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Proposal {
     pub(crate) tokens: Vec<u32>,
-    /// The drafter's confidence score of each token, or empty when it has none.
+    /// The drafter's confidence score of each token, or empty for a drafter with none.
     pub(crate) scores: Vec<f32>,
 }
 
@@ -52,16 +52,17 @@ pub(crate) trait DraftOutput {
     }
 
     /// Optional compact batched top-`k` projection (descending `(id, logit)` per row, matching
-    /// `f32::total_cmp` with lower index winning ties). Returns `Ok(None)` when unsupported or
-    /// when a row requires the full-logits fallback (e.g., non-finite logits or signed-zero ties).
+    /// `f32::total_cmp` with lower index winning ties). Returns `Ok(None)` for unsupported
+    /// cases or for a row requiring the full-logits fallback (e.g., non-finite logits
+    /// or signed-zero ties).
     fn project_batch_top_k(&self, _hidden: &[Vec<f32>], _k: usize) -> Result<Option<Vec<TopKRow>>> {
         Ok(None)
     }
 
     /// Optional device-resident compact top-`k` projection reading `[rows, hidden]` F32 directly
-    /// from `hidden` after a GPU-side wait on `ready`, eliminating the hidden-state D2H/H2D
-    /// round-trip. Implementers must finish consuming `hidden` before returning (including on
-    /// error paths). Returns `Ok(None)` when unsupported or when a full-logits fallback is needed.
+    /// from `hidden` after a GPU-side wait on `ready`. This removes the hidden-state D2H/H2D
+    /// round-trip. Implementers must finish consuming `hidden` before returning (including on error
+    /// paths). Returns `Ok(None)` for unsupported cases or where a full-logits fallback is needed.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     fn project_device_top_k(
         &self,
@@ -74,7 +75,8 @@ pub(crate) trait DraftOutput {
     }
 
     /// Optional compact top-1 token and softmax probability projection for a single hidden row
-    /// (`inv_temperature = 1.0`). Returns `Ok(None)` when unsupported or when a fallback is needed.
+    /// (`inv_temperature = 1.0`). Returns `Ok(None)` for unsupported cases or where a fallback
+    /// is needed.
     fn project_top1_prob(&self, _hidden: &[f32]) -> Result<Option<(u32, f32)>> {
         Ok(None)
     }
@@ -120,7 +122,7 @@ pub(crate) struct DeviceTaps<'a> {
 /// session has not been fed and does not appear in these rows.
 pub(crate) struct TargetConditioning<'a> {
     pub(crate) features: &'a [Arc<[f32]>],
-    /// Changes whenever the committed stream can diverge at an existing position.
+    /// Changes each time the committed stream can diverge at an existing position.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) lineage: &'a Arc<()>,
     /// Optional device-resident copy of the most recently committed verify window's accepted taps.
@@ -243,7 +245,7 @@ pub(crate) trait WindowModel: TokenStepper {
         0
     }
 
-    /// Captures the trailing target-feature tap window for prefix reuse when the model records
+    /// Captures the trailing target-feature tap window for prefix reuse for models that record
     /// conditioning taps.
     fn snapshot_taps(&self) -> Option<super::taps::TapSnapshot> {
         None
@@ -267,8 +269,8 @@ pub(crate) struct RepeatDrafter {
 }
 
 impl RepeatDrafter {
-    /// `ngram_match_min` and `hybrid_tokens` are the tail lengths; the caps are the draft
-    /// ceilings of the two kinds of window.
+    /// `ngram_match_min` and `hybrid_tokens` are the tail lengths. The caps are the draft ceilings
+    /// of the two kinds of window.
     pub(crate) fn new(
         (ngram_match_min, hybrid_tokens): (usize, usize),
         (plain_cap, hybrid_cap): (usize, usize),
@@ -282,7 +284,7 @@ impl RepeatDrafter {
 }
 
 impl Drafter for RepeatDrafter {
-    /// A hybrid draft wins when a long passage repeats; otherwise the n-gram draft.
+    /// A hybrid draft wins for a repeated long passage. Otherwise the n-gram draft wins.
     fn propose(&mut self, history: &[u32], room: usize) -> Result<Proposal> {
         self.index.sync(history);
         let found = self
@@ -476,14 +478,14 @@ impl<D: Drafter> Speculator<D> {
         self
     }
 
-    /// Validates and attaches a sliding-window attention slack specification.
+    /// Verifies and attaches a sliding-window attention slack specification.
     pub(crate) fn with_swa_spec(mut self, spec: SwaRingSpec, ring_capacity: usize) -> Result<Self> {
         spec.validate_capacity(ring_capacity, self.max_drafts)?;
         self.swa_spec = Some(spec);
         Ok(self)
     }
 
-    /// Enables counter-hash exact speculative rejection sampling when the model exposes row logits.
+    /// Enables counter-hash exact speculative rejection sampling for models that expose row logits.
     pub(crate) fn with_exact_rejection(mut self) -> Self {
         self.exact_rejection = true;
         self
@@ -896,20 +898,20 @@ impl<D: Drafter> Speculator<D> {
     }
 }
 
-/// Per-model prior of the n-gram arm's verification cost curve, in milliseconds: the single-row
-/// step, the marginal cost of each further row and the sampler overhead of a verify step. The
-/// Qwen3.6 window is eager — every row goes through the one-row `run_token` — so the marginal
-/// cost of a row is about one more single-row step and the prior seeds it that way. `Speculator`
-/// measures `T(1)` with one plain step before it prices any depth, and the online medians then
-/// replace both figures, so the prior only shapes the first windows.
+/// Per-model prior of the n-gram arm's verification cost curve, in milliseconds. It holds the
+/// single-row step, the marginal cost of each further row, and the sampler overhead of a verify
+/// step. The Qwen3.6 window is eager — every row goes through the one-row `run_token`. So the
+/// marginal cost of a row is about one more single-row step, and the prior seeds it that way.
+/// `Speculator` measures `T(1)` with one plain step before it prices any depth. The online medians
+/// then replace both figures, so the prior only shapes the first windows.
 const NGRAM_PRIOR_BASE_MS: f64 = 10.0;
 const NGRAM_PRIOR_SLOPE_MS_PER_ROW: f64 = 10.0;
 const NGRAM_PRIOR_SAMPLER_MS: f64 = 0.0;
 
-/// `speculator` priced against the plain one-row step when `price` is on: the shared
-/// [`VerifyCostModel`] carries the n-gram prior and `k = 0` becomes a candidate like any other,
-/// so an unprofitable window stands down instead of spending the whole room. With `price` off
-/// the speculator is returned as it is, so the explicit rollback keeps the full-room drafter.
+/// `speculator` priced against the plain one-row step for `price` enabled. The shared
+/// [`VerifyCostModel`] carries the n-gram prior, and `k = 0` becomes a candidate like any other.
+/// Thus an unprofitable window stands down instead of spending the whole room. With `price` off,
+/// the speculator is returned as it is. So the explicit rollback keeps the full-room drafter.
 pub(crate) fn priced_ngram(
     speculator: Speculator<RepeatDrafter>,
     price: bool,
@@ -924,8 +926,8 @@ pub(crate) fn priced_ngram(
     ))
 }
 
-/// The n-gram arm a config asks for, priced against the plain one-row step when `price` is on.
-/// A disabled entry arms nothing; any other mode is refused, because a `Speculator` over
+/// The n-gram arm a config asks for, priced against the plain one-row step with `price` enabled. A
+/// disabled entry arms nothing. Any other mode is refused because a `Speculator` over
 /// [`RepeatDrafter`] carries the n-gram arm only. A family keeps its own window cap in front of
 /// this call.
 pub(crate) fn ngram_speculator(

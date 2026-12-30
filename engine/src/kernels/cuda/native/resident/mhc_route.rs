@@ -1,16 +1,16 @@
 //! Raw FFI to the mHC stream routing entries of `native/resident/mhc_route.cu` (declared in
-//! `native/resident/mhc_route.h`): route, merge and average over the two residual streams of
-//! the SenseNova Loop mHC layers. Child module of `native/resident.rs`, so it inherits the
-//! `allow(unsafe_code)` of `native.rs`.
+//! `native/resident/mhc_route.h`). These entries route, merge, and average over the two residual
+//! streams of the SenseNova Loop mHC layers. This is a child module of `native/resident.rs`, so it
+//! inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on (as `attn_decode.rs`):
-//! - The entries are called only through `CudaContext::launch_on`, on the thread that owns
-//!   the context and under the dispatch guard.
-//! - Every range is a `RawRange`, proved inside its live allocation. Sizes, alignment and
-//!   disjointness (`super::Span`) are proved again here before the call. The C entries check
+//! - Only `CudaContext::launch_on` calls the entries, on the thread that owns the context and under
+//!   the dispatch guard.
+//! - Every range is a `RawRange`, proved inside its live allocation. This module proves sizes,
+//!   alignment, and disjointness (`super::Span`) again before the call. The C entries check
 //!   pointer/scalar/alignment conditions, not allocation extents or overlap.
-//! - The `extern` declarations, the `repr(C)` mirrors and every raw pointer are private to
-//!   this file. Nothing is re-exported.
+//! - The `extern` declarations, the `repr(C)` mirrors, and every raw pointer are private to this
+//!   file. Nothing is re-exported.
 
 use std::ffi::{c_int, c_void};
 
@@ -130,8 +130,8 @@ fn rows_extent(rows: usize, stride: usize, row_bytes: usize) -> Result<usize, De
         .ok_or_else(invalid_argument)
 }
 
-/// Checks the row count and the stream stride; returns the bytes one stream half covers. The
-/// stride rule alone does not keep the two streams apart: [`streams_apart`] proves that from
+/// Checks the row count and the stream stride, and returns the bytes one stream half covers. The
+/// stride rule alone does not keep the two streams apart. [`streams_apart`] proves that from
 /// their starts.
 fn streams(rows: usize, ld_ab: usize, hidden: usize) -> Result<usize, DeviceFailure> {
     if rows == 0 || rows > MAX_ROWS || ld_ab < 2 * hidden {
@@ -141,13 +141,14 @@ fn streams(rows: usize, ld_ab: usize, hidden: usize) -> Result<usize, DeviceFail
     rows_extent(rows, stride, row(hidden)?)
 }
 
-/// True when no element of `a`'s rows is an element of `b`'s rows. Each stream is `rows` rows
-/// of `hidden` f32 `ld_ab` apart from its start, and the starts are byte offsets inside one
-/// allocation (two allocations never share an element). The rows repeat every `ld_ab`, so the
-/// streams are apart exactly when the upper start lies past the lower stream's last row, or
-/// when the gap between the starts, taken mod `ld_ab`, is at least `hidden` and leaves at
-/// least `hidden` before the next row: the `[a || b]` rows of a chunk, with or without
-/// padding. The callers hold `rows >= 1` and `ld_ab >= 2 * hidden`.
+/// Reports whether no element of `a`'s rows is an element of `b`'s rows. Each stream is `rows` rows
+/// of `hidden` f32 values, spaced `ld_ab` apart from its start. The starts are byte offsets inside
+/// one allocation (two allocations never share an element). The rows repeat every `ld_ab`. Thus the
+/// streams are apart in these two cases, and in no other. First, the upper start lies past the last
+/// row of the lower stream. Second, the gap between the starts, taken mod `ld_ab`, is at least
+/// `hidden` and leaves at least `hidden` before the next row. That second case covers the
+/// `[a || b]` rows of a chunk, with or without padding. The callers hold `rows >= 1`
+/// and `ld_ab >= 2 * hidden`.
 pub(in crate::kernels::cuda) fn streams_apart(
     same_allocation: bool,
     first: usize,

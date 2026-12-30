@@ -7,9 +7,9 @@
 //! Safety invariants this file relies on:
 //! - The launch entries are called only through `CudaContext::launch_on`, on the thread that owns
 //!   the context and under the dispatch guard. They only enqueue.
-//! - Every range is a `RawRange`, proved inside a live allocation. Sizes, alignment and
-//!   disjointness (`super::Span`) are proved again here, on the extents the kernel touches,
-//!   before the call; the C entries repeat the alignment and shape checks on the addresses.
+//! - Every range is a `RawRange`, proved inside a live allocation. This file proves sizes,
+//!   alignment, and disjointness (`super::Span`) again on the extents the kernel touches before the
+//!   call. The C entries repeat the alignment and shape checks on the addresses.
 //! - The C argument structs are built in one `unsafe` block that cites those checks.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
@@ -139,8 +139,8 @@ pub(in crate::kernels::cuda) struct Kv8WordsRaw<'a> {
     pub(in crate::kernels::cuda) status: RawRange<'a>,
 }
 
-/// Alignment 4: the kernel reads f32 words and 4-byte packets of int8 codes, and the fp16
-/// scales start at a multiple of 64 bytes.
+/// Alignment 4: the kernel reads f32 words and 4-byte packets of int8 codes, and the fp16 scales
+/// array is aligned to 64 bytes.
 struct Needs {
     rows: usize,
     codes: usize,

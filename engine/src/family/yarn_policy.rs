@@ -1,8 +1,8 @@
 //! Shared YaRN rotary position embedding (RoPE) metadata validation and scaling policy.
 //!
 //! Reads rotary and scaling metadata from any [`GgufHeader`] in an architecture-agnostic way
-//! (`<arch>.rope.*`, `<arch>.context_length`) and rejects unsupported scaling schemes, unexpected
-//! frequency-override tensors, or out-of-range parameters loudly at load time.
+//! (`<arch>.rope.*`, `<arch>.context_length`). At load time, it loudly rejects unsupported scaling
+//! schemes, unexpected frequency-override tensors, or out-of-range parameters.
 //!
 //! All wavelength, correction-boundary, ramp, inverse-frequency, and attention-temperature
 //! calculations execute in `f64` so host verification and device table generation agree to
@@ -15,7 +15,7 @@ use crate::{
     weights::{GgufHeader, MetaValue},
 };
 
-/// Standard RoPE base frequency used when a GGUF header omits `<arch>.rope.freq_base`.
+/// Standard RoPE base frequency used for a GGUF header that omits `<arch>.rope.freq_base`.
 pub(crate) const DEFAULT_ROPE_FREQ_BASE: f64 = 10_000.0;
 
 /// Default YaRN fast-rotation wavelength threshold (`beta_fast`).
@@ -27,8 +27,8 @@ pub(crate) const DEFAULT_YARN_BETA_SLOW: f64 = 1.0;
 /// Default YaRN multiplicative attention temperature scale factor (`attn_factor`).
 pub(crate) const DEFAULT_YARN_ATTN_FACTOR: f64 = 1.0;
 
-/// Minimum denominator clamp applied to `(high - low)` in the YaRN linear ramp to avoid
-/// division by zero when correction boundaries coincide.
+/// Minimum denominator clamp applied to `(high - low)` in the YaRN linear ramp to avoid division by
+/// zero for coinciding correction boundaries.
 const MIN_RAMP_SPAN: f64 = 0.001;
 
 /// Supported RoPE scaling modes.
@@ -46,11 +46,12 @@ pub(crate) enum RopeScalingKind {
 pub(crate) struct RopeScaleOverride {
     /// Context extension scale factor (must be finite and `>= 1.0`).
     pub(crate) factor: f64,
-    /// Optional trained context length override (must be `>= 1` when set; falls back to header).
+    /// Optional trained context length override. A set value must be `>= 1`. An unset field falls
+    /// back to the header.
     pub(crate) orig_context_len: Option<usize>,
-    /// Optional fast-rotation threshold (`beta_fast`; defaults to header value or `32.0`).
+    /// Optional fast-rotation threshold (`beta_fast`). Defaults to header value or `32.0`.
     pub(crate) beta_fast: Option<f64>,
-    /// Optional slow-rotation threshold (`beta_slow`; defaults to header value or `1.0`).
+    /// Optional slow-rotation threshold (`beta_slow`). Defaults to header value or `1.0`.
     pub(crate) beta_slow: Option<f64>,
     /// Optional multiplicative attention-temperature factor (defaults to header value or `1.0`).
     pub(crate) attn_factor: Option<f64>,
@@ -114,7 +115,7 @@ pub(crate) fn env_scale_override() -> Result<Option<RopeScaleOverride>, EngError
 }
 
 /// Scales a checkpoint's trained context ceiling by an optional [`RopeScaleOverride`], capped at
-/// `1_048_576` tokens (`1M`). Returns `trained` unchanged when `override_opt` is `None`.
+/// `1_048_576` tokens (`1M`). Returns `trained` unchanged for `override_opt` equal to `None`.
 pub(crate) fn scaled_context_ceiling(trained: u32, override_opt: Option<RopeScaleOverride>) -> u32 {
     const HARD_CAP: u32 = 1_048_576;
     let Some(ov) = override_opt else {
@@ -155,8 +156,8 @@ pub(crate) fn validate_routed_yarn_override(
     Ok(())
 }
 
-/// Builds and validates a [`YarnPolicy`] from an explicit optional [`RopeScaleOverride`].
-/// Returns `Ok(None)` when `override_opt` is `None` (default unscaled path).
+/// Builds and validates a [`YarnPolicy`] from an explicit optional [`RopeScaleOverride`]. Returns
+/// `Ok(None)` for `override_opt` equal to `None` (default unscaled path).
 pub(crate) fn policy_for_override(
     arch: &str,
     rotary_dim: usize,
@@ -182,8 +183,8 @@ pub(crate) fn policy_for_override(
     Ok(Some(policy))
 }
 
-/// Builds a validated [`YarnPolicy`] when `FIFI_STEP_YARN_FACTOR` is set, or `Ok(None)` when
-/// unset.
+/// Builds a validated [`YarnPolicy`] for a set `FIFI_STEP_YARN_FACTOR`, or `Ok(None)` for an
+/// unset variable.
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(
@@ -208,7 +209,7 @@ pub(crate) fn env_policy_for(
     )
 }
 
-/// Uploads the YaRN `inv_freq` f32 table to the CUDA device when `policy` is `Some`.
+/// Uploads the YaRN `inv_freq` f32 table to the CUDA device for a `Some` `policy`.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn upload_opt_inv_freq(
     ctx: &crate::kernels::cuda::CudaContext,
@@ -261,7 +262,7 @@ fn gguf_override_allowed(
     Ok(())
 }
 
-/// Fails closed when `FIFI_STEP_YARN_FACTOR` is set on a GGUF checkpoint that already declares
+/// Fails closed for a set `FIFI_STEP_YARN_FACTOR` on a GGUF checkpoint that already declares
 /// built-in RoPE scaling (`<arch>.rope.scaling.type` other than `"none"` / `"default"`).
 pub(crate) fn check_gguf_override_allowed(header: &GgufHeader, arch: &str) -> Result<(), EngError> {
     gguf_override_allowed(header, arch, env_scale_override()?.is_some())
@@ -299,9 +300,9 @@ fn hf_config_override_allowed(
     Ok(())
 }
 
-/// Fails closed when `FIFI_STEP_YARN_FACTOR` is set on a HuggingFace `config.json` checkpoint
-/// that already declares built-in RoPE scaling (`rope_parameters` or `rope_scaling` with a type
-/// other than `"none"` / `"default"`).
+/// Fails closed for a set `FIFI_STEP_YARN_FACTOR` on a HuggingFace `config.json` checkpoint
+/// that already declares built-in RoPE scaling. Built-in scaling means `rope_parameters`
+/// or `rope_scaling` with a type other than `"none"` / `"default"`.
 #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
 pub(crate) fn check_hf_config_override_allowed(config: &[u8], arch: &str) -> Result<(), EngError> {
     hf_config_override_allowed(config, arch, env_scale_override()?.is_some())
@@ -312,13 +313,13 @@ pub(crate) fn check_hf_config_override_allowed(config: &[u8], arch: &str) -> Res
 pub(crate) struct YarnReport {
     /// Whether YaRN frequency scaling is actively extending context (`factor > 1.0`).
     pub(crate) scaled: bool,
-    /// Active RoPE scale factor (`1.0` when unscaled).
+    /// Active RoPE scale factor (`1.0` while unscaled).
     pub(crate) factor: f64,
     /// Original trained context length in tokens.
     pub(crate) orig_context_len: usize,
     /// Effective context length in tokens under this policy.
     pub(crate) effective_context_len: usize,
-    /// Attention temperature multiplier (`1.0` when unscaled with default `attn_factor`).
+    /// Attention temperature multiplier (`1.0` while unscaled with default `attn_factor`).
     pub(crate) mscale: f64,
 }
 
@@ -529,9 +530,8 @@ impl YarnPolicy {
         self.mscale
     }
 
-    /// Scaled attention logit multiplier `(mscale^2) / sqrt(head_dim)` for scoring kernels when
-    /// `attn_prep` does not pre-scale Q and K by `mscale`. Equals `1 / sqrt(head_dim)` when
-    /// unscaled.
+    /// Scaled attention logit multiplier `(mscale^2) / sqrt(head_dim)` for scoring kernels without
+    /// `attn_prep` pre-scaling of Q and K by `mscale`. Equals `1 / sqrt(head_dim)` while unscaled.
     pub(crate) fn attn_scale(&self, head_dim: usize) -> f32 {
         ((self.mscale * self.mscale) / (head_dim as f64).sqrt()) as f32
     }
@@ -644,7 +644,7 @@ impl YarnPolicy {
         h.finalize()
     }
 
-    /// Verifies that a candidate inverse-frequency table matches [`Self::inv_freqs`] within
+    /// Validates that a candidate inverse-frequency table matches [`Self::inv_freqs`] within
     /// `abs_tol` on every pair. Detects inverted, shifted, or mis-scaled ramps loudly.
     pub(crate) fn verify_inv_freqs(&self, candidate: &[f64], abs_tol: f64) -> Result<(), EngError> {
         if !abs_tol.is_finite() || abs_tol < 0.0 {
@@ -716,9 +716,9 @@ pub(crate) fn corr_dim(num_rotations: f64, dim: usize, base: f64, max_pos: usize
     ((dim as f64) * ((max_pos as f64) / (num_rotations * TAU)).ln()) / (2.0 * base.ln())
 }
 
-/// Computes YaRN attention temperature multiplier `mscale`:
-/// `attn_factor * (0.1 * ln(factor) + 1.0)` when scaled, or `attn_factor` (default `1.0`) when
-/// unscaled.
+/// Computes YaRN attention temperature multiplier `mscale`. The value is
+/// `attn_factor * (0.1 * ln(factor) + 1.0)` for scaled policies, or `attn_factor` (default `1.0`)
+/// for unscaled policies.
 fn compute_mscale(kind: RopeScalingKind, factor: f64, attn_factor: f64) -> f64 {
     match kind {
         RopeScalingKind::None => attn_factor,

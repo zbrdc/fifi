@@ -1,15 +1,15 @@
-//! The layer rung: the last rung of the one memory ladder, for any GGUF child, dense or MoE,
-//! whose weights fit in neither the card nor the host.
+//! The layer rung is the last rung of the one memory ladder. It serves any GGUF child, dense
+//! or MoE, whose weights fit in neither the card nor the host.
 //!
-//! A decoder layer is one contiguous extent of the GGUF, so a layer that is not resident is read
-//! in place from the file (no second copy on disk, no conversion pass), through a small pinned
-//! chunk ring, into one of a few staging slots on the card. The plan therefore never needs disk
-//! bytes beyond the model file that is already there, and it refuses only when the card cannot
-//! hold what no placement can move off it: the non-layer tensors that run on the card, the
-//! per-request state (the KV cache and work buffers), the reserve, and one layer beside them.
+//! A decoder layer is one contiguous extent of the GGUF. Thus a non-resident layer is read in place
+//! from the file (no second copy on disk, no conversion pass). The read goes through a small pinned
+//! chunk ring into one of a few staging slots on the card. The plan therefore never needs disk
+//! bytes beyond the existing model file. It refuses only for a card too small to hold what no
+//! placement can move off it. Those fixed items are non-layer tensors that run on the card,
+//! per-request state (KV cache and work buffers), the reserve, and one layer beside them.
 //!
-//! The solver is pure arithmetic over a table of layer sizes read from the GGUF header, so any
-//! family supplies its layer table and nothing else; the reserve and the state are the caller's
+//! The solver is pure arithmetic over a table of layer sizes read from the GGUF header. Thus any
+//! family supplies its layer table and nothing else. The reserve and the state are the caller's
 //! (the device policy and the context the start chose).
 
 /// Staging slots on the card: one layer being visited while the next is copied in.
@@ -27,7 +27,7 @@ pub(crate) struct RungModel {
     /// Bytes of the non-layer tensors that run on the card (head, output norm, small tables).
     pub(crate) card_fixed_bytes: u64,
     /// Bytes of tables whose rows are gathered on the host and stay in the file (the per-layer
-    /// token embedding): they take no card and no pinned memory.
+    /// token embedding). These tables take no card and no pinned memory.
     pub(crate) host_table_bytes: u64,
 }
 
@@ -49,9 +49,9 @@ pub(crate) struct RungBudget {
 pub(crate) enum Home {
     /// Resident on the card.
     Card,
-    /// Pinned in host memory, copied to a staging slot when visited.
+    /// Pinned in host memory, copied to a staging slot on visit.
     Pinned,
-    /// Read from the GGUF into a staging slot when visited.
+    /// Read from the GGUF into a staging slot on visit.
     Disk,
 }
 
@@ -87,9 +87,9 @@ pub(crate) struct Refusal {
     pub(crate) have: u64,
 }
 
-/// Places the layers of `model` on `budget`. Refuses only when the card cannot hold the non-layer
-/// tensors, the state and the reserve, or one layer beside them; a host that holds nothing and a
-/// disk with only the model file on it still plan.
+/// Places the layers of `model` on `budget`. Refuses only for a card too small to hold the
+/// non-layer tensors, the state and the reserve, or one layer beside them. A host that holds
+/// nothing and a disk with only the model file on it still plan.
 pub(crate) fn place(model: &RungModel, budget: &RungBudget) -> Result<Placement, Refusal> {
     let base = model
         .card_fixed_bytes

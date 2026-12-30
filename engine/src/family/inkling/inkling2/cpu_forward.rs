@@ -166,8 +166,8 @@ fn record_route_f64(
     ROUTED_F64.with_borrow_mut(|log| log.push((layer, position, selected, margin as f32)));
 }
 
-/// The route of keys in f64: by key descending, ties by the lower expert, as `route`; returns
-/// the selected experts and the gap between the last selected key and the first unselected one.
+/// The route of keys in f64: by key descending, ties by the lower expert, as `route`. Returns the
+/// selected experts and the gap between the last selected key and the first unselected one.
 #[cfg(test)]
 fn route_f64(keys: Vec<f64>, count: usize) -> (Vec<usize>, f64) {
     let mut order: Vec<(usize, f64)> = keys.into_iter().enumerate().collect();
@@ -184,8 +184,8 @@ fn route_f64(keys: Vec<f64>, count: usize) -> (Vec<usize>, f64) {
     )
 }
 
-/// The gap between the last selected key and the first unselected one; a routing changes when a
-/// perturbation of the keys exceeds it.
+/// The gap between the last selected key and the first unselected one. A key perturbation exceeding
+/// that gap changes the routing.
 #[cfg(test)]
 fn routing_margin(scores: &[f32], bias: &[f32], count: usize) -> f32 {
     let mut keys: Vec<f32> = scores
@@ -231,9 +231,9 @@ impl TextMath {
         softcap(gate, self.mlp_gate_softcap) * sigmoid(gate) * softcap(up, self.mlp_up_softcap)
     }
 
-    /// The factor of the clipped query and relative coefficients of a visit at `position`:
-    /// `1 + alpha * ln((position + 1) / floor)` on a global visit past the floor, and exactly 1
-    /// on a local visit and through the floor.
+    /// The factor of the clipped query and relative coefficients of a visit at `position`. It is
+    /// `1 + alpha * ln((position + 1) / floor)` on a global visit past the floor. It is exactly
+    /// 1 on a local visit and through the floor.
     pub(super) fn query_scale(&self, attention: Attention, position: usize) -> f32 {
         let rows = position + 1;
         if attention == Attention::Local || rows <= self.log_scaling_n_floor {
@@ -260,7 +260,7 @@ impl TextMath {
 }
 
 /// Formats Inkling-2's persisted KV numeric-path identity, including the admitted prefill chunk
-/// geometry (`prefill_rows`) so cross-geometry snapshots that differ in GEMM accumulation order
+/// geometry (`prefill_rows`). Thus cross-geometry snapshots that differ in GEMM accumulation order
 /// stay isolated in separate namespaces.
 pub(super) fn format_disk_numeric_path(
     backend: super::TextBackend,
@@ -464,8 +464,8 @@ impl InklingSnapshotSpec {
         SnapshotShape::from_layout(&layout, 0)
     }
 
-    /// Packs a materialized [`PrefixState`] into a canonical [`StateSnapshot`]. When
-    /// `admit_host` is true, checks host memory room before allocating the staging buffer.
+    /// Packs a materialized [`PrefixState`] into a canonical [`StateSnapshot`]. For a true
+    /// `admit_host`, checks host memory room before allocating the staging buffer.
     #[cfg(test)]
     pub(super) fn pack(
         &self,
@@ -559,8 +559,8 @@ impl InklingSnapshotSpec {
         StateSnapshot::from_parts(shape.clone(), state.position, buf)
     }
 
-    /// Unpacks a verified [`StateSnapshot`] into a materialized host [`PrefixState`], failing
-    /// closed on any shape, length, or DSpark-conditioning mismatch.
+    /// Unpacks a checked [`StateSnapshot`] into a materialized host [`PrefixState`], failing closed
+    /// on any shape, length, or DSpark-conditioning mismatch.
     pub(super) fn unpack(
         &self,
         snap: &crate::family::step::snapshot::StateSnapshot,
@@ -653,8 +653,8 @@ struct ForwardRow {
     features: Option<Arc<[f32]>>,
 }
 
-/// Capture the residual entering each selected execution visit, followed by the
-/// normalized head input when the final position is selected.
+/// Capture the residual entering each selected execution visit, followed by the normalized head
+/// input for a selected final position.
 struct TapRow<'a> {
     pending: &'a [usize],
     values: Vec<f32>,
@@ -775,7 +775,7 @@ pub(crate) mod metal_prefill_stage_profile {
 }
 
 impl CpuForward {
-    /// Reads the model specification (and GGUF file length, when present) without allocating KV.
+    /// Reads the model specification (and any GGUF file length) without allocating KV.
     pub(super) fn inspect_spec(directory: &Path) -> Result<(TextSpec, u64), EngError> {
         if let Some(path) = gguf_path(directory)? {
             let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -1023,10 +1023,10 @@ impl CpuForward {
         self.weights.has_metal()
     }
 
-    /// Visit-major grouped Metal prefill: processes prompt tokens in chunks of up to 64 rows,
-    /// batching BF16 projections (`dense_gemm`), causal resident Metal relative attention +
-    /// `wo_ud`, cross-pass controllers, router, and MoE experts (`fp_quant_moe`) into one
-    /// `MetalFrame` per stage per visit.
+    /// Visit-major grouped Metal prefill that processes prompt tokens in chunks of up to 64 rows.
+    /// One `MetalFrame` per stage per visit holds the batched BF16 projections (`dense_gemm`),
+    /// causal resident Metal relative attention + `wo_ud`, and cross-pass controllers. The same
+    /// per-stage frame holds the router and MoE experts (`fp_quant_moe`).
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn prefill_metal_grouped(&mut self, tokens: &[u32]) -> Result<(), EngError> {
         const CHUNK: usize = 64;
@@ -1661,10 +1661,10 @@ impl CpuForward {
         }
     }
 
-    /// Conservative RAM accounting for F32 KV, row ownership and four causal convolutions.
-    /// When `device_only_kv` is enabled on a CUDA-resident run without prefix snapshots, the
-    /// host F32 KV mirror is never materialized and is omitted from host RAM budgeting; the
-    /// caller verifies CUDA resident attention initialized before serving.
+    /// Conservative RAM accounting for F32 KV, row ownership, and four causal convolutions. On a
+    /// CUDA-resident run with `device_only_kv` enabled and no prefix snapshots, the host F32 KV
+    /// mirror is never materialized. It is omitted from host RAM budgeting. The caller checks
+    /// that CUDA resident attention initialized before serving.
     pub(super) fn host_state_bytes(&self, device_only_kv: bool) -> Result<u64, EngError> {
         let payload = if device_only_kv {
             0
@@ -2110,7 +2110,7 @@ impl CpuForward {
         Ok(())
     }
 
-    /// Places one verified chunk directly into Metal or CUDA rings or fixed conv staging.
+    /// Places one checked chunk directly into Metal or CUDA rings or fixed conv staging.
     #[cfg(any(
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
         all(feature = "native-cuda", target_os = "linux")
@@ -2141,7 +2141,7 @@ impl CpuForward {
         res
     }
 
-    /// Commits a completed streaming restore into `self` after full-slab verification.
+    /// Commits a completed streaming restore into `self` after a full-slab check.
     #[cfg(any(
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
         all(feature = "native-cuda", target_os = "linux")
@@ -2173,9 +2173,10 @@ impl CpuForward {
         self.reset();
     }
 
-    /// Reads a verified disk checkpoint directly into Metal relative-attention rings via
-    /// disjoint `(slab_offset, &mut [u8])` slices, bypassing `RowStreamingReassembler` and
-    /// `DeviceBuffer::write` copies. Returns `Ok(false)` on non-Metal backends or fallback shapes.
+    /// Reads a checked disk checkpoint directly into Metal relative-attention rings via
+    /// disjoint `(slab_offset, &mut [u8])` slices, bypassing `RowStreamingReassembler`
+    /// and `DeviceBuffer::write` copies. Returns `Ok(false)` on non-Metal backends
+    /// or fallback shapes.
     #[cfg(any(
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
         all(feature = "native-cuda", target_os = "linux")
@@ -2524,11 +2525,11 @@ impl CpuForward {
         }
     }
 
-    /// Candidate `(min_bytes, max_bytes)` packed byte sizes of one legacy `PrefixStore` entry
-    /// when CUDA native relative rings pack directly from device KV (`pack_device_native`)
-    /// without materializing a host F32 KV mirror. Resolves the candidate KV formats through
-    /// the same shared `inkling_kv_candidates` / `KvTransformMeta` policy used by
-    /// `ResidentAttention::try_load`.
+    /// Candidate `(min_bytes, max_bytes)` packed byte sizes of one legacy `PrefixStore` entry.
+    /// Applies to CUDA native relative rings packed directly from device KV
+    /// (`pack_device_native`) without materializing a host F32 KV mirror. Resolves the candidate
+    /// KV formats through the same shared `inkling_kv_candidates` / `KvTransformMeta` policy used
+    /// by `ResidentAttention::try_load`.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn planned_cuda_prefix_entry_bounds(&self) -> Result<(u64, u64), EngError> {
         use crate::kernels::cuda::resident::relative_attention::inkling_kv_candidates;
@@ -2597,9 +2598,9 @@ impl CpuForward {
         path
     }
 
-    /// Computes a stable cryptographic identity digest for the loaded Inkling-2 checkpoint
-    /// (GGUF header + payload identity for GGUF files, or config + safetensors index + shard
-    /// lengths for native safetensors directories).
+    /// Computes a stable cryptographic identity digest for the loaded Inkling-2 checkpoint.
+    /// For GGUF files, it uses the GGUF header and payload identity. For native safetensors
+    /// directories, it uses the config, safetensors index, and shard lengths.
     pub(crate) fn weights_identity_digest(model_dir: &Path) -> Result<String, EngError> {
         if let Some(gguf_path) = super::gguf_weights::gguf_path(model_dir)? {
             let file = fs::File::open(&gguf_path)
@@ -3449,10 +3450,11 @@ impl CpuForward {
         Ok(())
     }
 
-    /// Records the router decision of a routed layer the device ran: its experts as read back,
-    /// with the margin of the host rule on the same device logits, and that rule's f64 decision
-    /// when `FIFI_NUMERICAL_TRACE_ROUTER_F64` is on. Without `FIFI_NUMERICAL_TRACE_DEVICE_ROUTES`
-    /// the device reads nothing back and this writes no record.
+    /// Records the router decision of a routed layer the device ran. Stores its experts
+    /// as read back and the margin of the host rule on the same device logits. With
+    /// `FIFI_NUMERICAL_TRACE_ROUTER_F64` on, it also stores that rule's f64 decision.
+    /// Without `FIFI_NUMERICAL_TRACE_DEVICE_ROUTES`, the device reads nothing back and this
+    /// writes no record.
     #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
     fn record_device_route(&self, layer: usize, prefix: &str) -> Result<(), EngError> {
         if self.taps.is_empty() {

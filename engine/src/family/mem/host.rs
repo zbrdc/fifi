@@ -1,10 +1,10 @@
 //! The host half of the memory facts: `/proc/meminfo` clamped by the process's cgroup tree.
 //!
-//! [`HostFacts::read`] reads `/proc/meminfo` and the process's cgroup tree (or, when the tree
-//! cannot be verified, the bare figures with their provenance). The admission checks refuse a
-//! payload that would break the OS floor, the enclosing cgroup limit, or the process's own
-//! overhead inside it. Every refusal names the caller that refused; the frozen families' exact
-//! texts are pinned by the full-text tests in this module.
+//! [`HostFacts::read`] reads `/proc/meminfo` and the process's cgroup tree. For a tree that fails
+//! checking, it reads the bare figures with their provenance. The admission checks refuse a
+//! payload that would break the OS floor, the enclosing cgroup limit, or the process's own overhead
+//! inside it. Every refusal names the caller that refused. The full-text tests in this module pin
+//! the frozen families' exact texts.
 
 use crate::EngError;
 
@@ -50,12 +50,12 @@ impl HostFacts {
 
     /// The host facts of this process: `/proc/meminfo` clamped by the process's cgroup tree.
     ///
-    /// Every caller reads the host through this one function and gets the same answer for the
-    /// same machine. When the cgroup tree cannot be verified the facts carry the bare
-    /// `MemAvailable` figure and [`Provenance::Bare`], and one line is logged: a start inside a
-    /// container the probe cannot parse must keep serving on the figure it always served on, and
-    /// a memory refusal where a smaller setting fits is a defect. Only an unreadable or
-    /// inconsistent `/proc/meminfo` is an error.
+    /// Every caller reads the host through this one function and gets the same answer for the same
+    /// machine. For a cgroup tree that fails checking, the facts carry the bare `MemAvailable`
+    /// figure and [`Provenance::Bare`], and the function logs one line. A startup inside a
+    /// container the probe cannot parse must keep serving on the figure it always served on. A
+    /// memory refusal where a smaller setting fits is a defect. Only an unreadable or inconsistent
+    /// `/proc/meminfo` is an error.
     #[cfg(target_os = "linux")]
     pub(crate) fn read(label: &'static str, root_label: &'static str) -> Result<Self, EngError> {
         Self::read_in(
@@ -133,8 +133,8 @@ impl HostFacts {
         }
     }
 
-    /// One line for a start line or a report: the budget and whether its cgroup clamp was
-    /// verified or the bare `MemAvailable` figure stands in for it.
+    /// One line for a startup line or a report. It shows the budget and whether the cgroup clamp
+    /// passed checking or bare `MemAvailable` stands in.
     pub(crate) fn provenance_note(&self) -> String {
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         match &self.provenance {
@@ -165,9 +165,9 @@ impl HostFacts {
         &self.provenance
     }
 
-    /// The verified path: finds the process's cgroup tree, verifies it and reads every limit on
-    /// the way to the root. Refuses when anything cannot be verified; [`HostFacts::read`] turns
-    /// that refusal into the bare figures.
+    /// The checked path finds the process's cgroup tree, checks it, and reads every limit on the
+    /// way to the root. It refuses for any failed check. [`HostFacts::read`] turns that refusal
+    /// into the bare figures.
     #[cfg(any(test, target_os = "linux"))]
     fn verified_in(
         label: &'static str,
@@ -187,8 +187,8 @@ impl HostFacts {
         Ok(facts)
     }
 
-    /// Private to `verified_in` except for the host tests of the memory plans, which build the
-    /// synthetic cgroup-clamped snapshot a start reads through `read` (the same seam).
+    /// Private to `verified_in` except for the host tests of the memory plans. Those tests build
+    /// the synthetic cgroup-clamped snapshot that a startup reads through `read` (the same seam).
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn from_meminfo(
         label: &'static str,
@@ -213,11 +213,10 @@ impl HostFacts {
         })
     }
 
-    /// These facts with `inactive_file` bytes of the cgroup's charge being reclaimable file cache:
-    /// the room the cgroup leaves a payload (`max - (current - inactive_file)`) grows by them, the
-    /// bytes it leaves unused do not.
-    /// These facts with `bytes` promised by the other live fifisrv processes
-    /// ([`super::host_ledger`]).
+    /// These facts with `inactive_file` bytes of the cgroup's charge as reclaimable file cache. The
+    /// room the cgroup leaves a payload (`max - (current - inactive_file)`) grows by those bytes.
+    /// The bytes the cgroup leaves unused do not grow. These facts with `bytes` promised by the
+    /// other live fifisrv processes ([`super::host_ledger`]).
     #[cfg(test)]
     pub(crate) fn with_others_promised(mut self, bytes: u64) -> Self {
         self.others_promised = bytes;
@@ -249,9 +248,9 @@ impl HostFacts {
             })
     }
 
-    /// [`HostFacts::budget`] less the bytes the other live fifisrv processes promised inside
-    /// their load window (the snapshot's figure and the live one, the larger): fails closed when
-    /// the host ledger directory is unreadable.
+    /// [`HostFacts::budget`] less the bytes the other live fifisrv processes promised inside their
+    /// load window. This uses the larger of the snapshot's figure and the live figure. It fails
+    /// closed for an unreadable host ledger directory.
     pub(crate) fn try_unreserved_budget(&self) -> Result<u64, EngError> {
         let live_promised = super::host_ledger::HostLedger::try_others_promised_bytes()?;
         Ok(self
@@ -282,11 +281,11 @@ impl HostFacts {
     /// and no more than the enclosing cgroup has left.
     ///
     /// The floor guards the rest of the host (the OS, other processes) from this one. A cgroup
-    /// limit already fences this process off from the host, so it is spent whole and the floor is
-    /// not charged inside it: a start under `MemoryMax=12G` plans against 12 GiB, not 4. The
-    /// promises of the other live fifisrv processes inside their load window
-    /// ([`super::host_ledger`]) are subtracted; what this process keeps back is not, so those
-    /// promises are never charged as this process's own terms.
+    /// limit already fences this process off from the host. Thus the limit is spent whole, and the
+    /// floor is not charged inside it. A startup under `MemoryMax=12G` plans against 12 GiB, not 4.
+    /// This method subtracts the promises of the other live fifisrv processes inside
+    /// their load window ([`super::host_ledger`]). It does not subtract what this process keeps
+    /// back, so those promises are never charged as this process's own terms.
     pub(crate) fn spare(&self) -> u64 {
         self.spare_unreserved().saturating_sub(self.others_promised)
     }
@@ -305,31 +304,32 @@ impl HostFacts {
         self.budget() - self.spare_unreserved()
     }
 
-    /// The host's memory at a load that measures a peak against the whole pool beside a plan:
-    /// the budget less the other engines' promises, the same promises [`HostFacts::spare`]
-    /// subtracts ([`super::host_ledger`]). While those promises stay within the spare this is
-    /// the spare and [`HostFacts::kept_back`] together; the window is never below zero.
+    /// The host's memory at a load that measures a peak against the whole pool beside a plan. It
+    /// equals the budget less the other engines' promises, the same promises [`HostFacts::spare`]
+    /// subtracts ([`super::host_ledger`]). While those promises stay within the spare, this equals
+    /// the spare and [`HostFacts::kept_back`] together. The window is never below zero.
     pub(crate) fn window(&self) -> u64 {
         self.budget().saturating_sub(self.others_promised)
     }
 
-    /// The resident set of this process when the facts were read; zero when it could not be.
+    /// The resident set of this process at fact-read time, or zero on a read failure.
     pub(crate) fn process_resident(&self) -> u64 {
         self.process_rss
     }
-    /// The bytes the other live fifisrv processes promised inside their load window when the
-    /// facts were read; zero when the ledger is off.
+    /// The bytes the other live fifisrv processes promised inside their load window at fact-read
+    /// time. Zero with the ledger off.
     pub(crate) fn others_promised(&self) -> u64 {
         self.others_promised
     }
 
-    /// What an admission that charges only its payload may spend: [`HostFacts::spare`], and
-    /// inside a binding cgroup (where no OS floor is charged) the cgroup's room less the shared
-    /// host margin for the heap, CUDA context and staging the process still grows.
+    /// What an admission that charges only its payload may spend: [`HostFacts::spare`]. Inside a
+    /// binding cgroup (with no OS floor charged), it may spend no more than the cgroup's room less
+    /// the shared host margin. That margin covers the heap, CUDA context, and staging the process
+    /// still grows.
     ///
-    /// The room is `max - (current - inactive_file)`: `memory.current` already holds the
-    /// process's resident set once, and the file cache a model read left behind is reclaimable,
-    /// so neither the resident set nor the cache is charged a second time.
+    /// The room is `max - (current - inactive_file)`. `memory.current` already holds the process's
+    /// resident set once. The file cache a model read left behind is reclaimable. Thus neither the
+    /// resident set nor the cache is charged a second time.
     pub(crate) fn payload_spare(&self) -> u64 {
         self.payload_spare_unreserved()
             .saturating_sub(self.others_promised)
@@ -343,8 +343,9 @@ impl HostFacts {
     }
 
     /// What the enclosing cgroup leaves a payload: its room (`max - (current - inactive_file)`)
-    /// less the shared host margin, or `None` when no cgroup limit binds. A store funded up to
-    /// this figure is never refused by [`HostFacts::admit_payload`] for the cgroup's sake.
+    /// less the shared host margin. Returns `None` without a binding cgroup limit.
+    /// [`HostFacts::admit_payload`] never refuses a store funded up to this figure for the
+    /// cgroup's sake.
     pub(crate) fn cgroup_payload_room(&self) -> Option<u64> {
         self.cgroup_room
             .map(|room| room.saturating_sub(super::HOST_MARGIN_BYTES))
@@ -369,9 +370,9 @@ impl HostFacts {
         self.admit_payload(required, label)
     }
 
-    /// The admission check for a payload (a store, a snapshot, a pinned pool): the payload must
-    /// fit [`HostFacts::payload_spare`], so the host margin is always charged beside
-    /// it and no caller can leave it out. The refusal names the caller.
+    /// The admission check for a payload (a store, a snapshot, a pinned pool). The payload must fit
+    /// [`HostFacts::payload_spare`]. Thus the host margin is always charged beside the payload,
+    /// and no caller can leave the margin out. The refusal names the caller.
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "the refusals are pinned by this module's tests")
@@ -417,19 +418,19 @@ impl HostFacts {
     /// Transactional, fail-closed host staging buffer growth:
     ///
     /// 1. Admits the **transient reallocation peak** (`needed` bytes for the new backing while the
-    ///    previous backing remains live) against [`Self::check_payload_headroom`] and publishes a
+    ///    previous backing remains live) against [`Self::check_payload_headroom`]. Publishes a
     ///    reversible `HostLedger` stage entry for the transition window.
     /// 2. Allocates the replacement backing via [`Vec::try_reserve_exact`] without mutating `buf`
-    ///    in place so any allocation failure leaves `buf` intact and rolls back the staged
+    ///    in place. Thus any allocation failure leaves `buf` intact and rolls back the staged
     ///    commitment unconditionally.
-    /// 3. Verifies the allocator's actual returned capacity (`replacement.capacity()`): any
+    /// 3. Checks the allocator's actual returned capacity (`replacement.capacity()`). Any
     ///    allocator rounding above `needed` must also pass [`Self::check_payload_headroom`] before
-    ///    the new backing is retained, failing closed otherwise.
-    /// 4. Copies the live prefix, swaps `*buf = replacement` (freeing the previous backing), and
-    ///    settles/withdraws the transient `HostLedger` stage commitment.
+    ///    retaining the new backing, failing closed otherwise.
+    /// 4. Copies the live prefix, swaps `*buf = replacement` (freeing the previous backing), then
+    ///    settles or withdraws the transient `HostLedger` stage commitment.
     ///
-    /// Returns `Ok(true)` when backing capacity grew, or `Ok(false)` when existing capacity
-    /// already sufficed.
+    /// Returns `Ok(true)` for grown backing capacity, or `Ok(false)` for sufficient
+    /// existing capacity.
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         allow(
@@ -477,10 +478,10 @@ impl HostFacts {
         self.admit_and_resize_exact_buf_with_hooks(buf, needed, what, alloc, |_| Ok(()))
     }
 
-    /// Transactional core with both a backing allocator hook and a pre-swap capacity admission
-    /// hook (`on_actual_cap`, called AFTER allocation and BEFORE `*buf = replacement`). If
-    /// `on_actual_cap` refuses (for example when `ResourceLedger` rejects allocator rounding above
-    /// `needed`), `replacement` is dropped and `buf` remains untouched.
+    /// Transactional core with both a backing allocator hook and a pre-swap capacity admission hook
+    /// (`on_actual_cap`, called AFTER allocation and BEFORE `*buf = replacement`). A refusal from
+    /// `on_actual_cap` (for example, `ResourceLedger` rejecting allocator rounding above `needed`)
+    /// drops `replacement` and leaves `buf` untouched.
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         allow(
@@ -549,10 +550,10 @@ impl HostFacts {
         Ok(true)
     }
 
-    /// The admission check for bytes that already include the process's own terms (a plan that
-    /// charges its heap, margin and staging itself, as the Flash-Next host plan does): they must
-    /// fit [`HostFacts::spare`]. A caller that charges only a payload uses
-    /// [`HostFacts::admit_payload`].
+    /// The admission check for bytes that already include the process's own terms. Such a
+    /// plan charges its heap, margin, and staging itself, as the Flash-Next host plan
+    /// does. Those bytes must fit [`HostFacts::spare`]. A caller that charges only a
+    /// payload uses [`HostFacts::admit_payload`].
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "the refusals are pinned by this module's tests")
@@ -611,12 +612,12 @@ impl HostFacts {
         Ok(())
     }
 
-    /// The one admission check, under the ledger lock: the other processes' promises are read
-    /// again there, since the facts were read before this decision, and a promise published in
-    /// between is charged here. The snapshot's own figure stays charged as well: its
+    /// The one admission check, under the ledger lock. This check reads the other processes'
+    /// promises again under the lock, because the facts were read before this decision. It charges
+    /// any promise published in between. The snapshot's own figure stays charged as well. Its
     /// `MemAvailable` predates any allocation a since-withdrawn promise stood for. Test builds
-    /// credit the owner's materialized bytes inside its own window back (`MemAvailable`
-    /// already lacks them); no production allocation reports inside a window yet.
+    /// credit back the owner's materialized bytes inside its own window, because `MemAvailable`
+    /// already lacks them. No production allocation reports inside a window yet.
     fn admit_within(
         &self,
         required: u64,
@@ -679,7 +680,8 @@ impl Drop for StagedHostTransition {
     }
 }
 
-/// This process's resident set in bytes (`VmRSS` of `<proc>/self/status`), 0 when unreadable.
+/// This process's resident set in bytes (`VmRSS` of `<proc>/self/status`), or 0 on an
+/// unreadable file.
 #[cfg(any(test, target_os = "linux"))]
 fn resident_set_bytes(proc: &std::path::Path) -> u64 {
     std::fs::read_to_string(proc.join("self/status"))
@@ -803,9 +805,10 @@ fn cgroup_remaining_in(
     Ok(minimum)
 }
 
-/// The tightest room of the cgroup and its ancestors with a memory limit, counting each one's
-/// reclaimable file cache (`inactive_file` of its `memory.stat`, zero when unreadable) as free:
-/// `max - (current - inactive_file)`. The same walk as [`cgroup_remaining_in`].
+/// The tightest room of the cgroup and its ancestors with a memory limit:
+/// `max - (current - inactive_file)`. This counts the reclaimable file cache
+/// (`inactive_file` of `memory.stat`, or zero on read failure) of each as free. This uses
+/// the same walk as [`cgroup_remaining_in`].
 #[cfg(any(test, target_os = "linux"))]
 fn cgroup_room_in(
     label: &'static str,

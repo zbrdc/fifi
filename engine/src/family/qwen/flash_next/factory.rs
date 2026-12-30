@@ -15,11 +15,11 @@ use std::path::Path;
 
 pub(crate) const FAMILY: &str = QWEN3_8_FLASH_NEXT.name;
 
-/// The most tokens of prompt plus completion that the server accepts for this family
-/// (`qsa::MAX_POSITIONS` of the resident decoder, matching the model's 262,144 trained positions
-/// and `settings::MAX_CUDA_CONTEXT`). `start.rs` compares it with `FlashExecutor::context_limit`
-/// when the engine thread opens the executor, so a changed decoder limit stops the load instead of
-/// misleading the 409 check.
+/// The most tokens of prompt plus completion that the server accepts for this family. This value is
+/// `qsa::MAX_POSITIONS` of the resident decoder, matching the model's 262,144 trained positions
+/// and `settings::MAX_CUDA_CONTEXT`. As the engine thread opens the executor, `start.rs` compares
+/// this limit with `FlashExecutor::context_limit`. Thus a changed decoder limit stops the load
+/// instead of misleading the 409 check.
 pub(crate) const CONTEXT_LIMIT: u32 = 262_144;
 
 use crate::family::executor::StartedEngine;
@@ -44,9 +44,9 @@ pub(crate) fn start_engine(
     .map(|(engine, _)| engine)
 }
 
-/// Starts one entry. The second element is the entry's resolved settings for a pack; a GGUF
-/// checkpoint has none (no manifest, no `config.json`) and answers `None`: its start plans from
-/// its own metadata and takes its own path, so no settings are made up for it.
+/// Starts one entry. The second element is the entry's resolved settings for a pack. A GGUF
+/// checkpoint has none (no manifest, no `config.json`) and answers `None`. Its start plans from its
+/// own metadata and takes its own path, so no settings are invented for it.
 pub(crate) fn start_engine_resolved(
     model_dir: &Path,
     tokenizer_dir: &Path,
@@ -224,8 +224,8 @@ fn launch(
     Ok((engine, bundle, CONTEXT_LIMIT))
 }
 
-/// A CUDA build serves Flash-Next on the card unless the entry sets `cuda_decode` to false, which
-/// it refuses: the MLX backend is not in this build.
+/// A CUDA build serves Flash-Next on the card. It refuses an entry that sets `cuda_decode` to
+/// false, because the MLX backend is not in this build.
 #[cfg(all(
     feature = "native-cuda",
     target_os = "linux",

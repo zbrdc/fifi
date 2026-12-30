@@ -1,10 +1,9 @@
-//! The disk tier behind a family's host prefix store. A family whose saved prefixes are copies
-//! in host memory (`PrefixStore<Snapshot, Path>`) describes them with a [`HostFamily`]: how many
-//! positions a snapshot covers, the bytes a reader sees, the layout of an entry in objects, and
-//! how to rebuild a snapshot from the bytes of a verified read. Everything else is here, once:
-//! when to spill (only past the watermark and while the host's memory is short), the write-behind
-//! in chunks, what a graceful stop writes, how a hit becomes an ordinary store entry, and how a
-//! damaged entry falls back. The family keeps its own store and its own restore.
+//! The disk tier behind a family's host prefix store. A family whose saved prefixes are copies in
+//! host memory (`PrefixStore<Snapshot, Path>`) describes them with a [`HostFamily`]. The
+//! description gives snapshot positions, reader-visible bytes, object layout, and rebuild logic
+//! from a checked read. Everything else lives here, once. This covers spill policy (past the
+//! watermark during short host memory), chunked write-behind, graceful-stop writes, hit promotion,
+//! and fallback on a damaged entry. The family keeps its own store and its own restore.
 
 use super::tier::{SharedStored, spill_picks_shared, stop_picks_shared};
 use super::{
@@ -57,15 +56,16 @@ pub(crate) trait HostFamily {
     /// What the disk may take of a snapshot, or `None` for one that cannot be written (an entry
     /// that is not kept in host memory).
     fn view(&self, snapshot: &Self::Snapshot) -> Option<SnapshotView>;
-    /// The slot to read `snapshot` from, for a family whose host copy is made on demand (its
-    /// state lives in device memory): the copy lives while the queued write holds the slot. Called
-    /// before a snapshot is queued for a write; an error leaves it out of the queue. Families
-    /// whose snapshot is host memory already keep the default, and the view's slot serves.
+    /// The slot to read `snapshot` from for a family that builds its host copy on demand
+    /// because its state lives in device memory. The copy lives while the queued write holds the
+    /// slot. The tier calls this method before queueing a snapshot for a write. An error leaves the
+    /// snapshot out of the queue. Families whose snapshot already lives in host memory keep the
+    /// default, and the view's slot serves.
     fn prepare(&self, _snapshot: &Self::Snapshot) -> Result<Option<Rc<dyn SlotBytes>>, EngError> {
         Ok(None)
     }
-    /// Incremental variant of [`Self::prepare`]: when `skip_prefix_rows > 0`, every `PageChunk`
-    /// object covering rows `< skip_prefix_rows` is already persisted on disk, so a device-backed
+    /// Incremental variant of [`Self::prepare`]. For `skip_prefix_rows > 0`, every `PageChunk`
+    /// object covering rows `< skip_prefix_rows` already resides on disk. Thus a device-backed
     /// family may read back only fixed state and attention rows `skip_prefix_rows..positions`.
     /// Defaults to [`Self::prepare`].
     fn prepare_incremental(
@@ -82,24 +82,24 @@ pub(crate) trait HostFamily {
     fn serializes_device_prepare(&self) -> bool {
         false
     }
-    /// The host memory a stored entry may still take, read now; `None` when it cannot be read, which
-    /// the spill check counts as short and a landing counts as room. The default is the room a save
-    /// of an entry is admitted against
-    /// ([`crate::family::mem::entry_room_bytes`]), so a read lands wherever the save of the same
-    /// entry was admitted; a family that runs under a memory budget of its own bounds it by what
-    /// the budget has left.
+    /// The host memory a stored entry may still take, read now. This method returns `None` for an
+    /// unreadable figure, which the spill check counts as short and a landing counts as room. The
+    /// default is the room a save of an entry is admitted against
+    /// ([`crate::family::mem::entry_room_bytes`]). Thus a read lands wherever a save of the same
+    /// entry is admitted. A family under its own memory budget bounds the figure by its remaining
+    /// memory budget.
     fn host_available(&self) -> Option<u64> {
         crate::family::mem::entry_room_bytes("kv disk")
     }
     /// The bytes of snapshots the host store may hold before the tier writes the oldest to disk,
-    /// when the family's planner funds one; `None` leaves the count watermark and the host's
+    /// for a family whose planner funds a figure. `None` leaves the count watermark and the host's
     /// free memory to decide.
     fn host_budget(&self) -> Option<u64> {
         default_host_budget(self.resident_bytes())
     }
-    /// The host bytes the engine already holds resident (what the default budget leaves out):
-    /// the process's resident set, which holds pinned buffers too; a family whose memory lives
-    /// outside it (the Mac's device arrays) reads its own figure.
+    /// The host bytes the engine already holds resident (excluded from the default budget). This is
+    /// the process's resident set, which includes pinned buffers. A family whose memory lives
+    /// outside that set (the Mac's device arrays) reads its own figure.
     fn resident_bytes(&self) -> u64 {
         crate::family::mem::process_resident_bytes()
     }
@@ -121,15 +121,15 @@ pub(crate) trait HostFamily {
     ) -> Result<Self::Landing, EngError>;
     /// Puts `part`, which belongs at `slab` of the entry's slab, into the landing.
     fn place(&self, landing: &mut Self::Landing, slab: usize, part: &[u8]) -> Result<(), EngError>;
-    /// Exposes the contiguous host backing slice of `landing` when available so `KvDisk` can
-    /// scatter verified objects directly in parallel without intermediate chunk copies.
+    /// Exposes the contiguous host backing slice of `landing` (where available) for direct
+    /// parallel scatter of checked objects by `KvDisk` without intermediate chunk copies.
     fn landing_bytes_mut(_landing: &mut Self::Landing) -> Option<&mut [u8]> {
         None
     }
-    /// Scoped alternative to [`Self::landing_bytes_mut`] for landings whose contiguous host
-    /// buffer sits behind interior mutability (e.g. DMA-pinned `RefCell<PinnedBuf>` slots).
-    /// Returns `Some(result)` if `read` ran against the backing slice, or `None` to fall back
-    /// to [`Self::place`].
+    /// Scoped alternative to [`Self::landing_bytes_mut`] for landings whose contiguous host buffer
+    /// sits behind interior mutability (for example DMA-pinned `RefCell<PinnedBuf>` slots).
+    /// Returns `Some(result)` after `read` runs against the backing slice. Returns `None` to fall
+    /// back to [`Self::place`].
     fn with_landing_bytes_mut<R>(
         _landing: &mut Self::Landing,
         _read: impl FnOnce(&mut [u8]) -> R,
@@ -142,7 +142,7 @@ pub(crate) trait HostFamily {
         landing: Self::Landing,
         positions: usize,
     ) -> Result<Self::Snapshot, EngError>;
-    /// Losslessly converts a verified legacy landing into a live canonical snapshot.
+    /// Losslessly converts a checked legacy landing into a live canonical snapshot.
     fn finish_legacy_landing(
         &mut self,
         _landing: Self::Landing,
@@ -154,8 +154,8 @@ pub(crate) trait HostFamily {
     }
 }
 
-/// The layout of an entry that is one object per part, the parts back to back in one slab in the
-/// order given: a family that cuts a snapshot per layer says how many bytes each layer takes.
+/// The layout of an entry with one object per part, placed back to back in one slab in the given
+/// order. A family that cuts a snapshot per layer supplies the byte size of each layer.
 pub(crate) fn object_per_part(part_bytes: &[usize]) -> SlabLayout {
     let mut at = 0;
     let objects = part_bytes
@@ -174,12 +174,11 @@ pub(crate) fn object_per_part(part_bytes: &[usize]) -> SlabLayout {
 
 pub(crate) use crate::alloc_zeroed_bytes;
 
-/// A landing in a vector of host memory, for a family whose snapshot is one: the layout is
-/// checked against the `available` host memory the family reads (the bound its own budget puts on
-/// it included) and the allocation is fallible. Uses OS `alloc_zeroed` so large buffers skip
-/// eager user-space zero-fill before restore overwrites them, keeping gaps safely zeroed and
-/// leaving untouched pages unfaulted on early failure or cancellation. Unknown availability counts
-/// as room.
+/// A landing in a vector of host memory for a family whose snapshot is one. The tier checks the
+/// layout against the `available` host memory the family reads, including its own budget bound. The
+/// allocation is fallible. It uses OS `alloc_zeroed` so large buffers skip eager user-space
+/// zero-fill before restore overwrites them. This keeps gaps safely zeroed and leaves untouched
+/// pages unfaulted on early failure or cancellation. Unknown availability counts as room.
 pub(crate) fn vec_landing(
     label: &str,
     layout: &SlabLayout,
@@ -220,8 +219,8 @@ fn kind_of(capture: Capture) -> SaveKind {
     }
 }
 
-/// A stored snapshot as a spill: `None` when it is too short to repay a read or its key is not
-/// the positions plus the pending token.
+/// A stored snapshot as a spill. Returns `None` for a snapshot too short to repay a read or with a
+/// key other than positions plus pending token.
 pub(crate) fn held_of<F: HostFamily>(
     family: &F,
     key: &[u32],
@@ -268,9 +267,9 @@ fn slab_bytes(layout: &SlabLayout) -> usize {
         .unwrap_or(0)
 }
 
-/// Plans the tier of `family_key`'s engines from the config member, the environment and the build
-/// default, and says in one line when it stays off. A malformed override stops the start; a
-/// directory that cannot be used is found later, when the tier opens, and leaves it off.
+/// Plans the tier of `family_key`'s engines from the config member, the environment, and the build
+/// default. Logs one line explaining an inactive tier. A malformed override stops startup. The tier
+/// finds an unusable directory later during open and stays off.
 pub(crate) fn plan_tier(
     settings: Option<&KvCacheSettings>,
     family_key: &'static str,
@@ -285,8 +284,8 @@ pub(crate) fn plan_tier(
     }
 }
 
-/// Like [`plan_tier`], but stays off unless `kv_cache` is explicitly configured (or opted in via
-/// environment), never auto-opening a default cache directory.
+/// Like [`plan_tier`], but stays off without explicit `kv_cache` configuration or environment
+/// opt-in. Never auto-opens a default cache directory.
 pub(crate) fn plan_tier_explicit(
     settings: Option<&KvCacheSettings>,
     family_key: &'static str,
@@ -328,11 +327,11 @@ pub(crate) fn plan_explicit_origin(
 }
 
 /// Conservative NVMe read throughput fallback (bytes/ms = 400 MB/s) before the first observed
-/// verified disk restore completes, plus fixed manifest/open/verification overhead (ms).
+/// checked disk restore completes, plus fixed manifest, open, and check overhead (ms).
 const WARMUP_DISK_READ_BYTES_PER_MS: f64 = 400_000.0;
 const DISK_READ_BASE_OVERHEAD_MS: f64 = 12.0;
 const DISK_READ_EWMA_ALPHA: f64 = 0.30;
-/// Faster downward EWMA adaptation applied once sustained read degradation is detected.
+/// Faster downward EWMA adaptation applied after detection of sustained read degradation.
 const DEGRADED_READ_EWMA_ALPHA: f64 = 0.50;
 /// Read throughput floor (220 MB/s, corresponding to `HEALTHY_DEFAULT_PROBE_FLOOR_BPS * 2.2`)
 /// below which consecutive slow restores are classified as sustained storage degradation.
@@ -342,9 +341,9 @@ const DEGRADED_READ_BYTES_PER_MS: f64 = 220_000.0;
 const DEGRADED_READ_STREAK_TRIGGER: u32 = 2;
 /// Consecutive healthy reads required to clear runtime storage degradation on a running engine.
 const HEALTHY_READ_STREAK_RECOVERY: u32 = 2;
-/// Minimum verified restore payload (4 MiB) before classifying a read as sustained storage
-/// degradation or persisting calibrated read throughput into the device profile, so tiny reads
-/// dominated by open/verify overhead do not skew sustained NVMe throughput calibration.
+/// Minimum checked restore payload (4 MiB) required before classifying a read as sustained storage
+/// degradation or saving calibrated read throughput into the device profile. This prevents tiny
+/// reads dominated by open and check overhead from skewing sustained NVMe throughput calibration.
 const PROFILE_READ_MIN_BYTES: u64 = 4 << 20;
 const MIN_DISK_READ_BYTES_PER_MS: f64 = 50_000.0;
 const MAX_DISK_READ_BYTES_PER_MS: f64 = 20_000_000.0;
@@ -352,12 +351,12 @@ const MAX_DISK_READ_BYTES_PER_MS: f64 = 20_000_000.0;
 /// Outcome of attempting to start an asynchronous disk promotion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AsyncPromoteStart {
-    /// No longer prefix exists on disk (or host RAM refused admission); proceed synchronously.
+    /// No longer prefix exists on disk, or host RAM refused admission. Proceed synchronously.
     NotNeeded,
-    /// Concurrent reader cap reached, same prefix is already being read, or combined in-flight
-    /// landing bytes would exceed host room; caller should queue/retry.
+    /// Concurrent reader cap reached, the same prefix is already being read, or combined in-flight
+    /// landing bytes would exceed host room. The caller should queue or retry.
     Busy,
-    /// Background NVMe read + SHA-256 verification has started under this opaque promotion ID.
+    /// Background NVMe read and SHA-256 check started under this opaque promotion ID.
     Started(u64),
 }
 
@@ -408,7 +407,7 @@ pub(crate) struct HostStoreDisk {
     /// Startup wall-promotion throughput prior (bytes/ms) derived from the O_DIRECT probe.
     warmup_read_bytes_per_ms: f64,
     /// Observed end-to-end NVMe promotion throughput EWMA (bytes/ms, including host landing
-    /// allocation + verified read), for tier-aware SLO admission.
+    /// allocation + checked read), for tier-aware SLO admission.
     ewma_read_bytes_per_ms: Option<f64>,
     /// Calibrated dual-regime restoration breakeven cost model (`T_restore + T_delta <= T_cold`).
     cost: super::cost::RestoreCostModel,
@@ -422,7 +421,7 @@ pub(crate) struct HostStoreDisk {
     read_dist: super::cost_model::ReadDistributionTracker,
     /// Running F3d.3 shadow-mode prediction accuracy and counterfactual audit counters.
     shadow_audit: super::cost_model::ShadowAuditCounters,
-    /// Total calibrated verified read samples observed (loaded + live).
+    /// Total calibrated checked read samples observed (loaded + live).
     observed_read_samples: u32,
     /// Consecutive slow reads observed below `DEGRADED_READ_BYTES_PER_MS` (hysteresis).
     degraded_read_streak: u32,
@@ -435,15 +434,15 @@ pub(crate) struct HostStoreDisk {
     cost_estimator: ResourceCostEstimator,
     /// Monotonic origin for `cost_estimator` sample ages.
     opened_at: Instant,
-    /// True when multiple concurrent sessions may issue competing async disk restores (reserves
-    /// 1 `ODirectRing` for a peer when solo); false for single-session serial executors so solo
-    /// restores may use the full `READ_WORKERS` ring pool.
+    /// True for multi-session configurations where concurrent sessions may issue competing async
+    /// disk restores. In solo reads, this reserves 1 `ODirectRing` for a peer. False for
+    /// single-session serial executors so solo restores may use the full `READ_WORKERS` ring pool.
     allow_concurrent_readers: bool,
-    /// Ring count used by the most recent verified async read, so single-ring CPU-SHA256-bound
-    /// reads (`~350-500 MB/s`) do not falsely cap multi-ring drive parallelism below 4 rings.
+    /// Ring count used by the most recent checked async read, so single-ring CPU-SHA256-bound reads
+    /// (`~350-500 MB/s`) do not falsely cap multi-ring drive parallelism below 4 rings.
     last_async_read_rings: usize,
-    /// Shared physical storage budget coordinated with Honeycomb NVMe spill when both derive from
-    /// the same `--kv-cache` directory/quota.
+    /// Shared physical storage budget coordinated with Honeycomb NVMe spill for tiers sharing the
+    /// same `--kv-cache` directory and quota.
     shared_budget: Option<Arc<super::SharedDiskBudget>>,
     /// Per-device shared cost and live contention handle coordinating with expert residency and
     /// Honeycomb session parking.
@@ -466,7 +465,7 @@ impl HostStoreDisk {
         Self::open_with_legacy(label, resolved, origin, load, None, retained)
     }
 
-    /// Opens the tier at `resolved`, optionally admitting verified reads from one compatible
+    /// Opens the tier at `resolved`, optionally admitting checked reads from one compatible
     /// `legacy` load identity for lossless read-time migration into the current schema.
     pub(crate) fn open_with_legacy(
         label: &'static str,
@@ -570,8 +569,8 @@ impl HostStoreDisk {
         self.cassette_bypass
     }
 
-    /// Validated disk-resident catalog entries for this load's namespace whose manifest and
-    /// object files exist on disk with exact expected sizes and fit `max_positions`.
+    /// Checked disk-resident catalog entries for this load's namespace whose manifest and object
+    /// files exist on disk with exact expected sizes and fit `max_positions`.
     pub(crate) fn verified_catalog_entries(
         &self,
         max_positions: usize,
@@ -582,7 +581,7 @@ impl HostStoreDisk {
         self.tier.cache.verified_catalog_entries(max_positions)
     }
 
-    /// Appends verified disk-resident catalog entries that are not already present in `out`.
+    /// Appends checked disk-resident catalog entries that are not already present in `out`.
     pub(crate) fn append_catalog_entries(
         &self,
         out: &mut Vec<crate::sched::slo::PrefixCatalogEntry>,
@@ -706,10 +705,10 @@ impl HostStoreDisk {
         self.shadow_audit
     }
 
-    /// Estimates end-to-end NVMe promotion latency (ms, including landing allocation and
-    /// verified read) for an entry of `bytes`, using observed wall throughput when calibrated
-    /// or the startup probe-seeded prior beforehand (capped conservatively if runtime write
-    /// failures have degraded this handle).
+    /// Estimates end-to-end NVMe promotion latency (ms, including landing allocation and checked
+    /// read) for an entry of `bytes`. Uses observed wall throughput after calibration, or the
+    /// startup probe-seeded prior beforehand. Before calibration, runtime write failures cap the
+    /// throughput prior conservatively on a degraded handle.
     pub(crate) fn estimate_read_ms(&self, bytes: u64) -> f64 {
         let base_rate = match self.ewma_read_bytes_per_ms {
             Some(ewma) => ewma,
@@ -836,9 +835,9 @@ impl HostStoreDisk {
         self.sync_cost_estimator();
     }
 
-    /// Configures whether this disk tier serves a single-session serial executor (`true` lets a
-    /// solo async NVMe restore check out the full `READ_WORKERS` ring pool; `false` reserves one
-    /// ring for an immediate competing restore when pooled concurrency is active).
+    /// Configures whether this disk tier serves a single-session serial executor. `true` lets a
+    /// solo async NVMe restore check out the full `READ_WORKERS` ring pool. `false` reserves one
+    /// ring for an immediate competing restore under pooled concurrency.
     pub(crate) fn set_single_session_mode(&mut self, single_session: bool) {
         self.allow_concurrent_readers = !single_session;
     }
@@ -965,8 +964,8 @@ impl HostStoreDisk {
         self.tier.pending()
     }
 
-    /// Copies a bounded part of the pending saves to the writer: a few MiB per call, which a
-    /// batching worker makes between ticks and an idle one every 2 ms.
+    /// Copies a bounded part of the pending saves (a few MiB per call) to the writer. A batching
+    /// worker calls this between ticks, and an idle worker calls it every 2 ms.
     pub(crate) fn pump<F: HostFamily>(&mut self, family: &F) {
         self.pump_phase(family, PumpPhase::Decode);
     }
@@ -1023,9 +1022,9 @@ impl HostStoreDisk {
     }
 
     /// Attaches the authoritative physical storage budget coordinated with Honeycomb NVMe spill
-    /// into [`KvDisk`] and syncs this tier's current live byte usage and eviction counter into it.
-    /// When Honeycomb reserves a non-zero NVMe quota on the same storage tier, preserves concurrent
-    /// reader ring headroom.
+    /// into [`KvDisk`] and syncs this tier's current live byte usage and eviction counter into
+    /// it. A non-zero Honeycomb NVMe quota on the same storage tier preserves concurrent reader
+    /// ring headroom.
     pub(crate) fn attach_shared_budget(&mut self, budget: Arc<super::SharedDiskBudget>) {
         if budget.kv_disk_quota_bytes() > 0 && budget.honeycomb_quota_bytes() > 0 {
             self.set_single_session_mode(false);
@@ -1035,8 +1034,9 @@ impl HostStoreDisk {
         self.sync_shared_budget();
     }
 
-    /// Returns the attached [`SharedDiskBudget`], initializing a `KvDisk`-scoped budget when none
-    /// was attached yet so non-Honeycomb paths share the exact same `ResourceLedger` NVMe sync.
+    /// Returns the attached [`SharedDiskBudget`]. With no budget attached yet, initializes a
+    /// `KvDisk`-scoped budget so non-Honeycomb paths share the exact same `ResourceLedger`
+    /// NVMe sync.
     pub(crate) fn ensure_shared_budget(&mut self) -> Arc<super::SharedDiskBudget> {
         if let Some(budget) = self.shared_budget.as_ref() {
             return Arc::clone(budget);
@@ -1047,8 +1047,8 @@ impl HostStoreDisk {
         budget
     }
 
-    /// Binds `ledger` onto this disk store's [`SharedDiskBudget`] (creating a `KvDisk`-scoped
-    /// shared budget when no Honeycomb budget is attached).
+    /// Binds `ledger` onto this disk store's [`SharedDiskBudget`]. Without an attached Honeycomb
+    /// budget, creates a `KvDisk`-scoped shared budget.
     pub(crate) fn attach_resource_ledger(
         &mut self,
         ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
@@ -1075,8 +1075,8 @@ impl HostStoreDisk {
         }
     }
 
-    /// [`Self::pump`] with the bytes to copy this call given by the caller: a decode token takes
-    /// a few MiB, a prefill piece or an idle poll many.
+    /// [`Self::pump`] with the byte count to copy this call given by the caller. A decode token
+    /// copies a few MiB, whereas a prefill piece or an idle poll copies many.
     pub(crate) fn pump_with<F: HostFamily>(&mut self, family: &F, budget: usize) {
         self.tier
             .pump(&|positions| family.layout(positions), budget);
@@ -1190,9 +1190,9 @@ impl HostStoreDisk {
         })
     }
 
-    /// After a save: when the store holds as many entries as the watermark and `short` says the
-    /// host's memory is short, queue the entries the next saves would push out. With memory to
-    /// spare the disk is not touched.
+    /// After a save, queues the entries the next saves would push out after the store reaches
+    /// the watermark and `short` reports short host memory. With memory to spare, the disk
+    /// stays untouched.
     pub(crate) fn spill_over_watermark<F: HostFamily>(
         &mut self,
         family: &F,
@@ -1221,12 +1221,12 @@ impl HostStoreDisk {
         }
     }
 
-    /// After a save: queues the oldest entries the host store holds beyond the bytes it may hold
-    /// (the operator's bound, or the family's budget) - every entry when the newest alone is
-    /// over it. Nothing happens without a bound. The least recently used entries go first and the
-    /// pinned roots last, since the store can release only the former; every entry's bytes count.
-    /// Spilling writes a copy to disk: the entry stays in the store, and its memory is released
-    /// only when the store evicts it.
+    /// After a save, queues the oldest entries the host store holds beyond its byte bound (the
+    /// operator's bound or the family's budget). A newest entry alone over the bound queues every
+    /// entry. Nothing happens without a bound. The least recently used entries go first and pinned
+    /// roots go last, because the store can release only the former. Every entry's bytes count.
+    /// Spilling writes a copy to disk. The entry stays in the store, and the store releases its
+    /// memory only on eviction.
     pub(crate) fn spill_over_budget<F: HostFamily>(&mut self, family: &F, store: &Store<F>) {
         let Some(budget) = self.host_bytes.or_else(|| family.host_budget()) else {
             return;
@@ -1247,8 +1247,8 @@ impl HostStoreDisk {
         }
     }
 
-    /// After a save: the entries over the byte bound go to disk, and when the host's memory is
-    /// short the entries the next saves would push out do too.
+    /// After a save, sends entries over the byte bound to disk. During short host memory, also
+    /// sends the entries the next saves would push out.
     pub(crate) fn spill_after_save<F: HostFamily>(&mut self, family: &F, store: &Store<F>) {
         self.spill_over_budget(family, store);
         let short = host_memory_is_short(
@@ -1259,9 +1259,9 @@ impl HostStoreDisk {
         self.spill_over_watermark(family, store, short);
     }
 
-    /// Immediately prepares and enqueues a specific saved snapshot for background NVMe
-    /// persistence (used when unified-memory retention admits a single copy in disk-backed
-    /// zero-COW mode so the checkpoint becomes durable even before host RAM pressure triggers).
+    /// Immediately prepares and enqueues a specific saved snapshot for background NVMe persistence.
+    /// Unified-memory retention uses this path after admitting a single copy in disk-backed
+    /// zero-COW mode, so the checkpoint becomes durable before host RAM pressure triggers.
     #[cfg_attr(
         not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
         allow(
@@ -1285,8 +1285,8 @@ impl HostStoreDisk {
     }
 
     /// Ensures `(key, tenant_scope)` is durably published in the NVMe catalog before releasing its
-    /// host RAM copy, queuing with `Reason::Stop` if needed and pumping until committed or
-    /// `timeout` expires.
+    /// host RAM copy. Queues an unqueued entry with `Reason::Stop` and pumps until commit
+    /// or `timeout` expiration.
     #[cfg_attr(
         not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
         allow(
@@ -1330,7 +1330,7 @@ impl HostStoreDisk {
         self.is_durably_published_in_scope(key, tenant_scope) && !self.tier.pending()
     }
 
-    /// Verifies single-session exclusivity, absence of active async disk readers, durable NVMe
+    /// Checks single-session exclusivity, absence of active async disk readers, durable NVMe
     /// publication, and absence of external live snapshot references before releasing host RAM.
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn ensure_entry_durable_for_release<F: HostFamily>(
@@ -1382,9 +1382,9 @@ impl HostStoreDisk {
         )
     }
 
-    /// Shared unified-memory post-restore RAM release over `parts`, dropping the duplicate RAM
-    /// handle only when single-session zero-COW applies and the entry is durably published without
-    /// active readers or extra live references.
+    /// Shared unified-memory post-restore RAM release over `parts`. Drops the duplicate RAM handle
+    /// only under single-session zero-COW mode for a durably published entry with no active readers
+    /// or extra live references.
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn release_zero_cow_parts<F: HostFamily>(
         parts: DiskParts<'_, F>,
@@ -1417,14 +1417,14 @@ impl HostStoreDisk {
             .unwrap_or(0)
     }
 
-    /// A graceful stop: writes the live tips that exist only in memory, newest first, within the
-    /// bound the tier derives from their bytes and the disk's write rate.
+    /// Graceful stop. Writes live tips that exist only in memory, newest first, within the time
+    /// bound derived from their bytes and the disk's write rate.
     pub(crate) fn drain<F: HostFamily>(&mut self, family: &F, store: &Store<F>) {
         self.drain_within(family, store, &drain_bound);
     }
 
-    /// [`Self::drain`] with the bound of the wait given by the caller (a test on a loaded host
-    /// does not want to be cut off by the disk's pace).
+    /// [`Self::drain`] with a caller-supplied wait bound. This avoids cutting off a test on a
+    /// loaded host at the disk's pace.
     pub(crate) fn drain_within<F: HostFamily>(
         &mut self,
         family: &F,
@@ -1471,9 +1471,9 @@ impl HostStoreDisk {
         self.sync_shared_budget();
     }
 
-    /// Before a restore: when the disk holds a longer stored prefix of `prompt` than the host
-    /// store does, reads it (verified in full) into host memory and stores it as an ordinary
-    /// entry, so the restore that follows finds it. A miss changes nothing.
+    /// Before a restore, checks for a longer stored prefix of `prompt` on disk than in the host
+    /// store. Reads a found prefix (checked in full) into host memory and stores it as an ordinary
+    /// entry for the following restore. A miss changes nothing.
     pub(crate) fn promote<F: HostFamily>(
         &mut self,
         family: &mut F,
@@ -1490,10 +1490,10 @@ impl HostStoreDisk {
         });
     }
 
-    /// Selects the fastest admissible disk candidate strictly longer than `store` for `prompt`,
-    /// applying the shared restoration breakeven cost gate (`T_restore + T_delta <= T_cold`) once
-    /// prefill and restore throughput have been calibrated. Preserves valid checkpoints on disk
-    /// when recomputation is estimated faster.
+    /// Selects the fastest admissible disk candidate strictly longer than `store` for `prompt`.
+    /// After prefill and restore throughput calibration, applies the shared restoration breakeven
+    /// cost gate (`T_restore + T_delta <= T_cold`). Preserves valid checkpoints on disk in cases
+    /// where the gate estimates recomputation as faster.
     fn select_promote_candidate<F: HostFamily>(
         &mut self,
         family: &F,
@@ -1581,7 +1581,7 @@ impl HostStoreDisk {
         Ok(Some((candidate, shape, total)))
     }
 
-    /// One lookup and read. Returns true when the entry failed its integrity check and was
+    /// One lookup and read. Returns true for an entry that failed its integrity check and was
     /// removed, so another candidate may serve the prompt.
     fn promote_once<F: HostFamily>(
         &mut self,
@@ -1686,8 +1686,8 @@ impl HostStoreDisk {
         false
     }
 
-    /// Pure in-memory check: longest prompt prefix (tokens) indexed on disk for this load, or `0`
-    /// when no matching prefix exists on disk (does no filesystem I/O).
+    /// Pure in-memory check. Returns the longest prompt prefix (tokens) indexed on disk for this
+    /// load, or `0` with no matching prefix on disk. Does no filesystem I/O.
     pub(crate) fn longest_disk_candidate_len(&self, prompt: &[u32]) -> usize {
         self.tier
             .cache
@@ -1695,7 +1695,7 @@ impl HostStoreDisk {
             .map_or(0, |candidate| candidate.key_len)
     }
 
-    /// Outcome recorded by the latest graceful-stop drain, if any.
+    /// Outcome recorded by the latest graceful-stop drain, or absent before any drain.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn last_drain_outcome(&self) -> Option<super::DrainOutcome> {
         self.tier.last_drain_outcome
@@ -1727,13 +1727,13 @@ impl HostStoreDisk {
         self.tier.is_healthy_for_default_enable()
     }
 
-    /// Starts an asynchronous background NVMe promotion for `prompt` when disk holds a longer
-    /// prefix than `store` and host memory admission permits the landing allocation.
+    /// Starts an asynchronous background NVMe promotion for `prompt`. Runs for a longer disk prefix
+    /// than `store` after host memory admission permits the landing allocation.
     ///
-    /// Concurrency is strictly bounded by `KvDisk::max_concurrent_async_reads()` (`2` on healthy
-    /// NVMe, clamped to `1` on slow drives), deduplicated by candidate SHA so two waking sessions
-    /// never read the same prefix twice, and memory-gated against `family.host_available()` less
-    /// all currently in-flight landing reservations so burst wakeups never overcommit host RAM.
+    /// `KvDisk::max_concurrent_async_reads()` strictly bounds concurrency (`2` on healthy NVMe,
+    /// clamped to `1` on slow drives). Deduplication by candidate SHA prevents two waking sessions
+    /// from reading the same prefix twice. Memory gating against `family.host_available()` less all
+    /// in-flight landing reservations prevents burst wakeups from overcommitting host RAM.
     pub(crate) fn begin_async_promote<F: HostFamily<Landing = Vec<u8>>>(
         &mut self,
         family: &F,
@@ -1876,10 +1876,10 @@ impl HostStoreDisk {
     /// Non-blocking poll across all active asynchronous NVMe promotions, returning every
     /// completed `(job_id, promoted_ok)`.
     ///
-    /// On a verified hit, inserts the snapshot into `store`, records per-key `tier.record_hit`
-    /// and read-rate EWMA, and emits `(job_id, true)`. On a corrupt or absent disk entry, removes
-    /// it (already done by `KvDisk`) and automatically starts the next shorter candidate up to
-    /// `PROMOTE_ATTEMPTS`.
+    /// On a checked hit, inserts the snapshot into `store`, records per-key `tier.record_hit`
+    /// and read-rate EWMA, and emits `(job_id, true)`. On a corrupt or absent disk entry,
+    /// removes it (already done by `KvDisk`) and automatically starts the next shorter candidate
+    /// up to `PROMOTE_ATTEMPTS`.
     pub(crate) fn poll_async_promotes<F: HostFamily<Landing = Vec<u8>>>(
         &mut self,
         family: &mut F,
@@ -2044,23 +2044,23 @@ enum AsyncCandidateStart {
     NotNeeded,
 }
 
-/// The host memory a stored entry may take: `system`, the room a save of an entry is admitted
-/// against, bounded by what a device budget `cap` has left beside the `active` bytes the engine
-/// holds (nothing when the engine holds more than the cap).
+/// The host memory a stored entry may take. This is `system` (the save admission room), bounded by
+/// what device budget `cap` leaves beside the `active` bytes the engine holds. That bound is zero
+/// bytes for an engine holding more than the cap.
 pub(crate) fn bounded_by_cap(system: Option<u64>, cap: u64, active: u64) -> Option<u64> {
     system.map(|bytes| bytes.min(cap.saturating_sub(active)))
 }
 
-/// The bytes of snapshots a host store may hold when no planner funds a figure: the shared
-/// planner's host figure ([`crate::family::mem::host_store_budget`]), which leaves out the OS
-/// floor, the `resident` bytes the engine holds and what a cgroup limit takes away.
-/// `None` when the machine's memory is unknown.
+/// The bytes of snapshots a host store may hold with no planner funding a figure. Uses the shared
+/// planner's host figure ([`crate::family::mem::host_store_budget`]). That figure excludes the OS
+/// floor, the `resident` bytes the engine holds, and what a cgroup limit removes. Returns `None`
+/// for unknown machine memory.
 pub(crate) fn default_host_budget(resident: u64) -> Option<u64> {
     crate::family::mem::host_store_budget(resident)
 }
 
-/// Which of the entries (oldest first, `sizes` bytes each) to write so the rest fit in `budget`
-/// bytes: the oldest ones, until what is left fits; all of them when none fits.
+/// Selects which entries (oldest first, `sizes` bytes each) to write so the rest fit in `budget`
+/// bytes. Picks the oldest entries until the remaining bytes fit, or every entry where none fits.
 pub(crate) fn over_budget_picks(sizes: &[u64], budget: u64) -> Vec<usize> {
     let mut left: u64 = sizes.iter().sum();
     let mut picks = Vec::new();
@@ -2088,10 +2088,10 @@ pub(crate) fn restore_tier(
     )
 }
 
-/// A family whose snapshot is read back into one vector of host memory and cut into one object
-/// per part: the layout (with the context check), the landing and the placing are provided; the
-/// family says how many bytes each part takes, what a snapshot looks like to the writer and what a
-/// filled vector becomes. Every `VecFamily` is a [`HostFamily`].
+/// A family whose snapshot reads back into one vector of host memory and splits into one object
+/// per part. The blanket implementation provides the layout (with the context check), the landing,
+/// and the placing. The family states byte size per part, writer snapshot view, and what a filled
+/// vector becomes. Every `VecFamily` is a [`HostFamily`].
 pub(crate) trait VecFamily {
     type Snapshot;
     type Path: PartialEq + Clone;
@@ -2099,13 +2099,13 @@ pub(crate) trait VecFamily {
     /// What the shared tier calls this engine in its log lines.
     const LABEL: &'static str;
 
-    /// The longest entry, in positions, a session of this load can hold; a longer one is refused.
+    /// The longest entry, in positions, a session of this load can hold. Refuses a longer entry.
     fn longest_entry(&self) -> usize;
     /// The bytes of each part (a layer) of an entry of `positions`, in order.
     fn part_bytes(&self, positions: usize) -> Result<Vec<usize>, EngError>;
-    /// The slab layout of an entry of `positions`; defaults to `ObjectRole::Pages` per part with
-    /// oversized objects (`> FIXED_STATE_STRIPE_BYTES`) split into prefix-stable stripes so all
-    /// `VecFamily` adopters unlock parallel verified reads and hash-first dedup.
+    /// The slab layout of an entry of `positions`. Defaults to `ObjectRole::Pages` per part. Splits
+    /// oversized objects (`> FIXED_STATE_STRIPE_BYTES`) into prefix-stable stripes so all
+    /// `VecFamily` adopters unlock parallel checked reads and hash-first dedup.
     fn slab_layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
         let mut layout = object_per_part(&self.part_bytes(positions)?);
         layout.stripe_large_objects();
@@ -2121,7 +2121,7 @@ pub(crate) trait VecFamily {
     fn view_of(&self, snapshot: &Self::Snapshot) -> Option<SnapshotView>;
     /// The snapshot a filled landing becomes.
     fn finish(&mut self, landing: Vec<u8>, positions: usize) -> Result<Self::Snapshot, EngError>;
-    /// Losslessly converts a verified legacy landing into a live canonical snapshot.
+    /// Losslessly converts a checked legacy landing into a live canonical snapshot.
     fn finish_legacy(
         &mut self,
         _landing: Vec<u8>,
@@ -2143,8 +2143,8 @@ pub(crate) trait VecFamily {
     fn resident(&self) -> u64 {
         crate::family::mem::process_resident_bytes()
     }
-    /// Whether the host has room to hold an entry of `positions` beyond what is stored; a family
-    /// that keeps a budget of its own for stored prefixes checks it here.
+    /// Whether the host has room to hold an entry of `positions` beyond what is stored. A family
+    /// with its own stored-prefix budget checks that room here.
     fn room_for(&self, _positions: usize) -> Result<(), EngError> {
         Ok(())
     }
@@ -2261,16 +2261,17 @@ impl<T: VecFamily> HostFamily for T {
     }
 }
 
-/// The three parts of an engine's disk tier that a call works on at once: the tier, the family
-/// view of the model, and the host store.
+/// The three parts of an engine's disk tier that a call works on at once. These are the tier, the
+/// family view of the model, and the host store.
 pub(crate) struct DiskParts<'a, F: HostFamily> {
     pub(crate) disk: &'a mut HostStoreDisk,
     pub(crate) family: F,
     pub(crate) store: &'a mut Store<F>,
 }
 
-/// An engine that keeps its saved prefixes in a host store with a [`HostStoreDisk`] behind it. It
-/// says how to take its own parts apart; every call the engine makes on the tier is provided.
+/// An engine that keeps its saved prefixes in a host store with a [`HostStoreDisk`] behind it.
+/// The engine supplies how to separate its own parts. This trait provides every call the engine
+/// makes on the tier.
 pub(crate) trait DiskOwner {
     type Snapshot;
     type Path: PartialEq + Clone;
@@ -2278,13 +2279,13 @@ pub(crate) trait DiskOwner {
     type Family<'a>: HostFamily<Snapshot = Self::Snapshot, Path = Self::Path>
     where
         Self: 'a;
-    /// What a restore needs from the session it restores into; nothing for a write.
+    /// What a restore needs from the session it restores into. Nothing for a write.
     type Restore: Copy;
 
     fn disk_ref(&self) -> Option<&HostStoreDisk>;
     fn disk_mut(&mut self) -> Option<&mut HostStoreDisk>;
-    /// The tier, the family and the store, or `None` when the tier is off. A restore passes what
-    /// it needs from the session; a write passes `None`.
+    /// The tier, the family, and the store, or `None` for an inactive tier. A restore passes
+    /// what it needs from the session. A write passes `None`.
     fn disk_parts(
         &mut self,
         restore: Option<Self::Restore>,
@@ -2292,17 +2293,17 @@ pub(crate) trait DiskOwner {
     /// The store path a restore looks entries up under.
     fn restore_path(&self) -> Self::Path;
 
-    /// After a save: queues the entries the next saves would push out when the host's memory is
-    /// short. With memory to spare the disk is not touched.
+    /// After a save, queues the entries the next saves would push out during short host memory.
+    /// With memory to spare, the disk is not touched.
     fn spill_after_save(&mut self) {
         if let Some(parts) = self.disk_parts(None) {
             parts.disk.spill_after_save(&parts.family, parts.store);
         }
     }
 
-    /// Spills entries past the byte bound / memory watermark, and when `force_entry` is true
-    /// (disk-backed zero-COW unified-memory retention) immediately queues `(key, kind)` from the
-    /// store for incremental NVMe persistence regardless of byte watermarks.
+    /// Spills entries past the byte bound and memory watermark. For true `force_entry` (disk-backed
+    /// zero-COW unified-memory retention), immediately queues `(key, kind)` from the store for
+    /// incremental NVMe persistence regardless of byte watermarks.
     #[cfg_attr(
         not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
         allow(
@@ -2327,8 +2328,8 @@ pub(crate) trait DiskOwner {
     }
 
     /// Ensures `(key, kind)` is durably published in the NVMe catalog and free of active disk
-    /// readers or non-exclusive live handles before releasing its host RAM copy.
-    /// Test support: queues the entries the next saves would push out as if the host were short.
+    /// readers or non-exclusive live handles before releasing its host RAM copy. Test support:
+    /// queues the entries the next saves would push out, treating the host as short.
     #[cfg(test)]
     fn spill_now(&mut self) {
         if let Some(parts) = self.disk_parts(None) {
@@ -2338,8 +2339,8 @@ pub(crate) trait DiskOwner {
         }
     }
 
-    /// Before a restore: reads a longer stored prefix of `prompt` than the store holds, when the
-    /// disk has one, into the store as an ordinary entry. A miss changes nothing.
+    /// Before a restore, reads a longer stored prefix of `prompt` than the store holds from disk
+    /// into the store as an ordinary entry. A miss changes nothing.
     fn promote_from_disk(&mut self, restore: Self::Restore, prompt: &[u32]) {
         let path = self.restore_path();
         if let Some(mut parts) = self.disk_parts(Some(restore)) {
@@ -2350,8 +2351,9 @@ pub(crate) trait DiskOwner {
     }
 
     /// One start line with the bytes of snapshots the host store may hold before the oldest go to
-    /// disk: the operator's bound, else the family's planner room or the machine's memory less
-    /// the OS floor, what the engine holds and what the enclosing cgroup limit leaves.
+    /// disk. Uses the operator's bound, or else the family's planner room. Without either, uses the
+    /// machine's memory minus the OS floor and what the engine holds, capped by what the enclosing
+    /// cgroup limit leaves.
     fn log_host_budget(&mut self) {
         if let Some(parts) = self.disk_parts(None)
             && parts.disk.host_bytes.is_none()
@@ -2410,14 +2412,14 @@ pub(crate) trait DiskOwner {
         }
     }
 
-    /// The tier facts of the restore that just covered `covered` tokens; `source` names where a
+    /// The tier facts of the restore that just covered `covered` tokens. `source` names where a
     /// restore served from memory came from.
     fn restore_tier_of(&mut self, covered: usize, source: Option<PrefixSource>) -> PrefixTier {
         restore_tier(self.disk_mut(), covered, source)
     }
 
     /// Feeds an observed prefill latency sample into the disk tier's restoration breakeven cost
-    /// model when the tier is enabled.
+    /// model for an enabled tier.
     fn record_prefill_sample_owner(&mut self, rows: usize, ms: f64) {
         if let Some(disk) = self.disk_mut() {
             disk.record_prefill_sample(rows, ms);
@@ -2425,9 +2427,9 @@ pub(crate) trait DiskOwner {
     }
 }
 
-/// Blanket-implemented off-thread NVMe promotion hooks for every [`DiskOwner`] whose family
-/// lands verified disk reads into host `Vec<u8>` buffers (`CardHost`, Gemma 4 `BoltServe`,
-/// Qwen3.6 MLX `Q36Executor`, and any shared `VecFamily` adapter).
+/// Blanket-implemented off-thread NVMe promotion hooks for every [`DiskOwner`] whose family lands
+/// checked disk reads into host `Vec<u8>` buffers (`CardHost`, Gemma 4 `BoltServe`, Qwen3.6 MLX
+/// `Q36Executor`, and any shared `VecFamily` adapter).
 pub(crate) trait AsyncDiskOwner: DiskOwner
 where
     for<'a> Self::Family<'a>: HostFamily<Landing = Vec<u8>>,

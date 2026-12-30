@@ -19,7 +19,7 @@ use crate::family::step::metal_serve::{
 };
 use crate::family::yarn_policy::{RopeScaleOverride, scaled_context_ceiling};
 
-/// Default context limit when serving Qwen3.6 via native Metal without an explicit config value.
+/// Default context limit for serving Qwen3.6 via native Metal without an explicit config value.
 /// 32,768 positions of FP16 KV across Qwen3.6's 10 attention layers take ~640 MiB.
 pub(crate) const METAL_Q36_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 
@@ -27,8 +27,8 @@ pub(crate) const METAL_Q36_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 /// Opt-in `FIFI_STEP_YARN_FACTOR` extends this ceiling up to `1_048_576` (524,288 at `2.0`).
 pub(crate) const METAL_Q36_MAX_CONTEXT_LIMIT: u32 = 262_144;
 
-/// Resolves the maximum admitted context limit for Qwen3.6 on native Metal, extending the native
-/// `262_144` ceiling when opt-in YaRN scaling (`FIFI_STEP_YARN_FACTOR`) is configured.
+/// Resolves the maximum admitted context limit for Qwen3.6 on native Metal. Configured opt-in YaRN
+/// scaling (`FIFI_STEP_YARN_FACTOR`) extends the native `262_144` ceiling.
 pub(crate) fn resolve_metal_q36_max_context_limit(yarn_override: Option<RopeScaleOverride>) -> u32 {
     scaled_context_ceiling(METAL_Q36_MAX_CONTEXT_LIMIT, yarn_override)
 }
@@ -49,9 +49,9 @@ const METAL_POLICY: MetalSelectionPolicy = MetalSelectionPolicy {
 /// Pure backend selection policy for Qwen3.6 on Apple Silicon with `native-metal`:
 /// - `FIFI_Q36_METAL=1`: force native Metal (routed MoE only).
 /// - `FIFI_Q36_METAL=0`: explicit rollback to MLX on all hardware and contexts.
-/// - Unset/empty: promote to native Metal only when the entry is routed MoE (`!is_dense`),
-///   carries `qwen35moe` GGUF weights, stays within the qualified native context ceiling
-///   (`<= 262_144` with no YaRN override), and runs on a qualified Apple M4 Max (`>= 28 GiB`
+/// - Unset/empty: promote to native Metal only for a routed MoE entry (`!is_dense`) that carries
+///   `qwen35moe` GGUF weights. Promotion also requires the qualified native context ceiling
+///   (`<= 262_144` with no YaRN override). It also requires a qualified Apple M4 Max (`>= 28 GiB`
 ///   Metal `recommendedMaxWorkingSetSize`). All other configurations retain MLX by default.
 pub(crate) fn resolve_q36_metal_selection(
     env_flag: Option<&str>,

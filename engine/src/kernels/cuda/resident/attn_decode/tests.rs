@@ -1,25 +1,25 @@
-//! Seam-1 device tests (3090) of the split-KV decode attention wrapper: the Rust wrapper against
-//! the C entry against the two kernels, compared with a plain f64 host reference.
+//! Seam-1 device tests (3090) of the split-KV decode attention wrapper. They test the Rust wrapper,
+//! the C entry, and the two kernels against a plain f64 host reference.
 //!
-//! The reference is written from the window and ring convention of the contract (token `t` is at
-//! position `P = kv_len - 1 + t` and sees `p <= P` with `P - p < window`; position `p` lives in row
-//! `p` or `p % ring`), not from the kernel. K and V are read from the same fp16 bits as the device.
-//! Cells that no token of a call may read are fp16 NaN, and `part` starts as NaN, so an
-//! out-of-range read poisons the result.
+//! The reference follows the window and ring convention of the contract, not the kernel. Token `t`
+//! is at position `P = kv_len - 1 + t` and sees `p <= P` with `P - p < window`. Position `p` lives
+//! in row `p` or `p % ring`. K and V are read from the same fp16 bits as the device. Cells that no
+//! token of a call may read are fp16 NaN. `part` is initialized as NaN, so an out-of-range read
+//! poisons the result.
 //!
-//! The device suite runs with `--test-threads=1`. The fixed combine order IS pinned bit-exactly
-//! by the T8 test at the end of this file: it owns its `part` scratch, reads it back after the
-//! launch and recomputes `attn_combine_k` on the host in split-index order.
+//! The device suite runs with `--test-threads=1`. The T8 test at the end of this file pins the
+//! fixed combine order bit-exactly. It owns its `part` scratch, reads it back after the launch,
+//! and recomputes `attn_combine_k` on the host in split-index order.
 //!
-//! Each refusal is checked by the text of its error, so a test fails when another check refuses
-//! the call instead of the one under test.
+//! Each refusal is checked by the text of its error. A different check refusing the call makes the
+//! test fail.
 
 use super::{AttnDecodeCall, AttnShape, AttnSpan, AttnSplit, attn_part_bytes};
 use crate::EngError;
 use crate::kernels::cuda::testkit::{self, Rng, f16_bits, f16_to_f32};
 use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
-/// The fallible upload of `bytes` for the Result-only device phases of this file: the shared
+/// The fallible upload of `bytes` for the Result-only device phases of this file. The shared
 /// `testkit` uploads panic, which must not happen while a device owner is alive.
 fn upload_bytes(ctx: &CudaContext, bytes: &[u8]) -> Result<DeviceBuffer, EngError> {
     ctx.upload(bytes)
@@ -45,8 +45,8 @@ fn read_bytes(ctx: &CudaContext, buffer: &DeviceBuffer, len: usize) -> Result<Ve
 
 /// Class E3: `max|d| <= 2^-17 * max(max|ref|, 1)` per head vector.
 const E3: f64 = 1.0 / 131_072.0;
-/// Two times the largest per-head query spread of the llama.cpp oracle dumps (1.691144648391655):
-/// a case with a larger `q` standard deviation is a stress case, held to a sanity bound only.
+/// Two times the largest per-head query spread of the llama.cpp oracle dumps (1.691144648391655). A
+/// case with a larger `q` standard deviation is a stress case, held to a sanity bound only.
 const IN_RANGE_QSD: f64 = 3.382;
 const STRESS_SANITY: f64 = 1e-2;
 /// An in-range maximum above 2^-19 is printed as a headroom warning.
@@ -133,8 +133,8 @@ struct Problem {
     v: Vec<u16>,
 }
 
-/// K or V of `spec`: pool draws in the rows some token reads, NaN elsewhere (all finite when
-/// `all_finite`, for calls whose `kv_len` is invalid).
+/// K or V of `spec`: pool draws in the rows some token reads, NaN elsewhere. With `all_finite` set,
+/// all entries are finite (for calls whose `kv_len` is invalid).
 fn cache(spec: &Spec, pool: &Pool, rng: &mut Rng, all_finite: bool) -> Vec<u16> {
     let readable = if all_finite {
         vec![true; spec.cache_rows]
@@ -156,8 +156,8 @@ fn cache(spec: &Spec, pool: &Pool, rng: &mut Rng, all_finite: bool) -> Vec<u16> 
     out
 }
 
-/// `q` is N(0, 1) times `qsd`; the q half of each projection head is NaN (the kernel must read
-/// only the gate half), the gate half is N(0, 1).
+/// `q` is N(0, 1) times `qsd`. The q half of each projection head is NaN (the kernel must read only
+/// the gate half). The gate half is N(0, 1).
 fn problem(spec: &Spec, pool: &Pool, all_finite: bool) -> Problem {
     let mut rng =
         Rng::new(0x5eed ^ u64::from(spec.kv_len.unsigned_abs()) ^ ((spec.m as u64) << 40));
@@ -324,8 +324,8 @@ impl Rig {
         Self::try_new().expect("the device rig")
     }
 
-    /// The fallible construction of the rig, for the Result-only device phases: a failure
-    /// returns after the context has dropped, so no owner is alive when the phase propagates.
+    /// The fallible construction of the rig, for the Result-only device phases. A failure returns
+    /// after the context drops, leaving no live owner during propagation.
     fn try_new() -> Result<Self, EngError> {
         let ctx = CudaContext::new()?;
         let stream = ctx.stream()?;
@@ -470,8 +470,8 @@ fn attn_decode_matches_the_host_reference_for_sixteen_query_heads_per_kv_head() 
     report("T1c", &outcomes);
 }
 
-/// The MiniCPM5 step's geometry: 16 query heads over one kv head at head size 128, a 37-row
-/// cache, 128 splits and mild queries, at the row and key counts of its chunks.
+/// The MiniCPM5 step's geometry: 16 query heads over one kv head at head size 128. It uses a 37-row
+/// cache, 128 splits, and mild queries at the row and key counts of its chunks.
 #[test]
 fn attn_decode_matches_the_host_reference_for_the_minicpm5_chunk_geometry() {
     if !testkit::device_present(
@@ -753,9 +753,9 @@ fn attempt(rig: &Rig, other: &Rig, plan: &Plan) -> (Result<(), EngError>, Vec<u8
 type Edit = fn(&mut Plan);
 type Row = (&'static str, &'static str, Edit);
 
-/// Rows of T4: label, text the refusal must contain, edit. Every edit starts from `Plan::base()`
-/// and sizes the buffers for the geometry it changes (`fit`); the scalar bound checks come before
-/// the size checks, so the `2^31` rows keep the base buffers.
+/// Rows of T4: label, text the refusal must contain, edit. Every edit derives from `Plan::base()`
+/// and sizes the buffers for the geometry it changes (`fit`). The scalar bound checks come
+/// before the size checks, so the `2^31` rows keep the base buffers.
 #[rustfmt::skip]
 fn refusals() -> Vec<Row> {
     const BIG: usize = 1 << 31;
@@ -884,7 +884,7 @@ struct WordRig<'r> {
 }
 
 impl WordRig<'_> {
-    /// Sets the length word and restores the scratch and the output to their start image (host
+    /// Sets the length word and restores the scratch and the output to their initial image (host
     /// writes, outside any window).
     fn set(&self, len: i32) {
         let stream = self.stream;
@@ -926,9 +926,9 @@ impl WordRig<'_> {
     }
 }
 
-/// T7: one `attn_decode` captured and replayed at kv_len 10, 100, 33, 1024, 2048, 1 and 777, with
-/// the device word rewritten between replays, equals the eager launch at that length byte for
-/// byte, on a two-node graph (the split-KV pair).
+/// T7 captures one `attn_decode` on a two-node graph (the split-KV pair) and replays it with the
+/// device word rewritten between replays. At kv_len 10, 100, 33, 1024, 2048, 1 and 777, each replay
+/// equals the eager launch at that length byte for byte.
 #[test]
 fn attn_decode_inside_a_capture_follows_the_word() {
     if !testkit::device_present("attn_decode_inside_a_capture_follows_the_word") {
@@ -1003,8 +1003,9 @@ enum Skew {
     FirstSplit(f32),
     NearHot(f32),
 }
-/// Host data of one T8 case: `q`, the projection (empty without the gate), the K and V bits and
-/// the f64 score gap a skew opens between the first split's max and the others' (0.0 without).
+/// Host data of one T8 case: `q`, the projection (empty without the gate), and the K and V bits.
+/// It also holds the f64 score gap a skew opens between the first split's max and the others'
+/// (0.0 without).
 struct CombineCase {
     spec: Spec,
     q: Vec<f32>,
@@ -1014,9 +1015,9 @@ struct CombineCase {
     skew_gap: f64,
 }
 
-/// The device `split_plan` (attn_decode.cu) replicated on the host, so the test reads exactly
-/// the `n_active` cells per (token, kv head) that `attn_combine_k` merged: `chunk` is a multiple
-/// of the 32-key tile, `n_active` splits of `chunk` keys cover `n_keys`.
+/// Host replica of the device `split_plan` (attn_decode.cu). It lets the test read exactly the
+/// `n_active` cells per (token, kv head) that `attn_combine_k` merged. `chunk` is a multiple of the
+/// 32-key tile, and `n_active` splits of `chunk` keys cover `n_keys`.
 fn host_split_plan(n_keys: usize, split: &AttnSplit) -> (usize, usize) {
     let want = n_keys.div_ceil(split.min_keys);
     let n_split = want.max(1).min(split.max_splits);
@@ -1024,30 +1025,30 @@ fn host_split_plan(n_keys: usize, split: &AttnSplit) -> (usize, usize) {
     (chunk, n_keys.div_ceil(chunk))
 }
 
-/// One T8 case. Every readable K row holds one key vector, so every key of every active split
-/// scores the same bits per (token, head) and the partial maxima `m_s` are all equal: every
+/// One T8 case. Every readable K row holds one key vector. Thus every key of every active split
+/// scores the same bits per (token, head), and the partial maxima `m_s` are all equal. Every
 /// combine weight is `expf(0) = 1`, exact on the device and on the host. With
-/// `Skew::FirstSplit(f)` (`uniform_q` then repeats one `q` row over every head, so the scaled
-/// split is the top split for every head at once) the rows of the first active split hold `f`
-/// times the vector instead and every other weight underflows `expf` to `+0` on both sides;
-/// `skew_gap` carries the score gap the caller asserts. V stays random per row, so the
-/// accumulators `a_{s,d}` are comparable, unordered sums and the sum order decides the bits.
-/// The gate half of the projection is 0 (`sigmoid(0) = 1/2` exactly); the q half stays NaN.
+/// `Skew::FirstSplit(f)`, the rows of the first active split hold `f` times the vector instead.
+/// Every other weight underflows `expf` to `+0` on both sides. `uniform_q` repeats one `q` row over
+/// every head, so the scaled split is the top split for every head at once. `skew_gap` carries the
+/// score gap the caller asserts. V stays random per row, so the accumulators `a_{s,d}` are
+/// comparable, unordered sums and the sum order decides the bits. The gate half of the projection
+/// is 0 (`sigmoid(0) = 1/2` exactly). The q half stays NaN.
 ///
-/// With `Skew::NearHot(f)` the FIRST row of every split holds `f` times the vector, the next
-/// `28 >> split` rows `f * 1023/1024` times it (one f16 step of 2^-10 below the hot bits, so
-/// their scores sit a small `delta` under the tied split maximum), and every other row the
-/// plain vector: the split maxima stay tied at the hot bits (every combine weight exactly
-/// `expf(0) = 1`) while the near-hot probabilities make `l_s = 1 + (28 >> split) * expf(-delta)`
-/// distinct f32 values a factor of two apart - 1.3 to 10 - so partial sums of the L chain round
-/// on different ulp grids in different orders and the L sum alone re-rounds under a reversed
-/// order (the uniform cases' `l_s` are the integer key counts of the chunks, order-blind, and
-/// near-equal `l_s` can round the same in both orders). The plain rows sit `skew_gap` below the
-/// hot rows, far past the `expf` underflow line, so only the hot and near-hot keys shape the
-/// partials. Every near-hot case draws `q` positive per query head and its keys positive, so
-/// `dot(q, k) > 0` for every head: the hot row leads every head's split at once while each
-/// head's own score sets its near-hot delta. The `l_s` set therefore differs per head (the
-/// `uniform_q` case below would put every head on one `l_s` set).
+/// With `Skew::NearHot(f)`, the FIRST row of every split holds `f` times the vector. The next
+/// `28 >> split` rows hold `f * 1023/1024` times it, one f16 step of 2^-10 below the hot bits.
+/// Their scores therefore sit a small `delta` under the tied split maximum. Every other row holds
+/// the plain vector. The split maxima stay tied at the hot bits, so every combine weight is exactly
+/// `expf(0) = 1`. The near-hot probabilities make `l_s = 1 + (28 >> split) * expf(-delta)` distinct
+/// f32 values a factor of two apart (1.3 to 10). Partial sums of the L chain thus round on
+/// different ulp grids in different orders. The L sum alone therefore re-rounds under a reversed
+/// order. The uniform cases' `l_s` are the integer key counts of the chunks, which are order-blind.
+/// Near-equal `l_s` values can also round the same in both orders. The plain rows sit `skew_gap`
+/// below the hot rows, far past the `expf` underflow line. Thus only the hot and near-hot keys
+/// shape the partials. Every near-hot case draws `q` positive per query head and its keys positive,
+/// so `dot(q, k) > 0` for every head. The hot row leads every head's split at once while each
+/// head's own score sets its near-hot delta. The `l_s` set therefore differs per head. By contrast,
+/// the `uniform_q` case below would put every head on one `l_s` set.
 fn combine_case(spec: &Spec, pool: &Pool, uniform_q: bool, skew: Skew) -> CombineCase {
     let mut rng =
         Rng::new(0xb1a5 ^ u64::from(spec.kv_len.unsigned_abs()) ^ ((spec.m as u64) << 32));
@@ -1165,10 +1166,10 @@ fn combine_case(spec: &Spec, pool: &Pool, uniform_q: bool, skew: Skew) -> Combin
     }
 }
 
-/// Uploads one case, queues one `attn_decode` through the wrapper, drains the stream and reads
-/// `out` and the owned `part` scratch back. Returns plain host vectors; every device owner is
-/// dropped before the return, so the caller's assertions never panic inside a live backend (a
-/// drop while panicking latches the backend).
+/// Uploads one case, queues one `attn_decode` through the wrapper, drains the stream, and reads
+/// `out` and the owned `part` scratch back. Returns plain host vectors. Every device owner is
+/// dropped before the return, so the caller's assertions never panic inside a live backend. A drop
+/// while panicking latches the backend.
 fn launch_combine(rig: &Rig, case: &CombineCase) -> Result<(Vec<f32>, Vec<f32>), EngError> {
     let (ctx, spec) = (&rig.ctx, &case.spec);
     let part_bytes = attn_part_bytes(
@@ -1208,10 +1209,10 @@ fn launch_combine(rig: &Rig, case: &CombineCase) -> Result<(Vec<f32>, Vec<f32>),
     Ok((out, part))
 }
 
-/// Host replica of `attn_combine_k` in f32 from the read-back `part`, for every token and head:
-/// the block max over the active splits, `w_s = expf(m_s - M)` as `f32::exp` (see the T8 test
-/// doc), the L and A sums as `mul_add` chains in split-index order (`fmaf` on the device), then
-/// the division and the gate. Returns `out` as `[m][n_head][head_dim]`.
+/// Host replica of `attn_combine_k` in f32 from the read-back `part`, for every token and head. It
+/// computes the block max over the active splits, and `w_s = expf(m_s - M)` as `f32::exp` (see the
+/// T8 test doc). It sums L and A as `mul_add` chains in split-index order (`fmaf` on the device).
+/// Then it applies the division and the gate. Returns `out` as `[m][n_head][head_dim]`.
 fn host_combine(spec: &Spec, proj: Option<&[f32]>, part: &[f32]) -> Vec<f32> {
     let (m, heads, kv_heads, d) = (spec.m, spec.n_head, spec.n_kv_head, spec.head_dim);
     let splits = spec.split.max_splits;
@@ -1266,8 +1267,8 @@ struct CombineOutcome<'a> {
     part: Vec<f32>,
 }
 
-/// The T8 device phase: one launch per case, every owner dropped with the `Rig` before the
-/// plain outcomes return, so the assertions below never run inside a live backend.
+/// The T8 device phase: one launch per case. Every owner is dropped with the `Rig` before the plain
+/// outcomes return. Thus the assertions below never run inside a live backend.
 fn combine_device_phase<'a>(
     cases: impl IntoIterator<Item = &'a T8Case>,
 ) -> Result<Vec<CombineOutcome<'a>>, EngError> {
@@ -1280,10 +1281,10 @@ fn combine_device_phase<'a>(
     Ok(outcomes)
 }
 
-/// The combine's L sums of one case, in f32, from the device partials of `part`: the exact
-/// block max over the active splits, the weights `expf(m_s - M)` and the `fmaf` chain exactly
-/// as `attn_combine_k` sums them (`L = fmaf(l_s, w_s, L)`). One `(index, reversed)` pair per
-/// (token, query head); the case is blind to the L order when every pair is bit-equal.
+/// The combine's L sums of one case, in f32, from the device partials of `part`. It takes the exact
+/// block max over the active splits and the weights `expf(m_s - M)`. It runs the `fmaf` chain
+/// exactly as `attn_combine_k` sums it (`L = fmaf(l_s, w_s, L)`). Returns one `(index, reversed)`
+/// pair per (token, query head). A case whose pairs are all bit-equal is blind to the L order.
 fn combine_l_orders(spec: &Spec, part: &[f32]) -> Vec<(f32, f32)> {
     let (m, heads, kv_heads) = (spec.m, spec.n_head, spec.n_kv_head);
     let splits = spec.split.max_splits;
@@ -1319,27 +1320,28 @@ fn combine_l_orders(spec: &Spec, part: &[f32]) -> Vec<(f32, f32)> {
 /// T8: the split-combine ORDER of `attn_decode`, pinned bit-exactly against the case's own
 /// partials (git-db made this pin required for the fp16 KV path).
 ///
-/// The test owns the `part` scratch it passes to the kernel, reads `out` and `part` back after
-/// the launch and recomputes the combine on the host in f32 exactly as `attn_combine_k` does
-/// (max over the active splits, the L and A `fmaf` sums in split-index order, the division,
-/// the gate); the device `out` must be BIT-equal (`to_bits`) element by element.
+/// The test owns the `part` scratch it passes to the kernel and reads `out` and `part` back
+/// after the launch. It recomputes the combine on the host in f32 exactly as `attn_combine_k` does.
+/// It computes the max over the active splits, the L and A `fmaf` sums in split-index order, the
+/// division, and the gate. The device `out` must be BIT-equal (`to_bits`) element by element.
 ///
-/// Which `expf` the device uses, and why no ulp tolerance is needed: the build compiles
-/// `inference_cuda_native` WITHOUT `-use_fast_math` (engine/build.rs; only the vendored MMQ
-/// objects take it), so the device `expf` is the accurate CUDA `expf` of libdevice, not `__expf`.
-/// CUDA's `expf` does not round like the host `f32::exp` (glibc) on generic inputs, so a generic
-/// case could not be bit-pinned at all (the fallback would be a tolerance of at most 2 ulps).
-/// The data instead keeps every weight `expf`-exact, so the replica is exact and the assert is
-/// bit-equality: the uniform cases give every active split the same max-score bits, so every
-/// weight is `expf(0) = 1` on both sides, and the skewed case scales one split's keys up so far
-/// (`skew_gap >= 120`, far past the `x <= -104` where `expf` underflows to `+0`) that every
-/// other weight is exactly `+0` on both sides; the near-hot cases' plain rows sit the same gap
-/// below their tied hot rows. `fmaf` mirrors `mul_add`, the division is IEEE
-/// on both, and the gate is 0, so `sigmoid(0) = 1/2` exactly; nothing else in the combine has a
-/// device intrinsic. Reversing the two index-order sums re-rounds the A sums of the uniform cases
-/// and the L sum of the near-hot cases, and fails the bit assert. Each near-hot case is probed
-/// first: the reversed L of its own device partials must differ in at least one bit, so a case
-/// that cannot see the L order fails the probe instead of passing the bit comparison vacuously.
+/// Which `expf` the device uses, and why no ulp tolerance is needed. The build compiles
+/// `inference_cuda_native` WITHOUT `-use_fast_math` (engine/build.rs). Only the vendored MMQ
+/// objects take that flag. Thus the device `expf` is the accurate CUDA `expf` of libdevice, not
+/// `__expf`. CUDA's `expf` does not round like the host `f32::exp` (glibc) on generic inputs. A
+/// generic case could not be bit-pinned at all, so the fallback would be a tolerance of at most
+/// 2 ulps. The data instead keeps every weight `expf`-exact, so the replica is exact and the assert
+/// is bit-equality. The uniform cases give every active split the same max-score bits, so every
+/// weight is `expf(0) = 1` on both sides. The skewed case scales one split's keys up so far
+/// that the score gap is `skew_gap >= 120`. That lies far past `x <= -104`, where `expf`
+/// underflows to `+0`. Thus every other weight is exactly `+0` on both sides. The near-hot
+/// cases' plain rows sit the same gap below their tied hot rows. `fmaf` mirrors `mul_add`, the
+/// division is IEEE on both, and the gate is 0, so `sigmoid(0) = 1/2` exactly. Nothing else in the
+/// combine has a device intrinsic. Reversing the two index-order sums re-rounds the A sums of the
+/// uniform cases and the L sum of the near-hot cases. That reversal fails the bit assert. Each
+/// near-hot case is probed first: the reversed L of its own device partials must differ in at least
+/// one bit. Thus a case that cannot see the L order
+/// fails the probe instead of passing the bit comparison vacuously.
 #[test]
 fn attn_decode_combine_is_bit_equal_to_an_index_order_host_combine_of_its_partials() {
     if !testkit::device_present(

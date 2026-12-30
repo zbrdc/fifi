@@ -3,16 +3,16 @@
 //!
 //! - [`config`]: the model dimensions from the metadata, in the structure the EXL3 pack's
 //!   `config.json` fills.
-//! - [`tensors`]: every tensor of the file mapped to a field of the executor's weight
-//!   structures, with the form the device holds it in and the types no CUDA kernel reads yet.
+//! - [`tensors`]: maps every tensor of the file to a field of the executor's weight structures. It
+//!   records the form the device holds it in and the types no CUDA kernel reads yet.
 //! - [`ngram`]: the n-gram memory, rows read and decoded on demand.
-//! - [`plan`]: the memory plan for the whole file on a card and a host, through the same
-//!   tier planner as the EXL3 pack.
+//! - [`plan`]: the memory plan for the whole file on a card and a host, through the same tier
+//!   planner as the EXL3 pack.
 //!
-//! [`GgufModel::open`] takes a `.gguf` file or a directory holding one. The routed experts
-//! (about 50 GB at 3 bpw) and the n-gram table (28.8 GB) stay in the files; the plan places
-//! experts in video memory, in pinned host memory, or reads them from the files on a miss,
-//! whichever the host memory allows.
+//! [`GgufModel::open`] takes a `.gguf` file or a directory holding one. The routed experts (about
+//! 50 GB at 3 bpw) and the n-gram table (28.8 GB) stay in the files. The plan places experts in
+//! video memory or pinned host memory, or reads them from the files on a miss. The choice depends
+//! on what host memory allows.
 
 #![cfg_attr(
     not(test),
@@ -126,7 +126,7 @@ fn upload_native_head(
     Ok(crate::family::project::cuda::CudaWeight::Native { name, weight })
 }
 
-/// Concatenate validated half-precision query then key rows with bounded host staging.
+/// Concatenate checked half-precision query then key rows with bounded host staging.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn upload_indexer_pair(
     weights: &GgufWeights,
@@ -198,13 +198,13 @@ pub(crate) struct GgufModel {
 
 impl GgufModel {
     /// Opens the Flash-Next GGUF at `model` (a `.gguf` file, one shard of a split set, or a
-    /// directory). `Ok(None)` when the path holds no GGUF of this architecture, so the EXL3
-    /// loader can take it; a directory with several GGUF files opens the largest one of the
-    /// architecture. A GGUF file that cannot be opened is skipped with a log line naming it,
-    /// unless its file name or the start of its header says `qwen4exp` (or it is a shard of a
-    /// set whose first shard does): that one is an error naming why, because the model is
-    /// there and unusable. A partial download of another model beside an EXL3 pack therefore
-    /// leaves the pack's start alone.
+    /// directory). It returns `Ok(None)` for a path that holds no GGUF of this architecture, so the
+    /// EXL3 loader can take it. For a directory with several GGUF files, it opens the largest file
+    /// of this architecture. A GGUF file that cannot be opened is skipped with a log line naming
+    /// it. The exception is a file whose name or header start says `qwen4exp`, or a shard of a set
+    /// whose first shard does. For that file, this method returns an error naming why, because the
+    /// model is there and unusable. A partial download of another model beside an EXL3 pack
+    /// therefore leaves the pack's start alone.
     pub(crate) fn open(model: &Path) -> Result<Option<Self>, EngError> {
         let Ok((_, files)) = gguf_select::candidates(model) else {
             return Ok(None);
@@ -318,10 +318,10 @@ impl GgufModel {
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 impl GgufModel {
-    /// Stage one complete DeltaNet mixer in the executor's native/F32 layouts.
-    /// The existing role-specific loaders validate shapes and layout and own partial
-    /// uploads on error. The caller owns the returned buffers and stream ordering.
-    /// This helper does not enable GGUF execution or account for admission scratch.
+    /// Stage one complete DeltaNet mixer in the executor's native/F32 layouts. The existing
+    /// role-specific loaders check shapes and layout and own partial uploads on error. The caller
+    /// owns the returned buffers and stream ordering. This helper does not enable GGUF execution
+    /// or account for admission scratch.
     pub(in super::super) fn upload_delta_trunk(
         &self,
         layer: usize,
@@ -463,9 +463,9 @@ impl GgufModel {
         .collect()
     }
 
-    /// Stage DeltaNet output in grouped columns when heads align to encoded blocks.
-    /// When a block crosses heads, retain the stored tiled order: the GGUF decode mixer
-    /// tiles its activation before projection rather than changing quantization scales.
+    /// Stage DeltaNet output in grouped columns for heads aligned to encoded blocks. For a block
+    /// that crosses heads, retain the stored tiled order. The GGUF decode mixer tiles its
+    /// activation before projection rather than changing quantization scales.
     pub(in super::super) fn upload_delta_out(
         &self,
         layer: usize,
@@ -531,8 +531,8 @@ impl GgufModel {
         })
     }
 
-    /// Upload the mapped output head in native GGUF layout under the executor's key.
-    /// This is one staged trunk component; it does not enable GGUF execution.
+    /// Upload the mapped output head in native GGUF layout under the executor's key. This is one
+    /// staged trunk component. It does not enable GGUF execution.
     pub(in super::super) fn upload_native_head(
         &self,
         ctx: &crate::kernels::cuda::CudaContext,
@@ -544,8 +544,8 @@ impl GgufModel {
         upload_native_head(&self.weights, head, "lm_head".into(), ctx)
     }
 
-    /// Stage the final hyper mixer and native output head together. State, scratch and
-    /// admission are separate; this does not enable GGUF execution.
+    /// Stage the final hyper mixer and native output head together. State, scratch, and admission
+    /// are separate. This does not enable GGUF execution.
     pub(in super::super) fn upload_final_trunk(
         &self,
         ctx: &crate::kernels::cuda::CudaContext,
@@ -784,8 +784,9 @@ impl GgufModel {
         self.map.kernel_gaps(has_decode_kernel)
     }
 
-    /// The refusal for a file whose matrices include types without a decode kernel: it names
-    /// each type with its tensor count, bytes and first tensor, and the types that have one.
+    /// The refusal for a file whose matrices include types without a decode kernel. It names each
+    /// type with its tensor count, bytes, and first tensor. It also names the types that have a
+    /// decode kernel.
     pub(in super::super) fn kernel_refusal(&self, gaps: &[KernelGap]) -> EngError {
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         let listed: Vec<String> = gaps

@@ -1,49 +1,48 @@
-//! The host ledger: the host memory promises of the fifisrv processes that are inside their
-//! load window, read by every host admission of the same user's fifisrv processes on the
-//! machine.
+//! The host ledger stores the host memory promises of the fifisrv processes inside their load
+//! window. Every host admission of the same user's fifisrv processes on the machine reads
+//! those promises.
 //!
 //! A family's load plan admits its host need against [`super::HostFacts`] once and allocates it
-//! over the seconds of its load. Two processes that admit inside that window (a front loading one
-//! engine while a residency or supervised worker loads another, or two fronts) each read the host
-//! before the other's allocation shows in `MemAvailable`, and both pass. The ledger closes that
-//! window without a second memory authority: it keeps no figure of the host. It keeps, per
-//! process, the largest host figure that process admitted inside its load window, and
-//! [`super::HostFacts::spare`] and [`super::HostFacts::payload_spare`] subtract the promises of
-//! the other live processes. Bytes of the need that an allocation materializes inside the
-//! window are reported by that allocation (`HostLedger::materialized`) and credited back to
-//! the owner's later checks, so each byte is counted once. No family reports any today
-//! (Inkling's text state grows after its window closes), so the report and the credit are
-//! compiled into test builds only until the first production allocation reports inside a
-//! window; a production promise carries the need in full. Every
-//! admission caller (each family's load plan, the host store,
-//! the KV disk parking, the tier plans, progressive residency) is coordinated through that one
-//! subtraction and through nothing else; a refusal inside another process's window names the
-//! promised bytes. The window covers the synchronous load up to the starter's return; an
-//! admission that allocates right after it needs no window.
+//! over the seconds of its load. Two processes can admit inside that window (a front loading one
+//! engine while a residency or supervised worker loads another, or two fronts). They each read the
+//! host before the other's allocation shows in `MemAvailable`, and both pass. The ledger closes
+//! that window without a second memory authority: it keeps no figure of the host. It keeps, per
+//! process, the largest host figure that process admitted inside its load window.
+//! [`super::HostFacts::spare`] and [`super::HostFacts::payload_spare`] subtract the promises of the
+//! other live processes. Bytes of the need that an allocation materializes inside the window are
+//! reported by that allocation (`HostLedger::materialized`). They are credited back to the owner's
+//! later checks, so each byte is counted once. No family reports any today (Inkling's text state
+//! grows after its window closes). So the report and the credit are compiled into test builds only
+//! until the first production allocation reports inside a window. A production promise carries the
+//! need in full. Every admission caller coordinates through that one subtraction and through
+//! nothing else. The callers are each family's load plan, the host store, the KV disk parking, the
+//! tier plans, and progressive residency. A refusal inside another process's window names the
+//! promised bytes. The window covers the synchronous load up to the starter's return. An admission
+//! that allocates right after it needs no window.
 //!
-//! One file per pid under one directory shared by every fifisrv process of the same user on
-//! the machine: `$XDG_RUNTIME_DIR/enginesrv-host-ledger`, else the temp directory. A lane sets
-//! its own `TMPDIR`, so the runtime directory is preferred; a worker inherits its front's
-//! environment and resolves the same directory by the same rule. Creating and removing a file
-//! are atomic, so no reader parses a half-written promise. The admission itself (inspect the
-//! other promises, decide, publish this one) runs under one advisory lock per shared directory
-//! ([`HostLedger::try_admission`]), so two processes that admit against room for one pass one of
-//! them however close together they admit. A dead pid's file is ignored and removed by the
-//! next reader, so a crashed or exited process leaves no stale promise. The window's largest
-//! admitted figure stands for the plan because the plan's parts are admitted again inside it.
-//! The window opens before the starter runs and closes when the load ends on whichever thread
-//! runs it: each load receives an authoritative window identity (`LoadWindowGuard` on the starter
-//! thread, handed explicitly to a spawned engine thread as an [`EngineWindowToken`] via
-//! [`HostLedger::take_window_for_engine_thread`]). Concurrent loads in the same process maintain
-//! independent commitments aggregated into the pid's promise file; finishing, failing, canceling,
-//! or unwinding one load releases only its own commitment and never disturbs a sibling load or an
-//! unrelated thread.
+//! One file per pid lives under one directory shared by every fifisrv process of the same user on
+//! the machine. That directory is `$XDG_RUNTIME_DIR/enginesrv-host-ledger`, or else the temp
+//! directory. A lane sets its own `TMPDIR`, so the runtime directory is preferred. A worker
+//! inherits its front's environment and resolves the same directory by the same rule. Creating
+//! and removing a file are atomic, so no reader parses a half-written promise. The admission itself
+//! (inspect the other promises, decide, publish this one) runs under one advisory lock per shared
+//! directory ([`HostLedger::try_admission`]). So two processes that admit against room for one pass
+//! one of them, however close together they admit. The next reader ignores and removes a dead pid's
+//! file, so a crashed or exited process leaves no stale promise. The window's largest admitted
+//! figure stands for the plan because the plan's parts are admitted again inside it. The window
+//! opens before the starter runs and closes at the end of the load on whichever thread runs it.
+//! Each load receives an authoritative window identity (`LoadWindowGuard` on the starter thread).
+//! The starter hands that identity explicitly to a spawned engine thread as an
+//! [`EngineWindowToken`] via [`HostLedger::take_window_for_engine_thread`]. Concurrent loads in
+//! the same process maintain independent commitments aggregated into the pid's promise file.
+//! Finishing, failing, canceling, or unwinding one load releases only its own commitment. It never
+//! disturbs a sibling load or an unrelated thread.
 //!
-//! `FIFI_HOST_LEDGER` is the tri-state switch, `env_override.unwrap_or(qualified_default)` with
-//! `qualified_default = false` until the two-load race is qualified on a device host: `1` on,
-//! `0` off, unset or any other value the default. The effect is Linux-only, where the host
-//! facts are read; the Mac reader keeps the unified-memory pool. The ledger does not see the
-//! host load of processes that are not fifisrv; the OS floor stays the guard against them.
+//! `FIFI_HOST_LEDGER` is the tri-state switch, `env_override.unwrap_or(qualified_default)`, with
+//! `qualified_default = false` until the two-load race is qualified on a device host. Values are
+//! `1` for on, `0` for off, and unset or any other value for the default. The effect is Linux-only,
+//! where the host facts are read. The Mac reader keeps the unified-memory pool. The ledger does not
+//! see the host load of processes that are not fifisrv. The OS floor stays the guard against them.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -72,7 +71,7 @@ pub(crate) const PHYSICAL_DOMAIN_COUNT: usize = 4;
 const LOCK_FILE: &str = ".lock";
 
 /// Prefix for cross-process quarantine records that intentionally outlive crashed/dead processes
-/// until confirmed release.
+/// until release confirmation.
 const QUARANTINE_PREFIX: &str = "quar.";
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -86,7 +85,7 @@ pub(crate) enum CrossProcessTopologyKind {
     Unified,
 }
 
-/// Physical pool selector used when computing cross-process aggregate commitments and headroom.
+/// Physical pool selector for computing cross-process aggregate commitments and headroom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CrossProcessPool {
     DiscreteDevice,
@@ -111,7 +110,7 @@ pub(crate) struct IssuedGrantSpec {
     pub(crate) device_set: Option<DeviceSetMember>,
 }
 
-/// Durable membership in one admission; pinned bytes are part of the lead's host budget.
+/// Durable membership in one admission. Pinned bytes are part of the lead's host budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DeviceSetMember {
     pub(crate) lead_instance: u64,
@@ -216,7 +215,7 @@ pub(crate) fn encode_worker_grant_env(spec: &WorkerGrantSpec) -> Result<String, 
     })
 }
 
-/// Decodes and validates [`WorkerGrantSpec`] from [`HOST_LEDGER_WORKER_GRANT_ENV`].
+/// Decodes and checks [`WorkerGrantSpec`] from [`HOST_LEDGER_WORKER_GRANT_ENV`].
 pub(crate) fn decode_worker_grant_env(raw: &str) -> Result<WorkerGrantSpec, crate::EngError> {
     if raw.trim_start().starts_with('[') {
         return Err(crate::EngError::MemoryPlan(
@@ -419,9 +418,10 @@ impl CrossProcessPool {
 }
 
 impl CrossProcessSnapshot {
-    /// Returns true if any other live peer process on a matching device pool or non-zero host
-    /// pool exists in the directory, OR if any surviving quarantine record exists for `self_device_key`
-    /// / host pools (including cold peers at 0 committed bytes).
+    /// Returns true for another live peer process on a matching device pool or non-zero host pool
+    /// in the directory. Cold peers at 0 committed bytes on a matching device pool count as live
+    /// peer processes. Also returns true for any surviving quarantine record for `self_device_key`
+    /// or host pools.
     pub(crate) fn has_active_peers_for_device(&self, self_device_key: Option<&str>) -> bool {
         let has_quarantine = self.quarantines.iter().any(|q| {
             CrossProcessPool::DiscreteDevice.quarantine_bytes(q, self_device_key) > 0
@@ -800,7 +800,8 @@ impl HostPhysicalBridge {
         )
     }
 
-    /// Confirms and removes a quarantine record ONLY when present with matching expected bytes.
+    /// Checks and removes a quarantine record ONLY for a present entry with matching
+    /// expected bytes.
     pub(crate) fn confirm_remove_quarantine_locked(
         &self,
         _lock: &BridgeLockGuard<'_>,
@@ -1031,9 +1032,9 @@ impl WindowEntry {
 struct ThreadWindow {
     /// Window currently owned by this thread (not yet closed or handed off).
     active: Option<LoadWindowId>,
-    /// Most recent window opened by this thread and handed off to a spawned engine thread, kept so
-    /// [`HostLedger::window_open`] on the starter thread reflects whether its handed-off load is
-    /// still active.
+    /// Most recent window opened by this thread and handed off to a spawned engine thread. This
+    /// lets [`HostLedger::window_open`] on the starter thread reflect whether its handed-off load
+    /// is still active.
     handed_off: Option<LoadWindowId>,
 }
 
@@ -1047,8 +1048,8 @@ thread_local! {
 
 static LEDGER: OnceLock<Option<Arc<HostLedger>>> = OnceLock::new();
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
-/// Authoritative per-load window registry for this process. Lock order when combined with
-/// filesystem coordination is strictly `dir_mutex -> flock -> WINDOWS`.
+/// Authoritative per-load window registry for this process. Combined with filesystem coordination,
+/// the lock order is strictly `dir_mutex -> flock -> WINDOWS`.
 static WINDOWS: LazyLock<Mutex<BTreeMap<LoadWindowId, WindowEntry>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -1057,17 +1058,18 @@ pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// RAII guard for a load window opened by [`HostLedger::begin_load`].
 ///
-/// If the starter spawns an engine thread that calls [`HostLedger::take_window_for_engine_thread`],
-/// ownership moves into the resulting [`EngineWindowToken`] and dropping this guard leaves the
-/// engine thread's window open. Otherwise (synchronous load, early error, or unwind), dropping this
-/// guard releases only this load's commitment.
+/// For a starter that spawns an engine thread calling
+/// [`HostLedger::take_window_for_engine_thread`], ownership moves into the resulting
+/// [`EngineWindowToken`]. Dropping this guard then leaves the engine thread's window open.
+/// Otherwise (synchronous load, early error, or unwind), dropping this guard releases only this
+/// load's commitment.
 #[must_use = "dropping LoadWindowGuard immediately closes the load window"]
 pub(crate) struct LoadWindowGuard {
     id: Option<LoadWindowId>,
     prev_active: Option<LoadWindowId>,
-    /// `LoadWindowGuard` binds to the starter thread's `THREAD_WINDOW`; moving it across threads
-    /// is forbidden at compile time. Transfer to an engine thread goes exclusively through
-    /// [`EngineWindowToken`].
+    /// `LoadWindowGuard` binds to the starter thread's `THREAD_WINDOW`. Moving it across
+    /// threads is forbidden at compile time. Transfer to an engine thread goes exclusively
+    /// through [`EngineWindowToken`].
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
@@ -1098,18 +1100,18 @@ impl Drop for LoadWindowGuard {
 /// engine thread via [`HostLedger::take_window_for_engine_thread`].
 ///
 /// Moving this token into the spawned thread guarantees:
-/// - unrelated `spawn_engine` callers without an active window receive `None` and never disturb
-///   any other load's window;
-/// - if spawning the thread fails, dropping the token releases only its own window;
-/// - when the engine thread finishes, fails, cancels, or unwinds, dropping the token releases only
-///   its own window and preserves any concurrent sibling load's promise.
+/// - Unrelated `spawn_engine` callers without an active window receive `None` and never disturb any
+///   other load's window.
+/// - On a failed thread spawn, dropping the token releases only its own window.
+/// - After the engine thread finishes, fails, cancels, or unwinds, dropping the token releases only
+///   its own window. It preserves any concurrent sibling load's promise.
 pub(crate) struct EngineWindowToken {
     id: Option<LoadWindowId>,
 }
 
 impl EngineWindowToken {
-    /// Runs `make` with this load window bound to the current (engine) thread, releasing only this
-    /// window when `make` returns or unwinds.
+    /// Runs `make` with this load window bound to the current (engine) thread. It releases only
+    /// this window after `make` returns or unwinds.
     pub(crate) fn run_with<T>(token: Option<Self>, make: impl FnOnce() -> T) -> T {
         struct Scope {
             token: Option<EngineWindowToken>,
@@ -1207,7 +1209,7 @@ impl HostLedger {
     }
 
     /// Reads all active owner-independent cross-process quarantine records in `directory`
-    /// (preserving crashed-process handles until confirmed physical release).
+    /// (preserving crashed-process handles until confirmation of physical release).
     #[cfg_attr(
         not(test),
         allow(
@@ -1228,9 +1230,10 @@ impl HostLedger {
         Ok(scan_cross_process_dir_locked(directory, ledger.pid, None)?.quarantines)
     }
 
-    /// Releases a previously persisted cross-process quarantine record by `(instance_id, handle_id)`
-    /// once physical hardware release is positively confirmed. Works even after the original process
-    /// exited, and refuses unknown/double-release requests without underflow.
+    /// Releases a previously persisted cross-process quarantine record by
+    /// `(instance_id, handle_id)` after positive confirmation of physical hardware release. Works
+    /// even after the original process exited, and refuses unknown/double-release requests
+    /// without underflow.
     #[cfg_attr(
         not(test),
         allow(
@@ -1262,7 +1265,7 @@ impl HostLedger {
         scan_cross_process_dir_locked(directory, ledger.pid, None)
     }
 
-    /// `FIFI_HOST_LEDGER` as the operator set it: `None` when unset or unrecognized.
+    /// `FIFI_HOST_LEDGER` as the operator set it: `None` for an unset or unrecognized value.
     pub(crate) fn env_override() -> Option<bool> {
         crate::env_switch::parse_bool_word_yes_no(&std::env::var(HOST_LEDGER_VAR).ok()?)
     }
@@ -1286,7 +1289,7 @@ impl HostLedger {
             .join("enginesrv-host-ledger")
     }
 
-    /// This process's ledger when the switch is on, resolved once per process.
+    /// This process's ledger with the switch on, resolved once per process.
     pub(crate) fn here() -> Option<Arc<HostLedger>> {
         #[cfg(test)]
         if let Some(ledger) = TEST_LEDGER_OVERRIDE.with(|cell| cell.borrow().clone()) {
@@ -1322,8 +1325,8 @@ impl HostLedger {
         f()
     }
 
-    /// Runs `f` on the current test thread with forced stage-publication failure enabled so
-    /// fail-closed rollback paths are exercised deterministically even when running as root.
+    /// Runs `f` on the current test thread with forced stage-publication failure enabled. This
+    /// exercises fail-closed rollback paths deterministically, even as root.
     #[cfg(test)]
     pub(crate) fn with_test_stage_publish_failure<T>(f: impl FnOnce() -> T) -> T {
         struct Guard(bool);
@@ -1378,10 +1381,10 @@ impl HostLedger {
         open
     }
 
-    /// The bytes the other live processes have promised: the figures of every file but this
-    /// process's whose pid is alive, plus live staged reservations not yet transferred into a load
-    /// promise. A dead pid's file is removed. Fails closed on ledger I/O errors (other than a
-    /// missing ledger directory before first publication).
+    /// The bytes the other live processes promised. This sums the figures of every other file with
+    /// a live pid, plus live staged reservations not yet transferred into a load promise. A dead
+    /// pid's file is removed. Fails closed on ledger I/O errors (other than a missing ledger
+    /// directory before first publication).
     #[cfg_attr(
         not(any(test, target_os = "linux")),
         allow(dead_code, reason = "the Linux host facts read the ledger")
@@ -1390,10 +1393,10 @@ impl HostLedger {
         Self::try_others_promised_bytes_excluding(None)
     }
 
-    /// Same as [`Self::try_others_promised_bytes`], additionally excluding an explicit
-    /// per-transition stage key held by the current caller (alongside any process-wide
-    /// `FIFI_HOST_LEDGER_STAGE_KEY`) so a transactional transition does not double-count its own
-    /// staged peak while still charging every other live promise and stage entry.
+    /// Same as [`Self::try_others_promised_bytes`], plus excluding an explicit per-transition stage
+    /// key held by the current caller (alongside any process-wide `FIFI_HOST_LEDGER_STAGE_KEY`).
+    /// So a transactional transition does not double-count its own staged peak while still charging
+    /// every other live promise and stage entry.
     #[cfg_attr(
         not(any(test, target_os = "linux")),
         allow(dead_code, reason = "the Linux host facts read the ledger")
@@ -1425,7 +1428,7 @@ impl HostLedger {
     /// Publishes a staged memory promise for `key` owned by this process until withdrawn via
     /// [`HostLedger::unstage`] or atomically superseded by a matching load promise.
     ///
-    /// Returns `true` only when the lock and atomic file write succeed.
+    /// Returns `true` only after the lock and atomic file write succeed.
     pub(crate) fn try_stage(key: &str, bytes: u64) -> bool {
         if bytes == 0 {
             return false;
@@ -1436,10 +1439,10 @@ impl HostLedger {
         }
     }
 
-    /// Fail-closed variant of [`Self::try_stage`] for transactional transitions: returns
-    /// `Ok(false)` when the host ledger is disabled (or `bytes == 0`), `Ok(true)` when the lock
-    /// and atomic stage publication succeed, and `Err(EngError::MemoryPlan)` when the host ledger
-    /// is enabled but stage publication fails.
+    /// Fail-closed variant of [`Self::try_stage`] for transactional transitions. Returns
+    /// `Ok(false)` for a disabled host ledger or `bytes == 0`. Returns `Ok(true)` after the lock
+    /// and atomic stage publication succeed. Returns `Err(EngError::MemoryPlan)` for an enabled
+    /// host ledger with failed stage publication.
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         allow(
@@ -1467,9 +1470,9 @@ impl HostLedger {
         }
     }
 
-    /// Opens a per-load window bound to the current thread and returns an RAII guard that releases
-    /// only this load's commitment unless ownership is transferred to a spawned engine thread via
-    /// [`HostLedger::take_window_for_engine_thread`].
+    /// Opens a per-load window bound to the current thread and returns an RAII guard. The guard
+    /// releases only this load's commitment on drop. An ownership transfer to a spawned engine
+    /// thread via [`HostLedger::take_window_for_engine_thread`] prevents that release.
     pub(crate) fn begin_load() -> LoadWindowGuard {
         match Self::here() {
             Some(ledger) => ledger.open_window_guard(),
@@ -1493,8 +1496,8 @@ impl HostLedger {
     }
 
     /// Transfers the current thread's active load window into an [`EngineWindowToken`] to be moved
-    /// into a spawned engine thread. Returns `None` if the current thread does not own an open
-    /// load window, leaving every other thread's or engine's window untouched.
+    /// into a spawned engine thread. Returns `None` for a thread without an open load window,
+    /// leaving every other thread's or engine's window untouched.
     pub(crate) fn take_window_for_engine_thread() -> Option<EngineWindowToken> {
         THREAD_WINDOW.with(|cell| {
             let mut slot = cell.borrow_mut();
@@ -1504,9 +1507,9 @@ impl HostLedger {
         })
     }
 
-    /// Releases only `id` from the process window registry and republishes (or removes, if none
-    /// remain) the pid's promise file under the authoritative `dir_mutex -> flock -> WINDOWS`
-    /// lock order.
+    /// Releases only `id` from the process window registry. Under the authoritative
+    /// `dir_mutex -> flock -> WINDOWS` lock order, it republishes the pid's promise file,
+    /// or removes it with no windows left.
     fn close_window_by_id(id: LoadWindowId, reason: &str) {
         let ledger = {
             let windows = WINDOWS.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -1654,7 +1657,7 @@ impl HostLedger {
         Ok(())
     }
 
-    /// Current thread's active window `need`, 0 when no window is active.
+    /// Current thread's active window `need`, or 0 with no active window.
     #[cfg(test)]
     fn current_window_need() -> u64 {
         let Some(id) = current_active_window_id() else {
@@ -1667,8 +1670,8 @@ impl HostLedger {
             .map_or(0, |entry| entry.need)
     }
 
-    /// The bytes the current thread's load window has materialized of its need: what its
-    /// allocations reported, capped at the need; 0 outside a window. A later check of the same
+    /// The bytes the current thread's load window materialized of its need: what its allocations
+    /// reported, capped at the need. Outside a window, this returns 0. A later check of the same
     /// need counts these bytes as taken already. Test builds only.
     #[cfg(test)]
     pub(crate) fn own_materialized_bytes() -> u64 {
@@ -1710,10 +1713,9 @@ impl HostLedger {
         });
     }
 
-    /// Joins a device plan's bytes to the current thread's open window promise: on a
-    /// unified-memory device the pool is one, so the next host admission of another process
-    /// subtracts them. Fails closed when the promise file cannot be published while a ledger and
-    /// open window are active.
+    /// Joins a device plan's bytes to the current thread's open window promise. On a unified-memory
+    /// device the pool is one, so the next host admission of another process subtracts them. With
+    /// an active ledger and open window, it fails closed on a promise-file publication failure.
     pub(crate) fn try_record_device(required: u64, what: &str) -> Result<(), crate::EngError> {
         if let Some(ledger) = Self::here()
             && current_active_window_id().is_some()
@@ -1747,9 +1749,9 @@ impl HostLedger {
         Ok(())
     }
 
-    /// Records an admission that passed: only inside the window, and the window's largest
-    /// figure stands as its need. Removes any staged entry for `FIFI_HOST_LEDGER_STAGE_KEY`
-    /// under the enclosing admission lock. Fails closed if promise publication fails.
+    /// Records an admission that passed: only inside the window, and the window's largest figure
+    /// stands as its need. Removes any staged entry for `FIFI_HOST_LEDGER_STAGE_KEY` under the
+    /// enclosing admission lock. Fails closed on promise publication failure.
     pub(crate) fn try_record(required: u64, what: &str) -> Result<(), crate::EngError> {
         let stage_key = std::env::var(HOST_LEDGER_STAGE_KEY_ENV).ok();
         if let Some(ledger) = Self::here() {
@@ -1832,12 +1834,12 @@ impl HostLedger {
         }
     }
 
-    /// Runs one admission with the ledger lock held: the inspection of the other processes'
-    /// promises, the decision and the publication of this process's promise are one step
-    /// across every fifisrv process of the host. The lock is an advisory `flock` on the
-    /// shared directory's lock file; the kernel releases it when the process exits, so a killed
-    /// process leaves no lock behind. When the ledger switch is off, runs without a lock; when
-    /// active and lock acquisition fails, fails closed with `EngError::MemoryPlan`.
+    /// Runs one admission with the ledger lock held. Inspecting other processes' promises,
+    /// deciding, and publishing this process's promise are one step across every fifisrv process of
+    /// the host. The lock is an advisory `flock` on the shared directory's lock file. The kernel
+    /// releases it on process exit, so a killed process leaves no lock behind. With the ledger
+    /// switch off, it runs without a lock. With the switch active and lock acquisition failing, it
+    /// fails closed with `EngError::MemoryPlan`.
     pub(crate) fn try_admission<T>(
         admit: impl FnOnce() -> Result<T, crate::EngError>,
     ) -> Result<T, crate::EngError> {
@@ -1855,8 +1857,8 @@ impl HostLedger {
         admit()
     }
 
-    /// The exclusive ledger lock, blocking until it is free; fails closed on filesystem or lock
-    /// errors.
+    /// The exclusive ledger lock, blocking until it is free. Fails closed on filesystem
+    /// or lock errors.
     fn try_lock(&self) -> Result<std::fs::File, crate::EngError> {
         std::fs::create_dir_all(&self.directory).map_err(|err| {
             crate::EngError::MemoryPlan(format!(
@@ -3011,10 +3013,10 @@ mod tests {
 
 /// Stateful property campaign for the admission window's promise arithmetic.
 ///
-/// The model tracks the window's largest need, its device figure, the largest materialized
-/// report, and the need that was current when the promise was last published (the materialized
-/// credit is capped by that figure, not by a later larger need). An observer ledger with a
-/// different live pid reads the promise file after every operation and must see exactly the
+/// The model tracks the window's largest need, its device figure, and the largest materialized
+/// report. It also tracks the need that was current at the last promise publication. The
+/// materialized credit is capped by that figure, not by a later larger need. An observer ledger
+/// with a different live pid reads the promise file after every operation. It must see exactly the
 /// modeled outstanding bytes.
 #[cfg(test)]
 mod property_window {

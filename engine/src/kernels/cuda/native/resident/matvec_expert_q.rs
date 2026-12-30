@@ -3,19 +3,20 @@
 //! the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this module relies on:
-//! - Every device range is proved in bounds by `RawRange::new` before reaching this module. This
-//!   module proves on the sizes of the call that `w_stack` (and optional `glu_gate`) holds
-//!   `n_expert` experts of `rows` native rows, `ids` holds `n_used` i32s, `x_q8` holds the
-//!   activation rows for `x_per_slot`, `y` holds `(n_used - 1) * y_slot_stride + rows` floats,
-//!   optional `table` holds the exact read-only lookup table for the type with required alignment,
-//!   every range is aligned, and `y` shares no byte with any range the kernel reads. The C entry
-//!   repeats these checks on the raw addresses.
-//! - The ids are read on the device when the kernel runs; an id outside `[0, n_expert)` writes the
-//!   quiet NaN `0x7fc00000` to that slot's rows and reads no weight.
-//! - The launch entry only queues work on `stream`; a fault in the kernel surfaces at the next
-//!   synchronize.
-//! - Allocations stay valid until queued work finishes because `inference_cuda_free` synchronizes
-//!   the device before `cudaFree`.
+//! - Every device range is proved in bounds by `RawRange::new` before reaching this module.
+//!   On the call sizes, this module proves these extents, alignments, and disjointness.
+//!   `w_stack` (and optional `glu_gate`) holds `n_expert` experts of `rows` native rows.
+//!   `ids` holds `n_used` i32s, `x_q8` holds the activation rows for `x_per_slot`, and `y`
+//!   holds `(n_used - 1) * y_slot_stride + rows` floats. Optional `table` holds the exact
+//!   read-only lookup table for the type with required alignment. Every range is aligned,
+//!   and `y` shares no byte with any range the kernel reads. The C entry repeats these checks
+//!   on the raw addresses.
+//! - The kernel reads the ids on the device at run time. An id outside `[0, n_expert)` writes
+//!   the quiet NaN `0x7fc00000` to that slot's rows and reads no weight.
+//! - The launch entry only queues work on `stream`. A fault in the kernel surfaces at the
+//!   next synchronize.
+//! - Allocations stay valid until queued work finishes because `inference_cuda_free`
+//!   synchronizes the device before `cudaFree`.
 //! - No raw pointer and no unsafe function leaves this module.
 
 use std::ffi::{c_int, c_void};

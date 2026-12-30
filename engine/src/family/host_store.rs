@@ -1,20 +1,21 @@
 //! The plan of a prefix store whose entries are copies in host memory.
 //!
 //! A family whose saved prefixes live in host RAM asks this module at start how many entries the
-//! host may hold, and asks the shared admission at every save whether one more entry fits.
+//! host may hold. At every save, it asks the shared admission whether one more entry fits.
 //!
-//! The count at start reads the one byte budget of the host store (`kv_disk::default_host_budget`:
-//! the machine's memory less the OS floor and the bytes the process already holds), the figure
-//! the disk tier spills against, so the plan and the tier cannot disagree on how much the host may
-//! hold. The save reads [`HostFacts`] fresh and admits the entry as a payload (`admit_payload`:
-//! the free memory above the OS floor, inside a binding cgroup the cgroup's remainder less the
-//! process's own overhead). The budget is a ceiling on the store; the admission is the memory the
-//! kernel will grant now, and under a cgroup limit it is the smaller of the two.
+//! The count at start reads the one byte budget of the host store (`kv_disk::default_host_budget`).
+//! That budget is the machine's memory less the OS floor and the bytes the process already holds.
+//! The disk tier spills against the same figure, so the plan and the tier cannot disagree on
+//! how much the host may hold. The save reads [`HostFacts`] fresh and admits the entry as a payload
+//! (`admit_payload`). That payload limit is the free memory above the OS floor, capped inside a
+//! binding cgroup by the cgroup's remainder less the process's own overhead. The budget is a
+//! ceiling on the store. The admission is the memory the kernel will grant now,
+//! and under a cgroup limit it is the smaller of the two.
 //!
-//! The store is planned whenever the configuration allows it. A host too small or too busy to
-//! fund an entry keeps the store with its saves refused by the admission, so reuse begins once
-//! memory frees up and stops if the host tightens. A start never refuses over this: the store is
-//! an optional gain.
+//! Every start that the configuration allows plans the store. A host too small or too busy to fund
+//! an entry keeps the store with its saves refused by the admission. Thus reuse starts after memory
+//! frees up and stops as the host tightens. A start never refuses over this: the store is an
+//! optional gain.
 //!
 //! A host whose memory is unknown has no budget to size against: the store keeps one entry.
 
@@ -31,10 +32,9 @@ pub(crate) fn largest_entry_bytes(per_position: Option<u64>, cells: u64) -> u64 
         .unwrap_or(u64::MAX)
 }
 
-/// Admits one save of `bytes` named `what` against the host facts a save reads now, by the rule the
-/// start funds the store by. Facts that cannot be read proceed with a log line: an optional save
-/// must not turn a host whose layout the reader cannot parse into a host where every save is
-/// refused and reuse disappears silently.
+/// Admits one save of `bytes` named `what` against the current host facts, using the same rule
+/// that funds the store at start. Facts that cannot be read proceed with a log line. Without
+/// that fallback, an unparseable host layout would refuse every save and drop reuse silently.
 pub(crate) fn admit_entry(
     what: &str,
     bytes: usize,
@@ -54,7 +54,7 @@ pub(crate) fn admit_entry(
 
 /// Computes the live host-memory budget for a budgeted prefix save (`held_bytes + payload_spare`)
 /// against [`HostFacts`], preserving the OS memory reserve floor. Returns `(limit, Some(spare))`
-/// when host facts are readable, or `(u64::MAX, None)` when unavailable (matching [`admit_entry`]).
+/// for readable host facts, or `(u64::MAX, None)` for unavailable facts (matching [`admit_entry`]).
 #[cfg_attr(
     not(any(
         feature = "native-cuda",
@@ -78,10 +78,10 @@ pub(crate) struct HostStorePlan {
     /// The bytes of the largest entry the store can hold.
     pub(crate) entry_bytes: u64,
     /// The bytes of saved prefixes the host may hold (the shared host byte budget the disk tier
-    /// spills against), or `None` when the machine's memory is unknown.
+    /// spills against). It is `None` for unknown machine memory.
     pub(crate) budget: Option<u64>,
     /// How many entries the store keeps: the sessions that may hold distinct conversations, bounded
-    /// by the entries the budget funds; at least one while the store is on.
+    /// by the entries the budget funds. At least one while the store is on.
     pub(crate) entries: usize,
     /// Whether the budget funds one largest entry. A store that is not funded stays planned and
     /// its saves are refused by [`admit_entry`] until the host can fund them.
@@ -102,8 +102,8 @@ impl HostStorePlan {
         }
     }
 
-    /// The plan of one start: off when the configuration says so (the budget is not read), else
-    /// decided from the byte budget `budget` reads.
+    /// The plan of one start. It is off per configuration (the budget is not read), else decided
+    /// from the byte budget `budget` reads.
     pub(crate) fn for_start(
         prefix_reuse: bool,
         entry_bytes: u64,
@@ -117,8 +117,8 @@ impl HostStorePlan {
         }
     }
 
-    /// Decides from the byte budget; `sessions` is how many conversations the engine serves at
-    /// once.
+    /// Decides from the byte budget. `sessions` is how many conversations the engine serves
+    /// at once.
     pub(crate) fn plan(entry_bytes: u64, budget: Option<u64>, sessions: usize) -> Self {
         let affordable = budget.map(|bytes| {
             usize::try_from(bytes.checked_div(entry_bytes).unwrap_or(0)).unwrap_or(usize::MAX)
@@ -142,9 +142,9 @@ impl HostStorePlan {
         !self.configured_off
     }
 
-    /// The store's limits: `roots` pinned roots and the planned entries when it is on, and no
-    /// roots and no entries otherwise, which the worker reads as a store a prompt boundary cannot
-    /// use.
+    /// The store's limits: `roots` pinned roots and the planned entries while the store is on.
+    /// Otherwise returns no roots and no entries, which the worker reads as a store a prompt
+    /// boundary cannot use.
     pub(crate) fn limits(&self, roots: usize) -> StoreLimits {
         if self.on() {
             StoreLimits {
@@ -186,8 +186,8 @@ impl HostStorePlan {
     }
 }
 
-/// Weak handle to an on-demand host snapshot copy while the disk writer streams it out; releases
-/// immediately once the writer drops its strong `Rc`.
+/// Weak handle to an on-demand host snapshot copy while the disk writer streams it out. Releases
+/// immediately after the writer drops its strong `Rc`.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -200,7 +200,7 @@ pub(crate) struct HostCopy(std::cell::RefCell<std::rc::Weak<Vec<u8>>>);
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 impl HostCopy {
-    /// Returns the live strong host buffer if a queued write still holds it.
+    /// Returns the live strong host buffer while a queued write still holds it.
     #[cfg_attr(
         not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
         allow(dead_code)

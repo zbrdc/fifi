@@ -1,12 +1,12 @@
 //! Speculative decoding: the settings, the draft sources, shared target
 //! conditioning, the acceptance rule and the bookkeeping of a verify window.
 //!
-//! Mostly host-side, with gated device helpers (`cuda_output`, `dspark_gguf` `DeviceDraft` and
-//! `DeviceDraftOptions`). A draft is a guess for the tokens that follow the pending
-//! token; the target model runs one window of `1 + drafts` rows and draws a token at every row
-//! with the job's own sampler. A draft is accepted exactly when it equals that draw, so the
-//! committed tokens are the draws a one-row run would make, for greedy and for sampled requests
-//! alike (see `accept`). The settings default to `draft_mode = disabled`.
+//! Mostly host-side, with gated device helpers (`cuda_output`, `dspark_gguf` `DeviceDraft`
+//! and `DeviceDraftOptions`). A draft is a guess for the tokens that follow the pending token. The
+//! target model runs one window of `1 + drafts` rows and draws a token at every row with the job's
+//! own sampler. The rule accepts a draft on equality with that draw and rejects every other draft.
+//! Thus the committed tokens are the draws a one-row run would make, for greedy and for sampled
+//! requests alike (see `accept`). The settings default to `draft_mode = disabled`.
 
 pub(crate) mod accept;
 pub(crate) mod budget;

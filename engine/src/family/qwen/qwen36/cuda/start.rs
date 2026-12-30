@@ -1,13 +1,13 @@
-//! Starts the Q36 CUDA engine of one `fifisrv` config entry: the tokenizer bundle and the
-//! rules on the calling thread, then the engine thread builds everything CUDA inside `make` (no
-//! CUDA value crosses a thread boundary).
+//! Starts the Q36 CUDA engine for one `fifisrv` config entry. The calling thread handles the
+//! tokenizer bundle and the rules. Then the engine thread builds everything CUDA inside `make`
+//! so no CUDA value crosses a thread boundary.
 //!
-//! Lifetime: `spawn_engine` needs an executor without a lifetime and `QwenResidentStep` borrows
-//! its owners, so the projector, the weights and the step resources are `Box::leak`ed once per
-//! engine, giving `QwenResidentStep<'static>` (an owning `Arc` variant would rewrite the
-//! qualified step, >= 1,000 lines). ONE CUDA engine is built per process: `BuildGuard` pins the
-//! flag before `spawn_engine`, commits it right after the leaks, and every retry in the same
-//! process is refused.
+//! Lifetime: `spawn_engine` needs an executor without a lifetime, and `QwenResidentStep` borrows
+//! its owners. Thus the engine leaks the projector, the weights, and the step resources with
+//! `Box::leak` once per engine to give `QwenResidentStep<'static>`. An owning `Arc` variant would
+//! rewrite the qualified step (>= 1,000 lines). The process builds ONE CUDA engine: `BuildGuard`
+//! pins the flag before `spawn_engine` and commits it right after the leaks. Thus the guard refuses
+//! every retry in the same process.
 use crate::family::decode_step::layer_table::LayerTable;
 
 use super::super::settings::{
@@ -113,13 +113,13 @@ struct StartupPlan {
     verify: bool,
     allow_unpinned: bool,
     modes: RuntimeModes,
-    /// The cells the step's state is built with, when the sessions executor grows it on demand
-    /// (the tiered rung): the cache the context names is a ceiling, not a reservation.
+    /// The initial cells for the step state under on-demand growth by the sessions executor (the
+    /// tiered rung). For that mode, the context names a cache ceiling rather than a reservation.
     initial_cells: Option<InitialCache>,
 }
 
 impl StartupPlan {
-    /// Reserve only fixed storage before weights; exact native fit wins after the load.
+    /// Reserve only fixed storage before weights. Exact native fit wins after the load.
     fn new_device_first(
         settings: &Q36Settings,
         verify: bool,
@@ -262,25 +262,24 @@ impl StartupPlan {
     }
 }
 
-/// The pinned checkpoint of the CUDA arm: the file NAME inside `model_dir` and its exact SIZE,
-/// both matching the pinned identity the qualification tool checks before every gated run. The
-/// full-file SHA-256 beside them is checked only when `Q36_VERIFY_GGUF_SHA256` is `1`: hashing
-/// 20 GB costs about 15-40 s per start (ESTIMATE) and the qualification script checks it.
+/// The pinned checkpoint of the CUDA arm: the file NAME inside `model_dir` and its exact SIZE. Both
+/// match the pinned identity that the qualification tool checks before every gated run. The start
+/// checks the full-file SHA-256 beside them only for `Q36_VERIFY_GGUF_SHA256` equal to `1`. Hashing
+/// 20 GB costs about 15-40 s per start (ESTIMATE), and the qualification script checks it.
 pub(crate) const GGUF_NAME: &str = "Qwen3.6-35B-A3B-Q4_K_M.gguf";
 pub(super) const GGUF_BYTES: u64 = 20_419_565_568;
 const GGUF_SHA256: &str = "671e47e0ec53c665d048b98c3ecbfd5236b5ca9c3e02ed19fc8f81f7b85140c7";
-/// The full-file SHA-256 is checked only when this variable is EXACTLY `1`: unset or `0`
-/// leaves the check off, and every OTHER spelling — `true`, `yes`, an empty value — is a
-/// typed refusal (raised in `make`, after the CUDA context exists), so a misspelled promise
-/// cannot silently skip the check. A value Rust cannot read as UTF-8 reads as unset (std's
-/// `env::var`), so it leaves the check off.
+/// The start checks the full-file SHA-256 only for a value of EXACTLY `1`. Unset or `0` leaves the
+/// check off. Every OTHER spelling — `true`, `yes`, or an empty value — raises a typed refusal in
+/// `make` after the CUDA context exists. Thus a misspelled promise cannot silently skip the check.
+/// A value that Rust cannot read as UTF-8 reads as unset (std's `env::var`), so it leaves the
+/// check off.
 const VERIFY_SHA256_VAR: &str = "Q36_VERIFY_GGUF_SHA256";
-/// The admission of a checkpoint other than the pinned file: unset or `1` serves the directory's
-/// `.gguf` (the highest-precision one when there are several) when the pinned file is absent,
-/// and the strict model open — architecture metadata, full tensor set, types and dims — stays
-/// the gate, so only a Qwen3.6-35B-A3B conversion loads. `0` keeps the pinned-only behavior;
-/// every other spelling is a typed refusal raised at startup, exactly like
-/// `Q36_VERIFY_GGUF_SHA256`.
+/// The admission of a checkpoint other than the pinned file. With the pinned file absent, unset
+/// or `1` serves the directory's `.gguf` (the highest-precision file among several). The strict
+/// model open — architecture metadata, full tensor set, types, and dims — stays the gate. Thus only
+/// a Qwen3.6-35B-A3B conversion loads. `0` keeps the pinned-only behavior. Every other spelling
+/// raises a typed refusal at startup, just like `Q36_VERIFY_GGUF_SHA256`.
 pub(crate) const ALLOW_UNPINNED_VAR: &str = "Q36_ALLOW_UNPINNED_GGUF";
 const CHUNK_PREFILL_VAR: &str = "Q36_CUDA_CHUNK_PREFILL";
 const CHUNK_ROWS_VAR: &str = "Q36_CUDA_CHUNK_ROWS";
@@ -318,15 +317,15 @@ fn chunk_prefill_wanted(kv: KvDtype, value: Option<&std::ffi::OsStr>) -> Result<
     bool_flag(CHUNK_PREFILL_VAR, matches!(kv, KvDtype::Q8), value)
 }
 
-/// Whether `Q36_CUDA_CHUNK_PREFILL=0` was given. The flag's default depends on the KV storage, but an
-/// explicit 0 is the rollback of the chunk path at every storage (the value was validated by
-/// `chunk_prefill_wanted`).
+/// Whether `Q36_CUDA_CHUNK_PREFILL=0` is set. The flag's default depends on the KV storage.
+/// However, an explicit 0 rolls back the chunk path at every storage after `chunk_prefill_wanted`
+/// checks the value.
 fn chunk_rollback_requested(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|value| value == "0")
 }
 
-/// Whether the prefill arena is admitted. The FP16 storage chunks by default through the arena, so
-/// the rollback must keep it from being admitted; Int8G32 consults the flag itself.
+/// Whether the prefill arena is admitted. The FP16 storage chunks by default through the arena,
+/// so the rollback blocks its admission. Int8G32 consults the flag itself.
 fn arena_wanted(kv: KvMode, chunk_off: bool) -> bool {
     !(kv == KvMode::Fp16 && chunk_off)
 }
@@ -335,15 +334,15 @@ fn context_staging_wanted(value: Option<&std::ffi::OsStr>) -> Result<bool, EngEr
     bool_flag(CONTEXT_STAGING_VAR, true, value)
 }
 
-/// The wide 131072-row staged-split candidate is DEFAULT ON (against the 32768-row stage:
-/// -7.4% TTFT at 128K, token-identical at 149731 and 127788 tokens, same binary, cold boots).
-/// `Q36_CUDA_CPF_STAGE_128K=0` rolls it back to the 32768-row default stage.
+/// The wide 131072-row staged-split candidate is DEFAULT ON. Against the 32768-row stage, it gives
+/// -7.4% TTFT at 128K and stays token-identical at 149731 and 127788 tokens with the same binary
+/// and cold boots. `Q36_CUDA_CPF_STAGE_128K=0` rolls it back to the 32768-row default stage.
 fn wide_stage_wanted(value: Option<&std::ffi::OsStr>) -> Result<bool, EngError> {
     bool_flag(WIDE_STAGE_VAR, true, value)
 }
 
-/// Whether `Q36_CUDA_BANK_OVERLAP=1` was given: a banked decode's miss refills move to a copy
-/// stream and the MoE blocks launch their resident-expert work before the wait, hiding the
+/// Whether `Q36_CUDA_BANK_OVERLAP=1` is set. Under this setting, a banked decode moves miss refills
+/// to a copy stream. The MoE blocks start their resident-expert work before the wait and hide the
 /// refill DMA under compute. Default off: the overlap is a measured, not assumed, win on the
 /// small-VRAM banks it targets.
 fn bank_overlap_wanted(value: Option<&std::ffi::OsStr>) -> Result<bool, EngError> {
@@ -362,9 +361,9 @@ fn fixed_admission_wanted(
         && context_staging)
 }
 
-/// Why the wide CPF stage flag is inert, when it is: the wide candidate only
-/// exists inside fixed admission, so name the mode that dropped fixed admission
-/// (or that fixed admission itself is off) instead of failing silently.
+/// Any reason the wide CPF stage flag is inert. The wide candidate exists only inside fixed
+/// admission. Name the mode that dropped fixed admission (or note that fixed admission itself is
+/// off) instead of failing silently.
 fn wide_stage_inert_reason(
     fixed_admission: bool,
     kv: KvDtype,
@@ -399,8 +398,8 @@ pub(super) fn prefill_headroom(fixed_admission: bool) -> usize {
     }
 }
 
-/// Legacy admission headroom. The global free-after-load floor stays at 1 GiB even when
-/// fixed admission uses its measured margin; `work: 0` is explained by `load_options`.
+/// Legacy admission headroom. The global free-after-load floor stays at 1 GiB even with fixed
+/// admission using its measured margin. `load_options` explains `work: 0`.
 const HEADROOM: u64 = crate::family::mem::DEVICE.load_headroom;
 
 pub(super) static CUDA_ENGINE_BUILT: AtomicBool = AtomicBool::new(false);
@@ -409,9 +408,9 @@ pub(super) fn already_built() -> EngError {
     EngError::BadRequest("engine config: the CUDA Q36 backend builds one engine per process: its weights are leaked for the process lifetime and an in-process restart would leak 20 GB again; configure a single qwen3_6_35b_a3b entry and restart the process to reload".to_string())
 }
 
-/// The one-engine guard: `acquire` takes the flag before `spawn_engine`, `commit` pins it
-/// right after the first leak, and the `Drop` releases it only for a failure BEFORE the first
-/// leak, when nothing is on the device and a retry may build.
+/// The one-engine guard. `acquire` takes the flag before `spawn_engine`, and `commit` pins it right
+/// after the first leak. `Drop` releases the flag only for a failure BEFORE the first leak. At
+/// that point, nothing is on the device and a retry may build.
 pub(super) struct BuildGuard {
     committed: bool,
 }
@@ -424,8 +423,8 @@ impl BuildGuard {
         Ok(Self { committed: false })
     }
 
-    /// Pins the flag: a failure from here on leaves the ~20 GB on the device, so a retry in
-    /// the same process must be refused, not run.
+    /// Pins the flag. A failure from here on leaves the ~20 GB on the device. Thus the guard must
+    /// refuse a retry in the same process rather than run it.
     pub(super) fn commit(&mut self) {
         self.committed = true;
     }
@@ -455,12 +454,13 @@ pub(crate) fn ignored_mlx_line(key: &str) -> &'static str {
     }
 }
 
-/// The start line of the session's prefill path: one line per session build, printed after the
-/// arena admission — the accept names the ADMITTED `M_sess`, every refusal names its reason, and
-/// the match is exhaustive (no `_` arm), so a new verdict cannot go unlabelled. `make` prints it
-/// once `admit_prefill` returns; the text is pinned by the host rows of `prefill_driver_tests`.
-/// `pub(super)` like the enum it takes: a `pub(crate)` fn cannot expose the `pub(super)` verdict
-/// type, and every caller — `make`, the host row, the device row — is in `cuda`.
+/// The start line of the session's prefill path: one line per session build, printed
+/// after arena admission. The accept names the ADMITTED `M_sess`, and every refusal names its
+/// reason. The match is exhaustive (no `_` arm), so a new verdict cannot go unlabelled. `make`
+/// prints the line after `admit_prefill` returns. The host rows of `prefill_driver_tests` pin
+/// the text. This function is `pub(super)` like the enum it takes. A `pub(crate)` fn cannot
+/// expose the `pub(super)` verdict type, and every caller — `make`, the host row, the device
+/// row — is in `cuda`.
 pub(super) fn prefill_start_line(verdict: &ChunkVerdict) -> String {
     match verdict {
         ChunkVerdict::Ready { m_sess } => format!("q36 cuda: prefill chunk M_sess {m_sess}"),
@@ -489,11 +489,11 @@ pub(super) fn pinned_gguf(artifact: &Path) -> PathBuf {
     artifact.join(GGUF_NAME)
 }
 
-/// The GGUF to serve and whether it is the pinned file. The pinned file wins whenever it is
-/// present; otherwise, with the unpinned admission on, the directory's `.gguf` serves, and an
-/// empty directory is a typed refusal. A directory with several files serves the first the
-/// ranking gives (`gguf_select`: the largest, so the highest precision); a path to one `.gguf`
-/// file serves that file.
+/// The GGUF to serve and whether it is the pinned file. The pinned file wins where present.
+/// Otherwise, with unpinned admission on, the directory's `.gguf` serves, and an empty directory is
+/// a typed refusal. A directory with several files serves the first from the ranking
+/// (`gguf_select`: the largest, so the highest precision). A path to one `.gguf` file serves
+/// that file.
 pub(crate) fn select_gguf(
     artifact: &Path,
     allow_unpinned: bool,
@@ -501,7 +501,7 @@ pub(crate) fn select_gguf(
     select_gguf_noted(artifact, allow_unpinned).map(|(path, pinned, _)| (path, pinned))
 }
 
-/// [`select_gguf`] and the log line that names the other candidates when there was a choice.
+/// [`select_gguf`] and the log line that names the other candidates in a multi-file choice.
 pub(crate) fn select_gguf_noted(
     artifact: &Path,
     allow_unpinned: bool,
@@ -593,12 +593,12 @@ pub(super) fn check_sha256(path: &Path, expected: &str) -> Result<(), EngError> 
     Ok(())
 }
 
-/// Checks the pinned identity of the GGUF: the NAME by construction (`select_gguf`), the exact
-/// SIZE always (the metadata alone), the full-file SHA-256 only when `verify` asks for it. A
-/// checkpoint admitted by `Q36_ALLOW_UNPINNED_GGUF` has no pinned size or digest (the EXL3
-/// precedent); its identity is the strict model open, so this check passes it through. The
-/// toggle value itself is resolved by the caller (`start()`), so a bad spelling is refused at
-/// startup, before any device work; unset stays OFF with no error.
+/// Checks the pinned identity of the GGUF. `select_gguf` ensures the NAME by construction. This
+/// check always compares the exact SIZE from metadata alone, and hashes the full-file SHA-256 only
+/// as `verify` asks. A checkpoint admitted by `Q36_ALLOW_UNPINNED_GGUF` has no pinned size
+/// or digest (the EXL3 precedent). Its identity is the strict model open, so this check passes it
+/// through. The caller (`start()`) resolves the toggle value itself. Thus a bad spelling is refused
+/// at startup before any device work. Unset stays OFF with no error.
 pub(crate) fn check_gguf_identity(path: &Path, verify: bool, pinned: bool) -> Result<(), EngError> {
     if !pinned {
         if verify {
@@ -638,8 +638,8 @@ pub(super) fn tiered_plan_of(settings: &Q36Settings) -> Option<TieredPlan> {
     })
 }
 
-/// The refusal of a tiered start with graph capture, before any work (the settings refuse it too;
-/// this is the start's own check): the tiered step waits for the host inside every layer.
+/// Refuses a tiered start with graph capture before any work. The settings refuse it too, and this
+/// is the start's own check. The tiered step waits for the host inside every layer.
 pub(super) fn check_tiered_start(settings: &Q36Settings) -> Result<(), EngError> {
     if settings.tiered.is_some() && settings.capture {
         return Err(EngError::BadRequest(
@@ -650,10 +650,10 @@ pub(super) fn check_tiered_start(settings: &Q36Settings) -> Result<(), EngError>
     Ok(())
 }
 
-/// The checked KV mode of the parsed `kv_dtype` member and the layout the step runs: absent or
-/// `f32` is `Fp16` — the shared "f32" names the CONTROL cache, and on the CUDA arm the control
-/// cache is the fp16 cache — and `q8` is `Int8G32`, which exists as Native op lists only, so
-/// the Tiled layout is a typed refusal here (the plan refuses it again, `check_layout_rows`).
+/// The checked KV mode of the parsed `kv_dtype` member and the layout the step runs. Absent
+/// or `f32` maps to `Fp16` because the shared "f32" names the CONTROL cache, which is fp16 on the
+/// CUDA arm. `q8` maps to `Int8G32`, which exists only as Native op lists. Thus the Tiled layout is
+/// a typed refusal here, and `check_layout_rows` in the plan refuses it again.
 pub(super) fn kv_mode_of(kv: KvDtype, layout: WeightLayout) -> Result<KvMode, EngError> {
     match (kv, layout) {
         (KvDtype::F32, _) | (KvDtype::F16, _) => Ok(KvMode::Fp16),
@@ -672,19 +672,18 @@ pub(super) fn kv_mode_of(kv: KvDtype, layout: WeightLayout) -> Result<KvMode, En
     }
 }
 
-/// The KV mode of the config for the serve admission: resolved against the layout the load
-/// PINS (`load_options` writes `WeightLayout::Native` outright), so the admission needs no
-/// device work. `make` derives the mode again from the loaded weights' OWN layout, so the
-/// step's mode always agrees with the admission's.
+/// The KV mode of the config for the serve admission. This resolves against the layout the load
+/// PINS (`load_options` writes `WeightLayout::Native` outright), so admission needs no device work.
+/// `make` derives the mode again from the loaded weights' OWN layout. Thus the step's mode always
+/// agrees with the admission's.
 pub(super) fn serve_kv_mode(settings: &Q36Settings) -> Result<KvMode, EngError> {
     kv_mode_of(settings.kv, WeightLayout::Native)
 }
 
-/// The session options: one committed DeltaNet slot, no forked experts, the fixed KV
-/// capacity of `context_limit` positions (the step's context limit IS this number), the KV
-/// mode of the config, and the step layout. `make` calls it AFTER the load with the loaded
-/// weights' own layout (`device.layout()?`), so the step always runs the layout the device
-/// holds.
+/// The session options: one committed DeltaNet slot, no forked experts, the KV mode of the config,
+/// and the step layout. They also include the fixed KV capacity of `context_limit` positions (the
+/// step's context limit IS this number). `make` calls this function AFTER the load with the loaded
+/// weights' own layout (`device.layout()?`). Thus the step always runs the layout the device holds.
 pub(super) fn step_options(
     context_limit: u32,
     layout: WeightLayout,
@@ -700,7 +699,7 @@ pub(super) fn step_options(
     })
 }
 
-/// `start` validates the limit with this before any device work.
+/// `start` checks the limit with this before any device work.
 pub(super) fn context_tokens(context_limit: u32, kv_mode: KvMode) -> Result<usize, EngError> {
     if context_limit < 2 {
         return Err(EngError::BadRequest(format!(
@@ -721,11 +720,11 @@ pub(super) fn kv_cache_bytes(context_tokens: usize, kv_mode: KvMode) -> Result<u
     Ok(KvPool::new(&dims, kv_mode, context_tokens)?.total as u64)
 }
 
-/// The load options of the engine: THE ONE PLACE the reserve terms and the load layout live
-/// (the layout is written outright, never through a derived default). The layout is `Native`,
-/// qualified on the 3090; the step follows the loaded weights, so this one field is the whole
-/// switch. `work: 0` is right: `CudaProjector::new` allocates the matmul workspace BEFORE the
-/// admission reads the free figure, so counting it in `work` too would double-count it.
+/// The load options of the engine: THE ONE PLACE where the reserve terms and the load layout live.
+/// The layout is written outright, never through a derived default. The layout is `Native`,
+/// qualified on the 3090. The step follows the loaded weights, so this one field is the whole
+/// switch. `work: 0` is right because `CudaProjector::new` allocates the matmul workspace
+/// BEFORE admission reads the free figure. Counting it in `work` too would double-count it.
 pub(super) fn load_options(kv_cache: u64, fixed_admission: bool) -> LoadOptions<'static> {
     LoadOptions {
         reserve: Reserve {
@@ -764,9 +763,9 @@ pub(super) fn open_gguf(
     Ok((model, gguf))
 }
 
-/// The runtime modes one settings record selects, from the environment: the prefill path, the
-/// admission style and the prefix memory. The start asks it once, and asks again for the tiered
-/// variant when the card cannot carry the load.
+/// The runtime modes that one settings record selects from the environment: the prefill path, the
+/// admission style, and the prefix memory. The start asks it once. It asks again for the tiered
+/// variant on a card too small to carry the load.
 fn runtime_modes(settings: &Q36Settings) -> Result<RuntimeModes, EngError> {
     let chunked =
         chunk_prefill_wanted(settings.kv, std::env::var_os(CHUNK_PREFILL_VAR).as_deref())?;
@@ -843,11 +842,12 @@ fn prefix_memory_from_env(settings: &Q36Settings) -> PrefixMemory {
     )
 }
 
-/// Why a start of `settings`, whose prefix memory is `prefix`, has nothing for the disk tier to
-/// persist, if it has nothing: a multi-GPU start opens no tier, and host-paged KV, `prefix_reuse`
-/// off, the pinned prefix pool switched off and tiered experts keep no pinned prefixes. The disk
-/// plan is off then whatever the cache settings say; routing and the shared step's tier read the
-/// same answer, so a start is disk-on exactly when the specialist would open its tier.
+/// Any reason a start of `settings` with prefix memory `prefix` has nothing for the disk tier
+/// to persist.
+/// A multi-GPU start opens no tier. Host-paged KV, `prefix_reuse` off, a switched-off pinned prefix
+/// pool, and tiered experts keep no pinned prefixes. In those cases, the disk plan is off
+/// regardless of the cache settings. Routing and the shared step's tier read the same answer.
+/// Thus a start is disk-on for the exact cases where the specialist would open its tier.
 fn disk_blocker(settings: &Q36Settings, prefix: PrefixMemory) -> Option<&'static str> {
     if settings.cuda_devices.len() > 1 {
         Some("a multi-GPU start opens no disk tier")
@@ -862,10 +862,10 @@ fn disk_blocker(settings: &Q36Settings, prefix: PrefixMemory) -> Option<&'static
     }
 }
 
-/// The effective disk plan of `settings` under the process environment: off for a
-/// [`disk_blocker`], otherwise what the config member, the environment override and the build
-/// default decide. A malformed environment override is an error, as it is when the tier opens: a
-/// typo must not silently pick a backend.
+/// The effective disk plan of `settings` under the process environment. It is off for a
+/// [`disk_blocker`]. Otherwise, the config member, the environment override, and the build default
+/// decide it. A malformed environment override is an error, just as during tier open. A typo must
+/// not silently pick a backend.
 fn disk_plan(settings: &Q36Settings) -> Result<crate::family::kv_disk::Plan, EngError> {
     crate::family::kv_disk::start_plan(
         settings.kv_cache.as_ref(),
@@ -956,13 +956,12 @@ pub(crate) fn shared_step_route(
 
 /// Resolves whether Qwen3.6 CUDA serving routes to [`start_shared_step`], enforcing the
 /// three-outcome capability contract:
-/// - Unset (`None`): selects shared `LoopStep` when it fully supports the start (a start with disk
-///   persistence on included, when the shared step keeps a disk tier for it), otherwise
-///   automatically selects the specialist `QwenResidentStep`.
+/// - Unset (`None`): selects shared `LoopStep` for a fully supported start. This includes disk
+///   persistence on where the shared step keeps a disk tier. Otherwise, it automatically selects
+///   the specialist `QwenResidentStep`.
 /// - Explicit `"0"`: selects the specialist `QwenResidentStep`.
-/// - Explicit `"1"`: selects shared `LoopStep` when supported, or rejects with
-///   `BadRequest` naming every unsupported setting rather than silently dropping requested
-///   behavior.
+/// - Explicit `"1"`: selects shared `LoopStep` for a supported start, or rejects with `BadRequest`
+///   naming every unsupported setting rather than silently dropping requested behavior.
 pub(crate) fn shared_step_selected_with_env(
     value: Option<&str>,
     verify_sha256: bool,
@@ -975,7 +974,7 @@ pub(crate) fn shared_step_selected_with_env(
 }
 
 /// Resolves [`SHARED_STEP_VAR`] from the live process environment together with the CUDA startup
-/// verification and device-first toggles and the effective disk persistence.
+/// check and device-first toggles and the effective disk persistence.
 pub(crate) fn shared_step_selected_from_env(settings: &Q36Settings) -> Result<bool, EngError> {
     let verify_sha256 = sha256_wanted(std::env::var(VERIFY_SHA256_VAR).ok().as_deref())?;
     let device_first = device_first_wanted(std::env::var_os(DEVICE_FIRST_VAR).as_deref())?;
@@ -1006,13 +1005,12 @@ const PREFILL_FLAG_NAMES: PrefillFlagNames = PrefillFlagNames {
     fixed_admission: FIXED_ADMISSION_VAR,
 };
 
-/// What an explicit `Q36_CUDA_*` prefill flag of the specialist means on the shared `LoopStep`
-/// route: `Q36_CUDA_CHUNK_ROWS` selects the rows of a prefill piece, checked against the row
-/// projector's capacity once the model's hidden size is known; an explicit
-/// `Q36_CUDA_KV8_FIXED_ADMISSION=1` is honoured by construction; the other options the route
-/// cannot honour (one fixed reserve, no KV8 context staging or staged split) are refused here by
-/// the shared rule, before the tokenizer load. `FIFI_Q36_SHARED_STEP=0` is the route that honours
-/// every value.
+/// The meaning of an explicit `Q36_CUDA_*` prefill flag of the specialist on the shared `LoopStep`
+/// route. `Q36_CUDA_CHUNK_ROWS` selects the rows of a prefill piece. The route checks this count
+/// against the row projector's capacity after the model's hidden size is known. An explicit
+/// `Q36_CUDA_KV8_FIXED_ADMISSION=1` is honoured by construction. The shared rule refuses the other
+/// options the route cannot honour (one fixed reserve, no KV8 context staging or staged split)
+/// before the tokenizer load. `FIFI_Q36_SHARED_STEP=0` is the route that honours every value.
 fn shared_step_flags(
     var_os: impl Fn(&'static str) -> Option<std::ffi::OsString>,
 ) -> Result<(PrefillGeometry, bool), EngError> {
@@ -1037,8 +1035,9 @@ fn shared_step_flags(
     )
 }
 
-/// Starts the shared `LoopStep` card executor (`family/step/loop_step/serve.rs`) for a Qwen3.6 GGUF
-/// checkpoint (default on for eligible single-card configs; `FIFI_Q36_SHARED_STEP=0` opts out).
+/// Starts the shared `LoopStep` card executor (`family/step/loop_step/serve.rs`) for a Qwen3.6
+/// GGUF checkpoint. It is default on for eligible single-card configs. `FIFI_Q36_SHARED_STEP=0`
+/// opts out.
 pub(crate) fn start_shared_step(
     settings: &Q36Settings,
     ready_note: ReadyNote,
@@ -1126,10 +1125,10 @@ pub(crate) fn start_shared_step(
     Ok((engine, bundle, served))
 }
 
-/// Loads and pins the tokenizer, builds the rules from the SAME loaded bundle BEFORE any device
-/// work (a missing tokenizer file fails in seconds, not after a 20 GB upload), takes the
-/// one-engine guard, and starts the engine thread. The state is `Loading` until `make` returns;
-/// a load failure leaves `Error` with the message and releases the guard.
+/// Loads and pins the tokenizer and builds the rules from the SAME loaded bundle BEFORE any device
+/// work. A missing tokenizer file fails in seconds, not after a 20 GB upload. This function then
+/// takes the one-engine guard and starts the engine thread. The state is `Loading` until `make`
+/// returns. A load failure leaves `Error` with the message and releases the guard.
 pub(crate) fn start(
     settings: &Q36Settings,
     ready_note: ReadyNote,
@@ -1208,9 +1207,9 @@ pub(crate) fn start(
 
 /// How many sessions a start serves and how it sizes them, or `None` for the one-session step.
 ///
-/// A start that names no `max_seqs` runs the sessions executor whenever its form can hold more
-/// than one session: the plain resident GGUF step on one card. The count then comes from the
-/// cache pool, and `max_seqs` is only a cap (a named 1 keeps the one-session step).
+/// A start that names no `max_seqs` runs the sessions executor for any form able to hold more
+/// than one session. That form is the plain resident GGUF step on one card. The count then comes
+/// from the cache pool, and `max_seqs` is only a cap. A named 1 keeps the one-session step.
 fn session_plan(settings: &Q36Settings, device_first: bool) -> Option<usize> {
     if settings.cuda_devices != [0] {
         return None;
@@ -1260,24 +1259,21 @@ pub(super) fn card_session_options(hidden: usize) -> Result<(Option<usize>, bool
     ))
 }
 
-/// The engine-thread half: everything CUDA is built here, in the gate's own order — projector,
-/// memory figure, GGUF identity, open, load with admission, free-after-load floor, the step
-/// options from the loaded layout, step resources, then the leaks, the step and the capture
-/// setting. The SHA-256 toggle arrives already resolved (`start()` validated it), so this
-/// thread never reads the environment.
-/// The multi-device half of `make`: the eager whole-token driver behind the
-/// same `DecodeSession` seam. The order follows the single-device gate: the
-/// device-set probe and peer enablement (this used to be `check_device_set`,
-/// the probe-then-refuse gate), the GGUF identity, the shard table and
-/// per-card load plans, one context and one resident state per card, the
-/// per-card loads through the session's own contexts, the free-memory floor
-/// on every card, then the leaks, the `BuildGuard` commit and the session.
+/// The engine-thread half: everything CUDA is built here, in the gate's own order. The order is:
+/// projector, memory figure, GGUF identity, open, load with admission, free-after-load floor, step
+/// options from the loaded layout, and step resources. Then come the leaks, the step, and the
+/// capture setting. The SHA-256 toggle arrives already resolved (`start()` checked it), so this
+/// thread never reads the environment. The multi-device half of `make`: the eager whole-token
+/// driver behind the same `DecodeSession` seam. The order follows the single-device gate:
+/// device-set probe and peer enablement (formerly `check_device_set`, the probe-then-refuse gate),
+/// GGUF identity, and shard table with per-card load plans. Next come one context and one resident
+/// state per card, per-card loads through the session's own contexts, and the free-memory floor on
+/// every card. Last come the leaks, the `BuildGuard` commit, and the session.
 ///
-/// v1 refuses what the card path has no plan for: tiered expert banks, host-paged
-/// KV and graph capture (an EXL3 pack and speculative decoding are refused for every start by
-/// `check_cuda_serves`). The card
-/// kernels are native-layout only, so `kv_mode_of` sees `Native` exactly as
-/// the resident step's load does.
+/// v1 refuses what the card path has no plan for: tiered expert banks, host-paged KV, and graph
+/// capture. `check_cuda_serves` refuses an EXL3 pack and speculative decoding for every start. The
+/// card kernels are native-layout only, so `kv_mode_of` sees `Native` exactly as the resident
+/// step's load does.
 fn make_multi(
     stages: &crate::sched::worker::Stages<'_>,
     settings: Q36Settings,
@@ -1562,11 +1558,10 @@ fn make_multi(
     Ok((session, DecodeSession::default()))
 }
 
-/// Multi-device serving refuses the GDN input-projection fusion: the fused
-/// `attn_qkv` matrix is a row concatenation whose multi-card slice plan
-/// (channel segments plus the z/beta/alpha siblings) has neither a loader
-/// slice nor alignment tests. Refusing here keeps the sharded path on the
-/// four separate projections the shard table already deals.
+/// Multi-device serving refuses the GDN input-projection fusion. The fused `attn_qkv` matrix is a
+/// row concatenation. Its multi-card slice plan (channel segments plus the z/beta/alpha siblings)
+/// has neither a loader slice nor alignment tests. Refusing here keeps the sharded path on the four
+/// separate projections that the shard table already deals.
 fn check_fused_inproj(cards: usize, fused: bool) -> Result<(), EngError> {
     if cards > 1 && fused {
         return Err(EngError::BadRequest(
@@ -1578,13 +1573,12 @@ fn check_fused_inproj(cards: usize, fused: bool) -> Result<(), EngError> {
     Ok(())
 }
 
-/// The card-short decision of one GGUF start, asked before any weight is uploaded. The card's
-/// figures are the ones the load's admission compares (the native tensor bytes, the KV reserve,
-/// the headroom, the free bytes), so a start that fits answers `None` and goes on unchanged. A
-/// card-short start that the ladder says card plus host can carry answers the tiered variant of
-/// the settings with its startup plan and the decision; one it cannot carry prints why and goes
-/// on to the load's own refusal. A config that names tiered experts, host-paged KV or a device
-/// list is never asked.
+/// The card-short decision of one GGUF start, asked before any weight upload. The card's figures
+/// are the ones the load's admission compares: native tensor bytes, KV reserve, headroom, and free
+/// bytes. Thus a start that fits answers `None` and goes on unchanged. A card-short start that the
+/// ladder fits on card plus host answers the tiered settings variant with its startup plan and the
+/// decision. One that the ladder cannot carry prints why and goes on to the load's own refusal. A
+/// config that names tiered experts, host-paged KV, or a device list is never asked.
 fn lower_rung(
     projector: &CudaProjector,
     settings: &Q36Settings,
@@ -1659,11 +1653,11 @@ fn lower_rung(
     }
 }
 
-/// The load identity of a GGUF checkpoint for the prefix paths: a digest of the header, a sample of
-/// every tensor's bytes, the file length and modification time, and the operator's pinned
-/// full-file digest when there is one (`gguf_identity_digest` says what a sample can miss), plus
-/// the pinned tokenizer digest and chat-template digest. Constant for one loaded checkpoint, so
-/// folding it into a path leaves live save/restore behaviour unchanged.
+/// The load identity of a GGUF checkpoint for the prefix paths. It combines a header digest, a
+/// sample of every tensor's bytes, the file length, and the modification time. It also includes any
+/// pinned full-file digest from the operator, the pinned tokenizer digest, and the chat-template
+/// digest. `gguf_identity_digest` says what a sample can miss. This identity is constant for one
+/// loaded checkpoint, so folding it into a path leaves live save/restore behaviour unchanged.
 fn gguf_prefix_identity(
     weights: &crate::weights::GgufWeights,
     gguf: &Path,
@@ -1688,8 +1682,9 @@ fn header_prefix_identity(
     ))
 }
 
-/// The device bytes the load's own admission asks for beside the weights at a cache form and
-/// context: the cache, the work and the headroom of the plan that start would run.
+/// The device bytes that the load's own admission asks for beside the weights at a cache form
+/// and context. This includes the cache, the work, and the headroom of the plan that start
+/// would run.
 fn load_need_of<'a>(
     settings: &'a Q36Settings,
     plan: &'a StartupPlan,
@@ -1710,12 +1705,12 @@ fn load_need_of<'a>(
     }
 }
 
-/// Whether the step can run the int8 cache: its chunk prefill needs the prefill arena, which the
-/// chunked prefill (the int8 cache's own default, switched off by `Q36_CUDA_CHUNK_PREFILL=0`)
-/// provides. The flag is read for the int8 form, not for the plan the config builds, whose form is
-/// still undecided. The answer is the prefill admission's own predicate (`needs_arena`), so the card
-/// choice never plans a form the step then refuses ("fixed prefill admission: this step cannot use
-/// a chunk arena").
+/// Whether the step can run the int8 cache. Its chunk prefill needs the prefill arena provided by
+/// chunked prefill. Chunked prefill is the int8 cache's own default, and `Q36_CUDA_CHUNK_PREFILL=0`
+/// switches it off. This reads the flag for the int8 form rather than the plan the config builds,
+/// whose form is still undecided. The answer is the prefill admission's own predicate
+/// (`needs_arena`). Thus the card choice never plans a form the step then refuses ("fixed prefill
+/// admission: this step cannot use a chunk arena").
 fn int8_cache_usable() -> bool {
     let chunked = match std::env::var_os(CHUNK_PREFILL_VAR) {
         // A malformed value fails closed; only an unset variable keeps the Q8 default.
@@ -1726,11 +1721,11 @@ fn int8_cache_usable() -> bool {
 }
 
 /// Whether the prefill admission keeps a chunk arena for a cache form at a context, from the free
-/// bytes before the weights are uploaded: the admission's own rule for the form (the unfixed
-/// ladder for fp16, `fixed_kv8_passes` for int8) over the state at that context, with what the
-/// weight load takes beyond its planned tensor bytes and the measurement band held back, the
-/// headroom, the decode arena and the device prefix tip charged as the admission charges them.
-/// A question it cannot answer is an error, never a yes.
+/// bytes before weight upload. It runs the admission's own rule for the form (the unfixed ladder
+/// for fp16, `fixed_kv8_passes` for int8) over the state at that context. It holds back what the
+/// weight load takes beyond its planned tensor bytes and the measurement band. It also charges the
+/// headroom, the decode arena, and the device prefix tip as admission charges them. A question it
+/// cannot answer is an error, never a yes.
 fn prefill_admits_of<'a>(
     nsm: usize,
     settings: &'a Q36Settings,
@@ -1789,11 +1784,12 @@ fn weights_leave_the_floor(free: u64, weights: u64, floor: u64) -> bool {
     free >= weights.saturating_add(floor)
 }
 
-/// The memory receipt of a GGUF start, taken once the step and its banks exist: the card used,
-/// the dense core, the share of the routed experts resident and the bytes of each tier, summed
-/// layer by layer (a file that mixes record types has a size per layer). `slots` is the bank
-/// depth of a tiered start, `None` for a start that holds every expert on the card; `pinned` is
-/// what the engine's own host pool pins and `cache` the key-value cache it holds.
+/// The memory receipt of a GGUF start, taken after the step and its banks exist. It records the
+/// card used, the dense core, the share of the routed experts resident, and the bytes of each tier.
+/// It sums the tier bytes layer by layer because a file with mixed record types has a size per
+/// layer. `slots` is the bank depth of a tiered start, and `None` for a start holding every expert
+/// on the card. `pinned` is what the engine's own host pool pins. `cache` is the key-value cache
+/// it holds.
 fn memory_receipt(
     projector: &CudaProjector,
     model: &GgufModel,
@@ -1822,7 +1818,7 @@ fn memory_receipt(
     Ok(TierReceipt::from_layers(card, dense, experts, &layers, pinned).with_cache(cache))
 }
 
-/// The cache of a pooled start at the cells a session begins with: the cells and the bytes. The
+/// The cache of a pooled start at the cells where a session starts: the cells and the bytes. The
 /// sessions executor builds its parts at these and grows them on demand.
 struct InitialCache {
     cells: usize,
@@ -1831,10 +1827,10 @@ struct InitialCache {
     bank_credit: u64,
 }
 
-/// On-demand KV is opt-in (`Q36_TIERED_KV_ON_DEMAND=1`); the default keeps the full ceiling
-/// funded at start. The 2026-11-23 default was withdrawn: its runs compared the flag with itself.
-/// The path needs a card-short verdict with bank credit, which `initial_cache` withholds from
-/// a 131072-cell ceiling, so it has no fidelity evidence.
+/// On-demand KV is opt-in (`Q36_TIERED_KV_ON_DEMAND=1`). The default keeps the full ceiling funded
+/// at start. The 2026-11-23 default was withdrawn because its runs compared the flag with itself.
+/// The path needs a card-short verdict with bank credit. `initial_cache` withholds that from a
+/// 131072-cell ceiling, so it has no fidelity evidence.
 fn tiered_kv_on_demand(sessions: Option<usize>, flag: Option<&std::ffi::OsStr>) -> bool {
     sessions.is_some() && flag == Some(std::ffi::OsStr::new("1"))
 }
@@ -1885,8 +1881,8 @@ fn planned_sessions(settings: &Q36Settings) -> usize {
     target.min((settings.context_limit / initial_cells(settings.context_limit).max(1)) as usize)
 }
 
-/// Device bytes of one session's part at its initial cells: the planes, the DeltaNet and the
-/// convolution state a session after the first keeps beside the banks.
+/// Device bytes of one session's part at its initial cells. This covers the planes, the DeltaNet,
+/// and the convolution state that a session after the first keeps beside the banks.
 fn session_part_bytes(
     dims: &StepDims,
     settings: &Q36Settings,
@@ -1897,9 +1893,9 @@ fn session_part_bytes(
     Ok(u64::try_from(StateLayout::new(dims, &options)?.bytes()?).unwrap_or(u64::MAX))
 }
 
-/// The bytes the weights must leave free once they are loaded: what the load takes beyond the
-/// planned tensors, plus the free-after-load floor the start refuses below. The cache, the work
-/// and the headroom come after that check, so no context changes it.
+/// The bytes that the weights must leave free after loading. This sums what the load takes beyond
+/// the planned tensors plus the free-after-load floor that the start refuses below. The cache, the
+/// work, and the headroom come after that check, so no context changes it.
 fn after_load_floor() -> Result<u64, EngError> {
     let floor = u64::try_from(min_free_after_load()?).unwrap_or(u64::MAX);
     Ok(crate::family::mem::DEVICE
@@ -1907,9 +1903,9 @@ fn after_load_floor() -> Result<u64, EngError> {
         .saturating_add(floor))
 }
 
-/// Asks the card fit again with no prefill gate: whether a fit exists at all. A fit that exists
-/// without the gate and not with it means the card holds the weights and a cache but leaves no
-/// room for a prefill arena at any context, which the start refuses by name.
+/// Asks the card fit again with no prefill gate to check whether a fit exists at all. A fit
+/// that exists only without the gate means the card fits the weights and a cache but no prefill
+/// arena at any context. The start refuses that case by name.
 fn require_prefill_room(
     settings: &Q36Settings,
     ask: CudaFitAsk,
@@ -1948,10 +1944,10 @@ struct CardChoice {
     free: u64,
 }
 
-/// The cache form and context a start that left them to the card serves, from the device reading
-/// and the weight bytes the load pins. `None` when the config fixes both (or fits no form at all,
-/// which the lower rung or the load's own refusal then handles). The start and `check` both
-/// decide through this function.
+/// The cache form and context for a start that left them to the card, from the device reading
+/// and the weight bytes the load pins. It returns `None` for a config that fixes both. It gives the
+/// same answer for a config fitting no form, which the lower rung or the load's own refusal
+/// handles. The start and `check` both decide through this function.
 fn card_choice(
     reading: DeviceReading,
     settings: &Q36Settings,
@@ -2011,12 +2007,12 @@ fn card_choice(
     }))
 }
 
-/// The cache form and context of a start that left them to the card, asked before any weight is
-/// uploaded. The free bytes are the ones the load's admission compares and the weight bytes are
-/// its native tensors, so the choice charges what the load will. A start whose config fixes both
-/// (or fits no form at all, which the lower rung or the load's own refusal then handles) answers
-/// `None` and goes on unchanged. The variant carries the chosen figures with its own runtime
-/// modes and startup plan, since the cache form picks the prefill path.
+/// The cache form and context of a start that left them to the card, asked before any weight
+/// upload. The free bytes are the ones the load's admission compares. The weight bytes are its
+/// native tensors, so the choice charges what the load will. A start whose config fixes both
+/// answers `None` and goes on unchanged. A start fitting no form gives the same answer, and the
+/// lower rung or the load's own refusal handles it. The variant carries the chosen figures with its
+/// own runtime modes and startup plan, since the cache form picks the prefill path.
 fn card_fit(
     projector: &CudaProjector,
     settings: &Q36Settings,
@@ -2058,7 +2054,7 @@ fn card_fit(
     Ok(Some((choice.variant, choice.plan)))
 }
 
-/// The startup checks both CUDA starts make before the tokenizer is read: a setting no CUDA
+/// The startup checks that both CUDA starts make before reading the tokenizer. A setting no CUDA
 /// start serves, or a misspelled admission flag, stops either path with the same message.
 fn check_start(settings: &Q36Settings) -> Result<RuntimeModes, EngError> {
     kv_hadamard::check_q36_env(!settings.kv_auto && settings.kv != KvDtype::Q8)?;
@@ -2066,9 +2062,9 @@ fn check_start(settings: &Q36Settings) -> Result<RuntimeModes, EngError> {
     runtime_modes(settings)
 }
 
-/// The startup plan of settings: the same one `start` builds before it reads the card, so `start`
-/// and `check` refuse an EXL3 pack or a speculative window with the same message, before any
-/// weight is read.
+/// The startup plan of settings, matching the one `start` builds before reading the card.
+/// Thus `start` and `check` refuse an EXL3 pack or a speculative window with the same message
+/// before reading any weight.
 fn startup_plan_of(
     settings: &Q36Settings,
     verify: bool,
@@ -2083,10 +2079,11 @@ fn startup_plan_of(
     }
 }
 
-/// The cache form and context a start with these settings would serve on this card, for
-/// `check`: the same choice `start` makes (`card_choice`), from the card read now and the weights
-/// of the checkpoint the start selects. `None` when the settings fix both, the card fits no form,
-/// or the checkpoint cannot be opened (the load reports that itself).
+/// The cache form and context a start with these settings would serve on this card, for `check`.
+/// This uses the same choice `start` makes (`card_choice`), from the current card read and the
+/// weights of the selected checkpoint. It returns `None` for settings that fix both, for a card
+/// fitting no form, or for a checkpoint that cannot be opened. The load reports an unreadable
+/// checkpoint itself.
 pub(crate) fn planned_fit(settings: &Q36Settings) -> Result<Option<(KvDtype, u32)>, EngError> {
     let allow_unpinned = allow_unpinned_wanted(std::env::var(ALLOW_UNPINNED_VAR).ok().as_deref())?;
     let plan = startup_plan_of(settings, false, allow_unpinned)?;
@@ -2123,13 +2120,13 @@ fn planned_fit_from(
     )
 }
 
-/// Positions the context is lowered by when the load's own admission refuses a context the card
-/// planned.
+/// Positions that `replan_smaller` subtracts from a card-planned context after admission
+/// refuses it.
 const REPLAN_STEP: u32 = 4096;
 
-/// The plan of a start whose load refused the context the card planned: the same cache form at
-/// the largest context below the refused one that the card now holds, from a fresh read of the
-/// free bytes. `None` when the start named both settings (nothing was planned) or nothing
+/// The plan of a start whose load refused the card-planned context. From a fresh read of free
+/// bytes, it keeps the same cache form at the largest context below the refused one that now fits.
+/// It returns `None` for a start that named both settings (nothing was planned) or where nothing
 /// smaller fits.
 fn replan_smaller(
     projector: &CudaProjector,
@@ -2195,9 +2192,9 @@ fn make_announced(
     built
 }
 
-/// The engine-thread build: reads the card, settles the cache form and context the start left
-/// open, tells `start` what it serves ([`make_announced`] reports a failure before that), then
-/// loads.
+/// The engine-thread build reads the card and settles any cache form and context the start left
+/// open. It then tells `start` what it serves and loads. [`make_announced`] reports any failure
+/// before that announcement.
 fn make(
     stages: &crate::sched::worker::Stages<'_>,
     settings: Q36Settings,
@@ -2528,10 +2525,10 @@ fn attach_tiered_banks(
     Ok(Some(slots))
 }
 
-/// Why this start cannot run the on-disk prefix tier whatever the config says, when it cannot. A
-/// start that keeps only some experts on the card (the explicit `tiered` option, or the lower rung
-/// a card too small for the checkpoint takes) saves no prefixes by default, so a cache directory
-/// would only hold entries nothing reads.
+/// Any reason this start cannot run the on-disk prefix tier, regardless of the config. A start
+/// keeping only some experts on the card saves no prefixes by default. This covers the explicit
+/// `tiered` option and the lower rung a card too small for the checkpoint takes. Thus a cache
+/// directory would only hold entries nothing reads.
 fn kv_disk_blocker(settings: &Q36Settings) -> Option<&'static str> {
     settings
         .tiered
@@ -2539,8 +2536,8 @@ fn kv_disk_blocker(settings: &Q36Settings) -> Option<&'static str> {
         .then_some("a tiered-experts start keeps no prefix entries to spill")
 }
 
-/// Starts the on-disk prefix tier when the config, the environment or the build default asks for
-/// it, and says in one line whether it runs. A malformed override stops the start; a directory
+/// Starts the on-disk prefix tier as requested by the config, the environment, or the build
+/// default, and says in one line whether it runs. A malformed override stops the start. A directory
 /// that cannot be used leaves the tier off.
 fn enable_kv_disk(step: &mut QwenResidentStep<'_>, settings: &Q36Settings) -> Result<(), EngError> {
     use crate::family::kv_disk as kv_cache;

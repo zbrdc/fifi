@@ -5,19 +5,19 @@
 //! eviction percentage across architectures.
 //!
 //! Design invariants:
-//! 1. **Demand-driven**: when `deficit_bytes == 0`, never evicts additional experts; when slack
-//!    VRAM exceeds the hysteresis deadband, restores hottest evicted experts back into VRAM.
-//! 2. **Cost-bounded, not percentage-bounded**: bounds cumulative projected decode reload latency
-//!    (`us/token`, default `150 us/tok` = `0.15 ms/tok`) using actual per-layer expert byte sizes
-//!    and EWMA-calibrated physical PCIe reload throughput, plus a hard safety cap per layer.
-//! 3. **Separate prefill protection & hysteresis**: independently models batch-deduplicated prefill
-//!    PCIe traffic per 1,000 prefill tokens, protects prefill-hot experts when long-context
-//!    prefill is active, and enforces minimum resident/evicted dwell epochs against oscillation.
-//! 4. **No visit-multiplicity double-counting**: looped architectures (e.g. Inkling-2's 48 visits
-//!    over 24 physical layers) already accumulate every routed visit in `decode_counts` and
-//!    `prefill_counts`; long-run rates divide by normalized true tokens directly, and per-visit
-//!    EMAs are converted to per-token rates using the empirical layer visit multiplicity
-//!    `layer_tokens[L] / normalized_tokens` without multiplying already-accumulated counts again.
+//! 1. **Demand-driven**: With `deficit_bytes == 0`, never evicts additional experts. With slack
+//!    VRAM above the hysteresis deadband, restores the hottest evicted experts back into VRAM.
+//! 2. **Cost-bounded, not percentage-bounded**: Bounds cumulative projected decode reload latency
+//!    (`us/token`, default `150 us/tok` = `0.15 ms/tok`). Uses actual per-layer expert byte sizes
+//!    and EWMA-calibrated physical PCIe reload throughput. Adds a hard safety cap per layer.
+//! 3. **Separate prefill protection & hysteresis**: Independently models batch-deduplicated prefill
+//!    PCIe traffic per 1,000 prefill tokens. Protects prefill-hot experts during active
+//!    long-context prefill. Enforces minimum resident/evicted dwell epochs against oscillation.
+//! 4. **No visit-multiplicity double-counting**: Looped architectures (e.g. Inkling-2's 48 visits
+//!    over 24 physical layers) already accumulate every routed visit in `decode_counts`
+//!    and `prefill_counts`. Long-run rates divide by normalized true tokens directly. The empirical
+//!    layer visit multiplicity `layer_tokens[L] / normalized_tokens` converts per-visit EMAs to
+//!    per-token rates without multiplying already-accumulated counts again.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -59,8 +59,8 @@ pub(crate) const DEFAULT_SWAP_HYSTERESIS_RATIO: f64 = 1.5;
 pub(crate) const DEFAULT_SWAP_PAYBACK_EPOCHS: f64 = 4.0;
 /// Default cap on in-place slot swaps per compacted layer per heat epoch.
 pub(crate) const DEFAULT_MAX_SWAPS_PER_LAYER_PER_EPOCH: usize = 4;
-/// Conservative prior fraction of cold-expert H2D latency hidden by E2 async double-buffering
-/// when evaluating exposed reload savings before empirical overlap samples arrive.
+/// Conservative prior fraction of cold-expert H2D latency hidden by E2 async double-buffering.
+/// Applies to exposed reload savings before empirical overlap samples arrive.
 const DEFAULT_E2_ASYNC_OVERLAP_PRIOR: f64 = 0.65;
 
 /// Base stream-synchronization disruption (`ms`) per active session for an in-place swap batch:
@@ -76,8 +76,8 @@ const fn swap_disruption_base_ms(async_cold_staging_active: bool) -> f64 {
 
 /// Residency replacement policy for already-compacted layers (`FIFI_MOE_EVICT_POLICY`).
 ///
-/// Default is [`Self::Static`] (no runtime slot replacement; preserves existing behavior until
-/// adaptive replacement is qualified). Non-static policies perform zero-net-VRAM in-place slot
+/// Default is [`Self::Static`] (no runtime slot replacement). It preserves existing behavior
+/// until adaptive replacement is qualified. Non-static policies perform zero-net-VRAM in-place slot
 /// swaps inside already-compacted [`ExpertBank`]s without allocating VRAM or invalidating graphs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum MoeEvictPolicy {
@@ -88,12 +88,12 @@ pub(crate) enum MoeEvictPolicy {
     Lru,
     /// Promote highest decayed token-frequency (`decode_ema + prefill_ema`) evicted experts.
     DecayedLfu,
-    /// Separate prefill vs. decode demand (empirical chunk presence during prefill; decode EMA
+    /// Separate prefill vs. decode demand (empirical chunk presence during prefill, decode EMA
     /// during decode).
     PhaseAware,
-    /// Promote only when expected avoided PCIe transfer bytes over `swap_payback_epochs` strictly
-    /// exceed the 1x promotion transfer cost, combining phase-aware empirical chunk probability
-    /// and recent decode reload rate.
+    /// Requires expected avoided PCIe transfer bytes over `swap_payback_epochs` to strictly exceed
+    /// the 1x promotion transfer cost for promotion. Combines phase-aware empirical chunk
+    /// probability and recent decode reload rate.
     CostAware,
     /// Dynamically resolve policy, cadence, per-epoch swap cap, and unified cost gating from
     /// hardware topology, workload phase/concurrency, KV pressure, and measured transfer costs.
@@ -307,7 +307,7 @@ pub(crate) const DEFAULT_MIN_EVICT_DWELL_EPOCHS: u64 = 4;
 pub(crate) const DEFAULT_MIN_RESIDENT_DWELL_EPOCHS: u64 = 4;
 /// Default slack headroom multiplier required to restore an evicted expert (`1.5x`).
 pub(crate) const DEFAULT_RESTORE_HEADROOM_RATIO: f64 = 1.5;
-/// Default staging/bounce buffer VRAM reserved whenever at least one expert is evicted (`64 MiB`).
+/// Default staging/bounce buffer VRAM reserved with at least one evicted expert (`64 MiB`).
 pub(crate) const DEFAULT_STAGING_RESERVE_BYTES: u64 = 64 << 20;
 /// Minimum free VRAM headroom required before using the fast D2D compaction path (`64 MiB`).
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
@@ -471,7 +471,8 @@ impl MoeEvictStructuralProfile {
         self
     }
 
-    /// True when routed layer and expert cardinality can participate in block-granular eviction.
+    /// True for routed layer and expert cardinality eligible to participate in
+    /// block-granular eviction.
     pub(crate) const fn is_structurally_compatible(self) -> bool {
         self.routed_layers > 0
             && self.experts_per_layer > 1
@@ -499,10 +500,10 @@ pub(crate) struct MoeEvictRuntimeFeasibility {
     pub(crate) discrete_cuda: bool,
     /// CUDA compute capability `(major, minor)` resolved from `DeviceRef::compute_capability`.
     pub(crate) compute_capability: Option<(u32, u32)>,
-    /// True when startup VRAM fits full-residency boot without forcing initial eviction or host
+    /// True for startup VRAM that fits full-residency boot without forcing initial eviction or host
     /// spillover (`FullDirect` boot, compacting only under live memory pressure).
     pub(crate) fits_full_residency_boot: bool,
-    /// True when an incompatible execution path or explicit override is active (e.g. `dflash2`,
+    /// True with an incompatible execution path or explicit override active (e.g. `dflash2`,
     /// explicit `FIFI_HOST_EXPERT_BYTES > 0`, or non-GPU `FIFI_MOE_HEAT_TELEMETRY`).
     pub(crate) incompatible_path: bool,
 }
@@ -543,7 +544,7 @@ impl MoeEvictRuntimeFeasibility {
         ))
     }
 
-    /// True when `DeviceRef` reports an Ampere (`sm_80`) or newer CUDA architecture.
+    /// True for a `DeviceRef` reporting an Ampere (`sm_80`) or newer CUDA architecture.
     pub(crate) const fn is_ampere_or_newer(self) -> bool {
         match self.compute_capability {
             Some((major, _)) => major >= 8,
@@ -551,7 +552,7 @@ impl MoeEvictRuntimeFeasibility {
         }
     }
 
-    /// True when runtime hardware and startup memory can support automatic `FIFI_MOE_EVICT`.
+    /// True for runtime hardware and startup memory able to support automatic `FIFI_MOE_EVICT`.
     pub(crate) const fn is_runtime_feasible_for_auto_evict(self) -> bool {
         self.discrete_cuda
             && self.is_ampere_or_newer()
@@ -559,14 +560,14 @@ impl MoeEvictRuntimeFeasibility {
             && !self.incompatible_path
     }
 
-    /// True when runtime hardware can support automatic `MoeEvictPolicy::Auto` when active.
+    /// True for runtime hardware able to support automatic `MoeEvictPolicy::Auto` while active.
     pub(crate) const fn is_runtime_feasible_for_auto_policy(self) -> bool {
         self.discrete_cuda && self.is_ampere_or_newer() && !self.incompatible_path
     }
 }
 
 /// Audited qualification envelope governing automatic `FIFI_MOE_EVICT` and `FIFI_MOE_EVICT_POLICY`
-/// defaults when unset.
+/// defaults while unset.
 ///
 /// Qualification is never inferred from geometric similarity alone: each variant names an explicit
 /// audited operating envelope whose structural and runtime invariants must all hold.
@@ -575,11 +576,11 @@ pub(crate) enum MoeEvictQualificationEnvelope {
     /// Audited discrete Ampere+ pooled `LoopStep` Qwen3.6-35B-A3B envelope: 40 routed SwiGLU
     /// layers, 256 experts/layer, `top_k = 8`, gated shared expert, `PooledLoopStep` with active
     /// `StepProgressiveKvCoordinator`, and default fixed `ColdStageBank` staging. Authorizes
-    /// automatic `FIFI_MOE_EVICT` and `FIFI_MOE_EVICT_POLICY=auto` on that exact envelope while
-    /// keeping solo starts and opt-in `RawStagePool` default-off for `FIFI_MOE_EVICT` (retaining
-    /// automatic `Auto` policy when explicitly armed with `FIFI_MOE_EVICT=1`).
+    /// automatic `FIFI_MOE_EVICT` and `FIFI_MOE_EVICT_POLICY=auto` on that exact envelope. Keeps
+    /// solo starts and opt-in `RawStagePool` default-off for `FIFI_MOE_EVICT`, retaining automatic
+    /// `Auto` policy for explicit `FIFI_MOE_EVICT=1`.
     PooledSwigluCompactedQualified,
-    /// Audited for automatic `MoeEvictPolicy::Auto` when explicitly armed (`FIFI_MOE_EVICT=1`),
+    /// Audited for automatic `MoeEvictPolicy::Auto` with explicit arming (`FIFI_MOE_EVICT=1`),
     /// keeping unset `FIFI_MOE_EVICT` default-off.
     #[cfg(test)]
     PolicyAutoOnly,
@@ -615,8 +616,8 @@ impl MoeEvictQualificationEnvelope {
         }
     }
 
-    /// True when this audited qualification envelope authorizes automatic `MoeEvictPolicy::Auto`
-    /// whenever eviction is active on `structural`.
+    /// True for an audited qualification envelope that authorizes automatic `MoeEvictPolicy::Auto`
+    /// on active eviction for `structural`.
     pub(crate) const fn authorizes_automatic_policy(
         self,
         structural: MoeEvictStructuralProfile,
@@ -694,8 +695,8 @@ impl MoeEvictPathDescriptor {
 
 /// Parses a `FIFI_HOST_EXPERT_BYTES` override via
 /// [`crate::family::step::expert_placement::parse_host_expert_bytes_override`] and returns
-/// `Ok(true)` when a positive byte count is requested. Non-UTF-8 or invalid integer values fail
-/// closed with `EngError::BadRequest`.
+/// `Ok(true)` for a positive byte count request. Non-UTF-8 or invalid integer values fail closed
+/// with `EngError::BadRequest`.
 pub(crate) fn parse_host_expert_spill_override(
     value: Option<&std::ffi::OsStr>,
 ) -> Result<bool, EngError> {
@@ -708,10 +709,10 @@ pub(crate) fn parse_host_expert_spill_override(
     )
 }
 
-/// Returns `Ok(true)` when environment overrides request a path incompatible with automatic
-/// `FIFI_MOE_EVICT` enablement: an explicit positive `FIFI_HOST_EXPERT_BYTES` spillover cap or a
-/// non-GPU diagnostic `FIFI_MOE_HEAT_TELEMETRY` mode (`exact` or `compare`). Invalid override
-/// spellings fail closed.
+/// Returns `Ok(true)` for environment overrides requesting a path incompatible with automatic
+/// `FIFI_MOE_EVICT` enablement. Such overrides are an explicit positive `FIFI_HOST_EXPERT_BYTES`
+/// spillover cap or a non-GPU diagnostic `FIFI_MOE_HEAT_TELEMETRY` mode (`exact` or `compare`).
+/// Invalid override spellings fail closed.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn auto_evict_env_incompatible() -> Result<bool, EngError> {
     let host_spill =
@@ -733,7 +734,7 @@ pub(crate) struct MoeEvictConfig {
     /// Tri-state `FIFI_MOE_EVICT` override (`Some(true)` = explicit on, `Some(false)` = explicit
     /// rollback, `None` = unset/`auto` deferring to capability resolution).
     pub(crate) enable_override: Option<bool>,
-    /// True only when the operator explicitly disabled eviction (`FIFI_MOE_EVICT=0|false|off|no`),
+    /// True only for explicit operator disablement (`FIFI_MOE_EVICT=0|false|off|no`),
     /// unconditionally suppressing automatic and conditional defaults.
     pub(crate) explicitly_disabled: bool,
     /// Tri-state `FIFI_MOE_EVICT_POLICY` override (`Some(p)` = explicit policy, `None` = unset
@@ -748,7 +749,7 @@ pub(crate) struct MoeEvictConfig {
     /// Maximum fraction of routed layers permitted to carry evicted experts (`1..=100`, floored at
     /// 2 layers), bounding prefill staging fan-out across layers.
     pub(crate) max_evicted_layers_pct: u8,
-    /// Warmup epochs required before live eviction (bypassed only when `allow_cold_boot` is set).
+    /// Warmup epochs required before live eviction (bypassed only with `allow_cold_boot` set).
     pub(crate) min_epochs_before_evict: u64,
     /// Hysteresis dwell epochs before an evicted expert is eligible for slack restoration.
     pub(crate) min_evict_dwell_epochs: u64,
@@ -756,7 +757,7 @@ pub(crate) struct MoeEvictConfig {
     pub(crate) min_resident_dwell_epochs: u64,
     /// Required slack multiple (`>= 1.0`) of an expert's bytes before restoring it on idle slack.
     pub(crate) restore_headroom_ratio: f64,
-    /// Staging/bounce buffer VRAM reserved whenever at least one expert is evicted.
+    /// Staging/bounce buffer VRAM reserved with at least one evicted expert.
     pub(crate) staging_reserve_bytes: u64,
     /// Initial nominal PCIe H2D bandwidth (`GB/s`) before physical reload calibration samples land.
     pub(crate) nominal_pcie_gb_s: f64,
@@ -781,17 +782,20 @@ pub(crate) struct MoeEvictConfig {
     pub(crate) max_swaps_per_layer_per_epoch: usize,
     /// Minimum epoch spacing between committed in-place rebalance batches (`FIFI_MOE_EVICT_SWAP_INTERVAL`).
     pub(crate) swap_min_epoch_interval: u64,
-    /// E2 double-buffered async `copy_stream` cold staging & async swaps (`FIFI_MOE_EVICT_ASYNC_STAGE`,
-    /// default ON; set `=0` for a same-binary synchronous E2-disabled control).
+    /// E2 double-buffered async `copy_stream` cold staging & async swaps
+    /// (`FIFI_MOE_EVICT_ASYNC_STAGE`, default ON). Set `=0` for a same-binary synchronous
+    /// E2-disabled control.
     pub(crate) async_cold_staging: bool,
     /// Opt-in unified `ResourceCostEstimator` economic gating for `CostAware` replacement
     /// (`FIFI_MOE_EVICT_UNIFIED_COST=1`, default OFF).
     pub(crate) unified_cost_gate: bool,
-    /// Opt-in shadow-mode audit comparing legacy rebalance decisions against `ResourceCostEstimator`
-    /// (`FIFI_COST_MODEL_SHADOW=1`, default OFF). Never alters runtime decisions.
+    /// Opt-in shadow-mode audit comparing legacy rebalance decisions against
+    /// `ResourceCostEstimator` (`FIFI_COST_MODEL_SHADOW=1`, default OFF). Never changes
+    /// runtime decisions.
     pub(crate) shadow_cost_model: bool,
-    /// Opt-in explicit gate for low-VRAM layer shrink transitions (`FIFI_MOE_EVICT_LOW_VRAM_SHRINK=1`,
-    /// default OFF) when free VRAM cannot simultaneously hold the existing and replacement banks.
+    /// Opt-in explicit gate for low-VRAM layer shrink transitions
+    /// (`FIFI_MOE_EVICT_LOW_VRAM_SHRINK=1`, default OFF) for cases where free VRAM cannot
+    /// simultaneously hold the existing and replacement banks.
     pub(crate) low_vram_shrink: bool,
 }
 
@@ -842,7 +846,7 @@ pub(crate) fn parse_use_mailbox(raw: Option<&str>) -> Result<bool, EngError> {
     }
 }
 
-/// Reads `FIFI_MOE_EVICT_MAILBOX` from the environment (default `false`; `=0` rolls back).
+/// Reads `FIFI_MOE_EVICT_MAILBOX` from the environment (default `false`). Setting `=0` rolls back.
 pub(crate) fn use_mailbox_from_env() -> Result<bool, EngError> {
     match std::env::var(ENV_USE_MAILBOX) {
         Ok(v) => parse_use_mailbox(Some(&v)),
@@ -910,8 +914,8 @@ impl MoeEvictConfig {
     }
 
     /// Resolves capability-driven automatic enablement and policy from a live CUDA context using
-    /// [`MoeEvictPathDescriptor`] (consuming `DeviceRef`, memory domain, staging backend, and
-    /// progressive-KV state) and emits one bounded startup resolution trace event.
+    /// [`MoeEvictPathDescriptor`]. Consumes `DeviceRef`, memory domain, staging backend,
+    /// and progressive-KV state. Emits one bounded startup resolution trace event.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn resolve_for_cuda_path(
         self,
@@ -1013,7 +1017,7 @@ impl MoeEvictConfig {
         )
     }
 
-    /// Returns `"explicit-env"` when `FIFI_MOE_EVICT` was explicitly set, else `"qualified-default"`.
+    /// Returns `"explicit-env"` for an explicitly set `FIFI_MOE_EVICT`, else `"qualified-default"`.
     #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
     pub(crate) const fn resolution_source(&self) -> &'static str {
         if self.enable_override.is_some() {
@@ -1023,7 +1027,8 @@ impl MoeEvictConfig {
         }
     }
 
-    /// Returns `"explicit-env"` when `FIFI_MOE_EVICT_POLICY` was explicitly set, else `"qualified-default"`.
+    /// Returns `"explicit-env"` for an explicitly set `FIFI_MOE_EVICT_POLICY`,
+    /// else `"qualified-default"`.
     #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
     pub(crate) const fn policy_resolution_source(&self) -> &'static str {
         if self.policy_override.is_some() {
@@ -1251,9 +1256,9 @@ impl MoeEvictConfig {
         Ok(cfg)
     }
 
-    /// True when a narrowly qualified conditional default (such as Inkling-2's `ResidentAttention`
-    /// fallback) is permitted: `FIFI_MOE_EVICT` is either explicitly enabled (`1`) or unset, and
-    /// NOT explicitly rolled back via `FIFI_MOE_EVICT=0|false|off|no`.
+    /// True for a narrowly qualified conditional default (such as Inkling-2's `ResidentAttention`
+    /// fallback). Holds where `FIFI_MOE_EVICT` is explicitly enabled (`1`) or unset, and NOT
+    /// explicitly rolled back via `FIFI_MOE_EVICT=0|false|off|no`.
     pub(crate) fn allows_conditional_default(&self) -> bool {
         self.enabled || !self.explicitly_disabled
     }
@@ -1326,10 +1331,10 @@ pub(crate) struct MemoryPressureDemand {
     /// Additional VRAM bytes required right now (KV pool expansion, admission shortage, or
     /// startup reserve fit). Zero means no eviction pressure: evict nothing.
     pub(crate) deficit_bytes: u64,
-    /// Free VRAM slack above the headroom floor, available to restore evicted experts when
+    /// Free VRAM slack above the headroom floor, available to restore evicted experts at
     /// `deficit_bytes == 0`.
     pub(crate) slack_bytes: u64,
-    /// True when long-context prefill is active in the current scheduling window.
+    /// True during active long-context prefill in the current scheduling window.
     pub(crate) prefill_active: bool,
     /// Representative prefill chunk size in tokens for batch-deduplicated prefill cost modeling.
     pub(crate) prefill_chunk_tokens: usize,
@@ -1348,15 +1353,15 @@ pub(crate) struct MemoryPressureDemand {
     /// Optional structured telemetry: transient source+destination overlap bytes needed during
     /// safe non-destructive migration (`fast_d2d` replacement bank alongside source bank).
     pub(crate) transient_migration_overlap_bytes: u64,
-    /// Optional host-RAM admission headroom (`HostFacts` / `ResourceLedger` `HostRam` domain).
-    /// When `Some(avail)` falls below `staging_reserve_bytes`, pressure eviction refuses new
-    /// evictions to prevent host OOM / blind NVMe thrashing unless `allow_cold_boot` is set.
+    /// Optional host-RAM admission headroom (`HostFacts` / `ResourceLedger` `HostRam` domain). For
+    /// `Some(avail)` below `staging_reserve_bytes`, pressure eviction refuses new evictions to
+    /// prevent host OOM / blind NVMe thrashing without `allow_cold_boot` set.
     pub(crate) host_available_bytes: Option<u64>,
     /// Optional CUDA page-locked host bytes currently committed to expert/staging buffers.
     pub(crate) host_pinned_bytes: u64,
-    /// True when the caller has already satisfied sustained wall-clock idle-calm cooldown
-    /// (`PooledSessions::moe_restore_cooldown`) with no active burst traffic, permitting
-    /// restoration of recently evicted experts even when no new heat epochs advance while idle.
+    /// True after the caller satisfies sustained wall-clock idle-calm cooldown
+    /// (`PooledSessions::moe_restore_cooldown`) with no active burst traffic. Permits restoration
+    /// of recently evicted experts even without new heat epochs advancing while idle.
     pub(crate) idle_calm: bool,
 }
 
@@ -1409,7 +1414,7 @@ impl MemoryPressureDemand {
         }
     }
 
-    /// True when host-RAM admission headroom is exhausted or below `min_host_headroom_bytes`.
+    /// True for exhausted host-RAM admission headroom or headroom below `min_host_headroom_bytes`.
     pub(crate) const fn has_tight_host_capacity(&self, min_host_headroom_bytes: u64) -> bool {
         match self.host_available_bytes {
             Some(avail) => avail == 0 || avail < min_host_headroom_bytes,
@@ -1469,13 +1474,14 @@ pub(crate) enum LayerMigrationMode {
     FastD2dCompact,
     /// Explicitly armed fenced host-staged shrink (`FIFI_MOE_EVICT_LOW_VRAM_SHRINK=1`).
     HostStagedLowVramShrink,
-    /// Non-destructive fixed-VA CUDA VMM in-place compaction/resize (`Group C C4`): evacuates
-    /// surviving tail experts into evicted holes with zero replacement bank and unmaps freed tail
-    /// physical granules (or maps only delta granules on partial growth).
+    /// Non-destructive fixed-VA CUDA VMM in-place compaction/resize (`Group C C4`). Evacuates
+    /// surviving tail experts into evicted holes with zero replacement bank. Unmaps freed tail
+    /// physical granules, or maps only delta granules on partial growth.
     VmmInPlaceCompact,
-    /// Non-destructive fixed-VA CUDA VMM in-place full identity restoration (`Group C C4`): maps
-    /// only delta physical granules, unwinds open chains and cycles in place with zero replacement
-    /// bank and zero host-RAM full-layer staging, and uploads evicted experts into identity slots.
+    /// Non-destructive fixed-VA CUDA VMM in-place full identity restoration (`Group C C4`). Maps
+    /// only delta physical granules and unwinds open chains and cycles in place. Uses zero
+    /// replacement bank and zero host-RAM full-layer staging, and uploads evicted experts into
+    /// identity slots.
     VmmInPlaceFull,
 }
 
@@ -1671,19 +1677,19 @@ impl MigrationInfeasibility {
 
 /// Physical VMM slab geometry for a layer backed by per-stack `DeviceVmmBuffer`s (`Group C C4`).
 ///
-/// Present on [`LayerMigrationCandidate`] only when every weight stack in the layer is backed by
-/// an eligible `DeviceVmmBuffer` (explicit `FIFI_CUDA_VMM=1`, non-zero runtime-queried driver
-/// allocation granularity). When `None`, feasibility preserves conventional `FastD2d*` /
+/// Present on [`LayerMigrationCandidate`] only for layers where every weight stack is backed by an
+/// eligible `DeviceVmmBuffer` (explicit `FIFI_CUDA_VMM=1`, non-zero runtime-queried driver
+/// allocation granularity). For `None`, feasibility preserves conventional `FastD2d*` /
 /// `HostStaged*` planning verbatim.
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VmmInPlaceLayerGeometry {
     /// Runtime-queried CUDA VMM allocation granularity (`bytes`, never hardcoded).
     pub(crate) granule_bytes: u64,
-    /// Per-expert byte stride of each weight stack (`[gate, up, down]`; unused stacks = `0` for
-    /// 2-stack architectures such as `[w13, w2]`).
+    /// Per-expert byte stride of each weight stack (`[gate, up, down]`). Unused stacks are `0` for
+    /// 2-stack architectures such as `[w13, w2]`.
     pub(crate) stack_slice_bytes: [u64; 3],
-    /// Current logical slot count resident in the layer (`n_experts` when `Full`).
+    /// Current logical slot count resident in the layer (`n_experts` for `Full`).
     pub(crate) current_slots: usize,
     /// Currently mapped physical VMM bytes across all weight stacks (excluding `slot_row_dev`).
     pub(crate) current_mapped_bank_bytes: u64,
@@ -1715,8 +1721,8 @@ impl VmmInPlaceLayerGeometry {
         Some(total)
     }
 
-    /// Validates structural VMM invariants fail-closed against the owning layer candidate and
-    /// computes the exact granule-aligned physical bytes mapped for `target_slots`.
+    /// Checks structural VMM invariants fail-closed against the owning layer candidate and computes
+    /// the exact granule-aligned physical bytes mapped for `target_slots`.
     pub(crate) fn validate_and_mapped_bytes(
         self,
         layer: usize,
@@ -1789,10 +1795,10 @@ pub(crate) struct LayerMigrationCandidate {
 
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
 impl LayerMigrationCandidate {
-    /// Authoritative current device allocation bytes for this layer: when `vmm_in_place` is
-    /// present, derives directly from `current_mapped_bank_bytes` plus `slot_row_bytes` (only when
-    /// currently compacted) so `slot_row_bytes` is never double-deducted or inconsistent with
-    /// [`Self::checked_destination_vram_bytes`].
+    /// Authoritative current device allocation bytes for this layer. With `vmm_in_place` present,
+    /// derives directly from `current_mapped_bank_bytes` plus `slot_row_bytes` (only for
+    /// currently compacted layers). Thus `slot_row_bytes` is never double-deducted
+    /// or inconsistent with [`Self::checked_destination_vram_bytes`].
     pub(crate) fn effective_old_vram_bytes(self) -> u64 {
         if let Some(vmm) = self.vmm_in_place {
             if self.already_full {
@@ -1807,8 +1813,8 @@ impl LayerMigrationCandidate {
     }
 
     /// Checked destination device allocation bytes for this layer (`full_bytes` for Full,
-    /// `new_bytes + slot_row_bytes` for Compacted; rounded per stack to runtime VMM granularity
-    /// when `vmm_in_place` is active, failing closed on invalid or overflowing VMM geometry).
+    /// `new_bytes + slot_row_bytes` for Compacted). With `vmm_in_place` active, rounds per stack to
+    /// runtime VMM granularity. Fails closed on invalid or overflowing VMM geometry.
     pub(crate) fn checked_destination_vram_bytes(self) -> Result<u64, MigrationInfeasibility> {
         let bank = if let Some(vmm) = self.vmm_in_place {
             vmm.validate_and_mapped_bytes(
@@ -1855,7 +1861,7 @@ pub(crate) struct PlanFeasibilityInput {
     pub(crate) min_useful_net_recovery_bytes: u64,
 }
 
-/// Verified resource and migration-cost summary for an executable migration plan.
+/// Checked resource and migration-cost summary for an executable migration plan.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PlanFeasibilityReport {
@@ -2114,12 +2120,12 @@ pub(crate) fn decide_layer_migration_mode(
 }
 
 /// Evaluates whether an ordered sequence of layer migrations can safely execute before graph
-/// invalidation or staging allocation, accounting for destination backing, compaction headroom,
-/// staging VRAM + host pinned admission, protected `ResourceLedger` commitments, active readers,
-/// expected net VRAM recovery, and minimum useful recovery threshold.
+/// invalidation or staging allocation. Accounts for destination backing, compaction headroom,
+/// staging VRAM + host pinned admission, and protected `ResourceLedger` commitments. Also accounts
+/// for active readers, expected net VRAM recovery, and minimum useful recovery threshold.
 ///
-/// Mirrors `CompactedExpertStore::apply_plan_with_protected`: full-restore plans release existing staging before
-/// layer 0, whereas compaction plans compact layers first (releasing `old_vram - dest_vram`
+/// Mirrors `CompactedExpertStore::apply_plan_with_protected`. Full-restore plans release existing
+/// staging before layer 0. Compaction plans compact layers first (releasing `old_vram - dest_vram`
 /// headroom immediately) and allocate any missing cold staging banks afterward.
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
 pub(crate) fn assess_migration_plan_feasibility(
@@ -2233,9 +2239,9 @@ pub(crate) fn assess_migration_plan_feasibility(
     })
 }
 
-/// Upper bound on bounded feasibility replans when an initial `PressureEvict` stops early
-/// because configured `staging_reserve_bytes` underestimated the actual physical staging
-/// allocation (or a replan opened an additional quantization triple).
+/// Upper bound on bounded feasibility replans after an initial `PressureEvict` stops early. Covers
+/// cases where configured `staging_reserve_bytes` underestimated the actual physical staging
+/// allocation, or a replan opened an additional quantization triple.
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
 pub(crate) const MAX_FEASIBILITY_REPLANS: usize = 4;
 
@@ -2264,10 +2270,11 @@ pub(crate) struct PlanStagingGeometry {
 /// Authoritative demand-planning and pre-disruption feasibility evaluator shared across
 /// `MoeEvictController` and `CompactedExpertStore`.
 ///
-/// Revalidates every bounded replan against the final selected expert set, quantization geometry,
-/// executor staging capacity, metadata (accounted once inside `LayerMigrationCandidate`),
-/// transient migration peaks, protected admission credits, host RAM admission, and cancellation
-/// before any caller invalidates graphs, allocates staging, or mutates residency.
+/// Revalidates every bounded replan against the final selected expert set, quantization
+/// geometry, executor staging capacity, and metadata (accounted once inside
+/// `LayerMigrationCandidate`). Also checks transient migration peaks, protected admission
+/// credits, host RAM admission, and cancellation. Runs before any caller invalidates graphs,
+/// allocates staging, or mutates residency.
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
 pub(crate) fn plan_and_assess_eviction_demand(
     controller: &MoeEvictController,
@@ -2410,8 +2417,8 @@ pub(crate) struct EvictPlan {
     pub(crate) gross_evict_bytes: u64,
     /// Gross VRAM bytes consumed by `to_restore`.
     pub(crate) restore_bytes: u64,
-    /// Net cumulative VRAM reclaimed after applying this plan (deducting `staging_reserve_bytes`
-    /// whenever the resulting evicted set is non-empty).
+    /// Net cumulative VRAM reclaimed after applying this plan. Deducts `staging_reserve_bytes` for
+    /// any non-empty resulting evicted set.
     pub(crate) resulting_net_reclaimed_bytes: u64,
     /// Projected cumulative decode reload latency (`us/token`) after applying this plan.
     pub(crate) projected_decode_reload_us_per_tok: f64,
@@ -2500,13 +2507,14 @@ pub(crate) struct MoeEvictReport {
     pub(crate) net_extra_kv_cells: u64,
     pub(crate) projected_decode_reload_us_per_tok: f64,
     pub(crate) projected_prefill_bytes_per_k_tok: u64,
-    /// Effective transfer bandwidth (`calibrated_pcie_gb_s` once measured, else `prior_pcie_gb_s`).
+    /// Effective transfer bandwidth (`calibrated_pcie_gb_s` after measurement,
+    /// else `prior_pcie_gb_s`).
     pub(crate) observed_pcie_gb_s: f64,
     /// Active uncalibrated prior (`GB/s`) from config, hardware class, or PCIe link topology.
     pub(crate) prior_pcie_gb_s: f64,
     /// Live EWMA-calibrated transfer bandwidth (`GB/s`), `None` until measured samples arrive.
     pub(crate) calibrated_pcie_gb_s: Option<f64>,
-    /// True once at least one timed physical transfer sample backs `calibrated_pcie_gb_s`.
+    /// True after at least one timed physical transfer sample backs `calibrated_pcie_gb_s`.
     pub(crate) bandwidth_is_measured: bool,
     /// Number of timed H2D transfer samples backing the active calibration (resets on link change).
     pub(crate) bandwidth_samples: u64,
@@ -2514,7 +2522,7 @@ pub(crate) struct MoeEvictReport {
     pub(crate) bandwidth_provenance: BandwidthProvenance,
     /// Resolved hardware execution class (`DiscreteCuda`, `IntegratedCuda`, etc.).
     pub(crate) hardware_class: HardwareClass,
-    /// Last observed PCIe link `(generation, width)` when applicable.
+    /// Last observed PCIe link `(generation, width)` where applicable.
     pub(crate) pcie_link: Option<PcieLinkState>,
     pub(crate) evictions_committed_total: u64,
     pub(crate) restorations_committed_total: u64,
@@ -2541,7 +2549,8 @@ pub(crate) struct MoeEvictController {
     evicted: Vec<bool>,
     /// Per-layer count of currently evicted experts.
     layer_evicted_count: Vec<usize>,
-    /// Epoch index of the last residency transition for each expert (`None` if never migrated).
+    /// Epoch index of the last residency transition for each expert (`None` for
+    /// never-migrated experts).
     last_transition_epoch: Vec<Option<u64>>,
     /// Highest heat epoch already evaluated for rebalancing or mutated by a residency plan.
     last_rebalance_epoch: u64,
@@ -2575,11 +2584,11 @@ pub(crate) struct MoeEvictController {
     cost_estimator: ResourceCostEstimator,
     /// Optional per-device shared cost/contention handle coordinating with KV disk and Honeycomb.
     shared_cost: Option<Arc<SharedResourceCost>>,
-    /// Shadow-mode calibration & counterfactual decision audit counters (never alters decisions).
+    /// Shadow-mode calibration & counterfactual decision audit counters (never changes decisions).
     shadow_audit: CostShadowAuditor,
-    /// True when `FIFI_COST_MODEL_SHADOW=1` (default OFF).
+    /// True for `FIFI_COST_MODEL_SHADOW=1` (default OFF).
     shadow_enabled: bool,
-    /// True when host backing reads empirically triggered slow storage I/O.
+    /// True after host backing reads empirically triggered slow storage I/O.
     observed_backing_is_nvme: bool,
     /// Consecutive slow (`< 8 GB/s`) host backing read samples for hysteresis.
     nvme_backing_streak: u8,
@@ -2591,7 +2600,7 @@ pub(crate) struct MoeEvictController {
     observed_active_sessions: usize,
     /// Topology-calibrated noise floor, hysteresis, and contention cutoffs.
     policy_params: CalibratedPolicyParams,
-    /// True when `set_policy_params` explicitly locked parameters for debugging/qualification.
+    /// True after `set_policy_params` explicitly locked parameters for debugging/qualification.
     policy_params_overridden: bool,
     /// Monotonic origin for computing calibration measurement ages without system clock drift.
     clock_origin: Instant,
@@ -2876,8 +2885,8 @@ impl MoeEvictController {
         Ok(ctrl)
     }
 
-    /// Constructs a controller with exact per-layer expert byte sizes (assuming
-    /// [`HardwareClass::DiscreteCuda`] when no runtime hardware profile is supplied).
+    /// Constructs a controller with exact per-layer expert byte sizes. Assumes
+    /// [`HardwareClass::DiscreteCuda`] without a supplied runtime hardware profile.
     pub(crate) fn with_layer_bytes(
         geom: MoeHeatGeometry,
         cfg: MoeEvictConfig,
@@ -2972,12 +2981,12 @@ impl MoeEvictController {
     /// Observes live PCIe link topology `(generation, width)`.
     ///
     /// - Before any live PCIe transfer sample arrives, caps the initial PCIe prior to the
-    ///   negotiated link's conservative effective throughput (protecting degraded links such
-    ///   as laptop PCIe Gen1/Gen2 negotiation from optimistic class defaults).
-    /// - When the negotiated link changes or becomes unavailable, invalidates stale PCIe buckets inside
-    ///   `ResourceCostEstimator`, resets `observed_pcie_gb_s` and projected decode latency to
-    ///   the active prior, re-seeds E2 overlap priors when async staging is active, and
-    ///   returns `true`.
+    ///   negotiated link's conservative effective throughput. Protects degraded links such
+    ///   as laptop PCIe Gen1/Gen2 negotiation from optimistic class defaults.
+    /// - On a negotiated link change or loss of availability, invalidates stale PCIe buckets
+    ///   inside `ResourceCostEstimator`. Resets `observed_pcie_gb_s` and projected decode latency
+    ///   to the active prior. Re-seeds E2 overlap priors during active async staging.
+    ///   Returns `true`.
     pub(crate) fn observe_pcie_link(&mut self, link: Option<PcieLinkState>) -> bool {
         if self.hardware != HardwareClass::DiscreteCuda {
             return false;
@@ -3010,9 +3019,9 @@ impl MoeEvictController {
         changed
     }
 
-    /// Probes the live negotiated PCIe link for this controller's hardware domain and bound PCI
-    /// bus id through the authoritative capability contract (no-op on `IntegratedCuda` or
-    /// non-Linux hosts) and forwards it to [`Self::observe_pcie_link`].
+    /// Probes the live negotiated PCIe link for this controller's hardware domain and bound PCI bus
+    /// id through the authoritative capability contract. No-op on `IntegratedCuda` or non-Linux
+    /// hosts. Forwards the result to [`Self::observe_pcie_link`].
     pub(crate) fn observe_host_pcie_link(&mut self) -> bool {
         let link = crate::family::mem::resource_cost::active_pcie_link_for(
             self.hardware,
@@ -3021,9 +3030,9 @@ impl MoeEvictController {
         self.observe_pcie_link(link)
     }
 
-    /// Shared engine-wide cadence-gated entry point that also checks for live PCIe link-state
-    /// changes once per new heat epoch (zero sysfs reads between epoch boundaries) before
-    /// evaluating rebalance economics.
+    /// Shared engine-wide cadence-gated entry point. Also checks for live PCIe link-state changes
+    /// once per new heat epoch before evaluating rebalance economics. Performs zero sysfs reads
+    /// between epoch boundaries.
     pub(crate) fn plan_rebalance_if_due_with_host_link(
         &mut self,
         heat: &MoeHeatEpochTracker,
@@ -3061,8 +3070,8 @@ impl MoeEvictController {
 
     /// Resolves backing classification and degraded storage state from `self`, builds a device
     /// [`RebalanceContext`], and delegates to [`Self::plan_rebalance_if_due_for_context`].
-    /// Evaluates `kv_pressure_ratio` lazily ONLY when an epoch boundary is actually due so
-    /// off-epoch hot-path calls avoid device memory probes (`cuMemGetInfo`).
+    /// Evaluates `kv_pressure_ratio` lazily ONLY at a due epoch boundary so off-epoch hot-path
+    /// calls avoid device memory probes (`cuMemGetInfo`).
     pub(crate) fn plan_rebalance_if_due_for_device(
         &mut self,
         heat: &MoeHeatEpochTracker,
@@ -3102,14 +3111,14 @@ impl MoeEvictController {
         self.policy_params_overridden = true;
     }
 
-    /// True when host backing reads recently exhibited physical NVMe bandwidth rather than DRAM.
+    /// True after host backing reads recently exhibited physical NVMe bandwidth rather than DRAM.
     pub(crate) const fn observed_backing_is_nvme(&self) -> bool {
         self.observed_backing_is_nvme
     }
 
-    /// Feeds one observed host backing read timing (`MappedFile` / `GgufWeights::read_range`)
-    /// into [`ResourceCostEstimator`] as [`TransferChannel::NvmeRead`] whenever bandwidth is
-    /// consistently in the physical-storage regime rather than warm DRAM memcpy.
+    /// Feeds one observed host backing read timing (`MappedFile` / `GgufWeights::read_range`) into
+    /// [`ResourceCostEstimator`] as [`TransferChannel::NvmeRead`] for bandwidth consistently in the
+    /// physical-storage regime rather than warm DRAM memcpy.
     ///
     /// Applies calibrated noise floors and hysteresis from [`Self::policy_params`] before flipping
     /// `observed_backing_is_nvme` or updating `NvmeRead` calibration.
@@ -3172,8 +3181,8 @@ impl MoeEvictController {
         !phase_promoted && is_compacted
     }
 
-    /// O(1) check returning `true` when `plan_rebalance_if_due` will evaluate a new heat epoch
-    /// (allowing callers to skip periodic hardware topology probes between epoch boundaries).
+    /// O(1) check returning `true` for a `plan_rebalance_if_due` call that will evaluate a new heat
+    /// epoch. Lets callers skip periodic hardware topology probes between epoch boundaries.
     pub(crate) fn is_rebalance_epoch_due(&self, heat: &MoeHeatEpochTracker) -> bool {
         if !self.cfg.enabled
             || self.cfg.policy == MoeEvictPolicy::Static
@@ -3400,8 +3409,8 @@ impl MoeEvictController {
     }
 
     /// Updates the EWMA PCIe bandwidth estimator from an observed H2D transfer (e.g. an in-place
-    /// slot swap) without incrementing `physical_reloads_total` or `physical_reload_bytes_total`,
-    /// keeping reload and swap byte counters strictly disjoint.
+    /// slot swap). Does not increment `physical_reloads_total` or `physical_reload_bytes_total`.
+    /// Keeps reload and swap byte counters strictly disjoint.
     pub(crate) fn record_pcie_bandwidth_sample(&mut self, bytes: u64, elapsed_us: u64) {
         if bytes == 0 || elapsed_us == 0 {
             return;
@@ -3971,13 +3980,12 @@ impl MoeEvictController {
         candidates
     }
 
-    /// Pack cold evictions into the fewest layers possible within each decode-cost tier so
-    /// physical compaction touches ~1-6 layers instead of scattering 2 experts across all 40
-    /// layers (which amplifies D2D/PCIe migration traffic and forces prefill staging on every
-    /// layer). Hotter fallback experts (tier 3) pack into already-opened layers first
-    /// (including layers freshly opened in tiers 0-2 of this same plan) before opening
-    /// untouched layers up to `max_evicted_layers()`. Returns the index of the first tier-3
-    /// candidate.
+    /// Pack cold evictions into the fewest layers possible within each decode-cost tier. Physical
+    /// compaction then touches ~1-6 layers instead of scattering 2 experts across all 40 layers.
+    /// Scattering amplifies D2D/PCIe migration traffic and forces prefill staging on every layer.
+    /// Hotter fallback experts (tier 3) pack into already-opened layers first, including layers
+    /// freshly opened in tiers 0-2 of this same plan. They do so before opening untouched layers up
+    /// to `max_evicted_layers()`. Returns the index of the first tier-3 candidate.
     fn rank_evict_candidates(
         &self,
         candidates: &mut [(usize, usize, u64, f64, u64)],
@@ -4400,7 +4408,7 @@ impl MoeEvictController {
     /// allocation, or `ResourceLedger` ownership.
     ///
     /// Layers whose current resident count exceeds `target.layer_slots[l]` evict their coldest
-    /// resident experts (by `heat_scores[l]`, lowest score then highest expert id); layers below
+    /// resident experts (by `heat_scores[l]`, lowest score then highest expert id). Layers below
     /// target restore their hottest evicted experts (highest score then lowest expert id).
     #[cfg_attr(
         not(test),
@@ -4519,10 +4527,11 @@ impl MoeEvictController {
     /// Plans zero-net-VRAM in-place expert replacements (`evict_expert` <-> `promote_expert`)
     /// inside already-compacted layers under `self.cfg.policy`.
     ///
-    /// Preserves exact resident slot count and reclaimed VRAM in every layer, enforces dwell
+    /// Preserves exact resident slot count and reclaimed VRAM in every layer. Enforces dwell
     /// hysteresis (`min_swap_dwell_epochs`), advantage hysteresis (`swap_hysteresis_ratio`),
-    /// per-layer swap cap (`max_swaps_per_layer_per_epoch`), and (for [`MoeEvictPolicy::CostAware`])
-    /// strict payback over `swap_payback_epochs` against the 1x promotion transfer cost.
+    /// and per-layer swap cap (`max_swaps_per_layer_per_epoch`). For
+    /// [`MoeEvictPolicy::CostAware`], also enforces strict payback over `swap_payback_epochs`
+    /// against the 1x promotion transfer cost.
     pub(crate) fn resolve_effective_rebalance(
         &self,
         ctx: RebalanceContext,
@@ -4918,11 +4927,12 @@ impl MoeEvictController {
     }
 
     /// Context-aware rebalance planner used by runtime stores:
-    /// - When `FIFI_MOE_EVICT_UNIFIED_COST=1` with `CostAware`, evaluates each candidate pair via
-    ///   [`ResourceCostEstimator::estimate_expert_replacement`] (`T_exposed_avoided - T_replace -
-    ///   T_disruption`, accounting for E2 async overlap and active-session disruption).
-    /// - Otherwise runs `plan_rebalance` unchanged (and, when `FIFI_COST_MODEL_SHADOW=1`, records
-    ///   shadow-mode counterfactual comparisons without altering production decisions).
+    /// - With `FIFI_MOE_EVICT_UNIFIED_COST=1` and `CostAware`, evaluates each candidate pair
+    ///   via [`ResourceCostEstimator::estimate_expert_replacement`]
+    ///   (`T_exposed_avoided - T_replace - T_disruption`, accounting for E2 async overlap
+    ///   and active-session disruption).
+    /// - Otherwise runs `plan_rebalance` unchanged. With `FIFI_COST_MODEL_SHADOW=1`, also
+    ///   records shadow-mode counterfactual comparisons without changing production decisions.
     pub(crate) fn plan_rebalance_with_context(
         &mut self,
         heat: &MoeHeatEpochTracker,
@@ -5138,9 +5148,9 @@ impl MoeEvictController {
 
     /// Shared engine-wide cadence and epoch-gated entry point for zero-net-VRAM in-place expert
     /// replacement. Consumed by `CompactedExpertStore` (Qwen3.6, Raon-1, and recipe-based MoE
-    /// families), Inkling-2 `GgufCuda`, and future backends so every MoE family inherits
-    /// identical monotonic epoch gating, cadence batching (`swap_min_epoch_interval`), dwell,
-    /// hysteresis, shadow auditing, and `ResourceCostEstimator` overlap/disruption gating.
+    /// families), Inkling-2 `GgufCuda`, and future backends. Every MoE family inherits identical
+    /// monotonic epoch gating, cadence batching (`swap_min_epoch_interval`), dwell, hysteresis,
+    /// shadow auditing, and `ResourceCostEstimator` overlap/disruption gating.
     pub(crate) fn plan_rebalance_if_due(
         &mut self,
         heat: &MoeHeatEpochTracker,

@@ -1,11 +1,11 @@
-//! Whole-token transaction, driven by the shared walk over the Inkling recipe: the walk mixes,
-//! seals and adds on the depth site, whose two planes alternate per pass (the plane a rewind
-//! leaves is the bank of the next pass) and whose mark is the sealed prelude, and each visit's
-//! relative attention and stacked routed experts run on the visit's arena. Sealed prelude, previous-pass bank, and each
-//! visit's K/V rows and convolution state never cross PCIe during the chain. One coalesced readback
-//! holds the logits and every status word. A committed token leaves the device
-//! owning the rows; the host keeps cursors until an explicit event calls
-//! [`TokenWorkspace::materialize`].
+//! Whole-token transaction, driven by the shared walk over the Inkling recipe. The walk mixes,
+//! seals, and adds on the depth site. Its two planes alternate per pass, and the plane a rewind
+//! leaves is the bank of the next pass. The depth site's mark is the sealed prelude. Each
+//! visit's relative attention and stacked routed experts run on the visit's arena. Sealed
+//! prelude, previous-pass bank, and each visit's K/V rows and convolution state never cross
+//! PCIe during the chain. One coalesced readback holds the logits and every status word. A
+//! committed token leaves the device owning the rows. The host keeps cursors until an explicit
+//! event calls [`TokenWorkspace::materialize`].
 mod admission;
 mod shadow;
 use super::*;
@@ -28,7 +28,7 @@ use crate::kernels::cuda::resident::word_rows::MAX_WORD_ROWS;
 use crate::weights::GgufType;
 pub(in crate::family::inkling::inkling2) use shadow::PREFILL_WORKSPACE_HEADROOM_BYTES;
 
-/// Declines the whole-token path; the first decline of each reason is logged once per process.
+/// Declines the whole-token path. The first decline of each reason is logged once per process.
 fn declined<T>(reason: &'static str) -> Result<Option<T>, EngError> {
     static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN
@@ -59,10 +59,10 @@ pub(in super::super) struct Cursor<'a> {
     pub(super) capacities: &'a [usize],
 }
 
-/// What the shared walk drives the chain with beside the slots: the recipe, the sealed rows and
-/// the plane of each visit, the walk's rows (the depth mixes land in `input`, the visits write
-/// `core.mix_out` and `core.forward_out`), the depth queries by recipe name, and the depth
-/// site's health word with its receipt in the journal.
+/// What the shared walk drives the chain with beside the slots. This holds the recipe, the sealed
+/// rows, and the plane of each visit. It holds the walk's rows (the depth mixes land in `input`,
+/// and the visits write `core.mix_out` and `core.forward_out`). It also holds the depth queries by
+/// recipe name, and the depth site's health word with its receipt in the journal.
 struct Chain {
     layers: Vec<Layer>,
     blocks: Vec<usize>,
@@ -139,8 +139,8 @@ impl Chain {
     }
 }
 
-/// One token's step for the shared walk: the depth site over the pass planes, and each visit's
-/// relative attention and stacked routed experts on its arena.
+/// One token's step for the shared walk. It runs the depth site over the pass planes, and each
+/// visit's relative attention and stacked routed experts on its arena.
 struct ChainStep<'a> {
     f: &'a CpuForward,
     cuda: &'a GgufCuda,
@@ -309,7 +309,7 @@ pub(crate) struct TokenWorkspace {
     health: Region,
     pick: Region,
     /// Per slot: the arenas hold the histories of the slot's last committed token, so the next
-    /// chain token skips the boot upload. Cleared when the host materializes rows.
+    /// chain token skips the boot upload. Cleared after the host materializes rows.
     warm: Vec<bool>,
 }
 
@@ -746,8 +746,8 @@ impl TokenWorkspace {
         }
     }
 
-    /// Reads the four convolution histories (and optionally K/V rows when `include_kv` is true)
-    /// of every resident visit back into the host state. Explicit events only: a snapshot, the
+    /// Reads the four convolution histories of every resident visit back into the host state, plus
+    /// K/V rows for `include_kv` set to true. Explicit events only. These are a snapshot, the
     /// host-orchestrated path, or a prefill after a chain token.
     pub(in super::super) fn materialize_with_kv(
         &mut self,
@@ -791,8 +791,9 @@ impl TokenWorkspace {
         Ok(())
     }
 
-    /// Reads only the four tiny causal convolution histories of every resident visit back to the
-    /// host, transitioning each visit to `ring_only` while keeping all K/V rows on the GPU.
+    /// Reads only the four tiny causal convolution histories back to the host. This covers every
+    /// resident visit. This transitions each visit to `ring_only` while keeping all K/V rows on
+    /// the GPU.
     pub(crate) fn materialize_convs_only(
         &mut self,
         states: &mut [VisitState],
@@ -843,8 +844,8 @@ impl TokenWorkspace {
         self.warm.fill(false);
     }
 
-    /// Drops any captured CUDA graphs and clears warm flags when device buffers relocate
-    /// (e.g. progressive global KV growth or contraction).
+    /// Drops any captured CUDA graphs and clears warm flags for relocated device buffers (e.g.
+    /// progressive global KV growth or contraction).
     pub(crate) fn invalidate_graphs(&mut self) {
         self.graphs.invalidate();
         self.warm.fill(false);

@@ -1,18 +1,18 @@
 //! The per-layer expert bank of the tiered decode.
 //!
-//! WHAT: an [`ExpertBank`] is two (`up`, `down`, ungated) or three (`gate`, `up`, `down`, gated)
-//! zero-initialised native-layout weights of `slots` experts each (the file's own record type per
-//! stack), the stack the existing `matvec_expert` launches read with `n_expert = slots` and the
-//! slot index as the expert id. [`ExpertBank::fill`] and [`ExpertBank::fill_ungated`] queue
-//! asynchronous H2D copies (`write_at_enqueue`) of one expert's slices into a slot without
-//! blocking the host. WHY: the tiered step keeps only the hot experts of a layer in VRAM; the
-//! existing launches stay untouched, so the bank has to look exactly like an expert stack, and
-//! it has to be finite everywhere (a missed pick reads slot 0 with weight 0.0, and `0 * Inf` would
-//! be NaN). Built by the tiered load.
+//! WHAT: an [`ExpertBank`] holds two (`up`, `down`, ungated) or three (`gate`, `up`, `down`, gated)
+//! zero-initialised native-layout weights of `slots` experts each. Each stack uses the file's own
+//! record type. The existing `matvec_expert` launches read each stack with `n_expert = slots`
+//! and the slot index as the expert id. [`ExpertBank::fill`] and [`ExpertBank::fill_ungated`] queue
+//! asynchronous H2D copies (`write_at_enqueue`) of one expert's slices into a slot without blocking
+//! the host. WHY: the tiered step keeps only the hot experts of a layer in VRAM. The existing
+//! launches stay untouched, so the bank has to look exactly like an expert stack. It also has to be
+//! finite everywhere (a missed pick reads slot 0 with weight 0.0, and `0 * Inf` would be NaN).
+//! Built by the tiered load.
 //!
-//! `slots` must be at least `top_k`: the launch needs `n_used <= n_expert`. Slot 0 doubles as
-//! the dummy target of a missed pick but may also hold a real expert: duplicate ids in one
-//! launch are legal and write distinct output rows, so `slots = 8` gives eight resident slots.
+//! `slots` must be at least `top_k`: the launch needs `n_used <= n_expert`. Slot 0 doubles as the
+//! dummy target of a missed pick, but it may also hold a real expert. Duplicate ids in one launch
+//! are legal and write distinct output rows, so `slots = 8` gives eight resident slots.
 
 use crate::EngError;
 use crate::kernels::cuda::resident::matvec_q::QuantType;
@@ -114,8 +114,8 @@ impl ExpertBankGeometry {
         }
     }
 
-    /// The kernel type of the stack `which` (0 gate, 1 up, 2 down), refused when the file's type
-    /// has no native kernel.
+    /// The kernel type of the stack `which` (0 gate, 1 up, 2 down), refused for a file type
+    /// that has no native kernel.
     fn stack_type(&self, which: usize) -> Result<QuantType, EngError> {
         let ty = self.quant[which];
         QuantType::from_gguf(ty).ok_or_else(|| {
@@ -126,8 +126,8 @@ impl ExpertBankGeometry {
         })
     }
 
-    /// Bytes of one expert's gate, up and down slices: `inter` rows of `hidden` values for the
-    /// first two and `hidden` rows of `inter` values for the third, in each stack's own blocks.
+    /// Bytes of one expert's gate, up and down slices, in each stack's own blocks. The first two
+    /// hold `inter` rows of `hidden` values. The third holds `hidden` rows of `inter` values.
     pub(crate) fn slice_bytes(&self) -> Result<[usize; 3], EngError> {
         self.slice_bytes_with_gate(true)
     }
@@ -233,8 +233,8 @@ impl ExpertBank {
         Self::bytes_for_with_gate(geometry, slots, true)
     }
 
-    /// Device bytes of an ungated 2-stack bank of `slots` slots (up + down only; ignores
-    /// `geometry.quant[0]`).
+    /// Device bytes of an ungated 2-stack bank of `slots` slots (up + down only).
+    /// Ignores `geometry.quant[0]`.
     #[cfg_attr(not(test), allow(dead_code, reason = "wired in Slice 2C-2"))]
     pub(crate) fn bytes_for_ungated(
         geometry: ExpertBankGeometry,
@@ -258,9 +258,9 @@ impl ExpertBank {
         u64::try_from(total).map_err(|_| refuse(String::from("the byte count does not fit u64")))
     }
 
-    /// Builds a zero-initialised bank of `slots` slots. Refuses before any allocation when the
-    /// geometry is invalid or `slots < top_k`; the zero blocks are uploaded chunk by chunk, so
-    /// the host never holds the bank.
+    /// Builds a zero-initialised bank of `slots` slots. Refuses before any allocation for an
+    /// invalid geometry or `slots < top_k`. The zero blocks are uploaded chunk by chunk, so the
+    /// host never holds the bank.
     pub(crate) fn new(
         ctx: &CudaContext,
         geometry: ExpertBankGeometry,
@@ -269,7 +269,7 @@ impl ExpertBank {
         Self::new_with_gate(ctx, geometry, slots, true)
     }
 
-    /// Builds a zero-initialised ungated 2-stack bank (up + down only; allocates no gate stack).
+    /// Builds a zero-initialised ungated 2-stack bank (up + down only). Allocates no gate stack.
     #[cfg_attr(not(test), allow(dead_code, reason = "wired in Slice 2C-2"))]
     pub(crate) fn new_ungated(
         ctx: &CudaContext,
@@ -335,8 +335,8 @@ impl ExpertBank {
         self.slots
     }
 
-    /// Slots per layer, for the tiered runtime's chunk arm (MR #20): the grouped MMQ
-    /// launch's `n_experts` is the bank depth, so the chunk code asks the bank.
+    /// Slots per layer, for the tiered runtime's chunk arm (MR #20). The grouped MMQ launch's
+    /// `n_experts` is the bank depth, so the chunk code asks the bank.
     pub(crate) fn slots_of(&self) -> usize {
         self.slots
     }
@@ -354,8 +354,8 @@ impl ExpertBank {
 
     /// The gate stack: `slots` experts of `inter` rows of `hidden` values.
     ///
-    /// Panics if called on an ungated 2-stack bank; check [`Self::is_gated`] or use
-    /// [`Self::gate_opt`] on code paths that accept both layouts.
+    /// Panics on an ungated 2-stack bank. Check [`Self::is_gated`] or use [`Self::gate_opt`] on
+    /// code paths that accept both layouts.
     pub(crate) fn gate(&self) -> &NativeWeight {
         self.gate
             .as_ref()
@@ -476,7 +476,7 @@ impl ExpertBank {
 
     /// Consumes a gated bank and returns its three owned `[gate, up, down]` native stacks.
     ///
-    /// Panics if called on an ungated 2-stack bank; use [`Self::into_stacks_ungated`].
+    /// Panics on an ungated 2-stack bank. Use [`Self::into_stacks_ungated`].
     pub(crate) fn into_stacks(self) -> [NativeWeight; 3] {
         let gate = self.gate.expect(
             "ExpertBank::into_stacks called on an ungated 2-stack bank; use into_stacks_ungated()",
@@ -496,11 +496,11 @@ impl ExpertBank {
     }
 
     /// Queues the copy of one expert into `slot` (three copies, gate, up, down) behind the work
-    /// queued on `stream` and returns without waiting for it. The slices must stay valid and
-    /// unchanged until `stream` completes the copies when they are page-locked memory (a pageable
-    /// source is consumed before the call returns). Refuses before any copy for a slot out of
-    /// range or a slice of the wrong length. An error from a copy itself can leave the slot half
-    /// written: the caller treats it as a failed fill and never publishes the slot.
+    /// queued on `stream` and returns without waiting for it. For page-locked memory, the slices
+    /// must stay valid and unchanged until `stream` completes the copies. A pageable source is
+    /// consumed before the call returns. Refuses before any copy for a slot out of range or a slice
+    /// of the wrong length. An error from a copy itself can leave the slot half written: the caller
+    /// treats it as a failed fill and never publishes the slot.
     pub(crate) fn fill(
         &self,
         stream: &DeviceStream,

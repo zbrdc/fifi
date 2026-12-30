@@ -1,7 +1,7 @@
 //! Launch-only local decode attention: the enqueue-only form of the host-entry chain
-//! (`chained_local_decode` -> `step_local` -> `finish_local_decode`) for rows that stay in
-//! device memory. Nothing here uploads, downloads or synchronizes; non-finite values
-//! surface in the request's status words, which the caller reads once per token.
+//! (`chained_local_decode` -> `step_local` -> `finish_local_decode`) for rows that stay in device
+//! memory. Nothing here uploads, downloads or synchronizes. Non-finite values surface in the
+//! request's status words, which the caller reads once per token.
 //!
 //! The banked global variant uses separate role rows and dynamic taps.
 
@@ -34,13 +34,13 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::family::inkling::inkling2) struct LocalDecodeWidths {
     pub hidden: usize,
-    /// Key/value heads times the head width; one K, V, raw K or raw V row.
+    /// Key/value heads times the head width: the length of one K, V, raw K or raw V row.
     pub kv_channels: usize,
-    /// Query heads times the head width; the attention output before its projection.
+    /// Query heads times the head width: the length of the attention output before its projection.
     pub query_channels: usize,
-    /// Query heads times the relative dimensions; the relative coefficients row.
+    /// Query heads times the relative dimensions: the length of the relative coefficients row.
     pub relative_words: usize,
-    /// `sconv_kernel_size`; every history holds `taps - 1` rows.
+    /// `sconv_kernel_size`. Every history holds `taps - 1` rows.
     pub taps: usize,
 }
 
@@ -71,21 +71,21 @@ pub(in crate::family::inkling::inkling2) struct ConvRows<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::family::inkling::inkling2) struct ResidentLocalDecode<'a> {
     pub visit: LayerVisit,
-    /// The next position of the visit on the host; `pos` must hold it on the device.
+    /// The next position of the visit on the host. `pos` must hold it on the device.
     pub position: usize,
     /// The prep math of the host: `qk_l2_clip_threshold`, `rel_l2_clip_threshold` and
     /// `rms_norm_eps` (also the eps of the controller norm).
     pub math: PrepMath,
     /// The shared attention input row: `hidden` words.
     pub input: DeviceRange<'a>,
-    /// The bank messages of the Q, K and V roles: `hidden` words each. `None` when the
-    /// visit has no bank; the roles then share the input, as `attention_inputs_scalar` does.
+    /// The bank messages of the Q, K and V roles: `hidden` words each. For a visit with no bank,
+    /// this field is `None`. The roles then share the input, as `attention_inputs_scalar` does.
     pub messages: Option<[DeviceRange<'a>; 3]>,
     /// The role norm gammas: `hidden` words each (`attn_norm.weight` thrice for local).
     pub gammas: [DeviceRange<'a>; 3],
     pub weights: PrepWeights<'a>,
-    /// Raw K and V convolution histories: `(taps - 1) * kv_channels` words each, newest
-    /// row first; zero rows stand for a shorter history. The chain shifts both.
+    /// Raw K and V convolution histories: `(taps - 1) * kv_channels` words each, newest row first.
+    /// Zero rows stand for a shorter history. The chain shifts both.
     pub raw_history: [DeviceRange<'a>; 2],
     pub attn_conv: ConvRows<'a>,
     /// Four bytes holding `position` as a native `i32` (for example `StepParams.pos`).
@@ -94,12 +94,13 @@ pub(in crate::family::inkling::inkling2) struct ResidentLocalDecode<'a> {
     pub out: DeviceRange<'a>,
     /// `4 * kv_channels` words: `[raw K, raw V, clipped K, normalized V]`.
     pub log: DeviceRange<'a>,
-    /// `status_words()` words; see the module docs of [`LocalStatus`].
+    /// `status_words()` words. See the module docs of [`LocalStatus`].
     pub status: DeviceRange<'a>,
 }
 
-/// The status words of one visit, all zero when every launch was finite: the prep and
-/// attention status, the controller health, the gate health and the convolution health.
+/// The status words of one visit: the prep and attention status, the controller health, the
+/// gate health and the convolution health. All words are zero for a visit whose launches were
+/// all finite.
 #[derive(Clone, Copy)]
 pub(in crate::family::inkling::inkling2) struct LocalStatus {
     /// `1 + 2 * (query heads + kv heads)` `u32` words: the prep and attention status,
@@ -187,9 +188,9 @@ impl GgufCuda {
         Some(local_status(shape, bank).words())
     }
 
-    /// True only when [`Self::enqueue_local_decode`] would run for this visit: a local
-    /// visit with a known device cursor, every controller and projection resident and the
-    /// output projection chained.
+    /// True only for a visit where [`Self::enqueue_local_decode`] would run. That requires a local
+    /// visit with a known device cursor, every controller and projection resident, and the output
+    /// projection chained.
     pub(in crate::family::inkling::inkling2) fn resident_local_decode_supported(
         &self,
         visit: LayerVisit,
@@ -199,7 +200,7 @@ impl GgufCuda {
     }
 
     /// `(attention, shape, projection)` for a visit that [`Self::resident_local_decode_supported`]
-    /// accepts; the error names the first missing piece.
+    /// accepts. The error names the first missing piece.
     pub(in crate::family::inkling::inkling2) fn resident_local_decode_parts(
         &self,
         visit: LayerVisit,
@@ -533,8 +534,8 @@ fn claim<'a>(name: &'static str, range: &'a DeviceRange<'a>, words: usize) -> Cl
     Claim::of(name, range, words * WORD)
 }
 
-/// Every range holds exactly its words at float alignment, and the ranges the chain
-/// writes share no byte with each other or with a range it only reads.
+/// Every range holds exactly its words at float alignment. The ranges the chain writes share no
+/// byte with each other or with a range it only reads.
 pub(super) fn validate_rows(rows: &RequestRows<'_>) -> Result<(), EngError> {
     let all = rows.reads.iter().chain(&rows.writes);
     for (name, range, words) in all {
@@ -560,11 +561,12 @@ pub(super) fn validate_rows(rows: &RequestRows<'_>) -> Result<(), EngError> {
 }
 
 impl GgufCuda {
-    /// The enqueue-only form of the host local decode chain for one visit: controllers
-    /// (with a bank), Q/K/V projections, local prep over the caller's K/V histories,
-    /// attention over the resident ring, the output projection and the `attn_sconv`
-    /// convolution into `out`. Every extent is checked before the first launch; nothing
-    /// is uploaded, downloaded or synchronized. All work is queued on `stream`, in order.
+    /// The enqueue-only form of the host local decode chain for one visit. The chain runs
+    /// controllers (with a bank), Q/K/V projections, local prep over the caller's K/V histories,
+    /// and attention over the resident ring. It then runs the output projection and the
+    /// `attn_sconv` convolution into `out`. The chain checks every extent before the first
+    /// launch. Nothing here uploads, downloads or synchronizes. The chain queues all work on
+    /// `stream`, in order.
     pub(in crate::family::inkling::inkling2) fn enqueue_local_decode(
         &self,
         stream: &DeviceStream,

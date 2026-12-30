@@ -1,5 +1,5 @@
-//! Tests of the PLE block launches against host arithmetic and the GGUF dequantizer.
-//! Device runs need a card; without one each test returns.
+//! Tests of the PLE block launches against host arithmetic and the GGUF dequantizer. Device runs
+//! need a card. Without a card, each test returns.
 
 use super::*;
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, testkit};
@@ -246,8 +246,8 @@ fn a_short_range_is_refused_by_name_before_any_native_call() {
     );
 }
 
-/// Every range is large enough and aligned; `out` starts halfway through `gated`. The pair
-/// is reported later name first, as `all_apart` visits it.
+/// Every range is large enough and aligned. The range `out` has its first byte halfway through
+/// `gated`. The report names the pair later name first, as `all_apart` visits it.
 #[test]
 fn an_overlapping_written_range_is_refused_by_name_before_any_native_call() {
     if !testkit::device_present("ple overlap refusal") {
@@ -286,8 +286,8 @@ fn an_overlapping_written_range_is_refused_by_name_before_any_native_call() {
 }
 
 mod the_shared_block {
-    //! The composition the shared step runs: the rows decode, the two projections run over the
-    //! whole chunk, and every token gates against its own streams and advances the ring in order.
+    //! The composition the shared step runs. The rows decode, and the two projections run over the
+    //! whole chunk. Every token gates against its own streams and advances the ring in order.
     use super::*;
     use crate::family::step::input_rows::NgramBlock;
     use crate::kernels::cuda::resident::dense_gemv::DenseDtype;
@@ -309,9 +309,9 @@ mod the_shared_block {
         block
     }
 
-    /// The block folds a chunk of tokens exactly as the host arithmetic does, ring included:
-    /// the rows decode, the two projections run over the whole chunk, and every token gates
-    /// against its own streams and advances the ring in order.
+    /// The block folds a chunk of tokens exactly as the host arithmetic does, ring included. The
+    /// rows decode, and the two projections run over the whole chunk. Every token gates against its
+    /// own streams and advances the ring in order.
     #[test]
     fn the_block_folds_a_chunk_like_the_host_step() {
         if !testkit::device_present("ngram block") {

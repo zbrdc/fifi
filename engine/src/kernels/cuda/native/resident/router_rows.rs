@@ -1,20 +1,20 @@
 //! Raw FFI to `inference_cuda_router_logits_strided_launch` of `native/resident/router.cu`
-//! (declared in `native/resident/router.h`): the decode logits kernel with the row stride of the
-//! output as a parameter, for the plain F32 projections (GDN beta and alpha) of a K-row verify
-//! window. Child module of `native::resident`, so it inherits the `allow(unsafe_code)` of
-//! `native.rs`.
+//! (declared in `native/resident/router.h`). The entry is the decode logits kernel with the
+//! output row stride as a parameter. It serves the plain F32 projections (GDN beta and alpha) of
+//! a K-row verify window. Child module of `native::resident`, so it inherits the
+//! `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
 //! - The entry is called only through `CudaContext::launch_on`, on the owning thread and under the
 //!   dispatch guard. It only enqueues and returns the launch status.
-//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. Sizes,
-//!   alignment and disjointness (`super::Span`) are proved again here, before the call, on the
-//!   extents the kernel touches; the C entry repeats the checks on the addresses and sizes.
+//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. This file
+//!   proves sizes, alignment, and disjointness (`super::Span`) again before the call, on the
+//!   extents the kernel touches. The C entry repeats the validation on the addresses and sizes.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
 //! - The C argument struct is a live local that the entry reads only during the call. Its `repr(C)`
-//!   mirror is private here and pinned by `const` asserts to the `static_assert` of `router.h`.
-//!   No raw pointer and no unsafe function leaves this module.
+//!   mirror is private here and pinned by `const` asserts to the `static_assert` of `router.h`. No
+//!   raw pointer and no unsafe function leaves this module.
 
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
@@ -22,7 +22,7 @@ use std::mem::{offset_of, size_of};
 use super::super::product;
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
-/// The most rows of one strided launch: the decode kernel only (the tiled kernel starts at 8).
+/// The most rows of one strided launch: the decode kernel only (the tiled kernel runs from 8).
 pub(in crate::kernels::cuda) const STRIDED_MAX_ROWS: usize = 7;
 const MAX_HIDDEN: usize = 65536;
 const MAX_EXPERTS: usize = 512;
@@ -66,7 +66,7 @@ pub(in crate::kernels::cuda) struct StridedLogitsRaw<'a> {
     pub(in crate::kernels::cuda) m: usize,
     pub(in crate::kernels::cuda) hidden: usize,
     pub(in crate::kernels::cuda) n_expert: usize,
-    /// Floats between the starts of two output rows (`>= n_expert`).
+    /// Floats between the first elements of two output rows (`>= n_expert`).
     pub(in crate::kernels::cuda) logit_stride: usize,
 }
 

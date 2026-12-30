@@ -12,8 +12,8 @@ use crate::{
 };
 
 const ARENA_BYTES: usize = 32 << 20;
-/// The boundary the output projection's input rows start on: the tensor-core prompt GEMM reads
-/// its activation rows from 16-byte boundaries, and the status words before them are 4 bytes a row.
+/// The boundary the output projection's input rows start on. The tensor-core prompt GEMM reads its
+/// activation rows from 16-byte boundaries, and the status words before them are 4 bytes a row.
 const PROJECTION_ALIGN: usize = 16;
 
 pub(in crate::family::inkling::inkling2) fn enabled() -> bool {
@@ -33,8 +33,8 @@ pub(in crate::family::inkling::inkling2) fn device_side_enabled() -> bool {
     Switch::PrefillAttentionSide.on()
 }
 
-/// Extends the ordinary batched relative-attention path; does not enable
-/// batching, grouped controllers, or the resident attention cache on its own.
+/// Extends the ordinary batched relative-attention path. Does not enable batching, grouped
+/// controllers, or the resident attention cache on its own.
 pub(in crate::family::inkling::inkling2) fn resident_query_enabled() -> bool {
     Switch::PrefillResidentQuery.on()
 }
@@ -107,7 +107,7 @@ pub(in crate::family::inkling::inkling2) struct DeviceKvPrep<'a> {
     pub weights: DeviceRange<'a>,
     /// Per-row dynamic K then V tap projections for Global visits (`count * 2 * 4 * kv_heads * 4`).
     pub coefficients: Option<DeviceRange<'a>>,
-    /// Scratch (`>= 2 * 2 * kv_bytes`) for non-overlapping history shift when `count < 3`.
+    /// Scratch (`>= 2 * 2 * kv_bytes`) for non-overlapping history shift with `count < 3`.
     pub shift_scratch: DeviceRange<'a>,
     pub limit: f32,
     pub eps: f32,
@@ -130,7 +130,7 @@ pub(in crate::family::inkling::inkling2) struct DeferredAttnTile<'a> {
 pub(in crate::family::inkling::inkling2) struct Sidecar<'a> {
     pub range: DeviceRange<'a>,
     pub query: Option<QueryClip<'a>>,
-    /// Set when the rows hold raw K and V, which the device prepares before attention.
+    /// Set for rows holding raw K and V, which the device prepares before attention.
     pub kv: Option<&'a KvPrep<'a>>,
 }
 
@@ -139,19 +139,19 @@ pub(in crate::family::inkling::inkling2) struct KvPrep<'a> {
     pub kv_heads: usize,
     /// Raw history of each plane, newest first, at most three rows.
     pub history: [&'a VecDeque<Vec<f32>>; 2],
-    /// Static taps channel-major, or lag-major static weights when `coefficients` is set.
+    /// Static taps channel-major, or lag-major static weights with `coefficients` set.
     pub weights: [std::borrow::Cow<'a, [f32]>; 2],
     /// Per row, the K taps then the V taps, four for each head.
     pub coefficients: Option<Vec<f32>>,
     pub limit: f32,
     pub eps: f32,
-    /// Whether the prepared rows come back to the host; the raw tail always does.
+    /// Whether the prepared rows come back to the host. The raw tail always does.
     pub read_rows: bool,
     pub prepared: std::cell::Cell<Option<KvPrepared>>,
 }
 
 pub(in crate::family::inkling::inkling2) struct KvPrepared {
-    /// The prepared K and V of each row, empty unless `KvPrep::read_rows` asked for them.
+    /// The prepared K and V of each row, empty without a request from `KvPrep::read_rows`.
     pub rows: Vec<[Vec<f32>; 2]>,
     /// The raw K and V of the last rows, at most three, oldest first.
     pub raw_tail: Vec<[Vec<f32>; 2]>,
@@ -171,13 +171,14 @@ pub(super) struct OutputConvolution<'a> {
     pub read_convolved: bool,
 }
 
-/// The four buffers of a [`PrefillConv`]: raw rows after their history, convolved rows, weights
-/// and row status. Every visit of a prompt chunk convolves planes of the same shape, so a finished
-/// convolution hands its buffers to the next one instead of returning them to the allocator, whose
-/// return synchronizes the device, and the next admission skips its allocations and memory queries.
+/// The four buffers of a [`PrefillConv`]: raw rows after their history, convolved rows, weights,
+/// and row status. Every visit of a prompt chunk convolves planes of the same shape. Thus a
+/// finished convolution hands its buffers to the next one instead of returning them to the
+/// allocator. Returning them synchronizes the device. Handing them forward also lets the next
+/// admission skip its allocations and memory queries.
 pub(super) type ConvBuffers = [DeviceBuffer; 4];
 
-/// Shapes of convolution buffers a prompt keeps at once: an attention and an expert plane are open
+/// Shapes of convolution buffers a prompt keeps at once. An attention and an expert plane are open
 /// together, and a chunk of another size can follow.
 pub(super) const CONV_POOL: usize = 4;
 
@@ -210,8 +211,8 @@ impl PrefillConv {
         self.convolved.range(0, self.convolved.bytes())
     }
 
-    /// Full chronological raw plane, excluding the fixed history prefix.
-    /// The caller must finish writing and checking every expert window first.
+    /// Full chronological raw plane, excluding the fixed history prefix. The caller must finish
+    /// writing and validating every expert window first.
     pub(in crate::family::inkling::inkling2) fn expert_destination(
         &self,
     ) -> Result<DeviceRange<'_>, EngError> {
@@ -403,7 +404,7 @@ fn read_kv_prep(
     Ok(KvPrepared { rows, raw_tail })
 }
 
-/// Rows of `stride` bytes of native-endian floats, refused when any value is not finite.
+/// Rows of `stride` bytes of native-endian floats. Non-finite values are refused.
 fn finite_rows(bytes: &[u8], stride: usize, error: &str) -> Result<Vec<Vec<f32>>, EngError> {
     bytes
         .chunks_exact(stride)
@@ -422,8 +423,8 @@ fn finite_rows(bytes: &[u8], stride: usize, error: &str) -> Result<Vec<Vec<f32>>
         .collect()
 }
 
-/// The projection outputs that stay on the device: sinks and gates always, Q and relative
-/// coefficients when the query is clipped there, raw K and V when the device prepares them.
+/// The projection outputs that stay on the device. Sinks and gates always stay. Q and relative
+/// coefficients stay during device query clipping, and raw K and V stay during device preparation.
 pub(in crate::family::inkling::inkling2) fn projection_side(
     query: bool,
     kv: bool,
@@ -501,9 +502,9 @@ impl Layout {
         (self.input + 4 + projected + taps).checked_add(self.output)
     }
 
-    /// Bytes every tile needs besides its rows: query scales, the K/V preparation's history
-    /// and weights, the readback of the last three raw side rows, and the pad that puts the
-    /// projection's input rows on [`PROJECTION_ALIGN`].
+    /// Bytes every tile needs besides its rows: query scales, and the K/V preparation's history
+    /// and weights. Also includes the readback of the last three raw side rows and the pad
+    /// that puts the projection's input rows on [`PROJECTION_ALIGN`].
     fn fixed_bytes(self) -> usize {
         let tail = if self.raw_kv {
             (PrepShape::TAPS - 1) * self.side_stride()
@@ -515,8 +516,8 @@ impl Layout {
     }
 
     /// Where the attention rows of a `count`-row tile start, after its `count` output rows at
-    /// `out_at`: on [`PROJECTION_ALIGN`] when a projection reads them, else at `out_at`, where the
-    /// rows are the output.
+    /// `out_at`. They start on [`PROJECTION_ALIGN`] for rows read by a projection. Else they start
+    /// at `out_at`, where the rows are the output.
     fn attention_at(self, out_at: usize, count: usize) -> usize {
         if self.projected {
             (out_at + self.output * count).next_multiple_of(PROJECTION_ALIGN)
@@ -655,7 +656,7 @@ impl ResidentAttention {
         self.admit_prefill_conv_inner(context, shape, prior, weights, true)
     }
 
-    /// Pre-verifies and reserves two `external_out` convolution buffer sets for `shape` in
+    /// Pre-validates and reserves two `external_out` convolution buffer sets for `shape` in
     /// `self.conv_pool` within `DEVICE_HEADROOM` before a unified walk advances any causal state.
     pub(in crate::family::inkling::inkling2) fn prewarm_prefill_conv_external(
         &self,
@@ -691,9 +692,10 @@ impl ResidentAttention {
         }
     }
 
-    /// Pre-verifies and reserves two device-conv buffer sets (full `raw`, 4-byte placeholders for
-    /// external `convolved`, `weights`, and sticky `status`) in `self.conv_pool` within
-    /// `DEVICE_HEADROOM` before a deferred unified walk advances any causal state.
+    /// Pre-validates and reserves two device-conv buffer sets in `self.conv_pool` within
+    /// `DEVICE_HEADROOM` before a deferred unified walk advances any causal state. Each set
+    /// holds full `raw` plus 4-byte placeholders for external `convolved`, `weights`,
+    /// and sticky `status`.
     pub(in crate::family::inkling::inkling2) fn prewarm_prefill_conv_device(
         &self,
         context: &CudaContext,
@@ -877,9 +879,9 @@ impl ResidentAttention {
     }
 
     /// Fully device-resident, zero-sync single-stream attention + output projection + output
-    /// convolution sub-tile: reads query scales, K/V weights, K/V history, and optional global
-    /// dynamic taps directly from device memory, updates `kv.history` device-to-device on
-    /// `self.stream`, writes convolved rows into `tile.external_out`, and ORs all error flags
+    /// convolution sub-tile. Reads query scales, K/V weights, K/V history, and optional global
+    /// dynamic taps directly from device memory. Updates `kv.history` device-to-device on
+    /// `self.stream`. Writes convolved rows into `tile.external_out` and ORs all error flags
     /// into `tile.sticky_status`.
     pub(in crate::family::inkling::inkling2) fn step_prefill_conv_deferred(
         &self,
@@ -1252,11 +1254,11 @@ impl ResidentAttention {
         Ok(())
     }
 
-    /// Deferred single-stream twin of [`Self::finish_prefill_conv_tails_on_stream`]: copies both
+    /// Deferred single-stream twin of [`Self::finish_prefill_conv_tails_on_stream`]. Copies both
     /// visits' updated 3-row raw tails device-to-device into `attn_dst` and `mlp_dst` on
-    /// `self.stream` and returns both buffer sets to `self.conv_pool` with zero host sync.
-    /// Safe only when every subsequent consumer runs on `self.stream` and chunk completion or
-    /// error synchronizes `self.stream` before returning.
+    /// `self.stream`, returning both buffer sets to `self.conv_pool` with zero host sync. Safe only
+    /// with every subsequent consumer running on `self.stream` and chunk completion or error
+    /// synchronizing `self.stream` before returning.
     pub(in crate::family::inkling::inkling2) fn finish_prefill_conv_tails_deferred(
         &self,
         context: &CudaContext,
@@ -1416,7 +1418,7 @@ impl ResidentAttention {
         }
     }
 
-    /// Consume a checked, fully written raw expert plane. Publish nothing on failure.
+    /// Consume a validated, fully written raw expert plane. Publish nothing on failure.
     pub(in crate::family::inkling::inkling2) fn finish_prefill_expert_conv(
         &self,
         context: &CudaContext,
@@ -1474,7 +1476,7 @@ impl ResidentAttention {
     }
 
     /// The raw rows the next visit's convolution takes as history, newest first. The caller must
-    /// have synchronized every stream other than this one's that reads the visit's planes: the
+    /// have synchronized every stream other than this one's that reads the visit's planes. The
     /// buffers go back to the pool for the next admission.
     pub(in crate::family::inkling::inkling2) fn prefill_conv_tail(
         &self,
@@ -1518,9 +1520,9 @@ impl ResidentAttention {
         )
     }
 
-    /// A supplied destination is owned by the visit, not the reused attention tile.
-    /// The kernel validates convolved output through the attention status plane.
-    /// Raw-only consumers must check finite values before publishing the visit.
+    /// A supplied destination is owned by the visit, not the reused attention tile. The kernel
+    /// validates convolved output through the attention status plane. Raw-only consumers must
+    /// validate finite values before publishing the visit.
     pub(super) fn step_prefill_to(
         &self,
         context: &CudaContext,

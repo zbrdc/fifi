@@ -1,19 +1,19 @@
-//! The CUDA start of a Flash-Next GGUF: opens the card, plans the memory, prints the plan,
-//! refuses to serve while a tensor type of the file has no decode kernel, and serves a model
+//! The CUDA start of a Flash-Next GGUF. It opens the card, plans the memory, and prints the plan.
+//! It refuses to serve while a tensor type of the file has no decode kernel. It serves a model
 //! whose routed experts all fit on the card.
 //!
-//! Order: the CUDA context (for the card's free memory), the host admission snapshot, the
-//! context the plan chooses when the entry sets none, the plan line, the kernel check, the
-//! tokenizer, then the engine thread, which uploads the weights and builds the decode step.
-//! The plan runs first so that an operator whose model is refused still sees the tiers the
-//! start would use once the kernels exist.
+//! Order: the CUDA context (for the card's free memory), the host admission snapshot, and the
+//! context the plan chooses for an unset entry. Then come the plan line, the kernel check, the
+//! tokenizer, and the engine thread. The engine thread uploads the weights and builds the decode
+//! step. The plan runs first so that an operator whose model is refused still sees the tiers the
+//! start would use after the kernels exist.
 //!
-//! A second start is opt-in (`INFERENCE_FLASH_NEXT_GGUF_SERVE`, `settings.rs`): the factory
-//! calls [`start_staged`] with the switch on, which serves the file in place through the GGUF
-//! decode modules (`cuda/gguf_start.rs`). That path is not qualified. Its plan is preliminary
-//! and reserves the decode arena for explicit banks, not all scratch buffers. It keeps the pack's
-//! tokenizer rule: the tokenizer files are pinned through an artifact manifest, found by the
-//! pack's own lookup, and a GGUF directory that has none is refused by that lookup's own message.
+//! A second start is opt-in (`INFERENCE_FLASH_NEXT_GGUF_SERVE`, `settings.rs`). With the switch on,
+//! the factory calls [`start_staged`], which serves the file in place through the GGUF decode
+//! modules (`cuda/gguf_start.rs`). That path is not qualified. Its plan is preliminary and reserves
+//! the decode arena for explicit banks, not all scratch buffers. It keeps the pack's tokenizer rule:
+//! an artifact manifest, found by the pack's own lookup, pins the tokenizer files. A GGUF directory
+//! with no manifest is refused by that lookup's own message.
 
 use std::{path::Path, sync::Arc, time::Instant};
 
@@ -75,10 +75,10 @@ pub(in crate::family::qwen::flash_next) struct StartInput<'a> {
     pub(in crate::family::qwen::flash_next) ready_note: ReadyNote,
 }
 
-/// Plans the model on this machine, prints the plan, then serves it and returns the engine,
-/// its tokenizer bundle and the context the caches hold. The factory calls it as `start_staged`
-/// only with the switch on (a mis-set switch is refused there before the card is opened);
-/// [`start`] is the path without it. A type without a decode kernel refuses here as it does there.
+/// Plans the model on this machine, prints the plan, and serves it. Returns the engine, its
+/// tokenizer bundle, and the context the caches hold. The factory calls it as `start_staged` only
+/// with the switch on. A mis-set switch is refused there before the card is opened. [`start`] is
+/// the path without the switch. A type without a decode kernel refuses here as it does there.
 pub(in crate::family::qwen::flash_next) fn start_staged(
     model: GgufModel,
     input: StartInput<'_>,
@@ -131,7 +131,7 @@ fn bank_geometry(
     Ok((context, floor))
 }
 
-/// Opens the card for its free memory and chooses the context; returns it with the settled
+/// Opens the card for its free memory and chooses the context. Returns the context with the settled
 /// [`LoadPlan`](crate::family::mem::moe_context::LoadPlan) for `gguf_start::make`.
 fn plan(
     model: &GgufModel,
@@ -189,10 +189,10 @@ fn plan(
     Ok((context, load, floor))
 }
 
-/// The serving half, the pack's `start` (`cuda/start.rs`) over the GGUF modules: the tokenizer
-/// pin, the bundle, the rules and the identity on the calling thread, then the engine thread
-/// builds everything CUDA inside `gguf_start::make`. The plan chose the context before the
-/// spawn, so the shared planned-start helper announces that value once the executor is built.
+/// The serving half is the pack's `start` (`cuda/start.rs`) over the GGUF modules. The calling
+/// thread prepares the tokenizer pin, the bundle, the rules, and the identity. Then the engine
+/// thread builds everything CUDA inside `gguf_start::make`. The plan chose the context before the
+/// spawn, so the shared planned-start helper announces that value after the executor is built.
 fn serve_gguf(
     model: GgufModel,
     context: u32,
@@ -257,11 +257,12 @@ fn load_pin(manifest: &Path, vocab_size: u32) -> Result<TokenizerPin, EngError> 
     tokenizer_pin(&manifest, vocab_size)
 }
 
-/// The load identity of a GGUF checkpoint for the prefix paths: the identity digest of every
-/// shard (`weights::gguf_identity_digest`: the header, a sample of every tensor's bytes, the
-/// file length and its modification time; this family pins no full-file digest), folded into
-/// one, plus the pinned tokenizer and chat-template digests of the artifact manifest. Constant
-/// for one loaded checkpoint, as the pack's identity is for one pack.
+/// The load identity of a GGUF checkpoint for the prefix paths. It folds the identity digest of
+/// every shard (`weights::gguf_identity_digest`) into one digest. Each shard digest covers the
+/// header, a sample of every tensor's bytes, the file length, and its modification time. This
+/// family pins no full-file digest. It also adds the pinned tokenizer and chat-template digests of
+/// the artifact manifest. It is constant for one loaded checkpoint, as the pack's identity is for
+/// one pack.
 fn gguf_weights_hex(model: &GgufModel) -> Result<String, EngError> {
     let mut hasher = FastSha256::new();
     for path in model.weights.paths() {
@@ -315,10 +316,10 @@ fn verify_expert_stack_budget(model: &GgufModel, slots: usize) -> Result<(), Eng
     Ok(())
 }
 
-/// Plans the model on this machine, prints the plan, and starts the engine when every
-/// matrix type has a decode kernel and the routed experts all fit on the card. The tokenizer
-/// files are read from `tokenizer_dir`. `opt_in` is the `FIFI_FLASH_NEXT_GGUF` switch, read by
-/// the caller: without it the start refuses where it refused before it read GGUF weights.
+/// Plans the model on this machine, prints the plan, and starts the engine. Starting requires a
+/// decode kernel for every matrix type, and all routed experts must fit on the card. The tokenizer
+/// files are read from `tokenizer_dir`. `opt_in` is the `FIFI_FLASH_NEXT_GGUF` switch, read by the
+/// caller. Without that switch, the start refuses where it refused before it read GGUF weights.
 pub(in crate::family::qwen::flash_next) fn start(
     owned: GgufModel,
     options: Option<&FlashOptions>,
@@ -651,19 +652,19 @@ mod tests {
     }
 }
 
-/// The whole-step profile of the staged GGUF path on this card: the executor [`super::gguf_start`]
-/// builds over the model at `FIFI_FLASH_GGUF`, planned by [`plan`] as the start plans it, with
-/// the token ids of the model's own tokenizer (the metadata of the shard that carries it; no
-/// other tokenizer stands in). `FIFI_FLASH_PROFILE_STEPS` sampled tokens in a measured window
-/// (256), `FIFI_FLASH_PROFILE_CONTEXT` cached positions (4096), and `FIFI_FLASH_PROFILE_PROMPT`
-/// a text file to prefill (a fixed paragraph otherwise).
+/// The whole-step profile of the staged GGUF path on this card. [`super::gguf_start`] builds the
+/// executor over the model at `FIFI_FLASH_GGUF`, planned by [`plan`] as the start plans it. It
+/// reads token ids from the model's own tokenizer in the metadata of the shard that carries it. No
+/// other tokenizer stands in. `FIFI_FLASH_PROFILE_STEPS` sets sampled tokens in a measured window
+/// (256). `FIFI_FLASH_PROFILE_CONTEXT` sets cached positions (4096). `FIFI_FLASH_PROFILE_PROMPT`
+/// sets a text file to prefill (a fixed paragraph otherwise).
 ///
 /// Four windows run in one process: the first as the page cache and the expert bank are found,
-/// a warm-up, a first passage and a repeat of the same prompt, which differs from the first
-/// passage by the cold-bank misses alone. Each `reset` makes the device print the phase clock's
-/// report of the window that ended (`INFERENCE_FLASH_NEXT_PROFILE=1`) and the expert bank's
-/// counters; without the switch the same run gives the unprofiled wall times, so the clock's own
-/// cost is the difference.
+/// and then a warm-up. Next come a first passage and a repeat of the same prompt. The repeat
+/// differs from the first passage by the cold-bank misses alone. Each `reset` makes the device
+/// print the phase clock's report of the window that ended (`INFERENCE_FLASH_NEXT_PROFILE=1`)
+/// and the expert bank's counters. Without the switch, the same run gives the unprofiled wall
+/// times, so the clock's own cost is the difference.
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod profile_tests {
     use super::*;

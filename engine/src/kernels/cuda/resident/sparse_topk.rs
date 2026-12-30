@@ -1,25 +1,24 @@
-//! Safe launch wrapper of the sparse-attention deterministic top-K: turns the relevance scores
-//! of [`CudaContext::sparse_score`] into the selected index list of the sparse KV path, per KV
-//! head — the `top_k` largest candidate scores ranked by value descending with ties broken by
-//! ascending index (the radix-select rule of `sparse_reference.rs::deterministic_top_k`),
-//! followed by the sink cells and the recent window, each ascending; `counts[head]` holds the
-//! written row length `min(top_k, candidates) + sink + recent`.
+//! Safe launch wrapper of the sparse-attention deterministic top-K. For each KV head, it turns the
+//! relevance scores of [`CudaContext::sparse_score`] into the selected index list of the sparse KV
+//! path. It selects the `top_k` largest candidate scores ranked by value descending, with ties
+//! broken by ascending index (the radix-select rule of `sparse_reference.rs::deterministic_top_k`).
+//! The sink cells and the recent window follow, each ascending. `counts[head]` holds the written
+//! row length `min(top_k, candidates) + sink + recent`.
 //!
-//! [`CudaContext::sparse_topk`] queues one kernel on a [`DeviceStream`] and returns; it
-//! allocates nothing, copies nothing and never synchronizes.
+//! [`CudaContext::sparse_topk`] queues one kernel on a [`DeviceStream`] and returns. It allocates
+//! nothing, copies nothing, and never synchronizes.
 //!
-//! The decode entry's `pos` word (`StepParams.pos`) is authoritative: the selected kv length is
-//! `*pos + 1`. A word outside `0..cells` - or a kv length that leaves no candidate
-//! (`*pos + 1 <= sink + recent`) - is refused on the device: nothing is written and mask 4 is
-//! OR-ed into the status word. The host takes the dense fallback instead of launching then.
+//! The decode entry's `pos` word (`StepParams.pos`) is authoritative. The selected kv length is
+//! `*pos + 1`. The device refuses a word outside `0..cells`, or a kv length that leaves no
+//! candidate (`*pos + 1 <= sink + recent`). In that case, the device writes nothing and ORs
+//! mask 4 into the status word. The host takes the dense fallback instead of launching then.
 //!
-//! Scores are the softmax masses of `sparse_score` (finite, non-negative); the kernel ranks
-//! their bit patterns, so a negative or NaN score would rank above +inf - garbage in, garbage
-//! out, no mask. Every argument is checked here, before any native call, mirroring the
-//! `valid_args` function of `sparse_topk.cu`, so the native entry cannot return
-//! `INVALID_ARGUMENT` (which would latch the backend). Local rules carry the tag
-//! `sparse_topk: <rule>`; size, alignment and overlap are refused by `require_fit` and
-//! `require_apart` with their own texts.
+//! Scores are the softmax masses of `sparse_score` (finite, non-negative). The kernel ranks their
+//! bit patterns, so a negative or NaN score would rank above +inf - garbage in, garbage out, no
+//! mask. Every argument is checked here before any native call. Those checks mirror the
+//! `valid_args` function of `sparse_topk.cu`, so the native entry cannot return `INVALID_ARGUMENT`
+//! (which would latch the backend). Local rules carry the tag `sparse_topk: <rule>`. `require_fit`
+//! and `require_apart` refuse size, alignment, and overlap with their own texts.
 use std::ffi::c_int;
 
 use crate::EngError;
@@ -270,17 +269,18 @@ fn check_packed_shape(shape: &SparseTopkPackedShape) -> Result<SparseTopkPackedI
 }
 
 impl CudaContext {
-    /// Queues the sparse-attention deterministic top-K of `data` on `stream`: one block of 512
-    /// threads per KV head selects at cells `*pos + 1` of the scores plane. Returns when the
-    /// kernel is queued; `indices` and `counts` are valid after the stream drained.
+    /// Queues the sparse-attention deterministic top-K of `data` on `stream`. One block of 512
+    /// threads per KV head selects at cells `*pos + 1` of the scores plane. Returns after queuing
+    /// the kernel. `indices` and `counts` are valid after the stream drained.
     ///
     /// The device word `*pos` is authoritative (`kv_len = *pos + 1`). A word outside `0..cells`,
     /// or a kv length that leaves no candidate, makes the launch write nothing and OR mask 4
     /// into the status word.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a buffer
-    /// or stream of another context, a freed buffer, a shape the kernel refuses, a range that is
-    /// too short or misaligned, and a written range that overlaps another range of the call.
+    /// Returns `BadRequest` before any native call, with the backend unchanged. This applies to a
+    /// buffer or stream of another context, a freed buffer, or a shape the kernel refuses. It also
+    /// applies to a range that is too short or misaligned. It also applies to a written range
+    /// that overlaps another range of the call.
     pub(crate) fn sparse_topk(
         &self,
         stream: &DeviceStream,

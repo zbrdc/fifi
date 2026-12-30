@@ -38,8 +38,8 @@ fn gemma_head_shapes_are_admitted_and_refused() {
     }
 }
 
-/// One visible key makes the output equal to its V code; each KV head has a
-/// distinct value, checking both 31B GQA mappings on device (including the last head).
+/// One visible key makes the output equal to its V code. Each KV head has a distinct value,
+/// checking both 31B GQA mappings on device (including the last head).
 #[test]
 fn thirty_one_b_head_mapping_on_device() {
     if !testkit::device_present("attn_decode_gemma 31B head mapping") {
@@ -223,9 +223,10 @@ fn refuses_an_unsupported_head_dim() {
     assert!(matches!(err, crate::EngError::BadRequest(_)), "{err:?}");
 }
 
-/// The split plan FFI and a hand mirror must agree on exact (chunk, n_active)
-/// pairs: the wrapper sizes the partial buffer from max_splits, and the two
-/// kernel copies of the arithmetic must stay consistent with this host view.
+/// The split plan FFI and a hand mirror must agree on exact (chunk, n_active) pairs. The wrapper
+/// sizes the
+/// partial buffer from max_splits. The two kernel arithmetic copies must stay consistent with this
+/// host view.
 #[test]
 fn split_plan_pins_to_hand_values() {
     use crate::kernels::cuda::native::resident::attn_decode_gemma::attn_decode_gemma_split_plan;
@@ -258,10 +259,9 @@ fn split_plan_pins_to_hand_values() {
     assert_eq!(attn_decode_gemma_split_plan(0, 32, 128), None);
 }
 
-/// The split path over the same frozen fixtures, forced to two splits by a
-/// 32-key floor at 40 cells: the multi-split merge must stay within the
-/// frozen tolerance (3e-3 absolute plus 3e-3 relative, as the single-pass
-/// test states it).
+/// The split path runs over the same frozen fixtures, forced to two splits by a 32-key floor at 40
+/// cells. The multi-split merge must stay within the frozen tolerance (3e-3 absolute plus 3e-3
+/// relative, as the single-pass test states it).
 #[test]
 fn split_matches_the_frozen_reference_in_both_geometries() {
     if !testkit::device_present("attn_decode_gemma split fixtures") {
@@ -331,12 +331,11 @@ fn split_matches_the_frozen_reference_in_both_geometries() {
     }
 }
 
-/// A long-context Bolt-shaped case (8 q heads, 2 kv heads, 512 dim, no window,
-/// 12,288 cells, 32 splits of 384 keys) against an f64 host reference over the
-/// same generated int8 codes and half scales. Tolerance: 3e-3 absolute plus
-/// 3e-3 relative, the frozen-fixture bound; the single-pass kernel over the
-/// same data must sit inside the same bound, which pins the split path to
-/// v0's accuracy rather than only to the reference.
+/// A long-context Bolt-shaped case (8 q heads, 2 kv heads, 512 dim, no window, 12,288 cells, 32
+/// splits of 384 keys). It compares against an f64 host reference over the same generated int8
+/// codes and half scales. Tolerance is 3e-3 absolute plus 3e-3 relative, the frozen-fixture bound.
+/// The single-pass kernel over the same data must sit inside that bound. This pins the split path
+/// to v0's accuracy rather than only to the reference.
 #[test]
 fn split_matches_the_reference_at_long_context() {
     if !testkit::device_present("attn_decode_gemma long-context split") {
@@ -535,9 +534,8 @@ fn split_matches_the_reference_at_long_context() {
     }
 }
 
-/// The split plan refusals: a zero or oversized split capacity, a floor
-/// below 32 keys, and a short partial buffer all fail before any native
-/// call.
+/// The split plan refusals fail before any native call. Rejected inputs are a zero or oversized
+/// split capacity, a floor below 32 keys, and a short partial buffer.
 #[test]
 fn split_refuses_bad_plans() {
     if !testkit::device_present("attn_decode_gemma split refusals") {
@@ -668,12 +666,11 @@ fn combines_per_lane_values_across_warps() {
     }
 }
 
-/// The CUDA-event bench of the decode attention at the four depths the card
-/// window times (108, 3.3K, 11K, 30K cells): the served single-pass kernel
-/// against the split path at the resident's own plan (32 splits max, 128-key
-/// floor), printing the (chunk, active splits) pair the plan picks per depth
-/// and the effective bytes scanned per call. Ignored like the gdn decode
-/// bench: run by name in a release build inside an exclusive GPU window.
+/// The CUDA-event bench tests decode attention at the four depths the card window times (108, 3.3K,
+/// 11K, 30K cells). It compares the served single-pass kernel against the split path at the
+/// resident's own plan (32 splits max, 128-key floor). It prints the (chunk, active splits) pair
+/// picked per depth and the effective bytes scanned per call. Ignored like the gdn decode bench.
+/// Run by name in a release build inside an exclusive GPU window.
 #[test]
 #[ignore = "timing; run by name in a release build inside an exclusive GPU window"]
 fn attn_decode_gemma_timing_at_four_depths() {

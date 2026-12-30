@@ -25,8 +25,8 @@ const TYPES: [QuantType; 4] = [
 ];
 const GATE_UP: (usize, usize) = (2048, 512);
 const DOWN: (usize, usize) = (512, 2048);
-/// k 2304 pads to 2560: the per-slot activation rows are 80 q8_1 blocks apart, not 72 (the other
-/// shapes have k % 512 == 0, where the two strides coincide).
+/// k 2304 pads to 2560, so the per-slot activation rows are 80 q8_1 blocks apart, not 72. The other
+/// shapes have k % 512 == 0, where the two strides coincide.
 const PADDED: (usize, usize) = (2304, 64);
 const NAN_BITS: u32 = 0x7fc0_0000;
 
@@ -35,8 +35,8 @@ fn ids_buffer(ctx: &CudaContext, ids: &[i32]) -> DeviceBuffer {
     testkit::upload_bytes(ctx, &bytes)
 }
 
-/// Builds and uploads a stack and the quantized activations, both x_per_slot modes sharing the
-/// seed; returns (stack, ids, shared x, per-slot x).
+/// Builds and uploads a stack and the quantized activations, with both x_per_slot modes sharing the
+/// seed. Returns (stack, ids, shared x, per-slot x).
 fn stack_rig(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -589,9 +589,9 @@ fn bytes_to_f32(raw: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// The routed-expert matvec takes every type: for each of the 19 kernel formats, the default
-/// route (`ExpertKernel::of`) matches the f64 product of the host-dequantized weights with the
-/// q8_1 activations, and the window kernel matches it too for every format it serves.
+/// The routed-expert matvec takes every type. For each of the 19 kernel formats, the default route
+/// (`ExpertKernel::of`) matches the f64 product of the host-dequantized weights with the q8_1
+/// activations. The window kernel also matches that product for every format it serves.
 #[test]
 fn expert_matvec_takes_every_type() {
     use crate::kernels::cuda::resident::matvec_gguf_f32::tests::{CASES, fixture};
@@ -805,9 +805,9 @@ fn check_out_of_range_ids(
 }
 
 /// The gate/up shape (k 2048, one row per block) and the production Q4_K down shape (k 512, 2048
-/// rows, per-slot x): its K loop is shorter than one block iteration, so the launch is the
-/// small-k one with several rows per block and the NaN loop of the guard writes several rows
-/// there (a loop that writes row 0 only fails).
+/// rows, per-slot x). The down shape's K loop is shorter than one block iteration, so the launch is
+/// the small-k path with several rows per block. The NaN loop of the guard writes several rows
+/// there. A loop that writes row 0 only fails.
 #[test]
 fn matvec_expert_ids_out_of_range_are_documented() {
     if !testkit::device_present("matvec_expert_ids_out_of_range_are_documented") {
@@ -845,8 +845,8 @@ struct Spec {
     stream_of: Owner,
 }
 
-/// Q4_K, k 768 (three blocks, padded to 1024), 16 experts of 64 rows, 8 used slots, the
-/// `[slot][gate|up]` stride of 128 floats and one shared activation row.
+/// Q4_K, k 768 (three blocks, padded to 1024), 16 experts of 64 rows, 8 used slots. The
+/// `[slot][gate|up]` stride is 128 floats, with one shared activation row.
 const STACK_NEED: usize = 16 * 64 * 3 * 144;
 const IDS_NEED: usize = 8 * 4;
 const X_ROW: usize = 32 * 36;
@@ -1276,16 +1276,17 @@ fn the_stride_layout_check_catches_an_unwritten_slot_and_an_overwritten_gap() {
     assert!(check_stride_layout(&good[..stride], n_used, stride, rows).is_err());
 }
 
-/// The expert matvec bandwidth bench (timing only; run on the device with `--ignored`).
+/// The expert matvec bandwidth bench (timing only). Run on the device with `--ignored`.
 ///
 /// The serve section marks attributed ~35 GB/s to the expert matvec against ~82 GB/s for the
-/// dense one, but the dense bench shapes are Q8_0 while the expert stacks are Q4_K, so the pair
-/// mixed kernel types. This bench measures the REAL moe shapes - Q4_K gate/up (k 2048, rows 512,
-/// shared x) and down (k 512, rows 2048, per-slot x), 8 of 16 experts - against a dense Q4_K
-/// launch reading the same weight bytes, so the only difference is the type and the ids scatter.
-/// GB/s counts the weight bytes the launch reads (n_used x rows x row bytes); cold = the launch
-/// alone right after a 68 MB dense matvec that evicts the L2, which is the serving state (the
-/// stacks are not touched between tokens).
+/// dense one. However, the dense bench shapes are Q8_0 while the expert stacks are Q4_K, so the
+/// pair mixed kernel types. This bench measures the REAL moe shapes: Q4_K gate/up (k 2048, rows
+/// 512, shared x) and down (k 512, rows 2048, per-slot x). It uses 8 of 16 experts and compares
+/// them against a dense Q4_K launch reading the same weight bytes. Thus the only difference is the
+/// type and the ids scatter. GB/s counts the weight bytes the
+/// launch reads (n_used x rows x row bytes). Cold means the launch alone right after a 68 MB
+/// dense matvec that evicts the L2. That matches the serving state, since the stacks are not
+/// touched between tokens.
 #[test]
 #[ignore = "the expert matvec bench: timing only, run on the device with --ignored"]
 fn the_expert_matvec_bandwidth_bench() {
@@ -1467,9 +1468,9 @@ fn the_expert_matvec_bandwidth_bench() {
     }
 }
 
-/// Decode expert shapes on IQ4_NL stacks (timing only): the shared MoE block's packed f32 GEMVs
-/// against the q8_1 window matvec, in-house sub-warp matvec, and exact f32 twin, 8 of 128
-/// experts, gate/up k 2304 rows 2304 and down k 1152 rows 2304.
+/// Decode expert shapes on IQ4_NL stacks (timing only). Compares the shared MoE block's packed f32
+/// GEMVs against the q8_1 window matvec, in-house sub-warp matvec, and exact f32 twin. Uses 8 of
+/// 128 experts, with gate/up k 2304 rows 2304 and down k 1152 rows 2304.
 #[test]
 #[ignore = "timing only, run on the device with --ignored"]
 fn inkling_iq4nl_expert_paths_bench() {

@@ -1,9 +1,9 @@
 //! Portable transactional Virtual Memory Management (VMM) core (`kernels::vmm_core`).
 //!
-//! Owns the backend-neutral substrate state machine, conservative seven-quantity accounting
-//! contract, aggregate credit subdivision, authoritative backing lifetime leases with
-//! exclude-before-drain mutation protection, generation-based graph invalidation, and the
-//! default-off `FIFI_CUDA_VMM` tri-state switch parser.
+//! Owns the backend-neutral substrate state machine and conservative seven-quantity accounting
+//! contract. Also owns aggregate credit subdivision, generation-based graph invalidation, and the
+//! default-off `FIFI_CUDA_VMM` tri-state switch parser. Also owns authoritative backing lifetime
+//! leases with exclude-before-drain mutation protection.
 //!
 //! Concrete CUDA driver calls and `DeviceBuffer` integration live in `kernels::cuda::vmm` and
 //! `kernels::cuda::native::vmm`. This module contains zero `unsafe` code so the entire
@@ -29,12 +29,12 @@ pub(crate) fn vmm_cancelled_error() -> EngError {
     EngError::BadRequest("cuda vmm: operation cancelled".to_owned())
 }
 
-/// True when `err` represents an explicit VMM transaction cancellation.
+/// True for an `err` that represents an explicit VMM transaction cancellation.
 pub(crate) fn is_vmm_cancelled(err: &EngError) -> bool {
     matches!(err, EngError::BadRequest(msg) if msg == "cuda vmm: operation cancelled")
 }
 
-/// Constructs an all-unknown [`DeviceRef`] fallback when static device attributes are unavailable.
+/// Constructs an all-unknown [`DeviceRef`] fallback for unavailable static device attributes.
 pub(crate) fn unknown_device_ref() -> DeviceRef {
     DeviceRef {
         name: None,
@@ -61,7 +61,8 @@ pub(crate) const CUDA_VMM_ENV: &str = "FIFI_CUDA_VMM";
 pub(crate) struct VmmSwitchConfig {
     /// Effective enablement after applying `explicit_override.unwrap_or(qualified_default)`.
     pub(crate) enabled: bool,
-    /// Explicit environment override, if set to a boolean word (`None` for unset/blank/`auto`).
+    /// Optional explicit environment override set to a boolean word (`None` for
+    /// unset/blank/`auto`).
     pub(crate) explicit_override: Option<bool>,
 }
 
@@ -118,7 +119,7 @@ impl VmmSwitchConfig {
     }
 }
 
-/// Structured, machine-readable refusal reason when stock-driver CUDA VMM cannot be activated.
+/// Structured, machine-readable refusal reason for stock-driver CUDA VMM that cannot be activated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VmmRefusalReason {
     /// Default-off experimental switch is unset/`auto` or explicitly rolled back (`=0`).
@@ -261,7 +262,7 @@ impl VmmFallbackReason {
     }
 }
 
-/// Decision returned when requesting VMM backing with conventional allocation fallback.
+/// Decision returned for a VMM backing request with conventional allocation fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VmmFallbackDecision {
     UseVmm {
@@ -433,9 +434,9 @@ impl VmmAccountingHooks for NoopVmmAccountingHooks {
 /// Pre-admitted aggregate credit subdivider preventing double reservation between an outer
 /// multi-layer planner (e.g. progressive KV growth) and inner per-chunk `cuMemCreate` calls.
 ///
-/// Acquires ONE aggregate reservation via `reserve_physical(total_bytes)` up front, subdivides
-/// chunk credits locally without calling `reserve_physical` again, and returns any unspent
-/// remainder cleanly when dropped.
+/// Acquires ONE aggregate reservation via `reserve_physical(total_bytes)` up front. Subdivides
+/// chunk credits locally without calling `reserve_physical` again. Returns any unspent remainder
+/// cleanly on drop.
 pub(crate) struct VmmCreditSubdivider<'a, A: VmmAccountingHooks> {
     hooks: &'a A,
     token: Option<VmmCreditToken>,
@@ -452,9 +453,9 @@ impl<'a, A: VmmAccountingHooks> VmmCreditSubdivider<'a, A> {
         })
     }
 
-    /// Wraps an already-admitted [`VmmCreditToken`] (e.g., sliced out of an outer
-    /// `LedgerReservation`) without calling `hooks.reserve_physical` a second time, returning any
-    /// unspent remainder cleanly when finished or dropped.
+    /// Wraps an already-admitted [`VmmCreditToken`] (for example, sliced out of an outer
+    /// `LedgerReservation`) without calling `hooks.reserve_physical` a second time. Returns any
+    /// unspent remainder cleanly on finish or drop.
     pub(crate) fn from_pre_reserved(hooks: &'a A, token: VmmCreditToken) -> Self {
         let remaining_bytes = token.bytes;
         Self {
@@ -485,8 +486,8 @@ impl<'a, A: VmmAccountingHooks> VmmCreditSubdivider<'a, A> {
         })
     }
 
-    /// Returns an unused slice back into the subdivider's remaining balance (e.g. if `cuMemCreate`
-    /// failed before committing).
+    /// Returns an unused slice back into the subdivider's remaining balance (for example,
+    /// after `cuMemCreate` failed before committing).
     pub(crate) fn return_slice(&mut self, slice: VmmCreditToken) {
         self.remaining_bytes = self.remaining_bytes.saturating_add(slice.bytes);
     }
@@ -560,27 +561,27 @@ impl CreditSliceSource for StandaloneCreditPool {
 pub(crate) enum VmmChunkState {
     /// Virtual address slot has no physical handle allocated or mapped.
     Unallocated,
-    /// `cuMemCreate` succeeded; physical memory is committed even though no VA mapping exists.
+    /// `cuMemCreate` succeeded. Physical memory is committed even though no VA mapping exists.
     AllocatedUnmapped,
-    /// `cuMemMap` succeeded; access permissions are not yet enabled.
+    /// `cuMemMap` succeeded. Access permissions are not yet enabled.
     MappedNoAccess,
-    /// `cuMemSetAccess(RW)` succeeded; cross-tenant sanitization zero-fill is in progress.
+    /// `cuMemSetAccess(RW)` succeeded. Cross-tenant sanitization zero-fill is in progress.
     MappedSanitizing,
-    /// Sanitization fenced; visible to callers holding an authoritative [`VmmBackingLease`].
+    /// Sanitization fenced. Visible to callers holding an authoritative [`VmmBackingLease`].
     Published,
     /// Phase A unmap completed (`PROT_NONE` + `cuMemUnmap`) with physical handle retained for
     /// exact rollback until logical contraction commits in Phase B.
     UnmappingReversible,
     /// All mappings and references resolved and `cuMemRelease` positively returned success.
     Released,
-    /// Rollback, unmap, or `cuMemRelease` failed (or backend terminated while handle was live);
-    /// physical commitment remains conservatively charged and conflicting admission is refused.
+    /// Rollback, unmap, or `cuMemRelease` failed (or backend terminated while handle was live).
+    /// Physical commitment remains conservatively charged and conflicting admission is refused.
     Quarantined,
 }
 
 impl VmmChunkState {
-    /// True whenever the chunk holds unresolved physical memory that MUST remain charged in
-    /// `committed_physical_bytes`.
+    /// True for any chunk that holds unresolved physical memory that MUST remain charged
+    /// in `committed_physical_bytes`.
     pub(crate) const fn is_physically_committed(self) -> bool {
         matches!(
             self,
@@ -639,8 +640,8 @@ pub(crate) struct VmmBufferAccounting {
     pub(crate) logical_bytes: u64,
     /// Granularity-aligned virtual address reservation (`chunk_count * chunk_bytes`).
     pub(crate) reserved_va_bytes: u64,
-    /// Total physically allocated bytes whose release across all mappings and references is not
-    /// yet positively confirmed (includes unmapped-allocated, reversible-unmap, and quarantined).
+    /// Total physically allocated bytes whose release across all mappings and references is not yet
+    /// positively acknowledged (includes unmapped-allocated, reversible-unmap, and quarantined).
     pub(crate) committed_physical_bytes: u64,
     /// Subset of `committed_physical_bytes` currently mapped into the VA range.
     pub(crate) mapped_physical_bytes: u64,
@@ -743,9 +744,9 @@ impl VmmLeaseGate {
         st.closed = true;
     }
 
-    /// Acquires an authoritative backing lifetime lease for `byte_range` at `expected_generation`.
-    /// Fails closed if the backing is closed, poisoned, mutating (excluded), or if
-    /// `expected_generation` is stale.
+    /// Acquires an authoritative backing lifetime lease for `byte_range` at
+    /// `expected_generation`. Fails closed for a closed, poisoned, or mutating (excluded)
+    /// backing, or for a stale `expected_generation`.
     pub(crate) fn try_acquire_lease(
         &self,
         va_base: u64,
@@ -865,8 +866,8 @@ impl VmmBackingLease {
         self.lease_id
     }
 
-    /// True iff this lease is owned by `gate` (pointer identity check preventing cross-buffer
-    /// lease reuse when CUDA recycles virtual addresses across distinct buffers).
+    /// True iff `gate` owns this lease. This pointer identity comparison prevents cross-buffer
+    /// lease reuse after CUDA recycles virtual addresses across distinct buffers.
     pub(crate) fn belongs_to(&self, gate: &VmmLeaseGate) -> bool {
         Arc::ptr_eq(&self.gate, &gate.inner)
     }
@@ -878,7 +879,7 @@ impl VmmBackingLease {
 
     /// True iff this lease spans strided multi-head windows with unmapped inter-head VA holes.
     /// Linear whole-span operations (`fill_u8_on`, `read_bytes_on`, `add_u32_on`, `io_range`)
-    /// refuse strided leases; only strided kernels consume them via `range_or_leased`.
+    /// refuse strided leases. Only strided kernels consume them via `range_or_leased`.
     pub(crate) fn is_strided(&self) -> bool {
         self.strided
     }
@@ -911,8 +912,8 @@ impl Drop for VmmBackingLease {
     }
 }
 
-/// RAII exclude-before-drain guard. While held, all new reader leases are rejected and
-/// `backing_generation` has already advanced; mutations proceed only after `active_leases == 0`
+/// RAII exclude-before-drain guard. While held, all new reader leases are rejected
+/// and `backing_generation` has already advanced. Mutations proceed only after `active_leases == 0`
 /// and all recorded async completion fences have drained.
 #[derive(Debug)]
 pub(crate) struct VmmMutationExclusionGuard {
@@ -925,9 +926,9 @@ impl VmmMutationExclusionGuard {
         self.new_generation
     }
 
-    /// Verifies zero active leases remain and drains every recorded async completion fence
-    /// through `wait_fence`. Fails closed if any reader lease is still active or any fence wait
-    /// returns an error (preserving un-drained fences).
+    /// Validates zero active leases remain and drains every recorded async completion fence through
+    /// `wait_fence`. Fails closed for any still-active reader lease or any fence wait error
+    /// (preserving un-drained fences).
     pub(crate) fn verify_drained_and_wait_fences<D: VmmDriverOps>(
         &self,
         driver: &D,
@@ -1251,9 +1252,9 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         Ok(())
     }
 
-    /// Releases one external handle reference on chunk `chunk_idx`. Only if this drops
-    /// `external_ref_count` to `0` AND `mapping_count == 0` does it execute `cuMemRelease` and
-    /// credit physical recovery on positive success (or quarantine on failure).
+    /// Releases one external handle reference on chunk `chunk_idx`. Only with `external_ref_count`
+    /// dropped to `0` AND `mapping_count == 0` does it execute `cuMemRelease` and credit physical
+    /// recovery on positive success (or quarantine on failure).
     pub(crate) fn release_external_handle_ref(&mut self, chunk_idx: usize) -> Result<(), EngError> {
         let Some(chunk) = self.chunks.get(chunk_idx) else {
             return Err(EngError::BadRequest(format!(
@@ -1339,7 +1340,7 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
     /// Acquires an authoritative [`VmmBackingLease`] covering `head_count` strided head windows
     /// `[h * head_stride_bytes .. h * head_stride_bytes + mapped_bytes_per_head)` inside one
     /// fixed-VA `HeadMajorFixedVaStride` reservation. Every active head window must be fully
-    /// `Published`; unmapped inter-head holes remain unmapped (`PROT_NONE` defense-in-depth).
+    /// `Published`. Unmapped inter-head holes remain unmapped (`PROT_NONE` defense-in-depth).
     pub(crate) fn acquire_strided_lease(
         &self,
         head_count: usize,
@@ -1365,7 +1366,7 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
     }
 
     /// Pre-validates that an unmap mutation can legally enter before a multi-layer caller commits
-    /// logical contraction (preventing logical-before-physical desync when unmap would be refused).
+    /// logical contraction. Prevents logical-before-physical desync for a refused unmap.
     pub(crate) fn check_unmap_ready(&self) -> Result<(), EngError> {
         if self.driver.is_terminal() {
             return Err(EngError::Backend {
@@ -1637,7 +1638,7 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
     }
 
     /// Rolls back chunks created/mapped during a failed or cancelled `map_chunks` transaction.
-    /// Returns `Some(err)` if rollback itself failed and quarantined one or more physical handles.
+    /// Returns `Some(err)` for a failed rollback that quarantined one or more physical handles.
     fn rollback_partial_map(&mut self, touched: &[usize]) -> Option<EngError> {
         let mut quarantine_err: Option<EngError> = None;
         for &idx in touched.iter().rev() {
@@ -1723,11 +1724,11 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
     /// Two-phase transactional unmap and release for `chunk_range`:
     /// - Phase A (reversible): excludes readers, drains leases/fences, revokes access (`PROT_NONE`
     ///   defense-in-depth), and unmaps while RETAINING all physical handles and commitments.
-    ///   Failure or cancellation before Phase B runs exact rollback (remapping retained handles),
-    ///   or fail-closed quarantine with retained physical commitments if rollback itself fails.
+    ///   Failure or cancellation before Phase B runs exact rollback (remapping retained handles). A
+    ///   failed rollback runs fail-closed quarantine with retained physical commitments.
     /// - Phase B (irreversible): commits logical contraction and calls `cuMemRelease` ONLY on
-    ///   handles with `mapping_count == 0 && external_ref_count == 0`, crediting physical recovery
-    ///   strictly on confirmed release and quarantining any failed release.
+    ///   handles with `mapping_count == 0 && external_ref_count == 0`. It credits physical recovery
+    ///   strictly on successful release and quarantines any failed release.
     pub(crate) fn unmap_chunks(
         &mut self,
         chunk_range: Range<usize>,
@@ -2111,11 +2112,11 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         }
     }
 
-    /// Explicit, ordered asynchronous-safe teardown: excludes new readers, verifies zero active
-    /// leases, drains all recorded completion fences, unmaps and releases non-quarantined physical
-    /// handles (never retrying already-quarantined handles and conservatively quarantining any
-    /// handle whose unmap/release fails or when backend is terminal), and frees the virtual
-    /// address range only when zero mappings or quarantined handles remain.
+    /// Explicit, ordered asynchronous-safe teardown. Excludes new readers, validates zero active
+    /// leases, and drains all recorded completion fences. Unmaps and releases non-quarantined
+    /// physical handles. Never retries already-quarantined handles and conservatively quarantines
+    /// handles with failed unmap/release or on a terminal backend. Frees the virtual address range
+    /// only with zero mappings or quarantined handles remaining.
     pub(crate) fn close(&mut self) -> Result<(), EngError> {
         if self.gate.is_closed() {
             return Ok(());

@@ -1,9 +1,9 @@
 //! Model-agnostic multi-GPU tensor-parallel placement planner, frozen at model load.
 //!
 //! Computes bandwidth-waterfilled or conservative-even shares across up to four peer-connected
-//! cards, rounds across legal quantization and head-group grains, repairs per-card VRAM overruns,
-//! and emits a structured [`PlacementReceipt`]. Family adapters supply exact per-card weight and
-//! KV byte accounting via [`TpPlacementBackend`].
+//! cards. Rounds across legal quantization and head-group grains, repairs per-card VRAM overruns,
+//! and emits a structured [`PlacementReceipt`]. Family adapters supply exact per-card weight and KV
+//! byte accounting via [`TpPlacementBackend`].
 
 use std::ops::Range;
 
@@ -65,7 +65,7 @@ pub(crate) fn profiles_from_facts(
     facts.iter().map(DeviceProfile::from_facts).collect()
 }
 
-/// Per-card safety reserve and fixed CUDA context/mailbox overhead allowance.
+/// Per-card safety reserve and constant CUDA context/mailbox overhead allowance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlacementPolicy {
     pub(crate) safety_reserve_bytes: u64,
@@ -674,8 +674,8 @@ pub(crate) fn plan_tp_placement<T>(
     plan_tp_placement_with_options(profiles, policy, backend, false)
 }
 
-/// Plans multi-GPU TP placement across `profiles`, optionally permitting
-/// host-staged exchange fallback when direct peer access is unavailable.
+/// Plans multi-GPU TP placement across `profiles`, optionally permitting host-staged exchange
+/// fallback without direct peer access.
 pub(crate) fn plan_tp_placement_with_options<T>(
     profiles: &[DeviceProfile],
     policy: &PlacementPolicy,
@@ -1050,8 +1050,8 @@ pub(crate) fn assess_hierarchical_headroom<T>(
     })
 }
 
-/// Logs physical-domain VRAM deficits and host-tier admissibility when full-resident
-/// TP placement fails, using authoritative host room (`entry_room_bytes`).
+/// On failure of full-resident TP placement, logs physical-domain VRAM deficits and host-tier
+/// admissibility using authoritative host room (`entry_room_bytes`).
 pub(crate) fn report_hierarchical_headroom_on_refusal<T>(
     profiles: &[DeviceProfile],
     policy: &PlacementPolicy,

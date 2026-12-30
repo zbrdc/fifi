@@ -1,14 +1,13 @@
-//! Depth residual blocks are immutable once a layer boundary publishes them.
+//! Depth residual blocks stay immutable after a layer boundary publishes them.
 
 use std::sync::{Arc, OnceLock};
 
 use super::{MIX_EPS, add, dot, rms_norm};
 use crate::kernels::portable_exp::portable_exp;
 
-/// The current residual row and the sealed depth blocks. Each sealed block is stored
-/// RMS-normalized once, when its boundary publishes it, and the normalized current row is
-/// cached until the current row changes; every mix reads the same bits it would compute
-/// from the raw rows.
+/// The current residual row and the sealed depth blocks. Each sealed block is stored RMS-normalized
+/// once at the time its boundary publishes it. The normalized current row stays cached until the
+/// current row changes. Every mix reads the same bits it would compute from the raw rows.
 #[derive(Clone)]
 pub(super) struct Stream {
     current: Vec<f32>,
@@ -89,7 +88,7 @@ impl Stream {
         add(&mut self.current, row, 1.0);
     }
 
-    /// Replaces the current row; the sealed blocks stay (the trace's second host pass).
+    /// Replaces the current row. The sealed blocks stay (the trace's second host pass).
     #[cfg(test)]
     pub(super) fn replace_current(&mut self, next: Vec<f32>) {
         self.normalized.take();

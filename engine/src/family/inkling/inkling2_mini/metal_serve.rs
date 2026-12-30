@@ -88,7 +88,7 @@ pub(crate) fn inkling2_mini_metal_working_set_estimate_for(
 /// `FIFI_METAL_INKLING_KV_FORMAT`:
 /// - Unset / empty / `f16` / `fp16`: FP16 global KV (default during qualification).
 /// - `int8` / `q8`: Int8 per-32-group global KV (keeps 40 local SWA visits FP16).
-/// - `auto`: FP16 when the FP16 working-set estimate fits within `working_set_bytes` (or when
+/// - `auto`: FP16 for an FP16 working-set estimate fitting within `working_set_bytes` (or for
 ///   `working_set_bytes == 0`), otherwise Int8 global KV.
 /// - Any other value returns [`EngError::BadRequest`].
 pub(crate) fn resolve_inkling_metal_global_kv_format(
@@ -158,9 +158,9 @@ struct QualifiedTextConfig {
     loop_config: super::LoopConfig,
 }
 
-/// Verifies that `model_dir` holds a qualified Inkling 2 Mini safetensors checkpoint with the
-/// fixed-loop geometry supported by the native Metal resident path (NOT GGUF or an unsupported
-/// architecture/head geometry).
+/// Validates that `model_dir` holds a qualified Inkling 2 Mini safetensors checkpoint with the
+/// fixed-loop geometry supported by the native Metal resident path. Excludes GGUF and unsupported
+/// architecture or head geometry.
 pub(crate) fn is_qualified_inkling2_mini_safetensors(model_dir: &Path) -> bool {
     if !model_dir.is_dir() {
         return false;
@@ -191,15 +191,16 @@ pub(crate) fn is_qualified_inkling2_mini_safetensors(model_dir: &Path) -> bool {
 }
 
 /// Pure backend selection policy for Inkling 2 Mini (`inkling2_mini`) native Metal serving:
-/// - `FIFI_INKLING2_MINI_METAL=1`: explicit opt-in on Apple Silicon `native-metal` builds
-///   (refused if `native-metal` is not compiled).
+/// - `FIFI_INKLING2_MINI_METAL=1`: explicit opt-in on Apple Silicon `native-metal` builds (refused
+///   without `native-metal` compiled).
 /// - `FIFI_INKLING2_MINI_METAL=0`: explicit rollback to the existing MLX backend on all hardware
 ///   and contexts.
-/// - Unset/empty: promote to native Metal automatically only when `native-metal` is compiled,
-///   `effective_context_limit <= 262_144`, the checkpoint is a qualified Inkling 2 Mini
-///   safetensors directory with supported geometry, and the host matches the qualified Apple
-///   M4 Max profile (`>= 28 GiB` working set). All other configurations retain the existing
-///   compatible backend unchanged.
+/// - Unset/empty: promote to native Metal automatically only with all four conditions met.
+///   First, the build compiles `native-metal`. Second, `effective_context_limit <= 262_144`
+///   holds. Third, the checkpoint is a qualified Inkling 2 Mini safetensors directory with
+///   supported geometry. Fourth, the host matches the qualified Apple M4 Max profile
+///   (`>= 28 GiB` working set). All other configurations retain the existing compatible
+///   backend unchanged.
 pub(crate) fn resolve_inkling2_mini_metal_selection(
     native_metal: bool,
     env_flag: Option<&str>,
@@ -269,20 +270,20 @@ pub(crate) fn inkling2_mini_metal_selection(
     )
 }
 
-/// Returns `true` when `FIFI_INKLING2_MINI_METAL=1` explicitly opts into native Metal serving for
-/// Inkling 2 Mini (used by callers without a checkpoint path or context limit).
+/// Returns `true` for an explicit `FIFI_INKLING2_MINI_METAL=1` opt-in to native Metal serving for
+/// Inkling 2 Mini. Callers without a checkpoint path or context limit use it.
 pub(crate) fn inkling2_mini_metal_selected_from_env() -> Result<bool, EngError> {
     let raw = std::env::var("FIFI_INKLING2_MINI_METAL").ok();
     parse_opt_in_flag("FIFI_INKLING2_MINI_METAL", raw.as_deref())
 }
 
-/// Resolves whether Inkling 2 Mini native Metal warm prefix reuse is permitted when
-/// `prefix_reuse: true` is configured (Dan, 2026-12-01):
+/// Resolves whether Inkling 2 Mini native Metal warm prefix reuse is permitted with
+/// `prefix_reuse: true` configured (Dan, 2026-12-01):
 /// - `use_metal == false`: disabled (`false`).
 /// - `FIFI_INKLING2_MINI_METAL_PREFIX_REUSE=0`: explicit rollback -> disabled (`false`).
 /// - `FIFI_INKLING2_MINI_METAL_PREFIX_REUSE=1`: explicit opt-in -> enabled (`true`).
 /// - Unset/empty: default-ON (`true`) ONLY within the qualified Apple M4 Max (`>= 28 GiB` working
-///   set) and `context_limit <= 262,144` envelope; disabled (`false`) outside that envelope.
+///   set) and `context_limit <= 262,144` envelope. Disabled (`false`) outside that envelope.
 /// - Any other non-empty env value returns [`EngError::BadRequest`].
 pub(crate) fn resolve_inkling2_mini_metal_prefix_reuse(
     use_metal: bool,
@@ -333,11 +334,12 @@ pub(crate) fn inkling2_mini_metal_prefix_reuse_allowed(
     )
 }
 
-/// Returns `true` when compact native-format streaming NVMe persistence qualifies for automatic
-/// default-on activation on Inkling 2 Mini Metal: qualified Apple M4 Max (`>= 28 GiB` working set),
-/// FP16 global KV, and context ceiling through [`METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT`]
-/// (`262,144`). Explicit rollback via `FIFI_KV_CACHE=0` or `kv_cache.enabled = false` remains
-/// honored by [`crate::family::kv_disk::plan_tier`].
+/// Returns `true` for compact native-format streaming NVMe persistence qualifying for automatic
+/// default-on activation on Inkling 2 Mini Metal. The envelope is qualified Apple M4 Max
+/// (`>= 28 GiB` working set), FP16 global KV, and context ceiling through
+/// [`METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT`] (`262,144`).
+/// [`crate::family::kv_disk::plan_tier`] still honors explicit rollback via `FIFI_KV_CACHE=0`
+/// or `kv_cache.enabled = false`.
 pub(crate) fn resolve_inkling_metal_disk_tier_default(
     context_limit: u32,
     global_kv: InklingMetalKvFormat,

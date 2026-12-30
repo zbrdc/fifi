@@ -1,7 +1,7 @@
 //! GGUF model opener for Qwen3.6-35B-A3B.
 //!
-//! The open is strict: a tensor of any type the role does not allow, an extra or missing
-//! tensor, or a wrong count fails and names the tensor or key. There is no skip mode.
+//! The open is strict. It fails on a tensor whose type the role does not allow, an extra or missing
+//! tensor, or a wrong count. The failure names the tensor or key. There is no skip mode.
 
 use std::{
     collections::HashMap,
@@ -35,11 +35,11 @@ const TILE_ROWS: u64 = 8;
 const TILE_COLS: u64 = 256;
 const MAX_TILE_COLS: u64 = 32768;
 
-/// The checks of this module (metadata, tensor set, type, dims, tile rules) fail as
-/// `EngError::Checkpoint` with the prefix `gguf model: `, and the message names the
-/// tensor or metadata key. Failures of `GgufWeights::open` pass through unchanged: a
-/// parse, IO, split, unsupported-type or header-hash failure is `Checkpoint` with the
-/// prefix `gguf: `, and a tensor over the 1 GiB limit is `EngError::MemoryPlan`.
+/// The checks of this module cover metadata, tensor set, type, dims, and tile rules. They fail
+/// as `EngError::Checkpoint` with the prefix `gguf model: `. The message names the tensor
+/// or metadata key. Failures of `GgufWeights::open` pass through unchanged. A parse, IO, split,
+/// unsupported-type, or header-hash failure is `Checkpoint` with the prefix `gguf: `. A tensor over
+/// the 1 GiB limit is `EngError::MemoryPlan`.
 pub fn open_qwen3_6_35b_a3b(
     path: &Path,
     header_sha256: Option<&str>,
@@ -64,8 +64,8 @@ impl GgufModel {
         &self.path
     }
 
-    /// The oracle copy of the tensors that also sit on the device; the CUDA load does not
-    /// call it.
+    /// The oracle copy of the tensors that also sit on the device. The CUDA load does not call
+    /// this method.
     pub fn read_host_f32(&self) -> Result<HashMap<String, Vec<f32>>, EngError> {
         let mut host = HashMap::new();
         for (name, path) in self.plan.tensors() {
@@ -107,9 +107,9 @@ impl ModelPlan {
             .sum()
     }
 
-    /// The dense projections of the family inventory: the tensors a native load encodes to Q8_0
-    /// when the file stores them as F32, F16 or BF16. A family that serves a role raw does not
-    /// list it, so it keeps its raw half.
+    /// The dense projections of the family inventory. For F32, F16, or BF16 file storage, a native
+    /// load encodes these tensors to Q8_0. A family that serves a role raw does not list that role,
+    /// so the role keeps its raw half.
     pub fn dense_names(&self) -> Vec<&str> {
         self.tensors
             .iter()
@@ -132,8 +132,8 @@ struct PlannedTensor {
     name: String,
     path: TensorPath,
     source_bytes: u64,
-    /// A dense projection of the family inventory (not a routed expert stack): the native
-    /// load encodes one the file stores as a plain float to Q8_0.
+    /// A dense projection of the family inventory, not a routed expert stack. For a projection
+    /// stored as a plain float in the file, the native load encodes it to Q8_0.
     dense: bool,
 }
 
@@ -176,9 +176,9 @@ fn reject(message: impl Into<String>) -> EngError {
     EngError::Checkpoint(format!("gguf model: {}", message.into()))
 }
 
-/// The blocks after the model's own layers that a file carries for next-token prediction:
-/// `qwen35moe.nextn_predict_layers`, zero when the key is absent. They are data of the file,
-/// never a reason to refuse it.
+/// The blocks after the model's own layers that a file carries for next-token prediction
+/// (`qwen35moe.nextn_predict_layers`). An absent key yields zero. These blocks are data of the file
+/// and never a reason to refuse the file.
 fn nextn_layers(header: &GgufHeader) -> Result<u32, EngError> {
     let key = format!("{ARCHITECTURE}.nextn_predict_layers");
     if header.meta(&key).is_none() {
@@ -207,7 +207,7 @@ pub(crate) fn read_architecture(
     }
 }
 
-/// Verifies that `header` declares `general.architecture == expected`.
+/// Checks that `header` declares `general.architecture == expected`.
 pub(crate) fn expect_architecture(
     header: &GgufHeader,
     expected: &str,

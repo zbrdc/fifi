@@ -1,15 +1,15 @@
-//! The row operations of a hybrid decoder block: [`CudaContext::block_op`] queues one launch of
-//! `native/resident/block_ops.cu` on a [`DeviceStream`] and returns when it is queued. It
-//! allocates nothing, copies nothing and never synchronizes.
+//! The row operations of a hybrid decoder block. [`CudaContext::block_op`] queues one launch of
+//! `native/resident/block_ops.cu` on a [`DeviceStream`] and returns after the queue call. It
+//! allocates nothing, copies nothing, and never synchronizes.
 //!
-//! Each operation is described by a [`BlockOp`] built by one constructor of this file; the slot
-//! table, formulas and layouts of every operation are in `native/resident/block_ops.h`. All
-//! operations take `n` token rows, so decode (`n = 1`) and prefill chunks use the same entry.
+//! A [`BlockOp`] built by one constructor of this file describes each operation. The slot table,
+//! formulas, and layouts of every operation are in `native/resident/block_ops.h`. All operations
+//! take `n` token rows, so decode (`n = 1`) and prefill chunks use the same entry.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call. In order: the backend is
-//! usable; every integer fits a C int; each range holds the bytes the operation reads or writes
-//! and is 4-byte aligned; each range the operation writes overlaps no other range of the call.
-//! A refused call changes nothing.
+//! Every refusal is a `BadRequest` and happens before any native call. The rules run in order. The
+//! backend must be usable, and every integer must fit a C int. Each range must hold the bytes the
+//! operation reads or writes and be 4-byte aligned. Each range the operation writes must overlap no
+//! other range of the call. A refused call changes nothing.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{
@@ -22,7 +22,7 @@ use crate::kernels::cuda::resident::qsa_index::{QsaIndexer, QsaPosition, QsaSele
 use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 
 /// Selects the pipelined 128x128 expand and 2-stage `ex2.approx` unabsorbed MLA kernels on sm_80+.
-/// Default on; set `FIFI_CUDA_MLA_UNABSORBED_FAST=0` to roll back to the legacy kernels.
+/// Default is on. Set `FIFI_CUDA_MLA_UNABSORBED_FAST=0` to roll back to the legacy kernels.
 pub(crate) fn mla_unabsorbed_fast_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CUDA_MLA_UNABSORBED_FAST"))
@@ -186,10 +186,10 @@ impl<'b> BlockOp<'b> {
             .write(1, dst, bytes(&[n, streams, h, 4])?))
     }
 
-    /// Finishes the inputs of the shared delta-rule scan in the per-channel form: the `v`
-    /// third of the `[q | k | v]` conv rows (`qkv`) scaled in place by the fold of its beta and
-    /// delta logits, one decay value per key channel (`decay`) and the projection rows
-    /// `[z | beta logits]` (`proj`, rows of `heads * head_dim + heads` floats).
+    /// Finishes the inputs of the shared delta-rule scan in the per-channel form. It scales the `v`
+    /// third of the `[q | k | v]` conv rows (`qkv`) in place. The scale is the fold of its beta
+    /// and delta logits. It also emits one decay value per key channel (`decay`). It writes the
+    /// projection rows `[z | beta logits]` (`proj`, rows of `heads * head_dim + heads` floats).
     pub(crate) fn rda_pack(
         n: usize,
         heads: usize,
@@ -222,8 +222,8 @@ impl<'b> BlockOp<'b> {
         Self::mla_q_absorb_op(7, shape, qb, wk_b, qeff)
     }
 
-    /// Batched [`Self::mla_q_absorb`] on tf32 tensor cores (f32 accumulation; falls back to the
-    /// scalar path on older architectures).
+    /// Batched [`Self::mla_q_absorb`] on tf32 tensor cores with f32 accumulation. Older
+    /// architectures fall back to the scalar path.
     pub(crate) fn mla_q_absorb_chunk(
         shape: MlaShape,
         qb: DeviceRange<'b>,
@@ -273,8 +273,8 @@ impl<'b> BlockOp<'b> {
             .write(2, cache, bytes(&[cells, rank + rope, 2])?))
     }
 
-    /// Normalizes the latent of one row and appends latent plus rope part to the f16 cache at the
-    /// position stored in the device `pos` word (for graph-captured decode steps).
+    /// Normalizes the latent of one row. Appends latent plus rope part to the f16 cache at the
+    /// position stored in the device `pos` word. Supports graph-captured decode steps.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mla_kv_prep_step(
         rank: usize,
@@ -299,9 +299,9 @@ impl<'b> BlockOp<'b> {
     }
 
     /// Single-row shared-KV partial softmax attention across up to 64 heads per block on tensor
-    /// cores (falling back to the scalar row kernel when the device lacks the shared-memory
-    /// budget). Reads the current position from `pos_word` when given (for graph-captured decode
-    /// steps), else from `pos`.
+    /// cores. Devices without enough shared-memory budget fall back to the scalar row kernel. A
+    /// given `pos_word` supplies the current position (for graph-captured decode steps). Otherwise
+    /// the kernel reads `pos`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mla_attn_decode(
         shape: MlaShape,
@@ -353,7 +353,7 @@ impl<'b> BlockOp<'b> {
     }
 
     /// Partial softmax attention of `n` query rows over the cache, one partial per
-    /// `(token, head group, split)`; `splits * keys_per_split` must cover `pos0 + n` keys.
+    /// `(token, head group, split)`. `splits * keys_per_split` must cover `pos0 + n` keys.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mla_attn(
         shape: MlaShape,
@@ -374,9 +374,9 @@ impl<'b> BlockOp<'b> {
         )
     }
 
-    /// The same partials for a chunk of rows, scored on tensor cores in query tiles of 8 rows:
-    /// the queries and the probabilities of a key tile are rounded to f16, so its bits differ
-    /// from [`Self::mla_attn`]. A device without the kernel runs that one.
+    /// The same partials for a chunk of rows, scored on tensor cores in query tiles of 8 rows. The
+    /// queries and the probabilities of a key tile round to f16. Thus the bits differ from
+    /// [`Self::mla_attn`]. A device without the kernel runs that one.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mla_attn_chunk(
         shape: MlaShape,
@@ -451,8 +451,8 @@ impl<'b> BlockOp<'b> {
         Self::mla_project_op(11, n, heads, rank, v, mix, wv_b, out)
     }
 
-    /// Batched [`Self::mla_project`] on tf32 tensor cores (f32 accumulation; falls back to the
-    /// scalar path on older architectures).
+    /// Batched [`Self::mla_project`] on tf32 tensor cores with f32 accumulation. Older
+    /// architectures fall back to the scalar path.
     pub(crate) fn mla_project_chunk(
         n: usize,
         heads: usize,
@@ -482,9 +482,9 @@ impl<'b> BlockOp<'b> {
             .write(2, out, bytes(&[n, heads, v, 4])?))
     }
 
-    /// Expands `k_len` cached latent rows starting at `k_base` into per-head f16 keys
-    /// (`transpose_w = true`, `w` shaped `[heads][rank][d_out]`) or values (`transpose_w = false`,
-    /// `w` shaped `[heads][d_out][rank]`).
+    /// Expands `k_len` cached latent rows from `k_base` into per-head f16 keys or values. With
+    /// `transpose_w = true`, `w` has shape `[heads][rank][d_out]` for keys. With
+    /// `transpose_w = false`, `w` has shape `[heads][d_out][rank]` for values.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mla_kv_expand(
         k_len: usize,
@@ -611,8 +611,9 @@ impl<'b> BlockOp<'b> {
         .write(5, ml, bytes(&[n, heads, 2, 4])?))
     }
 
-    /// Batched projection `y[n][rows] = x[n][cols] * w[rows][cols]^T` of f32 rows through an f16
-    /// matrix on f16 tensor cores (f32 accumulation; scalar fallback on older architectures).
+    /// Batched projection `y[n][rows] = x[n][cols] * w[rows][cols]^T` of f32 rows through an
+    /// f16 matrix on f16 tensor cores. It accumulates in f32 and uses a scalar fallback on
+    /// older architectures.
     pub(crate) fn f16_gemm(
         n: usize,
         rows: usize,
@@ -671,14 +672,14 @@ impl<'b> BlockOp<'b> {
         outs.attach(op, rows, w)
     }
 
-    /// Fills `count` f32 values. No step uses it now; the device tests of the operations do.
+    /// Fills `count` f32 values. No step uses it now. The device tests of the operations do.
     #[cfg(test)]
     pub(crate) fn fill(count: usize, value: f32, out: DeviceRange<'b>) -> Result<Self, EngError> {
         Ok(Self::new(15, &[count], &[value])?.write(0, out, bytes(&[count, 4])?))
     }
 
-    /// Static wide-residual stream collapse (`out[d] = sum_s read_w[s] * streams[s * dim + d]`),
-    /// optionally followed by exact `f64` RMSNorm when `norm_w` is `Some`.
+    /// Static wide-residual stream collapse (`out[d] = sum_s read_w[s] * streams[s * dim + d]`). A
+    /// `Some` value for `norm_w` adds exact `f64` RMSNorm afterward.
     #[cfg_attr(
         not(test),
         allow(
@@ -864,7 +865,7 @@ impl<'b> BlockOp<'b> {
         .write(11, mixed, bytes(&[conv_dim, 4])?))
     }
 
-    /// Appends one token's KV and indexer key and writes signed scores when `pos + 1 > dsa_topk`.
+    /// Appends one token's KV and indexer key. Writes signed scores for `pos + 1 > dsa_topk`.
     pub(crate) fn dsa_append_score(
         (pos, max_ctx): (usize, usize),
         (kv_heads, hd): (usize, usize),
@@ -965,9 +966,9 @@ impl<'b> BlockOp<'b> {
         .write(4, out, bytes(&[q_w, 4])?))
     }
 
-    /// Single-token flat sigmoid-bias radix top-k router (matches `f32` radix key with
-    /// `NaN -> +inf`, lower-id tiebreak, and raw unbiased mass division; distinct from Nemotron
-    /// 3.5's grouped routing and Flash-Next's multi-warp `router.cu` path).
+    /// Single-token flat sigmoid-bias radix top-k router. It matches `f32` radix key with
+    /// `NaN -> +inf`, lower-id tiebreak, and raw unbiased mass division. It is distinct from
+    /// Nemotron 3.5's grouped routing and Flash-Next's multi-warp `router.cu` path.
     #[cfg_attr(
         not(test),
         allow(
@@ -1168,7 +1169,7 @@ pub(crate) struct MlaShape {
     pub(crate) rank: usize,
 }
 
-/// The ranges `rda_pack` writes for the shared delta scan; it reads `qkv` too.
+/// The ranges `rda_pack` writes for the shared delta scan. That pack step reads `qkv` too.
 pub(crate) struct RdaPacked<'b> {
     pub(crate) qkv: DeviceRange<'b>,
     pub(crate) decay: DeviceRange<'b>,
@@ -1266,9 +1267,9 @@ impl CudaContext {
         Ok(())
     }
 
-    /// Runs single-token DSA sparse GQA attention: `dsa_append_score` (op 29), signed 4-pass
-    /// radix `qsa_select_signed` when `pos + 1 > dsa_topk` (replacing the retired serial
-    /// `dsa_select_kernel`), and `dsa_gqa` (op 34). All validation runs before any launch.
+    /// Runs single-token DSA sparse GQA attention: `dsa_append_score` (op 29), signed 4-pass radix
+    /// `qsa_select_signed` for `pos + 1 > dsa_topk`, and `dsa_gqa` (op 34). That selector replaces
+    /// the retired serial `dsa_select_kernel`. All validation runs before any launch.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dsa_attend(
         &self,

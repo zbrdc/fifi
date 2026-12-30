@@ -60,9 +60,9 @@ impl PromptRow<'_> {
     }
 }
 
-/// Retained CUDA prefill workspaces reused across chunks and requests when free VRAM allows.
-/// Released under memory pressure or before lazy decode-workspace allocation so peak and idle
-/// VRAM remain bounded at 512K contexts.
+/// Retained CUDA prefill workspaces reused across chunks and requests with enough free VRAM.
+/// Released under memory pressure or before lazy decode-workspace allocation so peak and idle VRAM
+/// remain bounded at 512K contexts.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[derive(Default)]
 pub(super) struct PrefillPool {
@@ -86,8 +86,8 @@ impl PrefillPool {
 }
 
 /// Minimum free VRAM required to retain pooled prefill workspaces while idle between requests
-/// (during decode or after reset). At 256K (~5.9 GiB free) workspaces stay warm across requests;
-/// at 512K (~1.4–1.7 GiB free) they stay warm across all chunks within a prompt and release when
+/// (during decode or after reset). At 256K (~5.9 GiB free), workspaces stay warm across requests.
+/// At 512K (~1.4–1.7 GiB free), they stay warm across all chunks within a prompt. They release at
 /// idle so baseline idle VRAM residency is preserved.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 const PREFILL_POOL_IDLE_FREE_FLOOR: u64 = 2 * 1024 * 1024 * 1024;
@@ -116,8 +116,8 @@ type PromptAttnPlan<'a> = (
 );
 
 impl CpuForward {
-    /// Sizes the device prompt scratch for the server's prompt chunk, automatically scaling up
-    /// when `auto` is provided and post-KV VRAM and host memory fit with full headroom.
+    /// Sizes the device prompt scratch for the server's prompt chunk. The method scales up
+    /// automatically for `auto` with post-KV VRAM and host memory fitting with full headroom.
     pub(in crate::family::inkling::inkling2) fn plan_prompt_chunk(
         &self,
         rows: usize,
@@ -541,9 +541,9 @@ impl CpuForward {
         self.prefill_pool.borrow_mut().clear();
     }
 
-    /// Releases retained CUDA prefill workspaces when free VRAM is below the idle retention
-    /// floor (such as 512K configurations or under external GPU memory pressure). When `force` is
-    /// false, checks at most once per prefill-to-decode transition so the decode hot path avoids
+    /// Releases retained CUDA prefill workspaces for free VRAM below the idle retention floor (such
+    /// as 512K configurations or under external GPU memory pressure). With `force` set to false,
+    /// this checks at most once per prefill-to-decode transition. Thus the decode hot path avoids
     /// per-token `cudaMemGetInfo` calls.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn release_prefill_pool_if_tight(&self, force: bool) {
@@ -996,9 +996,10 @@ impl CpuForward {
         Ok(Some((inputs, batched_controllers)))
     }
 
-    /// The attention inputs of rows without a message bank, as `attention_inputs_scalar` makes
-    /// them: each role's depth mix (or the current row on the first visit), RMS-normalized and
-    /// scaled. The weights are read once and the rows are split over host threads.
+    /// The attention inputs of rows without a message bank. `attention_inputs_scalar` builds them
+    /// in the same way. Each role's input is its depth mix (or the current row on the first
+    /// visit), RMS-normalized and scaled. The weights are read once and the rows are split over
+    /// host threads.
     fn unbanked_attention_inputs(
         &self,
         visit: LayerVisit,

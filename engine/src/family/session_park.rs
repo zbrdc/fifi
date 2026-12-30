@@ -3,9 +3,9 @@
 //!
 //! Host builds compile and test [`SessionParkConfig`], [`FreelistSpillStore`],
 //! [`SessionParkStore`], [`SessionParkTelemetry`], and [`TierThroughputEstimator`]. Under
-//! `native-cuda`, bounded ping-pong pinned staging transfers missing 128-token KV blocks, tail KV
-//! rows, and exact byte-for-byte DeltaNet/conv buffers between GPU device memory and the tiered
-//! host/peer/NVMe store.
+//! `native-cuda`, bounded ping-pong pinned staging transfers missing 128-token KV blocks and tail
+//! KV rows between GPU device memory and the tiered host/peer/NVMe store. It also transfers exact
+//! byte-for-byte DeltaNet/conv buffers.
 
 #![cfg_attr(
     not(feature = "native-cuda"),
@@ -610,11 +610,11 @@ impl AnchorSlotMeta {
 /// Explicit operator override for `FIFI_HONEYCOMB_NVME_DIR`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NvmeDirOverride {
-    /// Unset or empty: eligible to auto-derive `<kv_cache_dir>/honeycomb-park` when `--kv-cache`
-    /// is enabled and Honeycomb is armed.
+    /// Unset or empty: eligible to auto-derive `<kv_cache_dir>/honeycomb-park` with `--kv-cache`
+    /// enabled and Honeycomb armed.
     Unset,
-    /// Explicitly disabled (`off`, `none`, `0`, `false`): disables Honeycomb disk spill even when
-    /// `--kv-cache` is enabled.
+    /// Explicitly disabled (`off`, `none`, `0`, `false`): disables Honeycomb disk spill even with
+    /// `--kv-cache` enabled.
     Disabled,
     /// Explicitly directed to a local directory path.
     Explicit(PathBuf),
@@ -634,10 +634,10 @@ pub(crate) fn parse_nvme_dir_override(raw: Option<&str>) -> NvmeDirOverride {
     }
 }
 
-/// Returns `true` when `a` and `b` resolve to the same underlying filesystem device (checking the
-/// nearest existing ancestor when a subdirectory has not been created yet). Used so an explicit
-/// `FIFI_HONEYCOMB_NVME_DIR` placed on the same drive as `--kv-cache` still shares physical quota
-/// and contention accounting rather than double-claiming the same disk capacity.
+/// Returns `true` for `a` and `b` resolving to the same underlying filesystem device (checking the
+/// nearest existing ancestor for a subdirectory not yet created). Used so an explicit
+/// `FIFI_HONEYCOMB_NVME_DIR` on the same drive as `--kv-cache` shares physical quota and contention
+/// accounting. That sharing avoids double-claiming the same disk capacity.
 fn same_storage_device(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -665,15 +665,20 @@ impl SessionParkConfig {
     /// Resolves Honeycomb NVMe spill directory and shared physical disk quota against an optional
     /// resolved `--kv-cache` configuration (`kv_cache`) and `FIFI_HONEYCOMB_NVME_DIR` override:
     ///
-    /// - Honeycomb disabled (`!self.any_armed()`): no Honeycomb disk initialization (`kv_cache` keeps 100% quota).
-    /// - `FIFI_HONEYCOMB_NVME_DIR=off|none|0|false`: disables Honeycomb disk spill (`kv_cache` keeps 100% quota).
-    /// - Explicit `FIFI_HONEYCOMB_NVME_DIR=<path>`: validates local storage via `storage_guard::require_local`,
-    ///   and when `--kv-cache` is also enabled on the same physical filesystem, coordinates capacity
-    ///   limits and contention accounting via a shared [`crate::family::kv_disk::SharedDiskBudget`].
-    /// - `--kv-cache` enabled & `FIFI_HONEYCOMB_NVME_DIR` unset: validates local storage via
-    ///   `storage_guard::require_local`, derives `<kv_cache.dir>/honeycomb-park`, and partitions
-    ///   `kv_cache.quota_bytes` into a non-overlapping [`crate::family::kv_disk::SharedDiskBudget`].
-    /// - `--kv-cache` disabled & `FIFI_HONEYCOMB_NVME_DIR` unset: no automatic disk spill.
+    /// - Honeycomb disabled (`!self.any_armed()`): no Honeycomb disk
+    ///   initialization (`kv_cache` keeps 100% quota).
+    /// - `FIFI_HONEYCOMB_NVME_DIR=off|none|0|false`: disables Honeycomb disk spill
+    ///   (`kv_cache` keeps 100% quota).
+    /// - Explicit `FIFI_HONEYCOMB_NVME_DIR=<path>`: checks local storage via
+    ///   `storage_guard::require_local`. On the same physical filesystem as an
+    ///   enabled `--kv-cache`, coordinates capacity limits and contention
+    ///   accounting via a shared [`crate::family::kv_disk::SharedDiskBudget`].
+    /// - `--kv-cache` enabled & `FIFI_HONEYCOMB_NVME_DIR` unset: checks local
+    ///   storage via `storage_guard::require_local`, derives
+    ///   `<kv_cache.dir>/honeycomb-park`, and partitions `kv_cache.quota_bytes`
+    ///   into a non-overlapping [`crate::family::kv_disk::SharedDiskBudget`].
+    /// - `--kv-cache` disabled & `FIFI_HONEYCOMB_NVME_DIR` unset: no automatic
+    ///   disk spill.
     pub(crate) fn apply_kv_cache_nvme_default(
         &mut self,
         nvme_dir_raw: Option<&str>,
@@ -828,10 +833,10 @@ pub(crate) fn auto_park_qualified_geometry(
 /// Environment variable that controls Honeycomb GPU Copy-on-Write physical KV8 block sharing on
 /// supported paged attention pools.
 ///
-/// Uses tri-state activation (`env_override.unwrap_or(qualified_default)`): enabled automatically
+/// Uses tri-state activation (`env_override.unwrap_or(qualified_default)`). Enabled automatically
 /// on qualified compute capabilities with paged `WideAttention` active
-/// (`is_honeycomb_gpu_cow_qualified_cc`), while retaining `0`/`off`/`false` as an unconditional
-/// rollback override and `1`/`on`/`true` as explicit opt-in on unqualified devices.
+/// (`is_honeycomb_gpu_cow_qualified_cc`). Retains `0`/`off`/`false` as an unconditional rollback
+/// override and `1`/`on`/`true` as explicit opt-in on unqualified devices.
 pub(crate) const GPU_COW_VAR: &str = "FIFI_HONEYCOMB_GPU_COW";
 
 /// Compute capabilities where Honeycomb GPU CoW KV8 with compile-time paged `WideAttention` has
@@ -872,7 +877,7 @@ pub(crate) fn gpu_cow_wanted_with_default(qualified_default: bool) -> Result<boo
 pub(crate) const MIN_AUTO_PARK_HOST_BYTES: u64 =
     (DEFAULT_GDN_ANCHOR_BUDGET_MIB + 256) * 1024 * 1024;
 
-/// Minimum host park budget retained when elastic host-memory clamping shrinks an unset default
+/// Minimum host park budget retained after elastic host-memory clamping shrinks an unset default
 /// park store on smaller-RAM discrete hosts.
 const MIN_CLAMPED_PARK_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -883,14 +888,15 @@ pub(crate) struct AutoParkAdmissionInput {
     pub(crate) is_ampere: bool,
     pub(crate) is_integrated: bool,
     pub(crate) pooled_funded: bool,
-    /// Available host store budget above the OS floor (`None` when host memory is unreadable).
+    /// Available host store budget above the OS floor (`None` for unreadable host memory).
     pub(crate) host_budget_bytes: Option<u64>,
 }
 
 /// Combines static store headroom (`MemTotal - os_floor - RSS`, clamped by cgroup) with live
-/// [`crate::family::mem::entry_room_bytes`] (`HostFacts::payload_spare`, which also accounts for
-/// live `MemAvailable` pressure and `HostLedger::others_promised_bytes()`) so automatic Honeycomb
-/// parking budgets respect both RSS and concurrent multi-process host commitments.
+/// [`crate::family::mem::entry_room_bytes`]. That helper uses `HostFacts::payload_spare`,
+/// which also accounts for live `MemAvailable` pressure
+/// and `HostLedger::others_promised_bytes()`. Thus automatic Honeycomb parking budgets respect
+/// both RSS and concurrent multi-process host commitments.
 pub(crate) fn combine_host_budgets(
     store_budget: Option<u64>,
     live_room: Option<u64>,
@@ -1038,9 +1044,8 @@ impl AutoParkAdmissionInput {
     }
 }
 
-/// Elastically clamps an unset default host park budget so automatic parking stays inside the
-/// host's physical-memory budget above the OS floor while preserving the full default on roomy
-/// hosts.
+/// Elastically clamps an unset default host park budget. Thus automatic parking stays inside the
+/// host's physical-memory budget above the OS floor, preserving the full default on roomy hosts.
 pub(crate) fn clamp_default_park_budget_to_host(
     default_park_bytes: u64,
     gdn_budget_bytes: u64,
@@ -1055,10 +1060,10 @@ pub(crate) fn clamp_default_park_budget_to_host(
     default_park_bytes.min(available)
 }
 
-/// Returns `true` when host RAM headroom above the OS floor, cgroup limit, and peer
-/// `HostLedger` commitments (`host_budget_bytes`) is constrained relative to the NVMe spill
-/// working set (`nvme_max_bytes`), so bypassing OS page-cache double-buffering protects host RAM.
-/// Spacious hosts retain buffered I/O (measured 2.78x faster warm restores on Qwen3.6 RTX 3090).
+/// Returns `true` for host RAM headroom (`host_budget_bytes`) above the OS floor, cgroup limit,
+/// and peer `HostLedger` commitments constrained relative to `nvme_max_bytes`. Thus bypassing OS
+/// page-cache double-buffering protects host RAM. Spacious hosts retain buffered I/O (measured
+/// 2.78x faster warm restores on Qwen3.6 RTX 3090).
 pub(crate) fn honeycomb_nvme_direct_io_pressured(
     host_budget_bytes: Option<u64>,
     nvme_max_bytes: Option<u64>,
@@ -1184,11 +1189,11 @@ pub(crate) fn resolve_honeycomb_direct_io_decision(
     )
 }
 
-/// Default `FIFI_HONEYCOMB_SESSION_PARK` mode when unset.
+/// Default `FIFI_HONEYCOMB_SESSION_PARK` mode while unset.
 ///
-/// Auto session parking is qualified on Ampere+ (`sm_80`+) discrete CUDA devices. Pre-Ampere or
-/// unified-memory devices stay default-off so live host-budget reclamation protects the OS memory
-/// floor; explicit `FIFI_HONEYCOMB_SESSION_PARK=auto|1` remains available on all devices.
+/// Auto session parking is qualified on Ampere+ (`sm_80`+) discrete CUDA devices. Pre-Ampere
+/// or unified-memory devices stay default-off so live host-budget reclamation protects the OS
+/// memory floor. Explicit `FIFI_HONEYCOMB_SESSION_PARK=auto|1` remains available on all devices.
 #[cfg(test)]
 pub(crate) fn auto_park_default_mode(
     geometry_qualified: bool,
@@ -1428,17 +1433,17 @@ pub(crate) fn eval_cuda_scoped_auto_coalesce(
 }
 
 /// Capability-driven default [`SessionParkMode`] for direct mixed-state CUDA Honeycomb parking
-/// (e.g., Inkling-2 resident attention) when `prefix_reuse` is active.
+/// (e.g., Inkling-2 resident attention) with `prefix_reuse` active.
 ///
 /// Discrete Ampere+ (`sm_80+`, `!integrated`) CUDA devices above the temporary conservative
 /// `>= 20 GiB` qualification boundary (`SCOPED_AUTO_POOLED_MIN_TOTAL_VRAM_BYTES`) enable
-/// `SessionParkMode::Auto` automatically unless the operator explicitly forced legacy
+/// `SessionParkMode::Auto` automatically. The exception is an operator explicitly forcing legacy
 /// `FIFI_INKLING_KV_DISK=1` without overriding `FIFI_HONEYCOMB_SESSION_PARK`.
 ///
-/// The `>= 20 GiB` check is a temporary qualification boundary, not a permanent architectural
-/// VRAM requirement: once constrained-VRAM RAM/NVMe streaming is qualified, eligibility should
-/// derive from structural capabilities, `TierPlan`, and live resource admission. Pre-Ampere and
-/// integrated/unified-memory devices remain `Off`.
+/// The `>= 20 GiB` check is a temporary qualification boundary, not a permanent architectural VRAM
+/// requirement. After constrained-VRAM RAM/NVMe streaming is qualified, eligibility should derive
+/// from structural capabilities, `TierPlan`, and live resource admission. Pre-Ampere
+/// and integrated/unified-memory devices remain `Off`.
 pub(crate) const fn direct_mixed_park_default_mode(
     is_discrete_ampere_or_newer: bool,
     total_vram_bytes: u64,
@@ -1457,9 +1462,9 @@ pub(crate) const fn direct_mixed_park_default_mode(
 /// Host-memory admission demand resolved from [`SessionParkConfig`] prior to weight load.
 ///
 /// Shared across families so context planning (`DualKvShape`), prefill admission
-/// (`admit_host_state`), and host expert RAM tiering (`RamExperts::plan`) reserve Honeycomb's
-/// exact RAM footprint (`park_budget_bytes + gdn_budget_bytes + double-buffered staging`) and
-/// drop redundant legacy host-F32 `PrefixStore` copies whenever Honeycomb supersedes them.
+/// (`admit_host_state`), and host expert RAM tiering (`RamExperts::plan`) reserve Honeycomb's exact
+/// RAM footprint (`park_budget_bytes + gdn_budget_bytes + double-buffered staging`). They also drop
+/// redundant legacy host-F32 `PrefixStore` copies superseded by Honeycomb.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SessionParkHostDemand {
     pub(crate) mode: SessionParkMode,
@@ -1514,8 +1519,9 @@ impl SessionParkHostDemand {
     }
 
     /// Resolves host RAM demand for direct mixed-state CUDA Honeycomb parking (e.g., Inkling-2
-    /// resident attention) using capability-driven `>= 20 GiB` discrete Ampere+ automatic enablement
-    /// (excluding constrained 6 GiB cards and integrated/pre-Ampere devices until independently qualified).
+    /// resident attention) using capability-driven `>= 20 GiB` discrete Ampere+ automatic
+    /// enablement. This excludes constrained 6 GiB cards and integrated/pre-Ampere devices
+    /// until independently qualified.
     pub(crate) fn resolve_direct_mixed_cuda(
         eligible: bool,
         kv_disk_env_var: &str,
@@ -1610,8 +1616,8 @@ impl SessionParkConfig {
 }
 
 /// Minimum CUDA-allocatable total device VRAM required for scoped automatic pooled + Honeycomb
-/// `Auto` activation (`20 GiB`, matching qualified 24 GiB discrete Ampere+ cards and excluding
-/// constrained cards such as 6 GiB RTX 4050 until independently qualified).
+/// `Auto` activation (`20 GiB`, matching qualified 24 GiB discrete Ampere+ cards). This excludes
+/// constrained cards such as 6 GiB RTX 4050 until independently qualified.
 #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
 pub(crate) const SCOPED_AUTO_POOLED_MIN_TOTAL_VRAM_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
@@ -1623,8 +1629,8 @@ pub(crate) enum PoolPreference {
     ForceSerial,
     /// Explicit opt-in to pooled multi-session serving (`1|true|on|yes`).
     ForcePooled(usize),
-    /// Scoped automatic policy: enable pooled + Honeycomb `Auto` only when hardware qualification
-    /// and actual post-weight VRAM admission preserve the full single-session context ceiling.
+    /// Scoped automatic policy: enable pooled + Honeycomb `Auto` only with hardware qualification
+    /// and actual post-weight VRAM admission preserving the full single-session context ceiling.
     Auto(usize),
 }
 
@@ -2044,7 +2050,7 @@ impl SessionParkConfig {
         self.validate_with(self.any_armed())
     }
 
-    /// Validates a store that exists only for pressure demotion, so its budgets must hold.
+    /// Checks a store that exists only for pressure demotion, so its budgets must hold.
     pub(crate) fn validate_demotion_only(&self) -> Result<(), EngError> {
         self.validate_with(true)
     }
@@ -2732,8 +2738,9 @@ impl Drop for SessionParkTelemetry {
     }
 }
 
-/// Shadow-mode recommendation emitted by [`crate::family::mem::kv_expert_arbitrage::VramBoundaryArbitrator`]
-/// when both warm-idle KV reclamation and physical MoE expert eviction are available.
+/// Shadow-mode recommendation emitted by
+/// [`crate::family::mem::kv_expert_arbitrage::VramBoundaryArbitrator`] with both warm-idle KV
+/// reclamation and physical MoE expert eviction available.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArbitrageShadowDecision {
     ParkKv,
@@ -2818,8 +2825,8 @@ impl SessionParkSnapshot {
     }
 }
 
-/// Compact per-request report carried in `JobUsage` / `reqlog` when parking or semantic anchors
-/// are active.
+/// Compact per-request report carried in `JobUsage` / `reqlog` with parking or semantic
+/// anchors active.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SessionParkReport {
     pub(crate) gdn_anchors_live: u64,
@@ -2900,9 +2907,9 @@ impl TierThroughputEstimator {
 }
 
 /// Read-only shadow-mode telemetry bridge feeding Honeycomb's observed NVMe/RAM restoration
-/// latencies and wave-overlapped NVMe+H2D stage overlap into the shared
-/// [`ResourceCostEstimator`] and [`ReadDistributionTracker`] without altering live parking,
-/// eviction, or restoration decisions (`FIFI_COST_MODEL_SHADOW=1`, default OFF).
+/// latencies and wave-overlapped NVMe+H2D stage overlap into the shared [`ResourceCostEstimator`]
+/// and [`ReadDistributionTracker`]. It leaves live parking, eviction, and restoration decisions
+/// untouched (`FIFI_COST_MODEL_SHADOW=1`, default OFF).
 #[derive(Clone, Debug)]
 pub(crate) struct HoneycombCostShadow {
     estimator: ResourceCostEstimator,
@@ -3086,8 +3093,8 @@ impl HoneycombCostShadow {
     }
 
     /// Records one completed Honeycomb restoration (either serialized or wave-overlapped) in
-    /// read-only shadow mode: audits out-of-sample predicted vs. actual latency, updates the
-    /// shared [`ResourceCostEstimator`], and learns empirical NVMe+H2D stage overlap when
+    /// read-only shadow mode. Audits out-of-sample predicted vs. actual latency and updates the
+    /// shared [`ResourceCostEstimator`]. Also learns empirical NVMe+H2D stage overlap for
     /// `waves > 1`.
     #[allow(
         clippy::too_many_arguments,
@@ -3538,8 +3545,8 @@ type DiskReadErr = (Vec<ChunkId>, EngError);
 type PreparedDiskReads = (Vec<(usize, VerifiedBlockBytes)>, Vec<DiskReadItem>);
 type VerifiedBatch = (Vec<(usize, VerifiedBlockBytes)>, usize);
 
-/// Shared pre-faulted coalesced NVMe run buffer that returns itself to a bounded recycle pool
-/// when the last [`VerifiedBlockBytes::SlabSlice`] referencing it is dropped.
+/// Shared pre-faulted coalesced NVMe run buffer that returns itself to a bounded recycle pool on
+/// drop of the last [`VerifiedBlockBytes::SlabSlice`] referencing it.
 pub(crate) struct SlabRunBuffer {
     buf: Option<Vec<u8>>,
     recycle: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
@@ -4954,7 +4961,7 @@ impl FreelistSpillStore {
         self.slots.contains_key(chunk_id)
     }
 
-    /// Returns `true` only when `chunk_id` has a finished, verified NVMe digest and is neither
+    /// Returns `true` only for a `chunk_id` with a finished, checked NVMe digest that is neither
     /// pending deferred removal nor marked failed by the background writer.
     pub(crate) fn has_committed_slot(&self, chunk_id: &ChunkId) -> bool {
         let Some(meta) = self.slots.get(chunk_id) else {
@@ -5025,8 +5032,8 @@ impl FreelistSpillStore {
         }
     }
 
-    /// Reclaims trailing free slots above the highest allocated/fenced slot only when `.slab`
-    /// truncation succeeds, keeping physical charges in place if truncation fails.
+    /// Reclaims trailing free slots above the highest allocated/fenced slot only on successful
+    /// `.slab` truncation. A failed truncation keeps physical charges in place.
     fn shrink_trailing_free_slots(&mut self) {
         let target_high = self
             .free_slots
@@ -5602,8 +5609,8 @@ impl FreelistSpillStore {
     }
 
     /// Executes coalesced parallel NVMe reads and parallel digest verification for `disk_items`
-    /// using an immutable borrow of the underlying slab store, optionally reusing pre-faulted run
-    /// buffers from `recycle_pool`, and returning full storage/verification telemetry.
+    /// using an immutable borrow of the underlying slab store. Optionally reuses pre-faulted run
+    /// buffers from `recycle_pool` and returns full storage/verification telemetry.
     pub(crate) fn execute_disk_read_items_summary_with_pool(
         &self,
         disk_items: &[DiskReadItem],
@@ -5763,7 +5770,7 @@ impl FreelistSpillStore {
     }
 
     /// Like [`Self::prepare_disk_read_items`], but marks items where `is_shared(&cid)` is true to
-    /// prefer the buffered descriptor under `O_DIRECT` so shared prefix blocks overflowing
+    /// prefer the buffered descriptor under `O_DIRECT`. Thus shared prefix blocks overflowing
     /// `park_budget_mib` hit the OS page cache instead of re-reading physical NVMe per client.
     pub(crate) fn prepare_disk_read_items_with_shared(
         &mut self,
@@ -5786,7 +5793,7 @@ impl FreelistSpillStore {
     }
 
     /// Like `Self::read_verified_batch`, but routes shared items (`is_shared(&cid)`) through the
-    /// buffered descriptor when `O_DIRECT` is active.
+    /// buffered descriptor under active `O_DIRECT`.
     pub(crate) fn read_verified_batch_with_shared(
         &mut self,
         requests: &[(usize, ChunkId)],
@@ -5955,8 +5962,8 @@ impl FreelistSpillStore {
         (self.high_water_slots as u64).saturating_mul(self.aligned_slot_stride_bytes as u64)
     }
 
-    /// Tightens the slot cap to `max_bytes` (rounded down to whole aligned block strides) when
-    /// sharing physical storage quota with `--kv-cache`.
+    /// Tightens the slot cap to `max_bytes` (rounded down to whole aligned block strides)
+    /// while sharing physical storage quota with `--kv-cache`.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn cap_max_bytes(&mut self, max_bytes: u64) -> Result<(), EngError> {
         let stride_u64 = self.aligned_slot_stride_bytes as u64;
@@ -6109,16 +6116,15 @@ impl Drop for FreelistSpillStore {
 /// Storage layout of one attention visit slot in [`SessionParkStore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttentionVisitKind {
-    /// Linear full-context two-plane `(K, V)` cache (`0..fed`; e.g., Bolt, Qwen3.6, Inkling,
+    /// Linear full-context two-plane `(K, V)` cache (`0..fed`, e.g., Bolt, Qwen3.6, Inkling,
     /// Mellum), persisted as 128-token content-addressed blocks plus `< 128` tail rows.
     Global,
-    /// Linear full-context single-plane compressed MLA latent cache (`0..fed`; e.g., Raon),
-    /// persisted as 128-token content-addressed blocks plus `< 128` tail rows with `v_plane`
-    /// absent.
+    /// Linear full-context single-plane compressed MLA latent cache (`0..fed`, e.g., Raon),
+    /// persisted as 128-token content-addressed blocks plus `< 128` tail rows with
+    /// `v_plane` absent.
     MlaLatent,
-    /// Bounded sliding-window modular ring (`physical_row = logical_row % window_rows`; e.g.,
-    /// Bolt, Inkling, Mellum), where only the trailing `min(fed, window_rows)` logical rows are
-    /// live.
+    /// Bounded sliding-window modular ring (`physical_row = logical_row % window_rows`, e.g., Bolt,
+    /// Inkling, Mellum), where only the trailing `min(fed, window_rows)` logical rows are live.
     #[cfg_attr(
         not(test),
         allow(
@@ -6163,9 +6169,9 @@ impl AttentionVisitMeta {
 pub(crate) enum RecurrentKind {
     /// No recurrent state (`buffers` empty).
     None,
-    /// Gated DeltaNet (`ring` + `record` buffers per recurrent slot; e.g., Qwen3.6, Raon).
+    /// Gated DeltaNet (`ring` + `record` buffers per recurrent slot, e.g., Qwen3.6, Raon).
     DeltaNet,
-    /// 1D causal convolution ring only (`record_bytes == 0`; e.g., Inkling).
+    /// 1D causal convolution ring only (`record_bytes == 0`, e.g., Inkling).
     #[cfg_attr(
         not(test),
         allow(
@@ -6234,8 +6240,8 @@ pub(crate) fn modular_ring_restore_spans(
 /// Exact byte-for-byte GDN recurrent and convolution state snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GdnSnapshot {
-    /// Raw little-endian f32 buffers (for `LoopStep`: `[ring, record]`; for `ResidentState`:
-    /// `[layer0_rec, layer0_conv, ...]`; for `RecurrentKind::ConvOnly`: `[conv0, ...]`).
+    /// Raw little-endian f32 buffers (for `LoopStep`: `[ring, record]`, for `ResidentState`:
+    /// `[layer0_rec, layer0_conv, ...]`, for `RecurrentKind::ConvOnly`: `[conv0, ...]`).
     pub(crate) buffers: Vec<Vec<u8>>,
 }
 
@@ -6246,8 +6252,8 @@ impl GdnSnapshot {
 }
 
 /// Anchored prefix checkpoint holding references to deduplicated 128-token KV blocks (Global
-/// visits), tail KV rows (`< 128`, Global visits), trailing modular-ring rows (LocalWindow
-/// visits), and exact byte-for-byte recurrent/conv state.
+/// visits) and tail KV rows (`< 128`, Global visits). It also holds trailing modular-ring rows
+/// (LocalWindow visits) and exact byte-for-byte recurrent/conv state.
 #[derive(Clone, Debug)]
 pub(crate) struct SemanticGdnAnchor {
     pub(crate) namespace: CausalChunkNamespace,
@@ -6401,8 +6407,8 @@ impl PingPongStaging {
         Ok(())
     }
 
-    /// Reads `bytes` starting at `offset` from `buf` into a newly allocated host `Vec<u8>` via
-    /// the bounded `<= 4 MiB` ping-pong pinned staging pair. Returns `Ok(None)` if `cancel` fires.
+    /// Reads `bytes` starting at `offset` from `buf` into a newly allocated host `Vec<u8>` via the
+    /// bounded `<= 4 MiB` ping-pong pinned staging pair. Returns `Ok(None)` on a fired `cancel`.
     #[cfg(test)]
     pub(crate) fn read_device_chunked(
         &mut self,
@@ -6636,8 +6642,8 @@ impl PingPongStaging {
     }
 
     /// Reads consecutive equal-sized blocks from a contiguous device span by issuing one large
-    /// D2H copy per `<= 2 MiB` ping-pong pinned slot and overlapping PCIe transfer with CPU
-    /// scatter into `blocks`.
+    /// D2H copy per `<= 2 MiB` ping-pong pinned slot. Overlaps PCIe transfer with CPU scatter
+    /// into `blocks`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_contiguous_blocks(
         &mut self,
@@ -6983,7 +6989,7 @@ impl PingPongStaging {
     }
 
     /// Writes `src` into `buf` at `offset` via the bounded `<= 4 MiB` ping-pong pinned staging pair
-    /// WITHOUT synchronizing at the end; callers must invoke [`Self::drain_all`] before relying on
+    /// WITHOUT synchronizing at the end. Callers must invoke [`Self::drain_all`] before relying on
     /// completion or reusing staging across streams.
     pub(crate) fn write_device_chunked_async(
         &mut self,
@@ -7163,8 +7169,8 @@ impl PingPongStaging {
         Ok(())
     }
 
-    /// Packs consecutive equal-sized slices into up to `slot_bytes` of a ping-pong pinned slot
-    /// and issues one large async H2D copy per slot instead of one copy per block.
+    /// Packs consecutive equal-sized slices into up to `slot_bytes` of a ping-pong pinned slot.
+    /// Issues one large async H2D copy per slot instead of one copy per block.
     pub(crate) fn write_contiguous_blocks_async(
         &mut self,
         ctx: &CudaContext,
@@ -7309,10 +7315,10 @@ fn recycle_gdn_snapshot_arc(pool: &mut Vec<Vec<u8>>, gdn: Arc<GdnSnapshot>) {
     }
 }
 
-/// Stages verified `refcount >= 2` NVMe blocks for zero-write-amp promotion into `ParkStore`,
-/// computing verified victim headroom lazily once in `O(victims)` before copying payload bytes
-/// so un-backed victims trigger zero wasted allocations and multi-block restores avoid `O(k^2)`
-/// rescans.
+/// Stages checked `refcount >= 2` NVMe blocks for zero-write-amp promotion into `ParkStore`.
+/// Computes checked victim headroom lazily once in `O(victims)` before copying payload bytes.
+/// Thus un-backed victims trigger zero wasted allocations and multi-block restores avoid
+/// `O(k^2)` rescans.
 struct SharedPromotionStager {
     active: bool,
     verified_budget_left: Option<u64>,
@@ -7881,8 +7887,8 @@ impl SessionParkStore {
         self
     }
 
-    /// Binds active authenticated tenant/namespace scope into this store's
-    /// `CausalChunkNamespace` (rebuilding `CausalNamespaceSpec.tenant_scope` cleanly when known).
+    /// Binds active authenticated tenant/namespace scope into this store's `CausalChunkNamespace`
+    /// (rebuilding `CausalNamespaceSpec.tenant_scope` cleanly where known).
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn set_tenant_scope(&mut self, scope: Option<&str>) {
         self.namespace = match scope.filter(|s| !s.is_empty()) {
@@ -8237,9 +8243,9 @@ impl SessionParkStore {
         }
     }
 
-    /// Promotes already-verified shared (`refcount >= 2`) NVMe blocks into `self.ram` under
-    /// `O_DIRECT` when free room or already-NVMe-backed non-shared victims allow, without
-    /// issuing new NVMe writes (zero write amplification) or evicting other shared prefix blocks.
+    /// Promotes already-checked shared (`refcount >= 2`) NVMe blocks into `self.ram` under
+    /// `O_DIRECT`, given free room or already-NVMe-backed non-shared victims. Issues no new NVMe
+    /// writes (zero write amplification) and evicts no other shared prefix blocks.
     fn promote_shared_nvme_blocks_to_ram(&mut self, items: Vec<(ChunkId, Vec<u8>)>) {
         if items.is_empty()
             || !self
@@ -9589,7 +9595,7 @@ impl SessionParkStore {
     }
 
     /// Finds the longest valid stored [`SemanticGdnAnchor`] covering a strict prefix of `prompt`
-    /// (`key.len() <= limit && key.len() < prompt.len()`), verifies every block before calling
+    /// (`key.len() <= limit && key.len() < prompt.len()`). Checks every block before calling
     /// `apply`, and drops any corrupted/stale anchor to fall back cleanly to the next-longest one.
     #[cfg(test)]
     pub(crate) fn restore_longest_prefix(
@@ -9828,10 +9834,11 @@ impl SessionParkStore {
         self.sync_tier_gauges();
     }
 
-    /// Late-binds a resolved `--kv-cache` directory onto an already-constructed [`SessionParkStore`],
-    /// auto-deriving `<kv_cache.dir>/honeycomb-park` when `FIFI_HONEYCOMB_NVME_DIR` is unset and
-    /// coordinating a non-overlapping [`crate::family::kv_disk::SharedDiskBudget`] whenever both
-    /// tiers share the same physical filesystem.
+    /// Late-binds a resolved `--kv-cache` directory onto an already-constructed
+    /// [`SessionParkStore`]. Auto-derives `<kv_cache.dir>/honeycomb-park` with
+    /// `FIFI_HONEYCOMB_NVME_DIR` unset. Coordinates a non-overlapping
+    /// [`crate::family::kv_disk::SharedDiskBudget`] for both tiers sharing the same
+    /// physical filesystem.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn attach_kv_cache_nvme_default(
         &mut self,
@@ -10201,8 +10208,8 @@ fn read_q8_block_run_coalesced(
 /// `recycle`.
 ///
 /// The pool owner must scope `recycle` to one tenant (or zeroize buffers before cross-tenant
-/// reuse) because spare capacity past `total` and buffers dropped on cancel/error are not
-/// zeroized here.
+/// reuse). The reason is that spare capacity past `total` and buffers dropped on cancel/error are
+/// not zeroized here.
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 fn read_q8_block_run_coalesced_into(
@@ -10925,11 +10932,10 @@ impl SessionParkStore {
         Ok(store)
     }
 
-    /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] when explicitly opted into via
-    /// environment variables (strictly default-off: [`DEFAULT_ENV_PARK_MODE`] = `Off`). When
-    /// session parking is opted into (`FIFI_HONEYCOMB_SESSION_PARK=auto|eager`), R5 semantic
-    /// anchors arm together with R4 parking unless explicitly rolled back via
-    /// `FIFI_SEMANTIC_GDN_ANCHORS=0`.
+    /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] on explicit environment-variable
+    /// opt-in (strictly default-off: [`DEFAULT_ENV_PARK_MODE`] = `Off`). With session parking opted
+    /// in (`FIFI_HONEYCOMB_SESSION_PARK=auto|eager`), R5 semantic anchors arm together with R4
+    /// parking. Explicit rollback via `FIFI_SEMANTIC_GDN_ANCHORS=0` disables them.
     #[cfg(test)]
     pub(crate) fn from_step_state_env(
         ctx: &CudaContext,
@@ -10990,11 +10996,11 @@ impl SessionParkStore {
         }
     }
 
-    /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] using `default_mode` when
-    /// `FIFI_HONEYCOMB_SESSION_PARK` is unset and auto-deriving `<kv_cache.dir>/honeycomb-park`
-    /// with a shared physical disk budget when `--kv-cache` is enabled and `FIFI_HONEYCOMB_NVME_DIR`
-    /// is unset. Explicit `FIFI_HONEYCOMB_SESSION_PARK=off`, `FIFI_SEMANTIC_GDN_ANCHORS=0`, and
-    /// `FIFI_HONEYCOMB_NVME_DIR=off|none` always override unconditionally.
+    /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] using `default_mode` with
+    /// `FIFI_HONEYCOMB_SESSION_PARK` unset. With `--kv-cache` enabled and `FIFI_HONEYCOMB_NVME_DIR`
+    /// unset, auto-derives `<kv_cache.dir>/honeycomb-park` with a shared physical disk budget.
+    /// Explicit `FIFI_HONEYCOMB_SESSION_PARK=off`, `FIFI_SEMANTIC_GDN_ANCHORS=0`,
+    /// and `FIFI_HONEYCOMB_NVME_DIR=off|none` always override unconditionally.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_step_state_env_with_kv_cache(
         ctx: &CudaContext,
@@ -11102,8 +11108,8 @@ impl SessionParkStore {
         }
     }
 
-    /// Constructs a [`SessionParkStore`] validated against `state`'s uniform single-plane MLA or
-    /// symmetric two-plane attention visits and recurrent slot count.
+    /// Constructs a [`SessionParkStore`] checked against `state`'s uniform single-plane MLA
+    /// or symmetric two-plane attention visits and recurrent slot count.
     pub(crate) fn from_step_state_config(
         ctx: &CudaContext,
         state: &State,
@@ -11285,13 +11291,13 @@ impl SessionParkStore {
         self.set_identity(ns, ident);
     }
 
-    /// Validates every attention slot's KV transform, stored format, and recurrent mixer kind
-    /// against the store's identity. The format arm closes U-12: the park identity derives its
-    /// format from a `q8_kv` bool (`namespace_for_loop_step_with_kind`/`namespace_for_step_state`),
-    /// so a state whose actual `k_format`/`v_format` diverges from that bool must fail closed
-    /// rather than restore wrong-format KV. For `delta_slots > 0`, `state.recurrent_kind()` must
-    /// also match `self.recurrent_kind`. Production construction already restricts park formats
-    /// to F16/Int8G32 (see `docs/reviews/2026-12-16-u12-park-format-check.md`); this makes the
+    /// Checks every attention slot's KV transform, stored format, and recurrent mixer kind against
+    /// the store's identity. The format arm closes U-12. The park identity derives its format from
+    /// a `q8_kv` bool (`namespace_for_loop_step_with_kind`/`namespace_for_step_state`). Thus a
+    /// state whose actual `k_format`/`v_format` diverges from that bool must fail closed rather
+    /// than restore wrong-format KV. For `delta_slots > 0`, `state.recurrent_kind()` must also
+    /// match `self.recurrent_kind`. Production construction already restricts park formats to
+    /// F16/Int8G32 (see `docs/reviews/2026-12-16-u12-park-format-check.md`). This makes the
     /// invariant machine-enforced.
     fn ensure_loop_step_kv_compatible(&self, state: &State) -> Result<(), EngError> {
         let expected = if self.q8_kv {
@@ -11624,9 +11630,9 @@ impl SessionParkStore {
     }
 
     /// Restores the longest valid [`SemanticGdnAnchor`] into a [`LoopStep`] [`State`] using a
-    /// wave-overlapped pipeline: coalesced parallel NVMe `pread` + parallel digest verification
-    /// for wave `w + 1` runs concurrently with layer-contiguous async ping-pong H2D for wave `w`,
-    /// terminating with a single stream drain/synchronize.
+    /// wave-overlapped pipeline. Coalesced parallel NVMe `pread` + parallel digest verification for
+    /// wave `w + 1` runs concurrently with layer-contiguous async ping-pong H2D for wave `w`. The
+    /// pipeline ends with a single stream drain/synchronize.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_loop_step_anchor(
         &mut self,
@@ -12165,8 +12171,8 @@ impl SessionParkStore {
         self.commit_loaded_restore(idx, anchor, stats.timings);
     }
 
-    /// Synchronous recovery path for `LoopStep` anchor restoration when async ping-pong pinned
-    /// staging is unavailable or fails admission/transfer. Uses stream-ordered `DeviceBuffer::write_at`
+    /// Synchronous recovery path for `LoopStep` anchor restoration on unavailable async ping-pong
+    /// pinned staging or failed admission/transfer. Uses stream-ordered `DeviceBuffer::write_at`
     /// without pinned staging or background wave threads.
     fn restore_loop_step_anchor_sync_with_exact(
         &mut self,
@@ -12407,10 +12413,10 @@ impl SessionParkStore {
         Ok(restored_len)
     }
 
-    /// Saves a semantic GDN anchor from a GPU-CoW-backed [`LoopStep`]: publishes all full
-    /// 128-token prefix blocks directly into `GpuKvBlockPool`'s radix trie for zero-copy VRAM
-    /// sharing across concurrent sessions, and backs up blocks + DeltaNet state into host/NVMe
-    /// `SessionParkStore` using the exact same canonical `BlockPlaneLayout` format.
+    /// Saves a semantic GDN anchor from a GPU-CoW-backed [`LoopStep`]. Publishes all full 128-token
+    /// prefix blocks directly into `GpuKvBlockPool`'s radix trie for zero-copy VRAM sharing across
+    /// concurrent sessions. Backs up blocks + DeltaNet state into host/NVMe `SessionParkStore`
+    /// using the exact same canonical `BlockPlaneLayout` format.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_loop_step_cow_anchor_with_cold(
         &mut self,
@@ -12646,10 +12652,10 @@ impl SessionParkStore {
         res
     }
 
-    /// Restores the longest valid [`SemanticGdnAnchor`] into a GPU-CoW-backed [`LoopStep`]:
-    /// pins matching full 128-token prefix blocks directly in `GpuKvBlockPool` (zero H2D transfer
-    /// and zero duplicate physical VRAM), uploads ONLY DeltaNet recurrent state plus any uncached
-    /// full/tail KV blocks, and publishes newly restored full blocks for subsequent followers.
+    /// Restores the longest valid [`SemanticGdnAnchor`] into a GPU-CoW-backed [`LoopStep`]. Pins
+    /// matching full 128-token prefix blocks directly in `GpuKvBlockPool` (zero H2D transfer
+    /// and zero duplicate physical VRAM). Uploads ONLY DeltaNet recurrent state plus any uncached
+    /// full/tail KV blocks. Publishes newly restored full blocks for subsequent followers.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_loop_step_cow_anchor_with_cold(
         &mut self,
@@ -14289,7 +14295,7 @@ pub(crate) fn encode_conv_histories(
     Ok(out)
 }
 
-/// Decodes a byte payload produced by [`encode_conv_histories`] and validates exact visit count
+/// Decodes a byte payload produced by [`encode_conv_histories`] and checks exact visit count
 /// and trailing byte exhaustion.
 #[cfg_attr(
     not(all(feature = "native-cuda", target_os = "linux")),
@@ -15146,12 +15152,12 @@ impl SessionParkStore {
     }
 
     /// Opens a mixed-visit CUDA [`SessionParkStore`] using the unified engine-wide Honeycomb
-    /// control surface (`FIFI_HONEYCOMB_SESSION_PARK`, `FIFI_HONEYCOMB_NVME_DIR`,
-    /// `FIFI_HONEYCOMB_NVME_MAX_MIB`, `FIFI_HONEYCOMB_PARK_BUDGET_MIB`, `--kv-cache`, and
-    /// [`crate::family::kv_disk::SharedDiskBudget`]) and `default_mode`
-    /// (`SessionParkMode::Auto` on qualified hardware/paths, `SessionParkMode::Off` while
-    /// unqualified). `FIFI_HONEYCOMB_SESSION_PARK=off` disables KV-block session parking, while
-    /// `FIFI_SEMANTIC_GDN_ANCHORS=1` may still arm anchors-only mode; full rollback requires
+    /// control surface. That surface covers `FIFI_HONEYCOMB_SESSION_PARK`,
+    /// `FIFI_HONEYCOMB_NVME_DIR`, `FIFI_HONEYCOMB_NVME_MAX_MIB`, `FIFI_HONEYCOMB_PARK_BUDGET_MIB`,
+    /// `--kv-cache`, and [`crate::family::kv_disk::SharedDiskBudget`]. This call also takes
+    /// `default_mode` (`SessionParkMode::Auto` on qualified hardware/paths, `SessionParkMode::Off`
+    /// while unqualified). `FIFI_HONEYCOMB_SESSION_PARK=off` disables KV-block session parking,
+    /// while `FIFI_SEMANTIC_GDN_ANCHORS=1` may still arm anchors-only mode. Full rollback requires
     /// `FIFI_HONEYCOMB_SESSION_PARK=off` with `FIFI_SEMANTIC_GDN_ANCHORS=0` (or unset).
     /// `FIFI_HONEYCOMB_NVME_DIR=off|none` always disables NVMe spill.
     #[allow(clippy::too_many_arguments)]
@@ -15225,9 +15231,9 @@ impl SessionParkStore {
         (meta, global_layout)
     }
 
-    /// Shared constructor for family CUDA mixed-visit Honeycomb stores: resolves `--kv-cache` /
-    /// unified environment configuration (or explicit test config), opens the store, and emits
-    /// the structured arming telemetry line once.
+    /// Shared constructor for family CUDA mixed-visit Honeycomb stores. Resolves `--kv-cache` /
+    /// unified environment configuration (or explicit test config). Opens the store and emits the
+    /// structured arming telemetry line once.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_mixed_for_rings(
         ctx: &CudaContext,
@@ -15347,9 +15353,10 @@ impl SessionParkStore {
         Ok(Some((restored_len, fed, convs)))
     }
 
-    /// Saves a GPU-resident mixed-visit anchor (`Global` 128-token content-addressed blocks +
-    /// `Global` tail rows + `LocalWindow` modular ring live spans + `ConvOnly` / recurrent bytes)
-    /// directly from GPU buffers via [`PingPongStaging`], with zero host F32 K/V materialization.
+    /// Saves a GPU-resident mixed-visit anchor directly from GPU buffers via [`PingPongStaging`],
+    /// with zero host F32 K/V materialization. Includes `Global` 128-token content-addressed
+    /// blocks + `Global` tail rows + `LocalWindow` modular ring live spans + `ConvOnly` /
+    /// recurrent bytes.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_mixed_device_anchor(
         &mut self,
@@ -15500,9 +15507,9 @@ impl SessionParkStore {
         res
     }
 
-    /// Restores the longest valid mixed-visit [`SemanticGdnAnchor`] directly into GPU K/V rings
-    /// (verifying every RAM/NVMe block before touching device memory and healing corrupt anchors
-    /// automatically by falling back to shorter valid anchors or returning `Ok(None)`).
+    /// Restores the longest valid mixed-visit [`SemanticGdnAnchor`] directly into GPU K/V rings.
+    /// Checks every RAM/NVMe block before touching device memory. Heals corrupt anchors
+    /// automatically by falling back to shorter valid anchors or returning `Ok(None)`.
     ///
     /// Returns `Ok(Some((key_len, conv_state_bytes)))` on hit (with `fed = key_len - 1` rows live
     /// in every GPU ring on `stream` after a single final stream drain), or `Ok(None)` on miss.

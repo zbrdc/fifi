@@ -1,29 +1,28 @@
-//! Many rows in one launch: the DeltaNet conv, the DeltaNet recurrence, the attention
-//! preparation, the KV8 append and the KV8 decode attention for `n` rows, each row the single token
-//! of a sequence of its own. The decode window of several sequences runs these entries once per
-//! layer instead of once per sequence per layer.
+//! Runs many rows in one launch for DeltaNet conv, DeltaNet recurrence, attention preparation, KV8
+//! append, and KV8 decode attention. Each of the `n` rows is the single token of its own sequence.
+//! The decode window of several sequences runs these entries once per layer instead of once per
+//! sequence per layer.
 //!
 //! Row `r` of a launch reads row `r` of every per-row input (`proj`, `conv`, `q`, ... laid out as
 //! `n` rows of the single-token shape) and writes row `r` of every per-row output. What differs
 //! per row lives in a device table that this module builds from proved ranges:
 //!
 //! - [`StateRows`]: `n` recurrent or conv state ranges of one layer, one per row.
-//! - [`KvRows`]: `n` records, each the KV8 planes of one layer of one row's sequence and that
-//!   sequence's 32-byte `StepParams` block (position at byte 4, `kv_len` at byte 8, status at
-//!   byte 16). The words are read when the kernels run, so one captured graph serves every
-//!   position of every row.
+//! - [`KvRows`]: `n` records, one per row's sequence. Each holds the KV8 planes of one layer
+//!   and that sequence's 32-byte `StepParams` block. Its offsets are position at byte 4, `kv_len`
+//!   at byte 8, and status at byte 16. The kernels read the words at run time, so one captured
+//!   graph serves every position of every row.
 //!
-//! A table is built once per window composition and layer (the addresses of a sequence's state do
-//! not move) and holds its ranges by lifetime, so it cannot outlive the buffers it names. Building
-//! one proves each range fits the geometry it is for, is aligned, and that the ranges the kernels
-//! write do not overlap each other; a call proves them apart from its own outputs.
+//! A table is built once per window composition and layer because sequence state addresses do not
+//! move. It holds its ranges by lifetime, so it cannot outlive the buffers it names. Building a
+//! table proves each range fits its geometry and is aligned. It also proves kernel-written ranges
+//! do not overlap each other. A call proves them apart from its own outputs.
 //!
-//! Each entry computes row `r` as the single-token entry of the same name computes it for that
-//! row alone: `n` rows in one launch carry the bytes of `n` launches of one row (the device tests
-//! compare them bit for bit). A row whose position or `kv_len` is out of range is refused alone, as
-//! in the single-token launch: its `q` or `out` row is NaN, none of its plane bytes is written and
-//! mask 4 reaches its own status word. Every refusal of a malformed call is a `BadRequest` before
-//! any native call.
+//! Each entry computes row `r` as the single-token entry computes it for that row alone. One launch
+//! of `n` rows produces the bytes of `n` single-row launches (compared bit for bit by device
+//! tests). An out-of-range position or `kv_len` refuses only that row, as in the single-token
+//! launch. Its `q` or `out` row becomes NaN, none of its plane bytes change, and mask 4 reaches its
+//! status word. Every refusal of a malformed call is a `BadRequest` before any native call.
 
 #![cfg_attr(
     not(test),
@@ -72,8 +71,8 @@ fn check_rows_count(n: usize) -> Result<(), EngError> {
     }
 }
 
-/// Where the pointers of a [`StateRows`] sit on the device: a buffer of its own, or a range of a
-/// buffer the caller keeps and rewrites per step.
+/// Where the pointers of a [`StateRows`] sit on the device. Either a dedicated buffer, or a range
+/// of a buffer the caller keeps and rewrites per step.
 enum StateTable<'b> {
     Owned(DeviceBuffer),
     Placed(DeviceRange<'b>),
@@ -109,12 +108,12 @@ pub(crate) struct KvRow<'b> {
     pub(crate) v_scales: DeviceRange<'b>,
     pub(crate) step: DeviceRange<'b>,
     /// Plane cells per head of this row's planes. Rows of one launch may differ (a pooled session
-    /// holds the cells its request was sized to); every entry reads the row's own count for its
-    /// bounds and plane strides, and a `cells` field of a call is not read.
+    /// holds the cells its request was sized to). Every entry reads the row's own count for bounds
+    /// and plane strides. A call's `cells` field is not read.
     pub(crate) cells: usize,
 }
 
-/// Where the records of a [`KvRows`] sit on the device: a buffer of its own, or a range of a
+/// Where the records of a [`KvRows`] sit on the device. Either a dedicated buffer, or a range of a
 /// buffer the caller keeps and rewrites per step.
 enum KvTable<'b> {
     Owned(DeviceBuffer),
@@ -146,10 +145,10 @@ impl KvRows<'_> {
     }
 }
 
-/// Reusable host shadow for [`CudaContext::state_rows_layers_cached`] and
-/// [`CudaContext::kv_rows_layers_cached`]. Skips per-step `O(m^2)` disjointness re-checks and
-/// H2D uploads whenever the target table buffer, stream, serialized addresses, range lengths, and
-/// per-layer spans match the previous upload.
+/// Reusable host shadow for [`CudaContext::state_rows_layers_cached`]
+/// and [`CudaContext::kv_rows_layers_cached`]. Skips per-step `O(m^2)` disjointness re-checks
+/// and H2D uploads for matching uploads. A match requires identical target table buffer, stream,
+/// serialized addresses, range lengths, and per-layer spans.
 ///
 /// The caller keeps exclusive ownership of the paired `table: &DeviceBuffer` (nothing else may
 /// write into it between calls). Any validation or enqueue error clears the shadow.
@@ -204,9 +203,9 @@ impl LayerTableCache {
 }
 
 impl CudaContext {
-    /// Writes the table of `ranges`, one state range per row. Refused as `BadRequest` for no
-    /// rows, more than 256, a range that is not 4-byte aligned or that belongs to another context,
-    /// and two ranges that share a byte (rows write their own state).
+    /// Writes the table of `ranges`, one state range per row. Refused as `BadRequest` for no rows
+    /// or more than 256. Also refused for unaligned ranges (not 4-byte aligned) or ranges from
+    /// another context. Two ranges sharing a byte are also refused (rows write their own state).
     pub(crate) fn state_rows<'b>(
         &self,
         ranges: &[DeviceRange<'b>],
@@ -218,10 +217,10 @@ impl CudaContext {
         })
     }
 
-    /// Writes the state pointer tables of several layers into `table`, one after the other from
-    /// byte 0, reusing `cache` to skip per-layer `Vec` allocations, `O(m^2)` disjointness
-    /// re-checks, and the H2D DMA upload when the table contents, range lengths, per-layer spans,
-    /// buffer address, and stream match the prior upload.
+    /// Writes state pointer tables of several layers into `table`, one after another from byte 0.
+    /// Reuses `cache` to skip per-layer `Vec` allocations, `O(m^2)` disjointness re-checks, and H2D
+    /// DMA upload on matching uploads. A match requires identical table contents, range lengths,
+    /// per-layer spans, buffer address, and stream.
     pub(crate) fn state_rows_layers_cached<'b>(
         &self,
         stream: &DeviceStream,
@@ -285,9 +284,9 @@ impl CudaContext {
         Ok(bytes)
     }
 
-    /// Writes the table of `rows`, one KV record per row. Refused as `BadRequest` for no rows,
-    /// more than 256, a step block under 32 bytes or a plane that is not 4-byte aligned or belongs
-    /// to another context.
+    /// Writes the table of `rows`, one KV record per row. Refused as `BadRequest` for no rows, more
+    /// than 256, or a step block under 32 bytes. Also refused for a plane that is not 4-byte
+    /// aligned or belongs to another context.
     pub(crate) fn kv_rows<'b>(&self, rows: &[KvRow<'b>]) -> Result<KvRows<'b>, EngError> {
         let bytes = self.kv_table_bytes(rows)?;
         Ok(KvRows {
@@ -296,11 +295,11 @@ impl CudaContext {
         })
     }
 
-    /// Writes the tables of several layers into `table`, one after the other from byte 0, in one
-    /// stream-ordered copy, and returns one [`KvRows`] per layer. A caller that steps every token
-    /// keeps `table` and calls this once per step, so no allocation or synchronization happens in
-    /// the step. `table` must hold `64 * (the rows of all layers)` bytes at 8-byte alignment; every
-    /// layer is checked as [`Self::kv_rows`] does.
+    /// Writes the tables of several layers into `table`, one after another from byte 0, in one
+    /// stream-ordered copy. Returns one [`KvRows`] per layer. A caller that steps every token keeps
+    /// `table` and calls this once per step, avoiding allocation or synchronization. `table` must
+    /// hold `64 * (the rows of all layers)` bytes at 8-byte alignment. Every layer is checked
+    /// as [`Self::kv_rows`] does.
     pub(crate) fn kv_rows_layers<'b>(
         &self,
         stream: &DeviceStream,
@@ -311,9 +310,9 @@ impl CudaContext {
         self.kv_rows_layers_cached(stream, table, &mut scratch, layers)
     }
 
-    /// Like [`Self::kv_rows_layers`], reusing `cache` to skip per-layer `Vec` allocations,
-    /// `O(m^2)` disjointness re-checks, and the H2D DMA upload when the table contents, range
-    /// lengths, buffer address, and stream match the prior upload.
+    /// Like [`Self::kv_rows_layers`], reusing `cache` to skip per-layer `Vec` allocations, `O(m^2)`
+    /// disjointness re-checks, and H2D DMA upload on matching uploads. A match requires identical
+    /// table contents, range lengths, buffer address, and stream.
     pub(crate) fn kv_rows_layers_cached<'b>(
         &self,
         stream: &DeviceStream,
@@ -495,8 +494,8 @@ fn check_planes(rows: &KvRows<'_>, shape: &Kv8Shape, write: bool) -> Result<(), 
     Ok(())
 }
 
-/// `range` (`bytes` of it) shares no byte with the step block of any row, nor, when `planes` gives
-/// the byte counts `(codes, scales)` of a row's planes, with any plane of any row.
+/// `range` (`bytes` of it) shares no byte with any row's step block. With `planes` giving
+/// `(codes, scales)` byte counts per row, it shares no byte with any row's planes either.
 fn apart_from_rows(
     rows: &KvRows<'_>,
     name: &'static str,
@@ -1082,8 +1081,8 @@ impl CudaContext {
         self.attn_decode_gemma_multi_with_q8(stream, call, None)
     }
 
-    /// Runs `attn_decode_gemma_multi` and, when `out_q8` is `Some`, packs `block_q8_1` output rows
-    /// in the same single-pass or combine launch (`(n_q_head * head_dim) % 512 == 0`).
+    /// Runs `attn_decode_gemma_multi`. A `Some` value for `out_q8` also packs `block_q8_1` output
+    /// rows in the same single-pass or combine launch (`(n_q_head * head_dim) % 512 == 0`).
     pub(crate) fn attn_decode_gemma_multi_with_q8(
         &self,
         stream: &DeviceStream,
@@ -1198,8 +1197,8 @@ impl CudaContext {
 #[cfg(all(test, feature = "native-cuda"))]
 mod tests;
 
-/// The fp16 append of `rows.len()` rows: `k` and `v` are f32 `[n][n_kv_head][head_dim]`. The planes
-/// of a row are its `k_codes` and `v_codes`, fp16 `[cells][n_kv_head][head_dim]`; its scale planes
+/// The fp16 append of `rows.len()` rows: `k` and `v` are f32 `[n][n_kv_head][head_dim]`. A row's
+/// planes are its `k_codes` and `v_codes`, fp16 `[cells][n_kv_head][head_dim]`. Its scale planes
 /// are not read.
 pub(crate) struct Append16MultiCall<'b> {
     pub(crate) n_kv_head: usize,
@@ -1207,7 +1206,7 @@ pub(crate) struct Append16MultiCall<'b> {
     pub(crate) k: DeviceRange<'b>,
     pub(crate) v: DeviceRange<'b>,
     pub(crate) rows: &'b KvRows<'b>,
-    /// 0: cell = position; R > 0: cell = position % R, the cache of a sliding layer.
+    /// 0: cell = position. R > 0: cell = position % R, the cache of a sliding layer.
     pub(crate) ring: usize,
 }
 
@@ -1219,10 +1218,9 @@ fn plane16_per_cell(n_kv_head: usize, head_dim: usize) -> Result<usize, EngError
         .ok_or_else(|| rule("size overflow", "the fp16 plane size overflows"))
 }
 
-/// The fp16 planes of every row hold the geometry at `align` bytes (the decode loads a key as 8
-/// bytes and its single-sequence entry demands 16; the append stores halves and needs 4), and
-/// (when `write`) no plane byte of one row is a plane byte of another row or of the same row's
-/// other plane.
+/// Every row's fp16 planes hold the geometry at `align` bytes. The decode loads a key as 8 bytes,
+/// and its single-sequence entry demands 16. The append stores halves and needs 4. For `write`, no
+/// plane byte overlaps another row's plane or the same row's other plane.
 fn check_planes16(
     rows: &KvRows<'_>,
     per_cell: usize,
@@ -1295,9 +1293,9 @@ impl CudaContext {
         })
     }
 
-    /// The fp16 decode attention of each row of `call.rows`, on `stream`. The call is that of
-    /// [`Self::attn_decode_q8_multi`]; the planes are the fp16 planes of `kv16_append_multi`, and
-    /// the split rule is that of the single-sequence fp16 entry (`min_keys` a multiple of 32).
+    /// The fp16 decode attention of each row of `call.rows`, on `stream`. The call matches
+    /// [`Self::attn_decode_q8_multi`]. The planes are the fp16 planes of `kv16_append_multi`. The
+    /// split rule matches the single-sequence fp16 entry (`min_keys` a multiple of 32).
     pub(crate) fn attn_decode_multi(
         &self,
         stream: &DeviceStream,

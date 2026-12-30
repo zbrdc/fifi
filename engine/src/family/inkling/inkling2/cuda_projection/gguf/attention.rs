@@ -189,7 +189,7 @@ pub(crate) struct ResidentAttention {
     visits: Vec<Visit>,
     kv_transform: KvTransformMeta,
     arena: DeviceBuffer,
-    /// Present only when opt-in `FIFI_PROGRESSIVE_KV=1` is armed and `logical_context > init`.
+    /// Present only for armed opt-in `FIFI_PROGRESSIVE_KV=1` with `logical_context > init`.
     progressive: RefCell<Option<ProgressiveGlobalKv>>,
     scratch_at: usize,
     split: Option<(usize, usize)>,
@@ -421,8 +421,8 @@ impl Plan {
         Ok(self.try_load(context, charge_reserve)?.ok())
     }
 
-    /// Like [`Self::load`], returning `Err(self)` when VRAM is insufficient so callers with
-    /// opt-in physical MoE eviction can reclaim cold expert layers and retry cleanly.
+    /// Like [`Self::load`], returning `Err(self)` on insufficient VRAM. Callers with opt-in
+    /// physical MoE eviction can then reclaim cold expert layers and retry cleanly.
     pub(super) fn try_load(
         self,
         context: &CudaContext,
@@ -865,9 +865,9 @@ impl ResidentAttention {
         Ok(())
     }
 
-    /// Returns `(target_context, delta_bytes, max_single_visit_bytes)` if progressive global KV
-    /// must grow to cover `needed_tokens`, or `None` when progressive KV is off or already large
-    /// enough.
+    /// Returns `(target_context, delta_bytes, max_single_visit_bytes)` for progressive global KV
+    /// that must grow to cover `needed_tokens`. Returns `None` for progressive KV that is off
+    /// or already large enough.
     pub(super) fn progressive_growth_plan(
         &self,
         needed_tokens: usize,
@@ -897,8 +897,8 @@ impl ResidentAttention {
     }
 
     /// Grows global KV rings visit-by-visit to `target_context` using bit-exact D2D copies of
-    /// `[0..populated_tokens]`. Temporary peak VRAM is bounded to one global visit's ring.
-    /// If any allocation or headroom floor fails, rolls back all upgraded visits to `old_context`.
+    /// `[0..populated_tokens]`. Temporary peak VRAM is bounded to one global visit's ring. Any
+    /// allocation or headroom floor failure rolls back all upgraded visits to `old_context`.
     pub(super) fn resize_global_kv(
         &self,
         context: &CudaContext,
@@ -979,7 +979,7 @@ impl ResidentAttention {
         }))
     }
 
-    /// The geometry of a visit slot; `None` for an unknown slot.
+    /// The geometry of a visit slot. Returns `None` for an unknown slot.
     pub(super) fn local_shape(&self, slot: usize) -> Option<LocalShape> {
         let visit = self.visits.get(slot)?;
         Some(LocalShape {
@@ -989,7 +989,7 @@ impl ResidentAttention {
         })
     }
 
-    /// The taps of every local short convolution, fixed by the prep kernel.
+    /// The taps of every local short convolution, defined by the prep kernel.
     pub(super) fn local_taps(&self) -> usize {
         crate::kernels::cuda::resident::relative_prep::PrepShape::TAPS
     }
@@ -1142,9 +1142,9 @@ impl ResidentAttention {
         self.download_ring(&self.stream, slot, position)
     }
 
-    /// The K and V rows of one visit's ring at `position`, oldest last, read behind the work
-    /// queued on `stream`, which must be the stream that appended the rows. Only explicit host
-    /// events call it; a chain token keeps these rows on the device.
+    /// The K and V rows of one visit's ring at `position`, oldest last. The read runs behind the
+    /// work queued on `stream`, which must be the stream that appended the rows. Only explicit host
+    /// events call it. A chain token keeps these rows on the device.
     #[allow(clippy::type_complexity)]
     pub(in crate::family::inkling::inkling2) fn download_ring(
         &self,
@@ -1434,9 +1434,9 @@ impl Row<'_> {
         Ok(offsets)
     }
 
-    /// The offsets [`Self::append_inputs`] would give a row at byte `at`, for a row the
-    /// device fills whole: every slot is resident or a K/V slot its preparation writes, and the
-    /// preparation writes the position too. `None` when the row has host bytes.
+    /// The offsets [`Self::append_inputs`] would give a row at byte `at`, for a row the device
+    /// fills whole. Every slot is resident or a K/V slot its preparation writes, and the
+    /// preparation writes the position too. Returns `None` for a row with host bytes.
     fn device_offsets(
         &self,
         shape: RelativeAttentionShape,
@@ -1470,8 +1470,8 @@ const LONG_CONTEXT_WORKSPACE_FLOOR: u64 = 768 * 1024 * 1024;
 #[cfg(test)]
 pub(in crate::family::inkling::inkling2) use crate::kernels::cuda::resident::relative_attention::with_kv_dtype_for_test;
 /// Picks the first `(format, bytes)` that fits in `before` free VRAM. Pass 1 honors the requested
-/// reserve policy (`VRAM_HEADROOM_BYTES` unless `charge_reserve` is set). If nothing fits and
-/// `charge_reserve` was off, Pass 2 credits the state reserve while keeping at least
+/// reserve policy (`VRAM_HEADROOM_BYTES` with `charge_reserve` off). After no candidate fits
+/// with `charge_reserve` off, Pass 2 credits the state reserve. That pass keeps at least
 /// [`LONG_CONTEXT_WORKSPACE_FLOOR`] free for prefill workspaces.
 fn select_kv_format(
     before: u64,

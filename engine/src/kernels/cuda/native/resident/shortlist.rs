@@ -1,6 +1,6 @@
-//! Native device shortlist. RawRange proves live allocation ownership; sizes,alignment and
-//! input/scratch disjointness are checked again here. The entry only enqueues on a live stream;
-//! buffers outlive queued work because native free synchronizes. No pointer escapes this module.
+//! Native device shortlist. RawRange proves live allocation ownership. This module checks sizes,
+//! alignment, and input/scratch disjointness again. The entry only enqueues on a live stream.
+//! Buffers outlive queued work because native free synchronizes. No pointer escapes this module.
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
@@ -18,7 +18,7 @@ pub(in crate::kernels::cuda) const MASS_PARTS: usize = 8;
 pub(in crate::kernels::cuda) const MASS_SCRATCH_BYTES: usize = 3056;
 /// Most rows of one K-row launch.
 pub(in crate::kernels::cuda) const MAX_ROWS: usize = 16;
-/// The wide width a start can ask for (Bolt's top_k 64 default); [`K`] is the narrow one.
+/// The wide width a launch can ask for (Bolt's top_k 64 default). [`K`] is the narrow one.
 pub(in crate::kernels::cuda) const WIDE_K: usize = 64;
 /// The tiles every width ranks over.
 const TILES: usize = 16;

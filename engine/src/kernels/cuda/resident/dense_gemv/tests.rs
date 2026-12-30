@@ -1,16 +1,17 @@
 //! Device tests (3090) of the dense half-precision matvec: the Rust wrapper against the C entry
 //! against the kernel of `native/resident/dense_gemv.cu`, compared with an f64 host reference.
 //!
-//! Weights are drawn as f32 and rounded to binary16 or bfloat16 by the `half` crate; the reference
-//! widens the same bits, so a comparison measures the kernel and not the dtype. Each device value
-//! must lie within twice a first-order rounding bound of the f32 dot product, computed per value
-//! from the magnitudes of its terms (a lane adds `cols / 32` terms, then five butterfly levels).
-//! Every buffer carries 1 KiB of sentinel bytes around the used bytes and every `y` is
-//! pre-filled with a NaN pattern: elements the call must not write (the stride padding) must keep
-//! it, and the inputs must be unchanged. On the exact SIMT path (few rows, non-Ampere, odd
-//! `cols`, or `FIFI_CUDA_GEMM_FP_TC=0`), token `t` of a call of `m` rows has the bits of the same
-//! row run alone; Ampere TF32 prefill (`m >= 16`) matches within TF32 accuracy. Each refusal is
-//! checked by its error text and must leave the output untouched. The suite runs with `--test-threads=1`.
+//! The test draws weights as f32 and rounds them to binary16 or bfloat16 with the `half` crate. The
+//! reference widens the same bits, so a comparison measures the kernel and not the dtype. Each
+//! device value must lie within twice a first-order rounding bound of the f32 dot product. The
+//! bound is computed per value from term magnitudes (a lane adds `cols / 32` terms, then five
+//! butterfly levels). Every buffer carries 1 KiB of sentinel bytes around the used bytes, and every
+//! `y` is pre-filled with a NaN pattern. Elements the call must not write (the stride padding) must
+//! keep that pattern, and the inputs must stay unchanged. The exact SIMT path covers few rows,
+//! non-Ampere, odd `cols`, or `FIFI_CUDA_GEMM_FP_TC=0`. On that path, token `t` of a call of `m`
+//! rows has the bits of the same row run alone. Ampere TF32 prefill (`m >= 16`) matches within TF32
+//! accuracy. Each refusal is checked by its error text and must leave the output untouched. The
+//! suite runs with `--test-threads=1`.
 
 use super::{DenseDtype, DenseGemvCall, DenseGemvShape, dense_gemv_bytes};
 use crate::EngError;
@@ -49,8 +50,8 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// Device bytes between two sentinels; `extra` shifts the first data byte past the allocation
-/// start to test alignments.
+/// Device bytes between two sentinels. `extra` shifts the first data byte past the allocation start
+/// to test alignments.
 struct Padded {
     buf: DeviceBuffer,
     lead: usize,
@@ -78,7 +79,7 @@ impl Padded {
         self.range(0, self.len)
     }
 
-    /// The data bytes; the sentinels around them must be intact.
+    /// The data bytes. The sentinels around them must be intact.
     fn read(&self, ctx: &CudaContext, what: &str) -> Vec<u8> {
         let all = testkit::read_bytes(ctx, &self.buf, self.lead + self.len + PAD);
         let (lead, rest) = all.split_at(self.lead);
@@ -203,7 +204,7 @@ fn run(rig: &Rig, c: &Case, (w_extra, x_extra, y_extra): (usize, usize, usize)) 
 }
 
 /// Checks every written element against the f64 reference and every padding element for the
-/// sentinel; returns the largest `|d - ref| / bound`.
+/// sentinel. Returns the largest `|d - ref| / bound`.
 fn check(c: &Case, y: &[f32]) -> f64 {
     let s = c.shape;
     let depth = (s.cols.div_ceil(32) + 6) as f64;
@@ -532,8 +533,8 @@ fn q6_attention_row_pairs_preserve_reference_bits_and_padding() {
 }
 
 /// The Q8_0 prefill tiles of the weight visit give the ordinary GEMV's bits at the attention
-/// shapes: the staged tiles where the code is sm_80 or newer and the rows are whole 16-byte
-/// copies, the shipped tiles otherwise (an odd activation stride, a weight off the 16-byte grid).
+/// shapes. The staged tiles apply for sm_80 or newer code and rows that are whole 16-byte copies.
+/// The shipped tiles apply otherwise (an odd activation stride, a weight off the 16-byte grid).
 #[test]
 fn q8_prefill_tiles_match_the_ordinary_gemv_bit_for_bit() {
     if !testkit::device_present("Q8_0 prefill tiles") {
@@ -877,9 +878,9 @@ fn original_packed_gguf_gemv_matches_cpu_for_every_supported_format() {
     assert_eq!(covered, 19);
 }
 
-/// The packed GEMV's lane order, run on the host: lane `l` adds the products of columns
-/// `l, l + 32, ...` of each block, block by block, with one fused multiply-add each, then the
-/// warp sums the lanes with the XOR butterfly. `weights` holds the decoded row.
+/// The packed GEMV's lane order, run on the host. Lane `l` adds the products of columns
+/// `l, l + 32, ...` of each block, block by block, with one fused multiply-add each. Then the warp
+/// sums the lanes with the XOR butterfly. `weights` holds the decoded row.
 fn packed_lane_order(weights: &[f32], x: &[f32], block: usize) -> f32 {
     let mut lanes = [0.0_f32; 32];
     for (w, x) in weights.chunks_exact(block).zip(x.chunks_exact(block)) {
@@ -898,9 +899,9 @@ fn packed_lane_order(weights: &[f32], x: &[f32], block: usize) -> f32 {
     lanes[0]
 }
 
-/// Each row of the packed GEMV has the bits of its lane order whenever the host decodes the
-/// format's weights to the device's values: rows that span several staged chunks of a warp,
-/// weights that start off a 16-byte boundary, and rows of `x` at an odd stride.
+/// Each packed GEMV row has its lane order's bits for any format whose weights the host decodes to
+/// the device's values. This covers rows spanning several staged chunks of a warp and weights
+/// that start off a 16-byte boundary. It also covers rows of `x` at an odd stride.
 #[test]
 fn packed_gguf_gemv_keeps_its_lane_order_bits() {
     use crate::weights::{GgufType, dequantize_into};
@@ -1608,8 +1609,8 @@ fn dense_gemv_fp_wmma_matches_fp64_reference_and_sentinels() {
     );
 }
 
-/// One NVFP4 expert call at the guarded geometry (eight rows, a 2304 x 1152 expert, eight
-/// device picks) with `nvfp4_down_coop` set as asked; the result bytes.
+/// One NVFP4 expert call at the guarded geometry (eight rows, a 2304 x 1152 expert, eight device
+/// picks) with `nvfp4_down_coop` set as asked. Returns the result bytes.
 fn nvfp4_down_coop_call(rig: &Rig, down_coop: bool) -> Vec<u8> {
     use super::{GgufMoeCall, GgufMoePicks, GgufMoeShape, GgufMoeWeights};
     use crate::weights::GgufType;
@@ -1703,7 +1704,8 @@ fn nvfp4_down_coop_call(rig: &Rig, down_coop: bool) -> Vec<u8> {
 }
 
 /// The split decode path's cooperative NVFP4 down projection is bit-identical to the per-warp
-/// kernel on the served Inkling shape: eight rows, a 2304 x 1152 expert, eight device picks.
+/// kernel on the served Inkling shape. That shape has eight rows, a 2304 x 1152 expert, and eight
+/// device picks.
 #[test]
 fn nvfp4_down_coop_matches_the_per_warp_kernel_bit_for_bit() {
     if !testkit::device_present("nvfp4_down_coop_matches_the_per_warp_kernel_bit_for_bit") {
@@ -1744,13 +1746,13 @@ fn down_coop_environment_child() {
     println!("down coop environment child: flag={coop} digest={digest:016x}");
 }
 
-/// The environment decides which down-projection kernel the production path launches: an unset
-/// name keeps the cooperative kernel, `1`, `true` and `on` keep it, `0`, `false`, `off` and `no`
-/// roll back to the per-warp kernel, and every other value (`auto`, `yes`, a malformed value, an
-/// empty value and a non-UTF-8 value) rolls back too; the result bits are the same in every case.
-/// Each value runs in its own process, because the environment is read once per process. The
-/// kernel is read from the preload launch witness, so this test needs
-/// `LD_PRELOAD=libfifi_launch_witness.so` and `FIFI_WITNESS_LOG`; it fails without them.
+/// The environment decides which down-projection kernel the production path runs. An unset name
+/// keeps the cooperative kernel, and `1`, `true` and `on` keep it. `0`, `false`, `off` and `no`
+/// roll back to the per-warp kernel. Every other value (`auto`, `yes`, a malformed value, an empty
+/// value and a non-UTF-8 value) rolls back too. The result bits are the same in every case. Each
+/// value runs in its own process, because the environment is read once per process. This test reads
+/// the kernel from the preload witness, so it needs `LD_PRELOAD=libfifi_launch_witness.so`
+/// and `FIFI_WITNESS_LOG`. It fails without them.
 #[test]
 fn the_down_coop_switch_selects_the_kernel_the_environment_asks_for() {
     use std::ffi::OsStr;

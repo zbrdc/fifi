@@ -14,12 +14,12 @@
 //! context limit, and cancellation.
 //!
 //! Prefix reuse: `DecodeSession::save_prefix` and `DecodeSession::restore_prefix` are the one
-//! authority for the reuse rules of every family. An engine owns one `PrefixStore`: pinned roots
-//! beside an LRU list of entries, each entry tagged with the numeric path that built it and with
-//! its `SaveKind`. The rules decide when to save, which entry a restore takes (the longest stored
-//! key that the prompt extends under the same numeric path), and how the token side changes. The
-//! closures only copy or share model state: the store never inspects a saved state, and the byte
-//! accounting of the entries stays with the executor.
+//! authority for the reuse rules of every family. An engine owns one `PrefixStore` with pinned
+//! roots beside an LRU list of entries. Each entry carries the numeric path that built it and its
+//! `SaveKind`. The rules decide save timing, which entry a restore takes, and how the token side
+//! changes. A restore takes the longest stored key that the prompt extends under the same numeric
+//! path. The closures only copy or share model state: the store never inspects a saved state. The
+//! byte accounting of the entries stays with the executor.
 
 use crate::{
     EngError,
@@ -33,7 +33,7 @@ type Result<T> = std::result::Result<T, EngError>;
 /// The model side of one session. An executor builds one value per call from its decoder and its
 /// native state. The session never holds it, so no native value leaves the executor.
 pub(crate) trait TokenStepper {
-    /// This stepper's accounting publication point, when the device behind it owns one.
+    /// This stepper's accounting publication point, for a device behind it that owns one.
     fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
         None
     }
@@ -43,7 +43,7 @@ pub(crate) trait TokenStepper {
     /// Feeds one prompt token. No head runs and nothing is read back.
     fn feed(&mut self, token: u32) -> Result<()>;
     /// Supplies the admitted request's total prompt length and optional decode token limit
-    /// before prefill begins so phase-aware residency and progressive KV planners can avoid
+    /// before prefill starts. This lets phase-aware residency and progressive KV planners avoid
     /// redundant intermediate transitions across chunked prefill pieces.
     fn set_request_budget(&mut self, _prompt_tokens: usize, _completion_limit: Option<u32>) {}
     /// Resolves an optional reasoning effort to `(scale, is_default)` for forward steering.
@@ -81,16 +81,16 @@ pub(crate) trait TokenStepper {
     /// Feeds `token`, runs the head, and returns the full logits row of the next token.
     fn logits(&mut self, token: u32) -> Result<Vec<f32>>;
     /// Whether [`Self::compact_row`] can report a device reduction without reading the row back.
-    /// The default is `false`; a device stepper reports it only when its logits buffer and the
-    /// shared row-score kernel are both available.
+    /// The default is `false`. A device stepper reports it only with both its logits buffer and the
+    /// shared row-score kernel available.
     fn supports_compact_scoring(&self) -> bool {
         false
     }
 
     /// Feeds `token`, scores the resulting row on the device for `selected` over the first
-    /// `sampler_vocab` ids, and returns the compact report. The default is `None`; a caller chooses
-    /// this path only after [`Self::supports_compact_scoring`] says yes. A `None` here is a contract
-    /// violation and is refused rather than silently read back in full.
+    /// `sampler_vocab` ids, and returns the compact report. The default is `None`. A caller chooses
+    /// this path only after [`Self::supports_compact_scoring`] says yes. A `None` here is a
+    /// contract violation and is refused rather than silently read back in full.
     fn compact_row(
         &mut self,
         _token: u32,
@@ -103,8 +103,8 @@ pub(crate) trait TokenStepper {
     /// Maximum admitted continuation chunk size accepted by [`Self::compact_rows_batch`].
     ///
     /// Callers must treat this only as a hint and always bound chunks with
-    /// `compact_batch_size().clamp(1, rem)` (never `.max(1)` alone); it must never be interpreted
-    /// as guaranteeing that a row is scored in isolation.
+    /// `compact_batch_size().clamp(1, rem)` (never `.max(1)` alone). Callers must never interpret
+    /// it as guaranteeing that a row is scored in isolation.
     fn compact_batch_size(&self) -> usize {
         1
     }
@@ -113,25 +113,29 @@ pub(crate) trait TokenStepper {
     /// over the first `sampler_vocab` ids.
     ///
     /// Unified batching contract invariants:
-    /// - **Pre-call & post-call length parity**: callers validate `inputs.len() == selected.len()`
-    ///   before invocation and verify `rows.len() == selected.len()` on `Ok(Some(rows))`.
-    /// - **Partial tail batches**: tail chunks shorter than [`Self::compact_batch_size`] are
-    ///   first-class inputs.
-    /// - **Side-effect-free fallback**: returning `Ok(None)` must leave stepper and device state
-    ///   completely untouched so the caller can fall back cleanly to [`Self::compact_row`].
-    /// - **Teacher-forcing & implicit position metadata**: position is implicit in feed order;
-    ///   `inputs[0]` is `prompt[0]` when scoring `include_prompt_logprobs` from `fed == 0`, or the
-    ///   last prompt token (after any prefix fed via `feed_rows`) for continuation-only scoring;
-    ///   `inputs[i]` precedes `selected[i]`, and row `i` scores `selected[i]`.
-    /// - **Causal masking & recurrent-state order**: row `i` may attend only to positions `<= i`
-    ///   (never future tokens in the batch), and recurrent/GDN state must evolve in the exact
-    ///   order of `inputs.len()` serial steps.
-    /// - **Cancellation & session ownership**: on `Err` or cancellation, callers treat the
-    ///   session as dirty and invoke the owning reset path rather than returning uncleared state.
+    /// - **Pre-call & post-call length parity**: callers check
+    ///   `inputs.len() == selected.len()` before a call and check
+    ///   `rows.len() == selected.len()` on `Ok(Some(rows))`.
+    /// - **Partial tail batches**: tail chunks shorter
+    ///   than [`Self::compact_batch_size`] are first-class inputs.
+    /// - **Side-effect-free fallback**: returning `Ok(None)` must leave stepper
+    ///   and device state completely untouched. The caller can then fall back cleanly
+    ///   to [`Self::compact_row`].
+    /// - **Teacher-forcing & implicit position metadata**: position is implicit in
+    ///   feed order. For `include_prompt_logprobs` from `fed == 0`, `inputs[0]` is
+    ///   `prompt[0]`. For continuation-only scoring, it is the last prompt token
+    ///   after any prefix fed via `feed_rows`. In both cases, `inputs[i]` precedes
+    ///   `selected[i]`, and row `i` scores `selected[i]`.
+    /// - **Causal masking & recurrent-state order**: row `i` may attend only to
+    ///   positions `<= i` (never future tokens in the batch). Recurrent/GDN state
+    ///   must evolve in the exact order of `inputs.len()` serial steps.
+    /// - **Cancellation & session ownership**: on `Err` or cancellation, callers
+    ///   treat the session as dirty and call the owning reset path instead of
+    ///   returning uncleared state.
     /// - **Path separation & resource backing**: reserved for compact 60-byte scoring
-    ///   (`top_n <= 5`, including `include_prompt_logprobs` from a fresh `fed == 0` cursor), never
-    ///   conflated with full-row `logits`, with batch scratch governed by shared execution,
-    ///   `TierPlan`, and `ResourceLedger` contracts.
+    ///   (`top_n <= 5`, including `include_prompt_logprobs` from a fresh `fed == 0`
+    ///   cursor). Never conflate it with full-row `logits`. Shared execution,
+    ///   `TierPlan`, and `ResourceLedger` contracts govern batch scratch.
     fn compact_rows_batch(
         &mut self,
         _inputs: &[u32],
@@ -146,17 +150,17 @@ pub(crate) trait TokenStepper {
     /// model that draws on its own device overrides it. A row narrower than `sampler_vocab` is a
     /// `Backend` error of `OPERATION`.
     ///
-    /// The fed rule: `DecodeSession::decode` clears the pending token after an `Err` exactly when
-    /// `fed` changed during this call. So `fed` must advance when, and only when, the model state
-    /// consumed the token. An override owns the same contract. Two paths differ from the code
-    /// before this hook existed:
+    /// The fed rule: `DecodeSession::decode` clears the pending token after an `Err` solely for
+    /// a call that changed `fed`. Thus `fed` must advance for, and only for, a call whose model
+    /// state consumed the token. An override owns the same contract. Two paths differ from the
+    /// code before this hook existed:
     /// - A CUDA tiered-mode failure in `end_tiered_token` after the step committed
-    ///   (`qwen36/cuda/step.rs`, `run_token_inner`). `fed` advanced, so the pending token is now
-    ///   cleared where it stayed before. The state is poisoned. The worker resets the session on
-    ///   any non-`Backend` error and fails the engine on a `Backend` error, so the difference
-    ///   is harmless.
-    /// - The unreachable error "the logits step returned no logits" after a commit. It follows the
-    ///   same rule.
+    ///   (`qwen36/cuda/step.rs`, `run_token_inner`). `fed` advanced, so the pending token is
+    ///   now cleared where it stayed before. The state is poisoned. The worker resets the
+    ///   session on any non-`Backend` error and fails the engine on a `Backend` error, so the
+    ///   difference is harmless.
+    /// - The unreachable error "the logits step returned no logits" after a commit. It follows
+    ///   the same rule.
     fn next_token(
         &mut self,
         token: u32,
@@ -166,14 +170,14 @@ pub(crate) trait TokenStepper {
         let logits = self.logits(token)?;
         sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab)
     }
-    /// Whether every constrained token this stepper picks goes through `sampler` with verified
+    /// Whether every constrained token this stepper picks goes through `sampler` with checked
     /// device-shortcut stand-down on its active backend.
     fn enforces_output_constraints(&self) -> bool {
         true
     }
     fn fed(&self) -> usize;
     fn reset(&mut self) -> Result<()>;
-    /// The bytes of one [`Kept`] of this model, or `None` when it keeps none: prompt reuse
+    /// The bytes of one [`Kept`] of this model, or `None` for a model that keeps none: prompt reuse
     /// between requests is then off for it.
     fn kept_bytes(&self) -> Option<u64> {
         None
@@ -183,8 +187,8 @@ pub(crate) trait TokenStepper {
         None
     }
     /// What keeps this model from serving the way its load was planned, as one line for
-    /// `/v1/engines`, or `None` when nothing does. A model whose load left weights on the host
-    /// says so here.
+    /// `/v1/engines`, or `None` otherwise. A model whose load left weights on the host says
+    /// so here.
     fn residency_degradation(&self) -> Option<String> {
         None
     }
@@ -195,21 +199,21 @@ pub(crate) trait TokenStepper {
         ))
     }
     /// Puts a kept state back and makes `fed` its position count. The rows a cache holds by
-    /// position stay as they are: the caller has checked that those below the kept position are
-    /// the rows the state was kept with.
+    /// position stay as they are. The caller has checked that those below the kept position are the
+    /// rows the state was kept with.
     fn put_back(&mut self, _kept: &Kept) -> Result<()> {
         Err(EngError::BadRequest(
             "this model keeps no state".to_string(),
         ))
     }
-    /// Counts up whenever the rows a kept state relies on may have been written again: a
-    /// sequence that starts at position 0, or a clear after a failure. A kept state is put back
+    /// Counts up on any event that may overwrite the rows a kept state relies on. These events are
+    /// a sequence that starts at position 0, or a clear after a failure. A kept state is put back
     /// only under the count it was kept under.
     fn kept_generation(&self) -> u64 {
         0
     }
-    /// Whether this stepper's RAM [`Kept`] entries carry complete self-contained sequence state
-    /// (including all attention KV rows), so restoring a shorter prefix never overwrites longer
+    /// Whether this stepper's RAM [`Kept`] entries carry complete self-contained sequence state,
+    /// including all attention KV rows. Restoring a shorter prefix then never overwrites longer
     /// snapshots stored in host RAM.
     fn keeps_full_state_in_ram(&self) -> bool {
         false
@@ -220,8 +224,8 @@ pub(crate) trait TokenStepper {
         false
     }
     /// Whether this stepper supports zero-expansion sparse incremental disk spills and streaming
-    /// chunk-by-chunk NVMe restoration directly into device KV buffers (bypassing monolithic host
-    /// `Vec<u8>` landings for 256K–512K contexts on unified-memory hosts).
+    /// chunk-by-chunk NVMe restoration directly into device KV buffers. This bypasses monolithic
+    /// host `Vec<u8>` landings for 256K–512K contexts on unified-memory hosts.
     fn supports_streaming_disk_io(&self) -> bool {
         false
     }
@@ -241,15 +245,15 @@ pub(crate) trait TokenStepper {
     > {
         Ok(None)
     }
-    /// Prepares the stepper to receive a verified disk checkpoint of `positions` rows via
+    /// Prepares the stepper to receive a checked disk checkpoint of `positions` rows via
     /// [`Self::place_streaming_chunk`] followed by [`Self::finish_streaming_restore`].
     fn begin_streaming_restore(&mut self, _positions: usize) -> Result<()> {
         Err(EngError::BadRequest(
             "this stepper does not support streaming disk restore".to_string(),
         ))
     }
-    /// Places one verified chunk at `slab_offset` directly into the stepper's device rings or
-    /// recurrent state during a streaming disk restore.
+    /// Places one checked chunk at `slab_offset` directly into the stepper's device rings
+    /// or recurrent state during a streaming disk restore.
     fn place_streaming_chunk(&mut self, _slab_offset: usize, _bytes: &[u8]) -> Result<()> {
         Err(EngError::BadRequest(
             "this stepper does not support streaming disk restore".to_string(),
@@ -264,10 +268,10 @@ pub(crate) trait TokenStepper {
     /// Aborts any partial state from a streaming disk restore.
     fn abort_streaming_restore(&mut self) {}
     /// Optional zero-copy parallel direct streaming restore hook for unified-memory steppers
-    /// whose device buffers can be written directly via disjoint `(slab_offset, &mut [u8])`
-    /// slices. Returns `Ok(true)` if `read` succeeded and the restored state is committed,
-    /// `Ok(false)` to fall back to [`Self::begin_streaming_restore`], or `Err(removed)` after
-    /// resetting partial state on read failure.
+    /// whose device buffers can be written directly via disjoint `(slab_offset, &mut [u8])` slices.
+    /// Returns `Ok(true)` after a successful `read` that commits the restored state. Returns
+    /// `Ok(false)` to fall back to [`Self::begin_streaming_restore`]. Returns `Err(removed)`
+    /// after resetting partial state on read failure.
     #[allow(clippy::type_complexity)]
     fn try_direct_streaming_restore(
         &mut self,
@@ -278,7 +282,7 @@ pub(crate) trait TokenStepper {
     ) -> std::result::Result<bool, bool> {
         Ok(false)
     }
-    /// Exports a full self-contained [`StateSnapshot`] at `self.fed()` positions, when supported.
+    /// Exports a full self-contained [`StateSnapshot`] at `self.fed()` positions, where supported.
     fn export_snapshot(&mut self) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
         Ok(None)
     }
@@ -303,12 +307,12 @@ pub(crate) trait TokenStepper {
             Ok(snap.recurrent_kept())
         }
     }
-    /// Preferred prompt chunk width when driven by [`crate::family::executor::SerialDecode`] or
-    /// [`crate::family::executor::SpeculativeDecode`].
+    /// Preferred prompt chunk width under [`crate::family::executor::SerialDecode`]
+    /// or [`crate::family::executor::SpeculativeDecode`].
     fn stepper_prefill_piece(&self) -> Option<usize> {
         None
     }
-    /// Optional prefill expert-bank counter snapshot when driven by a shared executor.
+    /// Optional prefill expert-bank counter snapshot under a shared executor.
     fn stepper_prefill_bank_report(&self) -> Option<crate::sched::job::PrefillBankReport> {
         None
     }
@@ -317,11 +321,12 @@ pub(crate) trait TokenStepper {
     fn stepper_layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
         None
     }
-    /// Portable dormant KV recall telemetry snapshot when armed on this stepper (`None` when off).
+    /// Portable dormant KV recall telemetry snapshot while armed on this stepper
+    /// (`None` otherwise).
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         None
     }
-    /// Opt-in routed-MoE working-set heat and shadow eviction report (`None` when off).
+    /// Opt-in routed-MoE working-set heat and shadow eviction report (`None` otherwise).
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         None
     }
@@ -329,20 +334,21 @@ pub(crate) trait TokenStepper {
     fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
         None
     }
-    /// Opt-in physical routed-MoE expert eviction controller report (`None` when off).
+    /// Opt-in physical routed-MoE expert eviction controller report (`None` otherwise).
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         None
     }
-    /// Active native KV representation label on this stepper (`None` when unreported).
+    /// Active native KV representation label on this stepper (`None` while unreported).
     fn kv_dtype_label(&self) -> Option<String> {
         None
     }
-    /// Active native KV transform on this stepper ([`KvTransformMeta::NONE`] when untransformed).
+    /// Active native KV transform on this stepper ([`KvTransformMeta::NONE`] while untransformed).
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         crate::family::kv_format::KvTransformMeta::NONE
     }
-    /// Called once when a decode turn finishes (`aborted = false`) or ends by cancellation/error
-    /// (`aborted = true`) so steppers with per-turn diagnostics can emit or discard open counters.
+    /// Called once after a decode turn finishes (`aborted = false`) or ends by
+    /// cancellation/error (`aborted = true`). Steppers with per-turn diagnostics can then emit
+    /// or discard open counters.
     fn on_turn_end(&mut self, _aborted: bool) {}
     /// Whether this stepper has bounded idle maintenance work (such as MoE expert slack
     /// restoration) that should be polled while the worker is otherwise idle.
@@ -351,8 +357,8 @@ pub(crate) trait TokenStepper {
     }
     /// Runs one bounded idle maintenance step while no request is in flight.
     fn idle_work_step(&mut self) {}
-    /// Returns the stepper's GPU-direct Honeycomb [`SessionParkStore`] when armed, allowing
-    /// shared [`TokenStepper`] default methods to report telemetry, catalog hints, and NVMe status
+    /// Returns the stepper's GPU-direct Honeycomb [`SessionParkStore`] while armed. Shared
+    /// [`TokenStepper`] default methods can then report telemetry, catalog hints, and NVMe status
     /// without per-family boilerplate.
     fn direct_park_store(&self) -> Option<&crate::family::session_park::SessionParkStore> {
         None
@@ -401,7 +407,7 @@ pub(crate) trait TokenStepper {
         crate::family::session_park::merge_park_catalog(&mut out, self.direct_park_store());
         out
     }
-    /// Shared Honeycomb telemetry handle for `/metrics` when direct parking is armed.
+    /// Shared Honeycomb telemetry handle for `/metrics` while direct parking is armed.
     fn direct_park_telemetry(
         &self,
     ) -> Option<std::sync::Arc<crate::family::session_park::SessionParkTelemetry>> {
@@ -409,14 +415,14 @@ pub(crate) trait TokenStepper {
             .map(crate::family::session_park::SessionParkStore::telemetry_arc)
             .cloned()
     }
-    /// Shared authoritative [`ResourceLedger`] owned by this stepper when already bound.
+    /// Shared authoritative [`ResourceLedger`] owned by this stepper, after it is bound.
     fn resource_ledger_arc(
         &self,
     ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         None
     }
-    /// Binds an authoritative shared [`ResourceLedger`] into stepper-owned state when the
-    /// stepper did not construct its own domain-aware ledger.
+    /// Binds an authoritative shared [`ResourceLedger`] into stepper-owned state for a stepper
+    /// that did not construct its own domain-aware ledger.
     fn bind_resource_ledger(
         &mut self,
         _ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
@@ -425,8 +431,9 @@ pub(crate) trait TokenStepper {
 }
 
 /// The part of a model state that cannot be cut back to an earlier position, after `rows`
-/// positions: byte copies of its buffers, in the model's own order. A cache addressed by
-/// position needs no copy, because later rows are written over; a running state does.
+/// positions. It holds byte copies of the state's buffers, in the model's own order. A cache
+/// addressed by position needs no copy, because later rows are written over. A running state does
+/// need a copy.
 pub(crate) struct Kept {
     pub(crate) rows: usize,
     pub(crate) parts: Vec<Vec<u8>>,
@@ -437,8 +444,8 @@ impl Kept {
         self.parts.iter().map(|part| part.len() as u64).sum()
     }
 
-    /// Validates that `self.parts` totals `expected` bytes and returns a borrowed slice when the
-    /// payload is already a single buffer, or an exact fallibly-allocated joined buffer otherwise.
+    /// Checks that `self.parts` totals `expected` bytes. Returns a borrowed slice for a
+    /// single-buffer payload, or an exact fallibly-allocated joined buffer otherwise.
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         allow(
@@ -544,7 +551,7 @@ impl DecodeSession {
         self.finished
     }
 
-    /// Clears the model state, then the tokens. If the model reset fails, the tokens stay.
+    /// Clears the model state, then the tokens. A failed model reset leaves the tokens in place.
     pub(crate) fn reset(&mut self, step: &mut impl TokenStepper) -> Result<()> {
         step.reset()?;
         self.history.clear();
@@ -565,18 +572,20 @@ impl DecodeSession {
         self.restored_prefix = None;
     }
 
-    /// Takes and clears the unfed trailing prompt token, if one is held.
+    /// Takes and clears any held unfed trailing prompt token.
     pub(crate) fn take_pending(&mut self) -> Option<u32> {
         self.pending.take()
     }
 
-    /// Records `toks` when the backing stack already consumed all of them eagerly (`pending = None`).
+    /// Records `toks` after the backing stack already consumed all of them eagerly
+    /// (`pending = None`).
     pub(crate) fn push_eager_prompt(&mut self, toks: &[u32]) {
         self.history.extend_from_slice(toks);
         self.prompt_len = self.history.len();
     }
 
-    /// Records a sampled output token when the backing stack already consumed it into its live state.
+    /// Records a sampled output token after the backing stack already consumed it into its
+    /// live state.
     pub(crate) fn finish_eager_token(&mut self, token: u32, finished: bool) {
         self.history.push(token);
         self.finished = finished;
@@ -587,8 +596,8 @@ impl DecodeSession {
         self.finished = true;
     }
 
-    /// The entry this session restored. The eviction callers pass it as the denied job's protected
-    /// lineage: the store-global marker names whichever session restored last, which is another
+    /// The entry this session restored. Eviction callers pass it as the denied job's protected
+    /// lineage. The store-global marker names whichever session restored last, which is another
     /// conversation in an interleaved batch.
     pub(crate) fn restored_anchor(&self) -> Option<u64> {
         self.restored_prefix
@@ -656,7 +665,8 @@ impl DecodeSession {
     /// Commits one batch of tokens: feeds the pending token through `TokenStepper::next_token`,
     /// which draws the next token from the job's sampler, and keeps it pending. One token leaves
     /// per call. A job that was cancelled, has no tokens left, or hits a limit ends with a finish
-    /// reason. If `next_token` fails, the pending token stays only when the model did not feed it.
+    /// reason. On a `next_token` failure, the pending token stays only for a model that did not
+    /// feed it.
     pub(crate) fn decode<S: TokenStepper>(
         &mut self,
         step: &mut S,
@@ -771,7 +781,7 @@ impl DecodeSession {
         self.finish_decode_token(step, generation, limits, token)
     }
 
-    /// Validates the token-side decode state without mutation or model calls.
+    /// Checks the token-side decode state without mutation or model calls.
     pub(crate) fn checked_pending(&self) -> Result<u32> {
         if self.finished {
             return Err(EngError::BadRequest("decode after finish".to_string()));
@@ -815,7 +825,7 @@ impl DecodeSession {
     }
 
     /// Publishes one sampled token through the same history, EOS, limit, and text policy as solo
-    /// decoding. The caller has already consumed the model input and validated the sampled token.
+    /// decoding. The caller has already consumed the model input and checked the sampled token.
     pub(crate) fn finish_decode_token<S: TokenStepper>(
         &mut self,
         step: &mut S,
@@ -827,11 +837,11 @@ impl DecodeSession {
         self.publish_token(step, generation, limits, (token, fed))
     }
 
-    /// Publishes the tokens of one verified window, in order, as one batch. Each token goes
-    /// through the policy of a solo token. The model has already consumed the rows that made
-    /// them: the last token is the pending one, so `step.fed()` counts the rows of the token
-    /// before it as well, and the finish test of an earlier token sees the positions that a solo
-    /// run would have fed by then. A finish ends the batch at the token that caused it.
+    /// Publishes the tokens of one checked window, in order, as one batch. Each token goes through
+    /// the policy of a solo token. The model has already consumed the rows that made them, and the
+    /// last token is the pending one. Thus `step.fed()` counts the rows of the token before it
+    /// as well. The finish test of an earlier token therefore sees the positions that a solo run
+    /// would have fed by then. A finish ends the batch at the token that caused it.
     pub(crate) fn finish_decode_tokens<S: TokenStepper>(
         &mut self,
         step: &mut S,
@@ -859,8 +869,8 @@ impl DecodeSession {
         merged.ok_or_else(|| EngError::BadRequest("no token to publish".to_string()))
     }
 
-    /// The policy of one published token. `fed` is the number of positions fed to the model when
-    /// the token is counted.
+    /// The policy of one published token. `fed` is the number of positions fed to the model at the
+    /// time the token is counted.
     fn publish_token<S: TokenStepper>(
         &mut self,
         step: &mut S,
@@ -936,25 +946,27 @@ impl DecodeSession {
 
     /// Saves the model state in the store as `kind`. The state must be the state after the held
     /// prompt, which only `prefill` produces. The call needs a pending token, an unfinished
-    /// session, a `key` that equals the held prompt exactly, and a model that has fed every key
-    /// token except the pending one (`fed + 1 == key.len()`, where `fed` is `TokenStepper::fed`).
-    /// Any other session, including one that decoded a token or one whose model is not at the
-    /// position of the key, returns `BadRequest` and keeps the store unchanged.
+    /// session, and a `key` that equals the held prompt exactly. The model must also have fed every
+    /// key token except the pending one (`fed + 1 == key.len()`, where `fed` is
+    /// `TokenStepper::fed`). Any other session returns `BadRequest` and keeps the store unchanged.
+    /// That includes a session that decoded a token or one whose model is not at the position of
+    /// the key.
     ///
-    /// A stored entry with the same key and the same path is a use: it becomes the most recently
-    /// used entry of its list and `snapshot` does not run. A `Root` save whose key equals a stored
+    /// A stored entry with the same key and the same path is a use. It becomes the most recently
+    /// used entry of its list, and `snapshot` does not run. A `Root` save whose key equals a stored
     /// LRU entry promotes that entry to a pinned root in the same way. An entry with the same key
-    /// and another path is dropped. A `Root` save fills the pinned root list, the other kinds the
-    /// LRU list, each bounded by `StoreLimits`. A `MemoryPlan` error from `snapshot` drops one
-    /// eligible victim (the least recently used LRU entry that this session did not restore and the
-    /// retention policy does not protect; the least recently used root other than this session's
-    /// restored root only for a `Root` save) before the next `snapshot` call, until the save
-    /// succeeds or no victim is left, which returns `Ok(false)`. Any other error propagates. The
-    /// entries dropped before either end stay dropped. A tip whose key extends the key of the Tip
-    /// entry that this session restored drops that entry after the save succeeds, also when the tip
-    /// key repeats a stored key. In a protected store, a full Tip save drops its restored ancestor
-    /// Tip before any other room victim, preserving a newly saved Block. Legacy stores drop that
-    /// ancestor before the snapshot only when no other entry can go. The session never changes.
+    /// and another path is dropped. A `Root` save fills the pinned root list, and the other kinds
+    /// fill the LRU list. `StoreLimits` bounds each list. A `MemoryPlan` error from `snapshot`
+    /// drops one eligible victim before the next `snapshot` call. The victim is the least recently
+    /// used LRU entry that this session did not restore and the retention policy does not protect.
+    /// Only for a `Root` save, it can be the least recently used root other than this session's
+    /// restored root. This repeats until the save succeeds or no victim is left, which returns
+    /// `Ok(false)`. Any other error propagates. The entries dropped before either end stay dropped.
+    /// A tip whose key extends the key of the Tip entry that this session restored drops that entry
+    /// after the save succeeds. This also happens for a tip key that repeats a stored key. In a
+    /// protected store, a full Tip save drops its restored ancestor Tip before any other room
+    /// victim, preserving a newly saved Block. Legacy stores drop that ancestor before the snapshot
+    /// only with no other entry left to go. The session never changes.
     pub(crate) fn save_prefix<S, P: PartialEq>(
         &self,
         store: &mut PrefixStore<S, P>,
@@ -999,7 +1011,7 @@ impl DecodeSession {
     /// Reserves the incoming snapshot against the host bytes that survive the room step.
     /// A tip can spend its own superseded snapshot to fit the replacement.
     ///
-    /// The native Flash-Next executors use this when enforcing a snapshot byte limit.
+    /// The native Flash-Next executors use this while enforcing a snapshot byte limit.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     #[allow(clippy::too_many_arguments)] // the store's save seam: key/path/fed/kind plus the snapshot budget
     pub(crate) fn save_prefix_budgeted<S, P: PartialEq>(
@@ -1019,7 +1031,7 @@ impl DecodeSession {
         result
     }
 
-    /// Freezes the validated token-side save point while device state is staged separately.
+    /// Freezes the checked token-side save point while device state is staged separately.
     pub(crate) fn prepare_prefix_save(&self, key: &[u32], fed: usize) -> Result<Self> {
         self.prefix_save_pending(key, fed)?;
         Ok(self.clone())
@@ -1078,25 +1090,24 @@ impl DecodeSession {
         Ok(pending)
     }
 
-    /// Replaces the model state and the tokens of this session with the best stored entry. The
-    /// candidates are every stored entry, root or LRU entry, whose `path` equals `path`, whose
-    /// key is shorter than `prompt`, and whose key is a prefix of `prompt`; the longest key is
-    /// tried first. When no candidate exists, nothing changes and the call returns 0. The caller
-    /// resets the session first and prefills `prompt[covered..]` afterwards.
+    /// Replaces the model state and the tokens of this session with the best stored entry.
+    /// Candidates are every stored root or LRU entry whose `path` equals `path`. Each candidate's
+    /// key must also be shorter than `prompt` and a prefix of `prompt`. The longest key is tried
+    /// first. With no candidate, nothing changes and the call returns 0. The caller resets the
+    /// session first and prefills `prompt[covered..]` afterwards.
     ///
     /// `restore` shares or copies the saved state into the model state. A `MemoryPlan` error from
-    /// it evicts ONE other entry in the radix order (the failed candidate protected - unless it
-    /// is the only entry, when the last resort spends it and it counts as a drop) and retries
-    /// the SAME candidate once; a second `MemoryPlan` error drops that entry and the next
-    /// candidate is tried (`restore` must leave the model state unchanged when it returns an
-    /// error); any other error propagates and keeps the entries. Per restore call this spends at
-    /// most one victim per candidate tried - the candidates list is fixed on entry, so a
-    /// persistent denial can spend up to K entries in radix order, and shallower candidates of
-    /// the same prompt are NOT protected. On
-    /// success the entry becomes the most recently used entry of its list and this session's
-    /// protected lineage for saves. The store records the restore for reports. The history is the
-    /// key, the pending token is the saved one, and the session is not finished. The call returns
-    /// the number of prompt tokens that the state covers.
+    /// it evicts ONE other entry in the radix order and retries the SAME candidate once. The failed
+    /// candidate stays protected, except as the only entry: the last resort then spends it
+    /// and counts it as a drop. A second `MemoryPlan` error drops that entry, and the next
+    /// candidate is tried. `restore` must leave the model state unchanged on an error return. Any
+    /// other error propagates and keeps the entries. Per restore call this spends at most one
+    /// victim per candidate tried. The candidates list is fixed on entry, so a persistent denial
+    /// can spend up to K entries in radix order. Shallower candidates of the same prompt are NOT
+    /// protected. On success the entry becomes the most recently used entry of its list and this
+    /// session's protected lineage for saves. The store records the restore for reports. The
+    /// history is the key, the pending token is the saved one, and the session is not finished.
+    /// The call returns the number of prompt tokens that the state covers.
     pub(crate) fn restore_prefix<S, P: PartialEq>(
         &mut self,
         store: &mut PrefixStore<S, P>,
@@ -1132,15 +1143,15 @@ impl DecodeSession {
 }
 
 impl<S, P: PartialEq> PrefixStore<S, P> {
-    /// The shadow block-LCP of one lookup (shadow only): the longest token run that any same-path
-    /// entry shares with `prompt`, floored to the 128- and 256-token block granularities, beside
-    /// the greatest checkpoint the exact-key contract could use (the longest same-path key that is
-    /// a full prefix of `prompt` and strictly shorter than it, the `q < prompt_len` rule). The
-    /// unfloored shared length is the divergence offset.
+    /// The shadow block-LCP of one lookup (shadow only). It records the longest token run that any
+    /// same-path entry shares with `prompt`, floored to the 128- and 256-token block granularities.
+    /// It also holds the greatest checkpoint the exact-key contract could use. That is the longest
+    /// same-path key that is a full prefix of `prompt` and strictly shorter than it. This matches
+    /// the `q < prompt_len` rule. The unfloored shared length is the divergence offset.
     ///
-    /// Cost: one early-exit walk per held entry, the sum of `min(key length, prompt length)`
-    /// token comparisons over the entries — never a re-walk per block. The report carries
-    /// the exact spend in `token_comparisons`, so a report can verify the bound.
+    /// Cost: one early-exit walk per held entry, the sum of `min(key length, prompt length)` token
+    /// comparisons over the entries — never a re-walk per block. The report carries the exact spend
+    /// in `token_comparisons`, so a report can check the bound.
     pub(crate) fn block_lcp_shadow(&self, prompt: &[u32], path: &P) -> ShadowLcp {
         let mut same_path = false;
         let mut best_lcp = 0usize;
@@ -1196,28 +1207,26 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     }
 }
 
-/// The persisted-identity half of a prefix path tag: the content digests of the
-/// artifacts a saved entry belongs to (the weights the loader verified, the
-/// pinned tokenizer), each 64 lowercase hex digits or empty when that family
-/// verified none. Constant for one loaded model, so folding it into a path
-/// leaves live save/restore hit behaviour unchanged — an in-process path
-/// always agrees with itself; it exists because a persisted or cross-step
-/// store must refuse an entry saved under another load, which the numeric
-/// path alone cannot express.
+/// The persisted-identity half of a prefix path tag. It holds the content digests of the artifacts
+/// a saved entry belongs to: the weights the loader checked and the pinned tokenizer. Each digest
+/// is 64 lowercase hex digits, or empty for a family that checked none. It is constant for one
+/// loaded model, so folding it into a path leaves live save/restore hit behaviour unchanged. An
+/// in-process path always agrees with itself. It exists because a persisted or cross-step store
+/// must refuse an entry saved under another load, which the numeric path alone cannot express.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PrefixIdentity {
-    /// The load identity of the weights — for a pack, its layout digest
-    /// (file names, sizes and bounded content samples), for a GGUF, its
-    /// header digest plus a bounded tensor-data sample; layout plus sampled
-    /// content, not a full digest. Empty when the loader pinned none.
+    /// The load identity of the weights: layout plus sampled content, not a full digest. For a
+    /// pack, it is the layout digest (file names, sizes, and bounded content samples). For a
+    /// GGUF, it is the header digest plus a bounded tensor-data sample. Empty for a loader
+    /// that pinned none.
     pub(crate) weights: std::sync::Arc<str>,
-    /// The pinned tokenizer digest, empty when the family loads unpinned.
+    /// The pinned tokenizer digest, empty for an unpinned family load.
     pub(crate) tokenizer: std::sync::Arc<str>,
-    /// The pinned chat-template digest, empty when the family records none. A render that
-    /// changes the prompt tokens for the same messages changes the tokens a key holds, but a
-    /// persisted entry also names the template its tokens came from.
+    /// The pinned chat-template digest, empty for a family that records none. A render that changes
+    /// the prompt tokens for the same messages changes the tokens a key holds. A persisted entry
+    /// also names the template its tokens came from.
     pub(crate) template: std::sync::Arc<str>,
-    /// Canonical tenant or trusted shared-namespace scope (empty when unscoped).
+    /// Canonical tenant or trusted shared-namespace scope (empty while unscoped).
     pub(crate) tenant: std::sync::Arc<str>,
 }
 
@@ -1243,9 +1252,9 @@ impl PrefixIdentity {
         self
     }
 
-    /// Both halves are pinned. Two unpinned loads compare equal, so a
-    /// persisted store must refuse to write or restore an entry when this
-    /// is false rather than trust an empty identity's equality.
+    /// Both halves are pinned. Two unpinned loads compare equal. On a false result, a persisted
+    /// store must therefore refuse to write or restore an entry instead of trusting an empty
+    /// identity's equality.
     pub(crate) fn is_pinned(&self) -> bool {
         !self.weights.is_empty() && !self.tokenizer.is_empty()
     }
@@ -1258,7 +1267,7 @@ impl PrefixIdentity {
 }
 
 /// What kind of save produced a stored entry: a pinned root, a periodic checkpoint of a long
-/// prompt, or the tip of the last prompt. The block cut is a fourth kind: the one rolling
+/// prompt, or the tip of the last prompt. The block cut is a fourth kind. It is the one rolling
 /// intermediate entry per lineage that the block prefix-match flag captures at the last block
 /// boundary below the tip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1269,9 +1278,9 @@ pub(crate) enum SaveKind {
     Periodic,
     /// The state at the last message boundary of a prompt.
     Tip,
-    /// The rolling block cut of a lineage: an LRU entry like a periodic one, except that a
-    /// `Block` save replaces the previous `Block` entry of its lineage. A store without
-    /// `with_blocks_per_lineage` treats every `Block` of the path as one lineage; a store with it
+    /// The rolling block cut of a lineage: an LRU entry like a periodic one. Unlike a periodic
+    /// entry, a `Block` save replaces the previous `Block` entry of its lineage. A store without
+    /// `with_blocks_per_lineage` treats every `Block` of the path as one lineage. A store with it
     /// replaces only the `Block` whose key is a strict prefix of the new key. Either way one
     /// lineage holds at most one cut at a time.
     Block,
@@ -1309,8 +1318,8 @@ impl Default for StoreLimits {
     }
 }
 
-/// Whether the shadow block-LCP observation runs: off unless `ENGINESRV_SHADOW_BLOCK_LCP` is `1`,
-/// `true`, or `on`. The shadow is a read-only observation for the request log; the flag never
+/// Whether the shadow block-LCP observation runs: on only for `ENGINESRV_SHADOW_BLOCK_LCP` set to
+/// `1`, `true`, or `on`. The shadow is a read-only observation for the request log. The flag never
 /// changes restore or save behavior.
 pub(crate) fn shadow_block_lcp_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1323,24 +1332,22 @@ pub(crate) fn shadow_block_lcp_enabled() -> bool {
     })
 }
 
-/// The block prefix-match spacing (default ON): `None` only on the explicit rollback — a set
+/// The block prefix-match spacing (default ON): `None` only on the explicit rollback. A set
 /// `ENGINESRV_PREFIX_BLOCK_MATCH` keeps the feature on solely for `1`/`true`/`on` (trimmed,
-/// case-folded), while every other value, including empty, garbage, and non-UTF-8, disables it (the
+/// case-folded). Every other value, including empty, garbage, and non-UTF-8, disables it (the
 /// `env_allows` fail-safe rule). An unset variable keeps the default ON.
 ///
-/// The save planner targets
-/// the last spacing boundary strictly before the tip. `save_points` moves that
-/// target to the next chunk end relative to its cursor, except when the target
-/// is not a chunk end of the cursor and no periodic the ride rule kept lies
-/// deeper: the cut then emits at its true boundary and the chunk that contains
-/// it is re-anchored. The result must stay before
-/// the tip, and a Periodic save takes precedence at a shared position - also
-/// at the true-position cut when a dropped periodic owns the target.
+/// The save planner targets the last spacing boundary strictly before the tip. `save_points` moves
+/// that target to the next chunk end relative to its cursor. It skips that move for a target not at
+/// a chunk end of the cursor, with no deeper periodic kept by the ride rule. The cut then emits at
+/// its true boundary, and the chunk that contains it is re-anchored. The result must stay
+/// before the tip. A Periodic save takes precedence at a shared position, including at the
+/// true-position cut owned by a dropped periodic.
 ///
-/// A store keeps at most one Block per stored path, except that a store built with
-/// `with_blocks_per_lineage` (Q36 CUDA) keeps one per conversation: a new Block replaces only
-/// the Block whose key is a strict prefix of it, and the Blocks of other conversations fall
-/// under the entry limit and the LRU order. Recent-longer protection can retain a longer Block
+/// A store keeps at most one Block per stored path. An exception is a store built with
+/// `with_blocks_per_lineage` (Q36 CUDA), which keeps one per conversation. There, a new Block
+/// replaces only the Block whose key is a strict prefix of it. The Blocks of other conversations
+/// fall under the entry limit and the LRU order. Recent-longer protection can retain a longer Block
 /// through one unrelated request instead of replacing it with a shorter cut. Other stores keep
 /// rolling replacement per path.
 ///
@@ -1372,8 +1379,8 @@ pub(crate) fn prefix_block_spacing() -> Option<usize> {
 
 /// The spacing the block cut uses for a prompt whose tip is `tip` tokens, given the configured
 /// spacing. An explicit `ENGINESRV_PREFIX_BLOCK_TOKENS` (or any spacing but the default) is taken
-/// as given. Otherwise the spacing follows the prompt: an eighth of the tip rounded down to a
-/// power of two, never below 1,024 tokens (a finer index costs more than a turn saves) and never
+/// as given. Otherwise the spacing follows the prompt: an eighth of the tip rounded down to a power
+/// of two. It never goes below 1,024 tokens (a finer index costs more than a turn saves) and never
 /// above the configured default. The cut then lands within an eighth of the tip, where a fixed
 /// 4,096 left a 4,000-token prompt with no cut at all.
 pub(crate) fn block_spacing_for(tip: usize, configured: usize) -> usize {
@@ -1387,29 +1394,29 @@ pub(crate) fn block_spacing_for(tip: usize, configured: usize) -> usize {
     floor_pow2.max(MIN_AUTO_BLOCK_SPACING).min(configured)
 }
 
-/// The block spacing when nothing sets it, and the least an automatic spacing goes down to.
+/// The default block spacing with nothing set, and the least an automatic spacing goes down to.
 const DEFAULT_BLOCK_SPACING: usize = 4_096;
 const MIN_AUTO_BLOCK_SPACING: usize = 1_024;
 
-/// Why a shadow block-LCP observation stands where it does: the class of the gap between what a
-/// block-granular restore could use and what the exact-key contract holds.
+/// Why a shadow block-LCP observation stands where it does. It names the class of the gap between
+/// what a block-granular restore could use and what the exact-key contract holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShadowReason {
-    /// No same-path entry shares even one token with the prompt; an empty store included.
+    /// No same-path entry shares even one token with the prompt, including an empty store.
     NoTokenMatch,
-    /// Same-path entries share tokens, but none of their keys is a full prefix of the
-    /// prompt: the exact-key contract restores nothing, and only a block-granular restore
-    /// could use the shared run.
+    /// Same-path entries share tokens, but none of their keys is a full prefix of the prompt. The
+    /// exact-key contract restores nothing, and only a block-granular restore could use the
+    /// shared run.
     NoUsableCheckpoint,
     /// The store holds entries, but none of them was built on the numeric path of this
     /// lookup.
     PathMismatch,
-    /// A same-path key is a full prefix of the prompt, but none is strictly shorter, so the
-    /// `q < prompt_len` rule of the restore contract keeps every one of them out.
+    /// A same-path key is a full prefix of the prompt, but none is strictly shorter. The
+    /// `q < prompt_len` rule of the restore contract therefore keeps every one of them out.
     QNotBelowPrompt,
-    /// A strictly shorter full-prefix key exists, so the exact-key contract could take the
-    /// same checkpoint the shadow reports; `reused_tokens` beside the report shows whether
-    /// the restore realized it.
+    /// A strictly shorter full-prefix key exists, so the exact-key contract could take the same
+    /// checkpoint the shadow reports. `reused_tokens` beside the report shows whether the restore
+    /// realized it.
     SameAsActual,
 }
 
@@ -1427,8 +1434,8 @@ impl ShadowReason {
 }
 
 /// The shadow block-LCP observation of one lookup (shadow only): what a block-granular restore
-/// could have used, beside what the exact-key contract holds. The observation changes no behavior;
-/// it rides the prefix report to the request log.
+/// could have used, beside what the exact-key contract holds. The observation changes no behavior.
+/// It rides the prefix report to the request log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ShadowLcp {
     /// The longest token run any same-path entry shares with the prompt, floored to a whole
@@ -1436,16 +1443,16 @@ pub(crate) struct ShadowLcp {
     pub(crate) block_lcp_128: u32,
     /// The same run floored to a whole number of 256-token blocks.
     pub(crate) block_lcp_256: u32,
-    /// The greatest checkpoint the exact-key contract could use at or before the shared run:
-    /// the longest same-path key that is a full prefix of the prompt and strictly shorter
-    /// than it (the `q < prompt_len` rule, with `q = key.len()`).
+    /// The greatest checkpoint the exact-key contract could use at or before the shared run. It is
+    /// the longest same-path key that is a full prefix of the prompt and strictly shorter than it.
+    /// This follows the `q < prompt_len` rule, with `q = key.len()`.
     pub(crate) usable_checkpoint_tokens: u32,
     /// Where the best entry's key diverges from the prompt: the shared run before flooring.
     pub(crate) divergence_offset: u32,
     /// The class of the observation.
     pub(crate) reason: ShadowReason,
-    /// The token comparisons the walk spent, so a report can verify the cost bound: one
-    /// early-exit walk per held entry, the sum of `min(key length, prompt length)` over the
+    /// The token comparisons the walk spent, so a report can check the cost bound. It is one
+    /// early-exit walk per held entry: the sum of `min(key length, prompt length)` over the
     /// entries, never a re-walk per block.
     pub(crate) token_comparisons: u64,
 }
@@ -1467,10 +1474,10 @@ impl Default for ShadowLcp {
 /// The prefix store of an engine: up to `limits.roots` pinned roots and up to `limits.entries`
 /// entries in an LRU list. `S` is the model state that the executor saves, and `P` names the
 /// numeric path that built it. A state restores only under the path that built it, because a
-/// batched prefill matches one-token steps only within a tolerance. The store holds each entry as
-/// its own value: it never clones, copies, inspects, or sizes an `S`, and the byte accounting of
-/// the entries stays with the executor. The executor owns the store and declares it before its
-/// decoder, so the saved arrays drop before the decoder starts its teardown.
+/// batched prefill matches one-token steps only within a tolerance. The store holds each entry
+/// as its own value: it never clones, copies, inspects, or sizes an `S`. The byte accounting of the
+/// entries stays with the executor. The executor owns the store and declares it before its decoder,
+/// so the saved arrays drop before the decoder starts its teardown.
 pub(crate) struct PrefixStore<S, P> {
     /// The pinned roots, from the least to the most recently used.
     roots: Vec<Stored<S, P>>,
@@ -1479,10 +1486,10 @@ pub(crate) struct PrefixStore<S, P> {
     /// Scoped radix index mirroring `roots` and `lru` by `(tenant, path_id)` and entry `id`.
     index: ScopedRadix,
     limits: StoreLimits,
-    /// CUDA pinned stores opt in; other executors keep the legacy eviction rules.
+    /// CUDA pinned stores opt in. Other executors keep the legacy eviction rules.
     protect_recent_longer: bool,
-    /// A new `Block` save rolls away only a stored `Block` of its own conversation, the one
-    /// whose key is a strict prefix of the new key, instead of every `Block` of the path.
+    /// A new `Block` save rolls away only a stored `Block` of its own conversation instead of every
+    /// `Block` of the path. That stored cut is the one whose key is a strict prefix of the new key.
     /// Off keeps one `Block` per path.
     blocks_per_lineage: bool,
     /// The id of the next stored entry. Ids count up and are never reused.
@@ -1493,41 +1500,43 @@ pub(crate) struct PrefixStore<S, P> {
     /// `restored`, because the lineage rule may drop the restored entry before a report reads the
     /// id back.
     restored_kind: Option<SaveKind>,
-    /// Whether the shadow block-LCP observation runs. Off by default; the flag never changes
+    /// Whether the shadow block-LCP observation runs. Off by default, and the flag never changes
     /// restore or save behavior.
     shadow_enabled: bool,
-    /// The shadow observation of the last `restore_prefix` call on an enabled store, stashed
+    /// The shadow observation of the last `restore_prefix` call on an enabled store. It is stashed
     /// over the store exactly as the lookup saw it, before any restore moved an entry.
     shadow: Option<ShadowLcp>,
     /// Restore-side attribution counters: candidates dropped after an adoption `MemoryPlan` denial,
-    /// and entries spent by `evict_lru_one` (the tiered eviction order). LIFETIME store totals,
-    /// never reset. Each request line carries ONE sample, taken right after the request's own
-    /// (last) restore on the batch worker and after its prefill on the single worker; lines are
-    /// written at completion, so attribute a request's own restore drops against the sample of the
-    /// restore that ran just before it (`restore_drops` rises only at restores, so ordering samples
-    /// by value recovers restore order) - never against the previous line. `evictions` counts only
-    /// `evict_lru_one` spends and also rises between samples through other slots' denial evictions;
-    /// a self-spend counts BOTH counters once, so drops + evictions over-counts entries lost by the
-    /// number of self-evictions. A delta across two request lines attributes nothing, because a
-    /// request writes exactly one line. They ride the store's `PrefixReport`.
+    /// and entries spent by `evict_lru_one` (the tiered eviction order). These are LIFETIME store
+    /// totals, never reset. Each request line carries ONE sample. The sample is taken right
+    /// after the request's own (last) restore on the batch worker and after its prefill on the
+    /// single worker. Lines are written at completion, so attribute a request's own restore drops
+    /// against the sample of the restore that ran just before it. Never attribute them against the
+    /// previous line. `restore_drops` rises only at restores, so ordering samples by value recovers
+    /// restore order. `evictions` counts only `evict_lru_one` spends and also rises between samples
+    /// through other slots' denial evictions. A self-spend counts BOTH counters once, so drops +
+    /// evictions over-counts entries lost by the number of self-evictions. A delta across two
+    /// request lines attributes nothing, because a request writes exactly one line. They ride the
+    /// store's `PrefixReport`.
     restore_drops: u64,
     evictions: u64,
     /// Save-side attribution counters. `room_removals` counts entries silently removed to admit
-    /// OTHER saves (the room loop and the denial retry inside `save`): these removals are NOT
-    /// `evictions` - that counter only counts `evict_lru_one` spends - so a store that churns
-    /// entries under save pressure reports `evictions` 0. `save_refusals` counts saves that
-    /// returned without storing (room full with every entry protected, a zero limit, no victim left
-    /// for a denial retry, or a root promotion that found no victim). `duplicate_uses` counts saves
-    /// that were a use, not a snapshot (rule a). `block_rolls` counts Block cuts that rolled the
-    /// lineage's previous cut away (rule b2). `restored_replaces` counts tips that replaced the
-    /// restored entry in place (rules a/f). LIFETIME totals with the same one-sample-per-
-    /// request-line attribution rule as the restore-side pair.
+    /// OTHER saves (the room loop and the denial retry inside `save`). These removals are NOT
+    /// `evictions`, which only counts `evict_lru_one` spends. A store that churns entries under
+    /// save pressure therefore reports `evictions` 0. `save_refusals` counts saves that returned
+    /// without storing. These refusals include a full room with every entry protected and a zero
+    /// limit. They also include no victim left for a denial retry and a root promotion that found
+    /// no victim. `duplicate_uses` counts saves that were a use, not a snapshot (rule a).
+    /// `block_rolls` counts Block cuts that rolled the lineage's previous cut away (rule b2).
+    /// `restored_replaces` counts tips that replaced the restored entry in place (rules a/f). These
+    /// are LIFETIME totals with the same one-sample-per-request-line attribution rule as the
+    /// restore-side pair.
     room_removals: u64,
     save_refusals: u64,
     duplicate_uses: u64,
     block_rolls: u64,
     restored_replaces: u64,
-    /// Active canonical tenant-scope digest (`[0u8; 32]` when unscoped).
+    /// Active canonical tenant-scope digest (`[0u8; 32]` while unscoped).
     active_tenant: [u8; 32],
     /// Optional canonical tenant-scope label for disk spill namespace attribution.
     active_tenant_label: Option<std::sync::Arc<str>>,
@@ -1537,8 +1546,9 @@ pub(crate) struct PrefixStore<S, P> {
 pub(crate) type PrefixSlot<S, P> = PrefixStore<S, P>;
 
 /// The save-side counter snapshot carried by `PrefixReport`: flat lifetime totals of the store's
-/// save decisions, so a request line can attribute a lineage's lost marks to a mechanism (room
-/// churn, refusal, duplicate use, block roll, or an in-place replace) instead of guessing.
+/// save decisions. A request line can then attribute a lineage's lost marks to a mechanism
+/// instead of guessing. Mechanisms are room churn, refusal, duplicate use, block roll, or an
+/// in-place replace.
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub(crate) struct SaveSideTotals {
     pub(crate) room_removals: u64,
@@ -1555,12 +1565,12 @@ pub(crate) struct SnapshotBudget<'a, S> {
     pub(crate) size: &'a dyn Fn(&S) -> u64,
 }
 
-/// What `reserve_tip` did to make a budgeted tip fit. Counters are deferred:
-/// the replacement counts only after the read-back succeeded (`save_charged`);
-/// a failed read-back counts the spent entry as a plain drop.
+/// What `reserve_tip` did to make a budgeted tip fit. Counters are deferred: the replacement counts
+/// only after the read-back succeeded (`save_charged`). A failed read-back counts the spent entry
+/// as a plain drop.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TipReserve {
-    /// The budget refused the save; nothing changed.
+    /// The budget refused the save, so nothing changed.
     Refused,
     /// Retired `room` entries (intermediate checkpoints or a slot victim) and optionally the
     /// restored Tip ancestor to fit the new tip.
@@ -1621,7 +1631,7 @@ impl<S, P> PrefixStore<S, P> {
         self.active_tenant_label = normalized.map(std::sync::Arc::from);
     }
 
-    /// Returns the active canonical tenant/namespace scope, if set.
+    /// Returns any set active canonical tenant/namespace scope.
     pub(crate) fn tenant_scope(&self) -> Option<&str> {
         self.active_tenant_label.as_deref()
     }
@@ -1633,10 +1643,10 @@ impl<S, P> PrefixStore<S, P> {
         self
     }
 
-    /// Keeps one `Block` per conversation instead of one per path. Two prompts belong to the
-    /// same conversation when the stored cut is a prefix of the new one, so a later cut of a
-    /// conversation replaces its earlier cut and leaves the cuts of other conversations to the
-    /// entry limit and the LRU order.
+    /// Keeps one `Block` per conversation instead of one per path. Two prompts belong to the same
+    /// conversation for a stored cut that is a prefix of the new one. A later cut of a conversation
+    /// then replaces its earlier cut. It leaves the cuts of other conversations to the entry limit
+    /// and the LRU order.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn with_blocks_per_lineage(mut self) -> Self {
         self.blocks_per_lineage = true;
@@ -1652,8 +1662,8 @@ impl<S, P> PrefixStore<S, P> {
         }
     }
 
-    /// The number of key tokens of the most recently used entry, or `None` when the store is
-    /// empty. The LRU list wins over the roots; with the `Default` limits this is the one entry.
+    /// The number of key tokens of the most recently used entry, or `None` for an empty store. The
+    /// LRU list wins over the roots. With the `Default` limits this is the one entry.
     pub(crate) fn key_len(&self) -> Option<usize> {
         self.lru
             .last()
@@ -1674,9 +1684,9 @@ impl<S, P> PrefixStore<S, P> {
     }
 
     /// Restore-side attribution: candidates dropped after an adoption denial, and entries spent by
-    /// the radix-order eviction. LIFETIME totals - the attribution rule is the field docs' (one
-    /// sample per request line; compare against the PREVIOUS RESTORE's sample, not the previous
-    /// line).
+    /// the radix-order eviction. These are LIFETIME totals under the field docs' attribution rule:
+    /// one sample per request line. Compare against the PREVIOUS RESTORE's sample, not the
+    /// previous line.
     pub(crate) fn restore_drop_count(&self) -> u32 {
         u32::try_from(self.restore_drops).unwrap_or(u32::MAX)
     }
@@ -1697,9 +1707,9 @@ impl<S, P> PrefixStore<S, P> {
         }
     }
 
-    /// The kind of the entry that the last `restore_prefix` call restored, or `None` when it
-    /// restored nothing. The kind survives the lineage drop of the restored entry, so a report
-    /// taken after the job's saves still names the entry the job restored.
+    /// The kind of the entry that the last `restore_prefix` call restored, or `None` after no
+    /// restore. The kind survives the lineage drop of the restored entry. A report taken after the
+    /// job's saves therefore still names the entry the job restored.
     pub(crate) fn restored_kind(&self) -> Option<SaveKind> {
         self.restored_kind
     }
@@ -1710,8 +1720,8 @@ impl<S, P> PrefixStore<S, P> {
         self.shadow_enabled = enabled;
     }
 
-    /// The shadow observation of the last `restore_prefix` call, or `None` when the store
-    /// never ran an enabled lookup.
+    /// The shadow observation of the last `restore_prefix` call, or `None` for a store that never
+    /// ran an enabled lookup.
     pub(crate) fn shadow_report(&self) -> Option<ShadowLcp> {
         self.shadow
     }
@@ -1746,12 +1756,12 @@ impl<S, P> PrefixStore<S, P> {
             .map(|stored| &stored.saved.state)
     }
 
-    /// The prompt tokens shared with a stored key beyond the `restored` tokens: the longest common
-    /// prefix length between `prompt` and ANY stored key, of any numeric path, minus `restored`,
-    /// saturating at 0. The literal common prefix counts, not a full stored key: a conversation
-    /// that diverges from a stored tip at token 30,000 still shares 30,000 tokens with it, and the
-    /// tokens between the restore and the divergence are exactly the ones no checkpoint covers. A
-    /// restore that took the longest common prefix reports 0.
+    /// The prompt tokens shared with a stored key beyond the `restored` tokens. This is the longest
+    /// common prefix length between `prompt` and ANY stored key, of any numeric path, minus
+    /// `restored`, saturating at 0. The literal common prefix counts, not a full stored key. A
+    /// conversation that diverges from a stored tip at token 30,000 still shares 30,000 tokens with
+    /// it. The tokens between the restore and the divergence are exactly the ones no checkpoint
+    /// covers. A restore that took the longest common prefix reports 0.
     pub(crate) fn uncached_shared(&self, prompt: &[u32], restored: usize) -> u32 {
         // `restored` is the floor: the count saturates at 0 when every key shares less.
         let longest = restored.max(self.index.longest_lcp_in_tenant(self.active_tenant, prompt));
@@ -1768,7 +1778,7 @@ impl<S, P> PrefixStore<S, P> {
             .map(|stored| (stored.saved.key.as_ref(), stored.kind, &stored.saved.state))
     }
 
-    /// Every stored entry together with its owning canonical tenant label (when scoped).
+    /// Every stored entry together with its owning canonical tenant label (while scoped).
     pub(crate) fn entries_lru_with_tenant(
         &self,
     ) -> impl Iterator<Item = (&[u32], SaveKind, &S, Option<&str>)> {
@@ -1983,7 +1993,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
             .collect()
     }
 
-    /// Removes and returns the stored LRU snapshot matching `(key, path)`, if present.
+    /// Removes and returns any present stored LRU snapshot matching `(key, path)`.
     pub(crate) fn take_snapshot(&mut self, key: &[u32], path: &P) -> Option<S> {
         let path_id = self.find_path_id(path)?;
         let id = self.index.get_id(false, self.active_tenant, path_id, key)?;
@@ -1991,7 +2001,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         Some(self.remove_lru_at(index).saved.state)
     }
 
-    /// Returns the sole non-root LRU entry `(key, kind, state, tenant_label)` when this store holds
+    /// Returns the sole non-root LRU entry `(key, kind, state, tenant_label)` for a store holding
     /// zero pinned roots and a single LRU tip (`roots == 0, lru.len() == 1`).
     #[cfg_attr(
         not(any(
@@ -2016,7 +2026,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         ))
     }
 
-    /// Returns the most recently restored non-root LRU entry for the active tenant, if any.
+    /// Returns the active tenant's most recently restored non-root LRU entry, or none.
     #[cfg_attr(
         not(any(
             test,
@@ -2095,10 +2105,10 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         Some(stored.saved.state)
     }
 
-    /// Steps (a) to (f) of a save, after `DecodeSession::save_prefix` validated the session, in
-    /// this order: use a duplicate (or promote it to a root), drop a same-key entry of another
-    /// path, make room, take the snapshot with eviction retries on a denied permit, and apply the
-    /// lineage rule.
+    /// Steps (a) to (f) of a save, after `DecodeSession::save_prefix` checked the session, in this
+    /// order. First use a duplicate (or promote it to a root), then drop a same-key entry of
+    /// another path, then make room. Then take the snapshot with eviction retries on a denied
+    /// permit, and apply the lineage rule.
     fn save(
         &mut self,
         key: &[u32],
@@ -2388,23 +2398,22 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         }
     }
 
-    /// A read-back that failed after the reserve step spent an entry leaves the store with
-    /// no replacement for it: the spend counts as a plain drop, so the request's prefix
-    /// report shows a `room_removals` rise with no new entry, and its next restore is a
-    /// cold prefill.
+    /// A read-back that failed after the reserve step spent an entry leaves the store with no
+    /// replacement for it. The spend counts as a plain drop. The request's prefix report thus shows
+    /// a `room_removals` rise with no new entry, and its next restore is a cold prefill.
     fn account_failed_tip_reserve(&mut self, tip_reserve: Option<TipReserve>) {
         if let Some(TipReserve::Spent { ancestor, room }) = tip_reserve {
             self.room_removals += u64::from(ancestor) + room;
         }
     }
 
-    /// Step (a): when a stored entry has the same key and the same path, it is a use. It moves to
-    /// the most recently used place of its own list. A `Root` save that finds the key in the LRU
-    /// list promotes that entry to a pinned root instead, without a new snapshot: it takes a root
-    /// place and drops a no-longer root other than the restored one when the roots are full,
-    /// in LRU order. Returns `None` when no entry matches, else whether the save counts as done.
-    /// A promotion that finds no root to drop leaves the entry in the LRU list as a use and
-    /// returns `Some(false)`.
+    /// Step (a): a stored entry with the same key and the same path is a use. It moves to the
+    /// most recently used place of its own list. A `Root` save that finds the key in the LRU
+    /// list promotes that entry to a pinned root instead, without a new snapshot. It takes a
+    /// root place. With full roots, it drops a no-longer root other than the restored one, in
+    /// LRU order. Returns `None` for no matching entry, else whether the save counts as done. A
+    /// promotion that finds no root to drop leaves the entry in the LRU list as a use
+    /// and returns `Some(false)`.
     fn use_duplicate(&mut self, key: &[u32], path: &P, kind: SaveKind) -> Option<bool> {
         let path_id = self.find_path_id(path)?;
         if let Some(id) = self.index.get_id(true, self.active_tenant, path_id, key) {
@@ -2458,17 +2467,18 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         })
     }
 
-    /// Drops one LRU entry per call - never more than one - in the radix-compression order: (0)
-    /// dead TIP leaves - they never match the next turn of any conversation; (1) single-chain
-    /// interior anchors - entries with exactly one maximal same-path extender (per32 under per49),
-    /// whose deeper extender (per49) serves every prompt that extends it; a prompt that diverges
-    /// between per32 and per49 loses its per32 hit; (2) anchor leaves - each lineage's deepest entry, its best restore;
-    /// (3) branch points - entries two or more incomparable branches extend (a shared header);
-    /// oldest first within each tier; the DENIED job's own lineage is the explicit `protect` and
-    /// spends last, never the store-global last-restore marker, which names another conversation
-    /// in an interleaved batch. Dropping the restored entry is safe because the session that
-    /// restored it holds its own permit for the shared arrays; the cost is one cache miss for that
-    /// conversation, never a correctness change. Returns whether an entry was removed.
+    /// Drops one LRU entry per call, never more than one, in radix-compression order. Tier (0)
+    /// covers dead TIP leaves, which never match the next turn of any conversation. Tier (1) covers
+    /// single-chain interior anchors: entries with exactly one maximal same-path extender (per32
+    /// under per49). That deeper extender (per49) serves every prompt that extends it, though a
+    /// prompt diverging between per32 and per49 loses its per32 hit. Tier (2) covers anchor leaves,
+    /// each lineage's deepest entry and best restore. Tier (3) covers branch points, entries
+    /// extended by two or more incomparable branches (a shared header). Oldest entries go first
+    /// within each tier. The DENIED job's own lineage is the explicit `protect` and spends last.
+    /// The call never uses the store-global last-restore marker, which names another conversation
+    /// in an interleaved batch. Dropping the restored entry is safe because the session
+    /// that restored it holds its own permit for the shared arrays. The cost is one cache miss
+    /// for that conversation, never a correctness change. Returns whether an entry was removed.
     pub(crate) fn evict_lru_one(&mut self, protect: Option<u64>) -> bool {
         // Compute maximal-extension ranks across every `(tenant, path_id)` LRU trie in one
         // `O(nodes)` post-order pass instead of an `O(N^2 * L)` suffix comparison loop. Grouping
@@ -2517,18 +2527,18 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         })
     }
 
-    /// Step (f) and the last-resort drop of the room step: when the saving session restored an LRU
-    /// entry of kind `Tip` that is still stored and the new tip extends its key, that entry is
-    /// dropped and the call reports `true`.
+    /// Step (f) and the last-resort drop of the room step cover a saving session that restored a
+    /// still-stored LRU entry of kind `Tip`. For a new tip extending its key, that entry is dropped
+    /// and the call reports `true`.
     ///
-    /// Periodic entries and roots are never dropped this way, so a restored `Periodic` entry stays,
-    /// and a restored root is not in the LRU list at all. The last resort of the room step uses the
-    /// same filter. It matters only for a store with one LRU entry, whose default limits (0 roots,
-    /// 1 entry) never hold a periodic entry because the worker emits no periodic point below two
-    /// entries. With limits (2, 1) the worker emits no periodic point either, so no periodic entry
-    /// can share the list with the tip. A direct `save_prefix` call that stores a periodic entry in
-    /// a one-entry list is outside the rules: the restored periodic entry then stays and the tip
-    /// save is skipped.
+    /// Periodic entries and roots are never dropped this way, so a restored `Periodic` entry stays.
+    /// A restored root is not in the LRU list at all. The last resort of the room step uses the
+    /// same filter. It matters only for a store with one LRU entry. Its default limits (0 roots, 1
+    /// entry) never hold a periodic entry because the worker emits no periodic point below two
+    /// entries. With limits (2, 1) the worker emits no periodic point either. No periodic entry can
+    /// therefore share the list with the tip. A direct `save_prefix` call that stores a periodic
+    /// entry in a one-entry list is outside the rules. The restored periodic entry then stays
+    /// and the tip save is skipped.
     fn drop_restored_ancestor(&mut self, key: &[u32]) -> bool {
         let Some(pos) = self.restored_tip_ancestor(key) else {
             return false;
@@ -2588,14 +2598,14 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
 
     /// Choose space for a budgeted tip without evicting a warm conversation on a byte refusal.
     /// Plans removals atomically before mutating `self.lru`:
-    /// 1. When a slot is required, retires the restored Tip ancestor or an unprotected LRU victim.
-    /// 2. When the byte budget is tight, reclaims the restored Tip ancestor, same-lineage shorter
-    ///    `Block`/`Periodic` checkpoints superseded by `key`, and other unprotected
-    ///    `Block`/`Periodic` checkpoints — never evicting another conversation's warm `Tip` on a
+    /// 1. For a required slot, retires the restored Tip ancestor or an unprotected LRU victim.
+    /// 2. For a tight byte budget, reclaims the restored Tip ancestor and shorter same-lineage
+    ///    `Block`/`Periodic` checkpoints superseded by `key`. It also reclaims other unprotected
+    ///    `Block`/`Periodic` checkpoints, never evicting another conversation's warm `Tip` on a
     ///    pure byte refusal.
     ///
-    /// Counters are deferred: `save_charged` counts replacements only after read-back succeeds,
-    /// and converts every spent entry into `room_removals` when read-back fails.
+    /// Counters are deferred: `save_charged` counts replacements only after read-back succeeds. On
+    /// read-back failure, it converts every spent entry into `room_removals`.
     fn reserve_tip(&mut self, key: &[u32], budget: &SnapshotBudget<'_, S>) -> TipReserve {
         let ancestor = self.restored_tip_ancestor(key);
         let ancestor_id = ancestor.map(|pos| self.lru[pos].id);
@@ -2685,23 +2695,22 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     }
 
     /// Drops every entry whose key is longer than `boundary`, of every path. The executor
-    /// whose restore continues from `boundary` calls this before any continuation row is
-    /// written: the continuation overwrites the rows those entries describe, and a restore
-    /// does not start a fresh sequence, so a counter-based validity rule never retires them.
-    /// The restored entry itself (`key.len() == boundary`) and every deeper entry stay.
-    /// The Flash executor compiles only under `test` or `native-cuda` on Linux
-    /// (`cuda/mod.rs`), so a plain non-test build has no caller.
+    /// whose restore continues from `boundary` calls this before any continuation row is written.
+    /// The continuation overwrites the rows those entries describe. A restore does not start a
+    /// fresh sequence, so a counter-based validity rule never retires them. The restored entry
+    /// itself (`key.len() == boundary`) and every deeper entry stay. The Flash executor compiles
+    /// only under `test` or `native-cuda` on Linux (`cuda/mod.rs`), so a plain non-test build has
+    /// no caller.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn drop_above(&mut self, boundary: usize) {
         self.retain_roots(|stored| stored.saved.key.len() <= boundary);
         self.retain_lru(|stored| stored.saved.key.len() <= boundary);
     }
 
-    /// Drops every entry whose `path` differs from `path`. A store keyed by an arena
-    /// generation never candidates those entries again (the restore walk matches the path
-    /// exactly), so a budgeted executor reclaims their host bytes before a save charges the
-    /// line — stale generations cannot wedge the budget. Same compile visibility as
-    /// `drop_above`.
+    /// Drops every entry whose `path` differs from `path`. A store keyed by an arena generation
+    /// never candidates those entries again (the restore walk matches the path exactly). A budgeted
+    /// executor therefore reclaims their host bytes before a save charges the line, so stale
+    /// generations cannot wedge the budget. Same compile visibility as `drop_above`.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn retain_path(&mut self, path: &P) {
         self.retain_roots(|stored| stored.saved.path == *path);
@@ -2718,15 +2727,15 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         self.shadow = None;
     }
 
-    /// The first candidate a `restore_prefix` for `prompt` under `path` would try: an
-    /// admission-rebuild eviction protects it while no session exists, so the rebuild does not free
-    /// the very anchor its next attempt restores.
+    /// The first candidate a `restore_prefix` for `prompt` under `path` would try. An
+    /// admission-rebuild eviction protects it while no session exists. Thus the rebuild does not
+    /// free the very anchor its next attempt restores.
     pub(crate) fn restore_candidate(&self, prompt: &[u32], path: &P) -> Option<u64> {
         self.candidates(prompt, path).first().map(|&(id, _, _)| id)
     }
 
-    /// The key length of the entry a `restore_prefix` for `prompt` under `path` would try
-    /// first, or `None` when no entry qualifies.
+    /// The key length of the entry a `restore_prefix` for `prompt` under `path` would try first,
+    /// or `None` with no qualifying entry.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn longest_candidate_len(&self, prompt: &[u32], path: &P) -> Option<usize> {
         self.candidates(prompt, path)
@@ -2734,9 +2743,9 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
             .map(|&(_, _, len)| len)
     }
 
-    /// Stores a state that came from another tier (a disk read) as an entry of `kind`, with
-    /// the same room, replacement and lineage rules as a save. The caller has already checked
-    /// that `key` ends in `pending`. Returns whether the entry is stored.
+    /// Stores a state from another tier (a disk read) as an entry of `kind`. It follows the same
+    /// room, replacement, and lineage rules as a save. The caller has already checked that `key`
+    /// ends in `pending`. Returns whether the entry is stored.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn save_loaded(
         &mut self,
@@ -2761,12 +2770,12 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     }
 
     /// One restore attempt on the entry `id`: run `restore` on its state. On success the entry
-    /// becomes the most recently used entry of its list, it becomes the protected entry (root or
-    /// not), and its key and pending token are returned. A first `MemoryPlan` error evicts one
-    /// other entry (this entry protected; alone in the list, it spends itself and counts as a
-    /// drop) and retries this entry once; a second `MemoryPlan` error drops the entry and
-    /// returns `None`, so the caller tries the next candidate; any other error propagates and
-    /// keeps the entries.
+    /// becomes the most recently used entry of its list and the protected entry (root or not).
+    /// Its key and pending token are then returned. A first `MemoryPlan` error evicts one other
+    /// entry and retries this entry once. This entry stays protected, except alone in the list:
+    /// it then spends itself and counts as a drop. A second `MemoryPlan` error drops the entry
+    /// and returns `None`, so the caller tries the next candidate. Any other error propagates
+    /// and keeps the entries.
     fn restore_entry(
         &mut self,
         id: u64,
@@ -3055,11 +3064,11 @@ struct SavedPrefix<S, P> {
     state: S,
 }
 
-/// Rejects a prompt that leaves no room to generate. A prompt of `total` tokens needs `total`
-/// fed positions, and the first sampled token needs one more, so `total` must stay below
+/// Rejects a prompt that leaves no room to generate. A prompt of `total` tokens needs `total` fed
+/// positions, and the first sampled token needs one more. Thus `total` must stay below
 /// `context_limit`. For example, 32,768 positions allow 32,767 prompt tokens. This is the one
-/// authority for the rule and its message: the session applies it in `prefill`, and the
-/// executors apply it through `ExecutorOps::check_prompt` before a job starts.
+/// authority for the rule and its message. The session applies it in `prefill`, and the executors
+/// apply it through `ExecutorOps::check_prompt` before a job starts.
 pub(crate) fn check_prompt(total: usize, context_limit: usize) -> Result<()> {
     if total < context_limit {
         return Ok(());

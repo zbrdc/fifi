@@ -1,43 +1,35 @@
 //! How one Qwen3.6 layer is divided across CUDA devices: the pure range
 //! arithmetic of the multi-device step.
 //!
-//! One [`ShardTable`] is built from the layout record ([`HostShape`]), a card
-//! count, and the K-alignment the column-sharded weights need. It owns every
-//! range a loader or a step shard may ask for, so no other module deals heads
-//! or widths by hand. Ranges are dealt in contiguous runs; when a count
-//! does not divide, the earlier cards take one extra unit. Full attention
-//! is the exception: its query heads move in whole 8-head groups (the
-//! decode kernel's `n_head == 8 * n_kv_head` grouping), so 16 query heads
-//! on 3 cards refuse rather than deal 6/5/5. A table for one card is the full range everywhere,
-//! which is what keeps the single-device path the degenerate case of this
-//! arithmetic rather than a second code path.
+//! One [`ShardTable`] is built from the layout record ([`HostShape`]), a card count, and the
+//! K-alignment required by column-sharded weights. It owns every range a loader or a step shard may
+//! ask for, so no other module deals heads or widths by hand. Ranges are dealt in contiguous runs.
+//! For an indivisible count, the earlier cards take one extra unit. Full attention is the
+//! exception: its query heads move in whole 8-head groups (the decode kernel's
+//! `n_head == 8 * n_kv_head` grouping). Thus 16 query heads on 3 cards refuse rather than deal
+//! 6/5/5. A table for one card is the full range everywhere. This keeps the single-device path the
+//! degenerate case of this arithmetic rather than a second code path.
 //!
 //! The sharding units, and why:
-//! - DeltaNet is dealt by **key-head group**. Each key head owns
-//!   `value_heads / key_heads` value heads (2 on Qwen3.6-35B-A3B, a checked
-//!   ratio of `HostShape`), and a run never splits a key head's value heads,
-//!   so the recurrent state, the conv channels and the `out` columns of a
-//!   group stay on one card.
-//! - Full attention is dealt by **query-head group**. The shard unit of
-//!   `AttnQ` is one head's fused query-then-gate rows, but the decode
-//!   kernel serves exactly eight query heads per K/V head, and a card
-//!   decodes its query heads against its own K/V slice of the replicated
-//!   row, so runs keep whole 8-head groups: 16 query heads on 2 cards deal
-//!   8/8, each card owning the K/V head its group reads (the step
-//!   gathers temporary rows, but appends only the card's K/V heads).
-//! - Experts are dealt by **intermediate width inside every expert**, in
-//!   32-value blocks, so every card holds a slice of every expert and routing
-//!   never moves activations between cards.
+//! - DeltaNet is dealt by **key-head group**. Each key head owns `value_heads / key_heads` value
+//!   heads (2 on Qwen3.6-35B-A3B, a checked ratio of `HostShape`). A run never splits a key head's
+//!   value heads. Thus the recurrent state, the conv channels, and the `out` columns of a group
+//!   stay on one card.
+//! - Full attention is dealt by **query-head group**. The shard unit of `AttnQ` is one head's fused
+//!   query-then-gate rows. However, the decode kernel serves exactly eight query heads per K/V
+//!   head. A card decodes its query heads against its own K/V slice of the replicated row. Runs
+//!   therefore keep whole 8-head groups. On 2 cards, 16 query heads deal 8/8, and each card owns
+//!   its group's K/V head. The step gathers temporary rows, but appends only the card's K/V heads.
+//! - Experts are dealt by **intermediate width inside every expert**, in 32-value blocks. Every
+//!   card holds a slice of every expert. Thus routing never moves activations between cards.
 //! - The output head is dealt by **vocabulary rows**.
 //!
-//! Column-sharded matrices (`o`, DeltaNet `out`, expert `down`) produce a
-//! partial hidden row per card. Their column cuts must land on quantization
-//! block boundaries along K: a GGUF block cannot be split between cards.
-//! The caller passes that alignment (`k_align`, 256 for the K-quant
-//! superblocks); a table whose cut would split a block is refused here, by
-//! name, before any tensor is read. On Qwen3.6 the expert `down` K width is
-//! 512, so 3 cards at alignment 256 refuse — that refusal is the table doing
-//! its job, and the loader decides per tensor type what alignment applies.
+//! Column-sharded matrices (`o`, DeltaNet `out`, expert `down`) produce a partial hidden row per
+//! card. Their column cuts must land on quantization block boundaries along K. A GGUF block cannot
+//! be split between cards. The caller passes that alignment (`k_align`, 256 for the K-quant
+//! superblocks). This table refuses by name, before any tensor read, any cut that splits a block.
+//! On Qwen3.6, the expert `down` K width is 512, so 3 cards at alignment 256 refuse. That refusal
+//! is the table doing its job. The loader decides per tensor type what alignment applies.
 
 use std::ops::Range;
 
@@ -50,11 +42,10 @@ use crate::family::project::cuda::SliceSpec;
 /// Values per dealt block of an expert's intermediate width and of a K/V row.
 pub(crate) const VALUE_BLOCK: usize = 32;
 
-/// The decode kernel serves exactly eight query heads per K/V head
-/// (`n_head == 8 * n_kv_head`, resident/attn_decode.h), and a card
-/// decodes its dealt query heads against its OWN K/V slice of the
-/// replicated row (`card_prep_shape`). Legal runs therefore keep whole
-/// 8-head query groups, each card's K/V rows following its groups.
+/// The decode kernel serves exactly eight query heads per K/V head (`n_head == 8 * n_kv_head`,
+/// resident/attn_decode.h). A card decodes its dealt query heads against its OWN K/V slice of the
+/// replicated row (`card_prep_shape`). Legal runs therefore keep whole 8-head query groups. Each
+/// card's K/V rows follow its groups.
 pub(crate) const ATTN_Q_PER_KV_HEAD: usize = 8;
 
 fn refuse(message: String) -> EngError {
@@ -75,10 +66,9 @@ fn card_attention(shape: &HostShape) -> Result<AttentionGeometry, EngError> {
     Ok(geometry)
 }
 
-/// Deals `total` units of `block` values each over `cards` contiguous runs.
-/// Runs differ by at most one block; the earlier cards take the extra block.
-/// Refuses a total that is not a whole number of blocks, and a card count
-/// that would leave a card with no block when blocks run out.
+/// Deals `total` units of `block` values each over `cards` contiguous runs. Runs differ by at most
+/// one block. The earlier cards take the extra block. Refuses a total that is not a whole number of
+/// blocks. Also refuses a card count that leaves a card with no block as blocks run out.
 fn deal(
     total: usize,
     block: usize,
@@ -107,8 +97,8 @@ fn deal(
     Ok(runs)
 }
 
-/// Refuses when a boundary inside `runs` (an end that is not the total) is not
-/// a multiple of `k_align`: that cut would split a quantization block.
+/// Refuses a boundary inside `runs` (an end other than the total) that is not a multiple of
+/// `k_align`. That cut would split a quantization block.
 fn check_k_cuts(runs: &[Range<usize>], k_align: usize, what: &str) -> Result<(), EngError> {
     if k_align <= 1 {
         return Ok(());
@@ -124,8 +114,8 @@ fn check_k_cuts(runs: &[Range<usize>], k_align: usize, what: &str) -> Result<(),
     Ok(())
 }
 
-/// Every per-card range of one Qwen3.6 layer, plus the head and embedding
-/// sides. Built once at engine start; read by the loader and the step.
+/// Every per-card range of one Qwen3.6 layer, plus the head and embedding sides. Built once at
+/// engine start. Read by the loader and the step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShardTable {
     cards: usize,
@@ -190,10 +180,9 @@ fn check_runs(
 }
 
 impl ShardTable {
-    /// Builds the table for `cards` devices. `k_align` is the quantization
-    /// block width along K that the column-sharded matrices (`o`, `out`,
-    /// `down`) must not split; pass 1 when the weight layout has no such
-    /// block (row tests and host planning).
+    /// Builds the table for `cards` devices. `k_align` is the quantization block width along K
+    /// that the column-sharded matrices (`o`, `out`, `down`) must not split. Pass 1 for a weight
+    /// layout with no such block (row tests and host planning).
     pub(crate) fn new(shape: &HostShape, cards: usize, k_align: usize) -> Result<Self, EngError> {
         shape.check()?;
         if cards == 0 {
@@ -375,9 +364,9 @@ impl ShardTable {
         })
     }
 
-    /// The key heads `card` runs in every DeltaNet layer: the FULL set on
-    /// every card (keys replicate; see `new`), so a card's value heads
-    /// always find their `h % total` key channels locally.
+    /// The key heads `card` runs in every DeltaNet layer: the FULL set on every card. Keys
+    /// replicate (see `new`). Thus a card's value heads always find their `h % total` key
+    /// channels locally.
     pub(crate) fn key_heads(&self, card: usize) -> Result<Range<usize>, EngError> {
         self.at(&self.key_heads, card, "DeltaNet key heads")
     }
@@ -387,11 +376,10 @@ impl ShardTable {
         self.at(&self.value_heads, card, "DeltaNet value heads")
     }
 
-    /// The three channel segments of the fused DeltaNet `qkv` projection that
-    /// `card` holds, in the stored channel order: the query channels and key
-    /// channels (REPLICATED in full on every card) and its dealt value
-    /// channels, each as a range inside `conv_dim` (`[key heads | key heads |
-    /// value heads]` channels).
+    /// The three channel segments of the fused DeltaNet `qkv` projection that `card` holds, in
+    /// stored channel order. They are the query and key channels (REPLICATED in full on every card)
+    /// and the dealt value channels. Each segment is a range inside `conv_dim`
+    /// (`[key heads | key heads | value heads]` channels).
     pub(crate) fn delta_qkv_segments(&self, card: usize) -> Result<[Range<usize>; 3], EngError> {
         let values = self.value_heads(card)?;
         let key_width = self.total_key_heads * self.key_dim;
@@ -410,8 +398,8 @@ impl ShardTable {
         Ok(values.start * self.value_dim..values.end * self.value_dim)
     }
 
-    /// The columns of the DeltaNet `out` projection `card` multiplies; its
-    /// result is a partial hidden row.
+    /// The columns of the DeltaNet `out` projection `card` multiplies. Its result is a partial
+    /// hidden row.
     pub(crate) fn delta_out_cols(&self, card: usize) -> Result<Range<usize>, EngError> {
         self.delta_z_rows(card)
     }
@@ -440,8 +428,8 @@ impl ShardTable {
         Ok(run.start * self.head_dim..run.end * self.head_dim)
     }
 
-    /// The intermediate values of every routed expert that `card` computes;
-    /// the same range cuts its `gate`/`up` rows and its `down` columns.
+    /// The intermediate values of every routed expert that `card` computes. The same range cuts its
+    /// `gate`/`up` rows and its `down` columns.
     pub(crate) fn expert_inter(&self, card: usize) -> Result<Range<usize>, EngError> {
         self.at(&self.inter, card, "expert intermediate")
     }
@@ -451,8 +439,8 @@ impl ShardTable {
         self.at(&self.shared_inter, card, "shared intermediate")
     }
 
-    /// The vocabulary rows of the output head that `card` computes; the token
-    /// id of a local row is the range start plus the local index.
+    /// The vocabulary rows of the output head that `card` computes. The token id of a local row is
+    /// the range start plus the local index.
     pub(crate) fn head_rows(&self, card: usize) -> Result<Range<usize>, EngError> {
         self.at(&self.vocab, card, "vocabulary")
     }
@@ -463,7 +451,7 @@ impl ShardTable {
 pub(crate) enum ShardLoad {
     /// The whole tensor, replicated (norms, router, per-head vectors).
     Whole,
-    /// Only card 0 loads it (the embedding table; its row is broadcast).
+    /// Only card 0 loads the embedding table. Its row is broadcast.
     CardZeroOnly,
     /// This card's slice, in GGUF axis order.
     Sliced(SliceSpec),
@@ -478,14 +466,12 @@ fn as_u64(range: Range<usize>) -> Range<u64> {
     range.start as u64..range.end as u64
 }
 
-/// The load plan of one card over the whole inventory: every tensor the
-/// model holds, classified whole, card-0-only, or sliced by the table's
-/// ranges for its role. GGUF axes are `dims[0]` = row length (the input
-/// width a column-sharded matrix is cut along) and `dims[1]` = rows (the
-/// output width a row-sharded matrix is cut along), with expert stacks
-/// cut inside every plane. The union of all cards' slices of a tensor is
-/// the tensor, and the 1-card plan is `Whole` everywhere except the
-/// embedding, which its one card owns either way.
+/// The load plan of one card over the whole inventory. It classifies every model tensor as whole,
+/// card-0-only, or sliced by the table's ranges for its role. GGUF axis `dims[0]` is row length
+/// (the input width along which a column-sharded matrix is cut). Axis `dims[1]` is rows (the output
+/// width along which a row-sharded matrix is cut). Expert stacks are cut inside every plane. The
+/// union of all cards' slices of a tensor is the tensor. The 1-card plan is `Whole` everywhere
+/// except the embedding, which its one card owns either way.
 pub(crate) fn shard_loads(
     table: &ShardTable,
     inventory: &Inventory,
@@ -567,14 +553,12 @@ pub(crate) struct HeadCandidate {
     pub(crate) logit: f32,
 }
 
-/// The winner over per-card candidates, by the one argmax rule of the
-/// engine (`family::sampler` and the device `beats()` in
-/// `native/resident/step_params.cu`): the largest value, the lowest token
-/// id on a tie, and a NaN never wins. Candidates carry global token ids,
-/// so the rule needs no shard knowledge; an empty or all-NaN set has no
-/// winner, matching the device kernel's no-candidate result. Because the
-/// rule is a strict total order on (value, id) pairs, the winner equals
-/// the unsplit argmax over the same logits.
+/// The winner over per-card candidates, by the one argmax rule of the engine (`family::sampler`
+/// and device `beats()` in `native/resident/step_params.cu`). The largest value wins, the lowest
+/// token id wins on a tie, and a NaN never wins. Candidates carry global token ids, so the rule
+/// needs no shard knowledge. An empty or all-NaN set has no winner, matching the device kernel's
+/// no-candidate result. The rule is a strict total order on (value, id) pairs. Thus the winner
+/// equals the unsplit argmax over the same logits.
 #[cfg_attr(
     not(test),
     expect(

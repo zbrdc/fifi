@@ -1,11 +1,11 @@
-//! Device tests of the many-rows entries: N rows in one launch carry the bytes of N launches of
-//! one row, for the conv, the delta recurrence, the attention preparation, the KV8 append and the
-//! KV8 decode attention, at the Qwen3.6 geometry. A host without a device skips them. The device
-//! suite runs with `--test-threads=1`.
+//! Device tests of the many-rows entries at the Qwen3.6 geometry. N rows in one launch carry the
+//! bytes of N launches of one row. This covers the conv, the delta recurrence, the attention
+//! preparation, the KV8 append and the KV8 decode attention. A host without a device skips them.
+//! The device suite runs with `--test-threads=1`.
 //!
-//! Every comparison is on bytes: the single-row run is the existing entry of the same name on the
-//! row's own inputs, the many-rows run is one launch over all rows, and the two start from copies
-//! of the same bytes. The timing test prints the kernel time at 1, 4 and 8 rows.
+//! Every comparison is on bytes. The single-row run is the existing entry of the same name on the
+//! row's own inputs. The many-rows run is one launch over all rows. Both runs initialize from
+//! copies of the same bytes. The timing test prints the kernel time at 1, 4 and 8 rows.
 
 use super::{
     Append16MultiCall, AppendMultiCall, ConvMultiCall, DecodeGemmaMultiCall, DecodeMultiCall,
@@ -834,8 +834,8 @@ fn gemma_rows_in_one_launch_are_the_bytes_of_single_row_launches() {
 }
 
 /// One launch of `kv_lens.len()` Bolt rows against the same rows one at a time. The part buffer
-/// holds exactly what the call needs and each path has its own sentinels, so a slot one path never
-/// wrote reads differently from the other path's.
+/// holds exactly what the call needs, and each path has its own sentinels. Thus a slot one path
+/// never wrote reads differently from the other path's.
 fn gemma_compare(
     rig: &Rig,
     rng: &mut Rng,
@@ -1181,8 +1181,8 @@ fn zero_row(rig: &Rig) -> RowBuffers {
     }
 }
 
-/// Bolt window layers: rows append one token per step and attend over a ring that wraps for real
-/// (positions run past the ring and past the cells), the position word driving append and decode.
+/// Bolt window layers: rows append one token per step and attend over a ring that wraps for real.
+/// Positions run past the ring and past the cells, and the position word drives append and decode.
 #[test]
 fn a_ring_wraps_in_the_rows_path_driven_by_append() {
     if !testkit::device_present("ring wrap through append and decode, many rows") {
@@ -1313,8 +1313,8 @@ fn ring_wrap_case(rig: &Rig, window: usize, ring: usize) {
     assert_rows_equal(rig, &many, &single, "ring planes after the wrap");
 }
 
-/// Sessions of different sizes in one window: each row's planes hold its own cells, and the
-/// append and the Gemma decode of one launch read the row's own cell count.
+/// Sessions of different sizes in one window: each row's planes hold its own cells. The append
+/// and the Gemma decode of one launch read the row's own cell count.
 #[test]
 fn rows_of_different_cells_are_the_bytes_of_single_row_launches() {
     if !testkit::device_present("many rows of different cells") {
@@ -1499,9 +1499,9 @@ fn set_step_words(rig: &Rig, step: &DeviceBuffer, pos: i32, kv_len: i32) {
     step.write_at(&rig.stream, 0, &bytes).expect("step words");
 }
 
-/// Sessions of different sizes in one window of the Qwen3.6 entries: the attention preparation, the
-/// q8 decode and the fp16 append and decode read each row's own cells. A row whose position or
-/// length is past ITS cells is refused alone while a larger row at the same position is not.
+/// Sessions of different sizes in one window of the Qwen3.6 entries. Attention preparation, q8
+/// decode, and fp16 append and decode read each row's own cells. A row whose position or length is
+/// past ITS cells is refused alone. A larger row at the same position is not refused.
 #[test]
 fn rows_of_different_cells_on_the_qwen_entries_are_the_bytes_of_single_row_launches() {
     if !testkit::device_present("many rows of different cells on the qwen entries") {
@@ -1831,8 +1831,8 @@ fn rows_of_different_cells_on_the_qwen_entries_are_the_bytes_of_single_row_launc
     }
 }
 
-/// A row whose length is out of range is refused alone: its output is NaN and mask 4 reaches its
-/// own step block; the rows around it carry the bytes of their own single-row launches.
+/// A row whose length is out of range is refused alone. Its output is NaN and mask 4 reaches its
+/// own step block. The rows around it carry the bytes of their own single-row launches.
 #[test]
 fn an_out_of_range_gemma_row_is_refused_alone() {
     if !testkit::device_present("an out of range gemma row among valid rows") {
@@ -1945,8 +1945,8 @@ fn part1_bytes(max_splits: usize, head_dim: usize) -> usize {
     8 * max_splits * (2 + head_dim) * 4
 }
 
-/// The Bolt entry at the row limit, in the single-pass and the split-K paths (the split-K scratch
-/// is the largest buffer of any entry: 64 splits for 256 rows).
+/// The Bolt entry at the row limit, in the single-pass and the split-K paths. The split-K scratch
+/// is the largest buffer of any entry: 64 splits for 256 rows.
 #[test]
 fn the_gemma_entry_runs_at_256_rows() {
     if !testkit::device_present("gemma many rows at the row limit") {
@@ -2078,8 +2078,9 @@ fn decode_rows_at_head_dim_128_are_the_bytes_of_single_row_launches() {
     }
 }
 
-/// A malformed table is refused when it is built, and a call whose planes do not hold the geometry
-/// or whose outputs overlap a plane or a step block is refused before any launch.
+/// A malformed table is refused at build time. A call whose planes do not hold the geometry is
+/// refused before any launch. A call whose outputs overlap a plane or a step block is refused
+/// before any launch.
 #[test]
 fn a_malformed_kv_table_or_overlapping_output_is_refused() {
     if !testkit::device_present("malformed kv rows") {
@@ -2206,8 +2207,8 @@ fn a_malformed_table_or_call_is_refused_before_any_launch() {
 
 // ---- timing ----------------------------------------------------------------------------------
 
-/// Kernel time of one launch of `n` rows against `n` launches of one row, per layer step, at 1, 4
-/// and 8 rows. Prints the numbers; asserts nothing about speed.
+/// Kernel time of one launch of `n` rows against `n` launches of one row, per layer step, at 1,
+/// 4 and 8 rows. Prints the numbers. Asserts nothing about speed.
 #[test]
 fn kernel_time_at_one_four_and_eight_rows() {
     if !testkit::device_present("many rows kernel time") {
@@ -2451,7 +2452,7 @@ fn upload_row16(rig: &Rig, row: &Row16Bytes) -> Row16Buffers {
     }
 }
 
-/// The table record of an fp16 row; the scale fields are not read and name the first words of
+/// The table record of an fp16 row. The scale fields are not read and name the first words of
 /// the planes.
 fn kv_row16(buffers: &Row16Buffers) -> KvRow<'_> {
     KvRow {
@@ -2976,9 +2977,9 @@ fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
     );
 }
 
-/// The layer kind without the per-head query and key norms: the rope turns the projection as it
-/// is. The single-row entry is the reference of the many-rows one, and the first query head of
-/// the first row is the host rotation of the same projection floats.
+/// The layer kind without per-head query and key norms: the rope turns the projection as is. The
+/// single-row entry is the reference of the many-rows one. The first query head of the first row is
+/// the host rotation of the same projection floats.
 #[test]
 fn attn_prep_without_norms_matches_single_row_and_the_host_rotation() {
     if !testkit::device_present("attn_prep_without_norms_matches_single_row_and_the_host_rotation")

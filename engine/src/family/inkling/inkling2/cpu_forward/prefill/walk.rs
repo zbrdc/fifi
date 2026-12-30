@@ -1,10 +1,11 @@
 //! Unified single-stream Inkling CUDA prefill driven by the shared `family::step::recipe::Walk`.
 //!
-//! Every prefill stage — chunk embedding gather (`step::tail::Tail`), depth-attention seeding,
-//! pass mark/rewind and residual seal/add (`step::depth::Depth`), attention & MLP controllers,
-//! relative attention, device-only grouped MoE routing (`DeferredRoute`), and output short
-//! convolutions — runs on one CUDA stream (`ResidentAttention::stream()`) with zero cross-stream
-//! `cudaEventRecord` / `cudaStreamWaitEvent` edges and zero per-visit MoE host syncs.
+//! Every prefill stage runs on one CUDA stream (`ResidentAttention::stream()`). Those stages are
+//! chunk embedding gather (`step::tail::Tail`), depth-attention seeding, and pass mark/rewind
+//! and residual seal/add (`step::depth::Depth`). The remaining stages are attention & MLP
+//! controllers, relative attention, device-only grouped MoE routing (`DeferredRoute`), and output
+//! short convolutions. Execution uses zero cross-stream `cudaEventRecord` / `cudaStreamWaitEvent`
+//! edges and zero per-visit MoE host syncs.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -58,13 +59,13 @@ use crate::kernels::cuda::{
 
 const WORD: usize = size_of::<f32>();
 const CONV_PAST: usize = PrepShape::TAPS - 1;
-/// Constant rows per visit: three attention queries (0..3) and norms (3..6), the MLP query (6)
-/// and norm (7); banked visits add the three attention control queries (8..11) and the MLP
-/// control query (11).
+/// Constant rows per visit: three attention queries (0..3) and norms (3..6), plus the MLP query (6)
+/// and norm (7). Banked visits add the three attention control queries (8..11) and the MLP control
+/// query (11).
 const CONSTANTS: usize = 12;
 
-/// Rows of the next projection launch, of `left` rows and a stage of `capacity`: the
-/// tensor-core GEMM takes all it can hold, the exact kernels a whole prompt tile or what is left.
+/// Rows of the next projection launch, from `left` rows and a stage of `capacity`. The tensor-core
+/// GEMM takes all it can hold. The exact kernels take a whole prompt tile or the remaining rows.
 /// Each row's outputs do not depend on the count.
 fn projection_rows(left: usize, capacity: usize, tensor_core: bool) -> usize {
     let rows = left.min(capacity);
@@ -137,10 +138,10 @@ struct LayerAttnConst {
     mlp_sconv_off: usize,
 }
 
-/// Pre-resolved constant slab uploaded once per pooled [`UnifiedPrefill`]:
+/// Pre-resolved constant slab uploaded once per pooled [`UnifiedPrefill`]. It holds
 /// `[layers * 12 * width]` visit constants, `[width]` `embed_norm.weight`,
-/// `[layers * 3 * experts]` MoE `[router_bias, gate_scales, down_scales]`, and (when
-/// `PrefillDeviceConv` is on) per-layer `[q_scale | rel_scale]`, `[k_sconv | v_sconv]`,
+/// and `[layers * 3 * experts]` MoE `[router_bias, gate_scales, down_scales]`. For active
+/// `PrefillDeviceConv`, it also holds per-layer `[q_scale | rel_scale]`, `[k_sconv | v_sconv]`,
 /// `attn_sconv.weight`, and `mlp_sconv.weight`.
 struct UnifiedConstants {
     buf: DeviceBuffer,
@@ -785,8 +786,8 @@ impl PendingVisit {
     }
 }
 
-/// Drains the unified stream on early error unwind before stack-local [`PrefillConv`] buffers
-/// drop. Disarmed once ownership moves into `PendingVisit`.
+/// Drains the unified stream on early error unwind before stack-local [`PrefillConv`] buffers drop.
+/// Disarmed after ownership moves into `PendingVisit`.
 struct StreamDrain<'a> {
     stream: &'a DeviceStream,
     armed: bool,
@@ -1707,7 +1708,7 @@ impl Model for PrefillStep<'_> {
     }
 }
 
-/// Verifies every visit of `forward` can execute on [`UnifiedPrefill`] before mutating any
+/// Checks that every visit of `forward` can execute on [`UnifiedPrefill`] before mutating any
 /// sequence or K/V ring state.
 fn can_admit_all_visits(
     forward: &CpuForward,
@@ -1796,10 +1797,10 @@ fn can_admit_all_visits(
     Ok(true)
 }
 
-/// Runs a full grouped prefill chunk through the shared single-stream [`Walk`], reusing
-/// `pooled` when it fits. Returns `Ok(true)` when the chunk completed on the unified walk,
-/// `Ok(false)` before modifying any state when the chunk declines and should fall back to the
-/// host prefill path, or `Err(...)` if a runtime fault occurred after state began advancing.
+/// Runs a full grouped prefill chunk through the shared single-stream [`Walk`] and reuses `pooled`
+/// where it fits. Returns `Ok(true)` for a chunk completed on the unified walk. Returns `Ok(false)`
+/// before modifying any state for a declining chunk that should fall back to the host prefill path.
+/// Returns `Err(...)` for a runtime fault after state began advancing.
 pub(super) struct UnifiedScoreReq<'a> {
     pub(super) selected: &'a [u32],
     pub(super) sampler_vocab: usize,

@@ -75,8 +75,8 @@ pub(crate) struct WholeLayerPromotionOutcome {
 
 /// Shared runtime state accompanying a [`PhaseResidencyController`].
 ///
-/// Tracks only the live promoted layer set and wall-clock reference timestamp; all policy and
-/// EWMA state remains inside [`PhaseResidencyController`].
+/// Tracks only the live promoted layer set and wall-clock reference timestamp. All policy and EWMA
+/// state remains inside [`PhaseResidencyController`].
 #[derive(Clone, Debug)]
 pub(crate) struct PhaseTransitionRuntime {
     pub(crate) controller: PhaseResidencyController,
@@ -358,7 +358,7 @@ pub(crate) trait ResidencyTransitionTarget {
         populated_tokens: usize,
         swap_floor_bytes: u64,
     ) -> Result<KvResizeOutcome, EngError>;
-    /// Contracts physical KV rings back to the initial rung on an empty reset, if configured.
+    /// Contracts physical KV rings back to the initial rung on an empty reset, where configured.
     fn contract_physical_kv_to_initial(&mut self) -> Result<Option<KvResizeOutcome>, EngError>;
 
     /// Promote only within both the device floor and the remaining planned whole-layer bytes.
@@ -370,8 +370,8 @@ pub(crate) trait ResidencyTransitionTarget {
     ) -> Result<WholeLayerPromotionOutcome, (Vec<u32>, EngError)>;
     /// Evicts the specified whole layers (zero host writeback) and returns freed bytes.
     fn evict_whole_layers(&mut self, layers: &[u32]) -> u64;
-    /// Optional hot-expert pre-seeding on `I -> H` when `effective_preseed_fraction > 0`.
-    /// Returns `(preseeded_experts, preseeded_bytes, preseed_ms)`.
+    /// Optional hot-expert pre-seeding on `I -> H` for `effective_preseed_fraction > 0`. Returns
+    /// `(preseeded_experts, preseeded_bytes, preseed_ms)`.
     fn preseed_decode_cache(
         &mut self,
         _fraction: f64,
@@ -383,9 +383,9 @@ pub(crate) trait ResidencyTransitionTarget {
 
 /// Transactionally grows progressive physical KV rings to cover `needed_tokens`.
 ///
-/// Synchronizes device readers, snapshots cache warmth, releases transient workspace, clears
-/// disposable cache, evicts lowest-priority whole layers only if required for headroom, and
-/// restores the disposable cache cleanly if the resize fails.
+/// Synchronizes device readers, snapshots cache warmth, releases transient workspace, and clears
+/// the disposable cache. It evicts lowest-priority whole layers only as required for headroom. On
+/// resize failure, it restores the disposable cache cleanly.
 pub(crate) fn execute_kv_growth<T: ResidencyTransitionTarget>(
     runtime: Option<&mut PhaseTransitionRuntime>,
     target: &mut T,
@@ -477,8 +477,9 @@ pub(crate) fn execute_kv_growth<T: ResidencyTransitionTarget>(
 /// Coordinates progressive KV growth and Arm J `DecodeAdaptiveCache -> PrefillWholeLayer`
 /// promotion in one transactional pass, avoiding redundant cache refill/clear cycles.
 ///
-/// If promotion fails or is interrupted mid-transfer, every partially promoted layer from this
-/// transaction is evicted, the disposable cache is rebuilt, and controller mode remains unchanged.
+/// On promotion failure or mid-transfer interruption, every partially promoted layer from this
+/// transaction is evicted. In that case, the disposable cache is rebuilt, and controller mode
+/// remains unchanged.
 pub(crate) fn execute_prefill_transition<T: ResidencyTransitionTarget>(
     mut runtime: Option<&mut PhaseTransitionRuntime>,
     target: &mut T,
@@ -816,8 +817,8 @@ fn run_decode_demotion<T: ResidencyTransitionTarget>(
 }
 
 /// Applies an already-committed turn-boundary [`PhaseDecision`] transactionally across
-/// [`ResidencyTransitionTarget`] and [`PhaseTransitionRuntime`], rolling back controller mode if
-/// promotion fails on device.
+/// [`ResidencyTransitionTarget`] and [`PhaseTransitionRuntime`]. On device promotion failure, it
+/// rolls back controller mode.
 pub(crate) fn execute_phase_decision<T: ResidencyTransitionTarget>(
     runtime: Option<&mut PhaseTransitionRuntime>,
     target: &mut T,

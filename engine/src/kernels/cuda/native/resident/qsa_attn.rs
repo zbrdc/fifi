@@ -3,17 +3,17 @@
 //! `native::resident`, so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - The entry is called only through `CudaContext::launch_on`, on the owning thread and under
-//!   the dispatch guard. It only enqueues and returns the launch status.
-//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. Sizes,
-//!   alignment and disjointness (`super::Span`) are proved again here on the extents the kernels
-//!   touch; the C entry repeats the checks on the addresses.
-//! - `pos` and `status` may be absent; an absent one is passed as null.
+//! - Only `CudaContext::launch_on` calls the entry, on the owning thread and under the dispatch
+//!   guard. It only enqueues and returns the launch status.
+//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. This file
+//!   proves sizes, alignment, and disjointness (`super::Span`) again on the extents the kernels
+//!   touch. The C entry repeats the checks on the addresses.
+//! - `pos` and `status` may be absent. The entry receives null for an absent argument.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
-//! - The argument struct is a live local that the entry reads only during the call. Its
-//!   `repr(C)` mirror is private here and pinned by a `const` assert to the field order of
-//!   `qsa_attn.h`. No raw pointer and no unsafe function leaves this module.
+//! - The argument struct is a live local that the entry reads only during the call. Its `repr(C)`
+//!   mirror is private here and pinned by a `const` assert to the field order of `qsa_attn.h`. No
+//!   raw pointer and no unsafe function leaves this module.
 
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
@@ -81,9 +81,9 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// The geometry of one call: `m` tokens, `n_head` query heads over `n_kv_head` kv heads of 256, a
-/// cache of `rows` positions, blocks of `ratio`, at most `budget_blocks` chosen blocks per token,
-/// `max_splits` splits per kv head and token.
+/// The geometry of one call. It gives `m` tokens, and `n_head` query heads over `n_kv_head` kv
+/// heads of 256. It gives a cache of `rows` positions and blocks of `ratio`. It gives at most
+/// `budget_blocks` chosen blocks per token, and `max_splits` splits per kv head and token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::kernels::cuda) struct QsaAttnDims {
     pub(in crate::kernels::cuda) m: usize,
@@ -95,8 +95,8 @@ pub(in crate::kernels::cuda) struct QsaAttnDims {
     pub(in crate::kernels::cuda) max_splits: usize,
 }
 
-/// The bytes each range of a call touches. `gates` is the query and gate columns of one
-/// projection row; `QsaAttnDims::proj_bytes` gives the extent of all `m` rows.
+/// The bytes each range of a call touches. `gates` is the query and gate columns of one projection
+/// row. `QsaAttnDims::proj_bytes` gives the extent of all `m` rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::kernels::cuda) struct QsaAttnBytes {
     pub(in crate::kernels::cuda) q: usize,
@@ -108,7 +108,7 @@ pub(in crate::kernels::cuda) struct QsaAttnBytes {
 }
 
 impl QsaAttnDims {
-    /// True when every dimension is inside the limits of `qsa_attn.h`.
+    /// Reports whether every dimension is inside the limits of `qsa_attn.h`.
     pub(in crate::kernels::cuda) fn inside(self) -> bool {
         (1..=QSA_MAX_M).contains(&self.m)
             && (1..=QSA_ATTN_MAX_KV_HEADS).contains(&self.n_kv_head)
@@ -172,7 +172,7 @@ pub(in crate::kernels::cuda) struct QsaAttnRaw<'a> {
     pub(in crate::kernels::cuda) part: RawRange<'a>,
     pub(in crate::kernels::cuda) out: RawRange<'a>,
     pub(in crate::kernels::cuda) status: Option<RawRange<'a>>,
-    /// True when the caches hold f32 keys and values (`kv_f32` of `qsa_attn.h`).
+    /// Reports whether the caches hold f32 keys and values (`kv_f32` of `qsa_attn.h`).
     pub(in crate::kernels::cuda) kv_f32: bool,
 }
 

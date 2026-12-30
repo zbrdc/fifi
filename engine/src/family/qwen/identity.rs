@@ -1,15 +1,14 @@
 //! The `qwen` family: which of its models a checkpoint is, and which executor serves it.
 //!
-//! The family is the lineage; a [`FamilySpec`] names one model of it. A model is identified from
-//! its checkpoint, never named by the operator and never by an architecture string alone: the
+//! The family is the lineage. A [`FamilySpec`] names one model of it. A model is identified from
+//! its checkpoint, never named by the operator and never by an architecture string alone. The
 //! `qwen4exp` GGUF architecture is shared by every model of the next shape. A `config.json`
-//! `model_type` names a candidate, and the geometry the file declares must be that model's
-//! exactly, with the tensor inventory in agreement; a GGUF of the next shape is identified by
-//! the geometry its metadata and tensor table declare. A geometry that matches no model, or a
-//! `model_type` whose geometry is another model's, is refused with the differences named. The
-//! executor follows from the model's execution [`Shape`], and the loaders read every dimension
-//! from the checkpoint: a spec's dimensions are a reference and a test oracle, never what a
-//! step reads.
+//! `model_type` names a candidate. The geometry that file declares must be that model's exactly,
+//! with the tensor inventory in agreement. A GGUF of the next shape is identified by the geometry
+//! its metadata and tensor table declare. A geometry that matches no model, or a `model_type`
+//! whose geometry is another model's, is refused with the differences named. The executor follows
+//! from the model's execution [`Shape`], and the loaders read every dimension from the checkpoint.
+//! A spec's dimensions are a reference and a test oracle, never what a step reads.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -66,8 +65,8 @@ pub fn shape_of(spec: &FamilySpec) -> Shape {
     }
 }
 
-/// The model whose `model_type` is among `seen`; `None` when none is. Shared model types
-/// between two models are refused by the spec tests.
+/// The model whose `model_type` is among `seen`, or `None` for no match. Shared model types between
+/// two models are refused by the spec tests.
 pub fn by_model_type(seen: &[String]) -> Option<&'static FamilySpec> {
     QWEN_VARIANTS.iter().find(|spec| {
         seen.iter()
@@ -86,8 +85,8 @@ pub fn by_architecture(architecture: &str) -> Option<&'static FamilySpec> {
     }
 }
 
-/// The model of `shape` whose geometry is exactly `dims`; `Err` names every candidate's
-/// differences when none matches.
+/// The model of `shape` whose geometry is exactly `dims`. For no match, `Err` names every
+/// candidate's differences.
 pub(in crate::family::qwen) fn by_dims(
     dims: &Dims,
     shape: Shape,
@@ -134,9 +133,9 @@ pub(crate) fn protocol_of(spec: &FamilySpec) -> ChatProtocol {
     }
 }
 
-/// The protocol of the next-shape model a `config.json` declares. Geometry alone: a starter that
-/// has already taken its weights (a pack, a GGUF) is bound from what the checkpoint declares of
-/// itself, not from an inventory it may not keep in the stock layout.
+/// The protocol of the next-shape model a `config.json` declares. This uses geometry alone. A
+/// starter that has already taken its weights (a pack, a GGUF) is bound from what the checkpoint
+/// declares of itself. It is not bound from an inventory it may not keep in the stock layout.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -145,9 +144,9 @@ pub(crate) fn protocol_of_config(config: &[u8]) -> Result<ChatProtocol, EngError
     Ok(protocol_of(by_dims(&Dims::read(config)?, Shape::Next)?))
 }
 
-/// The protocol of the next-shape model a GGUF's declared geometry identifies. Its callers are
-/// the CUDA start of a GGUF and the GGUF tests; a Metal start widens this when it reads the
-/// geometry.
+/// The protocol of the next-shape model a GGUF's declared geometry identifies. Its callers are the
+/// CUDA start of a GGUF and the GGUF tests. Support for a Metal start widens this cfg upon gaining
+/// geometry reading.
 #[cfg(any(
     test,
     all(feature = "native-cuda", target_os = "linux"),
@@ -169,9 +168,10 @@ pub(crate) fn protocol_of_dir(dir: &Path) -> Result<ChatProtocol, EngError> {
     protocol_of_config(&config)
 }
 
-/// The model of a weights directory: by `config.json` `model_type`, else by the metadata of its
-/// largest weights file of a lineage architecture (for one model, size orders the quantizations
-/// by bits per weight). `Err` names the directory and what was looked for or found.
+/// The model of a weights directory, found by `config.json` `model_type`. Otherwise, it uses the
+/// metadata of the directory's largest weights file of a lineage architecture. (For one model, size
+/// orders the quantizations by bits per weight.) `Err` names the directory and what was looked for
+/// or found.
 pub fn identify(model_dir: &Path) -> Result<&'static FamilySpec, EngError> {
     let inspection = inspect::inspect(model_dir, model_dir)?;
     if let Some(spec) = by_model_type(&inspection.config_model_types) {
@@ -235,8 +235,8 @@ fn names_no_model(model_dir: &Path, inspection: &inspect::ModelInspection) -> En
 }
 
 /// The model a `config.json` names, with its geometry and its tensor inventory checked. A
-/// hybrid-shape model has no geometry reader yet and is taken by its model type alone; its
-/// loader checks every field it reads.
+/// hybrid-shape model has no geometry reader yet and is taken by its model type alone. Its loader
+/// checks every field it reads.
 fn from_config(
     model_dir: &Path,
     spec: &'static FamilySpec,
@@ -299,7 +299,7 @@ fn from_config(
     Ok(spec)
 }
 
-/// The tensor names a `model.safetensors.index.json` maps; a file without a `weight_map` names
+/// The tensor names a `model.safetensors.index.json` maps. A file without a `weight_map` names
 /// none, which the inventory check refuses.
 fn tensor_names(index: &Path) -> Result<Vec<String>, EngError> {
     let text = std::fs::read_to_string(index)
@@ -323,7 +323,7 @@ pub(in crate::family::qwen) fn gguf_dims(path: &std::path::Path) -> Result<Dims,
 
 impl Dims {
     /// The lineage fields of the geometry with the checkpoint's value and the spec's where they
-    /// differ; empty when the checkpoint has the spec's geometry.
+    /// differ. Empty for a checkpoint that has the spec's geometry.
     pub(in crate::family::qwen) fn differences_from(&self, spec: &FamilySpec) -> Vec<String> {
         let mut differences = Vec::new();
         for (name, seen, want) in [
@@ -419,9 +419,10 @@ impl Dims {
         )
     }
 
-    /// Whether the tensor names of a `config.json` checkpoint satisfy this geometry: every layer
-    /// present once, the PLE block at its layer alone, the n-gram table in its parts and every
-    /// layer's experts counted. `Err` names the first disagreement.
+    /// Whether the tensor names of a `config.json` checkpoint satisfy this geometry. Checks
+    /// that every layer is present once and the PLE block is at its layer alone. Also checks
+    /// that the n-gram table is in its parts and every layer's experts are counted. `Err` names the
+    /// first disagreement.
     pub(in crate::family::qwen) fn check_inventory<'a>(
         &self,
         names: impl IntoIterator<Item = &'a str>,

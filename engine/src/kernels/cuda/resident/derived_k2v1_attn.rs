@@ -367,8 +367,8 @@ impl CudaContext {
     }
 
     /// Evaluates `n_pages` contiguous fitted `(K, V)` `DerivedPage`s in one 3-D launch
-    /// (`blockIdx.z = page_idx`), sharing transform tables when `table_shared` is `true` or
-    /// indexing per-page tables when `false`.
+    /// (`blockIdx.z = page_idx`). It shares transform tables for `table_shared` set to `true`
+    /// and indexes per-page tables for `false`.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "convenience wrapper retained for parity tests")
@@ -391,9 +391,9 @@ impl CudaContext {
         )
     }
 
-    /// Like [`Self::derived_k2v1_attn_gqa_pages`], dispatching the compile-time specialized
-    /// exact `K=2b, V=1b` 4-row contiguous ILP4 kernel when `exact_k2v1` is `true` (which
-    /// raises `status |= 4` fail-closed on any non-uniform page).
+    /// Behaves like [`Self::derived_k2v1_attn_gqa_pages`]. For `exact_k2v1` equal to `true`, it
+    /// dispatches the compile-time specialized exact `K=2b, V=1b` 4-row contiguous ILP4 kernel.
+    /// That kernel raises `status |= 4` fail-closed on any non-uniform page.
     pub(crate) fn derived_k2v1_attn_gqa_pages_with_mode(
         &self,
         stream: &DeviceStream,
@@ -415,8 +415,8 @@ impl CudaContext {
     }
 
     /// Batches `n_pages * n_kv_head` `[page][kvh]` slices in one 3-D launch
-    /// (`grid.z = n_pages * n_kv_head <= 65_535`). Requires `table_shared == false` when
-    /// `n_kv_head > 1`.
+    /// (`grid.z = n_pages * n_kv_head <= 65_535`). For `n_kv_head > 1`, this requires
+    /// `table_shared == false`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn derived_k2v1_attn_gqa_heads_with_mode(
         &self,
@@ -1717,8 +1717,8 @@ impl CudaContext {
         })
     }
 
-    /// Reduces `V` shape variance (when `is_v`), runs reverse water-filling (or uniform when
-    /// `uniform_bits`) bit allocation, builds `perm`, and packs `inv8`/`aux` tables on device.
+    /// For `is_v`, reduces `V` shape variance. Runs reverse water-filling bit allocation (or
+    /// uniform for `uniform_bits`), builds `perm`, and packs `inv8`/`aux` tables on device.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn derived_kv_finish_table(
         &self,

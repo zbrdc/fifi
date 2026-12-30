@@ -2,13 +2,13 @@
 //! (`native/prefill/gemm_q.cu`): [`CudaContext::gemm_q_quantize`] and
 //! [`CudaContext::gemm_q_dense`].
 //!
-//! All supported weight formats (`Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q3_K`, `NVFP4`, the
+//! All supported weight formats read native GGUF block layouts directly without repacking. These
+//! formats are `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q3_K`, and `NVFP4`. They also include the
 //! `K=256` codebook types `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ3_S`, `IQ2_S`, `IQ4_XS`,
-//! `IQ1_M`, and the `K=128` types `Q4_0`, `IQ4_NL`, `Q2_0`, `MXFP4`) read native GGUF block
-//! layouts directly without repacking and share ONE universal packed Q8_1 activation buffer
-//! produced by [`CudaContext::gemm_q_quantize`].
-//! Both launches allocate no device memory, hold no mutable global device state, and are safe
-//! under CUDA Graph capture.
+//! and `IQ1_M`. They also include the `K=128` types `Q4_0`, `IQ4_NL`, `Q2_0`, and `MXFP4`. All
+//! formats share ONE universal packed Q8_1 activation buffer produced by
+//! [`CudaContext::gemm_q_quantize`]. Both launches allocate no device memory, hold no mutable
+//! global device state, and are safe under CUDA Graph capture.
 //!
 //! Every refusal is a `BadRequest` tagged `gemm_q: <rule>` and occurs before any native call so a
 //! bad argument can never latch the CUDA backend.
@@ -109,9 +109,9 @@ impl GemmQType {
 
     /// Maps a default-enabled [`QuantType`] onto its `gemm_q` variant.
     ///
-    /// Codebook types are enabled for prefill via [`Self::of_prefill`] (default on; set
-    /// `FIFI_CUDA_GEMM_Q_CODEBOOK=0` to roll back), keeping callers of [`Self::of`] that assume
-    /// 16-column matvec fallback (such as `dflash2`) on their existing path.
+    /// [`Self::of_prefill`] enables codebook types for prefill by default. That separation keeps
+    /// callers of [`Self::of`] that assume 16-column matvec fallback (such as `dflash2`) on their
+    /// existing path. Set `FIFI_CUDA_GEMM_Q_CODEBOOK=0` to roll back.
     pub(crate) fn of(ty: QuantType) -> Option<Self> {
         match ty {
             QuantType::Q50 => Some(Self::Q50),
@@ -170,10 +170,10 @@ impl GemmQType {
     }
 
     /// Whether `k` is enabled for model prefill dispatch on this weight format and device.
-    /// Qualified `sm_86` cards enable sub-256 `Q5_0`/`Q8_0`/`Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4`
-    /// (`K=64`) and `NVFP4` (`K=128`) by default (`FIFI_CUDA_GEMM_Q_SUB256=0` rolls back);
-    /// other Ampere+ cards keep legacy gates (`K=256` for `Q5_0`/`Q8_0`/`NVFP4`, `K=128` for
-    /// `Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4`) unless `FIFI_CUDA_GEMM_Q_SUB256=1` is set.
+    /// Qualified `sm_86` cards enable sub-256 `Q5_0`/`Q8_0`/`Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4` (`K=64`)
+    /// and `NVFP4` (`K=128`) by default. `FIFI_CUDA_GEMM_Q_SUB256=0` rolls back. Other Ampere+
+    /// cards keep legacy gates (`K=256` for `Q5_0`/`Q8_0`/`NVFP4`, `K=128` for
+    /// `Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4`) without `FIFI_CUDA_GEMM_Q_SUB256=1`.
     pub(crate) fn prefill_k_valid(self, ctx: &CudaContext, k: usize) -> bool {
         let g = match self {
             Self::Q50 | Self::Q80 | Self::Nvfp4 if !sub256_prefill_enabled(ctx) => K_GRID,
@@ -287,7 +287,7 @@ pub(crate) fn q5k_prefill_enabled() -> bool {
 /// - `FIFI_CUDA_GEMM_Q_SUB256=0` rolls back to legacy gates (`K=256` for `Q5_0`/`Q8_0`/`NVFP4`,
 ///   `K=128` for `Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4`) on every card.
 /// - `FIFI_CUDA_GEMM_Q_SUB256=1` opts in on any Ampere+ card (`sm_80+`).
-/// - Unset enables automatically on qualified `sm_86` hardware; other architectures stay on the
+/// - Unset enables automatically on qualified `sm_86` hardware. Other architectures stay on the
 ///   legacy gates until qualified on hardware.
 ///
 /// Malformed or non-UTF-8 overrides warn and fail closed to `false`.
@@ -586,16 +586,16 @@ pub(crate) fn dense_serves<W: NativeBlocks + ?Sized>(ctx: &CudaContext, weight: 
     dense_product(ctx, weight).is_some()
 }
 
-/// Dense product selected before preparing the activation. Both consume the original f32
-/// rows; only GemmQ packs them into its own scratch. Neither reads the matvec's Q8_1 rows.
+/// Dense product selected before preparing the activation. Both consume the original f32 rows. Only
+/// GemmQ packs them into its own scratch. Neither reads the matvec's Q8_1 rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DenseProduct {
     GemmQ,
     GemmDq,
 }
 
-/// Resolve the existing static prefill policy once. An ineligible weight stays on matvec;
-/// a launch or scratch error after selection is never a reason to retry with other arithmetic.
+/// Resolve the existing static prefill policy once. An ineligible weight stays on matvec. A launch
+/// or scratch error after selection is never a reason to retry with other arithmetic.
 pub(crate) fn dense_product<W: NativeBlocks + ?Sized>(
     ctx: &CudaContext,
     weight: &W,
@@ -1148,8 +1148,8 @@ pub(crate) struct HostIds<'h> {
     pub(crate) expert_bounds: &'h [i32],
 }
 
-/// Validated, constructor-only routed-expert id tables produced by
-/// [`CudaContext::gemm_q_build_ids`], [`GemmQIds::from_host`], or [`GemmQIds::wrap`].
+/// Checked, constructor-only routed-expert id tables produced by [`CudaContext::gemm_q_build_ids`],
+/// [`GemmQIds::from_host`], or [`GemmQIds::wrap`].
 pub(crate) struct GemmQIds<'b> {
     shape: GemmQIdsShape,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1325,8 +1325,8 @@ impl<'b> GemmQIds<'b> {
         })
     }
 
-    /// Validates invariants over `span` without uploading (wrapping an already-uploaded table
-    /// for adjacent bank/cold spans).
+    /// Checks invariants over `span` without uploading (wrapping an already-uploaded table for
+    /// adjacent bank/cold spans).
     pub(crate) fn wrap(
         shape: GemmQIdsShape,
         host: HostIds<'_>,
@@ -1362,7 +1362,8 @@ impl<'b> GemmQIds<'b> {
         &self.expert_bounds
     }
 
-    /// Guarded `ids_g` buffer when built with zero-weight dummy-slot filtering (`weights: Some`).
+    /// Returns the guarded `ids_g` buffer for a build with zero-weight dummy-slot filtering
+    /// (`weights: Some`).
     pub(crate) fn inactive_ids_g(&self) -> Option<DeviceRange<'b>> {
         self.inactive_ids_g
     }
@@ -1394,8 +1395,8 @@ pub(crate) struct GemmQMmidCall<'b> {
 }
 
 impl CudaContext {
-    /// Guards router ids into `ids_g` and builds compact `expert_bounds`, `ids_dst`, and
-    /// `ids_src1` on `stream`, returning a validated [`GemmQIds`] handle.
+    /// Guards router ids into `ids_g` and builds compact `expert_bounds`, `ids_dst`, and `ids_src1`
+    /// on `stream`, returning a checked [`GemmQIds`] handle.
     pub(crate) fn gemm_q_build_ids<'b>(
         &self,
         stream: &DeviceStream,
@@ -1404,10 +1405,10 @@ impl CudaContext {
         self.gemm_q_build_ids_weighted(stream, call, None)
     }
 
-    /// Guards router ids into `ids_g` with optional router `weights` (`[m][top_k] f32`). When
-    /// `weights` is `Some`, slots with weight `0.0` are filtered out as inactive (`-1`) before
-    /// range/duplicate validation and expert-bounds compaction, allowing duplicate or padded
-    /// zero-weight dummy slots without faulting.
+    /// Guards router ids into `ids_g` with optional router `weights` (`[m][top_k] f32`). For
+    /// `weights` set to `Some`, this call filters out slots with weight `0.0` as inactive (`-1`)
+    /// before range/duplicate validation and expert-bounds compaction. This allows duplicate
+    /// or padded zero-weight dummy slots without faulting.
     pub(crate) fn gemm_q_build_ids_weighted<'b>(
         &self,
         stream: &DeviceStream,
@@ -1645,7 +1646,7 @@ impl CudaContext {
     }
 }
 
-/// Validated shape and exact byte capacities of one dense NVFP4 `gemm_q` projection.
+/// Checked shape and exact byte capacities of one dense NVFP4 `gemm_q` projection.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Nvfp4DenseShape {

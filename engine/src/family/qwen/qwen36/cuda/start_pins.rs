@@ -1,9 +1,9 @@
-//! The text pins of the CUDA serve start: the capture setting must reach the step after its
-//! construction and before the return, and the rules must be built from the loaded bundle BEFORE
-//! every device call. The step cannot run on a CPU, so the wiring is pinned on the source text of
-//! `start.rs`, and for the tiered mode also of `tiered_load.rs` and of the capture backstop in
-//! `step.rs`, in the gate's style: comments stripped, whitespace collapsed, so only the real calls
-//! match.
+//! The text pins of the CUDA serve start. The capture setting must reach the step after its
+//! construction and before the return. The rules must be built from the loaded bundle BEFORE every
+//! device call. The step cannot run on a CPU, so the wiring is pinned on the source text of
+//! `start.rs`. For the tiered mode, the wiring is also pinned on `tiered_load.rs` and on the
+//! capture backstop in `step.rs`. The pins use the gate's style: comments stripped, whitespace
+//! collapsed, so only the real calls match.
 
 #[test]
 fn peer_weight_upload_only_reserves_headroom_after_card_states_are_allocated() {
@@ -601,8 +601,8 @@ fn starts_fn_item(line: &str) -> bool {
 }
 
 /// The section text without comments and without string or char literals (the hardened
-/// `gate/run.rs` helper): every stripped piece becomes one space, so a comment cannot satisfy
-/// a pin (lifetimes like `'static` are kept).
+/// `gate/run.rs` helper). Every stripped piece becomes one space, so a comment cannot satisfy a
+/// pin. Lifetimes like `'static` are kept.
 fn code_only(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -628,10 +628,11 @@ fn code_only(text: &str) -> String {
     out
 }
 
-/// The index after the `//` line comment starting at `at` (the newline itself stays): the
-/// gate's own `skip_line_comment` form, copied verbatim — no predicate to invert, the loop
-/// advances on every byte it reads (the 12:16 lesson: a `skip_while(bytes, at, |b| b !=
-/// b'\n')` helper returned at once on the `/` and grew the output without bound).
+/// The index after the `//` line comment starting at `at` (the newline itself stays). This is the
+/// gate's own `skip_line_comment` form, copied verbatim. There is no predicate to invert, and the
+/// loop advances on every byte it reads. In the 12:16 lesson, a
+/// `skip_while(bytes, at, |b| b != b'\n')` helper returned at once on the `/`. It grew the output
+/// without bound.
 fn skip_line_comment(bytes: &[u8], mut at: usize) -> usize {
     while at < bytes.len() && bytes[at] != b'\n' {
         at += 1;

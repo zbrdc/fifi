@@ -1,8 +1,8 @@
 //! Safe launch wrappers for Honeycomb block-table KV8 kernels:
 //! - [`CudaContext::kv8_bt_chunk`]: prefill chunk append into a shared physical block pool.
 //! - [`CudaContext::kv8_bt_append_multi`]: batched multi-row decode append across sequences.
-//! - [`CudaContext::kv8_bt_decode_multi`]: batched multi-row split-KV decode attention (G=4/8,
-//!   D=128/256; G=16, D=128; and G=4, D=512).
+//! - [`CudaContext::kv8_bt_decode_multi`]: batched multi-row split-KV decode attention (G=4/8 with
+//!   D=128/256, G=16 with D=128, and G=4 with D=512).
 //! - [`CudaContext::kv8_bt_copy_block`]: single-launch D2D block copy for CoW partial-tail forks.
 //!
 //! All multi-row entries read `StepParams` (`pos`/`kv_len`/`status`) and `block_table` entries on
@@ -534,9 +534,10 @@ impl CudaContext {
         })
     }
 
-    /// Borrows a pre-populated device descriptor table (uploaded once when the sequence's
-    /// fixed-address `block_table` and `StepParams` buffers were allocated) without enqueueing an
-    /// H2D copy, so CUDA Graph capture sees zero host-to-device descriptor traffic.
+    /// Borrows a pre-populated device descriptor table without enqueueing an H2D copy.
+    /// That table was uploaded once at allocation of the sequence's fixed-address
+    /// `block_table` and `StepParams` buffers. Thus CUDA Graph capture sees zero
+    /// host-to-device descriptor traffic.
     pub(crate) fn kv8_bt_rows_prepopulated<'b>(
         &self,
         table: DeviceRange<'b>,
@@ -964,7 +965,7 @@ impl CudaContext {
     }
 
     /// Queues causal multi-row prefill attention over a shared physical block pool via
-    /// `block_table` (`G=4/8, D=128/256`; `G=16, D=128`; and `G=4, D=512`, zero partial scratch).
+    /// `block_table` (`G=4/8, D=128/256`, `G=16, D=128`, and `G=4, D=512`, zero partial scratch).
     pub(crate) fn kv8_bt_prefill(
         &self,
         stream: &DeviceStream,

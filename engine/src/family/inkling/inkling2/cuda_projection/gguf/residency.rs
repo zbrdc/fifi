@@ -86,7 +86,7 @@ impl PackedLayerMeta {
     }
 }
 
-/// Preferred maximum contiguous DMA chunk when coalescing adjacent Inkling-2 expert copies.
+/// Preferred maximum contiguous DMA chunk for coalescing adjacent Inkling-2 expert copies.
 const INKLING_TRANSFER_CHUNK_BYTES: u64 = 16 << 20;
 
 pub(super) struct ResidentExperts {
@@ -97,8 +97,8 @@ pub(super) struct ResidentExperts {
     layer_tables: BTreeMap<u32, LayerBlockTable>,
     /// Per-layer packed geometry and scalar tensor scales for direct compacted GPU dispatch.
     part_meta: BTreeMap<u32, PackedLayerMeta>,
-    /// The load policy of the load that built this (`kernels::cuda::load_policy`); its
-    /// synchronous reloads drop each layer's pages under it.
+    /// The load policy of the load that built this (`kernels::cuda::load_policy`). Its synchronous
+    /// reloads drop each layer's pages under this policy.
     policy: LoadPolicy,
     /// Shared authoritative [`ResourceLedger`] binding for block-granular expert residency.
     ledger: ExpertLedgerBinding,
@@ -110,22 +110,23 @@ pub(super) fn device_headroom(ctx: &CudaContext) -> Result<u64, EngError> {
     Ok(vram_headroom_for_total(ctx.memory_info()?.total as u64))
 }
 
-/// The host's two figures for the load's rule, read once through the one reader every admission
-/// and the host ledger use (`HostFacts`): what a plan may spend (`HostFacts::spare`) and the
-/// host's memory at the load (`HostFacts::window`: the budget less the other engines' promises).
+/// The host's two figures for the load's rule, read once through the reader that every admission
+/// and the host ledger use (`HostFacts`). The figures are what a plan may spend
+/// (`HostFacts::spare`) and the host's memory at load (`HostFacts::window`, the budget less other
+/// engines' promises).
 fn host_figures() -> Result<(u64, u64), EngError> {
     crate::family::mem::HostFacts::read("Inkling GGUF load policy", "Inkling")
         .map(|host| (host.spare(), host.window()))
 }
 
-/// The rules of this load and whether its mode records (the caller prints its own line after
-/// the load), decided by [`decide`] from the switch row's mode. The unset name and `auto` let
-/// the host's figures choose on an integrated device (`LoadMode::Auto`, the row's default);
-/// `0` is the stock procedure (`LoadPolicy::DISCRETE`, those of every load before the policy
-/// was shared: it asks and prints nothing); `1` takes the rules of the device class (the
-/// integrated rules once past the class question).
-/// On an integrated device the host's figures are printed with the choice, so a forced load
-/// shows what the host would have selected; an unreadable host fails no load.
+/// The rules of this load and whether its mode records, decided by [`decide`] from the switch row's
+/// mode. The caller prints its own line after the load. The unset name and `auto` let the host's
+/// figures choose on an integrated device (`LoadMode::Auto`, the row's default). `0` selects the
+/// stock procedure (`LoadPolicy::DISCRETE`) used by every load before the policy became shared.
+/// That procedure asks and prints nothing. `1` selects the rules of the device class (the
+/// integrated rules after the class question). On an integrated device, the host's figures are
+/// printed with the choice. Thus a forced load shows what the host would have selected. An
+/// unreadable host fails no load.
 fn load_policy(
     ctx: &CudaContext,
     planned_device_bytes: u64,
@@ -298,9 +299,9 @@ impl ResidentExperts {
     /// Packed tensors can have different sizes in each layer. Allocate both
     /// parts before admitting the layer so driver rounding cannot consume headroom.
     ///
-    /// Under the load policy an integrated device evicts the whole file first, retries one
-    /// layer's upload after a device out-of-memory, and drops each layer's pages of the file
-    /// once both of its stacks are on the device (`kernels::cuda::load_policy`).
+    /// Under the load policy (`kernels::cuda::load_policy`), an integrated device first evicts the
+    /// whole file. It then retries one layer's upload after a device out-of-memory. It drops each
+    /// layer's file pages after both of that layer's stacks reach the device.
     pub(super) fn load_packed(
         ctx: &CudaContext,
         experts: u32,
@@ -418,9 +419,9 @@ impl ResidentExperts {
         freed
     }
 
-    /// Re-uploads both packed expert stacks of `layer` directly from the mapped file (used for
-    /// startup rollback if a cold-eviction unlock attempt still could not fit its target, and for
-    /// full layer restoration after per-expert compaction).
+    /// Re-uploads both packed expert stacks of `layer` directly from the mapped file. Startup
+    /// rollback uses this for a cold-eviction unlock attempt that still cannot fit its target. Full
+    /// layer restoration after per-expert compaction also uses this.
     pub(super) fn reload_whole_layer(
         &mut self,
         ctx: &CudaContext,
@@ -431,9 +432,9 @@ impl ResidentExperts {
         self.reload_whole_layer_with_cache_hint(ctx, experts, layer, file, true)
     }
 
-    /// Re-uploads both packed expert stacks of `layer` from `file`, optionally retaining the
-    /// OS page cache (`drop_page_cache = false`) so repeated phase-residency promotions stream
-    /// from warm host RAM over PCIe instead of re-reading NVMe.
+    /// Re-uploads both packed expert stacks of `layer` from `file`. With `drop_page_cache = false`,
+    /// it retains the OS page cache. Thus repeated phase-residency promotions stream from warm host
+    /// RAM over PCIe instead of re-reading NVMe.
     pub(super) fn reload_whole_layer_with_cache_hint(
         &mut self,
         ctx: &CudaContext,
@@ -451,10 +452,11 @@ impl ResidentExperts {
     }
 
     /// Re-uploads both packed expert stacks of `layer` through a double-buffered asynchronous
-    /// [`PinnedUploader`] only if the post-allocation free VRAM respects `headroom`. Returns
-    /// `Ok(true)` when admitted and enqueued, or `Ok(false)` (leaving VRAM untouched with zero
-    /// DMA queued) if the driver-rounded allocation would breach `headroom`. Caller must call
-    /// `uploader.finish()` before launching kernels against the promoted layers.
+    /// [`PinnedUploader`]. It proceeds only for post-allocation free VRAM that respects
+    /// `headroom`. It returns `Ok(true)` after admission and enqueue. A driver-rounded allocation
+    /// that would breach `headroom` makes it return `Ok(false)`, leaving VRAM untouched with zero
+    /// DMA queued. The caller must call `uploader.finish()` before launching kernels against the
+    /// promoted layers.
     pub(super) fn reload_whole_layer_pinned(
         &mut self,
         ctx: &CudaContext,
@@ -507,14 +509,14 @@ impl ResidentExperts {
     }
 
     /// Physically compacts or restores `layer`'s packed expert stacks to hold exactly the experts
-    /// marked `true` in `resident_mask`, returning the signed VRAM delta (`new_bytes - old_bytes`,
-    /// negative when VRAM was freed).
+    /// marked `true` in `resident_mask`. It returns the signed VRAM delta
+    /// (`new_bytes - old_bytes`), which is negative after freeing VRAM.
     ///
     /// - All `false`: delegates to [`Self::evict_whole_layer`].
     /// - All `true`: restores the contiguous full layer (re-enabling `whole_layer` / CUDA Graphs).
     /// - Partial subset (`0 < keep < experts`): compacts kept experts into tighter `DeviceBuffer`s
-    ///   using zero-PCIe GPU device-to-device copy when VRAM headroom permits, falling back to
-    ///   drop-then-upload of only the kept experts from `layer.parts` when VRAM is tight.
+    ///   using zero-PCIe GPU device-to-device copy under sufficient VRAM headroom. Under tight
+    ///   VRAM, it falls back to drop-then-upload of only the kept experts from `layer.parts`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn apply_layer_mask(
         &mut self,
@@ -838,8 +840,9 @@ impl ResidentExperts {
         Ok(block_bytes)
     }
 
-    /// Returns the `[gate_up, down]` device ranges of `id` when it is currently resident in an
-    /// original packed bank (full or compacted), or `Ok(None)` when `id` is evicted (`Nvme`).
+    /// Returns the `[gate_up, down]` device ranges of `id` for an expert currently resident
+    /// in an original packed bank (full or compacted). For an evicted `id` (`Nvme`), it
+    /// returns `Ok(None)`.
     pub(super) fn original_expert_pair(
         &self,
         id: ExpertId,
@@ -863,8 +866,9 @@ impl ResidentExperts {
         ]))
     }
 
-    /// Returns `[gate_up, down]` streaming [`super::streaming::Matrix`] views directly into `id`'s
-    /// GPU-resident packed buffers (zero PCIe DMA), or `Ok(None)` when `id` is evicted (`Nvme`).
+    /// Returns `[gate_up, down]` streaming [`super::streaming::Matrix`] views directly into
+    /// `id`'s GPU-resident packed buffers (zero PCIe DMA). For an evicted `id` (`Nvme`), it
+    /// returns `Ok(None)`.
     pub(super) fn original_expert_matrices(
         &self,
         id: ExpertId,
@@ -1008,7 +1012,8 @@ impl ResidentExperts {
         Ok(true)
     }
 
-    /// Device bytes currently held by `layer`'s resident expert stacks (`0` if not resident).
+    /// Device bytes currently held by `layer`'s resident expert stacks (`0` for a
+    /// non-resident layer).
     pub(super) fn layer_vram_bytes(&self, layer: u32) -> u64 {
         self.banks
             .get(&layer)

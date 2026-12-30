@@ -34,7 +34,7 @@ const IDENTITY_SCHEMA: u32 = 1;
 const RECEIPT_SCHEMA: u32 = 1;
 
 /// What this binary was built from. The versions are the ones the build or the loaded driver
-/// reports; a field no build step or driver has filled yet stays `None`.
+/// reports. A field no build step or driver has filled yet stays `None`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BuildIdentity {
     pub version: &'static str,
@@ -84,7 +84,7 @@ pub struct DeviceRef {
     /// Whether the device shares memory with the host (`cudaDevAttrIntegrated`). `None` means
     /// nobody reported it, and an unknown fact never grants a capability.
     pub integrated: Option<bool>,
-    /// PCIe link (generation, width); `None` when no owner reports one.
+    /// PCIe link (generation, width). It is `None` with no reporting owner.
     pub pcie_link: Option<(u32, u32)>,
 }
 
@@ -122,8 +122,8 @@ impl ExecutionProfile {
     }
 }
 
-/// What one request restored, when it restored anything. The vocabulary is `prefix`,
-/// `kv_disk`, `park`, `checkpoint`; `source_identity_digest` is the source's own identity,
+/// What one request restored, for a request that restored anything. The vocabulary is `prefix`,
+/// `kv_disk`, `park`, and `checkpoint`. `source_identity_digest` is the source's own identity,
 /// which no subsystem reports per request yet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Restoration {
@@ -134,11 +134,11 @@ pub struct Restoration {
 }
 
 /// The terms a subsystem prepares once per load or per request. A term is `null` until the
-/// subsystem that owns it reports it; the name and the shape are fixed now so a report lands
+/// subsystem that owns it reports it. The name and the shape are fixed now so a report lands
 /// without a vocabulary change.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct PreparedTerms {
-    /// A `RecurrenceDescriptor`, once a looped-depth load reports it.
+    /// A `RecurrenceDescriptor`, after a looped-depth load reports it.
     pub recurrence: Option<Value>,
     /// `{ digest, kind }` of real adapter tensors.
     pub adapter: Option<Value>,
@@ -165,7 +165,7 @@ pub struct ExecutionIdentity {
     pub schema: u32,
     pub build: BuildIdentity,
     pub profile_digest: String,
-    /// `None` when the process resolved no numerical identity string.
+    /// `None` for a process that resolved no numerical identity string.
     pub numerical_digest: Option<String>,
     pub prepared: PreparedTerms,
     pub digest: String,
@@ -201,9 +201,9 @@ impl ExecutionIdentity {
         }
     }
 
-    /// The receipt of one request under this identity. Telemetry is recorded, never hashed
-    /// into an identity. The mutable state kinds one job reported sit beside it; absent
-    /// leaves the receipt's wire shape unchanged.
+    /// The receipt of one request under this identity. Telemetry is recorded, never hashed into an
+    /// identity. The mutable state kinds one job reported sit beside it. An absent value leaves the
+    /// receipt's wire shape unchanged.
     #[cfg(any(feature = "server", test))]
     pub(crate) fn receipt(
         &self,
@@ -251,8 +251,8 @@ pub struct ExecutionReceipt {
     pub(crate) state: Option<crate::sched::job::JobState>,
 }
 
-/// The prefix store's restoration term of one job: `None` for a job with no prefix report,
-/// otherwise the tier that served the restore and whether the store matched. A miss is
+/// The prefix store's restoration term of one job. It is `None` for a job with no prefix report.
+/// Otherwise it holds the tier that served the restore and whether the store matched. A miss is
 /// reported, so a deliberate migration is distinguishable from a store that was never asked.
 #[cfg(any(feature = "server", test))]
 pub(crate) fn restoration(prefix: Option<&PrefixReport>) -> Option<Restoration> {
@@ -271,9 +271,9 @@ pub(crate) fn restoration(prefix: Option<&PrefixReport>) -> Option<Restoration> 
 
 static IDENTITY: OnceLock<Option<ExecutionIdentity>> = OnceLock::new();
 
-/// This process's identity, built on the first question, or `None` while the switch is off.
-/// It has no numerical terms until a loaded executor reports them; its decisions are the
-/// capability refusals named by the time it is first asked for.
+/// This process's identity, built on the first question, or `None` while the switch is off. It has
+/// no numerical terms until a loaded executor reports them. Its decisions are the capability
+/// refusals named by the time it is first asked for.
 pub fn process_identity() -> Option<&'static ExecutionIdentity> {
     IDENTITY
         .get_or_init(|| {
@@ -303,12 +303,12 @@ const NUMERICAL_SCHEMA: u32 = 1;
 #[allow(dead_code)]
 const RESIDENCY_SCHEMA: u32 = 1;
 
-/// The arithmetic terms one engine instance loads with. A term is never a tier, slot, device
-/// index, budget or promotion count, so two instances that load the same weights with the same
-/// arithmetic have equal terms whatever their residency (N2). The terms are read once, when
-/// the engine's identity is built, and never again (N1). Every string below carries arithmetic
-/// content only: a store, tier or device label belongs in the residency condition, never in a
-/// term, and a physical switch is not an arithmetic switch (C2).
+/// The arithmetic terms one engine instance loads with. A term is never a tier, slot, device index,
+/// budget, or promotion count. Thus two instances that load the same weights with the same
+/// arithmetic have equal terms regardless of residency (N2). The engine reads the terms once
+/// while building its identity, and never again (N1). Every string below carries arithmetic content
+/// only. A store, tier, or device label belongs in the residency condition, never in a term. A
+/// physical switch is not an arithmetic switch (C2).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[allow(dead_code)]
 pub(crate) struct NumericalTerms {
@@ -342,9 +342,9 @@ pub(crate) struct EngineNumericalIdentity {
 }
 
 impl EngineNumericalIdentity {
-    /// The contract's comparison: two engines have equal numerical identities exactly when
-    /// their digests are equal. Record equality is stricter, because it also compares the
-    /// recorded unproven switches, which gate nothing (C3).
+    /// The contract's comparison: two engines have equal numerical identities for equal digests,
+    /// and only then. Record equality is stricter, because it also compares the recorded unproven
+    /// switches, which gate nothing (C3).
     #[allow(dead_code)]
     pub(crate) fn same_arithmetic(&self, other: &Self) -> bool {
         self.digest == other.digest
@@ -382,7 +382,7 @@ pub(crate) struct TierPlanRecord {
     pub(crate) top_k: usize,
     pub(crate) expert_bytes: u64,
     pub(crate) slots_per_layer: usize,
-    /// Per-layer slot capacities when layers hold heterogeneous counts (`None` for uniform plans).
+    /// Per-layer slot capacities for layers with heterogeneous counts (`None` for uniform plans).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) layer_slots: Option<Vec<usize>>,
     pub(crate) bank_bytes: u64,
@@ -481,8 +481,8 @@ impl From<&crate::family::mem::phase_residency::PhaseResidencyConfig> for Promot
 
 /// The transition priors a load's cost model uses, with the warm-upload prior beside them.
 /// `From<&TransitionCostModel>` leaves the prior empty, because the cost model does not hold
-/// the link and hardware facts it is computed from; a caller that knows it fills it with
-/// [`with_warm_upload_prior`](Self::with_warm_upload_prior).
+/// the link and hardware facts it is computed from. A caller that knows the prior fills it
+/// with [`with_warm_upload_prior`](Self::with_warm_upload_prior).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[allow(dead_code)]
 pub(crate) struct TransitionPriors {
@@ -494,7 +494,7 @@ pub(crate) struct TransitionPriors {
     pub(crate) graph_invalidate_ms: f64,
     pub(crate) alloc_sync_ms: f64,
     pub(crate) temp_headroom_bytes: u64,
-    /// The load's warm-upload prior, when the load knew it.
+    /// The load's warm-upload prior, for a load that knew it.
     pub(crate) warm_upload_prior_gib_s: Option<f64>,
 }
 
@@ -695,7 +695,7 @@ pub(crate) fn push_cuda_delta_switches(switches: &mut Vec<String>, unproven: &mu
 }
 
 /// Canonical R2b prepared term for a non-identity [`crate::family::kv_format::KvTransformMeta`].
-/// Returns `None` when [`KvTransformMeta::is_none`] so stock loads emit no extra term.
+/// Returns `None` for [`KvTransformMeta::is_none`] true, so stock loads emit no extra term.
 #[cfg(any(feature = "server", test))]
 pub(crate) fn kv_transform_term(tx: crate::family::kv_format::KvTransformMeta) -> Option<Value> {
     if tx.is_none() {
@@ -724,10 +724,10 @@ pub(crate) fn kv_transform_term(tx: crate::family::kv_format::KvTransformMeta) -
 }
 
 /// Contract 4 (`doc/explanation/identity-contracts.md` §6): the identity of a step's mutable
-/// session state at a checkpoint. Computed from existing bytes and written to receipts and logs
-/// only (S6): it gates no reuse and changes no saved state. The sampler term (S4) is not
-/// carried yet; `Sampler::state_identity()` has no production reader before the continuation
-/// lane's S2 slice, so this record has no field for it.
+/// session state at a checkpoint. It is computed from existing bytes and written to receipts
+/// and logs only (S6). It gates no reuse and changes no saved state. The sampler term (S4) is not
+/// carried yet. `Sampler::state_identity()` has no production reader before the continuation lane's
+/// S2 slice, so this record has no field for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[allow(dead_code)]
 pub(crate) struct SessionStateIdentity {
@@ -739,11 +739,11 @@ pub(crate) struct SessionStateIdentity {
     pub(crate) fed: u32,
     /// The earliest row any attention visit still stores.
     pub(crate) first_stored_rows: u32,
-    /// Bumped by every rewind, restore or rollback. The hot path carries `(fed, epoch)`; the
+    /// Bumped by every rewind, restore, or rollback. The hot path carries `(fed, epoch)`. The
     /// digests are taken at checkpoints only (S1).
     pub(crate) epoch: u64,
     /// SHA-256 over the KV rows each visit stores of `[first_stored_rows, fed)`, in shape order
-    /// and logical position order (S2). `None` when the checkpoint stores no KV row.
+    /// and logical position order (S2). It is `None` for a checkpoint that stores no KV row.
     pub(crate) kv_digest: Option<String>,
     /// `PoisonChecksum` over the running rings and records: the bytes, not their basis (S3). The
     /// checksum binds the row count beside the bytes. `None` for a pure-attention shape.
@@ -755,8 +755,8 @@ const SESSION_STATE_SCHEMA: u32 = 1;
 
 #[allow(dead_code)]
 impl SessionStateIdentity {
-    /// S5: equal only when shape, rows, epoch and both digests are equal. A different epoch
-    /// means "may differ", never "equal".
+    /// S5: equal only for equal shape, rows, epoch, and both digests. A different epoch means "may
+    /// differ", never "equal".
     pub(crate) fn same_epoch_eq(&self, other: &Self) -> bool {
         self == other
     }
@@ -768,8 +768,8 @@ impl SessionStateIdentity {
         self.state_difference(other).is_none()
     }
 
-    /// The first term other than the epoch on which the two records differ, or `None` when
-    /// they name the same state.
+    /// The first term other than the epoch on which the two records differ, or `None` for two
+    /// records that name the same state.
     pub(crate) fn state_difference(&self, other: &Self) -> Option<String> {
         if self.shape_digest != other.shape_digest {
             return Some(format!(
@@ -828,11 +828,11 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 
-/// Contract 4 record of `snapshot` at `epoch`: the shape's canonical description, the position
-/// the snapshot names, and one digest over each of its two byte classes. The recurrent digest
-/// is the existing `PoisonChecksum` over the snapshot's running-state parts (S3); the KV digest
-/// is a domain-separated SHA-256 over the KV parts, each part's length framed in. Both walk the
-/// snapshot's own part table, so no read-back or hashing path is added.
+/// Contract 4 record of `snapshot` at `epoch`. It holds the shape's canonical description, the
+/// position the snapshot names, and one digest over each of its two byte classes. The recurrent
+/// digest is the existing `PoisonChecksum` over the snapshot's running-state parts (S3). The KV
+/// digest is a domain-separated SHA-256 over the KV parts, with each part's length framed in. Both
+/// walk the snapshot's own part table, so no read-back or hashing path is added.
 #[allow(
     dead_code,
     reason = "first production reader is R3's verify-window state oracle (S2b); until it exists only tests call this"

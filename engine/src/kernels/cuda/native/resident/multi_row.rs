@@ -1,18 +1,18 @@
-//! Raw FFI to the many-rows entries of the resident decode step: `native/resident/multi_row.cu`
-//! (the conv, delta and attention-prep entries), `kv8_append.cu` and `attn_decode_q8.cu` (the
-//! append and decode entries), all declared in `native/resident/multi_row.h`. One launch advances
-//! `n` rows, each the single token of a sequence of its own; the recurrent state or the KV planes
-//! of a row come from a device table. Child of `native::resident`, so it inherits the
-//! `allow(unsafe_code)` of `native.rs`.
+//! Raw FFI to the many-rows entries of the resident decode step, all declared in
+//! `native/resident/multi_row.h`. `native/resident/multi_row.cu` holds the conv, delta,
+//! and attention-prep entries. `kv8_append.cu` and `attn_decode_q8.cu` hold the append and decode
+//! entries. One launch advances `n` rows, each the single token of a sequence of its own. The
+//! recurrent state or the KV planes of a row come from a device table. Child of `native::resident`,
+//! so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
 //! - The entries are called only through `CudaContext::launch_on`, on the owning thread and under
 //!   the dispatch guard. They only enqueue and return the launch status.
-//! - Every range is a `RawRange`, proved inside a live allocation. Sizes, alignment and
-//!   disjointness (`super::Span`) of the ranges a call names are proved again here, on the extents
-//!   the kernels touch; the C entries repeat the alignment and shape checks on the addresses.
+//! - Every range is a `RawRange`, proved inside a live allocation. This module proves again the
+//!   sizes, alignment, and disjointness (`super::Span`) of each named range on the extents the
+//!   kernels touch. The C entries repeat the alignment and shape checks on the addresses.
 //! - A table range holds the addresses or records the safe layer wrote from live, proved ranges of
-//!   the same context (`resident::multi_row`); that layer owns the proof that those addresses stay
+//!   the same context (`resident::multi_row`). That layer owns the proof that those addresses stay
 //!   inside live allocations, apart where a kernel writes, and sized for the geometry. This file
 //!   checks only that the table range itself holds `n` entries at the alignment the kernel reads.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
@@ -34,7 +34,7 @@ pub(in crate::kernels::cuda) const KV_ROW_BYTES: usize = 64;
 /// Bytes of the `StepParams` block a row names (position at byte 4, `kv_len` at 8, status at 16).
 pub(in crate::kernels::cuda) const STEP_BYTES: usize = 32;
 
-/// Mirror of `inference_cuda_kv_row`; the safe layer writes this layout into a KV row table.
+/// Mirror of `inference_cuda_kv_row`. The safe layer writes this layout into a KV row table.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(in crate::kernels::cuda) struct KvRowRaw {
@@ -611,8 +611,8 @@ pub(in crate::kernels::cuda) struct DecodeMultiRaw<'a> {
     pub(in crate::kernels::cuda) scale: f32,
 }
 
-/// The entry of one cache form: the KV8 planes (`inference_cuda_attn_decode_q8_multi_launch`) or the
-/// fp16 planes (`inference_cuda_attn_decode_multi_launch`); both take the same arguments.
+/// The entry of one cache form: the KV8 planes (`inference_cuda_attn_decode_q8_multi_launch`)
+/// or the fp16 planes (`inference_cuda_attn_decode_multi_launch`). Both take the same arguments.
 type DecodeEntry = unsafe extern "C" fn(*const DecodeArgsRaw, *mut c_void, *mut c_int) -> c_int;
 
 pub(in crate::kernels::cuda) fn attn_decode_q8_multi_launch(

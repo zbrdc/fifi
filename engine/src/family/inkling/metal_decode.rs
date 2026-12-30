@@ -1,8 +1,9 @@
 //! Single-frame resident Metal decode pipeline for Inkling 2 Mini.
 //!
-//! Encodes all 48 visits (prelude, 3 core passes with cross-pass controllers, suffix),
-//! `final_hidden`, `lm_head`, and `softcap_in_place` into ONE `MetalFrame` (1 GPU sync per
-//! decoded token instead of 241), reusing the shared `kernels/metal/resident/*` primitives.
+//! Encodes all 48 visits (prelude, 3 core passes with cross-pass controllers, suffix) into ONE
+//! `MetalFrame`. That frame also includes `final_hidden`, `lm_head`, and `softcap_in_place`. This
+//! gives 1 GPU sync per decoded token instead of 241 and reuses the shared
+//! `kernels/metal/resident/*` primitives.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -92,8 +93,9 @@ pub(super) struct InklingResidentDecode {
     pub(super) visit_convs: Vec<VisitConvBufs>,
     /// Cached 1D F32 weights / sliced rows / expert outer scales on GPU (~8 MiB total).
     pub(super) f32_vecs: HashMap<String, DeviceBuffer>,
-    /// Full aligned GPU copies for 3D MoE code/scale stacks cut by the final partial page (e.g.
-    /// layer 9 `w2_weight`), so all 128 experts run device-routed without host fallback.
+    /// Full aligned GPU copies for 3D MoE code/scale stacks cut by the final partial page
+    /// (for example, layer 9 `w2_weight`). Thus all 128 experts run device-routed without
+    /// host fallback.
     pub(super) moe_copies: HashMap<(usize, usize), DeviceBuffer>,
     // Depth streams: [current | sealed[0..MAX_STREAM_BLOCKS]]
     stream_a: DeviceBuffer,
@@ -380,8 +382,9 @@ impl MetalSafetensorsProjection {
             .is_some_and(|rd| rd.conv_synced)
     }
 
-    /// Reads the `pos.min(3)` newest rows of all 4 GPU convolution histories back to host format
-    /// (only needed if a host-side conv path runs after resident decode, e.g. mid-session prefill).
+    /// Reads the `pos.min(3)` newest rows of all 4 GPU convolution histories back to host format.
+    /// Callers need this only for a host-side conv path running after resident decode (for example,
+    /// mid-session prefill).
     pub(crate) fn export_resident_decode_convs(
         &self,
         pos: usize,
@@ -556,9 +559,10 @@ impl MetalSafetensorsProjection {
         Ok(ready)
     }
 
-    /// Initializes shared GPU weight/conv caches (`resident_decode`) and syncs conv histories if
-    /// needed. Returns `Ok(Some(n_pairs))` once all BF16 weights, 1D F32 weights, rel tables, and
-    /// MoE stacks are resident on GPU, or `Ok(None)` if a required BF16 weight is unavailable.
+    /// Initializes shared GPU weight/conv caches (`resident_decode`) and syncs conv histories
+    /// as needed. Returns `Ok(Some(n_pairs))` after all BF16 weights, 1D F32 weights, rel
+    /// tables, and MoE stacks are resident on GPU. For an unavailable required BF16 weight,
+    /// returns `Ok(None)`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn ensure_resident_ready(
         &self,

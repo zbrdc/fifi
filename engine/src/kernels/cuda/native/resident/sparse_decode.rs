@@ -4,11 +4,11 @@
 //! so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns
-//!   the context and under the dispatch guard. It only enqueues.
-//! - Every range is a `RawRange`, proved inside a live allocation. Sizes, alignment and
-//!   disjointness (`super::Span`) are proved again here, on the extents the kernel touches,
-//!   before the call; the C entry repeats the alignment and shape checks on the addresses.
+//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns the
+//!   context and under the dispatch guard. It only enqueues.
+//! - Every range is a `RawRange`, proved inside a live allocation. This file proves sizes,
+//!   alignment, and disjointness (`super::Span`) again on the extents the kernel touches before the
+//!   call. The C entry repeats the alignment and shape checks on the addresses.
 //! - The C argument struct is built in one `unsafe` block that cites those checks.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
@@ -178,8 +178,8 @@ pub(in crate::kernels::cuda) fn sparse_decode_extents(
     })
 }
 
-/// Alignment per buffer: q and out carry float4 reads/writes (16), the int8 code planes pack
-/// int words (4), the fp16-bit scale planes read u16 (2), indices/counts/status are u32/i32.
+/// Alignment per buffer: q and out carry float4 reads/writes (16), and the int8 code planes pack
+/// int words (4). The fp16-bit scale planes read u16 (2), and indices/counts/status are u32/i32.
 pub(in crate::kernels::cuda) fn sparse_decode_launch(
     stream: &RawStream,
     io: SparseDecodeDataRaw<'_>,

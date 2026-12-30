@@ -1,22 +1,22 @@
-//! Seam-1 device tests (3090) of the KV8 split-KV decode attention wrapper: the Rust wrapper
-//! against the C entry against the two kernels, compared with a plain f64 host reference that
-//! reads the SAME dequantized values (`code * f32(stored fp16 scale)`), inside the frozen
-//! reduction class E3 (the class of attn_decode, tests.rs).
+//! Seam-1 device tests (3090) of the KV8 split-KV decode attention wrapper. They test the Rust
+//! wrapper against the C entry and the two kernels. The tests compare results with a plain f64 host
+//! reference that reads the SAME dequantized values (`code * f32(stored fp16 scale)`). Results stay
+//! inside the frozen reduction class E3 (the class of attn_decode, tests.rs).
 //!
-//! The reference is written from the window and ring convention of the fp16 contract (token `t`
-//! is at position `P = kv_len - 1 + t` and sees `p <= P` with `P - p < window`; position `p`
-//! lives in cell `p` or `p % ring`), not from the kernel. The int8 codes and the fp16 scales are
-//! generated directly, so the reference and the kernel read one set of dequantized values.
-//! Cells that no token of a call may read are int8 -128 with a NaN scale (0x7e00), and `part`
-//! starts as NaN, so an out-of-range read poisons the result.
+//! The reference follows the window and ring convention of the fp16 contract, not the kernel. In
+//! that convention, token `t` is at position `P = kv_len - 1 + t` and sees `p <= P` with
+//! `P - p < window`. Position `p` lives in cell `p` or `p % ring`. The tests generate the int8
+//! codes and the fp16 scales directly. Thus the reference and the kernel read one set of
+//! dequantized values. Cells that no token of a call may read are int8 -128 with a NaN scale
+//! (0x7e00). Also `part` starts as NaN, so an out-of-range read poisons the result.
 //!
-//! The device suite runs with `--test-threads=1`. The fixed combine order is a property the E3
-//! comparisons above cannot see (they never read `part`), but it IS pinned: the last test of
-//! this file owns the `part` scratch, reads the partials back and requires the device `out` to
+//! The device suite runs with `--test-threads=1`. The E3 comparisons above never read `part`,
+//! so they cannot see the fixed combine order. The last test of this file pins that order.
+//! That test owns the `part` scratch and reads the partials back. It requires the device `out` to
 //! be bit-equal to an index-order host combine of exactly those partials.
 //!
-//! Each refusal is checked by the text of its error, so a test fails when another check refuses
-//! the call instead of the one under test.
+//! Each test checks a refusal by the text of its error. The test fails for a refusal from another
+//! check instead of the check under test.
 
 use super::{
     AttnDecodeQ8Call, AttnQ8Shape, AttnSpan, AttnSplit, attn_q8_part_bytes, attn_q8_part_bytes_for,
@@ -26,7 +26,7 @@ use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
 use crate::kernels::cuda::testkit::{self, Rng, f16_bits, f16_to_f32};
 use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
-/// The fallible upload of `bytes` for the Result-only device phases of this file: the shared
+/// Runs a fallible upload of `bytes` for the Result-only device phases of this file. The shared
 /// `testkit` uploads panic, which must not happen while a device owner is alive.
 fn upload_bytes(ctx: &CudaContext, bytes: &[u8]) -> Result<DeviceBuffer, EngError> {
     ctx.upload(bytes)
@@ -66,8 +66,8 @@ mod sinks;
 
 /// Class E3 (frozen): `max|d| <= 2^-17 * max(max|ref|, 1)` per head vector.
 const E3: f64 = 1.0 / 131_072.0;
-/// Two times the largest per-head query spread of the llama.cpp oracle dumps (1.691144648391655):
-/// a case with a larger `q` standard deviation is a stress case, held to a sanity bound only.
+/// Two times the largest per-head query spread of the llama.cpp oracle dumps (1.691144648391655). A
+/// case with a larger `q` standard deviation is a stress case, held to a sanity bound only.
 const IN_RANGE_QSD: f64 = 3.382;
 const STRESS_SANITY: f64 = 1e-2;
 /// An in-range maximum above 2^-19 is printed as a headroom warning.
@@ -192,10 +192,10 @@ struct Problem {
     v_scales: Vec<u16>,
 }
 
-/// Codes of `spec`: pool draws in the cells some token reads, -128 with a NaN scale elsewhere
-/// (all finite when `all_finite`, for calls whose `kv_len` is invalid). Every 32-value group of
-/// a readable cell is all-zero (scale 0, codes 0) with a fixed probability, so the decode meets
-/// the all-zero groups of the format.
+/// Codes of `spec`: pool draws in the cells some token reads, and -128 with a NaN scale elsewhere.
+/// For `all_finite`, every cell is finite to support calls with an invalid `kv_len`. Every 32-value
+/// group of a readable cell is all-zero (scale 0, codes 0) with a fixed probability. Thus the
+/// decode meets the all-zero groups of the format.
 fn codes(spec: &Spec, rng: &mut Rng, all_finite: bool) -> (Vec<i8>, Vec<u16>) {
     let readable = if all_finite {
         vec![true; spec.cells]
@@ -233,8 +233,8 @@ fn codes(spec: &Spec, rng: &mut Rng, all_finite: bool) -> (Vec<i8>, Vec<u16>) {
     (out_codes, out_scales)
 }
 
-/// `q` is N(0, 1) times `qsd`; the q half of each projection head is NaN (the kernel must read
-/// only the gate half), the gate half is N(0, 1).
+/// `q` is N(0, 1) times `qsd`. The q half of each projection head is NaN because the kernel must
+/// read only the gate half. The gate half is N(0, 1).
 fn problem(spec: &Spec, all_finite: bool) -> Problem {
     let mut rng =
         Rng::new(0x5eed ^ u64::from(spec.kv_len.unsigned_abs()) ^ ((spec.m as u64) << 40));
@@ -293,8 +293,8 @@ fn le16(values: &[u16]) -> Vec<u8> {
     values.iter().flat_map(|c| c.to_le_bytes()).collect()
 }
 
-/// The whole buffer as a range, or its range error (the Result-only phases use it through
-/// `?`; every owner drops before they return, so a failure must not panic).
+/// Returns the whole buffer as a range, or its range error. The Result-only phases use this method
+/// through `?`. Every owner drops before those phases return, so a failure must not panic.
 fn whole(b: &DeviceBuffer) -> Result<DeviceRange<'_>, EngError> {
     b.range(0, b.bytes())
 }
@@ -449,9 +449,9 @@ fn assert_case(outcome: &RunOutcome) {
     );
 }
 
-/// The device phase of the reference runs: one Rig for every spec, dropped with its buffers
-/// before the plain outcomes return, so the asserts never run inside a live backend (a drop
-/// while panicking latches it).
+/// The device phase of the reference tests uses one Rig for every spec. It drops each Rig and its
+/// buffers before returning the plain outcomes. Thus the asserts never run inside a live backend. A
+/// drop while panicking latches the backend.
 fn reference_phase(specs: &[(Spec, Vec<usize>)]) -> Result<Vec<RunOutcome>, EngError> {
     let rig = Rig::new()?;
     specs
@@ -637,8 +637,8 @@ fn attn_decode_q8_is_deterministic() {
     }
 }
 
-/// Launches `spec` with finite planes (the length word may be invalid) and returns `out`
-/// through `?`; called only inside a Result-only device phase.
+/// Runs `spec` with finite planes (the length word may be invalid) and returns `out` through `?`.
+/// Call this helper only inside a Result-only device phase.
 fn launch_finite(rig: &Rig, spec: &Spec) -> Result<Vec<f32>, EngError> {
     launch(rig, &problem(spec, true), PartFill::Nan)
 }
@@ -721,10 +721,10 @@ fn attn_decode_q8_marks_an_invalid_kv_len_with_nan() {
     assert_case(&ring_run);
 }
 
-/// The Result-only device phase of the poison row: queues one call through `?`, drains, reads
-/// `out`, and drops the context, the stream and every buffer as it returns, so no assert,
-/// expect or unwrap runs while a CUDA owner is alive. `out` starts as 0xFF
-/// bytes and the `part` scratch as NaN, exactly as `launch` prepares a case.
+/// The Result-only device phase of the poison row. It queues one call through `?`, drains,
+/// and reads `out`. It drops the context, the stream, and every buffer as it returns. Thus no
+/// assert, expect, or unwrap runs while a CUDA owner is alive. `out` starts as 0xFF bytes and the
+/// `part` scratch starts as NaN, exactly as `launch` prepares a case.
 fn poison_device_phase(p: &Problem) -> Result<Vec<f32>, EngError> {
     let ctx = CudaContext::new()?;
     let stream = ctx.stream()?;
@@ -760,11 +760,11 @@ fn poison_device_phase(p: &Problem) -> Result<Vec<f32>, EngError> {
     Ok(testkit::floats(&testkit::read_bytes(&ctx, &out, out_len)))
 }
 
-/// (e) The stored NaN group reaches attention: a visible cache cell whose K and V group 0 hold
-/// the fp16 NaN scale the NaN-propagating `kv8_append` kernel stores (the output pin of
-/// `kv8_append/tests.rs`) makes every dimension of the 8 query heads of that kv head non-finite;
-/// the other kv head's heads stay finite. The reference is not used: this is a pure finiteness
-/// pin of the poison rule.
+/// (e) The stored NaN group reaches attention. A visible cache cell holds the fp16 NaN scale in K
+/// and V group 0. The NaN-propagating `kv8_append` kernel stores that scale (the output pin of
+/// `kv8_append/tests.rs`). That cell makes every dimension of the 8 query heads of that kv head
+/// non-finite. The other kv head's heads stay finite. This test does not use the reference. It is a
+/// pure finiteness pin of the poison rule.
 #[test]
 fn attn_decode_q8_poison_reaches_the_heads_of_a_nan_stored_group() {
     if !testkit::device_present("attn_decode_q8_poison_reaches_the_heads_of_a_nan_stored_group") {
@@ -969,8 +969,8 @@ fn attempt(
 type Edit = fn(&mut Plan);
 type Row = (&'static str, &'static str, Edit);
 
-/// Rows of the refusal test: label, text the refusal must contain, edit. Every edit starts from
-/// `Plan::base()` and sizes the buffers for the geometry it changes (`fit`); the scalar bound
+/// Rows of the refusal test: label, text the refusal must contain, and edit. Every edit starts from
+/// `Plan::base()` and sizes the buffers for the geometry it changes (`fit`). The scalar bound
 /// checks come before the size checks, so the `2^31` rows keep the base buffers.
 fn refusals() -> Vec<Row> {
     vec![
@@ -1155,8 +1155,8 @@ fn accepted() -> Vec<(&'static str, Edit)> {
     ]
 }
 
-/// One attempted call: the result of the call, the `out` bytes afterwards, and whether the
-/// plan aliased two ranges (whose launch may legally write `out`).
+/// One attempted call: the result of the call, the `out` bytes afterwards, and whether the plan
+/// aliased two ranges (whose run may legally write `out`).
 struct Attempt {
     result: Result<(), EngError>,
     out: Vec<u8>,
@@ -1251,9 +1251,10 @@ fn attn_decode_q8_rejects_bad_calls_before_any_launch() {
     );
 }
 
-/// The gate value of every gate row of the pin: 0, so the sigmoid `1 / (1 + expf(-0))` is
-/// exactly 0.5 on the host and the device (the former value 30 made it exactly 1, which left
-/// the combine's `* sig` stage unpinned: a kernel that drops it changed no bit).
+/// The gate value of every gate row of the pin is 0. Thus the sigmoid `1 / (1 + expf(-0))` is
+/// exactly 0.5 on the host and the device. The former value 30 made the sigmoid exactly
+/// 1, which left the combine's `* sig` stage unpinned. A kernel that dropped that stage changed
+/// no bit.
 const PIN_GATE: f32 = 0.0;
 
 /// The K scale of a skewed split's hot key, the plain hot key scale, and the filler scale of
@@ -1287,39 +1288,37 @@ fn pin_visible(spec: &Spec, t: usize) -> (i64, usize) {
     (n_keys - count, count as usize)
 }
 
-/// The data of one combine-pin case. Every query head of a kv head shares one q vector, so one
-/// hot key per split (K codes `127 * sign(q)`, scale 1.0, or 512.0 for the skewed split) is the
-/// strict maximum of its split for all eight query heads, with the same bits in every split
-/// (the kernel's dot is a fixed fmaf chain over the same input bits); it sits at the FIRST key
-/// of its split. Filler keys have codes up to 127 at scale 1/64, so their scores stay below
-/// `hot / 64` and their probabilities underflow to +0: every partial is exactly
-/// `m = the hot score, l = 1, a[dim] = the hot V[dim]`. The hot V of split 0 is a ±127 pattern
-/// at scale 4.0, split 1 its exact negation, split 2 a fresh pattern at 2^-15 and the later
-/// splits fresh patterns at 2^-16: the index-order A sum cancels split 0 against split 1 and
-/// keeps an odd multiple of 127 * 2^-16 of the rest, while any other order must round at the
-/// ulp of the ±508 terms and lands a 2^-16 off every element.
+/// The data of one combine-pin case. Every query head of a kv head shares one q vector. One hot key
+/// per split uses K codes `127 * sign(q)` at scale 1.0 (or 512.0 for the skewed split). That key
+/// sits at the FIRST key of its split and is the strict maximum for all eight query heads. Every
+/// split shares the same bits because the kernel's dot is a fixed fmaf chain over the same input
+/// bits. Filler keys have codes up to 127 at scale 1/64, so their scores stay below `hot / 64`.
+/// Their probabilities underflow to +0. Thus every partial is exactly
+/// `m = the hot score, l = 1, a[dim] = the hot V[dim]`. The hot V of split 0 is a ±127 pattern at
+/// scale 4.0, and split 1 is its exact negation. Split 2 holds a fresh pattern at 2^-15, and the
+/// later splits hold fresh patterns at 2^-16. The index-order A sum cancels split 0 against
+/// split 1. It keeps an odd multiple of 127 * 2^-16 of the rest. Any other order must round at
+/// the ulp of the ±508 terms and lands a 2^-16 off every element.
 ///
-/// With `near_hot` every split also holds one NEAR-HOT key at its second position: the hot
-/// codes at the f16 scale `1 - (s + 1) * 2^-10` (every step an exact f16), so its score sits
-/// `delta_s = (1 - scale_s) * hot` strictly below the shared split maximum while every filler
-/// still underflows to +0. Its probability `expf(-delta_s)` makes the partials
-/// `l_s = 1 + expf(-delta_s)` distinct, non-dyadic f32 values, which the device computes and
-/// the pin reads back: the L fmaf sum of the combine then rounds differently in split-index
-/// order than in any other order. Without it every `l_s` is exactly 1 (the weight of the one
-/// hot key) and L is 8 in every order, so the A-tuned patterns cannot see the L loop at all.
-/// The near-hot V is filler V; its contribution to `a[dim]` is whatever the device computed,
-/// because the pin compares against the device's own partials: the partials need not be exact,
-/// only the shared split maxima do. Returns the problem and the f64 score gap the case opens:
-/// between the skewed split's hot key and the others' with a skew, between the hot key and the
-/// fillers of every split with `near_hot` (the filler gap the test holds above the expf
-/// underflow line), and 0.0 otherwise.
-/// The sinks launch of the same call must be bit-equal to the index-order host
-/// combine with the kernel's sink fold (attn_decode_q8.cu): the per-head sink
-/// enters the block max, then the denominator once through
-/// l_init = expf(sink - M); the accumulator chain is unchanged. The sinks are
-/// spread so some heads' sinks sit above the split maxima and some below;
-/// both fold shapes are exercised. This pins the lift's third surface: the
-/// existing combine pin covers sinks == nullptr only.
+/// With `near_hot` every split also holds one NEAR-HOT key at its second position. That key holds
+/// the hot codes at the f16 scale `1 - (s + 1) * 2^-10` (every step an exact f16). Its score sits
+/// `delta_s = (1 - scale_s) * hot` strictly below the shared split maximum, and every filler still
+/// underflows to +0. Its probability `expf(-delta_s)` makes the partials `l_s = 1 + expf(-delta_s)`
+/// distinct, non-dyadic f32 values. The device computes those values, and the pin reads them back.
+/// Thus the L fmaf sum of the combine rounds differently in split-index order than in any other
+/// order. Without a near-hot key, every `l_s` is exactly 1 (the weight of the one hot key) and L is
+/// 8 in every order. In that case, the A-tuned patterns cannot see the L loop at all. The near-hot
+/// V is filler V. Its contribution to `a[dim]` is whatever the device computed, because the pin
+/// compares against the device's own partials. The partials need not be exact, only the shared
+/// split maxima do. Returns the problem and the f64 score gap the case opens. With a skew, the gap
+/// sits between the skewed split's hot key and the others'. With `near_hot`, the gap sits between
+/// the hot key and the fillers of every split (above the expf underflow line). Otherwise, the gap
+/// is 0.0. The sinks run of the same call must be bit-equal to the index-order host combine with
+/// the kernel's sink fold (attn_decode_q8.cu). The per-head sink enters the block max, then enters
+/// the denominator once through l_init = expf(sink - M). The accumulator chain does not change. The
+/// sinks spread so some heads' sinks sit above the split maxima and some sit below. Thus the test
+/// exercises both fold shapes. This pins the lift's third surface, because the existing combine pin
+/// covers sinks == nullptr only.
 #[test]
 fn attn_decode_q8_sinks_launch_is_bit_equal_to_the_host_fold() {
     const NAME: &str = "attn_decode_q8_sinks_launch_is_bit_equal_to_the_host_fold";
@@ -1536,16 +1535,17 @@ fn pin_problem(spec: &Spec, skew: Option<usize>, near_hot: bool, seed: u64) -> (
     )
 }
 
-/// The combine of `attn_q8_combine_k` in f32, from the device partials of `part`: the exact
-/// block max over the active splits, the weights `expf(m_s - M)`, the L and A fmaf sums in
-/// split-index order, the division and the optional sigmoid gate, with every operation and its
-/// order read from the kernel. The data of the pin admits only two `expf` inputs: `m_s - M` is
-/// 0 (the split maxima have the same bits, and `expf(0)` is exactly 1 in every implementation)
-/// or, for the skewed split, deeply negative (`e^x` underflows to +0 on the host and the device
-/// alike); the gate value 0 makes the sigmoid exactly 0.5 on both. So `f32::exp` matches the
-/// device `expf` bit for bit, `mul_add` is fmaf and `+`, `*`, `/` are IEEE on both: the replica
-/// shares every bit with the kernel and needs no ulp tolerance. Reversing the sums (m7) changes
-/// the A sum of every element by a 2^-16 step, far beyond any tolerance.
+/// Computes the combine of `attn_q8_combine_k` in f32 from the device partials of `part`. It reads
+/// every operation and its order from the kernel. Those steps are the exact block max over the
+/// active splits, the weights `expf(m_s - M)`, and the L and A fmaf sums in split-index order. It
+/// then runs the division and the optional sigmoid gate. The data of the pin admits only two `expf`
+/// inputs. First, `m_s - M` is 0 because the split maxima have the same bits. In that case,
+/// `expf(0)` is exactly 1 in every implementation. Second, for the skewed split, the difference is
+/// deeply negative, so `e^x` underflows to +0 on the host and the device alike. The gate value
+/// 0 makes the sigmoid exactly 0.5 on both. So `f32::exp` matches the device `expf` bit for bit.
+/// `mul_add` is fmaf, and `+`, `*`, `/` are IEEE on both. Thus the replica shares every bit with
+/// the kernel and needs no ulp tolerance. Reversing the sums (m7) changes the A sum of every
+/// element by a 2^-16 step, far beyond any tolerance.
 fn pin_host_combine(p: &Problem, t: usize, h: usize, part: &[f32], sink: Option<f32>) -> Vec<f32> {
     let s = &p.spec;
     let (d, kvh, g) = (s.head_dim, h / GROUP, h % GROUP);
@@ -1606,8 +1606,8 @@ struct PinOutcome {
     gap: f64,
 }
 
-/// Uploads the problem (`part` starts as NaN, so a read the kernel must not make is visible),
-/// queues one call, drains the stream and returns `out` and `part` as plain vectors.
+/// Uploads the problem, queues one call, drains the stream, and returns `out` and `part` as plain
+/// vectors. `part` starts as NaN, so a read the kernel must not make is visible.
 fn pin_launch(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -1650,8 +1650,9 @@ fn pin_launch(
     ))
 }
 
-/// The device phase: one launch per case, every device owner (buffers, stream, context) dropped
-/// before the plain vectors return, so the assertions below cannot unwind through a drop.
+/// Runs the device phase with one run per case. It drops every device owner (buffers, stream,
+/// and context) before returning the plain vectors. Thus the assertions below cannot unwind through
+/// a drop.
 fn pin_device_phase<'a>(
     cases: impl IntoIterator<Item = &'a PinCase>,
 ) -> Result<Vec<PinOutcome>, EngError> {
@@ -1672,10 +1673,10 @@ fn pin_device_phase<'a>(
     Ok(outcomes)
 }
 
-/// The combine's L sums of one case, in f32, from the device partials of `part`: the exact
-/// block max, the weights `expf(m_s - M)` and the `fmaf` chain exactly as the kernel sums them
-/// (`L = fmaf(s_l[s], s_w[s], L)`). One `(index, reversed)` pair per (token, kv head,
-/// query-head group); the case is blind to the L order when every pair is bit-equal.
+/// Computes the combine's L sums of one case in f32 from the device partials of `part`. It uses the
+/// exact block max and the weights `expf(m_s - M)`. It follows the `fmaf` chain exactly as the
+/// kernel sums it (`L = fmaf(s_l[s], s_w[s], L)`). Returns one `(index, reversed)` pair per (token,
+/// kv head, query-head group). The case is blind to the L order where every pair is bit-equal.
 fn pin_l_orders(p: &Problem, part: &[f32]) -> Vec<(f32, f32)> {
     let s = &p.spec;
     let max_splits = s.split.max_splits;
@@ -1706,14 +1707,13 @@ fn pin_l_orders(p: &Problem, part: &[f32]) -> Vec<(f32, f32)> {
     orders
 }
 
-/// The combine order of `attn_decode_q8` (KV8), pinned bit-exactly: the device `out` must equal
-/// an index-order host combine of the partials the kernel itself left in `part`.
-/// The A-tuned cases pin the A sum, the near-hot cases pin the L sum (their `l_s` are distinct
-/// non-dyadic values, and a precondition on the device's own partials fails the test before the
-/// pin if a case cannot see the reversed order), the skewed case pins the max and underflow
-/// paths of the weights, and the gate value 0 pins the final `* sigmoid` factor. Every output
-/// element is asserted finite before the bit comparison, so no NaN payload can pass it
-/// vacuously.
+/// Pins the combine order of `attn_decode_q8` (KV8) bit-exactly. The device `out` must equal an
+/// index-order host combine of the partials the kernel left in `part`. The A-tuned cases pin the A
+/// sum. The near-hot cases pin the L sum with distinct non-dyadic `l_s` values. A precondition on
+/// the device's own partials fails the test before the pin for any case blind to the reversed
+/// order. The skewed case pins the max and underflow paths of the weights. The gate value 0 pins
+/// the final `* sigmoid` factor. The test asserts every output element finite before the bit
+/// comparison, so no NaN payload can pass vacuously.
 #[test]
 fn attn_decode_q8_combine_is_bit_equal_to_an_index_order_host_combine_of_its_partials() {
     if !testkit::device_present(
@@ -1883,15 +1883,15 @@ fn attn_decode_q8_combine_is_bit_equal_to_an_index_order_host_combine_of_its_par
     }
 }
 
-/// Prefetch-arm fixture: the prefetch arm must be bitwise-equal to the legacy arm
-/// (the multiply-then-fmaf order per head is shared, so any difference is a defect), over
-/// several depths, a batch, a ring, and distinct seeds. `part` and `out` are over-allocated
-/// with poisoned guard tails past the bytes the call needs, so a read or write the kernel
-/// must not make is visible; the per-row maximum of the legacy-vs-prefetch difference is
-/// asserted zero exactly, with the row reported on failure. The distinct-query case first
-/// proves on the f64 reference that its rows separate the heads, then asserts the DEVICE
-/// outputs differ pairwise over every head pair. The whole device leg runs in a child
-/// process: forced arms can never leak into another device test of this binary in this binary.
+/// Prefetch-arm fixture. The prefetch arm must be bitwise-equal to the legacy arm over several
+/// depths, a batch, a ring, and distinct seeds. Both arms share the multiply-then-fmaf order per
+/// head, so any difference is a defect. The fixture over-allocates `part` and `out` with poisoned
+/// guard tails past the bytes the call needs. Thus a read or write the kernel must not make is
+/// visible. The test asserts the per-row maximum of the legacy-vs-prefetch difference equals zero
+/// exactly and reports the row on failure. The distinct-query case first proves on the f64
+/// reference that its rows separate the heads. It then asserts that the DEVICE outputs differ
+/// pairwise over every head pair. The whole device leg runs in a child process. Thus forced arms
+/// can never leak into another device test of this binary.
 #[cfg(feature = "cuda-arms-qualification")]
 #[test]
 fn attn_decode_q8_prefetch_arm_is_bit_equal() {
@@ -2589,8 +2589,8 @@ fn attn_decode_q8_bench_256k() {
     }
 }
 
-/// Verifies the D=256 peak key-parallel kernel runs on the default path and matches the f64
-/// reference within E3 across edge-case lengths (1, 63, 64, 65, 1024, 1025, 3200), batches
+/// Checks that the D=256 peak key-parallel kernel runs on the default path and matches the f64
+/// reference within E3. Tests edge-case lengths (1, 63, 64, 65, 1024, 1025, 3200), batches
 /// (m=1..16), rings, windows, and gated/ungated projections.
 #[cfg(feature = "cuda-arms-qualification")]
 #[test]

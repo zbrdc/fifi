@@ -26,7 +26,8 @@ const F32: usize = size_of::<f32>();
 /// Maximum rows projected in a single `matvec_native_invariant` launch.
 const MAX_BATCH_ROWS: usize = 16;
 
-/// Lazily allocated scratch/output pair for compact draft-head shortlist readbacks (`0 B` when unused).
+/// Lazily allocated scratch/output pair for compact draft-head shortlist readbacks (`0 B`
+/// while unused).
 struct ShortlistScratch {
     scratch: DeviceBuffer,
     out: DeviceBuffer,

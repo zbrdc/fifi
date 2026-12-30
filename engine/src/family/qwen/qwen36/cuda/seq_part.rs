@@ -1,15 +1,16 @@
 //! The part of the resident step that belongs to one sequence.
 //!
-//! One step serves several sessions by time slicing: the weights, the context, the stream, the
-//! activation arena, the prefill arena and the prefix store are the step's own and shared. What a
-//! sequence owns is its KV planes, its DeltaNet and convolution state and step words (all in
-//! [`ResidentState`]), the graph captured over those buffers, and the per-job reports. A
-//! [`SeqPart`] holds exactly that. `swap_seq` exchanges it with the part the step runs, a move of
-//! a few handles with no device work, so a step that serves one session never swaps and runs the
-//! code it always ran.
+//! One step serves several sessions by time slicing. The step owns and shares the weights, the
+//! context, the stream, the activation arena, the prefill arena and the prefix store. A sequence
+//! owns its KV planes, DeltaNet and convolution state, and step words. All of these live in
+//! [`ResidentState`]. The sequence also owns the graph captured over those buffers and the per-job
+//! reports. A
+//! [`SeqPart`] holds exactly those fields. `swap_seq` exchanges it with the part the step runs.
+//! This moves a few handles with no device work. Thus a step that serves one session never swaps
+//! and runs the code it always ran.
 //!
-//! A captured graph bakes in the addresses of the state it ran over, so the graph travels with the
-//! state: the field order of [`SeqPart`] drops the graph first.
+//! A captured graph bakes in the state addresses it ran over, so it travels with the state. The
+//! field order of [`SeqPart`] drops the graph first.
 
 use super::super::dims::StepOptions;
 use super::super::run_report::{PrefillReport, RunReport};
@@ -47,9 +48,9 @@ struct SessionForms {
     tiered: bool,
 }
 
-/// The form that keeps state outside the part a session owns, when the step runs one. The
-/// tiered form is not one: its banks, host pool, staging and scratch belong to the step and are
-/// used inside one call, so sessions share them as they share the weights.
+/// The form that keeps state outside the part a session owns, for a step that runs one. The tiered
+/// form is not one. Its banks, host pool, staging and scratch belong to the step. The step uses
+/// them inside one call, so sessions share them as they share the weights.
 fn session_refusal(forms: SessionForms) -> Option<&'static str> {
     let _ = forms.tiered;
     if forms.paged {
@@ -62,9 +63,9 @@ fn session_refusal(forms: SessionForms) -> Option<&'static str> {
 }
 
 impl<'a> QwenResidentStep<'a> {
-    /// Whether this step can serve more than one session: the plain and the tiered resident
-    /// step. The tiered runtime (banks, host pool, staging, scratch) is the step's own and is used
-    /// inside one call, so sessions share it as they share the weights. The paged and sparse
+    /// Whether this step can serve more than one session: the plain and the tiered resident step.
+    /// The tiered runtime (banks, host pool, staging, scratch) belongs to the step. The step uses
+    /// it inside one call, so sessions share it as they share the weights. The paged and sparse
     /// forms keep state outside the part a session owns.
     pub(crate) fn check_sessions(&self) -> Result<(), EngError> {
         let refused = session_refusal(SessionForms {
@@ -131,13 +132,13 @@ impl<'a> QwenResidentStep<'a> {
             .map_or(u64::MAX, |bytes| bytes as u64)
     }
 
-    /// Free device memory now, or `None` when the card cannot be read.
+    /// Free device memory now, or `None` for an unreadable card.
     pub(crate) fn free_device_bytes(&self) -> Option<u64> {
         self.context.memory_info().ok().map(|info| info.free as u64)
     }
 
-    /// Re-lays the planes of `part` (which is out of the step) in `cells` cells with the sequence
-    /// intact: the part's graph baked the old planes, so it goes first and the next token warms
+    /// Re-lays the planes of `part` (out of the step) in `cells` cells with the sequence intact.
+    /// The part's graph baked the old planes, so the graph goes first. The next token warms
     /// and captures again. On an error the part keeps its planes.
     pub(crate) fn grow_seq(
         &mut self,

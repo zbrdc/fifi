@@ -1,29 +1,28 @@
 //! Pure host-side plan and sizing of the chunked-prefill attention. No device code and no
-//! allocation: these functions pick the KV-split plan of `attn_prefill` and size its partial
-//! buffer, so the prefill driver can admit a chunk inside the measured budget before any
-//! launch.
+//! allocation. These functions pick the KV-split plan of `attn_prefill` and size its partial
+//! buffer. Thus the prefill driver can admit a chunk inside the measured budget before any launch.
 //!
-//! The partial layout is the decode layout of `attn_decode` generalised from `G` heads times
-//! `m` tokens to `G` heads times `m` rows (a query tile of 8 rows holds 8 times `G`
-//! row-cells): every query row keeps its own (max, sum) pair and its own `head_dim`-float
-//! accumulator per query head of its kv head's group, so the bytes are
+//! The partial layout is the decode layout of `attn_decode` generalised from `G` heads times `m`
+//! tokens to `G` heads times `m` rows. A query tile of 8 rows holds 8 times `G` row-cells. Every
+//! query row keeps its own (max, sum) pair and its own `head_dim`-float accumulator per query head
+//! of its kv head's group. Thus the bytes are
 //! `ceil(m/q_tile) * q_tile * n_kv_head * max_splits * G * (2 + head_dim) * 4` with the rows
 //! rounded up to the tile.
 //!
-//! Two plans. [`cpf_attn_split_plan`] sizes `s_A`, the minimum split count, and is
-//! independent of `kv_len` (the kernels write only the splits the key count activates; the
-//! device split rule reduces `max_splits`, it never raises it). [`cpf_attn_launch_plan`] is
-//! the only plan the driver calls, for the grid and the launched bytes: it starts from `s_A`
-//! and, at depth, raises the split count to fill whole waves of the SMs, never past the part
-//! cap. So the launched bytes grow with `kv_len`, up to [`CPF_ATTN_PART_CAP`], while the
-//! allocation does not: the driver allocates `part` at the flat cap, which admission already
-//! charges in every row. That keeps the no-N-squared property of chunked prefill — a deeper
-//! context never grows the workspace — and the sizing tests pin it.
+//! Two plans. [`cpf_attn_split_plan`] sizes `s_A`, the minimum split count, and is independent of
+//! `kv_len`. The kernels write only the splits the key count activates. The device split rule
+//! reduces `max_splits` and never raises it. [`cpf_attn_launch_plan`] is the only plan the driver
+//! calls, for the grid and the launched bytes. It builds from `s_A` and, at depth, raises the split
+//! count to fill whole waves of the SMs, never past the part cap. Thus the launched bytes grow with
+//! `kv_len`, up to [`CPF_ATTN_PART_CAP`], while the allocation does not. The driver allocates
+//! `part` at the flat cap, which admission already charges in every row. That keeps the
+//! no-N-squared property of chunked prefill — a deeper context never grows the workspace — and the
+//! sizing tests pin it.
 //!
 //! Arithmetic is checked throughout: an overflowing product is a `BadRequest` (the pattern of
-//! `resident::attn_decode::attn_part_bytes`), and a plan whose partials do not fit
-//! [`CPF_ATTN_PART_CAP`] at one split is a `MemoryPlan` refusal: the chunk is too large for
-//! the budget and must shrink (the driver owns admission).
+//! `resident::attn_decode::attn_part_bytes`). A plan whose partials do not fit
+//! [`CPF_ATTN_PART_CAP`] at one split is a `MemoryPlan` refusal. The chunk is too large for the
+//! budget and must shrink (the driver owns admission).
 #![cfg_attr(
     not(test),
     expect(dead_code, reason = "staged for the chunked-prefill driver")
@@ -45,7 +44,7 @@ use crate::kernels::cuda::native::prefill::attn_prefill::{
 use crate::kernels::cuda::resident::attn_prep::{HEAD_DIM, MAX_ROWS, MAX_TOKENS};
 use crate::tensor::Dtype;
 
-/// The head-lane width of the packed MMA tile; GQA1 uses its first lane.
+/// The head-lane width of the packed MMA tile. GQA1 uses its first lane.
 const GROUP: usize = 8;
 /// The most kv heads (the kernel's grid and the part layout are sized for it).
 const MAX_KV_HEADS: usize = 64;
@@ -54,8 +53,8 @@ const MAX_MIN_KEYS: usize = 1 << 20;
 /// Exclusive upper bound of the score scale.
 const SCALE_LIMIT: f32 = 1e30;
 
-/// Query rows per tile of the prefill attention kernels: the compiled tile (eight query heads
-/// of a GQA group packed with eight tokens into 64 MMA rows).
+/// Query rows per tile of the prefill attention kernels: the compiled tile. Eight query heads of a
+/// GQA group pack with eight tokens into 64 MMA rows.
 pub(crate) const CPF_ATTN_TILE_ROWS: usize = 8;
 /// Keys per tile of the prefill attention kernels: the granule of a key range (the tile of
 /// `attn_decode`).
@@ -69,28 +68,27 @@ pub(crate) const CPF_ATTN_SM_COUNT: usize = 82;
 /// The block target of the split plan: 164 blocks (`2 x 82` on the 3090). It is a block
 /// count, not an occupancy: the part kernel runs one block per SM ([`CPF_ATTN_BLOCKS_PER_SM`]).
 pub(crate) const CPF_ATTN_SM_TARGET: usize = 2 * CPF_ATTN_SM_COUNT;
-/// Blocks of the part kernel resident on one SM at once: its 96 KB of shared memory and its
-/// 512 threads at 128 registers (the whole register file) each allow one. The launch plan
-/// counts waves in these slots.
+/// Blocks of the part kernel resident on one SM at once. Its 96 KB of shared memory and its 512
+/// threads at 128 registers (the whole register file) each allow one. The launch plan counts waves
+/// in these slots.
 pub(crate) const CPF_ATTN_BLOCKS_PER_SM: usize = 1;
 /// The KV-split partial budget: 64 MiB, charged flat in every admission row. The plan-sized
 /// bytes never exceed it (the plan reduces its splits to fit).
 pub(crate) const CPF_ATTN_PART_CAP: usize = 64 * 1024 * 1024;
 
-/// The head size of the wide kernel: Q8 affine planes only, four query heads per kv head,
-/// 32-value groups, no bias plane, payload rows addressable in 16-byte units.
+/// The head size of the wide kernel: Q8 affine planes only, four query heads per kv head, 32-value
+/// groups, and no bias plane. Payload rows are addressable in 16-byte units.
 pub(crate) const CPF_ATTN_WIDE_HEAD_DIM: usize = 512;
 /// Query heads per kv head the wide kernel packs into one 32-row tile.
 const WIDE_GROUP: usize = 4;
 /// The fewest keys per split of the wide kernel's fixed-stride plan.
 const WIDE_MIN_SPLIT_KEYS: usize = 128;
 
-/// The split plan of the wide kernel for a linear cache that holds at most `keys` visible keys.
-/// The wide kernel cuts the visible range at a fixed absolute stride, `min_keys` keys per split,
-/// so a row's result over the same cache bytes does not depend on the chunk that carries it; the
-/// stride is the capacity
-/// over the most splits a plan may take, at least [`WIDE_MIN_SPLIT_KEYS`], rounded up to a key
-/// tile of 32, and `max_splits` is the number of strides the capacity needs.
+/// The split plan of the wide kernel for a linear cache that holds at most `keys` visible keys. The
+/// wide kernel cuts the visible range at a fixed absolute stride, `min_keys` keys per split. Thus a
+/// row's result over the same cache bytes does not depend on the chunk that carries it. The stride
+/// is the capacity over the most splits a plan may take, at least [`WIDE_MIN_SPLIT_KEYS`], rounded
+/// up to a key tile of 32. `max_splits` is the number of strides the capacity needs.
 pub(crate) fn cpf_attn_wide_split(keys: usize) -> Result<CpfAttnSplit, EngError> {
     if keys == 0 {
         return Err(rule("wide split", "a wide plan needs at least one key"));
@@ -105,9 +103,9 @@ pub(crate) fn cpf_attn_wide_split(keys: usize) -> Result<CpfAttnSplit, EngError>
     })
 }
 
-/// The split plan of the wide kernel for a sliding window. A tile sees the window and its own
-/// rows, and the first visible key is rounded down to a stride boundary so every tile cuts at the
-/// same absolute positions; the plan therefore holds one split more than the keys alone need.
+/// The split plan of the wide kernel for a sliding window. A tile sees the window and its own rows.
+/// The first visible key is rounded down to a stride boundary so every tile cuts at the same
+/// absolute positions. The plan therefore holds one split more than the keys alone need.
 pub(crate) fn cpf_attn_wide_window_split(window: usize) -> Result<CpfAttnSplit, EngError> {
     let keys = window.saturating_add(CPF_ATTN_TILE_ROWS);
     let plan = cpf_attn_wide_split(keys)?;
@@ -118,8 +116,8 @@ pub(crate) fn cpf_attn_wide_window_split(window: usize) -> Result<CpfAttnSplit, 
 }
 
 /// The geometry of one prefill attention call: a chunk of `m` rows, `n_head` query heads over
-/// `n_kv_head` kv heads, and the head dimension. Every value is a run-time argument; the
-/// sizing is generic in all of them.
+/// `n_kv_head` kv heads, and the head dimension. Every value is a run-time argument. The sizing is
+/// generic in all of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CpfAttnGeometry {
     pub(crate) m: usize,
@@ -128,10 +126,10 @@ pub(crate) struct CpfAttnGeometry {
     pub(crate) head_dim: usize,
 }
 
-/// The split plan of one prefill attention call: the query tile, the launch grid's split
-/// bound and the fewest keys (a multiple of [`CPF_ATTN_TILE_KEYS`]) worth one split. The
-/// part kernel and the combine recompute the same deterministic plan from the launch
-/// arguments, so no device word carries it.
+/// The split plan of one prefill attention call. It holds the query tile, the launch grid's split
+/// bound, and the fewest keys (a multiple of [`CPF_ATTN_TILE_KEYS`]) worth one split. The part
+/// kernel and the combine recompute the same deterministic plan from the launch arguments, so no
+/// device word carries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CpfAttnPlan {
     pub(crate) q_tile: usize,
@@ -139,14 +137,14 @@ pub(crate) struct CpfAttnPlan {
     pub(crate) min_keys: usize,
 }
 
-/// A `BadRequest` that names the sizing rule that fired (the `attn_prefill` tag; the wrapper
-/// mirrors these texts).
+/// A `BadRequest` that names the sizing rule that fired (the `attn_prefill` tag). The wrapper
+/// mirrors these texts.
 fn rule(tag: &str, detail: &str) -> EngError {
     EngError::BadRequest(format!("attn_prefill: {tag}: {detail}"))
 }
 
-/// Query heads per kv head of `geometry` (`n_head / n_kv_head`), or the `group` refusal when
-/// the query heads do not divide into equal groups: a row-cell is `G` heads wide.
+/// Query heads per kv head of `geometry` (`n_head / n_kv_head`), or the `group` refusal for query
+/// heads that do not divide into equal groups. A row-cell is `G` heads wide.
 fn group_of(geometry: CpfAttnGeometry) -> Result<usize, EngError> {
     if geometry.n_head == 0
         || geometry.n_kv_head == 0
@@ -170,17 +168,17 @@ fn tiles(m: usize, q_tile: usize) -> Result<usize, EngError> {
     Ok(m.div_ceil(q_tile))
 }
 
-/// The split plan of one call: it sizes `s_A`, the minimum split count, not the launch
-/// ([`cpf_attn_launch_plan`] starts from it). `max_splits` fills the block target
-/// ([`CPF_ATTN_SM_TARGET`] from `sm_count`) after the `q_tiles * n_kv_head` base grid, then
-/// shrinks until the partial bytes fit [`CPF_ATTN_PART_CAP`]; the floor is one split, and a
-/// chunk whose partials do not fit at one split is a `MemoryPlan` refusal.
+/// The split plan of one call. It sizes `s_A`, the minimum split count, not the launch
+/// ([`cpf_attn_launch_plan`] builds from it). `max_splits` fills the block target
+/// ([`CPF_ATTN_SM_TARGET`] from `sm_count`) after the `q_tiles * n_kv_head` base grid. It then
+/// shrinks until the partial bytes fit [`CPF_ATTN_PART_CAP`]. The floor is one split, and a chunk
+/// whose partials do not fit at one split is a `MemoryPlan` refusal.
 ///
-/// `kv_len` (the keys visible to the chunk's last row, `p0 + m`) fixes no part of this plan,
-/// so `s_A` — and the workspace [`cpf_attn_workspace_bytes`] sizes from it — is independent
-/// of `kv_len`. That is the no-N-squared rule the tests pin; the argument stays (named
-/// `_kv_len`, since no line of this function reads it) so the signature names the launch
-/// geometry the plan belongs to.
+/// `kv_len` (the keys visible to the chunk's last row, `p0 + m`) fixes no part of this plan.
+/// Thus `s_A` — and the workspace [`cpf_attn_workspace_bytes`] sizes from it — is independent of
+/// `kv_len`. That is the no-N-squared rule the tests pin. The argument stays (named `_kv_len`,
+/// since no line of this function reads it) so the signature names the launch geometry the plan
+/// belongs to.
 pub(crate) fn cpf_attn_split_plan(
     geometry: CpfAttnGeometry,
     _kv_len: usize,
@@ -218,11 +216,11 @@ pub(crate) fn cpf_attn_split_plan(
     }
 }
 
-/// Bytes of the `part` scratch of one plan: `ceil(m/q_tile) * q_tile * n_kv_head *
-/// max_splits * G * (2 + head_dim) * 4`, the decode partial layout with the rows rounded up
-/// to the tile (every query row of a tile keeps its own statistics pair and its own
-/// accumulator, so a q_tile cell holds `q_tile * G` stat pairs then `q_tile * G * head_dim`
-/// accumulator floats).
+/// Bytes of the `part` scratch of one plan:
+/// `ceil(m/q_tile) * q_tile * n_kv_head * max_splits * G * (2 + head_dim) * 4`. This uses the
+/// decode partial layout with the rows rounded up to the tile. Every query row of a tile keeps its
+/// own statistics pair and its own accumulator. Thus a q_tile cell holds `q_tile * G` stat pairs
+/// then `q_tile * G * head_dim` accumulator floats.
 pub(crate) fn cpf_attn_part_bytes(
     geometry: CpfAttnGeometry,
     plan: CpfAttnPlan,
@@ -243,12 +241,11 @@ pub(crate) fn cpf_attn_part_bytes(
 }
 
 /// Bytes of the split plan's workspace of one chunk on the default device (the 3090's
-/// [`CPF_ATTN_SM_COUNT`] SMs): the composition of [`cpf_attn_split_plan`] and
-/// [`cpf_attn_part_bytes`], so the bytes of `s_A` splits. `heads` is the geometry pair
-/// `(n_head, n_kv_head)` — the partial cell is `G` heads wide, so both head counts enter —
-/// and `kv_len` is the keys the chunk attends; the bytes do not depend on it. The launch
-/// plan may launch more splits at depth; the driver allocates `part` at the flat
-/// [`CPF_ATTN_PART_CAP`], which bounds both.
+/// [`CPF_ATTN_SM_COUNT`] SMs). This composes [`cpf_attn_split_plan`] and [`cpf_attn_part_bytes`],
+/// giving the bytes of `s_A` splits. `heads` is the geometry pair `(n_head, n_kv_head)`. The
+/// partial cell is `G` heads wide, so both head counts enter. `kv_len` is the keys the chunk
+/// attends. The bytes do not depend on it. The launch plan may launch more splits at depth. The
+/// driver allocates `part` at the flat [`CPF_ATTN_PART_CAP`], which bounds both.
 pub(crate) fn cpf_attn_workspace_bytes(
     chunk: usize,
     heads: (usize, usize),
@@ -279,23 +276,23 @@ pub(crate) fn cpf_attn_workspace_bytes_for_sm(
     cpf_attn_part_bytes(geometry, plan)
 }
 
-/// The launch plan of one call: the only plan function the driver calls, for the grid and
-/// the launched bytes (`cpf_attn_part_bytes` of this plan, at most [`CPF_ATTN_PART_CAP`];
-/// the driver allocates `part` at the cap). `kv_len` is `p0 + m`; `window` is the span's
-/// window (0: all keys).
+/// The launch plan of one call: the only plan function the driver calls, for the grid and the
+/// launched bytes. Those bytes are `cpf_attn_part_bytes` of this plan, at most
+/// [`CPF_ATTN_PART_CAP`]. The driver allocates `part` at the cap. `kv_len` is `p0 + m`. `window` is
+/// the span's window (0: all keys).
 ///
-/// It starts from `s_A` ([`cpf_attn_split_plan`]). At depth, where every query tile has keys
-/// for more splits, it takes the split count in `s_A + 1 ..= s_cap` whose `q_tiles * n_kv_head
-/// * s` blocks fill whole waves of `sm_count * CPF_ATTN_BLOCKS_PER_SM` slots best (ties go to
-/// the smaller count). `s_cap` is 128 walked down to the most splits whose partials fit the
-/// cap; the `ceil(c_min / 256)` bound — `c_min` the fewest keys of any tile, from the
-/// device's union-of-windows rule — is implied by full activation and debug-asserted, not
-/// enforced. A count above `s_A` is taken only when every tile activates
-/// all its splits under the device split rule, so the blocks carry equal work. Equality of
-/// this plan and the launch's `max_splits` is the caller's contract.
+/// It builds from `s_A` ([`cpf_attn_split_plan`]). At depth, where every query tile has keys for
+/// more splits, it picks a split count in `s_A + 1 ..= s_cap`. It chooses the count
+/// whose `q_tiles * n_kv_head * s` blocks fill whole waves of `sm_count * CPF_ATTN_BLOCKS_PER_SM`
+/// slots best (ties go to the smaller count). `s_cap` is 128 walked down to the most splits
+/// whose partials fit the cap. The `ceil(c_min / 256)` bound — `c_min` the fewest keys of any tile,
+/// from the device's union-of-windows rule — is implied by full activation and debug-asserted, not
+/// enforced. A count above `s_A` requires every tile to activate all its splits under the device
+/// split rule, so the blocks carry equal work. Equality of this plan and the launch's `max_splits`
+/// is the caller's contract.
 ///
-/// Refusals: those of the split plan; `kv_len < m` (`attn_prefill: kv_len`); an `sm_count`
-/// of 0 (`attn_prefill: sm_count`).
+/// Refusals: those of the split plan. Also `kv_len < m` (`attn_prefill: kv_len`). Also an
+/// `sm_count` of 0 (`attn_prefill: sm_count`).
 pub(crate) fn cpf_attn_launch_plan(
     geometry: CpfAttnGeometry,
     kv_len: usize,
@@ -350,9 +347,9 @@ pub(crate) fn cpf_attn_launch_plan(
     })
 }
 
-/// Keys of each query tile of a chunk of `m` rows at `p0`: the union of its rows' windows,
-/// the device's `visible` rule (from the first row's oldest visible position to the last
-/// row's own).
+/// Keys of each query tile of a chunk of `m` rows at `p0`: the union of its rows' windows. This
+/// follows the device's `visible` rule, from the first row's oldest visible position to the last
+/// row's own.
 fn tile_key_counts(m: usize, p0: usize, window: usize) -> impl Iterator<Item = usize> {
     (0..m.div_ceil(CPF_ATTN_Q_TILE)).map(move |tile| {
         let t0 = tile * CPF_ATTN_Q_TILE;
@@ -379,10 +376,10 @@ fn active_splits(count: usize, max_splits: usize, min_keys: usize) -> usize {
 
 // ---- the safe wrapper ---------------------------------------------------------------------
 
-/// The span rules of a call, `attn_decode`'s [`AttnSpan`] (window 0 is all positions, else the
-/// last `window`; ring 0 is a linear cache, else position p lives in row `p % ring`). A ring
-/// uses physical `cache_rows >= ring` rows and absolute `p0 + m <= MAX_ROWS`. Stage the
-/// immutable union `ring >= window + m - 1` before launch. Linear calls need `p0 + m <= cache_rows`.
+/// The span rules of a call, `attn_decode`'s [`AttnSpan`]. Window 0 is all positions, else the last
+/// `window`. Ring 0 is a linear cache, else position p lives in row `p % ring`. A ring uses
+/// physical `cache_rows >= ring` rows and absolute `p0 + m <= MAX_ROWS`. Stage the immutable union
+/// `ring >= window + m - 1` before launch. Linear calls need `p0 + m <= cache_rows`.
 pub(crate) type CpfAttnSpan = crate::kernels::cuda::resident::attn_decode::AttnSpan;
 
 /// The split plan of a call, `attn_decode`'s [`AttnSplit`] type with the prefill plan's
@@ -392,7 +389,7 @@ pub(crate) type CpfAttnSplit = crate::kernels::cuda::resident::attn_decode::Attn
 /// The compiled query tile: fixed at 8, and any other tile is refused.
 pub(crate) const CPF_ATTN_Q_TILE: usize = CPF_ATTN_TILE_ROWS;
 
-/// Span sizing permits read-only broadcasts; output admission must reject self-overlap.
+/// Span sizing permits read-only broadcasts. Output admission must reject self-overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AttnStrides {
     pub(crate) time_stride_bytes: usize,
@@ -446,8 +443,8 @@ impl AttnScalarLayout {
     }
 }
 
-/// KV payload encoding, independent of query/output backing and affine scalar planes.
-/// F16 and Q8 affine are implemented; other tags are refused before launch.
+/// KV payload encoding, independent of query/output backing and affine scalar planes. F16 and Q8
+/// affine are implemented. Other tags are refused before launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttnKvStorage {
     F16,
@@ -554,7 +551,7 @@ impl AttnKvLayout {
     }
 }
 
-/// Borrowed read-only KV planes; check again at submission before forming native arguments.
+/// Borrowed read-only KV planes. Check again at submission before forming native arguments.
 #[derive(Clone, Copy)]
 pub(crate) struct AttnKvView<'b> {
     pub(crate) layout: AttnKvLayout,
@@ -564,8 +561,8 @@ pub(crate) struct AttnKvView<'b> {
 }
 
 impl AttnKvView<'_> {
-    /// Physical reads only; the caller supplies admitted, nonempty write claims.
-    /// Backend support and stream/completion admission stay with the caller.
+    /// Physical reads only. The caller supplies admitted, nonempty write claims. Backend support
+    /// and stream/completion admission stay with the caller.
     pub(in crate::kernels::cuda) fn check(
         &self,
         ctx: &CudaContext,
@@ -640,9 +637,10 @@ impl AttnKvView<'_> {
 }
 
 /// The Q8 affine view of one layer's `Int8G32` KV planes, the layout `kv8_chunk` and the decode
-/// attention share: signed codes `[kv head][cell][head_dim]` and f16 scales
-/// `[kv head][cell][head_dim / 32]`, 32-value groups, no bias plane. `cells` is the capacity of a
-/// kv head's plane, so the head stride is a whole plane; the view spans both planes as they are.
+/// attention share. That layout uses signed codes `[kv head][cell][head_dim]` and f16 scales
+/// `[kv head][cell][head_dim / 32]`, 32-value groups, with no bias plane. `cells` is the
+/// capacity of a kv head's plane, so the head stride is a whole plane. The view spans both
+/// planes as they are.
 pub(crate) fn kv8_plane_view<'b>(
     codes: DeviceRange<'b>,
     scales: DeviceRange<'b>,
@@ -676,9 +674,9 @@ pub(crate) fn kv8_plane_view<'b>(
     }
 }
 
-/// Builds Q8 affine KV views directly from a `Kv8BtSlab`, honoring strided `HeadMajor` elastic
-/// VMM layouts (`code_stride_blocks >= total_blocks`, `scale_stride_blocks >= total_blocks`) so
-/// paged prefill kernels run without dropping VMM slabs back to scalar attention.
+/// Builds Q8 affine KV views directly from a `Kv8BtSlab`, honoring strided `HeadMajor` elastic VMM
+/// layouts (`code_stride_blocks >= total_blocks`, `scale_stride_blocks >= total_blocks`).
+/// Thus paged prefill kernels run without dropping VMM slabs back to scalar attention.
 pub(crate) fn kv8_slab_views<'b>(
     slab: crate::kernels::cuda::resident::kv8_block_table::Kv8BtSlab<'b>,
 ) -> Result<[AttnKvView<'b>; 2], EngError> {
@@ -780,9 +778,9 @@ fn check_storage(storage: AttnKvStorage, dim: usize) -> Result<(), EngError> {
     ))
 }
 
-/// Geometry of one prefill attention call: `m` tokens at the positions `p0 .. p0 + m`,
-/// `n_head` query heads over `n_kv_head` kv heads (GQA1/8 initially), the head size, the
-/// cache length and the projection row length (0 or unused without `proj`).
+/// Geometry of one prefill attention call: `m` tokens at positions `p0 .. p0 + m`, and `n_head`
+/// query heads over `n_kv_head` kv heads (GQA1/8 initially). Also includes the head size, the cache
+/// length, and the projection row length (0 or unused without `proj`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttnPrefillShape {
     pub(crate) m: usize,
@@ -806,20 +804,20 @@ pub(crate) struct AttnPrefillSegment {
 /// One prefill attention call. All ranges are device ranges of this context.
 ///
 /// - `q`: f32 `[m][n_head][head_dim]`, 16-byte aligned, after RMSNorm and rope, not scaled.
-/// - `proj`: none (no output gate) or f32 `[m][ld]` with `ld >= n_head * 2 * head_dim`; head
-///   `h`'s gate is at column `h * 2 * head_dim + head_dim + d`.
-/// - `sinks`: optional published f32 `[n_head]`, 4-byte aligned, raw and unscaled;
-///   contributes denominator mass once after partition merge, with no value vector.
+/// - `proj`: none (no output gate) or f32 `[m][ld]` with `ld >= n_head * 2 * head_dim`. Head `h`'s
+///   gate is at column `h * 2 * head_dim + head_dim + d`.
+/// - `sinks`: optional published f32 `[n_head]`, 4-byte aligned, raw and unscaled. Contributes
+///   denominator mass once after partition merge, with no value vector.
 /// - `k_cache`, `v_cache`: legacy F16 planes, or the corresponding Q8 view payload ranges.
-/// - `kv_views`: both Q8 planes and affine layouts; absent for the legacy F16 path.
-/// - `part`: f32 scratch of [`cpf_attn_part_bytes`] bytes of the call's split (the launch
-///   plan's, [`cpf_attn_launch_plan`]; the driver allocates the flat [`CPF_ATTN_PART_CAP`]),
-///   16-byte aligned, no initialization needed; only the active splits are written.
-/// - `out`: f32 `[m][n_head * head_dim]`, 16-byte aligned; NaN on device bounds failure.
-/// - `status`: `None`, or one device `i32`; device bounds failure ORs mask 8.
-///   Host-side refusals change no device bytes; valid launches leave status untouched.
-/// - `q_tile`: the compiled tile; only 8 runs.
-/// - `scale`: multiplies the scores, finite and in `(0, 1e30)`; `1/sqrt(256) = 0.0625`.
+/// - `kv_views`: both Q8 planes and affine layouts. Absent for the legacy F16 path.
+/// - `part`: f32 scratch of [`cpf_attn_part_bytes`] bytes of the call's split (the launch plan's,
+///   [`cpf_attn_launch_plan`]). The driver allocates the flat [`CPF_ATTN_PART_CAP`]. 16-byte
+///   aligned, no initialization needed. Only the active splits are written.
+/// - `out`: f32 `[m][n_head * head_dim]`, 16-byte aligned. NaN on device bounds failure.
+/// - `status`: `None`, or one device `i32`. Device bounds failure ORs mask 8. Host-side refusals
+///   change no device bytes. Valid launches leave status untouched.
+/// - `q_tile`: the compiled tile. Only 8 runs.
+/// - `scale`: multiplies the scores, finite and in `(0, 1e30)`. `1/sqrt(256) = 0.0625`.
 pub(crate) struct AttnPrefillCall<'b> {
     pub(crate) storage: AttnKvStorage,
     pub(crate) shape: AttnPrefillShape,
@@ -1054,8 +1052,8 @@ fn check_span_split(call: &AttnPrefillCall<'_>) -> Result<(), EngError> {
     Ok(())
 }
 
-/// Bytes each range must hold, from the checked sizing functions (a product that cannot fit
-/// `usize` was already refused as a shape rule; the saturating helpers stay total).
+/// Bytes each range must hold, from the checked sizing functions. A product that cannot fit `usize`
+/// was already refused as a shape rule. The saturating helpers stay total.
 struct Needs {
     q: usize,
     proj: usize,
@@ -1124,8 +1122,8 @@ fn check_fit(call: &AttnPrefillCall<'_>, need: &Needs) -> Result<(), EngError> {
     Ok(())
 }
 
-/// Disjointness: `out` and `part` are written, so each is apart from every other range of the
-/// call; the inputs may overlap each other, but a status write must not corrupt sinks.
+/// Disjointness: `out` and `part` are written, so each is apart from every other range of the call.
+/// The inputs may overlap each other, but a status write must not corrupt sinks.
 fn check_apart(call: &AttnPrefillCall<'_>, need: &Needs) -> Result<(), EngError> {
     let out = Claim::of("out", &call.out, need.out);
     let part = Claim::of("part", &call.part, need.part);
@@ -1213,8 +1211,8 @@ fn check_kv_views(
     Ok(())
 }
 
-/// The rules of the paged head_dim 128 Q8 FA2 kernels on top of the shared view checks: both
-/// planes Q8 affine with 32-value groups and no bias, GQA group in {2, 4, 8, 16}, and 8-byte
+/// The rules of the paged head_dim 128 Q8 FA2 kernels on top of the shared view checks. Both planes
+/// are Q8 affine with 32-value groups and no bias. GQA group is in {2, 4, 8, 16}, with 8-byte
 /// aligned payload/strides matching `q8_d128_fa2_views`.
 fn check_d128_paged(
     call: &AttnPrefillCall<'_>,
@@ -1264,8 +1262,8 @@ fn check_d128_paged(
     Ok((group, fast_signed_f16))
 }
 
-/// The rules of the head_dim 512 kernel on top of the shared view checks: both planes Q8
-/// affine with 32-value groups and no bias, four query heads per kv head, and payload rows
+/// The rules of the head_dim 512 kernel on top of the shared view checks. Both planes are Q8 affine
+/// with 32-value groups and no bias. Requires four query heads per kv head, and payload rows
 /// and heads the kernel's 16-byte loads can address.
 fn check_wide(call: &AttnPrefillCall<'_>, views: &[AttnKvView<'_>; 2]) -> Result<(), EngError> {
     let shape = &call.shape;
@@ -1301,8 +1299,9 @@ fn check_wide(call: &AttnPrefillCall<'_>, views: &[AttnKvView<'_>; 2]) -> Result
     Ok(())
 }
 
-/// The fixed-stride plan of a full wide launch must reach the last key a tile can see: the cache
-/// rows, or the window, one tile of rows and the stride the first visible key is rounded down by.
+/// The fixed-stride plan of a full wide launch must reach the last key a tile can see. That bound
+/// covers the cache rows, or the window, one tile of rows, and the stride the first visible key is
+/// rounded down by.
 fn check_wide_split(call: &AttnPrefillCall<'_>) -> Result<(), EngError> {
     let reach = if call.span.window > 0 {
         usize::try_from(call.span.window)
@@ -1452,30 +1451,32 @@ fn check_paged_bounds(
 }
 
 impl CudaContext {
-    /// Queues the chunked-prefill attention of `call` on `stream`: the part kernel (one
-    /// partial per query row per active split; on sm_80 and later the head_dim-quarter
-    /// kernel, 512 threads, one block per SM), then the combine (fixed order, the sigmoid
-    /// output gate when `proj` is given). Returns when both are queued; the output is valid
-    /// after the stream drained. The split is the caller's: the driver passes the launch
-    /// plan's ([`cpf_attn_launch_plan`]).
+    /// Queues the chunked-prefill attention of `call` on `stream`: the part kernel, then the
+    /// combine. The part kernel writes one partial per query row per active split. On sm_80
+    /// and later, it runs the head_dim-quarter kernel, 512 threads, one block per SM. The combine
+    /// uses fixed order, with the sigmoid output gate for a present `proj`. Returns after both are
+    /// queued. The output is valid after the stream drained. The split is the caller's: the driver
+    /// passes the launch plan's ([`cpf_attn_launch_plan`]).
     ///
-    /// Head dimension 512 ([`CPF_ATTN_WIDE_HEAD_DIM`]) runs its own part kernel (16 warps of a
-    /// 32-row tile of one kv head, 80 KB of dynamic shared memory, one block per SM), then the
-    /// same combine. It takes Q8 affine planes only, with four query heads per kv head,
-    /// 32-value groups, no bias and 16-byte aligned payload rows and heads; every other
-    /// combination, and a device whose PTX is below sm_80 or whose shared-memory opt-in is
-    /// below 80 KB, is a `BadRequest` before any device write. The part and combine entries
-    /// ([`Self::attn_prefill_part`], [`Self::attn_prefill_combine`]) take the same path.
+    /// Head dimension 512 ([`CPF_ATTN_WIDE_HEAD_DIM`]) runs its own part kernel, then the same
+    /// combine. That part kernel uses 16 warps of a 32-row tile of one kv head, 80 KB of dynamic
+    /// shared memory, and one block per SM. It takes Q8 affine planes only, with four query heads
+    /// per kv head, 32-value groups, no bias, and 16-byte aligned payload rows and heads. Every
+    /// other combination is a `BadRequest` before any device write. A device whose PTX is below
+    /// sm_80 or whose shared-memory opt-in is below 80 KB returns the same refusal before any
+    /// device write. The part and combine entries ([`Self::attn_prefill_part`],
+    /// [`Self::attn_prefill_combine`]) take the same path.
     ///
-    /// Positions require `p0 >= 0` and `p0 + m <= MAX_ROWS`; linear calls additionally need
-    /// `p0 + m <= cache_rows`. Rust and C refuse bad bounds, also re-checked on the device
-    /// (no partial, NaN `out`, mask 8 of the optional status word). A chunk whose partials
-    /// exceed 64 MiB at its own split count is a `MemoryPlan` refusal: shrink the chunk.
+    /// Positions require `p0 >= 0` and `p0 + m <= MAX_ROWS`. Linear calls additionally need
+    /// `p0 + m <= cache_rows`. Rust and C refuse bad bounds, also re-checked on the device (no
+    /// partial, NaN `out`, mask 8 of the optional status word). A chunk whose partials exceed
+    /// 64 MiB at its own split count is a `MemoryPlan` refusal: shrink the chunk.
     ///
-    /// Returns `BadRequest`, before any native call and with the backend unchanged, for a
-    /// buffer or stream of another context, a tile, shape, span, split or scale the kernel
-    /// refuses, a `p0 + m` beyond its applicable bound, a short or misaligned range, and
-    /// an `out` or `part` range that overlaps another range of the call.
+    /// Returns `BadRequest`, before any native call and with the backend unchanged, for any refused
+    /// input. Those inputs include a buffer or stream of another context, or a tile, shape, span,
+    /// split, or scale the kernel refuses. They also include a `p0 + m` beyond its applicable bound
+    /// and a short or misaligned range. They also include an `out` or `part` range that overlaps
+    /// another range of the call.
     pub(crate) fn attn_prefill(
         &self,
         stream: &DeviceStream,
@@ -1786,8 +1787,8 @@ impl CudaContext {
         })
     }
 
-    /// Explicit sink-aware decode correctness path; default resident dispatch is unchanged.
-    /// Uses host p0, not the resident device kv_len. The raw per-head sink is added once.
+    /// Explicit sink-aware decode correctness path. Default resident dispatch is unchanged. Uses
+    /// host p0, not the resident device kv_len. The raw per-head sink is added once.
     pub(crate) fn attn_decode_sinks_via_prefill(
         &self,
         stream: &DeviceStream,
@@ -1799,8 +1800,8 @@ impl CudaContext {
         self.attn_prefill(stream, call)
     }
 
-    /// Queues one staged key segment into its slot; p0 remains absolute.
-    /// All slots, including neutral rows, must be produced before the one combine.
+    /// Queues one staged key segment into its slot. p0 remains absolute. All slots, including
+    /// neutral rows, must be produced before the one combine.
     pub(crate) fn attn_prefill_part(
         &self,
         stream: &DeviceStream,
@@ -1845,8 +1846,8 @@ impl CudaContext {
         self.attn_prefill_enqueue(stream, call, AttnPrefillLaunch::Combine)
     }
 
-    /// Same-ELF fixture path: identical admission and args, but the native entry launches the
-    /// q8 part kernel with the pre-hoist per-element math so tests can compare it with the
+    /// Same-ELF fixture path: identical admission and args. However, the native entry launches the
+    /// q8 part kernel with the pre-hoist per-element math. Thus tests can compare it with the
     /// hoisted kernel byte for byte. Fixture builds only.
     #[cfg(all(test, feature = "cuda-q8-reference"))]
     pub(crate) fn attn_prefill_q8_reference(
@@ -1877,8 +1878,9 @@ impl CudaContext {
         })
     }
 
-    /// Refuses a paged `head_dim = 128` call on a device that cannot run its kernel (PTX below
-    /// sm_80, insufficient shared memory, or non-zero local stack bytes) before any device write.
+    /// Refuses a paged `head_dim = 128` call before any device write on a device that cannot run
+    /// its kernel. Reasons include PTX below sm_80, insufficient shared memory, or non-zero local
+    /// stack bytes.
     fn check_d128_paged_device(&self, group: i32, fast_signed_f16: bool) -> Result<(), EngError> {
         let supported = self.attn_prefill_d128_paged_supported(group as usize, fast_signed_f16)?;
         if supported {
@@ -1909,10 +1911,9 @@ impl CudaContext {
         }
     }
 
-    /// Whether the device of this context can run the head_dim 512 kernel (PTX of at least
-    /// sm_80 and a shared-memory opt-in of 80 KB per block): the fact a caller reads once at
-    /// load to choose that path or its fallback. A failed query is an error that latches
-    /// nothing.
+    /// Whether the device of this context can run the head_dim 512 kernel. Requires PTX of at least
+    /// sm_80 and a shared-memory opt-in of 80 KB per block. A caller reads this fact once at load
+    /// to choose that path or its fallback. A failed query is an error that latches nothing.
     pub(crate) fn attn_prefill_wide_supported(&self) -> Result<bool, EngError> {
         let _dispatch = self.enter()?;
         attn_prefill_d512_supported().map_err(|status| {
@@ -1924,7 +1925,7 @@ impl CudaContext {
     }
 
     /// Whether the device of this context can run the direct Q8 head_dim 256 GQA 8 tensor-core
-    /// kernel (PTX of at least sm_80 and a shared-memory opt-in of 96 KB per block).
+    /// kernel. Requires PTX of at least sm_80 and a shared-memory opt-in of 96 KB per block.
     pub(crate) fn attn_prefill_q8_d256_supported(&self) -> Result<bool, EngError> {
         let _dispatch = self.enter()?;
         attn_prefill_q8_d256_supported().map_err(|status| {
@@ -1936,8 +1937,8 @@ impl CudaContext {
     }
 
     /// Whether the device of this context runs the F16 head_dim 256 kernels at a group of 4 (16
-    /// query heads over 4 kv heads): the launch refuses a group of 4 where the arm is the SIMT
-    /// kernel, which was validated for group 8 only.
+    /// query heads over 4 kv heads). The launch refuses a group of 4 where the arm is the SIMT
+    /// kernel, which was checked for group 8 only.
     pub(crate) fn attn_prefill_f16_group4_supported(&self) -> Result<bool, EngError> {
         let _dispatch = self.enter()?;
         attn_prefill_f16_group4_supported().map_err(|status| {

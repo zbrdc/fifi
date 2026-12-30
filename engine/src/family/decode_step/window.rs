@@ -1,10 +1,10 @@
 //! Shared device scratch and chunking for a batched multi-sequence decode window.
 //!
-//! A pooled resident step that implements [`crate::family::pooled_sessions::PartHost::step_parts_drawn`]
-//! lazily allocates one [`WindowScratch`] when the first multi-sequence window arrives (zero
-//! device overhead when only one sequence is served), grows it to the runtime row limit, and
-//! reuses the logits, draw, pointer-table and status buffers across every window without
-//! per-step allocations.
+//! A pooled resident step implementing
+//! [`crate::family::pooled_sessions::PartHost::step_parts_drawn`] lazily allocates one
+//! [`WindowScratch`] at the first multi-sequence window. Single-sequence serving has zero device
+//! overhead. The step grows the scratch buffer to the runtime row limit. It reuses the logits,
+//! draw, pointer-table and status buffers across every window without per-step allocations.
 
 use crate::EngError;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -28,14 +28,14 @@ pub(crate) use crate::family::window::window_chunk_ranges;
 pub(crate) const BATCHED_WINDOW_VAR: &str = "Q36_BATCHED_WINDOW";
 
 /// Shared boolean parser for opt-out step switches (`Q36_BATCHED_WINDOW`,
-/// `FIFI_STEP_BATCHED_WINDOW`, `FIFI_STEP_POOLED_SESSIONS`, and `FIFI_STEP_PINNED_STAGE`).
-/// Returns `true` unless the value is `0`, `false`, `off`, or `no`.
+/// `FIFI_STEP_BATCHED_WINDOW`, `FIFI_STEP_POOLED_SESSIONS`, and `FIFI_STEP_PINNED_STAGE`). Returns
+/// `true` for every value except `0`, `false`, `off`, and `no`.
 pub(crate) fn batched_window_enabled(value: Option<&str>) -> bool {
     value.is_none_or(|raw| crate::env_switch::parse_bool_word(raw, true) != Some(false))
 }
 
-/// Opt-in tri-state switch for CUDA Graph capture/replay of batched decode window trunks
-/// (default off until qualified and measured; `=1`/`true`/`on`/`yes` opts in, `=0` rolls back).
+/// Opt-in tri-state switch for CUDA Graph capture/replay of batched decode window trunks (default
+/// off until qualified and measured). `=1`/`true`/`on`/`yes` opts in, and `=0` rolls back.
 pub(crate) const STEP_WINDOW_GRAPH_VAR: &str = "FIFI_STEP_WINDOW_GRAPH";
 
 /// Opt-in tri-state switch permitting unnormed dense rotary attention layers in batched
@@ -47,8 +47,9 @@ pub(crate) const STEP_BATCHED_WINDOW_UNNORMED_VAR: &str = "FIFI_STEP_BATCHED_WIN
 pub(crate) const WINDOW_GRAPH_BUDGET_BYTES: usize = 256 << 20;
 
 /// Key identifying a captured batched decode window trunk graph over fixed-address indirection
-/// tables (`state_tables`, `kv_tables`, `window_rows_buf`), reusable across session swaps, CoW
-/// block allocations, and decode positions (`cascade_shared_prefix` normalized to `0` below crossover).
+/// tables (`state_tables`, `kv_tables`, `window_rows_buf`). This key is reusable across session
+/// swaps, CoW block allocations, and decode positions (`cascade_shared_prefix` normalized to `0`
+/// below crossover).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct WindowGraphKey {
     rows: usize,
@@ -119,9 +120,9 @@ pub(crate) fn unnormed_from_env() -> Result<bool, EngError> {
     step_batched_window_unnormed_from_raw(raw.as_deref())
 }
 
-/// Executes a batched decode window trunk walk through `replays`, reclaiming orphaned graphs when
-/// `cow_buf_bytes` grows monotonically, invoking `record_fences` on `Capture | Replay`, and
-/// invoking `record_replay_telemetry` on `Replay`.
+/// Executes a batched decode window trunk walk through `replays`. It reclaims orphaned graphs on
+/// monotonic growth of `cow_buf_bytes`. It invokes `record_fences` on `Capture | Replay`
+/// and `record_replay_telemetry` on `Replay`.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_window_graph<T: Copy>(
@@ -149,8 +150,8 @@ pub(crate) fn run_window_graph<T: Copy>(
     Ok(outcome)
 }
 
-/// Capacity rung for [`WindowScratch`]: the smallest power of two that covers the runtime
-/// request, with a four-row minimum so modest concurrency pays only for what it uses.
+/// Capacity rung for [`WindowScratch`]: the smallest power of two that covers the runtime request.
+/// It has a four-row minimum, so modest concurrency pays only for what it uses.
 pub(crate) fn window_capacity(rows: usize) -> Result<usize, EngError> {
     rows.max(2)
         .checked_next_power_of_two()
@@ -159,8 +160,9 @@ pub(crate) fn window_capacity(rows: usize) -> Result<usize, EngError> {
 }
 
 /// Computes whether a lazily allocated packed KV slot-table buffer needs allocation or growth.
-/// Returns `Ok(None)` when `existing_bytes` already covers `attn_layers.max(1) * row_table_bytes`,
-/// or `Ok(Some(need))` when allocation/reallocation is required.
+/// Returns `Ok(None)` for `existing_bytes` that already covers
+/// `attn_layers.max(1) * row_table_bytes`. Otherwise, it returns `Ok(Some(need))` for required
+/// allocation or reallocation.
 pub(crate) fn packed_kv_table_needed_bytes(
     existing_bytes: Option<usize>,
     attn_layers: usize,
@@ -266,8 +268,8 @@ impl WindowScratch {
         })
     }
 
-    /// Builds or reuses cached device state pointer tables in `self.state_tables`, skipping
-    /// `O(m^2)` disjointness re-checks and H2D upload when steady-state addresses match.
+    /// Builds or reuses cached device state pointer tables in `self.state_tables`. For matching
+    /// steady-state addresses, it skips repeated `O(m^2)` disjointness validation and H2D upload.
     pub(crate) fn state_rows_layers<'b>(
         &'b self,
         ctx: &CudaContext,
@@ -278,8 +280,8 @@ impl WindowScratch {
         ctx.state_rows_layers_cached(stream, &self.state_tables, &mut cache, layers)
     }
 
-    /// Builds or reuses cached device KV pointer tables in `self.kv_tables`, skipping
-    /// `O(m^2)` disjointness re-checks and H2D upload when steady-state addresses match.
+    /// Builds or reuses cached device KV pointer tables in `self.kv_tables`. For matching
+    /// steady-state addresses, it skips repeated `O(m^2)` disjointness validation and H2D upload.
     pub(crate) fn kv_rows_layers<'b>(
         &'b self,
         ctx: &CudaContext,
@@ -290,9 +292,9 @@ impl WindowScratch {
         ctx.kv_rows_layers_cached(stream, &self.kv_tables, &mut cache, layers)
     }
 
-    /// Lazily allocates (or grows if reused across a larger `attn_layers` count) persistent packed
-    /// KV slot-table storage (`attn_layers * cap * 80 B`).
-    /// Zero bytes allocated on uniform `F16` / `Int8G32` workloads.
+    /// Lazily allocates persistent packed KV slot-table storage (`attn_layers * cap * 80 B`),
+    /// or grows it for reuse across a larger `attn_layers` count. Zero bytes allocated on uniform
+    /// `F16` / `Int8G32` workloads.
     pub(crate) fn ensure_packed_kv_tables(
         &self,
         ctx: &CudaContext,
@@ -312,9 +314,9 @@ impl WindowScratch {
         Ok(())
     }
 
-    /// Ensures `slot` holds a [`WindowScratch`] covering at least `rows` rows, freeing any
-    /// smaller rung first to avoid transient double allocation. The caller's runtime window
-    /// limit bounds `rows`; this allocator adds no separate global cap.
+    /// Ensures `slot` holds a [`WindowScratch`] covering at least `rows` rows, freeing any smaller
+    /// rung first to avoid transient double allocation. The caller's runtime window limit bounds
+    /// `rows`. This allocator adds no separate global cap.
     pub(crate) fn ensure<'a>(
         slot: &'a mut Option<Self>,
         ctx: &CudaContext,

@@ -2,26 +2,26 @@
 //! of `gdn_scan_seq`, the value-sliced sequential gated-delta scan over one chunk of `m`
 //! tokens.
 //!
-//! Per DeltaNet layer, the driver runs the reused decode conv ([`CudaContext::gdn_conv`],
-//! unedited, with `m = M`: its ring handoff across a chunk boundary is bit-identical to `M`
-//! decode steps, because the ring update is pure data movement — pinned bit-exactly by the
-//! tests), then this scan: the value-sliced sequential kernel over the conv rows, and the
-//! gated output RMSNorm in place on the scan output. A chunkwise scan kernel may replace this
-//! entry wholesale; the conv reuse, the state buffer and layout, the in-place `o_out`
-//! contract, the `p0`/`ctx_tokens`/status-word guard rules and these sizing functions carry
+//! Per DeltaNet layer, the driver runs the reused decode conv ([`CudaContext::gdn_conv`], unedited,
+//! with `m = M`). Its ring handoff across a chunk boundary is bit-identical to `M` decode steps.
+//! The reason is that the ring update is pure data movement, which the tests pin bit-exactly. Next
+//! comes this scan: the value-sliced sequential kernel over the conv rows, and the gated output
+//! RMSNorm in place on the scan output. A chunkwise scan kernel may replace this entry wholesale.
+//! The conv reuse, the state buffer and layout, and the in-place `o_out` contract carry over
+//! unchanged. The `p0`/`ctx_tokens`/status-word guard rules and these sizing functions also carry
 //! over unchanged.
 //!
-//! If a layer launch faults mid-chunk, the in-place state is advanced only up to that
-//! layer, so the driver must poison the session, not resume it.
+//! On a mid-chunk layer launch fault, the in-place state has advanced only up to that layer.
+//! Thus the driver must poison the session, not resume it.
 //!
-//! The sizing functions are pure host arithmetic, checked throughout (`usize` overflow is
-//! a typed refusal, the `conv_bytes` pattern of `resident/gdn_conv.rs`). What they count is
-//! the kernel-side scratch of one chunk ONLY — the `conv_out` rows the conv writes and the
-//! scan reads, and the `o_out` rows the scan writes pre-norm and the out-gate rewrites in
-//! place (ONE buffer, not two). They deliberately do NOT count the projection rows (`qkv`,
-//! `z`, `alpha`/`beta`) — those are the DeltaProj GEMM output — nor the driver's
-//! `q8_1`/`ssm_out` rows, nor the persistent `DeltaPool` state slab, so that no caller can
-//! double-count them against the admission budget.
+//! The sizing functions are pure host arithmetic, checked throughout. A `usize` overflow produces a
+//! typed refusal, following the `conv_bytes` pattern of `resident/gdn_conv.rs`. They count the
+//! kernel-side scratch of one chunk ONLY. That covers the `conv_out` rows the conv writes and the
+//! scan reads, and the `o_out` rows. The scan writes those rows pre-norm and the out-gate rewrites
+//! them in place (ONE buffer, not two). They deliberately omit the projection rows (`qkv`, `z`,
+//! `alpha`/`beta`), which are the DeltaProj GEMM output. They also omit the driver's
+//! `q8_1`/`ssm_out` rows and the persistent `DeltaPool` state slab. Thus no caller can double-count
+//! them against the admission budget.
 
 #![cfg_attr(
     not(test),
@@ -54,7 +54,7 @@ pub(crate) struct CpfDnGeometry {
     /// f32 columns of one conv row (`(2 * n_k + n_v) * head_dim`).
     pub(crate) channels: usize,
     pub(crate) value_heads: usize,
-    /// Key/value head dimension (the compiled case is 128; the sizing stays generic).
+    /// Key/value head dimension. The compiled case is 128, and the sizing stays generic.
     pub(crate) head_dim: usize,
 }
 
@@ -73,19 +73,19 @@ fn refuse(detail: &str) -> EngError {
     EngError::BadRequest(format!("cpf_dn: {detail}"))
 }
 
-/// Bytes of the conv output rows of one chunk: `m` rows of `channels` f32 values. This is
-/// the exact read reach of the scan over `conv` (the conv output is `[m][channels]` with no
-/// row padding), so a shorter `conv` range can never reach the kernel. Pure; `BadRequest`
-/// when the byte count overflows `usize`.
+/// Bytes of the conv output rows of one chunk: `m` rows of `channels` f32 values. This is the exact
+/// read reach of the scan over `conv` (the conv output is `[m][channels]` with no row padding).
+/// Thus a shorter `conv` range can never reach the kernel. Pure. `BadRequest` for a byte count
+/// that overflows `usize`.
 pub(crate) fn cpf_dn_conv_out_bytes(m: usize, channels: usize) -> Result<usize, EngError> {
     m.checked_mul(channels)
         .and_then(|floats| floats.checked_mul(4))
         .ok_or_else(|| refuse("the conv-out byte count overflows"))
 }
 
-/// Bytes of the scan output rows of one chunk: `m` rows of `value_heads * head_dim` f32
-/// values. ONE buffer: the scan writes the pre-norm rows and the out-gate rewrites them in
-/// place. Pure; `BadRequest` when the byte count overflows `usize`.
+/// Bytes of the scan output rows of one chunk: `m` rows of `value_heads * head_dim` f32 values. ONE
+/// buffer: the scan writes the pre-norm rows and the out-gate rewrites them in place. Pure.
+/// `BadRequest` for a byte count that overflows `usize`.
 pub(crate) fn cpf_dn_scan_out_bytes(
     m: usize,
     value_heads: usize,
@@ -98,8 +98,8 @@ pub(crate) fn cpf_dn_scan_out_bytes(
 }
 
 /// The kernel-side chunk scratch of `geometry` over `m` tokens: the composition of
-/// [`cpf_dn_conv_out_bytes`] and [`cpf_dn_scan_out_bytes`]. What is NOT in it, so nobody
-/// double-counts, is listed in the module doc. Pure; `BadRequest` on overflow.
+/// [`cpf_dn_conv_out_bytes`] and [`cpf_dn_scan_out_bytes`]. The module doc lists what is NOT in
+/// this count, so nobody double-counts. Pure. `BadRequest` on overflow.
 pub(crate) fn cpf_dn_chunk_bytes(
     geometry: &CpfDnGeometry,
     m: usize,
@@ -116,9 +116,9 @@ pub(crate) fn cpf_dn_chunk_bytes(
     })
 }
 
-/// The one `eps` the kernels are validated for: the GGUF rms eps, the f32 `1e-6`.
+/// The one `eps` accepted for the kernels: the GGUF rms eps, the f32 `1e-6`.
 pub(crate) const GDN_SCAN_EPS: f32 = 1.0e-6_f32;
-/// Head size of the compiled case; any other value is the typed `head_dim` refusal.
+/// Head size of the compiled case. Any other value is the typed `head_dim` refusal.
 pub(crate) const GDN_SCAN_HEAD_DIM: usize = 128;
 const MAX_M: usize = 32768;
 const MAX_K_HEADS: usize = 64;
@@ -154,8 +154,8 @@ pub(crate) enum GdnGate {
     Sigmoid,
 }
 
-/// The model rules of a scan call. The numerics of each rule are fixed by the header
-/// `native/prefill/gdn_scan_seq.h`; every combination is a kernel instance of its own.
+/// The model rules of a scan call. The header `native/prefill/gdn_scan_seq.h` sets the numerics of
+/// each rule. Every combination is a kernel instance of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GdnForm {
     pub(crate) key_heads: GdnKeyHeads,
@@ -202,10 +202,10 @@ impl GdnForm {
     }
 }
 
-/// Geometry of one scan call: `m` tokens at position `p0` of `ctx_tokens`, `n_k_heads` key
-/// heads shared by `n_v_heads` value heads of `head_dim` (as [`GdnKeyHeads`] says), the conv
-/// row length `conv_ld`, and the projection row length `ld` with its `z`/`beta`/`alpha` float
-/// offsets.
+/// Geometry of one scan call: `m` tokens at position `p0` of `ctx_tokens`. It includes `n_k_heads`
+/// key heads shared by `n_v_heads` value heads of `head_dim` (as [`GdnKeyHeads`] says). It also
+/// holds the conv row length `conv_ld`, and the projection row length `ld` with its
+/// `z`/`beta`/`alpha` float offsets.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScanShape {
     pub(crate) m: usize,
@@ -229,9 +229,9 @@ pub(crate) struct ScanWeights<'b> {
     pub(crate) norm_w: DeviceRange<'b>,
 }
 
-/// One scan call: the conv output rows `conv`, the projection rows `proj`, the weights, the
-/// in-place `state`, the `o_out` rows (pre-norm, then gated in place), the optional prefill
-/// status word, `shape` and `eps` (exactly [`GDN_SCAN_EPS`]).
+/// One scan call: the conv output rows `conv`, the projection rows `proj`, the weights, and the
+/// in-place `state`. It also holds the `o_out` rows (pre-norm, then gated in place), the optional
+/// prefill status word, `shape`, and `eps` (exactly [`GDN_SCAN_EPS`]).
 pub(crate) struct GdnScanSeqCall<'b> {
     pub(crate) shape: ScanShape,
     pub(crate) eps: f32,
@@ -243,12 +243,11 @@ pub(crate) struct GdnScanSeqCall<'b> {
     pub(crate) status: Option<DeviceRange<'b>>,
 }
 
-/// One scan call of the decay-row form: the same scan as [`GdnScanSeqCall`] for a model whose
-/// decay is one value per key channel and token, computed by the caller into `decay`, f32
-/// `[m][n_v_heads][128]`, instead of the per-head gate of `a` and `dt_bias` (which this call
-/// does not take). The shape's `alpha_off` is not read; set it to `beta_off`. Only the
-/// default sequential kernel serves this form, so neither the cols nor the chunk switch
-/// applies.
+/// One scan call of the decay-row form: the same scan as [`GdnScanSeqCall`] for a model with one
+/// decay value per key channel and token. The caller computes that decay into `decay`, f32
+/// `[m][n_v_heads][128]`. That replaces the per-head gate of `a` and `dt_bias`, which this call
+/// does not take. The shape's `alpha_off` is not read. Set it to `beta_off`. Only the default
+/// sequential kernel serves this form, so neither the cols nor the chunk switch applies.
 pub(crate) struct GdnChannelScanCall<'b> {
     pub(crate) shape: ScanShape,
     /// The eps of the q/k L2 norms: exactly [`GDN_SCAN_EPS`].
@@ -428,8 +427,8 @@ fn check_fit(call: &GdnScanSeqCall<'_>, need: &ScanBytes) -> Result<(), EngError
     Ok(())
 }
 
-/// `state` and `o_out` are written: each apart from every other range and each other; the
-/// status word, which the guard ORs, apart from every range. Reads may share bytes.
+/// `state` and `o_out` are written, each apart from every other range and each other. The status
+/// word, which the guard ORs, lies apart from every range. Reads may share bytes.
 fn check_apart(call: &GdnScanSeqCall<'_>, need: &ScanBytes) -> Result<(), EngError> {
     let state = Claim::of("state", &call.state, need.state);
     let out = Claim::of("o_out", &call.o_out, need.o_out);
@@ -457,7 +456,7 @@ fn check_apart(call: &GdnScanSeqCall<'_>, need: &ScanBytes) -> Result<(), EngErr
 }
 
 /// The value of `FIFI_GDN_SCAN_COLS`: `8`, `16` or `32` (surrounding spaces ignored) selects the
-/// scan kernel `gdn_scan_seq_cols_k` with that many value columns per block; unset and every other
+/// scan kernel `gdn_scan_seq_cols_k` with that many value columns per block. Unset and every other
 /// value, including empty and non-UTF-8, keep the original kernel (32 columns per block, 128 blocks
 /// for Qwen3.6).
 pub(crate) fn parse_scan_cols(value: Option<&OsStr>) -> Option<usize> {
@@ -477,7 +476,7 @@ pub(crate) fn parse_scan_cols(value: Option<&OsStr>) -> Option<usize> {
 }
 
 /// Fewest rows of a scan launch that the switch sends to the narrow-block kernel. Below it (the
-/// Flash-Next single-token step, a short last chunk) the original kernel runs: more, smaller blocks
+/// Flash-Next single-token step, a short last chunk) the original kernel runs. More, smaller blocks
 /// re-read the q/k rows of a head once per block, which a few rows cannot amortise.
 pub(crate) const SCAN_MIN_ROWS: usize = 64;
 
@@ -504,11 +503,10 @@ pub(crate) fn scan_cols_setting() -> Option<usize> {
 }
 
 /// The value of `FIFI_GDN_SCAN_CHUNK`: unset or `1` (surrounding spaces ignored) selects
-/// `gdn_scan_chunk_k` (the chunk-parallel WY scan) for launches of at least
-/// [`SCAN_MIN_ROWS`] rows on sm_80+ built architectures; `0`, `off`, `false`, and any other
-/// explicit value (including empty and non-UTF-8) disable it and run a sequential kernel.
-/// Launches below [`SCAN_MIN_ROWS`] or on an older built architecture always run a sequential
-/// kernel.
+/// `gdn_scan_chunk_k` (the chunk-parallel WY scan). That applies to launches of at least
+/// [`SCAN_MIN_ROWS`] rows on sm_80+ built architectures. `0`, `off`, `false`, and any other
+/// explicit value (including empty and non-UTF-8) disable it and run a sequential kernel. Launches
+/// below [`SCAN_MIN_ROWS`] or on an older built architecture always run a sequential kernel.
 pub(crate) fn parse_scan_chunk(raw: Option<&OsStr>) -> Option<()> {
     let Some(raw) = raw else {
         return Some(());
@@ -521,10 +519,10 @@ pub(crate) fn parse_scan_chunk(raw: Option<&OsStr>) -> Option<()> {
     }
 }
 
-/// The chunk-scan setting of this process, read once: restart to change. When the variable is
-/// explicitly set, the first read logs what was parsed ([`gdn_switch::note`], with `1`
-/// standing for "on"), so an explicit opt-out or misspelt value is visible in the server log;
-/// unset (the default) prints nothing.
+/// The chunk-scan setting of this process, read once: restart to change. For an explicitly set
+/// variable, the first read logs what was parsed ([`gdn_switch::note`], with `1` standing for
+/// "on"). Thus an explicit opt-out or misspelt value is visible in the server log. Unset (the
+/// default) prints nothing.
 pub(crate) fn scan_chunk_setting() -> Option<()> {
     static SETTING: OnceLock<Option<()>> = OnceLock::new();
     *SETTING.get_or_init(|| {
@@ -552,7 +550,7 @@ thread_local! {
 
 impl CudaContext {
     /// Queues the sequential scan of `call` on `stream` in the Qwen3.6 GGUF form
-    /// ([`GdnForm::QWEN36_GGUF`]); see [`CudaContext::gdn_scan_seq_form`].
+    /// ([`GdnForm::QWEN36_GGUF`]). See [`CudaContext::gdn_scan_seq_form`].
     pub(crate) fn gdn_scan_seq(
         &self,
         stream: &DeviceStream,
@@ -565,32 +563,31 @@ impl CudaContext {
         self.gdn_scan_seq_form(stream, call, form)
     }
 
-    /// Queues the sequential scan of `call` on `stream` with the rules of `form`: K1 (the
-    /// value-sliced scan, the state updated in place, the pre-norm rows written) then K2 (the
-    /// gated output RMSNorm in place on the same rows). No allocation, no copies, no
-    /// synchronization.
+    /// Queues the sequential scan of `call` on `stream` with the rules of `form`. K1 runs
+    /// the value-sliced scan, updates the state in place, and writes the pre-norm rows. K2
+    /// then runs the gated output RMSNorm in place on the same rows. No allocation, no
+    /// copies, no synchronization.
     ///
-    /// If a layer launch faults mid-chunk, the in-place state is advanced only up to that
-    /// layer, so the driver must poison the session, not resume it.
+    /// On a mid-chunk layer launch fault, the in-place state has advanced only up to that layer.
+    /// Thus the driver must poison the session, not resume it.
     ///
-    /// Returns `BadRequest`, before any native call, for a stream or buffer of another
-    /// context, a shape the kernels refuse, a range too short or misaligned, and a
+    /// Returns `BadRequest` before any native call for a stream or buffer of another context. The
+    /// same refusal covers a shape the kernels refuse, a range too short or misaligned, and a
     /// `state`/`o_out`/status overlap.
     ///
-    /// `FIFI_GDN_SCAN_COLS` (see [`parse_scan_cols`]) selects the scan kernel with narrower
-    /// blocks for launches of at least [`SCAN_MIN_ROWS`] rows; every other launch, and every launch
-    /// by default, runs the original kernel. Both write the same bytes.
+    /// `FIFI_GDN_SCAN_COLS` (see [`parse_scan_cols`]) selects the scan kernel with narrower blocks
+    /// for launches of at least [`SCAN_MIN_ROWS`] rows. Every other launch, and every launch by
+    /// default, runs the original kernel. Both write the same bytes.
     ///
-    /// `FIFI_GDN_SCAN_CHUNK` (see [`parse_scan_chunk`]) is default-on and selects the
-    /// chunk-parallel WY scan kernel ([`Self::gdn_scan_chunk_form`]) for launches of at least
-    /// [`SCAN_MIN_ROWS`] rows on sm_80+ built architectures (the kernel's tensor-core form; its
-    /// sm_72 fallbacks are compiled but not device-qualified, so below sm_80 the switch falls
-    /// back to the sequential kernels), taking precedence over the cols switch. Set
-    /// `FIFI_GDN_SCAN_CHUNK=0` (or `off`/`false`) to force the sequential kernel; every launch
-    /// below the row floor and every launch on an older built architecture also runs a
-    /// sequential kernel. The bytes written are the same; the scan VALUES differ from the
-    /// sequential kernel's by rounding only (both are pinned to the same f64 reference by the
-    /// tests, each with its own derived bound).
+    /// `FIFI_GDN_SCAN_CHUNK` (see [`parse_scan_chunk`]) is default-on and takes precedence over the
+    /// cols switch. It selects the chunk-parallel WY scan kernel ([`Self::gdn_scan_chunk_form`])
+    /// for launches of at least [`SCAN_MIN_ROWS`] rows on sm_80+ built architectures. That uses the
+    /// kernel's tensor-core form. Its sm_72 fallbacks are compiled but not device-qualified,
+    /// so below sm_80 the switch falls back to the sequential kernels. Set `FIFI_GDN_SCAN_CHUNK=0`
+    /// (or `off`/`false`) to force the sequential kernel. Every launch below the row floor
+    /// and every launch on an older built architecture also runs a sequential kernel. The bytes
+    /// written are the same. The scan VALUES differ from the sequential kernel's by rounding only.
+    /// The tests pin both to the same f64 reference, each with its own derived bound.
     pub(crate) fn gdn_scan_seq_form(
         &self,
         stream: &DeviceStream,
@@ -606,8 +603,8 @@ impl CudaContext {
         )
     }
 
-    /// Device-position twin of [`Self::gdn_scan_seq_form`]: validates `call.shape.p0` on the host
-    /// at admission time, and reads `*pos_dev` inside the kernels for the bounds guard so CUDA
+    /// Device-position twin of [`Self::gdn_scan_seq_form`]. It checks `call.shape.p0` on the host
+    /// at admission time, and reads `*pos_dev` inside the kernels for the bounds guard. Thus CUDA
     /// graph capture stays position-independent. Caller must keep `*pos_dev` unmodified on all
     /// streams while both queued kernels execute.
     pub(crate) fn gdn_scan_seq_form_dev_pos(
@@ -695,12 +692,12 @@ impl CudaContext {
         self.is_ampere().unwrap_or(false)
     }
 
-    /// Queues the chunk-parallel WY scan of `call` on `stream` with the rules of `form`
-    /// (`gdn_scan_chunk_k`, the kC-token WY form of the same recurrence; its scalar
-    /// reference is `kernels::gdn_reference::chunk_step`), then the same gated output
-    /// RMSNorm in place on the same rows. The checks, the refusals, the ranges and the
-    /// bytes written are those of [`Self::gdn_scan_seq_form`]; the scan values differ from
-    /// the sequential kernel's by rounding only.
+    /// Queues the chunk-parallel WY scan of `call` on `stream` with the rules of `form`. That runs
+    /// `gdn_scan_chunk_k`, the kC-token WY form of the same recurrence. Its scalar reference is
+    /// `kernels::gdn_reference::chunk_step`. This method then queues the same gated output RMSNorm
+    /// in place on the same rows. The checks, the refusals, the ranges and the bytes written are
+    /// [`Self::gdn_scan_seq_form`]. The scan values differ from the sequential kernel's by
+    /// rounding only.
     pub(crate) fn gdn_scan_chunk_form(
         &self,
         stream: &DeviceStream,
@@ -754,9 +751,9 @@ impl CudaContext {
         self.gdn_scan_seq_cols(stream, call, form, cols)
     }
 
-    /// [`Self::gdn_scan_seq_form`] with an explicit kernel: `None` is the original
-    /// `gdn_scan_seq_k`, `Some(cols)` is `gdn_scan_seq_cols_k` with `cols` value columns per
-    /// block (8, 16 or 32; another value is a `BadRequest`). The checks, the refusals and the bytes
+    /// [`Self::gdn_scan_seq_form`] with an explicit kernel. `None` is the original
+    /// `gdn_scan_seq_k`. `Some(cols)` is `gdn_scan_seq_cols_k` with `cols` value columns per block
+    /// (8, 16 or 32). Any other value is a `BadRequest`. The checks, the refusals and the bytes
     /// written are the same.
     pub(crate) fn gdn_scan_seq_cols(
         &self,
@@ -816,9 +813,9 @@ impl CudaContext {
         })
     }
 
-    /// Queues the sequential scan of the decay-row form on `stream`: the scan kernel with the
-    /// caller's per-channel decay, then the gated output RMSNorm in place, under the rules of
-    /// `form`. The checks, the refusals and the written ranges are those of
+    /// Queues the sequential scan of the decay-row form on `stream`, under the rules of `form`. It
+    /// runs the scan kernel with the caller's per-channel decay, then the gated output RMSNorm in
+    /// place. The checks, the refusals and the written ranges are those of
     /// [`Self::gdn_scan_seq_cols`] with `None`, plus the `decay` range.
     pub(crate) fn gdn_scan_seq_channel_decay(
         &self,

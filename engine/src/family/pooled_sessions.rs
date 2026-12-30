@@ -1,14 +1,14 @@
 //! Several sessions on one resident step, time sliced.
 //!
 //! The step's weights, context, stream, activation arena, prefill arena and prefix store are
-//! shared. A session owns only its sequence part (the host's `Part`): KV planes, DeltaNet and convolution
-//! state, step words and the graph captured over them. The cache cells come from one pool
-//! (`family::cell_pool`): a session leases the cells its request needs when the request is
-//! admitted, and a request the pool cannot fund yet queues in the worker.
+//! shared. A session owns only its sequence part (the host's `Part`): KV planes, DeltaNet
+//! and convolution state, step words and the graph captured over them. The cache cells come from
+//! one pool (`family::cell_pool`). At admission, a session leases the cells its request needs. A
+//! request the pool cannot fund yet queues in the worker.
 //!
 //! The step runs the part of the session that was used last. Using another session swaps the two
-//! parts (a handle exchange, no device work); a window of rows runs the rows one after another,
-//! each through the step's own single-row decode, so a row's tokens are the tokens the same
+//! parts (a handle exchange, no device work). A window of rows runs the rows one after another,
+//! each through the step's own single-row decode. Thus a row's tokens are the tokens the same
 //! request gets alone. An engine that serves one session at a time never builds this type.
 
 #![cfg_attr(
@@ -57,23 +57,23 @@ use std::{
 
 type Result<T> = std::result::Result<T, EngError>;
 
-/// Qualified host/generic fallback default for dynamic recurrent-state admission reserve (`false`;
-/// discrete CUDA pooled hosts resolve automatically via
-/// [`qualified_default_dynamic_recurrent_reserve_for_cuda`]).
+/// Qualified host/generic fallback default for dynamic recurrent-state
+/// admission reserve (`false`). Discrete CUDA pooled hosts resolve
+/// automatically via [`qualified_default_dynamic_recurrent_reserve_for_cuda`].
 pub(crate) const QUALIFIED_DEFAULT_DYNAMIC_RECURRENT_RESERVE: bool = false;
 
 /// Capability-driven qualified default for `FIFI_DYNAMIC_RECURRENT_RESERVE` on CUDA.
 ///
 /// Discrete CUDA pooled hosts (`!integrated`) automatically replace upfront all-session recurrent
 /// reservations with workload-aware admission credits (`min_active_sessions` startup-backed slots
-/// plus `CellPool` slack credits); integrated / unified-memory CUDA remains default-off.
+/// plus `CellPool` slack credits). Integrated / unified-memory CUDA remains default-off.
 pub(crate) const fn qualified_default_dynamic_recurrent_reserve_for_cuda(integrated: bool) -> bool {
     !integrated
 }
 
-/// Default minimum concurrently backed active recurrent sessions when dynamic reserve is enabled.
-/// Startup reserves physical floor for `min_active_sessions` active slots plus `1` warm/staging
-/// idle slot (`1 + 1 = 2` total slots by default instead of `max_seqs + 1`).
+/// Default minimum concurrently backed active recurrent sessions for dynamic reserve. Startup
+/// reserves physical floor for `min_active_sessions` active slots plus `1` warm/staging idle slot
+/// (`1 + 1 = 2` total slots by default instead of `max_seqs + 1`).
 pub(crate) const DEFAULT_MIN_RECURRENT_SLOTS: usize = 1;
 
 /// Tri-state policy configuration for dynamic recurrent-state admission reservation
@@ -105,12 +105,12 @@ impl Default for DynamicRecurrentReserveConfig {
 pub(crate) struct DynamicRecurrentReservePlan {
     /// Total bytes withheld from `CellPool` / experts at startup beside the single probe state.
     pub(crate) reserve_bytes: u64,
-    /// Static baseline reserve bytes when all `sessions` recurrent states are withheld up front.
+    /// Static baseline reserve bytes with all `sessions` recurrent states withheld up front.
     pub(crate) static_reserve_bytes: u64,
     /// Admission bytes unlocked for single-session KV / experts relative to static reserve.
     pub(crate) unlocked_bytes: u64,
-    /// Active recurrent session slots physically backed at startup (`sessions` when static,
-    /// `min_active_sessions.min(sessions)` when dynamic).
+    /// Active recurrent session slots physically backed at startup (`sessions` for static,
+    /// `min_active_sessions.min(sessions)` for dynamic).
     pub(crate) backed_active_sessions: usize,
     /// Additional concurrent sessions (`2..=sessions`) that claim `CellPool` slack on demand.
     pub(crate) dynamic_credit_sessions: usize,
@@ -142,7 +142,7 @@ impl DynamicRecurrentReserveConfig {
         self.override_enabled.unwrap_or(qualified_default)
     }
 
-    /// Returns `"explicit-env"` when `FIFI_DYNAMIC_RECURRENT_RESERVE` was explicitly set,
+    /// Returns `"explicit-env"` for an explicitly set `FIFI_DYNAMIC_RECURRENT_RESERVE`,
     /// otherwise `"qualified-default"`.
     #[must_use]
     pub(crate) const fn activation_label(&self) -> &'static str {
@@ -202,8 +202,8 @@ impl DynamicRecurrentReserveConfig {
         Self::from_pairs(dyn_val.as_deref(), min_val.as_deref())
     }
 
-    /// Returns the number of startup-backed active recurrent session slots when dynamic reserve is
-    /// enabled for `sessions > 1` (`None` when static reserve backs all `sessions`).
+    /// Returns the number of startup-backed active recurrent session slots with dynamic reserve
+    /// enabled for `sessions > 1`. Returns `None` with static reserve backing all `sessions`.
     #[must_use]
     pub(crate) fn backed_active_sessions(
         &self,
@@ -359,16 +359,16 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     const LABEL: &'static str;
     /// Whether this step can serve more than one session.
     fn check_sessions(&self) -> Result<()>;
-    /// The sessions the host's planner funded beside its other allocations, when it planned them:
-    /// the executor never admits more. `None` leaves the count to the caller.
+    /// The sessions the host's planner funded beside its other allocations, for a host that planned
+    /// them: the executor never admits more. `None` leaves the count to the caller.
     fn funded_sessions(&self) -> Option<usize> {
         None
     }
     /// The cells of the part the step runs now.
     fn context_cells(&self) -> usize;
-    /// Exact physical device backing of one part by `(GlobalKv, SlidingWindowKv, RecurrentState)`
-    /// bytes, when the host states its categories directly. `None` keeps the aggregate summary
-    /// authoritative.
+    /// Exact physical device backing of one part by
+    /// `(GlobalKv, SlidingWindowKv, RecurrentState)` bytes, for a host that states its
+    /// categories directly. `None` keeps the aggregate summary authoritative.
     fn part_category_backed_bytes(&self, _part: &Self::Part) -> Option<(u64, u64, u64)> {
         None
     }
@@ -388,13 +388,13 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn resident_category_occupied_bytes(&self, _materialized_rows: usize) -> Option<(u64, u64)> {
         None
     }
-    /// The most cells a session may grow to, which become the pool: the context the step was
-    /// built for. A step whose own state is smaller than its context (it grows on demand) says
-    /// the context here; the default is the running part's cells.
+    /// The most cells a session may grow to, which become the pool: the context the step was built
+    /// for. A step whose own state is smaller than its context (it grows on demand) says the
+    /// context here. The default is the running part's cells.
     fn ceiling_cells(&self) -> usize {
         self.context_cells()
     }
-    /// Upper bound on single-session ceiling when elastic MoE eviction grows the KV pool.
+    /// Upper bound on single-session ceiling for KV pool growth from elastic MoE eviction.
     fn trained_ceiling_cells(&self) -> usize {
         self.ceiling_cells()
     }
@@ -411,15 +411,15 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     /// Updates routed-MoE runtime context (`active_sessions`, normalized `kv_pressure_ratio`)
     /// for adaptive policy resolution and contention tracking.
     fn set_moe_runtime_context(&self, _active_sessions: usize, _kv_pressure_ratio: f64) {}
-    /// True when at least one routed MoE expert is currently physically evicted from VRAM.
+    /// True with at least one routed MoE expert currently physically evicted from VRAM.
     fn has_evicted_experts(&self) -> bool {
         false
     }
-    /// Physical VRAM currently occupied by cold-staging banks (`0` when all layers are full).
+    /// Physical VRAM currently occupied by cold-staging banks (`0` with all layers full).
     fn moe_evict_staging_bytes(&self) -> u64 {
         0
     }
-    /// Pure pre-check returning `true` when demand-driven expert eviction has a non-empty plan.
+    /// Pure pre-check returning `true` for a non-empty demand-driven expert eviction plan.
     fn would_reclaim_for_demand(&self, _deficit_bytes: u64, _prefill_active: bool) -> bool {
         false
     }
@@ -449,7 +449,7 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
             }
         }
     }
-    /// Pure pre-check returning `true` when slack restoration has a non-empty plan.
+    /// Pure pre-check returning `true` for a non-empty slack restoration plan.
     fn would_restore_on_slack(&self, _slack_bytes: u64, _prefill_active: bool) -> bool {
         false
     }
@@ -482,14 +482,13 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     ) -> Result<((usize, u64), Option<EngError>)> {
         Ok(((0, 0), None))
     }
-    /// Resident routed-expert VRAM bytes when this host owns an authoritative expert store.
+    /// Resident routed-expert VRAM bytes for a host that owns an authoritative expert store.
     fn expert_resident_bytes(&self) -> u64 {
         0
     }
     /// Contracts resident routed experts to `target_bytes` before progressive KV expands, reusing
-    /// the existing demand-reclamation owner. Returns the bytes actually released and fails closed
-    /// when the target cannot be reached, so KV and experts never exceed the shared arbitrable
-    /// budget together.
+    /// the existing demand-reclamation owner. Returns the bytes actually released. An unreachable
+    /// target fails closed, so KV and experts never exceed the shared arbitrable budget together.
     fn enforce_expert_budget(
         &mut self,
         _target_bytes: u64,
@@ -497,11 +496,11 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     ) -> Result<u64> {
         Ok(0)
     }
-    /// Shared progressive KV runtime coordinator, when enabled.
+    /// Shared progressive KV runtime coordinator, while enabled.
     fn progressive_kv(&self) -> Option<&StepProgressiveKvCoordinator> {
         None
     }
-    /// Mutable progressive KV runtime coordinator, when enabled.
+    /// Mutable progressive KV runtime coordinator, while enabled.
     fn progressive_kv_mut(&mut self) -> Option<&mut StepProgressiveKvCoordinator> {
         None
     }
@@ -517,8 +516,8 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn apply_phase_residency_mode(&mut self, _decision: &PhaseDecision) -> Result<()> {
         Ok(())
     }
-    /// Number of active session recurrent states physically backed at startup when dynamic
-    /// recurrent admission reserve is active (`None` when all `max_seqs` are statically backed).
+    /// Number of active session recurrent states physically backed at startup for an active dynamic
+    /// recurrent admission reserve. Returns `None` with all `max_seqs` statically backed.
     fn dynamic_recurrent_backed_sessions(&self) -> Option<usize> {
         None
     }
@@ -556,9 +555,9 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn part_fed(part: &Self::Part) -> usize;
     /// Device bytes of a part holding `cells` positions.
     fn part_bytes_at(&self, cells: usize) -> u64;
-    /// Free device memory now, when the card can be read.
+    /// Free device memory now, for a readable card.
     fn free_device_bytes(&self) -> Option<u64>;
-    /// Total physical device memory capacity in bytes, when queryable.
+    /// Total physical device memory capacity in bytes, where queryable.
     fn total_device_bytes(&self) -> Option<u64> {
         None
     }
@@ -587,13 +586,13 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
         None
     }
     /// Owner overlay under which [`CompactedExpertStore`] tracks its `ExpertWeights` /
-    /// `StagingBuffers`, when present.
+    /// `StagingBuffers`, where present.
     fn expert_residency_ledger_owner(
         &self,
     ) -> Option<crate::family::mem::resource_ledger::ResourceOwnerId> {
         None
     }
-    /// Consumed positions of the part currently active inside the step (`None` if unknown).
+    /// Consumed positions of the part currently active inside the step (`None` for unknown).
     fn resident_fed(&self) -> Option<usize> {
         None
     }
@@ -607,7 +606,7 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn finish_save(&mut self) -> Result<()> {
         Ok(())
     }
-    /// Discards a staged save without publishing it when its owner's part is retired.
+    /// Discards a staged save without publishing it upon retirement of its owner's part.
     fn discard_save(&mut self) {}
     /// Runs before a session's decode: the host's per-job bookkeeping that its own `decode` does.
     fn before_decode(&mut self) {}
@@ -644,15 +643,15 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     }
     /// The largest direct multi-row body this host has qualified. [`PooledSessions`] chunks a
     /// larger caller window into exact pieces at this runtime width before calling
-    /// [`Self::step_parts_drawn`]. The conservative default is two rows; batched hosts declare
+    /// [`Self::step_parts_drawn`]. The conservative default is two rows. Batched hosts declare
     /// their own proven width.
     fn direct_window_rows(&self) -> usize {
         2
     }
-    /// Steps every part once with its token in one batched body, and draws the next token of
-    /// each part from its own sampler on the device, in order. Called with two or more parts,
-    /// each of which is out of the step (the step runs no part of its own). An error leaves
-    /// every part in an unknown state.
+    /// Steps every part once with its token in one batched body. Then draws the next token of each
+    /// part from its own sampler on the device, in order. Called with two or more parts, each of
+    /// which is out of the step (the step runs no part of its own). An error leaves every part in
+    /// an unknown state.
     fn step_parts_drawn(
         &mut self,
         _parts: &mut [&mut Self::Part],
@@ -735,9 +734,9 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn prefix_store_match_len(&self, _prompt: &[u32]) -> usize {
         0
     }
-    /// Longest matching prompt prefix length (tokens) indexed on the durable disk tier, or `0`
-    /// when no disk tier is active or no matching prefix exists on disk. Pure in-memory index
-    /// lookup (zero disk I/O).
+    /// Longest matching prompt prefix length (tokens) indexed on the durable disk tier. Returns `0`
+    /// with no active disk tier or no matching prefix on disk. Pure in-memory index lookup (zero
+    /// disk I/O).
     fn disk_match_len(&self, _prompt: &[u32]) -> usize {
         0
     }
@@ -765,23 +764,23 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     ) -> Result<bool> {
         Ok(true)
     }
-    /// True when parts already own their individual physical ledger allocations (e.g. via
-    /// [`ResidentState::bind_resource_ledger`]), so [`PooledSessions`] avoids overwriting them with
-    /// [`ResourceLedger::record_pooled_kv`].
+    /// True for parts that already own their individual physical ledger allocations (e.g. via
+    /// [`ResidentState::bind_resource_ledger`]). Thus [`PooledSessions`] avoids overwriting them
+    /// with [`ResourceLedger::record_pooled_kv`].
     const OWNS_PER_PART_LEDGER: bool = false;
-    /// Shared authoritative [`ResourceLedger`] owned by this part host, when available.
+    /// Shared authoritative [`ResourceLedger`] owned by this part host, where available.
     fn resource_ledger_arc(
         &self,
     ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         None
     }
     /// Registered owner identifier for this part host on [`Self::resource_ledger_arc`], keeping
-    /// pooled KV overlays isolated when multiple steppers share one physical device ledger.
+    /// pooled KV overlays isolated across multiple steppers sharing one physical device ledger.
     fn ledger_owner_id(&self) -> Option<crate::family::mem::resource_ledger::ResourceOwnerId> {
         None
     }
-    /// Non-physical-slab VMM telemetry when global KV physical backing is already owned additively
-    /// via `ResourceLedgerVmmHooks` (prevents double-counting `GlobalKv::backed_bytes`).
+    /// Non-physical-slab VMM telemetry for global KV physical backing already owned additively via
+    /// `ResourceLedgerVmmHooks` (prevents double-counting `GlobalKv::backed_bytes`).
     fn vmm_kv_telemetry_input(
         &self,
         _total_parts: usize,
@@ -799,13 +798,13 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     ) -> Result<u64> {
         Ok(0)
     }
-    /// Binds an authoritative shared [`ResourceLedger`] into part-host state when created later.
+    /// Binds an authoritative shared [`ResourceLedger`] created later into part-host state.
     fn bind_resource_ledger(
         &mut self,
         _ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     ) {
     }
-    /// Shared physical NVMe budget (`KvDisk` + Honeycomb) owned by this part host, when armed.
+    /// Shared physical NVMe budget (`KvDisk` + Honeycomb) owned by this part host, while armed.
     fn shared_disk_budget(&mut self) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
         None
     }
@@ -916,7 +915,7 @@ pub(crate) struct PooledSessions<E: PartHost> {
     /// Warm VRAM-resident idle parts retained below `high_watermark_pct` in `Auto` mode.
     /// Declared before `step` so any retained parts (and their captured CUDA graphs) drop first.
     warm_idle: Vec<WarmIdleEntry<E::Part>>,
-    /// The session whose part the step runs now; `None` when the idle part runs.
+    /// The session whose part the step runs now. `None` while the idle part runs.
     resident: Option<Rc<SeqSlot<E::Part>>>,
     pool: Arc<CellPool>,
     /// Initial pool total at engine startup (floor for shrinking back on expert restoration).
@@ -926,12 +925,12 @@ pub(crate) struct PooledSessions<E: PartHost> {
     /// The most cells one session holds: the context the card plan chose.
     ceiling: usize,
     max_seqs: usize,
-    /// Whether the step cannot host more than one session (tiered experts and the like keep
-    /// state outside a session's part) and a start that named no count serves its one session
+    /// Whether the step cannot host more than one session (tiered experts and the like keep state
+    /// outside a session's part). In that case a start that named no count serves its one session
     /// over the step's own planes instead of refusing. No part is ever built or swapped.
     single: bool,
-    /// The least free VRAM seen when sessions opened: read when more sessions are live than
-    /// before (a throttled reading, nothing on the decode path).
+    /// The least free VRAM seen at session open. Read for a new peak in live sessions (a throttled
+    /// reading, nothing on the decode path).
     marks: crate::family::mem::fill::FreeMarks,
     /// Whether the last session request found the pool empty and said so.
     waiting: std::cell::Cell<bool>,
@@ -949,14 +948,14 @@ pub(crate) struct PooledSessions<E: PartHost> {
     park_telemetry: Arc<SessionParkTelemetry>,
     last_restore_semantic: bool,
     /// Start of the current continuous calm interval (`live_cells <= 60%` of `base_pool_total`
-    /// while experts are evicted). Reset to `None` whenever utilization exceeds the calm
-    /// watermark or an eviction commits so restoration requires sustained calm, never thrashing.
+    /// while experts are evicted). Utilization above the calm watermark or a committed eviction
+    /// resets this to `None`, so restoration requires sustained calm, never thrashing.
     moe_calm_since: std::cell::Cell<Option<Instant>>,
     moe_restore_cooldown: Duration,
     /// How long admission pressure leaves a candidate that refused a demotion alone.
     pressure_refusal_cooldown: Duration,
     /// Backoff deadline after a failed progressive KV contraction so `batch_worker` never
-    /// busy-spins on `Duration::ZERO` when contraction returns an error.
+    /// busy-spins on `Duration::ZERO` on a contraction error.
     kv_contraction_backoff_until: std::cell::Cell<Option<Instant>>,
     current_tenant_scope: [u8; 32],
     /// Signature of the physical backing last published for pooled multi-session accounting, so
@@ -969,8 +968,8 @@ pub(crate) struct PooledSessions<E: PartHost> {
     step: E,
 }
 
-/// Sizes `CellPool` from physical CoW slab capacity when a shared `PagedCowPool` owns global
-/// KV backing (`slab_backed_bytes > 0`), keeping non-CoW and unbacked pools bounded by `ceiling`.
+/// Sizes `CellPool` from physical CoW slab capacity for a shared `PagedCowPool` owning global KV
+/// backing (`slab_backed_bytes > 0`), keeping non-CoW and unbacked pools bounded by `ceiling`.
 fn pooled_cell_pool_total(
     ceiling: usize,
     summary: &crate::family::mem::resource_ledger::PooledKvBackingSummary,
@@ -1364,7 +1363,7 @@ impl<E: PartHost> PooledSessions<E> {
         self.step.export_active_part_snapshot()
     }
 
-    /// Whether the session whose part runs in the step was dropped: the executor's own handle is
+    /// Whether the session whose part runs in the step was dropped. The executor's own handle is
     /// then the only one left, and the part and the cells it holds belong to nobody.
     fn orphaned(&self) -> bool {
         self.resident
@@ -1372,9 +1371,9 @@ impl<E: PartHost> PooledSessions<E> {
             .is_some_and(|resident| Rc::strong_count(resident) == 1)
     }
 
-    /// Gives the planes and the cells of a dropped resident session back to the card and the
-    /// pool. Every way a session can be dropped (a failed setup, a failed window, a pool that
-    /// trims idle sessions) leaves it here, so one call at each entry covers them all.
+    /// Gives the planes and the cells of a dropped resident session back to the card and the pool.
+    /// Every drop path (a failed setup, a failed window, or a pool trimming idle sessions) leaves
+    /// it here. Thus one call at each entry covers them all.
     fn reclaim(&mut self) {
         if self.orphaned() {
             let orphan_credit_id = self
@@ -1565,7 +1564,7 @@ impl<E: PartHost> PooledSessions<E> {
         }
     }
 
-    /// Snapshot of dynamic recurrent-state credit accounting when enabled on this executor.
+    /// Snapshot of dynamic recurrent-state credit accounting while enabled on this executor.
     #[allow(
         dead_code,
         reason = "shared dynamic recurrent credit telemetry reader for pooled step executors"
@@ -1668,8 +1667,8 @@ impl<E: PartHost> PooledSessions<E> {
         Ok(())
     }
 
-    /// Applies a coordinator growth step and restores the pre-operation coordinator snapshot
-    /// when the physical step refuses, so the arbitrator never stays ahead of physical KV.
+    /// Applies a coordinator growth step. On refusal by the physical step, restores the
+    /// pre-operation coordinator snapshot, so the arbitrator never stays ahead of physical KV.
     fn apply_progressive_growth_step_rolling_back(
         &mut self,
         growth: Option<KvGrowthStep>,
@@ -1783,10 +1782,10 @@ impl<E: PartHost> PooledSessions<E> {
         }
     }
 
-    /// Contracts private linear/VMM KV parts (inactive warm-idle, idle, live slots and the
-    /// resident part) toward `target_tokens`, preserving every materialized row (`target` is
-    /// clamped above each part's fed rows). Returns device bytes actually reclaimed; shared CoW
-    /// pools and parts without a private shrink path contribute zero.
+    /// Contracts private linear/VMM KV parts (inactive warm-idle, idle, live slots and the resident
+    /// part) toward `target_tokens`, preserving every materialized row. Each part clamps `target`
+    /// above its fed rows. Returns device bytes actually reclaimed. Shared CoW pools and parts
+    /// without a private shrink path contribute zero.
     fn contract_linear_parts(&mut self, target_tokens: usize) -> Result<u64> {
         if self.single {
             return Ok(0);
@@ -1930,10 +1929,10 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     /// The turn credit sizing reserves for `slot`. A request that keeps `warm_idle` for adoption
-    /// reserves only the cells its placeholder holds: adoption replaces the placeholder with a
-    /// warm entry whose lease target already covers those tokens, and the lease target is checked
-    /// against the real total when adoption or `ensure_sized_if_pending` applies it. A session
-    /// that already holds more cells than the request needs keeps the reservation it had.
+    /// reserves only the cells its placeholder holds. Adoption replaces the placeholder with a warm
+    /// entry whose lease target already covers those tokens. Adoption or `ensure_sized_if_pending`
+    /// checks the lease target against the real total while applying it. A session that already
+    /// holds more cells than the request needs keeps the reservation it had.
     fn sizing_turn_credit(
         preserve_warm_for_prefix: bool,
         slot: &Rc<SeqSlot<E::Part>>,
@@ -2064,7 +2063,8 @@ impl<E: PartHost> PooledSessions<E> {
         }
     }
 
-    /// Advertised context capacity (`logical_max_tokens` when progressive KV is active, else `ceiling`).
+    /// Advertised context capacity (`logical_max_tokens` for active progressive KV,
+    /// else `ceiling`).
     pub(crate) fn advertised_cells(&self) -> usize {
         if self.step.progressive_kv().is_some() {
             self.max_pool_ceiling.max(self.ceiling)
@@ -2073,7 +2073,7 @@ impl<E: PartHost> PooledSessions<E> {
         }
     }
 
-    /// Snapshot of progressive KV arbitration and phase residency telemetry when attached.
+    /// Snapshot of progressive KV arbitration and phase residency telemetry while attached.
     #[cfg(test)]
     pub(crate) fn progressive_kv_snapshot(&self) -> Option<ProgressiveKvSnapshot> {
         self.step
@@ -2081,7 +2081,7 @@ impl<E: PartHost> PooledSessions<E> {
             .map(StepProgressiveKvCoordinator::snapshot)
     }
 
-    /// Read-only breakeven evaluation for `turn` when phase residency is attached.
+    /// Read-only breakeven evaluation for `turn` with phase residency attached.
     #[cfg(test)]
     pub(crate) fn evaluate_phase_turn(&self, turn: WorkloadTurn) -> Option<PhaseDecision> {
         let free_vram = self.free_device_bytes().unwrap_or(u64::MAX);
@@ -2445,8 +2445,8 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     /// Puts the idle part under the step, so that the resident session's part is in its slot. A
-    /// save staged for the part that leaves finishes first, as when a session takes the step:
-    /// the staged copy names the part's lineage, which must still be in the step to finish.
+    /// save staged for the leaving part finishes first, just as during a session taking the step.
+    /// The staged copy names the part's lineage, which must still be in the step to finish.
     fn deactivate(&mut self) -> Result<()> {
         if self.resident.is_none() {
             return Ok(());
@@ -2485,8 +2485,8 @@ impl<E: PartHost> PooledSessions<E> {
         left.inner.borrow_mut().part = Some(idle);
     }
 
-    /// Sizes the session's planes to `cells`: the old planes go to the card before the new ones
-    /// are allocated, and the new planes start zeroed with no captured graph.
+    /// Sizes the session's planes to `cells`. The old planes go to the card before allocating the
+    /// new ones. The new planes start zeroed with no captured graph.
     fn resize(&mut self, session: &mut PooledSession<E::Part>, cells: usize) -> Result<()> {
         self.resize_for_request(session, cells, cells)
     }
@@ -2698,10 +2698,10 @@ impl<E: PartHost> PooledSessions<E> {
         self.allocate_resized_part(&session.slot, target, min_cells)
     }
 
-    /// Gives the session room for `positions` positions: the cells it holds are leased from the
-    /// pool by half again what it needs (so a long decode grows a few times, not at every
-    /// token) and its planes are re-laid in larger ones with the sequence intact. A session the
-    /// pool cannot fund is refused alone: it keeps its planes and its cells, and no other
+    /// Gives the session room for `positions` positions. The session leases cells from the pool
+    /// by half again what it needs. Thus a long decode grows a few times, not at every token.
+    /// The session's planes are re-laid in larger ones with the sequence intact. A session the
+    /// pool cannot fund is refused alone. It keeps its planes and its cells, and no other
     /// session's cells are touched.
     fn make_room(&mut self, session: &PooledSession<E::Part>, positions: usize) -> Result<()> {
         let res = self.make_room_inner(session, positions);
@@ -2833,7 +2833,7 @@ impl<E: PartHost> PooledSessions<E> {
         }
     }
 
-    /// Puts the session's part in its slot when the step runs it.
+    /// Puts the session's part in its slot for a session whose part the step runs now.
     fn deactivate_if_resident(&mut self, session: &PooledSession<E::Part>) -> Result<()> {
         if self
             .resident
@@ -2975,8 +2975,8 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     /// Collects every active and inactive/dormant CoW handle's physical blocks and asks the host
-    /// for a verified shared-slab summary. Blocks shared between active CoW and dormant recall
-    /// are deduplicated by the pool's owner verifier; unknown pins withhold liveness.
+    /// for a checked shared-slab summary. The pool's owner verifier deduplicates blocks shared
+    /// between active CoW and dormant recall. Unknown pins withhold liveness.
     fn owned_kv_backing_summary(
         &self,
     ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
@@ -3016,9 +3016,9 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     /// Publishes the pooled engine's complete per-category accounting snapshot from the actual
-    /// physical backing and materialized rows of every live, warm-idle and spare part. Only
-    /// figures a part host states are carried; a figure no host states stays absent rather than
-    /// becoming zero. The backing signature/owner generation deduplicates unchanged snapshots.
+    /// physical backing and materialized rows of every live, warm-idle and spare part. Only figures
+    /// a part host states are carried. A figure no host states stays absent rather than becoming
+    /// zero. The backing signature/owner generation deduplicates unchanged snapshots.
     fn publish_pooled_accounting(&self) -> bool {
         use std::hash::{Hash, Hasher};
         if self.single {
@@ -3050,8 +3050,8 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     /// Assembles the complete multi-session accounting report. Exact per-part category backing
-    /// and occupancy are preferred; when a host delegates to a shared pool or cannot state its
-    /// categories, the aggregate backing summary populates only the categories it can prove.
+    /// and occupancy are preferred. For a host delegating to a shared pool or unable to state its
+    /// categories, the aggregate backing summary populates only provable categories.
     fn pooled_accounting_report(
         &self,
     ) -> Option<crate::family::mem::accounting_report::AccountingReport> {
@@ -3748,9 +3748,9 @@ impl<E: PartHost> PooledSessions<E> {
         Ok(())
     }
 
-    /// Evaluates [`VramBoundaryArbitrator`] in pure shadow mode when both warm-idle KV
-    /// reclamation and physical MoE expert eviction are available. Logs counters via
-    /// [`SessionParkTelemetry`] without altering live reclamation behavior.
+    /// Evaluates [`VramBoundaryArbitrator`] in pure shadow mode with both warm-idle KV reclamation
+    /// and physical MoE expert eviction available. Logs counters via [`SessionParkTelemetry`]
+    /// without changing live reclamation behavior.
     fn record_arbitrage_shadow_for_warm_idle(&self, idx: usize) {
         const SHADOW_COLD_EXPERT_MISS_RATE_HZ: f64 = 0.5;
         let (_, expert_reclaim_bytes) = self.step.moe_evict_reclaimable();
@@ -4265,9 +4265,9 @@ impl<E: PartHost> PooledSessions<E> {
         (cells as u64).saturating_mul(bpc)
     }
 
-    /// Returns outstanding device commitments in `ResourceLedger` that must remain protected
-    /// during `current_kv_demand_bytes`: excludes ONLY the caller's own `already_recorded_kv_bytes`
-    /// already represented in `current_kv_demand_bytes`, keeping independent concurrent `GlobalKv`
+    /// Returns outstanding device commitments in `ResourceLedger` that must remain protected during
+    /// `current_kv_demand_bytes`. Excludes ONLY the caller's own `already_recorded_kv_bytes`
+    /// already represented in `current_kv_demand_bytes`. Keeps independent concurrent `GlobalKv`
     /// commitments and all non-`GlobalKv` commitments protected.
     fn protected_device_outstanding_commitments(
         &self,
@@ -4309,7 +4309,7 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     /// Reclaims idle/`warm_idle` sessions strictly until physical GPU CoW block headroom covers
-    /// `needed_blocks` (capped at the per-session target), without conflating physical CoW block
+    /// `needed_blocks` (capped at the per-session target). Avoids conflating physical CoW block
     /// demand with logical `needed_cells` or `pressure_gate` utilization.
     fn reclaim_idle_for_cow_blocks(&mut self, needed_blocks: usize) -> Result<()> {
         if !self.is_cow_blocks_short(needed_blocks) {
@@ -4319,8 +4319,8 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     /// Converts an upcoming token write (`needed_tokens` starting at `history_len`) into physical
-    /// CoW blocks, adding `+1` block when `history_len` lands mid-block (shared partial-tail CoW
-    /// fork), then reclaims idle sessions only if CoW block headroom is short.
+    /// CoW blocks. Adds `+1` block for a mid-block `history_len` (shared partial-tail CoW fork).
+    /// Then reclaims idle sessions only on short CoW block headroom.
     fn reclaim_idle_for_cow_tokens(
         &mut self,
         needed_tokens: usize,
@@ -5949,11 +5949,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::reset(&mut self.step, &mut st.core)
     }
 
-    /// Sizes the session's cells to the request, leased from the pool: the tokens of the prompt
-    /// and a little room, whatever generation limit the request names. The
-    /// session grows from there as it decodes. A pool that cannot fund the prompt yet refuses
-    /// with a memory-plan error and the worker queues the request until a session lets go. This
-    /// runs before any prefix restore.
+    /// Sizes the session's cells to the request, leased from the pool: the prompt tokens and a
+    /// little room, whatever generation limit the request names. The session grows from there as it
+    /// decodes. A pool that cannot fund the prompt yet refuses with a memory-plan error. Then the
+    /// worker queues the request until a session lets go. This runs before any prefix restore.
     fn reset_for_request(
         &mut self,
         st: &mut PooledSession<E::Part>,
@@ -6131,10 +6130,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         batch
     }
 
-    /// A host with a batched body steps the window's rows through the shared window driver in
-    /// exact direct-width chunks; any other host runs the rows one after another on the shared step, each through
-    /// the single-row decode. Either way a row's tokens are the ones the same request gets
-    /// alone. A failed row is its own error; the step's state of that row is poisoned and the
+    /// A host with a batched body steps the window's rows through the shared window driver in exact
+    /// direct-width chunks. Any other host runs the rows one after another on the shared step, each
+    /// through the single-row decode. Either way a row's tokens are the ones the same request gets
+    /// alone. A failed row is its own error. The step's state of that row is poisoned and the
     /// worker resets it.
     fn decode_window(
         &mut self,
@@ -6759,8 +6758,8 @@ impl<E: PartHost> TokenStepper for RowStep<'_, E> {
     }
 }
 
-/// The window seam: the sessions of a pooled engine are the rows of a window, and a host that
-/// supplies [`PartHost::step_parts_drawn`] steps them in exact direct-width bodies.
+/// The window seam: the sessions of a pooled engine are the rows of a window. A host that supplies
+/// [`PartHost::step_parts_drawn`] steps them in exact direct-width bodies.
 impl<E: PartHost> WindowRows for PooledSessions<E> {
     type Stepper<'a>
         = RowStep<'a, E>
@@ -6800,7 +6799,7 @@ impl<E: PartHost> WindowRows for PooledSessions<E> {
         )
     }
 
-    /// The row's consumed positions against its cells, as the solo decode compares them: a row
+    /// The row's consumed positions against its cells, as the solo decode compares them. A row
     /// that has consumed all but the last cell still takes one more token.
     fn check_row(&self, session: &PooledSession<E::Part>, token: u32) -> Result<()> {
         let resident = self
@@ -6893,8 +6892,8 @@ impl<E: PartHost> WindowRows for PooledSessions<E> {
         Ok(rows)
     }
 
-    /// Whether the host's batched body draws the window's tokens; a window with a recording
-    /// request takes `step_rows` instead.
+    /// Whether the host's batched body draws the window's tokens. A window with a recording request
+    /// takes `step_rows` instead.
     fn draws_on_device(&self) -> bool {
         self.step.draws_on_device()
     }

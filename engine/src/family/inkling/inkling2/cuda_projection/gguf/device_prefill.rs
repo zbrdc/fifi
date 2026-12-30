@@ -80,9 +80,9 @@ struct Geometry {
     middle: usize,
     rank: usize,
     grouped_experts: usize,
-    /// The router's experts when the rows route on the device, else 0.
+    /// The router's experts for rows that route on the device, else 0.
     routed_experts: usize,
-    /// The stack's experts when a stage runs on grouped `gemm_q_mmid`, else 0.
+    /// The stack's experts for a stage that runs on grouped `gemm_q_mmid`, else 0.
     tc_experts: usize,
 }
 
@@ -112,8 +112,8 @@ impl Geometry {
     }
 }
 
-/// The host plan fills everything before `flag` and zeroes `flag`; on the host route it also
-/// writes the inverse ids and weights, which a device route writes itself.
+/// The host plan fills everything before `flag` and zeroes `flag`. On the host route, the host plan
+/// also writes the inverse ids and weights. A device route writes those itself.
 struct Layout {
     input: Range<usize>,
     row_ids: Range<usize>,
@@ -140,8 +140,8 @@ struct GroupedSpans {
     bounds: Range<usize>,
 }
 
-/// Device routing scratch: the bias, per-expert gate/down scales, and status word upload
-/// together; on the host-planned path, the status, expert bounds and compact slot map read back.
+/// Device routing scratch: the bias, per-expert gate/down scales, and status word upload together.
+/// On the host-planned path, the status, expert bounds, and compact slot map read back.
 struct RouteSpans {
     bias: Range<usize>,
     gate_scales: Range<usize>,
@@ -293,7 +293,8 @@ pub(super) struct Workspace {
 
 struct Scratch {
     buffer: DeviceBuffer,
-    /// The universal packed Q8_1 columns of a grouped `gemm_q_mmid` stage, when the geometry has one.
+    /// The universal packed Q8_1 columns of a grouped `gemm_q_mmid` stage for a geometry
+    /// that has one.
     gemm_q: Option<GemmQScratch>,
     stream: DeviceStream,
     host: PinnedBuf,
@@ -316,9 +317,9 @@ impl GemmQScratch {
 }
 
 impl Workspace {
-    /// Releases any retained device and pinned prefill scratch immediately, returning reclaimed
-    /// device VRAM bytes so phase residency transitions and progressive KV growth recover the full
-    /// expert budget.
+    /// Releases any retained device and pinned prefill scratch immediately and returns reclaimed
+    /// device VRAM bytes. Thus phase residency transitions and progressive KV growth recover the
+    /// full expert budget.
     pub(super) fn release(&mut self) -> u64 {
         let Some(scratch) = self.scratch.take() else {
             return 0;
@@ -413,11 +414,10 @@ pub(in crate::family::inkling::inkling2) enum ExpertPrefillRows<'a> {
     },
 }
 
-/// Single-stream deferred-status parameters for device-only expert routing:
-/// `bias_scales` holds `[bias (E), gate_scales (E), down_scales (E)]` (`3 * E * 4` bytes)
-/// already resident on the device, `status` is a 4-byte zeroed device word written by the
-/// router and expert kernels and checked by the caller at chunk end, and `stream` is the
-/// unified prefill stream.
+/// Single-stream deferred-status parameters for device-only expert routing. `bias_scales` holds
+/// `[bias (E), gate_scales (E), down_scales (E)]` (`3 * E * 4` bytes) already resident on the
+/// device. `status` is a 4-byte zeroed device word written by the router and expert kernels
+/// and checked by the caller at chunk end. `stream` is the unified prefill stream.
 #[derive(Clone, Copy)]
 pub(in crate::family::inkling::inkling2) struct DeferredRoute<'a> {
     pub(in crate::family::inkling::inkling2) stream: &'a DeviceStream,
@@ -425,10 +425,10 @@ pub(in crate::family::inkling::inkling2) struct DeferredRoute<'a> {
     pub(in crate::family::inkling::inkling2) status: DeviceRange<'a>,
 }
 
-/// Prompt rows that route on the device: `activations` holds the normalized rows, `router`
-/// names the layer's F32 router, and `bias` and `scale` are its expert bias and route scale.
-/// When `deferred` is set and the device-only path applies with a device destination, routing
-/// and experts execute directly on `deferred.stream` with zero host upload or sync.
+/// Prompt rows that route on the device. `activations` holds the normalized rows, and `router`
+/// names the layer's F32 router. `bias` and `scale` are its expert bias and route scale. With
+/// `deferred` set and the device-only path applicable with a device destination, routing
+/// and experts execute directly on `deferred.stream`. This runs with zero host upload or sync.
 pub(in crate::family::inkling::inkling2) struct DeviceRoute<'a> {
     pub(in crate::family::inkling::inkling2) router: &'a str,
     pub(in crate::family::inkling::inkling2) bias: &'a [f32],
@@ -446,8 +446,8 @@ struct Router<'a> {
     scale: f32,
 }
 
-/// The routed experts of a device route: the outputs, unless they went to a destination, and
-/// each row's experts in rank order, `rank` per row.
+/// The routed experts of a device route: the outputs and each row's experts in rank order, `rank`
+/// per row. Outputs are omitted where they went to a destination.
 pub(in crate::family::inkling::inkling2) struct DeviceRouted {
     pub(in crate::family::inkling::inkling2) outputs: Vec<Vec<f32>>,
     pub(in crate::family::inkling::inkling2) picks: Vec<usize>,
@@ -521,9 +521,9 @@ impl GgufCuda {
             && self.resident.borrow().placement().full_layers().len() == layers
     }
 
-    /// Sizes the device expert prefill scratch for prompt chunks, automatically scaling up when
-    /// `auto` is given, all layers and attention are GPU-resident, and post-KV VRAM and host
-    /// memory fit with full transient, lazy-decode, and headroom margins.
+    /// Sizes the device expert prefill scratch for prompt chunks. It scales up automatically with
+    /// `auto` given and all layers and attention GPU-resident. Automatic scale-up also requires
+    /// post-KV VRAM and host memory to fit with full transient, lazy-decode, and headroom margins.
     pub(in crate::family::inkling::inkling2) fn plan_prompt_chunk(
         &self,
         spec: &super::super::TextSpec,
@@ -598,7 +598,7 @@ impl GgufCuda {
         self.device_prefill.is_some() && !self.resident.borrow().placement().has_cold(layer)
     }
 
-    /// Validate every routable expert and reserve scratch before a device-only input is produced.
+    /// Check every routable expert and reserve scratch before a device-only input is produced.
     pub(in crate::family::inkling::inkling2) fn admit_device_prefill(
         &self,
         source: &mut impl ExpertPayloadSource,
@@ -726,10 +726,10 @@ impl GgufCuda {
         Ok(Some(output))
     }
 
-    /// Routes the prompt rows of `route` on the device and runs their experts. The router
-    /// logits stay on the device; only the status, the expert bounds and the compact slot map
-    /// come back, and the host plans the expert launches from them. Returns `None`, before any
-    /// device work, when the device does not route these rows.
+    /// Routes the prompt rows of `route` on the device and runs their experts. The router logits
+    /// stay on the device. Only the status, the expert bounds, and the compact slot map come back.
+    /// The host plans the expert launches from them. Returns `None` before any device work for rows
+    /// that the device does not route.
     pub(in crate::family::inkling::inkling2) fn route_device_experts(
         &self,
         source: &mut impl ExpertPayloadSource,
@@ -1040,9 +1040,10 @@ fn grouped_weight(
     })
 }
 
-/// The stack of one stage on grouped `gemm_q_mmid`: delegates Ampere+, `k`-grid, and 16-byte
-/// expert-stride eligibility to the shared [`routed_gemm_q_stride`] policy (NVFP4 included; its
-/// per-expert global scale is a slot scale, applied after the product like every other type's).
+/// The stack of one stage on grouped `gemm_q_mmid`. It delegates Ampere+, `k`-grid, and 16-byte
+/// expert-stride eligibility to the shared [`routed_gemm_q_stride`] policy (NVFP4 included).
+/// NVFP4's per-expert global scale is a slot scale, applied after the product like every other
+/// type's.
 fn gemm_q_weight<'a>(
     ctx: &CudaContext,
     dtype: DenseDtype,
@@ -1088,13 +1089,13 @@ struct RoutedWindow {
     upload: Vec<[u8; 4]>,
     groups: ExpertGroups,
     grouped: [Option<GroupedDqRows>; 2],
-    /// The host copy of the grouped ids the upload carries, when a stage runs on `gemm_q_mmid`.
+    /// The host copy of the grouped ids the upload carries for a stage running on `gemm_q_mmid`.
     grouped_ids: Option<GroupedHost>,
     layout: Layout,
     rows: usize,
 }
 
-/// The compact slots map to themselves; `bounds[e]` is the first slot of expert `e`.
+/// The compact slots map to themselves. `bounds[e]` is the first slot of expert `e`.
 struct GroupedHost {
     ids_dst: Vec<i32>,
     bounds: Vec<i32>,
@@ -1185,8 +1186,8 @@ fn pack_grouped_rows(
     })
 }
 
-/// Writes the grouped ids of `groups` into `upload`: every slot is its own compact column, so
-/// the stage reads its input rows and writes its output rows in the order the other stages use.
+/// Writes the grouped ids of `groups` into `upload`. Every slot is its own compact column. Thus the
+/// stage reads its input rows and writes its output rows in the order the other stages use.
 fn pack_grouped_ids(
     experts: usize,
     layout: &Layout,
@@ -1342,10 +1343,10 @@ impl Scratch {
         }
     }
 
-    /// Routes the rows of `input` on the device and groups their slots by expert there, then
-    /// plans the window from the status, expert bounds and compact slot map that come back.
-    /// The device holds the inverse ids and the route weights; the plan uploads the rest.
-    /// Returns the plan and each row's experts in rank order.
+    /// Routes the rows of `input` on the device and groups their slots by expert there. Then plans
+    /// the window from the status, expert bounds, and compact slot map that come back. The device
+    /// holds the inverse ids and the route weights. The plan uploads the rest. Returns the plan
+    /// and each row's experts in rank order.
     fn route(
         &mut self,
         cuda: &CudaContext,
@@ -1515,7 +1516,8 @@ impl Scratch {
     }
 
     /// Runs one grouped expert stage in direct token-slot order on `ids` through the shared
-    /// [`routed_gemm_grouped`] dispatcher (`gemm_q_mmid` when eligible, `gemm_dq_mmid` fallback).
+    /// [`routed_gemm_grouped`] dispatcher. Uses `gemm_q_mmid` where eligible and `gemm_dq_mmid`
+    /// as a fallback.
     fn project_device_stage(
         &self,
         cuda: &CudaContext,
@@ -1939,7 +1941,7 @@ impl Scratch {
     }
 
     /// One stage over every slot on grouped `gemm_q_mmid` via the shared [`routed_gemm_grouped`]
-    /// dispatcher: compact input rows are quantized to universal Q8_1 columns, then each expert's
+    /// dispatcher. Compact input rows are quantized to universal Q8_1 columns. Then each expert's
     /// columns run through its matrix into the compact output rows.
     fn project_gemm_q(
         &self,

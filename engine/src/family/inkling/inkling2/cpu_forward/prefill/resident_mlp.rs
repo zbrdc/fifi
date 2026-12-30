@@ -1,6 +1,6 @@
-//! Keep a banked prefill MLP's normalized rows on device until expert dispatch. The rows route
-//! on the device when it routes prompt rows, else on the host from their logits.
-//! `Visit::execute` mixes the messages on the host and uploads the pairs;
+//! Keep a banked prefill MLP's normalized rows on device until expert dispatch. A device
+//! that routes prompt rows routes the rows itself. Else the rows route on the host from their
+//! logits. `Visit::execute` mixes the messages on the host and uploads the pairs.
 //! `Visit::execute_device_on` / `Visit::execute_device_deferred_on` run directly on the unified
 //! single stream.
 
@@ -63,7 +63,7 @@ impl Workspace {
     }
 
     /// Verifies the pinned controller health receipt queued on `stream` by
-    /// [`Visit::execute_device_on`], skipping synchronization when `stream` has already drained.
+    /// [`Visit::execute_device_on`]. It skips synchronization for an already-drained `stream`.
     pub(super) fn verify_health_on(
         &mut self,
         stream: &DeviceStream,
@@ -75,8 +75,8 @@ impl Workspace {
         Ok(())
     }
 
-    /// Clears any pending controller health transfer on `stream` after an error (skipping an
-    /// extra sync when `stream` has already been synchronized).
+    /// Clears any pending controller health transfer on `stream` after an error. It skips an extra
+    /// sync for an already-synchronized `stream`.
     pub(super) fn complete_on(&mut self, stream: &DeviceStream) {
         if let Self::Ready(controller) = self {
             let _ = controller.complete_on(stream);
@@ -87,9 +87,10 @@ impl Workspace {
         matches!(self, Self::Ready(controller) if controller.fits(shape))
     }
 
-    /// Fast-path admission for a unified-walk banked visit whose layer experts and workspace
-    /// were already pre-validated at chunk admission: skips repeated expert/constant host reads
-    /// (`query`/`gamma` live in device `UnifiedConstants`, `bias` is borrowed from host cache).
+    /// Fast-path admission for a unified-walk banked visit whose layer experts and workspace were
+    /// already pre-validated at chunk admission. It skips repeated expert/constant host reads. In
+    /// this path, `query`/`gamma` live in device `UnifiedConstants`, and the path borrows `bias`
+    /// from host cache.
     pub(super) fn admit_prevalidated_device<'a>(
         &'a mut self,
         forward: &'a CpuForward,
@@ -400,8 +401,8 @@ pub(super) struct Route<'a> {
 }
 
 impl Route<'_> {
-    /// Routes the normalized `activations` and runs their experts; the outputs come back unless
-    /// they go to `destination`.
+    /// Routes the normalized `activations` and runs their experts. Without a `destination`, the
+    /// outputs come back. With one, the outputs go there.
     pub(super) fn dispatch(
         &self,
         forward: &CpuForward,

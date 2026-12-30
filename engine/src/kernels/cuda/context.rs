@@ -14,24 +14,22 @@
 //! Every public operation first reports a terminal failure as `Backend`
 //! `execute`, then validates its input, then enters the dispatch guard.
 //!
-//! A capture window (`graph`) lets only launch-only calls through: while one is open on the
-//! thread, every call above that copies synchronously, allocates or synchronizes is refused
-//! with `BadRequest` before any native call, and a drop is deferred until the window closes.
+//! A capture window (`graph`) lets only launch-only calls through. While one is open on the thread,
+//! every call above that copies synchronously, allocates, or synchronizes is refused with
+//! `BadRequest` before any native call. A drop is deferred until the window closes.
 //!
-//! A tiled upload stages the host in whole 8-row groups: one chunk of source
-//! blocks read from the caller plus one chunk of repacked tiles, each of at
-//! most the chunk limit ([`CHUNK_LIMIT`] in production) however large the
-//! tensor is. The device buffer is allocated once and each chunk lands at the
-//! byte offset of its first group. Host memory stays near twice the chunk
-//! limit, far inside the 1 GiB host bound of the CUDA loader.
+//! A tiled upload stages the host in whole 8-row groups. Each stage holds one chunk of source
+//! blocks read from the caller plus one chunk of repacked tiles. Each chunk is at most the chunk
+//! limit ([`CHUNK_LIMIT`] in production), however large the tensor is. The device buffer is
+//! allocated once, and each chunk lands at the byte offset of its first group. Host memory stays
+//! near twice the chunk limit, far inside the 1 GiB host bound of the CUDA loader.
 //!
-//! Every context owns one activation workspace (see `workspace`): the device
-//! regions that a linear call reads its input from and writes its output to.
-//! It is allocated with the context and grown, never shrunk, by a larger call,
-//! so a call allocates and frees no device memory. The caller sizes it with an
-//! `Admission` and says whether a larger call may grow it; a `DeviceArena`
-//! serves what the workspace refuses, and an `ArenaHold` keeps the workspace from
-//! being replaced while a graph uses it.
+//! Every context owns one activation workspace (see `workspace`): the device regions that a linear
+//! call reads its input from and writes its output to. The workspace is allocated with the context
+//! and grown, never shrunk, by a larger call. Thus a call allocates and frees no device memory. The
+//! caller sizes the workspace with an `Admission` and says whether a larger call may grow it. A
+//! `DeviceArena` serves what the workspace refuses. An `ArenaHold` keeps the workspace from
+//! replacement during use by a graph.
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -59,10 +57,10 @@ mod alloc_cache;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod allocation_probe;
 
-/// One device's capability record, from the static attributes a context reads once. The record
-/// is the shared representation (`family::execution_identity::DeviceRef`); this owner fills what
-/// its attributes report and leaves the rest unknown, never zero. The figure the prefill sizing
-/// needs is derived from the record by the adapter below.
+/// One device's capability record, from the static attributes a context reads once. The record is
+/// the shared representation (`family::execution_identity::DeviceRef`). This owner fills what its
+/// attributes report and leaves the rest unknown, never zero. The adapter below derives the figure
+/// that prefill sizing needs from the record.
 pub(crate) fn device_record_of(attributes: &native::device_info::DeviceAttributes) -> DeviceRef {
     let (major, minor) = attributes.compute_capability;
     DeviceRef {
@@ -80,9 +78,9 @@ pub(crate) fn device_record_of(attributes: &native::device_info::DeviceAttribute
     }
 }
 
-/// The multiprocessor count a sizing decision budgets against, from a device's capability
-/// record. A record that carries none is a refusal, never a zero: the figure is hardware, and a
-/// start that cannot read it must not size an arena from a guess.
+/// The multiprocessor count a sizing decision budgets against, from a device's capability record. A
+/// record that carries none is a refusal, never a zero. The figure is hardware, and a startup
+/// that cannot read it must not size an arena from a guess.
 pub(crate) fn multiprocessors_of(device: &DeviceRef) -> Result<usize, EngError> {
     match device.sm_count {
         Some(count) if count > 0 => Ok(count as usize),
@@ -102,23 +100,22 @@ pub(crate) fn multiprocessors_of(device: &DeviceRef) -> Result<usize, EngError> 
 /// Adapter leases held in this process.
 static SLOTS: AtomicUsize = AtomicUsize::new(0);
 
-/// Test-only companion of [`super::reset_terminal_latch_for_test`]: a lease
-/// dropped while the latch was set stays reserved for the process (its device
-/// memory may still be owned), so an unwound assert leaves `SLOTS` at its cap
-/// and every later device test refuses at `CudaContext::new`. Serving code
-/// never calls this; there the reservation is correct.
+/// Test-only companion of [`super::reset_terminal_latch_for_test`]. A lease dropped during a
+/// latched terminal state stays reserved for the process because its device memory may still be
+/// owned. Thus an unwound assert leaves `SLOTS` at its cap, and every later device test refuses at
+/// `CudaContext::new`. Serving code never calls this. There the reservation is correct.
 #[cfg(test)]
 pub(super) fn reset_lease_slots_for_test() {
     SLOTS.store(0, Ordering::Release);
 }
 
-/// Device bytes held by live buffers of this process. On an integrated GPU
-/// (Jetson) device memory is system RAM, so `cudaMemGetInfo` free memory moves
-/// with the host heap and page cache and cannot show a leak. Tests read this
-/// count instead. A buffer skipped after a terminal failure stays counted.
+/// Device bytes held by live buffers of this process. On an integrated GPU (Jetson), device memory
+/// is system RAM. Thus `cudaMemGetInfo` free memory moves with the host heap and page cache
+/// and cannot show a leak. Tests read this count instead. A buffer skipped after a terminal failure
+/// stays counted.
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-/// Device bytes held by live buffers of this process: zero once every engine has stopped.
+/// Device bytes held by live buffers of this process: zero after every engine stops.
 pub(crate) fn live_device_bytes() -> usize {
     LIVE_BYTES.load(Ordering::Acquire)
 }
@@ -135,11 +132,11 @@ static LIVE_EVENTS: AtomicUsize = AtomicUsize::new(0);
 /// skipped after a terminal failure stays counted.
 static LIVE_PINNED: AtomicUsize = AtomicUsize::new(0);
 
-/// The last stream id handed out. Ids start at 1, so 0 names no stream.
+/// The last stream id handed out. Ids count from 1, so 0 names no stream.
 static STREAM_IDS: AtomicU64 = AtomicU64::new(0);
 
-/// Host calls that blocked on the device since the process started: stream and event waits and
-/// the blocking pageable copies of the buffers. The step phase clock reports them per step.
+/// Host calls that blocked on the device since process startup: stream and event waits and the
+/// blocking pageable copies of the buffers. The step phase clock reports them per step.
 static BLOCKING_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Live executable graphs of this process. An owner skipped after a terminal
@@ -161,14 +158,12 @@ pub(crate) struct OwnerCounts {
     pub(crate) graphs: usize,
 }
 
-/// The largest buffer of repacked tiles held on the host at once, and so also
-/// the largest chunk of source blocks (a repacked group is never smaller than
-/// its source). Source blocks are read, repacked and uploaded in chunks of
-/// whole 8-row groups, so the host holds at most two such buffers, 128 MiB,
-/// however large the tensor is. A single group is the floor: one group of the
-/// widest row (`k` = 32768) is under 300 KB. The definition lives in
-/// [`crate::kernels`] because host-side pack planning bounds its staging
-/// with the same figure without a device.
+/// The largest buffer of repacked tiles held on the host at once, and thus also the largest chunk
+/// of source blocks. A repacked group is never smaller than its source. The upload reads, repacks,
+/// and uploads source blocks in chunks of whole 8-row groups. Thus the host holds at most two such
+/// buffers, 128 MiB, however large the tensor is. A single group is the floor: one group of the
+/// widest row (`k` = 32768) is under 300 KB. The definition lives in [`crate::kernels`]
+/// because host-side pack planning bounds its staging with the same figure without a device.
 pub(crate) use crate::kernels::CHUNK_LIMIT;
 
 /// The largest finite fp16 value. Repacked Q6_K stores `d * scale` as fp16.
@@ -192,11 +187,11 @@ pub(crate) struct QuantTensor<'a> {
     pub(crate) source_len: usize,
 }
 
-/// Fills a buffer with the tensor's source bytes that start at the given
-/// byte offset. The upload asks for whole 8-row groups, in order.
+/// Fills a buffer with the tensor's source bytes from the given byte offset onward. The upload asks
+/// for whole 8-row groups, in order.
 pub(crate) type BlockReader<'a> = &'a mut dyn FnMut(usize, &mut [u8]) -> Result<(), EngError>;
 
-/// Phase breakdown accumulated by [`CudaContext::upload_native`] when `FIFI_LOAD_PROFILE=1`.
+/// Phase breakdown accumulated by [`CudaContext::upload_native`] for `FIFI_LOAD_PROFILE=1`.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct NativeUploadProfile {
     pub(crate) tensors: usize,
@@ -211,21 +206,21 @@ pub(crate) struct NativeUploadProfile {
     pub(crate) drain_ns: u64,
 }
 
-/// One CUDA adapter lease on one device (device 0 unless built with
-/// [`CudaContext::with_admission_on`]).
+/// One CUDA adapter lease on one device (device 0 by default, or another device
+/// via [`CudaContext::with_admission_on`]).
 pub(crate) struct CudaContext {
     lease: Rc<Lease>,
     workspace: RefCell<Workspace>,
     pinned_stage: RefCell<Option<pinned_stage::Stage>>,
     /// The page-locked double buffer of the native weight upload, kept for the next tensor.
     upload_ring: RefCell<Option<native_weight::UploadRing>>,
-    /// When true, `with_upload_ring` defers draining until the enclosing batch finishes.
+    /// A true value makes `with_upload_ring` defer draining until the enclosing batch finishes.
     upload_ring_batched: Cell<bool>,
-    /// Per-phase native upload timings accumulated when `FIFI_LOAD_PROFILE=1`.
+    /// Per-phase native upload timings accumulated for `FIFI_LOAD_PROFILE=1`.
     pub(crate) native_upload_profile: Cell<NativeUploadProfile>,
     /// Whether a call larger than the workspace may grow it.
     growth: Growth,
-    /// Test-only cross-device Q4_K reduction plan; never changes admission or hardware facts.
+    /// Test-only cross-device Q4_K reduction plan. It never changes admission or hardware facts.
     #[cfg(all(test, feature = "cuda-arms-qualification"))]
     pub(crate) q4k_partition_sms: Cell<Option<i32>>,
     /// Static native device attributes of this context's device, read at most once.
@@ -246,7 +241,7 @@ pub(crate) struct CudaContext {
     /// Optional auxiliary stream + fork/done events initialized lazily outside graph capture for
     /// independent multi-stream kernel overlap (`FIFI_CUDA_AUX_STREAM=0` disables).
     aux_lane: OnceCell<(DeviceStream, DeviceEvent, DeviceEvent)>,
-    /// Workspace allocations made, the first one included; tests compare it.
+    /// Workspace allocations made, the first one included. Tests compare this count.
     #[cfg(test)]
     workspace_allocations: std::cell::Cell<usize>,
     #[cfg(all(test, feature = "native-cuda"))]
@@ -307,11 +302,10 @@ pub(crate) struct TiledWeight {
 }
 
 impl CudaContext {
-    /// Plans one fixed single-row workspace and its lazy head scratch.
+    /// Plans one non-growing single-row workspace and its lazy head scratch.
     ///
-    /// This calls host-only sizing: it does not acquire a device lease and
-    /// does not require a usable backend, so admission planning still answers
-    /// when the backend is terminal.
+    /// This calls host-only sizing. It does not acquire a device lease and does not require a
+    /// usable backend. Thus admission planning still answers for a terminal backend.
     pub(crate) fn fixed_projection_plan(
         [rows, columns]: [usize; 2],
     ) -> Result<(Admission, u64), EngError> {
@@ -354,11 +348,10 @@ impl CudaContext {
         Ok((admission, bytes))
     }
 
-    /// Takes one adapter lease and allocates the workspace that `admission` sizes.
-    /// Returns `BadRequest` for an admission the adapter would reject, `Backend`
-    /// when no device is present, when two leases are already held, or after a
-    /// terminal failure, and `MemoryPlan` when the device cannot hold the
-    /// workspace (the lease is released again).
+    /// Takes one adapter lease and allocates the workspace that `admission` sizes. Returns
+    /// `BadRequest` for an admission the adapter would reject. Returns `Backend` with no device
+    /// present, with two leases already held, or after a terminal failure. Returns `MemoryPlan` for
+    /// a workspace the device cannot hold, and releases the lease again.
     pub(crate) fn with_admission(admission: &Admission) -> Result<Self, EngError> {
         Self::build(admission.caps()?, admission.growth)
     }
@@ -374,8 +367,8 @@ impl CudaContext {
         Self::build_on(device, admission.caps()?, admission.growth)
     }
 
-    /// Opens a lightweight secondary KV storage context on `device` with a minimal
-    /// fixed activation workspace so almost all device VRAM stays available for KV slabs.
+    /// Opens a lightweight secondary KV storage context on `device` with a minimal non-growing
+    /// activation workspace. Thus almost all device VRAM stays available for KV slabs.
     pub(crate) fn peer_storage_on(device: usize) -> Result<Self, EngError> {
         let admission = Admission {
             shapes: vec![WorkspaceShape {
@@ -393,7 +386,7 @@ impl CudaContext {
         usize::try_from(self.lease.device()).unwrap_or(0)
     }
 
-    /// Opts this lease into bounded backing reuse; other constructors stay uncached.
+    /// Opts this lease into bounded backing reuse. Other constructors stay uncached.
     pub(crate) fn with_admission_cache(
         admission: &Admission,
         enabled: bool,
@@ -417,10 +410,10 @@ impl CudaContext {
     }
 
     /// Raises what the allocation cache serves and keeps, for a pass whose frames are tall: blocks
-    /// up to `max_block` bytes, `max_idle` bytes idle beyond the default. When the scope ends the
+    /// up to `max_block` bytes, `max_idle` bytes idle beyond the default. After the scope ends, the
     /// default limits return and the idle blocks are freed. Idle blocks count as free in
-    /// [`Self::memory_info`], and an allocation the card cannot fit frees them and tries again.
-    /// A no-op without the cache.
+    /// [`Self::memory_info`], and an allocation the card cannot fit frees them and tries again. A
+    /// no-op without the cache.
     pub(crate) fn raise_alloc_cache(
         &self,
         max_block: usize,
@@ -555,9 +548,9 @@ impl CudaContext {
         super::ensure_usable(&TERMINAL)
     }
 
-    /// Qualified default for `FIFI_CUDA_AUX_STREAM`: enabled automatically on discrete Ampere+
+    /// Qualified default for `FIFI_CUDA_AUX_STREAM`. Enabled automatically on discrete Ampere+
     /// (`sm_80+`) CUDA devices where multi-stream graph forks overlap without integrated-SM
-    /// starvation; pre-Ampere and integrated UMA contexts remain opt-in.
+    /// starvation. Pre-Ampere and integrated UMA contexts remain opt-in.
     pub(crate) fn aux_stream_qualified_default(integrated: bool, cc: Option<(u32, u32)>) -> bool {
         !integrated && cc.is_some_and(|(major, _)| major >= 8)
     }
@@ -583,8 +576,8 @@ impl CudaContext {
         }
     }
 
-    /// Initializes the optional auxiliary stream and fork/done events outside capture when
-    /// `FIFI_CUDA_AUX_STREAM` resolves enabled (`qualified_default` on discrete `sm_80+` CUDA).
+    /// Initializes the optional auxiliary stream and fork/done events outside capture for an
+    /// enabled `FIFI_CUDA_AUX_STREAM` (`qualified_default` on discrete `sm_80+` CUDA).
     pub(crate) fn ensure_aux_lane(&self) -> Result<(), EngError> {
         if self.aux_lane.get().is_some() {
             return Ok(());
@@ -630,7 +623,7 @@ impl CudaContext {
         Ok(())
     }
 
-    /// Returns the initialized auxiliary `(stream, fork_event, done_event)` when active.
+    /// Returns the initialized auxiliary `(stream, fork_event, done_event)` while active.
     pub(crate) fn aux_lane(&self) -> Option<&(DeviceStream, DeviceEvent, DeviceEvent)> {
         self.aux_lane.get()
     }
@@ -651,10 +644,9 @@ impl CudaContext {
         })
     }
 
-    /// Cached static device attributes queried at most once through `native/device_info.cu`.
-    /// Safe to read on every launch (including inside a CUDA Graph capture window; the
-    /// underlying query reads static device properties without allocating, copying, or
-    /// touching any stream).
+    /// Cached static device attributes queried at most once through `native/device_info.cu`. Safe
+    /// to read on every launch, including inside a CUDA Graph capture window. The underlying query
+    /// reads static device properties without allocating, copying, or touching any stream.
     pub(crate) fn device_attributes_cached(
         &self,
     ) -> Result<&native::device_info::DeviceAttributes, EngError> {
@@ -668,11 +660,10 @@ impl CudaContext {
         Ok(self.device_attrs.get_or_init(|| attrs))
     }
 
-    /// The device's static facts for the load-time tuner: multiprocessor
-    /// count, compute capability and PCI bus id. A diagnostic: failures
-    /// map through the non-latching `diagnostic_backend_error`, so a
-    /// driver that refuses the query cannot fail a start that used to
-    /// succeed.
+    /// The device's static facts for the load-time tuner: multiprocessor count, compute capability,
+    /// and PCI bus id. A diagnostic: failures map through the non-latching
+    /// `diagnostic_backend_error`, so a driver that refuses the query cannot fail a startup
+    /// that used to succeed.
     // The production caller is the tuner line in the next commit.
     #[allow(dead_code)]
     pub(crate) fn device_attributes(
@@ -696,7 +687,8 @@ impl CudaContext {
     }
 
     /// Stable physical-device identifier shared across [`CudaContext`] leases and ledgers on the
-    /// same accelerator (`cuda:pci:<bus_id>` normalized when reported, else `cuda:ord:<ordinal>`).
+    /// same accelerator (`cuda:pci:<bus_id>` normalized for a reported bus ID,
+    /// else `cuda:ord:<ordinal>`).
     pub(crate) fn physical_device_key(&self) -> String {
         let bus = self
             .device_attributes_cached()
@@ -707,10 +699,9 @@ impl CudaContext {
 
     /// This context's device capability record, built at most once from the cached static
     /// attributes. Safe to call on every launch (including inside a CUDA Graph capture window):
-    /// after the first call it reads the cache only.
-    /// Whether this device shares memory with the host, from `cudaDevAttrIntegrated`. A driver
-    /// that refuses the query leaves the fact unknown rather than failing the start: an unknown
-    /// fact denies a capability, it never grants one.
+    /// after the first call it reads the cache only. Whether this device shares memory with the
+    /// host, from `cudaDevAttrIntegrated`. A driver that refuses the query leaves the fact unknown
+    /// rather than failing startup: an unknown fact denies a capability, it never grants one.
     fn device_integrated(&self) -> Option<bool> {
         let _dispatch = self.enter().ok()?;
         native::device_info::device_integrated().ok()
@@ -782,7 +773,7 @@ impl CudaContext {
         self.workspace_allocations.get()
     }
 
-    /// Successful `ctx.alloc` requests; native upload/workspace allocations are separate.
+    /// Successful `ctx.alloc` requests. Native upload/workspace allocations are separate.
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn successful_allocations(&self) -> usize {
         self.successful_allocations.get()
@@ -858,10 +849,9 @@ impl CudaContext {
         host_write(buffer, raw, offset, bytes)
     }
 
-    /// Copies a device buffer back to the host. `out` must not be longer than
-    /// the buffer. The device chain reads kernel outputs and the small
-    /// values a caller must see; the same-stream cudaMemcpy provides
-    /// ordering for launch-only kernels.
+    /// Copies a device buffer back to the host. `out` must not be longer than the buffer. The
+    /// device chain reads kernel outputs and the small values a caller must see. The same-stream
+    /// cudaMemcpy provides ordering for launch-only kernels.
     pub(crate) fn download(&self, buffer: &DeviceBuffer, out: &mut [u8]) -> Result<(), EngError> {
         self.ensure_usable()?;
         graph::ensure_closed("a download")?;
@@ -913,15 +903,13 @@ impl CudaContext {
     /// A chunk holds as many groups as fit in `chunk_limit` tile bytes, and
     /// at least one. The device buffer is allocated once up front.
     ///
-    /// Returns `Checkpoint` naming the tensor for another type, a shape the
-    /// tiles cannot hold, or a wrong source length. A Q6_K or Q8_0 scale
-    /// outside the fp16 range is the caller's to reject with
-    /// [`check_q6k_scales`] or [`check_q8_0_scales`], which the load does
-    /// during planning. Returns `MemoryPlan` when the device cannot hold the
-    /// tiles or the host cannot allocate the chunks. An error from `read` is
-    /// returned unchanged. A repack failure is an adapter failure and
-    /// terminal. A failed read or upload drops the device owner. Cleanup runs
-    /// only while the backend remains usable.
+    /// Returns `Checkpoint` naming the tensor for another type, a shape the tiles cannot hold, or a
+    /// wrong source length. A Q6_K or Q8_0 scale outside the fp16 range is the caller's to reject
+    /// with [`check_q6k_scales`] or [`check_q8_0_scales`], which the load does during planning.
+    /// Returns `MemoryPlan` for tiles the device cannot hold or chunks the host cannot allocate. An
+    /// error from `read` is returned unchanged. A repack failure is an adapter failure
+    /// and terminal. A failed read or upload drops the device owner. Cleanup runs only while the
+    /// backend remains usable.
     pub(crate) fn upload_tiled(
         &self,
         tensor: QuantTensor<'_>,
@@ -948,25 +936,23 @@ impl CudaContext {
 
     /// Returns `x · Wᵀ` for `x.len() / k` tokens of `k` values each.
     ///
-    /// Returns `BadRequest` when `x` is not a whole number of tokens, holds
-    /// none, or holds more than the matmul accepts, or when the weight belongs
-    /// to another context.
+    /// Returns `BadRequest` for an `x` that is not a whole number of tokens, holds none, or holds
+    /// more than the matmul accepts. A weight belonging to another context returns the same error.
     pub(crate) fn linear(&self, weight: &TiledWeight, x: &[f32]) -> Result<Vec<f32>, EngError> {
         self.linear_rows(weight, 0, weight.tiled.n_rows, x)
     }
 
-    /// Like [`Self::linear`], for the `rows` rows of the weight from row
-    /// `first` on, without copying them. The tiles are group-major, so a run of
-    /// whole 8-row groups is contiguous in the device buffer and the matmul
-    /// reads it at a byte offset. One expert of a stacked 3-D tensor is such a
-    /// run. The result holds `rows` values per token.
+    /// Like [`Self::linear`], for the `rows` rows of the weight from row `first` on, without
+    /// copying them. The tiles are group-major. Thus a run of whole 8-row groups is contiguous in
+    /// the device buffer, and the matmul reads it at a byte offset. One expert of a stacked 3-D
+    /// tensor is such a run. The result holds `rows` values per token.
     ///
-    /// Returns `BadRequest` when `first` or `rows` is not a multiple of 8, when
-    /// `rows` is 0 or the range ends past the weight, or for the input
-    /// conditions of [`Self::linear`].
+    /// Returns `BadRequest` for a `first` or `rows` that is not a multiple of 8, for `rows` equal
+    /// to 0, or for a range ending past the weight. The input conditions of [`Self::linear`] return
+    /// the same error.
     ///
-    /// Uses the context's workspace; allocates only when the call is larger than
-    /// every earlier call (see `workspace`).
+    /// Uses the context's workspace. Allocates only for a call larger than every earlier call
+    /// (see `workspace`).
     pub(crate) fn linear_rows(
         &self,
         weight: &TiledWeight,
@@ -1730,9 +1716,9 @@ impl CudaContext {
     /// Projects one row into the workspace and draws one token via device shortlist.
     /// Reads back `176–240 B/tok`, or uses a bitmask-fused masked shortlist for `Some(bitmask)`.
     ///
-    /// Checks sampler and bitmask preconditions before allocating scratch or launching.
-    /// With `check_xf`, coalesces the `xf` finiteness flag into the shortlist readback so
-    /// non-finite BF16/F8 weights fail before decoding `y` or mutating `sampler`.
+    /// Validates sampler and bitmask preconditions before allocating scratch or launching. With
+    /// `check_xf`, coalesces the `xf` finiteness flag into the shortlist readback so non-finite
+    /// BF16/F8 weights fail before decoding `y` or mutating `sampler`.
     #[allow(clippy::too_many_arguments)]
     fn workspace_shortlist_sample(
         &self,
@@ -2139,9 +2125,9 @@ impl CudaContext {
         self.row_launches.set(counts);
     }
 
-    /// Ensures the shared read-only IQ lookup tables are resident on this context's device.
-    /// Call before opening a CUDA graph capture if an IQ1_S, IQ2_*, or IQ3_* in-house expert
-    /// launch will run inside the capture.
+    /// Ensures the shared read-only IQ lookup tables are resident on this context's device. For an
+    /// IQ1_S, IQ2_*, or IQ3_* in-house expert launch that will run inside a CUDA graph capture,
+    /// call this before opening the capture.
     pub(crate) fn ensure_iq_expert_tables(&self) -> Result<(), EngError> {
         if self
             .iq_expert_tables
@@ -2296,11 +2282,10 @@ thread_local! {
 /// native call. A failed selection is terminal (`native_error` latches it),
 /// because which device later calls would hit is then unknown.
 ///
-/// On a host with no visible device the selection is a no-op that succeeds:
-/// there is no device a later call could be misdirected to, and host-only
-/// paths (the allocation cache's metadata entry is one) must keep working
-/// exactly as they did before device selection existed. The visible count is
-/// read once per process for this; it cannot change while the process runs.
+/// On a host with no visible device, the selection is a no-op that succeeds. There is no device a
+/// later call could be misdirected to. Host-only paths (the allocation cache's metadata entry is
+/// one) must keep working exactly as they did before device selection existed. The visible count is
+/// read once per process for this. It cannot change while the process runs.
 pub(in crate::kernels::cuda) fn select_device(device: c_int) -> Result<(), EngError> {
     if SELECTED_DEVICE.with(Cell::get) == device {
         return Ok(());
@@ -2331,10 +2316,9 @@ pub(in crate::kernels::cuda) fn select_device(device: c_int) -> Result<(), EngEr
     Ok(())
 }
 
-/// Enters the dispatch guard and selects `device`, so the native calls that
-/// follow run on the device of the owner they serve. Entries for owners of a
-/// lease all pass that lease's device; host-only planning keeps
-/// [`enter_dispatch`] and must not make a device call.
+/// Enters the dispatch guard and selects `device`, so the native calls that follow run on the
+/// device of the owner they serve. Entries for owners of a lease all pass that lease's device.
+/// Host-only planning keeps [`enter_dispatch`] and must not make a device call.
 pub(super) fn enter_on(device: c_int) -> Result<DispatchGuard<'static>, EngError> {
     let dispatch = enter_dispatch()?;
     select_device(device)?;
@@ -2377,7 +2361,7 @@ impl DeviceBuffer {
         }
     }
 
-    /// Allocation backing for internal diagnostics; unexpected combinations stay unknown.
+    /// Allocation backing for internal diagnostics. Unexpected combinations stay unknown.
     pub(crate) fn backing_label(&self) -> &'static str {
         self.backing().label()
     }
@@ -2408,9 +2392,9 @@ impl DeviceBuffer {
         }
     }
 
-    /// Physical bytes allocated in device memory (`0` for host-mapped buffers and arena slices
-    /// whose backing buffer holds the physical allocation; actual committed physical bytes for
-    /// VMM-backed buffers, distinct from reserved virtual address space).
+    /// Physical bytes allocated in device memory. Reports `0` for host-mapped buffers and arena
+    /// slices whose backing buffer holds the physical allocation. Reports actual committed physical
+    /// bytes for VMM-backed buffers, distinct from reserved virtual address space.
     pub(crate) fn physical_device_bytes(&self) -> usize {
         match &self.storage {
             BufferStorage::Device(raw) => raw.bytes(),
@@ -2433,9 +2417,9 @@ impl DeviceBuffer {
     }
 
     /// Constructs a logical sub-buffer backed by `[offset .. offset + len)` of a shared
-    /// conventional device allocation (`backing`). Preserves `ARENA_ALIGN` alignment, zero
-    /// physical double-counting (`physical_device_bytes() == 0`), and full `require_apart`
-    /// overlap checks via the shared backing identity.
+    /// conventional device allocation (`backing`). Preserves `ARENA_ALIGN` alignment, zero physical
+    /// double-counting (`physical_device_bytes() == 0`), and full `require_apart` overlap
+    /// validation via the shared backing identity.
     pub(crate) fn arena_slice(
         backing: &Rc<DeviceBuffer>,
         offset: usize,
@@ -2474,7 +2458,7 @@ impl DeviceBuffer {
         })
     }
 
-    /// If this buffer is an [`BufferStorage::ArenaSlice`], returns its backing buffer and byte
+    /// For a [`BufferStorage::ArenaSlice`], returns its backing buffer and byte
     /// `(offset, len)` window.
     pub(super) fn arena_slice_parts(&self) -> Option<(&DeviceBuffer, usize, usize)> {
         match &self.storage {
@@ -2493,9 +2477,8 @@ impl DeviceBuffer {
         }
     }
 
-    /// A buffer with no allocation: the placeholder for a plane that carries
-    /// no data on the mixed profile ("q8k" keeps no V scale plane). `bytes()`
-    /// is 0; nothing writes through it.
+    /// A buffer with no allocation: the placeholder for a plane that carries no data on the mixed
+    /// profile ("q8k" keeps no V scale plane). `bytes()` is 0. Nothing writes through it.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(in crate::kernels::cuda) fn empty(lease: &Rc<Lease>) -> Self {
         Self {
@@ -2661,7 +2644,7 @@ impl TiledWeight {
         self.tiled.k
     }
 
-    /// The device tiles, for parity checks of the repacked layout.
+    /// The device tiles, for parity tests of the repacked layout.
     pub(crate) fn buffer(&self) -> &DeviceBuffer {
         &self.buffer
     }
@@ -2669,9 +2652,9 @@ impl TiledWeight {
 
 /// Drops the page cache of `len` bytes of `file` from `offset`.
 ///
-/// The call is host only, so its failure leaves the backend usable, and it
-/// runs even when the backend is terminal: a page-cache eviction cannot
-/// touch device state, and OOM recovery needs it whatever preceded it.
+/// The call is host only, so its failure leaves the backend usable. It runs also for a terminal
+/// backend. A page-cache eviction cannot touch device state, and OOM recovery needs it whatever
+/// preceded it.
 pub(crate) fn drop_page_cache(file: &std::fs::File, offset: u64, len: u64) -> Result<(), EngError> {
     native::drop_page_cache(file, offset, len).map_err(|failure| {
         // Errno 0 means the adapter rejected the call itself, and
@@ -2701,8 +2684,8 @@ pub(crate) fn allocation_refused(failure: DeviceFailure, bytes: usize) -> EngErr
     named_allocation(device_error(failure), bytes)
 }
 
-/// A request of at least this size prints its backtrace under `FIFI_LOAD_PROFILE=1`: the driver
-/// can refuse and retry it inside its own layer, so no refusal ever reaches the caller.
+/// A request of at least this size prints its backtrace under `FIFI_LOAD_PROFILE=1`. The driver can
+/// refuse and retry it inside its own layer, so no refusal ever reaches the caller.
 const TRACED_ALLOCATION_BYTES: usize = 1 << 30;
 
 fn trace_large_allocation(bytes: usize) {
@@ -2766,7 +2749,7 @@ mod named_allocation_tests {
     }
 }
 
-/// A nested borrow of the workspace; no code path takes one today.
+/// A nested borrow of the workspace. No code path takes one today.
 fn workspace_in_use() -> EngError {
     EngError::Backend {
         operation: ADAPTER_OPERATION,
@@ -2789,8 +2772,8 @@ struct ChunkPlan<'a> {
 }
 
 impl<'a> ChunkPlan<'a> {
-    /// `tile_bytes` is the device size of the whole tensor, which the caller
-    /// computed from `tiled`; `tensor.source_len` was checked against it.
+    /// `tile_bytes` is the device size of the whole tensor, which the caller computed from `tiled`.
+    /// `tensor.source_len` was validated against it.
     fn new(tensor: QuantTensor<'a>, tiled: Tiled, tile_bytes: usize, chunk_limit: usize) -> Self {
         let groups = tiled.groups();
         let group_bytes = tile_bytes / groups;
@@ -2854,8 +2837,8 @@ fn checked_tiled(tensor: QuantTensor<'_>) -> Result<Tiled, EngError> {
 /// infinity there. `CudaProjector::load` runs it for every Q6_K tensor
 /// before the first upload, so `upload_tiled` does not repeat it.
 ///
-/// `blocks` may be one chunk of the tensor that starts at block `first_block`;
-/// the error names the block by its index from the start of the tensor.
+/// `blocks` may be one chunk of the tensor from block `first_block` onward. The error names the
+/// block by its index from the first block of the tensor.
 pub(crate) fn check_q6k_scales(
     name: &str,
     first_block: usize,
@@ -2883,13 +2866,13 @@ pub(crate) fn check_q6k_scales(
 /// Bytes of one Q8_0 block: an fp16 `d` and 32 signed quants.
 const Q8_0_BLOCK_BYTES: usize = 34;
 
-/// Rejects a Q8_0 tensor whose `d * q` would leave the fp16 range when the
-/// device dequantizes it: `|d| * max|q| > 65504` over the
-/// block's quants, with `q = -128` counted as 128, or a NaN or infinite `d`.
-/// `CudaProjector::load` runs it for every Q8_0 tensor before the first upload.
+/// Rejects a Q8_0 tensor whose `d * q` would leave the fp16 range during device dequantization.
+/// That covers `|d| * max|q| > 65504` over the block's quants (with `q = -128` counted as 128),
+/// or a NaN or infinite `d`. `CudaProjector::load` runs it for every Q8_0 tensor before the
+/// first upload.
 ///
-/// `blocks` may be one chunk of the tensor that starts at block `first_block`;
-/// the error names the block by its index from the start of the tensor.
+/// `blocks` may be one chunk of the tensor from block `first_block` onward. The error names the
+/// block by its index from the first block of the tensor.
 pub(crate) fn check_q8_0_scales(
     name: &str,
     first_block: usize,
@@ -2919,13 +2902,13 @@ const Q5_0_BLOCK_BYTES: usize = 22;
 /// Largest `|q5 - 16|` of a Q5_0 quant (`q5` is 0..=31).
 const Q5_0_MAX_QUANT: f32 = 16.0;
 
-/// Rejects a Q5_0 tensor whose `(q5 - 16) * d` would leave the fp16 range when the device
-/// dequantizes it: `16 |d| > 65504`, or a NaN or infinite `d`. The quants are unconstrained,
-/// so the bound is on `d` alone (`|d| <= 4094`). `CudaProjector::load` runs it for every Q5_0
-/// tensor before the first upload.
+/// Rejects a Q5_0 tensor whose `(q5 - 16) * d` would leave the fp16 range during device
+/// dequantization: `16 |d| > 65504`, or a NaN or infinite `d`. The quants are unconstrained, so the
+/// bound is on `d` alone (`|d| <= 4094`). `CudaProjector::load` runs it for every Q5_0 tensor
+/// before the first upload.
 ///
-/// `blocks` may be one chunk of the tensor that starts at block `first_block`; the error names
-/// the block by its index from the start of the tensor.
+/// `blocks` may be one chunk of the tensor from block `first_block` onward. The error names the
+/// block by its index from the first block of the tensor.
 pub(crate) fn check_q5_0_scales(
     name: &str,
     first_block: usize,
@@ -2943,8 +2926,8 @@ pub(crate) fn check_q5_0_scales(
     Ok(())
 }
 
-/// Decodes an IEEE binary16 value. `gguf_dequant` keeps its own private copy;
-/// this one feeds the range check above and the tile checks of the tests.
+/// Decodes an IEEE binary16 value. `gguf_dequant` keeps its own private copy. This one feeds the
+/// range validation above and the tile tests.
 pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exponent = i32::from((bits >> 10) & 0x1f);
@@ -2958,9 +2941,9 @@ pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     sign * magnitude
 }
 
-/// Repacks one chunk of whole groups into `staging`. Q5_0 is a host byte
-/// permutation; the other types go through the vendored repack. A future
-/// repack-time conversion is a new arm here, never a decode-path branch.
+/// Repacks one chunk of whole groups into `staging`. Q5_0 is a host byte permutation. The other
+/// types go through the vendored repack. A future repack-time conversion is a new arm here, never a
+/// decode-path branch.
 fn repack_chunk(
     name: &str,
     part: Tiled,
@@ -3029,10 +3012,9 @@ fn row_range(tiled: Tiled, first: usize, rows: usize) -> Result<(Tiled, usize), 
     ))
 }
 
-/// `BadRequest` unless a Q5_0 weight is asked for 1 to 16 tokens, the most its decode kernel takes.
-/// Raised in Rust before any native call, because a native rejection latches the backend
-/// terminal. Other types are unaffected. Prefill on a Q5_0 weight waits for a Q5_0 read in the
-/// vendored MMQ.
+/// `BadRequest` for a Q5_0 weight not asked for 1 to 16 tokens, the most its decode kernel takes.
+/// Raised in Rust before any native call, because a native rejection latches the backend terminal.
+/// Other types are unaffected. Prefill on a Q5_0 weight waits for a Q5_0 read in the vendored MMQ.
 fn check_q5_0_tokens(ty: TiledType, tokens: usize) -> Result<(), EngError> {
     if ty == TiledType::Q50 && !(1..=MAX_DENSE_TOKENS).contains(&tokens) {
         return Err(EngError::BadRequest(format!(

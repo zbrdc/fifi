@@ -5,10 +5,10 @@
 //! thread then loads the pinned tokenizer bundle, the checkpoint metadata, and
 //! the serving admission before it constructs the stack.
 //!
-//! The cuda backend runs the LM head argmax on the device without vocabulary row
-//! readback for unconstrained and pre-trigger greedy steps, and reads back the
-//! logits row into the shared `Sampler` when non-greedy sampling, logit modifiers,
-//! logprobs, capture, or active grammar masking require it.
+//! The cuda backend runs the LM head argmax on the device without vocabulary row readback
+//! for unconstrained and pre-trigger greedy steps. It reads back the logits row into the
+//! shared `Sampler` for non-greedy sampling, logit modifiers, logprobs, capture, or active
+//! grammar masking.
 
 use super::{
     NemotronTextSpec, admission,
@@ -36,15 +36,15 @@ pub struct NemotronOptions {
     #[serde(default)]
     cache_entries: Option<usize>,
     prefill_chunk: u32,
-    /// Explicit concurrent sessions; omitted means one. Decode windows up to eight rows
-    /// share one exact pass (Mamba and attention per row, routed MoE batched), with larger
-    /// windows chunked at eight rows; hybrid stacks fall back to sequential rows.
+    /// Explicit concurrent sessions. Omitted means one. Decode windows up to eight rows share one
+    /// exact pass (Mamba and attention per row, routed MoE batched). Larger windows are chunked at
+    /// eight rows. Hybrid stacks fall back to sequential rows.
     #[serde(default)]
     pub max_seqs: Option<u32>,
 }
 
 impl NemotronOptions {
-    /// The explicit entry count, or None when the fit is selected by omission.
+    /// The explicit entry count, or None for a fit selected by omission.
     pub fn cache_entries(&self) -> Option<usize> {
         self.cache_entries
     }

@@ -125,10 +125,10 @@ impl DenseStep {
     }
 }
 
-/// Device rows of the cross-pass gates of one visit. Without a bank the host applies no
-/// controller and the roles share the normed input (`attention_inputs_scalar`); the chain
-/// norms `input` with `gamma` through an identity control whose zero gain and forget rows
-/// come from `zeros` (`2 * hidden` words).
+/// Device rows of the cross-pass gates of one visit. Without a bank, the host applies no controller
+/// and the roles share the normed input (`attention_inputs_scalar`). The chain norms `input` with
+/// `gamma` through an identity control. That control's zero gain and forget rows come from `zeros`
+/// (`2 * hidden` words).
 pub(in crate::family::inkling::inkling2::cuda_projection) enum ResidentLocalInputs<'a> {
     Plain {
         input: DeviceRange<'a>,
@@ -158,11 +158,11 @@ pub(in crate::family::inkling::inkling2::cuda_projection) struct ResidentLocalTa
     'a,
     const N: usize = 6,
 > {
-    /// Q, raw K/V, relative, sinks, gates; global also projects dynamic K/V taps.
+    /// Q, raw K/V, relative, sinks, gates. Global also projects dynamic K/V taps.
     pub projections: [DeviceRange<'a>; N],
     /// `roles` health words of the controller norm.
     pub controller_health: DeviceRange<'a>,
-    /// The six gate half health words; `None` without a bank.
+    /// The six gate half health words. Without a bank, this field is `None`.
     pub gate_health: Option<DeviceRange<'a>>,
 }
 
@@ -340,8 +340,9 @@ impl DenseStep {
         context.dense_gemv_group(stream, &calls)
     }
 
-    /// The six gate halves: one `depth_attention_norm_rows` launch norms the shared input and
-    /// each message into `[input | message]` rows with eps `MIX_EPS`; health into `gate_health`.
+    /// The six gate halves. One `depth_attention_norm_rows` launch norms the shared input
+    /// and each message into `[input | message]` rows with eps `MIX_EPS`. The launch writes
+    /// health into `gate_health`.
     fn norm_gates(
         &self,
         context: &CudaContext,

@@ -6,13 +6,13 @@
 //! - Every range is a `RawRange`, which `RawRange::new` proved inside its live allocation.
 //! - Shape, sizes, alignment and disjointness are proved again here (`super::Span` for the
 //!   overlaps), so a bad call is refused with `invalid_argument` and never reaches the entry.
-//!   `history`, `kernel` and `health` share no byte with any other range; `out` is exactly
-//!   `input` or apart from it, since a partial overlap would race.
-//! - The entry is called only through `CudaContext::launch_on`, on the thread that owns the
-//!   context and under the dispatch guard; it queues one launch and never synchronizes.
+//!   `history`, `kernel` and `health` share no byte with any other range. `out` is exactly `input`
+//!   or apart from it, since a partial overlap would race.
+//! - The entry is called only through `CudaContext::launch_on`, on the thread that owns the context
+//!   and under the dispatch guard. It queues one launch and never synchronizes.
 //! - Every allocation stays valid until queued work finishes, because `inference_cuda_free`
 //!   synchronizes the whole device before `cudaFree`.
-//! - The extern declaration and every raw pointer stay inside this module; no unsafe function
+//! - The extern declaration and every raw pointer stay inside this module. No unsafe function
 //!   leaves it.
 
 use std::ffi::{c_int, c_void};
@@ -39,7 +39,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// The ranges of one launch; the extents come from `[width, taps]`.
+/// The ranges of one launch. The extents come from `[width, taps]`.
 pub(in crate::kernels::cuda) struct ConvRaw<'a> {
     pub(in crate::kernels::cuda) input: RawRange<'a>,
     pub(in crate::kernels::cuda) kernel: RawRange<'a>,
@@ -61,8 +61,8 @@ fn out_is_input_or_apart(out: &Span<'_>, input: &Span<'_>) -> bool {
 }
 
 /// `out[c] = (acc + input[c]) * (1 / sqrt(taps + 1))` with `acc` the host's ordered tap sum of
-/// `input[c]` and the `taps - 1` history rows (the host causal convolution); with a `state`, then
-/// `state[c] += out[c]`.
+/// `input[c]` and the `taps - 1` history rows (the host causal convolution). With a `state`, the
+/// kernel also computes `state[c] += out[c]`.
 pub(in crate::kernels::cuda) fn launch(
     stream: &RawStream,
     call: &ConvRaw<'_>,

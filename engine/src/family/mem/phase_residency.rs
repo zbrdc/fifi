@@ -1,16 +1,17 @@
 //! Shared phase-aware expert residency planner and breakeven-gated transition cost model (Arm J).
 //!
-//! Constrained-VRAM MoE inference exhibits a structural tension between execution phases:
-//! - **Prefill** visits a broad set of experts across batched prompt tokens and favors maximizing
-//!   whole-layer GPU residency (for grouped GPU MoE kernels and fewer per-layer PCIe round-trips).
-//! - **Decode** visits a skewed hot working set one token at a time and favors retaining a larger
-//!   adaptive expert cache spread across non-resident layers (plus batched streaming).
+//! Constrained-VRAM MoE inference has a structural tension between execution phases:
+//! - **Prefill** visits a broad set of experts across batched prompt tokens. It favors whole-layer
+//!   GPU residency for grouped GPU MoE kernels and fewer per-layer PCIe round-trips.
+//! - **Decode** visits a skewed hot working set one token at a time. It favors a larger adaptive
+//!   expert cache across non-resident layers, plus batched streaming.
 //!
-//! This module lives in shared `family::mem` so every MoE family (Inkling-2, Qwen3.6, Flash-Next,
-//! Raon-1, Nemotron-3.5) can evaluate zero-net-VRAM residency allocations, calibrate transition
-//! costs (PCIe/NVMe transfer, slot-map rebuild, CUDA graph recapture, temporary staging), gate
-//! runtime phase transitions on hysteresis-protected breakeven savings, and compare online Dynamic
-//! Arm J against Static H (adaptive cache), Static I (whole-layer), and an exact DP Offline Oracle.
+//! This module lives in shared `family::mem` for every MoE family (Inkling-2, Qwen3.6, Flash-Next,
+//! Raon-1, Nemotron-3.5). It evaluates zero-net-VRAM residency allocations. It calibrates
+//! transition costs (PCIe/NVMe transfer, slot-map rebuild, CUDA graph recapture, temporary
+//! staging). It gates runtime phase transitions on hysteresis-protected breakeven savings. It
+//! compares online Dynamic Arm J against Static H (adaptive cache), Static I (whole-layer), and an
+//! exact DP Offline Oracle.
 
 #![cfg_attr(
     not(test),
@@ -33,7 +34,7 @@ const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
 /// Default hysteresis multiplier: expected phase savings must exceed `1.25x` the full transition
 /// cost before a runtime residency transition is admitted.
 pub(crate) const DEFAULT_BREAKEVEN_MARGIN: f64 = 1.25;
-/// Minimum net savings (ms) required to justify a phase transition even when transition cost is low.
+/// Minimum net savings (ms) required to justify a phase transition, even at low transition cost.
 pub(crate) const DEFAULT_MIN_NET_GAIN_MS: f64 = 250.0;
 /// Minimum turns in the current residency mode before switching back (anti-thrash dwell).
 pub(crate) const DEFAULT_MIN_DWELL_TURNS: u64 = 1;
@@ -43,8 +44,8 @@ pub(crate) const DEFAULT_DECODE_CACHE_FRACTION: f64 = 0.75;
 pub(crate) const DEFAULT_PREFILL_CACHE_FRACTION: f64 = 0.0;
 
 /// Default fraction of adaptive cache slots pre-seeded from hot expert history on `I -> H`.
-/// Measured 0.0 optimal once elastic workspace reclamation restores full decode cache slots
-/// (`51 ms` `I -> H`, matching Static H decode within `0.25%` without upfront H2D delay).
+/// Measured 0.0 optimal after elastic workspace reclamation restores full decode cache slots. This
+/// gives `51 ms` `I -> H`, matching Static H decode within `0.25%` without upfront H2D delay.
 pub(crate) const DEFAULT_PRESEED_FRACTION: f64 = 0.0;
 
 const ENV_PHASE_RESIDENCY: &str = "FIFI_PHASE_RESIDENCY";
@@ -60,8 +61,8 @@ fn bad_request(msg: impl Into<String>) -> EngError {
 /// High-level residency mode operating within the same zero-net-VRAM expert budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ResidencyMode {
-    /// Decode-oriented (Arm H): retain a small core of whole layers and allocate the bulk of
-    /// expert VRAM to adaptive per-layer cache slots for skewed single-token routing.
+    /// Decode-oriented (Arm H): retain a small core of whole layers. Allocate most expert VRAM to
+    /// adaptive per-layer cache slots for skewed single-token routing.
     DecodeAdaptiveCache,
     /// Prefill-oriented (Arm I): maximize whole-layer GPU residency (prioritizing highest
     /// visit-multiplicity layers) for grouped GPU MoE prefill, keeping minimal cache slots.
@@ -156,7 +157,7 @@ impl ResidencyGeometry {
         self.layer_bytes.iter().copied().sum()
     }
 
-    /// True when all routed layers fit wholly inside `expert_budget_bytes` (no phase tension).
+    /// True with all routed layers wholly inside `expert_budget_bytes` (no phase tension).
     pub(crate) fn full_expert_fit(&self) -> bool {
         self.total_expert_bytes() <= self.expert_budget_bytes
     }
@@ -275,9 +276,9 @@ impl PhaseThroughput {
 /// [`ResidencyMode::PrefillWholeLayer`] under a zero-net-VRAM expert budget.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TransitionCostModel {
-    /// Effective host-to-device transfer rate (`GiB/s`) when source weights are warm in host RAM.
+    /// Effective host-to-device transfer rate (`GiB/s`) for source weights warm in host RAM.
     pub(crate) warm_pcie_gb_s: f64,
-    /// Effective storage-to-device rate (`GiB/s`) when source weights must fault from NVMe.
+    /// Effective storage-to-device rate (`GiB/s`) for source weights that must fault from NVMe.
     pub(crate) cold_nvme_gb_s: f64,
     /// Fraction of promoted layer experts already hot in the adaptive cache (reusable via D2D
     /// copy instead of re-reading over PCIe/NVMe), in `[0.0, 1.0]`.
@@ -287,13 +288,13 @@ pub(crate) struct TransitionCostModel {
     pub(crate) decode_preseed_fraction: f64,
     /// Fixed host + device overhead to rebuild expert slot maps and residency tables (`ms`).
     pub(crate) slot_rebuild_ms: f64,
-    /// Fixed overhead to invalidate and recapture decode CUDA graphs when residency changes (`ms`).
+    /// Fixed overhead (`ms`) to invalidate and recapture decode CUDA graphs on a residency change.
     pub(crate) graph_invalidate_ms: f64,
     /// Fixed allocator / staging synchronization overhead (`ms`).
     pub(crate) alloc_sync_ms: f64,
-    /// Temporary free VRAM required during incremental layer-by-layer swap (`bytes`).
-    /// Incremental swap frees cache/layer banks one unit at a time, so temp headroom is bounded
-    /// by one layer's bytes (or zero when freeing before allocating).
+    /// Temporary free VRAM required during incremental layer-by-layer swap (`bytes`). Incremental
+    /// swap frees cache/layer banks one unit at a time. Thus temporary headroom is at most one
+    /// layer's bytes, or zero for free-before-allocate.
     pub(crate) temp_headroom_bytes: u64,
 }
 
@@ -494,7 +495,8 @@ impl PhaseResidencyConfig {
             .unwrap_or(self.enabled || qualified_default)
     }
 
-    /// Returns `"explicit-env"` when `FIFI_PHASE_RESIDENCY` was explicitly set, otherwise `"qualified-default"`.
+    /// Returns `"explicit-env"` for an explicitly set `FIFI_PHASE_RESIDENCY`,
+    /// otherwise `"qualified-default"`.
     pub(crate) fn activation_label(&self) -> &'static str {
         if self.env_override.is_some() {
             "explicit-env"
@@ -676,10 +678,11 @@ impl PhaseResidencyController {
         self.config.preseed_fraction
     }
 
-    /// Resolves the effective hot-expert pre-seed fraction for an `I -> H` transition: honors an
-    /// explicit `FIFI_PHASE_RESIDENCY_PRESEED_FRACTION` override when set, otherwise queries
-    /// [`ResourceCostEstimator::should_preseed_decode_cache`] so eager pre-seeding activates
-    /// automatically only when calibrated PCIe H2D speed and decode length amortize the transfer.
+    /// Resolves the effective hot-expert pre-seed fraction for an `I -> H` transition. It
+    /// honors an explicit `FIFI_PHASE_RESIDENCY_PRESEED_FRACTION` override. Otherwise, it
+    /// queries [`ResourceCostEstimator::should_preseed_decode_cache`]. Thus eager pre-seeding
+    /// activates automatically only for calibrated PCIe H2D speed and decode length
+    /// that amortize the transfer.
     pub(crate) fn effective_preseed_fraction(
         &self,
         total_cache_bytes: u64,
@@ -725,9 +728,10 @@ impl PhaseResidencyController {
         self
     }
 
-    /// Observes the negotiated PCIe link state on discrete CUDA devices; updates the uncalibrated
-    /// [`TransitionCostModel`] prior whenever uncalibrated (`None -> Some(link)` or link change)
-    /// and invalidates stale PCIe transfer calibration when the link changes or loses its identity.
+    /// Observes the negotiated PCIe link state on discrete CUDA devices. It invalidates stale PCIe
+    /// transfer calibration on a link change or lost identity. For an uncalibrated model (including
+    /// after invalidation), it updates the [`TransitionCostModel`] prior on `None -> Some(link)`
+    /// or on a link change.
     pub(crate) fn observe_pcie_link(&mut self, link: Option<PcieLinkState>) -> bool {
         let hardware = self.cost_estimator.hardware();
         if hardware != HardwareClass::DiscreteCuda {
@@ -1027,8 +1031,8 @@ impl PhaseResidencyController {
         }
         decision
     }
-    /// Resets the controller to `mode` without charging a transition (used when a cancelled or
-    /// reset session returns to its baseline decode residency).
+    /// Resets the controller to `mode` without charging a transition. Callers use this to return a
+    /// cancelled or reset session to its baseline decode residency.
     pub(crate) fn force_mode(&mut self, mode: ResidencyMode) {
         self.current_mode = mode;
         self.turns_in_mode = self.config.min_dwell_turns;
@@ -1062,9 +1066,10 @@ pub(crate) struct FourWayComparison {
 
 /// Evaluates Static H, Static I, Dynamic J (online), and an exact DP Offline Oracle on `turns`.
 ///
-/// For turn-internal split-phase sessions (where a turn has both large prefill AND large decode),
-/// callers may represent each turn as two sub-phases `[WorkloadTurn(prefill, 0), WorkloadTurn(0, decode)]`
-/// so the controller and oracle can also decide whether to switch *between* prefill and decode!
+/// For turn-internal split-phase sessions (turns with both large prefill AND large decode), callers
+/// may split each turn into two sub-phases. Represent each turn
+/// as `[WorkloadTurn(prefill, 0), WorkloadTurn(0, decode)]`. Then the controller and oracle can
+/// also decide whether to switch *between* prefill and decode.
 #[cfg(test)]
 pub(crate) fn compare_four_policies(
     geometry: &ResidencyGeometry,
@@ -1199,12 +1204,12 @@ pub(crate) fn compare_four_policies(
 ///
 /// Environment switch arming opt-in runtime progressive physical KV allocation (default-off).
 pub(crate) const ENV_PROGRESSIVE_KV: &str = "FIFI_PROGRESSIVE_KV";
-/// Initial physical KV token rung when progressive allocation is armed (default `16384`).
+/// Initial physical KV token rung for armed progressive allocation (default `16384`).
 pub(crate) const ENV_PROGRESSIVE_KV_INIT_TOKENS: &str = "FIFI_PROGRESSIVE_KV_INIT_TOKENS";
-/// Optional fixed additive growth increment in tokens (when unset/0, uses doubling rungs).
+/// Optional fixed additive growth increment in tokens (unset or 0 uses doubling rungs).
 pub(crate) const ENV_PROGRESSIVE_KV_STEP_TOKENS: &str = "FIFI_PROGRESSIVE_KV_STEP_TOKENS";
 /// Whether empty-session reset contracts physical KV back to the initial rung (default `true`
-/// when `FIFI_PROGRESSIVE_KV=1`).
+/// with `FIFI_PROGRESSIVE_KV=1`).
 pub(crate) const ENV_PROGRESSIVE_KV_CONTRACT_ON_RESET: &str =
     "FIFI_PROGRESSIVE_KV_CONTRACT_ON_RESET";
 
@@ -1230,8 +1235,8 @@ pub(crate) fn parse_step_tokens(raw: &str) -> Result<Option<usize>, EngError> {
 /// Uses a tri-state override (`env_override.unwrap_or(qualified_default)`):
 /// - `FIFI_PROGRESSIVE_KV=1` explicitly requests progressive allocation.
 /// - `FIFI_PROGRESSIVE_KV=0` explicitly disables progressive allocation (rollback).
-/// - Unset delegates to `qualified_default` (true on qualified memory-constrained
-///   partial-fit execution paths; false on unqualified or full-fit paths).
+/// - Unset delegates to `qualified_default` (true on qualified memory-constrained partial-fit
+///   execution paths, and false on unqualified or full-fit paths).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProgressiveKvRuntimePolicy {
     pub(crate) env_override: Option<bool>,
@@ -1297,8 +1302,8 @@ impl ProgressiveKvRuntimePolicy {
     }
 
     /// Initial physical KV capacity for a session with logical ceiling `logical_max_tokens`.
-    /// Returns `None` if progressive allocation is disabled for this path or `logical_max_tokens`
-    /// already fits within the initial rung.
+    /// Returns `None` for disabled progressive allocation on this path, or for `logical_max_tokens`
+    /// already fitting in the initial rung.
     pub(crate) fn initial_physical_for(
         &self,
         logical_max_tokens: usize,
@@ -1365,11 +1370,11 @@ fn parse_progressive_bool(name: &str, raw: &str) -> Result<bool, EngError> {
     })
 }
 
-/// Rather than reserving `logical_max_tokens` of physical KV VRAM at startup (which sacrifices
-/// expert-cache residency before the context is actually populated), physical KV capacity grows
-/// along discrete block-aligned rungs (e.g., Honeycomb `128`-token blocks grouped into
-/// `8K -> 16K -> 32K -> 64K -> 128K` rungs), reclaiming expert-cache slots on demand while
-/// strictly preserving `kv_physical_bytes + expert_budget_bytes <= total_arbitrable_bytes`.
+/// Physical KV capacity does not reserve `logical_max_tokens` of VRAM at startup, avoiding
+/// premature loss of expert-cache residency. It grows along discrete block-aligned rungs,
+/// for example Honeycomb `128`-token blocks grouped into `8K -> 16K -> 32K -> 64K -> 128K` rungs.
+/// It reclaims expert-cache slots on demand. It strictly preserves
+/// `kv_physical_bytes + expert_budget_bytes <= total_arbitrable_bytes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProgressiveKvConfig {
     /// Advertised logical context ceiling exposed to the server/session.
@@ -1404,7 +1409,7 @@ impl ProgressiveKvConfig {
             .saturating_add((aligned as u64).saturating_mul(self.kv_bytes_per_token))
     }
 
-    /// Expert VRAM budget remaining when `tokens` of physical KV are committed.
+    /// Expert VRAM budget remaining for `tokens` of committed physical KV.
     pub(crate) fn expert_budget_for(&self, tokens: usize) -> u64 {
         self.total_arbitrable_bytes
             .saturating_sub(self.kv_bytes_for(tokens))
@@ -1447,7 +1452,7 @@ impl ProgressiveKvConfig {
     }
 }
 
-/// Action returned when populated context triggers a progressive physical KV rung transition.
+/// Action returned on a progressive physical KV rung transition triggered by populated context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KvGrowthStep {
     pub(crate) old_physical_tokens: usize,
@@ -1460,8 +1465,8 @@ pub(crate) struct KvGrowthStep {
     pub(crate) whole_layers_demoted: usize,
 }
 
-/// Action returned when idle/post-burst demand drops enough to contract physical KV back toward
-/// `initial_physical_tokens`, returning physical VRAM to expert residency.
+/// Action returned on idle/post-burst demand drops large enough to contract physical KV back toward
+/// `initial_physical_tokens`. This returns physical VRAM to expert residency.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KvContractionStep {
     pub(crate) old_physical_tokens: usize,
@@ -1532,8 +1537,8 @@ impl ProgressiveKvArbitrator {
         fixed.saturating_sub(cur)
     }
 
-    /// Advances physical KV commitment when `populated_tokens` approaches the current rung,
-    /// reclaiming adaptive cache slots / whole layers as needed to stay within zero-net-VRAM.
+    /// Advances physical KV commitment as `populated_tokens` approaches the current rung. Reclaims
+    /// adaptive cache slots / whole layers as needed to stay within zero-net-VRAM.
     pub(crate) fn ensure_capacity(
         &mut self,
         populated_tokens: usize,
@@ -1612,10 +1617,10 @@ impl ProgressiveKvArbitrator {
             .is_some()
     }
 
-    /// Contracts physical KV commitment back toward `initial_physical_tokens` when active
-    /// demand falls below a lower rung with symmetric hysteresis (`active_required_tokens == 0`
-    /// or `<= 75%` of the chosen target rung), stepping down to the smallest safe lower rung
-    /// instead of skipping intermediate rungs.
+    /// Contracts physical KV commitment back toward `initial_physical_tokens` on active demand
+    /// below a lower rung with symmetric hysteresis. Hysteresis requires
+    /// `active_required_tokens == 0` or `<= 75%` of the chosen target rung. The method steps down
+    /// to the smallest safe lower rung instead of skipping intermediate rungs.
     pub(crate) fn maybe_contract(
         &mut self,
         active_required_tokens: usize,

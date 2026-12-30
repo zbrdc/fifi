@@ -24,8 +24,9 @@ pub(in crate::family::inkling::inkling2) struct ControlledAttentionInput<'a> {
 pub(in crate::family::inkling::inkling2::cuda_projection) type ProjectionTile<'a, const N: usize> =
     (Vec<[Vec<f32>; N]>, Option<DeviceRange<'a>>);
 
-/// Controlled attention rows on the device: each role's [input, message] pairs, `rows` per role
-/// (role-major), its norm weight, and health words for the gate preparation (two per pair).
+/// Controlled attention rows on the device, with `rows` [input, message] pairs per role
+/// (role-major). Each role also holds its norm weight and two health words per pair for
+/// gate preparation.
 #[derive(Clone, Copy)]
 pub(in crate::family::inkling::inkling2) struct ControlledRows<'a> {
     pub pairs: DeviceRange<'a>,
@@ -41,7 +42,7 @@ pub(in crate::family::inkling::inkling2) struct ControlledRows<'a> {
 struct ControlledPlan<'a, const N: usize> {
     m: usize,
     hidden: usize,
-    /// Gate words, then raw triple words, from the start of the output slot.
+    /// Gate words, then raw triple words, from the beginning of the output slot.
     gates: usize,
     raw: usize,
     control: Vec<DenseGemvCall<'a>>,
@@ -191,9 +192,9 @@ impl DenseStep {
         Ok(Some(plan.tile(values)))
     }
 
-    /// Single-stream device-controlled attention batch executing directly on `stream`:
-    /// when `host_widths` are all zero, defers health check to [`Self::finish_device_health_on`].
-    /// Returns `(host, side, deferred_health)`.
+    /// Single-stream device-controlled attention batch executing directly on `stream`. For all-zero
+    /// `host_widths`, defers the health check to [`Self::finish_device_health_on`]. Returns
+    /// `(host, side, deferred_health)`.
     #[allow(clippy::type_complexity)]
     pub(in crate::family::inkling::inkling2::cuda_projection) fn controlled_attention_device_batch_on<
         'a,
@@ -339,8 +340,8 @@ impl DenseStep {
         Ok(Some((plan.host_out, plan.side)))
     }
 
-    /// The arena layout and launches of one controlled attention tile of `m` rows, or none
-    /// when the tile does not fit the output slot.
+    /// The arena layout and launches of one controlled attention tile of `m` rows. Returns none for
+    /// a tile that does not fit the output slot.
     fn controlled_plan<'a, const N: usize>(
         &'a self,
         [m, hidden]: [usize; 2],

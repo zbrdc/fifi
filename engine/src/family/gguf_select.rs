@@ -1,10 +1,10 @@
 //! Choosing the weights file of a model path that is a `.gguf` file or a directory holding
 //! several of them.
 //!
-//! A model path names either one `.gguf` file or a directory. A directory with several files
-//! (one model in several quantizations) is ranked by file size, largest first: for one model the
-//! size orders the quantizations by bits per weight. The first file that the caller's memory
-//! plan admits is served. The choice is deterministic: equal sizes order by path.
+//! A model path names either one `.gguf` file or a directory. A directory with several files (one
+//! model in several quantizations) is ranked by file size, largest first. For one model, the size
+//! orders the quantizations by bits per weight. The first file that the caller's memory plan admits
+//! is served. The choice is deterministic: equal sizes order by path.
 
 #![cfg_attr(
     all(not(test), not(feature = "native-cuda")),
@@ -65,8 +65,8 @@ pub(crate) fn is_gguf_file(path: &Path) -> bool {
         && &magic == b"GGUF"
 }
 
-/// The first shard of the split set that `path` belongs to, when it is a shard and the first
-/// exists; any other path unchanged.
+/// Returns the first shard of `path`'s split set for a shard whose first exists. Any other path is
+/// returned unchanged.
 pub(crate) fn first_shard(path: &Path) -> PathBuf {
     match shard_name_of(path) {
         Some(name) if name.number != 1 => {
@@ -139,7 +139,7 @@ fn dir_candidates(dir: &Path) -> Result<Vec<GgufFile>, EngError> {
 
 /// The directory that holds the model's side files (configuration, tokenizer) and the weights
 /// candidates ranked from the highest precision down. A path to one `.gguf` file gives that file
-/// alone and its parent directory; a directory gives every `.gguf` file in it.
+/// alone and its parent directory. A directory gives every `.gguf` file in it.
 pub(crate) fn candidates(model: &Path) -> Result<(PathBuf, Vec<GgufFile>), EngError> {
     let read = |error: std::io::Error, what: &Path| {
         EngError::Checkpoint(format!("model path {}: {error}", what.display()))
@@ -198,9 +198,9 @@ fn architecture_of(path: &Path) -> Result<Option<String>, EngError> {
 }
 
 /// The weights files of `model` (a `.gguf` file or a directory) whose `general.architecture` is
-/// `architecture`, ranked like [`candidates`]. A directory can hold files of other roles beside
-/// the model (a draft model, say); they are skipped. An error names every architecture found when
-/// none matches.
+/// `architecture`, ranked like [`candidates`]. A directory can hold files of other roles beside the
+/// model (a draft model, say). Those files are skipped. With no match, an error names every
+/// architecture found.
 pub(crate) fn of_architecture(model: &Path, architecture: &str) -> Result<Vec<GgufFile>, EngError> {
     let (_, files) = candidates(model)?;
     let mut found = Vec::new();
@@ -346,14 +346,14 @@ fn format_header_limit(max_header_bytes: u64) -> String {
 #[derive(Debug)]
 pub(crate) struct Choice {
     pub(crate) chosen: GgufFile,
-    /// `None` when the path held one file, so there was nothing to choose.
+    /// `None` for a path that held one file, so there was nothing to choose.
     pub(crate) line: Option<String>,
 }
 
-/// Picks the first of `files` (ranked, highest precision first) that `admit` accepts. `admit`
-/// returns the reason when the memory plan refuses a file. One file is returned without asking
-/// `admit`: its own load reports the refusal in full. When every file is refused the error
-/// carries each reason.
+/// Picks the first of `files` (ranked, highest precision first) that `admit` accepts. For a file
+/// refused by the memory plan, `admit` returns the reason. One file is returned without asking
+/// `admit`: its own load reports the refusal in full. With every file refused, the error carries
+/// each reason.
 pub(crate) fn choose(
     files: &[GgufFile],
     admit: &dyn Fn(&GgufFile) -> Result<(), String>,

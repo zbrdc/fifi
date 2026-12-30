@@ -3,15 +3,14 @@
 //! allow(unsafe_code) of native.rs.
 //!
 //! Safety invariants this module relies on:
-//! - A device range is proved in bounds by RawRange::new before it gets here. This module
-//!   proves again, on the sizes of the call, that every range holds the bytes the kernel
-//!   touches and is aligned; the safe wrapper additionally proves that written ranges share
-//!   no byte with any other range of the call, and the C entry repeats the null and
-//!   alignment checks on the addresses.
-//! - A launch entry only queues work on the stream it is given and returns the launch status;
-//!   a fault in the kernel surfaces at the next synchronize.
-//! - The allocations stay valid until the queued launch finishes because
-//!   inference_cuda_free synchronizes the whole device before cudaFree.
+//! - RawRange::new proves each device range is in bounds before it gets here. This module proves
+//!   again, on the call sizes, that every range holds the bytes the kernel touches and is aligned.
+//!   The safe wrapper also proves that written ranges share no byte with any other range of the
+//!   call. The C entry repeats the null and alignment checks on the addresses.
+//! - A launch entry only queues work on the given stream and returns the launch status. A fault in
+//!   the kernel surfaces at the next synchronize.
+//! - The allocations stay valid until the queued launch finishes because inference_cuda_free
+//!   synchronizes the whole device before cudaFree.
 //! - Every call runs under the process dispatch guard and on the thread that owns the context.
 //! - No raw pointer and no unsafe function leaves this module.
 
@@ -175,8 +174,8 @@ pub(in crate::kernels::cuda) fn ple_rows_launch(
     checked(status, stage)
 }
 
-/// Proves the shape, the sizes and the alignment, and that each written range shares no byte
-/// with any other range; the read ranges may overlap.
+/// Proves the shape, the sizes, and the alignment. It also proves that each written range shares no
+/// byte with any other range. The read ranges may overlap.
 fn check_gate(call: &PleGateRaw<'_>) -> Result<(), DeviceFailure> {
     if !(1..=64).contains(&call.branches)
         || !(1..=(1 << 20)).contains(&call.hidden)

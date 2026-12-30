@@ -6,45 +6,41 @@
 //! device count and an f32 vector add. Raw native calls live in `native` and its
 //! child modules, the only Rust files here that contain `unsafe` or `extern "C"`.
 //!
-//! Failure rule: `cudaErrorMemoryAllocation` at the allocate stage is a
-//! `MemoryPlan` error when cleanup succeeds. A failed smoke free is terminal,
-//! even after an allocation OOM. A host with no device is a
-//! non-terminal `Backend` error from kernel calls. Every other native failure,
-//! including the allocation status at a later stage, is `Backend` and terminal
-//! for the process, because a CUDA context may be poisoned and the failed
-//! call's completion is unknown. Later calls then return `Backend` with the
-//! operation `execute` and make no native call.
+//! Failure rule: `cudaErrorMemoryAllocation` at the allocate stage is a `MemoryPlan` error on
+//! successful cleanup. A failed smoke free is terminal, even after an allocation OOM. A host with
+//! no device returns a non-terminal `Backend` error from kernel calls. Every other native failure,
+//! including the allocation status at a later stage, is `Backend` and terminal for the process. The
+//! reason is that a CUDA context may be poisoned and the failed call's completion is unknown. Later
+//! calls then return `Backend` with the operation `execute` and make no native call.
 //!
-//! Operation names: `cuda initialize` for the runtime and device query,
-//! `cuda allocate`, `cuda copy`, `cuda launch` and `cuda synchronize` for the
-//! stage of a device call that failed first, and `cuda adapter` for a failure
-//! inside the adapter itself (rejected argument, caught C++ exception).
+//! Operation names: `cuda initialize` names the runtime and device query. `cuda allocate`,
+//! `cuda copy`, `cuda launch` and `cuda synchronize` name the stage of a device call that failed
+//! first. `cuda adapter` names a failure inside the adapter itself (rejected argument, caught
+//! C++ exception).
 //!
-//! `context` holds resident device memory and the tiled matmul.
-//! Each `CudaContext` holds one of two process leases and stays on its
-//! creating thread; every native call runs inside the process dispatch guard
-//! of `guard`.
+//! `context` holds resident device memory and the tiled matmul. Each `CudaContext` holds one of two
+//! process leases and stays on its creating thread. Every native call runs inside the process
+//! dispatch guard of `guard`.
 //!
 //! Each `CudaContext` owns one activation workspace planned by
 //! `arena::plan_arena`, so a linear call allocates no device memory.
 //!
-//! `context` also has non-blocking streams, timing-free events and a pinned
-//! result word, and the launch-only `pack` and `matmul` entries on a stream;
-//! `native/resident.rs` holds their raw calls. Nothing outside the tests calls
-//! them until the resident decode step, which also takes the arena planner
-//! (`plan_arena`) and the `xf` size rule (`xf_bytes`) re-exported here.
+//! `context` also has non-blocking streams, timing-free events, a pinned result word, and the
+//! launch-only `pack` and `matmul` entries on a stream. `native/resident.rs` holds their raw calls.
+//! Nothing outside the tests calls them until the resident decode step. That step also takes the
+//! arena planner (`plan_arena`) and the `xf` size rule (`xf_bytes`) re-exported here.
 //!
-//! `context` also has `allocate` and the stream-ordered ranged reads and writes of
-//! a buffer, a generic `DeviceArena` with checked views and the `ArenaHold` that
-//! keeps the workspace from being replaced under a graph. The caller sizes the
-//! workspace with an `Admission`; the model's numbers are not here.
+//! `context` also has `allocate` and the stream-ordered ranged reads and writes of a buffer. It
+//! also provides a generic `DeviceArena` with checked views and the `ArenaHold` that keeps the
+//! workspace from replacement under a graph. The caller sizes the workspace with an `Admission`.
+//! The model's numbers are not here.
 //!
 //! `context` also has the capture window, executable graphs (`GraphExec`), the refusal of every
-//! non-capturable call inside a window and deferred drops; `native/resident/graph.rs` holds the
-//! raw calls. The operation name `cuda capture` names a capture refusal on the closed list (the
-//! seven `cudaErrorStreamCapture*` statuses 900 to 906, and an allocation failure when the
-//! capture is instantiated); such a refusal leaves the stream clean and the backend usable.
-//! Every other status stays terminal.
+//! non-capturable call inside a window and deferred drops. `native/resident/graph.rs` holds the raw
+//! calls. The operation name `cuda capture` names a capture refusal on the closed list. That list
+//! holds the seven `cudaErrorStreamCapture*` statuses 900 to 906 and an allocation failure during
+//! capture instantiation. Such a refusal leaves the stream clean and the backend usable. Every
+//! other status stays terminal.
 //!
 //! `resident` holds the safe wrappers of the resident-decode kernels, one file per kernel. Its
 //! doc says how to add one.
@@ -71,9 +67,8 @@ pub(crate) mod set_pool;
 #[cfg(test)]
 pub(crate) mod testkit;
 
-/// The planner lives in [`crate::kernels::arena`]; this alias keeps the in-tree
-/// `kernels::cuda::arena` paths of the resident step resolving, so the move
-/// touches no call site.
+/// The planner lives in [`crate::kernels::arena`]. This alias keeps the in-tree
+/// `kernels::cuda::arena` paths of the resident step resolving, so the move touches no call site.
 use crate::kernels::arena;
 
 #[allow(
@@ -114,12 +109,12 @@ pub(crate) use {
     native::xf_bytes,
 };
 
-/// The expert-bank store's drop drains the device before unregistering its pinned
-/// pages; the native tree stays private otherwise.
+/// The expert-bank store's drop drains the device before unregistering its pinned pages. The native
+/// tree stays private otherwise.
 pub(crate) use native::device_synchronize;
-/// The kernels' prefill status mask, re-exported for the family book:
-/// `status_error` maps it to `prefill_chunk`, and its tests pin that mapping against this one
-/// const. The native tree stays private; the mask is its public contract.
+/// The kernels' prefill status mask, re-exported for the family book. `status_error` maps it to
+/// `prefill_chunk`, and its tests pin that mapping against this one const. The native tree stays
+/// private. The mask is its public contract.
 #[cfg_attr(
     not(test),
     expect(
@@ -161,13 +156,13 @@ const CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC: u32 = 0x04;
 static BLOCKING_SYNC_ENABLED: AtomicBool = AtomicBool::new(false);
 static BLOCKING_SYNC_CONFIGURED_DEVICES: AtomicU64 = AtomicU64::new(0);
 
-/// Parses [`BLOCKING_SYNC_VAR`]: unset or `"0"` keeps default CUDA scheduling; `"1"` opts into
-/// blocking host synchronization; any other value is rejected with `BadRequest`.
-/// The process-wide kernel switches that change the numbers a decode row or a prefill chunk
-/// computes, in words: the exact transcendental kernels, the rounded `q8_1` sums and the decode
-/// projections that skip `q8_1`. A state kept outside the process is named by them, so a process
-/// that computes otherwise never reads one.
-/// Shared CPU-side activation quantization policy matching CUDA's active `block_q8_1` writer:
+/// Parses [`BLOCKING_SYNC_VAR`]. Unset or `"0"` keeps default CUDA scheduling. `"1"` opts into
+/// blocking host synchronization. The parser rejects any other value with `BadRequest`. The
+/// process-wide kernel switches change the numbers a decode row or a prefill chunk computes. In
+/// words, those switches are the exact transcendental kernels, the rounded `q8_1` sums and the
+/// decode projections that skip `q8_1`. They name a state kept outside the process, so a process
+/// that computes otherwise never reads one. This function returns the shared CPU-side
+/// activation quantization policy matching CUDA's active `block_q8_1` writer. It returns
 /// `RoundedFp16Scale` by default (`FIFI_CUDA_Q8_1_ROUNDED=1` / unset) and `LegacyFp32Scale`
 /// under rollback (`FIFI_CUDA_Q8_1_ROUNDED=0`).
 pub(crate) fn q8_quant_policy() -> crate::kernels::expert_cpu_q8g::Q8QuantPolicy {
@@ -232,10 +227,10 @@ fn read_blocking_sync_env() -> Result<bool, EngError> {
     }
 }
 
-/// Validates [`BLOCKING_SYNC_VAR`] and, when `"1"`, requests `cudaDeviceScheduleBlockingSync`
-/// on every visible CUDA device before any primary context is initialized.
+/// Checks [`BLOCKING_SYNC_VAR`]. For value `"1"`, it requests `cudaDeviceScheduleBlockingSync` on
+/// every visible CUDA device before any primary context initializes.
 ///
-/// When unset or `"0"`, leaves CUDA completely untouched so default behavior is unchanged.
+/// For unset or `"0"`, it leaves CUDA completely untouched so default behavior stays unchanged.
 pub(crate) fn configure_blocking_sync_from_env() -> Result<(), EngError> {
     let enabled = read_blocking_sync_env()?;
     BLOCKING_SYNC_ENABLED.store(enabled, Ordering::Release);
@@ -256,8 +251,8 @@ pub(crate) fn configure_blocking_sync_from_env() -> Result<(), EngError> {
     Ok(())
 }
 
-/// Ensures [`BLOCKING_SYNC_VAR`] is applied to `device` before `CudaContext::build_on`
-/// initializes its primary context. Idempotent once applied per device ordinal.
+/// Ensures [`BLOCKING_SYNC_VAR`] is applied to `device` before `CudaContext::build_on` initializes
+/// its primary context. The call is idempotent after application per device ordinal.
 pub(super) fn ensure_blocking_sync_for_device(device: c_int) -> Result<(), EngError> {
     let enabled = read_blocking_sync_env()?;
     BLOCKING_SYNC_ENABLED.store(enabled, Ordering::Release);
@@ -312,13 +307,12 @@ static TERMINAL: AtomicBool = AtomicBool::new(false);
 static TERMINAL_STATUS: AtomicI32 = AtomicI32::new(NO_LATCHED_STATUS);
 const NO_LATCHED_STATUS: i32 = i32::MIN;
 
-/// Clears the terminal latch and the lease slots before the next device test.
-/// Test-only: an assert failure between native calls poisons the latch for the
-/// rest of the process (the first `DeviceBuffer` drop during the unwind latches
-/// `TERMINAL`, and the lease stays reserved), so every later device test fails
-/// at `CudaContext::new` with a failure it did not cause. Serving code never
-/// calls this: there the latch is load-bearing and stays set for the process
-/// lifetime, exactly as before.
+/// Clears the terminal latch and the lease slots before the next device test. Test-only: an assert
+/// failure between native calls poisons the latch for the rest of the process. The first
+/// `DeviceBuffer` drop during the unwind latches `TERMINAL`, and the lease stays reserved.
+/// Thus every later device test fails at `CudaContext::new` with a failure it did not cause.
+/// Serving code never calls this function. In serving code, the latch is load-bearing and stays set
+/// for the process lifetime, exactly as before.
 #[cfg(test)]
 pub(crate) fn reset_terminal_latch_for_test() {
     TERMINAL.store(false, Ordering::Release);
@@ -351,8 +345,8 @@ fn guarded_device_count<'a>(
 }
 
 /// Whether the specified device shares memory with the host (a Jetson), from
-/// `cudaDevAttrIntegrated`. Callers hold a context, so the device exists; a
-/// terminal backend refuses the query like every other call.
+/// `cudaDevAttrIntegrated`. Callers hold a context, so the device exists. A terminal backend
+/// refuses the query like every other call.
 pub(crate) fn device_is_integrated_on(device: usize) -> Result<bool, EngError> {
     ensure_usable(&TERMINAL)?;
     let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
@@ -365,9 +359,9 @@ pub(crate) fn device_is_integrated_on(device: usize) -> Result<bool, EngError> {
         .map_err(|status| native_error(&TERMINAL, count_operation(status), status))
 }
 
-/// Whether the first device shares memory with the host (a Jetson), from
-/// `cudaDevAttrIntegrated`. Callers hold a context, so a device exists; a
-/// terminal backend refuses the query like every other call.
+/// Whether the first device shares memory with the host (a Jetson), from `cudaDevAttrIntegrated`.
+/// Callers hold a context, so a device exists. A terminal backend refuses the query like every
+/// other call.
 pub(crate) fn device_is_integrated() -> Result<bool, EngError> {
     device_is_integrated_on(0)
 }
@@ -396,11 +390,10 @@ pub(crate) fn first_device_compute_capability() -> Option<(u32, u32)> {
         .map(|attrs| attrs.compute_capability)
 }
 
-/// Free and total bytes of the first device, from `cudaMemGetInfo`, for
-/// short-lived diagnostic processes (`fifisrv doctor` / `check`). Like
-/// every query here, a native failure latches the backend terminal for the
-/// rest of the process, so a serving process must never call this; it reads
-/// memory through its context instead (`context::Context::memory_info`).
+/// Free and total bytes of the first device, from `cudaMemGetInfo`, for short-lived diagnostic
+/// processes (`fifisrv doctor` / `check`). Like every query here, a native failure latches the
+/// backend terminal for the rest of the process. Thus a serving process must never call this
+/// function. It reads memory through its context instead (`context::Context::memory_info`).
 pub(crate) fn memory_info_first_device() -> Result<(usize, usize), EngError> {
     ensure_usable(&TERMINAL)?;
     let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
@@ -412,10 +405,9 @@ pub(crate) fn memory_info_first_device() -> Result<(usize, usize), EngError> {
 
 /// Adds two `f32` slices element by element on the first CUDA device.
 ///
-/// Returns `EngError::BadRequest` when the lengths differ. Empty inputs
-/// return an empty vector and skip the device call. Returns
-/// `EngError::MemoryPlan` when the host or device cannot hold the buffers and
-/// `EngError::Backend` when no device is present or the device fails.
+/// Returns `EngError::BadRequest` for differing lengths. Empty inputs return an empty vector
+/// and skip the device call. Returns `EngError::MemoryPlan` for a host or device that cannot hold
+/// the buffers. Returns `EngError::Backend` for a missing or failing device.
 pub fn vector_add_f32(lhs: &[f32], rhs: &[f32]) -> Result<Vec<f32>, EngError> {
     if lhs.len() != rhs.len() {
         return Err(EngError::BadRequest(format!(
@@ -446,7 +438,7 @@ pub fn vector_add_f32(lhs: &[f32], rhs: &[f32]) -> Result<Vec<f32>, EngError> {
     Ok(out)
 }
 
-/// Keeps cleanup failure terminal even when the first allocation OOM is recoverable.
+/// Keeps cleanup failure terminal even with a recoverable first allocation OOM.
 fn smoke_error(terminal: &AtomicBool, error: native::SmokeFailure) -> EngError {
     let failure = error.failure;
     let operation = stage_operation(failure.stage);
@@ -509,8 +501,8 @@ fn usable_device_count(count: c_int) -> Result<usize, EngError> {
     })
 }
 
-/// Stops before any kernel launch when no device is present. The error is not
-/// terminal, because the runtime itself reported no failure.
+/// Stops before any kernel launch with no device present. The error is not terminal, because the
+/// runtime itself reported no failure.
 fn require_device(count: usize) -> Result<(), EngError> {
     if count == 0 {
         return Err(EngError::Backend {
@@ -555,9 +547,9 @@ fn native_error(terminal: &AtomicBool, operation: &'static str, status: c_int) -
     EngError::Backend { operation, message }
 }
 
-/// Latches `terminal` on its first false-to-true transition and records that
-/// first cause on `status_store` when one is given. Returns whether this call
-/// won the transition; later callers never overwrite the recorded cause.
+/// Latches `terminal` on its first false-to-true transition. With `status_store` provided, it also
+/// records that first cause there. Returns whether this call won the transition. Later callers
+/// never overwrite the recorded cause.
 fn latch_terminal(terminal: &AtomicBool, status_store: Option<&AtomicI32>, status: c_int) -> bool {
     let first = terminal
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -568,10 +560,10 @@ fn latch_terminal(terminal: &AtomicBool, status_store: Option<&AtomicI32>, statu
     first
 }
 
-/// Maps a native failure of a pure diagnostic query (the tuner's device-attributes read) to
-/// an error WITHOUT latching the backend terminal: exotic-but-supported callers (a multi-GPU
-/// slice, a Jetson iGPU without a PCI bus, an old driver) must not turn a diagnostic into a
-/// refused start — a latched terminal fails every later `ensure_usable`.
+/// Maps a native failure of a pure diagnostic query (the tuner's device-attributes read) to an
+/// error WITHOUT latching the backend terminal. Exotic-but-supported callers (a multi-GPU slice, a
+/// Jetson iGPU without a PCI bus, an old driver) must not turn a diagnostic into a refused startup.
+/// A latched terminal fails every later `ensure_usable`.
 // The production caller is the tuner line in the next commit; the tests
 // here exercise only the native adapter below it.
 #[allow(dead_code)]
@@ -582,9 +574,9 @@ fn diagnostic_backend_error(operation: &'static str, status: c_int) -> EngError 
     }
 }
 
-/// The CUDA status of the first native failure that latched the global backend terminal,
-/// or `None` when the backend is usable or the latch carries no status (a panic-latch).
-/// A device probe reads it to classify an already-terminal backend like its first probe.
+/// The CUDA status of the first native failure that latched the global backend terminal. Returns
+/// `None` for a usable backend or a latch with no status (a panic-latch). A device probe reads it
+/// to classify an already-terminal backend like its first probe.
 pub(crate) fn latched_status() -> Option<i32> {
     let status = TERMINAL_STATUS.load(Ordering::Acquire);
     (status != NO_LATCHED_STATUS).then_some(status)

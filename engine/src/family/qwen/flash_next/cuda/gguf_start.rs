@@ -1,16 +1,16 @@
 //! Builds the executor of the opt-in Flash-Next GGUF serving path (`INFERENCE_FLASH_NEXT_GGUF_SERVE`,
 //! `load/gguf/start.rs`) on the engine thread: the GGUF counterpart of `start.rs::make`.
 //!
-//! Order, each stage announced to the engine state: the CUDA context and its stream; the GGUF
-//! trunk, every layer and the final mixer and head, uploaded from the one open model
-//! (`GgufTrunk::upload_with_final`); the single-token decode step over the planned context; the
-//! routed-expert owner (the admitted bank, including a filler slot); the host feeds
-//! (the embedding row and the PLE block); then the token driver over [`GgufCardDevice`] and the
-//! executor on top of it, built with prefix resume off.
+//! Stages run in this order, each announced to the engine state. First, the CUDA context and its
+//! stream. Second, the GGUF trunk (every layer and the final mixer and head), uploaded from the one
+//! open model (`GgufTrunk::upload_with_final`). Third, the single-token decode step over the
+//! planned context. Fourth, the routed-expert owner (the admitted bank, including a filler slot).
+//! Fifth, the host feeds (the embedding row and the PLE block). Last, the token driver over
+//! [`GgufCardDevice`] and the executor on top of it, built with prefix resume off.
 //!
-//! Lifetime: `spawn_engine` needs an executor without a lifetime and the step borrows its owners,
-//! so the context, the stream, the model, the trunk and the n-gram rows are `Box::leak`ed once
-//! per engine, the pack's convention (`start.rs`). From the first leak a failure leaves the card
+//! Lifetime: `spawn_engine` needs an executor without a lifetime, and the step borrows its owners.
+//! So the context, stream, model, trunk, and n-gram rows are `Box::leak`ed once per engine,
+//! matching the pack's convention (`start.rs`). From the first leak, a failure leaves the card
 //! loaded, so the one-engine flag is committed there.
 
 use std::{sync::Arc, time::Instant};
@@ -62,7 +62,7 @@ type GgufDevice = FlashDeviceStep<GgufCardDevice<'static>, GgufTokenFeeds<'stati
 type GgufHost = PooledStepHost<GgufDevice>;
 
 /// The pooled executor of one Flash-Next GGUF on a card. A single session runs on the step's
-/// resident state; a named `max_seqs` above one swaps per-session state parts through the
+/// resident state. A named `max_seqs` above one swaps per-session state parts through the
 /// shared device.
 pub(in crate::family::qwen::flash_next) type GgufExecutor = PooledSessions<GgufHost>;
 
@@ -70,9 +70,9 @@ pub(in crate::family::qwen::flash_next) type GgufExecutor = PooledSessions<GgufH
 type GgufPart = <GgufHost as PartHost>::Part;
 pub(in crate::family::qwen::flash_next) type GgufSession = PooledSession<GgufPart>;
 
-/// What the calling thread hands the engine thread: the model it planned from, the context the
-/// caches hold, the tokenizer's limits, the store identity and the settled memory plan (`LoadPlan`).
-/// Each is read once, on that thread, so they travel as one value.
+/// Values the calling thread hands the engine thread: the model it planned from, the context the
+/// caches hold, and the tokenizer's limits. It also hands the store identity and the settled memory
+/// plan (`LoadPlan`). Each is read once, on that thread, so they travel as one value.
 pub(in super::super) struct PlannedStart {
     pub(in super::super) model: GgufModel,
     pub(in super::super) positions: usize,
@@ -122,8 +122,9 @@ fn staged_disk_config(
     Ok((POOLED_PREFIX_LIMITS, disk, true))
 }
 
-/// The sizes the driver checks and splits the layers by, for the GGUF step (the pack's rule:
-/// the sampler vocabulary is the tokenizer's, the stream and the PLE embedding the model's).
+/// The sizes the driver checks and splits the layers by, for the GGUF step. The pack's rule
+/// applies: the sampler vocabulary is the tokenizer's, while the stream and the PLE embedding are
+/// the model's.
 fn driver_shape(
     shape: &ModelShape,
     layers: usize,
@@ -142,9 +143,9 @@ fn driver_shape(
     }
 }
 
-/// The limits the executor reads from the tokenizer bundle, as the pack's start builds them,
-/// with the sampler vocabulary checked against the width of the model head: the head is wider
-/// (padded ids above the tokenizer's vocabulary) and those ids have no text.
+/// The limits the executor reads from the tokenizer bundle, as the pack's start builds them.
+/// This function checks the sampler vocabulary against the width of the model head. The head is
+/// wider (padded ids above the tokenizer's vocabulary), and those ids have no text.
 pub(in super::super) fn cuda_rules(
     bundle: &TokenizerBundle,
     head_vocab: usize,
@@ -297,8 +298,8 @@ pub(in crate::family::qwen::flash_next) fn build_for_test(
     make(&|_| {}, planned, BuildGuard::acquire()?)
 }
 
-/// Starts the engine thread, which builds the executor ([`make`]) and its first session there,
-/// so no executor type leaves this module: the pack's start spawns from its own module the same
+/// Starts the engine thread, which builds the executor ([`make`]) and its first session there.
+/// Thus no executor type leaves this module: the pack's start spawns from its own module the same
 /// way. The planned values move in, and no CUDA value crosses the boundary.
 pub(in super::super) fn spawn(
     planned: PlannedStart,
@@ -457,12 +458,12 @@ mod tests {
 }
 /// The executor [`make`] builds, on a card, with and without the feed's read-ahead hint.
 ///
-/// The staged start binds the tokenizer to the protocol of a model of the family, which the small
-/// model's geometry is not, so no test reaches [`make`] through the factory. The hinted executor
-/// is [`make`]'s own, built as the ledger test above builds it. The unhinted one cannot be:
-/// `make` takes no hint, and its build guard pins one engine to a process. So it is built here
-/// owner for owner from `make`'s body, without the guard and without the ledger the start
-/// adopts, which counts memory and feeds no token.
+/// The staged start binds the tokenizer to the protocol of a model of the family. The small model's
+/// geometry does not match that protocol, so no test reaches [`make`] through the factory. The
+/// hinted executor is [`make`]'s own, built as the ledger test above builds it. The unhinted one
+/// cannot be: `make` takes no hint, and its build guard pins one engine to a process. So this test
+/// builds it owner for owner from `make`'s body, without the guard. It also omits the ledger the
+/// start adopts, which counts memory and feeds no token.
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod feed_tests {
     use super::*;

@@ -36,9 +36,9 @@ pub(super) fn layers(spec: &TextSpec) -> Vec<Layer> {
         .collect()
 }
 
-/// The repeat place of each visit index for `passes` passes over `width` layers from visit
-/// `start`: the mark at the first pass's start, a rewind at each later one and the leave at the
-/// first visit after the last.
+/// The repeat place of each visit index for `passes` passes over `width` layers from visit `start`.
+/// The mark sits at the first pass's start, and a rewind sits at each later pass start. The leave
+/// sits at the first visit after the last pass.
 pub(super) fn passes(start: usize, width: usize, passes: usize) -> impl Fn(usize) -> Repeat {
     let end = start + width * passes;
     move |visit| match visit {
@@ -60,9 +60,9 @@ pub(super) fn depth(layer: &Layer) -> (bool, Repeat) {
     }
 }
 
-/// The most sealed blocks a state holds over `layers`, starting from `blocks`. A pass start
-/// goes back to the blocks held at the first pass start the walk saw, which is the mark, or
-/// the walk's own first pass start when it begins inside the passes.
+/// The most sealed blocks a state holds over `layers`, starting from `blocks`. A pass start goes
+/// back to the blocks held at the first pass start the walk saw. That first pass start is the mark,
+/// or the walk's own first pass start for a walk starting inside the passes.
 pub(super) fn peak_blocks<'a>(layers: impl Iterator<Item = &'a Layer>, blocks: usize) -> usize {
     let (mut now, mut peak, mut prelude) = (blocks, blocks, None);
     for (seal, pass) in layers.map(depth) {
@@ -80,9 +80,10 @@ pub(super) fn peak_blocks<'a>(layers: impl Iterator<Item = &'a Layer>, blocks: u
     peak
 }
 
-/// What the token chain needs of each visit: whether it saves the prelude, whether it restarts
-/// a pass, the sealed blocks it reads, the bank it reads (the blocks of the last pass and the
-/// prelude's count plus one) and which of the two banks is active.
+/// What the token chain needs of each visit. Tracks whether the visit saves the prelude, whether
+/// it restarts a pass, and the sealed blocks it reads. Also tracks the bank it reads and which of
+/// the two banks is active. That bank holds the blocks of the last pass and the prelude's count
+/// plus one.
 pub(super) type Visit = (bool, bool, usize, Option<(usize, usize)>, usize);
 
 /// [`Visit`] for every layer, from no sealed blocks: the counts are the shared depth site's.

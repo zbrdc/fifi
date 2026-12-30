@@ -1,9 +1,10 @@
 //! The Qwen3.6 MLX engine's use of the shared on-disk prefix tier. A saved prefix is a
 //! `ResidentSnapshot`: shared device arrays. The family tells the shared host-store adapter
-//! (`kv_disk::VecFamily`) how many positions a snapshot covers, how an entry is cut into one
-//! object per layer, how the device arrays are read back into a host copy when a write is queued,
-//! and how a verified read becomes a snapshot again. The policy (when to write, how long a stop
-//! may wait, how a damaged entry falls back) is the tier's.
+//! (`kv_disk::VecFamily`) how many positions a snapshot covers. It also tells the adapter how an
+//! entry is cut into one object per layer. It also tells the adapter how the device arrays are read
+//! back into a host copy for a queued write. It also tells the adapter how a verified read becomes
+//! a snapshot again. The tier owns the policy: write timing, how long a stop may wait, and how a
+//! damaged entry falls back.
 
 use super::{Q36Executor, Result};
 use crate::{
@@ -41,7 +42,8 @@ use std::{cell::RefCell, rc::Rc};
 /// What the shared tier calls this engine in its log lines.
 const TIER_LABEL: &str = "q36 mlx";
 
-/// Names the layout of a snapshot's bytes: bump it when `ResidentSnapshot` is stored differently.
+/// Names the layout of a snapshot's bytes: bump it for a different `ResidentSnapshot`
+/// storage layout.
 const LAYOUT_TAG: &str = "q36-mlx-snapshot-v1";
 
 /// What a Qwen3.6 MLX load fixes about the entries it writes.
@@ -54,28 +56,29 @@ const CONTRACT: FamilyContract = FamilyContract {
     render_mode: "chat",
 };
 
-/// The model as the host-store adapter sees it. A snapshot's host copy is read from the device
-/// when a write is queued, and a disk read is turned back into device arrays.
+/// The model as the host-store adapter sees it. For a queued write, a snapshot's host copy is read
+/// from the device. A disk read is turned back into device arrays.
 pub(crate) struct MlxFamily<'a> {
     pub(super) kernels: RefCell<&'a mut MlxKernels>,
     pub(super) weights: &'a ResidentWeights,
     pub(super) budget: &'a mut SessionBudget,
     pub(super) context_limit: usize,
-    /// When true (`FIFI_MLX_CANONICAL_SNAPSHOT=1`), persist and restore through canonical
+    /// A true value (`FIFI_MLX_CANONICAL_SNAPSHOT=1`) persists and restores through canonical
     /// `StepStateLayout` / `StateSnapshot` (`step-state-v2`). Default `false` preserves v1 ABI.
     pub(super) canonical: bool,
-    /// When `Some(rows)` (default for canonical loads; rollback `FIFI_MLX_INCREMENTAL_SNAPSHOT=0`),
-    /// persist linear attention layers as immutable `rows`-token `ObjectRole::PageChunk` frames so
-    /// growing conversations skip device readback and NVMe writes for already-persisted prefixes.
+    /// A `Some(rows)` value persists linear attention layers as immutable `rows`-token
+    /// `ObjectRole::PageChunk` frames. Thus growing conversations skip device readback and NVMe
+    /// writes for already-persisted prefixes. This is the default for canonical loads, and the
+    /// rollback is `FIFI_MLX_INCREMENTAL_SNAPSHOT=0`.
     pub(super) frame_rows: Option<usize>,
-    /// What a disk read needs of the session it restores into; absent when only writes are in
-    /// play.
+    /// What a disk read needs of the session it restores into. The value is absent for
+    /// write-only use.
     pub(super) restore: Option<Restore>,
-    /// The bytes the saved prefixes may hold beyond the live session, when a device budget sets
-    /// them, and what the store holds now.
+    /// The bytes the saved prefixes may hold beyond the live session, and what the store holds now.
+    /// The limit is present only under a device budget that sets it.
     pub(super) room: Option<u64>,
     pub(super) held: u64,
-    /// The device budget the engine runs under, when it has one: what a stored entry may take of
+    /// The device budget the engine runs under, where one exists. What a stored entry may take of
     /// the host is what that budget leaves beside the memory the engine holds.
     pub(super) cap: Option<u64>,
 }
@@ -84,7 +87,7 @@ pub(crate) struct MlxFamily<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct Restore {
     pub(super) shape: LoadShape,
-    /// What the session's own state charges the budget; the rest is what the store holds.
+    /// What the session's own state charges the budget. The rest is what the store holds.
     pub(super) charged: u64,
 }
 
@@ -327,8 +330,8 @@ fn prefix_identity(settings: &Q36Settings) -> Result<PrefixIdentity> {
 }
 
 impl Q36Executor {
-    /// Starts the on-disk prefix tier when the config, the environment or the build default asks
-    /// for it, and says in one line whether it runs. A malformed override stops the start; a
+    /// Starts the on-disk prefix tier for a config, environment, or build default that asks for it.
+    /// It also says in one line whether the tier runs. A malformed override stops the start. A
     /// directory that cannot be used leaves the tier off. It runs after the prefill plan: the
     /// numeric path of an entry names the chunk size.
     pub(crate) fn enable_disk_tier(&mut self, settings: &Q36Settings) -> Result<()> {
@@ -418,8 +421,8 @@ impl DiskOwner for Q36Executor {
         self.disk.as_mut()
     }
 
-    /// A restore carries the growth rules of the session it restores into, and the store's bytes
-    /// are what the session budget holds beyond that session's own charge.
+    /// A restore carries the growth rules of the session it restores into. The store's bytes are
+    /// what the session budget holds beyond that session's own charge.
     fn disk_parts(&mut self, restore: Option<Restore>) -> Option<DiskParts<'_, MlxFamily<'_>>> {
         let disk = self.disk.as_mut()?;
         let decoder = &mut self.decoder;

@@ -1,23 +1,23 @@
-//! The decode dq matvec: one f32 activation row `x` through a native Q4_K or Q6_K weight,
-//! `y[r] = sum_k x[k] * w[r][k]`, with the weights decoded per value and each block's sum
-//! rounded in f32 (not an exact f32 product: the CPU reference holds within
-//! `64 * 2^-24 * sum |w x|`, see `tests.rs`). That reference is `reference::weight_value` of
-//! `resident/matvec_q/tests.rs`, a transcription of ggml's Q4_K and Q6_K layouts, not the
-//! crate's `weights/gguf_dequant.rs`.
+//! The decode dq matvec multiplies one f32 activation row `x` by a native Q4_K or Q6_K
+//! weight. It computes `y[r] = sum_k x[k] * w[r][k]`. It decodes the weights per value
+//! and rounds each block's sum in f32. This is not an exact f32 product: the CPU reference
+//! holds within `64 * 2^-24 * sum |w x|` (see `tests.rs`). That reference is
+//! `reference::weight_value` of `resident/matvec_q/tests.rs`. It transcribes ggml's Q4_K
+//! and Q6_K layouts, not the crate's `weights/gguf_dequant.rs`.
 //!
-//! [CudaContext::matvec_dq] queues ONE kernel on a [DeviceStream] and returns when it is
-//! queued. It allocates nothing, copies nothing and never synchronizes.
+//! [CudaContext::matvec_dq] queues ONE kernel on a [DeviceStream] and returns after queuing it. It
+//! allocates nothing, copies nothing and never synchronizes.
 //!
 //! [CudaContext::matvec_dq_native] is the same launch over a [NativeWeight]: the SenseNova
 //! decode step's dq route (`FIFI_SENSENOVA_DECODE_GEMM=dq`) takes it for every projection.
 //!
-//! Every refusal of the conditions below is a BadRequest and happens before any native call:
-//! the backend is usable, the type is Q4_K or Q6_K, k is a positive multiple of 256, rows is
-//! above zero, w holds the rows' blocks and x k floats at 16-byte alignment, y holds rows
-//! floats at 4-byte alignment, and y overlaps no byte of w or x. One refusal comes later and
-//! as a Backend error: a k or a rows at or above 2^31 passes these checks and is refused by
-//! the native entry, as the native entries of matvec_q, matvec_q5k, matvec_gguf and
-//! matvec_q3k refuse it.
+//! Every refusal of the conditions below is a BadRequest and happens before any native call. The
+//! conditions require a usable backend, type Q4_K or Q6_K, k a positive multiple of 256, and rows
+//! above zero. They also require w to hold the rows' blocks and x to hold k floats at 16-byte
+//! alignment. `y` must hold rows floats at 4-byte alignment and overlap no byte of w or x. One
+//! refusal comes later as a Backend error. A k or rows at or above 2^31 passes these checks,
+//! and the native entry refuses it. The native entries of matvec_q, matvec_q5k, matvec_gguf,
+//! and matvec_q3k refuse it in the same way.
 
 use std::sync::OnceLock;
 
@@ -48,8 +48,9 @@ pub(crate) fn serves_role(role: &str, weight: &NativeWeight) -> bool {
     decode_dq_role_enabled(role) && serves(weight.quant()) && weight.k().is_multiple_of(256)
 }
 
-/// True when at least one mixer-input role (`attn_q/k/v/qkv/gate`, `ssm_alpha/beta`) is present
-/// and every such role bypasses `q8_1` via `matvec_dq` under the active `FIFI_CUDA_DECODE_DQ_ROLES`.
+/// Returns true for an input with at least one mixer-input role (`attn_q/k/v/qkv/gate`,
+/// `ssm_alpha/beta`). Every such role must also bypass `q8_1` via `matvec_dq` under the active
+/// `FIFI_CUDA_DECODE_DQ_ROLES` for a true result.
 pub(crate) fn all_mix_roles_dq<'a>(
     roles: impl IntoIterator<Item = (&'a str, &'a NativeWeight)>,
 ) -> bool {
@@ -68,13 +69,13 @@ pub(crate) fn all_mix_roles_dq<'a>(
     saw
 }
 
-/// Comma-separated role list (`FIFI_CUDA_DECODE_DQ_ROLES`, default
-/// `attn_q,attn_k,attn_v,attn_qkv,attn_gate,ssm_alpha,ssm_beta`; set `0`, `off`, or `none` to
-/// disable) selecting 1-row decode projections that bypass `q8_1` activation quantization via
-/// [`CudaContext::matvec_dq_native`] (`Q4_K`, `Q5_K`, `Q6_K`, or `Q8_0`, `k % 256 == 0`). Supported tags
-/// include `all`, `attn_q`, `attn_k`, `attn_v`, `attn_output`, `attn_qkv`, `attn_gate`,
-/// `ssm_alpha`, `ssm_beta`, `ssm_out`, `delta_inputs` (`attn_qkv` + `attn_gate`), and
-/// `delta_logits` (`ssm_alpha` + `ssm_beta`).
+/// Comma-separated role list (`FIFI_CUDA_DECODE_DQ_ROLES`) selecting 1-row decode projections
+/// that bypass `q8_1` activation quantization. Those projections run via
+/// [`CudaContext::matvec_dq_native`] (`Q4_K`, `Q5_K`, `Q6_K`, or `Q8_0`, `k % 256 == 0`). Its
+/// default is `attn_q,attn_k,attn_v,attn_qkv,attn_gate,ssm_alpha,ssm_beta`. Set `0`, `off`,
+/// or `none` to disable. Supported tags include `all`, `attn_q`, `attn_k`, `attn_v`, `attn_output`,
+/// `attn_qkv`, `attn_gate`, `ssm_alpha`, `ssm_beta`, `ssm_out`, `delta_inputs` (`attn_qkv` +
+/// `attn_gate`), and `delta_logits` (`ssm_alpha` + `ssm_beta`).
 fn decode_dq_role_enabled(role: &str) -> bool {
     if role.is_empty() {
         return false;
@@ -91,7 +92,7 @@ fn decode_dq_role_enabled(role: &str) -> bool {
     })
 }
 
-/// The role list [`decode_dq_role_enabled`] reads, resolved once: empty when the switch is off.
+/// The role list [`decode_dq_role_enabled`] reads, resolved once. It is empty with the switch off.
 pub(crate) fn decode_dq_roles() -> &'static [String] {
     static ROLES: OnceLock<Vec<String>> = OnceLock::new();
     ROLES.get_or_init(|| match std::env::var("FIFI_CUDA_DECODE_DQ_ROLES") {
@@ -206,10 +207,11 @@ impl CudaContext {
         )
     }
 
-    /// One f32 row (k floats) through the resident `weight` into `y` (rows floats): the call
-    /// above over the weight's own type, blocks, `k` and rows. A weight the kernel does not
-    /// serve (a type other than Q4_K or Q6_K, a `k` that is not a multiple of 256) is the
-    /// matvec's own `BadRequest`, before any launch: nothing else runs in its place.
+    /// Multiplies one f32 row (k floats) through the resident `weight` into `y` (rows floats).
+    /// This is the call above over the weight's own type, blocks, `k` and rows. A weight the
+    /// kernel does not serve returns the matvec's own `BadRequest`, before any launch. Examples
+    /// are a type other than Q4_K or Q6_K, or a `k` that is not a multiple of 256. Nothing else
+    /// runs in its place.
     pub(crate) fn matvec_dq_native(
         &self,
         stream: &DeviceStream,
@@ -230,9 +232,9 @@ impl CudaContext {
         )
     }
 
-    /// One-row projection for HuggingFace-style tensor prefixes (e.g. `flash_next`):
-    /// runs `matvec_dq_native` when the mapped role is enabled and served; otherwise validates,
-    /// quantizes `x` into `scratch`, and runs `matvec_native`.
+    /// One-row projection for HuggingFace-style tensor prefixes (e.g. `flash_next`). For an enabled
+    /// and served mapped role, it runs `matvec_dq_native`. Otherwise it checks, quantizes `x` into
+    /// `scratch`, and runs `matvec_native`.
     pub(crate) fn project_1row_prefix(
         &self,
         stream: &DeviceStream,
@@ -278,9 +280,9 @@ impl CudaContext {
         self.matvec_native(stream, weight, scratch, y, 1)
     }
 
-    /// One-row projection helper shared by `qwen36/cuda`: uses `matvec_dq_native` on `x_f32` when
-    /// `FIFI_CUDA_DECODE_DQ_ROLES` enables `role_tag` and the weight is served by `matvec_dq`;
-    /// otherwise runs the unchanged `matvec_q` path over `x_q8`.
+    /// One-row projection helper shared by `qwen36/cuda`. For a `role_tag` enabled by
+    /// `FIFI_CUDA_DECODE_DQ_ROLES` and a weight served by `matvec_dq`, it uses `matvec_dq_native`
+    /// on `x_f32`. Otherwise it runs the unchanged `matvec_q` path over `x_q8`.
     pub(crate) fn project_1row_native(
         &self,
         stream: &DeviceStream,

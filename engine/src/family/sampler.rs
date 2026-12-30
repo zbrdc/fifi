@@ -19,24 +19,24 @@
 //! The order is `top_k`, then temperature, then `top_p`. Each sampled token consumes exactly one
 //! random draw. The contract has no seed, so production seeds come from `entropy_seed`.
 //!
-//! The defaults of an absent field belong to the engine, not to this module: every engine entry
-//! resolves them at start (`SamplingDefaults`): from `generation_config.json` in its model
-//! directory, from a GGUF header, or the contract values for a lone weights file. Two policies read
-//! that file, and the switch `FIFI_SAMPLING_FILE_EXTENSIONS` picks one for the process:
+//! The defaults of an absent field belong to the engine, not to this module. Every engine entry
+//! resolves them at start (`SamplingDefaults`). The sources are `generation_config.json` in the
+//! model directory, a GGUF header, or the contract values for a lone weights file. Two policies
+//! read that file, and the switch `FIFI_SAMPLING_FILE_EXTENSIONS` picks one for the process:
 //!
 //! | Member of `generation_config.json` | Switch off (the default) | Switch on |
 //! | --- | --- | --- |
-//! | `temperature`, `top_p`, `top_k` | read; an absent key or JSON `null` keeps the contract value | the same |
-//! | `do_sample` | ignored, whatever its value or type | `false` makes the engine default greedy (`temperature` 0); `true`, an absent key or `null` change nothing; any other type is an error |
-//! | `repetition_penalty` | ignored, whatever its value or type | a finite number in `(0.0, 4.0]` is the default of a request that omits the field; an absent key or `null` keeps the neutral 1.0; any other type, or a value outside the bounds, is an error |
+//! | `temperature`, `top_p`, `top_k` | Read. An absent key or JSON `null` keeps the contract value | The same |
+//! | `do_sample` | Ignored, whatever its value or type | `false` makes the engine default greedy (`temperature` 0). `true`, an absent key, or `null` change nothing. Any other type is an error |
+//! | `repetition_penalty` | Ignored, whatever its value or type | A finite number in `(0.0, 4.0]` is the default of a request that omits the field. An absent key or `null` keeps the neutral 1.0. Any other type, or a value outside the bounds, is an error |
 //! | every other member (`min_p`, `typical_p`, `presence_penalty`, ...) | ignored | ignored |
 //!
-//! A request's field always wins: a `temperature` above 0 samples over a greedy default, and a
-//! set `repetition_penalty` replaces the file's. The off policy is the compatibility decision that
-//! the file is a source of three numbers, not a Hugging Face `GenerationConfig`; the on policy adds
+//! A request's field always wins. A `temperature` above 0 samples over a greedy default, and a set
+//! `repetition_penalty` replaces the file's. The off policy is the compatibility decision to treat
+//! the file as a source of three numbers, not a Hugging Face `GenerationConfig`. The on policy adds
 //! the two members above and nothing more. A GGUF header carries neither member under either
 //! policy. A wrong type or an out-of-bounds value is an error only under the policy that reads the
-//! member, so a file whose `do_sample` is `"maybe"` still starts with the switch off.
+//! member. Thus a file whose `do_sample` is `"maybe"` still starts with the switch off.
 
 use crate::EngError;
 use crate::checkpoint_json::UniqueValue;
@@ -56,8 +56,8 @@ pub(crate) const DEFAULT_TOP_P: f64 = 1.0;
 /// The neutral multiplicative `repetition_penalty`: a token's logit is left as it is.
 pub(crate) const DEFAULT_REPETITION_PENALTY: f64 = 1.0;
 
-/// The contract maximum for `temperature` (the canonical request encoding of `kernels/sample_canon`
-/// names the same bound; a unit test pins the two together until they share one definition).
+/// The contract maximum for `temperature`. The canonical request encoding of `kernels/sample_canon`
+/// names the same bound. A unit test pins the two together until they share one definition.
 pub(crate) const MAX_TEMPERATURE: f64 = 2.0;
 
 /// Contract bounds for `presence_penalty` and `frequency_penalty`.
@@ -80,18 +80,18 @@ const MAX_FILE_BYTES: usize = 1024 * 1024;
 
 const FILE_EXTENSIONS_VAR: &str = "FIFI_SAMPLING_FILE_EXTENSIONS";
 
-/// Off until device-qualified: a seeded device run still has to show that a request relying on
-/// the file's defaults draws the tokens of an explicit request carrying the same values.
+/// Off until device-qualified. A seeded device run must still show that a request using file
+/// defaults draws the tokens of an explicit request with the same values.
 pub(crate) fn file_extensions_qualified_default() -> bool {
     false
 }
 
-/// The policy for a raw switch word, through the shared scoped-switch rule: while the default
-/// is off, only `1`/`true`/`on` opts in and every other word (unset, the disable words, `no`, a
-/// typo) is off. Should the default turn on, the same call applies the fail-closed rollback rule,
-/// under which an unrecognized word disables with a one-time warning instead of keeping the
-/// path armed. The raw word is a parameter, never the process environment, so the rule has a
-/// portable test: edition 2024 makes `std::env::set_var` unsafe and the crate denies `unsafe`.
+/// The policy for a raw switch word, through the shared scoped-switch rule. While the default is
+/// off, only `1`/`true`/`on` opts in. Every other word (unset, the disable words, `no`, a typo) is
+/// off. Should the default turn on, the same call applies the fail-closed rollback rule. Under
+/// that rule, an unrecognized word disables with a one-time warning instead of keeping the path
+/// armed. The raw word is a parameter, never the process environment, so the rule has a portable
+/// test. Edition 2024 makes `std::env::set_var` unsafe and the crate denies `unsafe`.
 pub(crate) fn file_extensions_enabled_from(raw: Option<&str>) -> bool {
     crate::env_switch::eval_scoped_switch(
         FILE_EXTENSIONS_VAR,
@@ -112,7 +112,7 @@ pub(crate) struct SamplingDefaults {
     pub(crate) top_p: f64,
     pub(crate) top_k: u32,
     /// The `repetition_penalty` of a request that omits the field. The contract value 1.0 is the
-    /// neutral penalty; a file's value reaches it only under the extensions policy.
+    /// neutral penalty. A file's value reaches it only under the extensions policy.
     pub(crate) repetition_penalty: f64,
 }
 
@@ -126,7 +126,7 @@ impl SamplingDefaults {
 
     /// The defaults of a model path that names one weights file: the contract values, with no
     /// `generation_config.json` read. A file in a directory with other models has no side file of
-    /// its own; pass the directory to use its `generation_config.json`. The record carries the
+    /// its own. Pass the directory to use its `generation_config.json`. The record carries the
     /// policy of the process, which the start line quotes for every engine alike.
     pub(crate) fn of_lone_file() -> LoadedDefaults {
         LoadedDefaults {
@@ -145,15 +145,15 @@ impl SamplingDefaults {
         )
     }
 
-    /// Reads the defaults from `generation_config.json` in `model_dir` under the policy that the
-    /// raw `FIFI_SAMPLING_FILE_EXTENSIONS` word `switch` selects, and reports whether the file
-    /// supplied them and which policy applied. An absent file, an absent key, or an explicit JSON
-    /// `null` for a key keeps the contract default of that key (a Hugging Face config carries
-    /// `null` for an unset field). A file that cannot be read, is not a regular file, is larger
-    /// than 1 MiB, is not JSON, or holds a value outside the contract bounds is an error, so a
-    /// broken checkpoint stops the engine start instead of sampling at silently different
-    /// settings. `do_sample` and `repetition_penalty` are read, validated and reported only when
-    /// the policy is on.
+    /// Reads the defaults from `generation_config.json` in `model_dir` under the policy selected
+    /// by the raw `FIFI_SAMPLING_FILE_EXTENSIONS` word `switch`. Reports whether the file
+    /// supplied the defaults and which policy applied. An absent file, an absent key, or an
+    /// explicit JSON `null` for a key keeps that key's contract default. A Hugging Face config
+    /// carries `null` for an unset field. A file that cannot be read, is not a regular file,
+    /// exceeds 1 MiB, or is not JSON is an error. A value outside the contract bounds is also an
+    /// error. Thus a broken checkpoint stops the engine start instead of sampling at silently
+    /// different settings. The reader reads, validates, and reports `do_sample`
+    /// and `repetition_penalty` only under the on policy.
     pub(crate) fn from_model_dir_with(
         model_dir: &Path,
         switch: Option<&str>,
@@ -222,8 +222,8 @@ impl SamplingDefaults {
 impl SamplingDefaults {
     /// Reads the defaults a GGUF file carries in its own header: `general.sampling.temp`,
     /// `general.sampling.top_k` and `general.sampling.top_p`. An absent key keeps the contract
-    /// default of that key; a value outside the contract bounds is an error that names the key.
-    /// A header carries no `do_sample` or `repetition_penalty` key under either policy, so the
+    /// default of that key. A value outside the contract bounds is an error that names the key. A
+    /// header carries no `do_sample` or `repetition_penalty` key under either policy, so the
     /// penalty stays neutral.
     pub(crate) fn from_gguf(path: &Path) -> Result<Self, EngError> {
         use crate::weights::{MetaValue, shared_header};
@@ -287,9 +287,9 @@ fn read_capped(path: &Path) -> Result<Vec<u8>, EngError> {
     Ok(bytes)
 }
 
-/// Reads one number member of `generation_config.json` and checks the contract bounds
-/// `[low, high]`. An absent key keeps `fallback`; so does an explicit JSON `null`.
-/// A wrong type names the JSON type.
+/// Reads one number member of `generation_config.json` and validates the contract bounds
+/// `[low, high]`. An absent key keeps `fallback`. So does an explicit JSON `null`. A wrong type
+/// names the JSON type.
 fn file_number(
     root: &serde_json::Value,
     key: &str,
@@ -330,8 +330,8 @@ fn json_type(value: &serde_json::Value) -> &'static str {
     }
 }
 
-/// Reads the `top_k` member of `generation_config.json`: a non-negative integer that fits a
-/// `u32`. An absent key is off; so is an explicit JSON `null`. A wrong type names the JSON type.
+/// Reads the `top_k` member of `generation_config.json`: a non-negative integer that fits a `u32`.
+/// An absent key is off. So is an explicit JSON `null`. A wrong type names the JSON type.
 fn file_top_k(root: &serde_json::Value) -> Result<u32, EngError> {
     let Some(value) = root.get("top_k") else {
         return Ok(0);
@@ -353,10 +353,10 @@ fn file_top_k(root: &serde_json::Value) -> Result<u32, EngError> {
 }
 
 /// The two members of the extensions policy over the three-number defaults of one
-/// `generation_config.json`: `do_sample: false` makes the engine default greedy, and a finite
-/// `repetition_penalty` in the contract bounds `(0.0, 4.0]` is the default of a request that
-/// omits the field. An absent key or an explicit JSON `null` changes nothing. A wrong type names
-/// the JSON type, never the value; a value outside the bounds names the bounds.
+/// `generation_config.json`. `do_sample: false` makes the engine default greedy. A finite
+/// `repetition_penalty` in the contract bounds `(0.0, 4.0]` is the default of a request that omits
+/// the field. An absent key or an explicit JSON `null` changes nothing. A wrong type names the JSON
+/// type, never the value. A value outside the bounds names the bounds.
 fn with_file_extensions(
     root: &serde_json::Value,
     mut values: SamplingDefaults,
@@ -370,9 +370,9 @@ fn with_file_extensions(
     Ok(values)
 }
 
-/// Reads the `do_sample` member: `true` when the file switches sampling off. `do_sample: true`,
-/// an absent key, or an explicit JSON `null` keeps the default; any other type is an error that
-/// names the JSON type.
+/// Reads the `do_sample` member: `true` for a file that switches sampling off. `do_sample: true`,
+/// an absent key, or an explicit JSON `null` keeps the default. Any other type is an error
+/// that names the JSON type.
 fn file_sampling_off(root: &serde_json::Value) -> Result<bool, EngError> {
     match root.get("do_sample") {
         None | Some(serde_json::Value::Null) => Ok(false),
@@ -384,9 +384,9 @@ fn file_sampling_off(root: &serde_json::Value) -> Result<bool, EngError> {
     }
 }
 
-/// Reads the `repetition_penalty` member: a finite number in the contract bounds `(0.0, 4.0]`,
-/// the bounds `SamplingParams::with_repetition_penalty` holds a request to. An absent key or an
-/// explicit JSON `null` keeps the neutral 1.0. A wrong type names the JSON type; a value outside
+/// Reads the `repetition_penalty` member: a finite number in the contract bounds `(0.0, 4.0]`, the
+/// bounds `SamplingParams::with_repetition_penalty` holds a request to. An absent key or an
+/// explicit JSON `null` keeps the neutral 1.0. A wrong type names the JSON type. A value outside
 /// the bounds is an error, as a file `temperature` outside its bounds is.
 fn file_repetition_penalty(root: &serde_json::Value) -> Result<f64, EngError> {
     let found = match root.get("repetition_penalty") {
@@ -407,12 +407,11 @@ fn file_repetition_penalty(root: &serde_json::Value) -> Result<f64, EngError> {
     Ok(found)
 }
 
-/// The sampling defaults of one engine entry and their origin: whether a
-/// `generation_config.json` supplied them, and whether the extensions policy
-/// (`FIFI_SAMPLING_FILE_EXTENSIONS`) governed the read. The start log line takes its "from file"
-/// label from the first flag, so the label cannot disagree with the read (no second `exists` call,
-/// no race); `GET /v1/system` and the start line take the policy from the second, so a receipt
-/// shows which policy applied.
+/// The sampling defaults of one engine entry and their origin: whether a `generation_config.json`
+/// supplied them, and whether the extensions policy (`FIFI_SAMPLING_FILE_EXTENSIONS`) governed the
+/// read. The start log line takes its "from file" label from the first flag. Thus the label cannot
+/// disagree with the read (no second `exists` call, no race). `GET /v1/system` and the start line
+/// take the policy from the second, so a receipt shows which policy applied.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LoadedDefaults {
     pub(crate) values: SamplingDefaults,
@@ -501,9 +500,9 @@ impl SamplingParams {
         self.frequency_penalty
     }
 
-    /// Attaches `min_p` and `typical_p` (each finite in `[0.0, 1.0]`) and
-    /// `repetition_penalty` (finite in `(0.0, 4.0]`). All three are request-local
-    /// sampling extensions; absent fields take the neutral values (0, 1, 1).
+    /// Attaches `min_p` and `typical_p` (each finite in `[0.0, 1.0]`) and `repetition_penalty`
+    /// (finite in `(0.0, 4.0]`). All three are request-local sampling extensions. Absent fields
+    /// take the neutral values (0, 1, 1).
     pub(crate) fn with_extensions(
         self,
         min_p: f64,
@@ -595,8 +594,8 @@ impl SamplingParams {
         )
     }
 
-    /// The softmax temperature; 0 selects greedy decoding. Submit reads it
-    /// for the trace packet's metadata.
+    /// The softmax temperature. 0 selects greedy decoding. Submit reads it for the trace
+    /// packet's metadata.
     pub(crate) fn temperature(&self) -> f64 {
         self.temperature
     }
@@ -607,8 +606,8 @@ impl SamplingParams {
         self.top_p
     }
 
-    /// The number of best candidates kept; 0 keeps every token. Submit
-    /// reads it for the trace packet's metadata.
+    /// The number of best candidates kept. 0 keeps every token. Submit reads it for the trace
+    /// packet's metadata.
     pub(crate) fn top_k(&self) -> u32 {
         self.top_k
     }
@@ -651,11 +650,11 @@ impl SplitMix64 {
     }
 }
 
-/** What the sampler actually considered when it chose one token: the leading kept
- * candidates' probabilities over the post-filter (temperature, top_k, top_p) kept
- * mass in ranked order, plus the selected entry's rank — the selected entry is
- * always present, appended when its rank falls outside the shown prefix. Greedy
- * rows carry no probabilities. Capture is a write-only observation of values
+/** What the sampler actually considered to choose one token. This holds the leading
+ * kept candidates' probabilities over the post-filter (temperature, top_k, top_p)
+ * kept mass in ranked order, plus the selected entry's rank. The selected entry is
+ * always present and appended for ranks outside the shown prefix. Greedy rows
+ * carry no probabilities. Capture is a write-only observation of values
  * `draw_kept` already computed, so it cannot change any decision or draw. */
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SampleObservation {
@@ -665,9 +664,9 @@ pub(crate) struct SampleObservation {
     /// The size of the post-top_p kept set the draw walked.
     pub(crate) kept: u32,
     pub(crate) greedy: bool,
-    /// At most `CANDIDATES_SHOWN` kept candidates plus the selected entry when its
-    /// rank is outside them. The probabilities sum to at most 1: they are the kept
-    /// distribution, never a renormalised display set.
+    /// At most `CANDIDATES_SHOWN` kept candidates, plus the selected entry for a rank outside them.
+    /// The probabilities sum to at most 1: they are the kept distribution, never a renormalised
+    /// presentation set.
     pub(crate) candidates: Vec<(u32, f64)>,
 }
 
@@ -715,11 +714,10 @@ impl SampleObservation {
     }
 }
 
-/// One recorded sampling decision: what the sampler considered when it chose
-/// `token`. The selected entry's probability is absent on greedy rows. The
-/// `offset`/`piece` pair arrives later, from the server's replay of the
-/// decode batches: the byte offset of this token's piece in the raw
-/// generated text, absent on positions the replay never reached.
+/// One recorded sampling decision: what the sampler considered for choosing `token`. The selected
+/// entry's probability is absent on greedy rows. The `offset`/`piece` pair arrives later from the
+/// server's replay of the decode batches. The offset is the byte offset of this token's piece in
+/// the raw generated text. The pair is absent on positions the replay never reached.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RecordedSample {
     pub(crate) token: u32,
@@ -747,9 +745,9 @@ pub(crate) struct CaptureBuffer {
     fed: usize,
     /// The bytes of raw generated text the aligned pieces cover.
     pub(crate) raw_len: usize,
-    /// True once the replay's token stream disagreed with the recorded
-    /// positions (or a decode failed): alignment stopped, and the offsets
-    /// before the break stay trustworthy. Latched, never cleared.
+    /// True after the replay's token stream disagreed with the recorded positions (or a decode
+    /// failed). Alignment stopped, and the offsets before the break stay trustworthy. Latched,
+    /// never cleared.
     pub(crate) alignment_error: bool,
     /// Text the decoder flushed at the end that belongs to no single
     /// position — a partial sequence the output limit cut mid-character.
@@ -757,11 +755,10 @@ pub(crate) struct CaptureBuffer {
 }
 
 impl CaptureBuffer {
-    /// Attaches the replayed piece and its raw byte offset to the next
-    /// unfed position. Returns false — and latches `alignment_error` — when
-    /// the replayed token is not the token the sampler recorded for that
-    /// position; the caller then stops feeding, and offsets before the break
-    /// stay valid.
+    /// Attaches the replayed piece and its raw byte offset to the next unfed position. Returns
+    /// false and latches `alignment_error` for a replayed token that differs from the token the
+    /// sampler recorded for that position. The caller then stops feeding, and offsets before the
+    /// break stay valid.
     pub(crate) fn annotate(&mut self, token: u32, piece: &str) -> bool {
         let Some(recorded) = self.positions.get_mut(self.fed) else {
             // The replay ran past the recorded positions. When the buffer
@@ -793,7 +790,7 @@ impl CaptureBuffer {
 
 pub(crate) type CaptureHandle = std::sync::Arc<std::sync::Mutex<CaptureBuffer>>;
 
-/// Per-token log probability record emitted when `logprobs` is requested on a request.
+/// Per-token log probability record emitted for a request with `logprobs` requested.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TokenLogprob {
     pub(crate) token_id: u32,
@@ -817,14 +814,15 @@ pub(crate) struct Sampler {
     grammar: Option<LazyGrammarController>,
     /// Sorted deduplicated `(token_id, bias)` pairs clamped to `[-100.0, 100.0]`.
     logit_bias: Vec<(u32, f32)>,
-    /// Ids masked to `-inf` for the next draw only. The session uses this to suppress EOS until
-    /// the request's minimum generation length is reached; an empty list is the default path.
+    /// Ids masked to `-inf` for the next draw only. The session uses this to suppress EOS
+    /// until reaching the request's minimum generation length. An empty list is the default path.
     banned_tokens: Vec<u32>,
     /// Per-request generated token counts (excluding prompt/cached prefix tokens).
     token_counts: BTreeMap<u32, u32>,
-    /// `Some(top_k)` (`0..=20`) when per-token logprobs must be recorded.
+    /// `Some(top_k)` (`0..=20`) for requests requiring per-token logprobs.
     logprobs_top_k: Option<u8>,
-    /// Logprobs captured for drawn tokens since the last batch flush; rolled back if rejected.
+    /// Logprobs captured for drawn tokens since the last batch flush. The sampler rolls them back
+    /// on rejection.
     pending_logprobs: Vec<TokenLogprob>,
     /// Checkpoints pushed during speculative verification rounds.
     checkpoints: Vec<SamplerSnapshot>,
@@ -934,7 +932,7 @@ impl Sampler {
     }
 
     /// Like [`Self::blocks_device_draw`], except lazy grammars still in
-    /// `GrammarPhase::Unconstrained` may draw on device when the caller commits the picked token
+    /// `GrammarPhase::Unconstrained` may draw on device. The caller must commit the picked token
     /// through [`Self::accept_device_draw`] (or [`Self::accept_device_greedy`]).
     pub(crate) fn blocks_unmasked_device_draw(&self) -> bool {
         self.capture.is_some()
@@ -955,8 +953,8 @@ impl Sampler {
         std::mem::take(&mut self.pending_logprobs)
     }
 
-    /// Whether this request carries a grammar constraint (including while waiting for a lazy
-    /// trigger prefix, so preemption protects the request and committed tokens feed the trigger).
+    /// Whether this request carries a grammar constraint. This includes waiting for a lazy trigger
+    /// prefix, so preemption protects the request and committed tokens feed the trigger.
     pub(crate) fn is_constrained(&self) -> bool {
         self.grammar.is_some()
     }
@@ -969,7 +967,7 @@ impl Sampler {
             .is_some_and(LazyGrammarController::is_constraining)
     }
 
-    /// Current phase of the attached lazy grammar controller, if any.
+    /// Optional current phase of the attached lazy grammar controller.
     pub(crate) fn grammar_phase(&self) -> Option<&GrammarPhase> {
         self.grammar.as_ref().map(LazyGrammarController::phase)
     }
@@ -1013,8 +1011,8 @@ impl Sampler {
         Ok(())
     }
 
-    /// Pushes a speculative verification rollback checkpoint onto the grammar controller,
-    /// returning the new checkpoint stack depth (`0` when unconstrained).
+    /// Pushes a speculative verification rollback checkpoint onto the grammar controller. Returns
+    /// the new checkpoint stack depth (`0` for unconstrained).
     pub(crate) fn checkpoint_grammar(&mut self) -> Result<usize, EngError> {
         let Some(ctrl) = self.grammar.as_mut() else {
             return Ok(0);
@@ -1086,19 +1084,19 @@ impl Sampler {
         Self::new(SamplingParams::greedy(), 0)
     }
 
-    /// The generator state: one word, so two samplers that drew the same number of times from
-    /// the same seed report the same value. Tests of the verify window compare it with the state
-    /// a one-row run leaves, because a window that draws a row too many or too few moves it. The
-    /// state contract names it outside `cfg(test)` through [`Self::state_digest`].
+    /// The generator state: one word, so two samplers drawing the same number of times from the
+    /// same seed report the same value. Tests of the verification window compare it with the state
+    /// a one-row run leaves. A window that draws a row too many or too few moves it. The state
+    /// contract names it outside `cfg(test)` through [`Self::state_digest`].
     pub(crate) fn rng_state(&self) -> u64 {
         self.rng.state
     }
 
-    /// The digest that names this request's sampler and RNG state: the sampling parameters, the
-    /// seed and generator state, the generated-token counts the penalties read, and the logit
-    /// bias. The grammar controller is a `Sampler` field too, and the state contract names it as
-    /// its own kind through [`Self::grammar_state_digest`]. This is an identity for comparing two
-    /// samplers, not a serialized form: a continuation restores the sampler through its own
+    /// The digest that names this request's sampler and RNG state. It covers the sampling
+    /// parameters, seed, generator state, generated-token counts read by the penalties, and logit
+    /// bias. The grammar controller is a `Sampler` field too. The state contract names it as its
+    /// own kind through [`Self::grammar_state_digest`]. This is an identity for comparing two
+    /// samplers, not a serialized form. A continuation restores the sampler through its own
     /// snapshot, never through this digest.
     pub(crate) fn state_digest(&self) -> String {
         let bias: Vec<(u32, u32)> = self
@@ -1132,8 +1130,8 @@ impl Sampler {
         }
     }
 
-    /// The digest that names the active grammar, its phase and its position, or `None` when this
-    /// request carries no lazy grammar.
+    /// The digest that names the active grammar, its phase, and its position, or `None` for
+    /// requests without a lazy grammar.
     pub(crate) fn grammar_state_digest(&self) -> Option<String> {
         self.grammar.as_ref().map(|grammar| grammar.state_digest())
     }
@@ -1161,11 +1159,10 @@ impl Sampler {
     /// Empty, oversized, or non-finite logits fail with `Backend`, because they mean that the
     /// forward pass produced invalid numbers.
     ///
-    /// An armed sampler also records the decision (see [`Sampler::arm_capture`]);
-    /// arming changes no decision and no draw. When an opt-in lazy grammar controller is
-    /// attached, unconstrained phases sample directly from `logits` with zero bitmask allocation
-    /// while active phases mask disallowed logits to `-inf` before sampling and advance the
-    /// controller with the picked token.
+    /// An armed sampler also records the decision (see [`Sampler::arm_capture`]). Arming changes no
+    /// decision and no draw. With an opt-in lazy grammar controller attached, unconstrained phases
+    /// sample directly from `logits` with zero bitmask allocation. Active phases mask disallowed
+    /// logits to `-inf` before sampling and advance the controller with the picked token.
     pub(crate) fn sample(&mut self, logits: &[f32]) -> Result<u32, EngError> {
         check_logits(logits)?;
         let has_modifiers = self.has_logits_modifiers();
@@ -1327,18 +1324,18 @@ impl Sampler {
         }
     }
 
-    /// The next token id and the number of kept candidates. `sample` keeps only the token; the
-    /// equivalence tests compare both against the reference implementation, because a wrong kept
-    /// count can hide behind the same token for a whole row.
+    /// The next token id and the number of kept candidates. `sample` keeps only the token. The
+    /// equivalence tests compare both against the reference implementation. A wrong kept count can
+    /// hide behind the same token for a whole row.
     fn sample_with_keep(&mut self, logits: &[f32]) -> Result<(u32, usize), EngError> {
         let rng = &mut self.rng;
         pick_row(self.params, logits, || rng.next_unit(), None)
     }
 
     /// The next token id with the observation of the decision that chose it. The walk
-    /// and the generator behave exactly as `sample`; the observation is write-only, so
-    /// capture cannot change the token stream — the equivalence tests assert it with
-    /// the generator state included.
+    /// and the generator behave exactly as `sample`. The observation is write-only,
+    /// so capture cannot change the token stream. The equivalence tests assert this with the
+    /// generator state included.
     pub(crate) fn sample_observed(
         &mut self,
         logits: &[f32],
@@ -1374,12 +1371,11 @@ impl Sampler {
         Ok(self.sample_shortlist_inner(ranked, vocab, None)?.0)
     }
 
-    /// Arms capture for this request and returns the buffer the sampler appends
-    /// to. `limit` is the absolute per-request position budget: the buffer stops
-    /// growing and reports `truncated` beyond it. Arming must happen before
-    /// generation begins — nothing is recorded retroactively — and changes no
-    /// decision and no draw (the equivalence tests assert the token stream and
-    /// the generator state stay identical, armed or not).
+    /// Arms capture for this request and returns the buffer the sampler appends to. `limit` is the
+    /// absolute per-request position budget. The buffer stops growing and reports `truncated`
+    /// beyond it. Arming must happen before generation starts because nothing is recorded
+    /// retroactively. Arming changes no decision and no draw. The equivalence tests assert the
+    /// token stream and generator state stay identical, armed or not.
     pub(crate) fn arm_capture(&mut self, limit: usize) -> CaptureHandle {
         let handle: CaptureHandle = std::sync::Arc::new(std::sync::Mutex::new(CaptureBuffer {
             positions: Vec::new(),
@@ -1395,8 +1391,8 @@ impl Sampler {
     }
 
     /// Whether an accelerator shortlist path may draw directly from the top-`max_k` logits on
-    /// device (or top-`max_k` plus softmax-mass certificate for open-vocabulary `top_k == 0` with
-    /// a finite positive `f32` inverse temperature).
+    /// device. For open-vocabulary `top_k == 0` with a finite positive `f32` inverse temperature,
+    /// this uses top-`max_k` plus softmax-mass certificate.
     pub(crate) fn can_take_device_shortlist(&self, max_k: u32) -> bool {
         if self.capture_armed()
             || self.is_greedy()
@@ -1416,9 +1412,9 @@ impl Sampler {
         false
     }
 
-    /// Whether an accelerator greedy path may select the next token directly on the device
-    /// while preserving active grammar bitmasks, logit modifiers (`min_tokens`, penalties,
-    /// `logit_bias`), per-token `logprobs`, first-token margin latching, and sample-trace capture.
+    /// Whether an accelerator greedy path may select the next token directly on the device. The
+    /// gate keeps active grammar bitmasks, logit modifiers (`min_tokens`, penalties, `logit_bias`),
+    /// per-token `logprobs`, first-token margin latching, and sample-trace capture intact.
     pub(crate) fn can_take_device_greedy(
         &self,
         require_latched_margin: bool,
@@ -1432,7 +1428,7 @@ impl Sampler {
             && (allow_capture || !self.capture_armed())
     }
 
-    /// Post-margin, uncaptured device-greedy check bounded to a non-empty `u32` tokenizer
+    /// Post-margin, uncaptured device-greedy validation bounded to a non-empty `u32` tokenizer
     /// vocabulary within `1..=session_vocab`.
     #[cfg_attr(
         not(any(
@@ -1468,10 +1464,10 @@ impl Sampler {
         Ok(())
     }
 
-    /// Records an already-selected device argmax without changing the token or RNG state.
-    /// Like host greedy sampling, this records one kept token and no probabilities. The
-    /// device argmax returns only the selected token, not the runner-up logit, so the
-    /// first-decode top-two margin stays `None` on this path (the shortlist path latches it).
+    /// Records an already-selected device argmax without changing the token or RNG state. Like host
+    /// greedy sampling, this records one kept token and no probabilities. The device argmax returns
+    /// only the selected token, not the runner-up logit. Thus the first-decode top-two margin stays
+    /// `None` on this path (the shortlist path latches it).
     pub(crate) fn record_device_greedy(&self, token: u32) {
         debug_assert!(self.is_greedy());
         if self.capture.is_some() {
@@ -1481,8 +1477,8 @@ impl Sampler {
         }
     }
 
-    /// Records a token the device drew from its ranked shortlist: the decision is the selected id
-    /// alone, as for the device greedy path (the candidates stayed on the card).
+    /// Records a token the device drew from its ranked shortlist. The decision is the selected id
+    /// alone, as for the device greedy path. The candidates stayed on the card.
     pub(crate) fn record_device_draw(&self, token: u32) {
         if self.capture.is_some() {
             let mut observation = SampleObservation::default();
@@ -1541,8 +1537,8 @@ impl Sampler {
         Ok((token, obs))
     }
 
-    /// The shortlist validation and keep walk both entries share. `obs` is
-    /// filled only when passed, so the unarmed path allocates nothing.
+    /// The shortlist validation and keep walk both entries share. Passing `obs` fills it, so the
+    /// unarmed path allocates nothing.
     fn sample_shortlist_inner(
         &mut self,
         ranked: &[(u32, f32)],
@@ -1594,7 +1590,7 @@ impl Sampler {
         self.capture.is_some()
     }
 
-    /// Produces the active grammar bitmask for the next decode step (`Ok(None)` when unconstrained).
+    /// Produces the active grammar bitmask for the next decode step (`Ok(None)` for unconstrained).
     #[cfg_attr(
         not(any(
             test,
@@ -1615,8 +1611,9 @@ impl Sampler {
 
     /// Whether a CUDA step may answer this constrained sampler's draw on the device via the
     /// bitmask-fused shortlist (+ softmax-mass certificate for open-vocabulary `top_k == 0`).
-    /// Requires an active grammar mask, no capture/modifiers/logprobs, and (when requested) a
-    /// latched first-token unmasked margin so first-decode margin telemetry matches host `sample`.
+    /// Requires an active grammar mask and no capture/modifiers/logprobs. With the latched-margin
+    /// flag true, it also requires a latched first-token unmasked margin. First-decode margin
+    /// telemetry then matches host `sample`.
     #[cfg_attr(
         not(any(
             test,
@@ -1704,10 +1701,10 @@ impl Sampler {
     }
 
     /// Draws one token of a constrained open-vocabulary (`top_k == 0`) row from its bitmask-fused
-    /// device top-20 and masked softmax mass. When fewer than 20 allowed tokens exist, `ranked`
-    /// already contains the complete allowed set and answers directly with zero host fallback;
-    /// otherwise `open_pick` certifies the draw or falls back to reading the logits row and
-    /// masking on host using the exact same random unit.
+    /// device top-20 and masked softmax mass. For fewer than 20 allowed tokens, `ranked` already
+    /// contains the complete allowed set and answers directly with zero host fallback. Otherwise
+    /// `open_pick` certifies the draw. Without a certificate, this method reads the logits row
+    /// and masks it on host using the exact same random unit.
     #[cfg_attr(
         not(any(
             test,
@@ -1785,10 +1782,10 @@ impl Sampler {
         pick_row_masked(self.params, &logits, || unit, None).map(|(token, _)| token)
     }
 
-    /// Whether a device step may answer this sampler's draw from the device shortlist and the
-    /// softmax mass of the row ([`Sampler::sample_open_shortlist`]): an open-vocabulary draw
-    /// (`top_k` 0) at a positive temperature, with no capture armed (an armed sampler records the
-    /// full candidate list, which only the host walk has).
+    /// Whether a device step may answer this sampler's draw from the device shortlist and the row's
+    /// softmax mass ([`Sampler::sample_open_shortlist`]). This applies to an open-vocabulary draw
+    /// (`top_k` 0) at a positive temperature with no capture armed. An armed sampler records the
+    /// full candidate list, which only the host walk has.
     pub(crate) fn open_draw_on_device(&self) -> bool {
         self.capture.is_none()
             && !self.is_grammar_mask_active()
@@ -1805,12 +1802,12 @@ impl Sampler {
         self.open_draw_on_device() && !self.is_constrained()
     }
 
-    /// Draws one token of an open-vocabulary row from its device top-20 and the softmax mass of
-    /// the whole row, with the host walk's token whenever the certificate holds. The one random
-    /// unit is taken first, exactly as the host walk takes it; when the unit lands where the mass
-    /// estimate could change the token (see [`open_pick`]) `row` supplies the full logits row and
-    /// the host walk answers with the same unit, so the token stream equals the host sampler's
-    /// for every seed. `mass` is the device sum of `exp((logit - top) / temperature)`.
+    /// Draws one token of an open-vocabulary row from its device top-20 and the row's softmax mass.
+    /// It matches the host walk's token for every row whose certificate holds. The sampler takes
+    /// the one random unit first, exactly as the host walk takes it. For a unit landing where the
+    /// mass estimate could change the token (see [`open_pick`]), `row` supplies the full logits
+    /// row. The host walk then answers with the same unit, so the token stream equals the host
+    /// sampler's for every seed. `mass` is the device sum of `exp((logit - top) / temperature)`.
     #[cfg_attr(
         not(any(
             test,
@@ -1855,11 +1852,10 @@ impl Sampler {
         pick_row(self.params, &logits, || unit, None).map(|(token, _)| token)
     }
 
-    /// The token and the number of kept candidates that `sample_with_keep` returns when the
-    /// generator's next draw is `unit`. The generator does not move, so the call is repeatable.
-    /// `unit` must lie in [0, 1); any other value, NaN included, fails with `BadRequest` before
-    /// the row is read. A greedy row ignores a valid `unit`, and invalid logits fail as in
-    /// `sample_with_keep`.
+    /// The token and the number of kept candidates that `sample_with_keep` returns for the
+    /// generator's next draw `unit`. The generator does not move, so the call is repeatable. `unit`
+    /// must lie in [0, 1). Any other value, NaN included, fails with `BadRequest` before the row is
+    /// read. A greedy row ignores a valid `unit`, and invalid logits fail as in `sample_with_keep`.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "staged for the CUDA device sampler")
@@ -1878,24 +1874,24 @@ impl Sampler {
     }
 }
 
-/// The largest relative error the device softmax mass can carry against the host's f64 total.
-/// The device adds f32 terms (`expf` of an f32 argument, relative error under 2.4e-6 at the
-/// weights that matter, and at most n / 2048 terms per thread summed in f32, under 1e-5 even
-/// when every addition rounds the same way) and reduces them in f64; the bound is three times the
-/// sum of the worst cases.
+/// The largest relative error the device softmax mass can carry against the host's f64 total. The
+/// device adds f32 terms (`expf` of an f32 argument, relative error under 2.4e-6 at the weights
+/// that matter). It adds at most n / 2048 terms per thread in f32 (under 1e-5 even with every
+/// addition rounding the same way). It then reduces them in f64. The bound is three times the sum
+/// of the worst cases.
 pub(crate) const DEVICE_MASS_RELATIVE_BOUND: f64 = 3.0e-5;
 
-/// The token the host walk draws from a row whose ranked top-20 is `ranked`, when the device mass
-/// is enough to know it, else `None`. `unit` is the walk's one random unit.
+/// The token the host walk draws from a row whose ranked top-20 is `ranked`, for a device mass
+/// that certifies the draw, else `None`. `unit` is the walk's one random unit.
 ///
 /// The host walk adds the ranked weights in order, so the prefix sums of the twenty are the host's
-/// own bits. What the device adds is the total over the whole row, known to a relative error of
-/// at most [`DEVICE_MASS_RELATIVE_BOUND`]. With `top_p` 1 the target is `unit * total`: the token
-/// is the first prefix sum above it, certified when the target lies below the twentieth prefix sum
-/// and farther than the error bound from every prefix sum. With `top_p` below 1 the kept count is
-/// the first prefix sum at or above `top_p * total`, certified when no prefix sum lies within the
-/// bound of that threshold and one reaches it inside the twenty; the target `unit * kept mass`
-/// then uses only host-exact prefix sums.
+/// own bits. The device adds the total over the whole row, known to a relative error of at most
+/// [`DEVICE_MASS_RELATIVE_BOUND`]. For `top_p` 1, the target is `unit * total`. The token is the
+/// first prefix sum above it. The certificate holds for a target below the twentieth prefix sum
+/// and farther than the error bound from every prefix sum. For `top_p` below 1, the kept count is
+/// the first prefix sum at or above `top_p * total`. The certificate holds with no prefix sum
+/// within the bound of that threshold and one reaching it inside the twenty. The target
+/// `unit * kept mass` then uses only host-exact prefix sums.
 fn open_pick(params: SamplingParams, ranked: &[(u32, f32)], mass: f64, unit: f64) -> Option<u32> {
     let top = f64::from(ranked.first()?.1);
     let mut cumulative = Vec::with_capacity(ranked.len());
@@ -1948,7 +1944,7 @@ pub(crate) mod open_draws {
     static DRAWS: AtomicU64 = AtomicU64::new(0);
     static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
-    /// Records one draw; `fallback` is true when the full row answered it.
+    /// Records one draw. `fallback` is true for a draw answered by the full row.
     pub(crate) fn note(fallback: bool) {
         let fallbacks =
             FALLBACKS.fetch_add(u64::from(fallback), Ordering::Relaxed) + u64::from(fallback);
@@ -1973,9 +1969,9 @@ pub(crate) mod open_draws {
 
 /// The token and kept count of one row under `params`. The path is the sampler's whole decision:
 /// `check_logits`, the greedy argmax, the prefix path, and the ranked paths. `draw` supplies the
-/// call's one random unit and runs exactly once, inside `draw_kept` after the path is decided;
-/// a greedy row and an error path never call it. `obs`, when given, is filled by the walk after
-/// the decision — a write-only observation that cannot change the outcome.
+/// call's one random unit and runs exactly once, inside `draw_kept` after the path is decided. A
+/// greedy row and an error path never call it. Any given `obs` is filled by the walk after the
+/// decision — a write-only observation that cannot change the outcome.
 fn pick_row(
     params: SamplingParams,
     logits: &[f32],
@@ -2026,8 +2022,8 @@ fn pick_row(
     draw_kept(params, &ranked, &weights, total, draw, obs)
 }
 
-/// Samples from a pre-validated logits row where grammar-disallowed entries have been set to
-/// `f32::NEG_INFINITY`. Fails cleanly if every vocabulary position is masked out.
+/// Samples from a pre-validated logits row with grammar-disallowed entries set to
+/// `f32::NEG_INFINITY`. Fails cleanly for a row with every vocabulary position masked out.
 fn pick_row_masked(
     params: SamplingParams,
     masked_logits: &[f32],
@@ -2156,12 +2152,12 @@ fn compute_token_logprob(logits: &[f32], chosen: u32, top_k: u8) -> TokenLogprob
     }
 }
 
-/// The one keep and cumulative walk every path draws through: `weights` are the weights of
-/// `ranked` in ranked order and `total` their sum. The walk is the reference's: the keep loop
-/// walks the ranked weights left to right and keeps the smallest prefix whose mass reaches
-/// `top_p` times the total, the call's single `draw()` scales the kept mass, and the cumulative
-/// walk returns the first kept token whose cumulative weight is above the target. Every path
-/// consumes exactly one draw. Returns the token and the number of kept candidates.
+/// The one keep and cumulative walk every path draws through. `weights` are the weights of `ranked`
+/// in ranked order and `total` their sum. The walk matches the reference's. The keep loop walks the
+/// ranked weights left to right and keeps the smallest prefix whose mass reaches `top_p` times the
+/// total. The call's single `draw()` scales the kept mass. The cumulative walk returns the first
+/// kept token whose cumulative weight is above the target. Every path consumes exactly one draw.
+/// Returns the token and the number of kept candidates.
 fn draw_kept(
     params: SamplingParams,
     ranked: &[(u32, f32)],
@@ -2207,7 +2203,7 @@ fn draw_kept(
     Ok((kept_ranked[last].0, kept_ranked.len()))
 }
 
-/// The existing nucleus-only walk, used when no `min_p` or `typical_p` truncation is active.
+/// The existing nucleus-only walk, used with no `min_p` or `typical_p` truncation active.
 fn draw_kept_indexed(
     params: SamplingParams,
     ranked: &[(u32, f32)],
@@ -2249,8 +2245,8 @@ fn draw_kept_indexed(
 }
 
 /// The keep mask of the ranked weights after `typical_p`, `top_p` and `min_p`, in that order.
-/// Shared with the exact speculative verifier so the target distribution it verifies against is
-/// the distribution the sampler draws from.
+/// Shared with the exact speculative verifier so the target distribution it tests against is the
+/// distribution the sampler draws from.
 pub(crate) fn truncation_keep(params: SamplingParams, weights: &[f64]) -> Vec<bool> {
     let mut keep = vec![true; weights.len()];
     if weights.is_empty() {
@@ -2361,11 +2357,11 @@ fn keep_min_p(keep: &mut [bool], weights: &[f64], min_p: f64) {
     }
 }
 
-/// Whether `ranked` is a whole, valid top-`min(vocab, 20)` list of a vocabulary of `vocab` values:
-/// the right length, every id inside the vocabulary and used once, every value finite, and the
-/// entries strictly ranked (larger value first, then the lower id). The predicate that
-/// [`Sampler::sample_shortlist`] applies before it draws, so that the K-row window can apply it to a
-/// record when it reads the report instead of when a draw meets a corrupt entry.
+/// Whether `ranked` is a whole, valid top-`min(vocab, 20)` list of a vocabulary of `vocab` values.
+/// It must have the right length, every id inside the vocabulary and used once, and every value
+/// finite. The entries must be strictly ranked (larger value first, then the lower id).
+/// [`Sampler::sample_shortlist`] applies this predicate before drawing. The K-row window can
+/// thus apply it while reading the report instead of on meeting a corrupt entry during a draw.
 #[cfg_attr(
     not(any(
         test,
@@ -2464,8 +2460,8 @@ fn argmax(logits: &[f32]) -> u32 {
 
 const GREEDY_BLOCK_SIZE: usize = 256;
 
-/// The greedy token for one row. `blocks` is the cached env decision passed in so a test can
-/// pin the gated route; the `OnceLock` it comes from cannot be set from a test.
+/// The greedy token for one row. `blocks` is the cached env decision passed in so a test can pin
+/// the gated route. The `OnceLock` it comes from cannot be set from a test.
 fn greedy_token(logits: &[f32], blocks: bool) -> Result<u32, EngError> {
     if logits.len() >= GREEDY_BLOCK_SIZE && blocks {
         checked_block_argmax(logits)
@@ -2475,11 +2471,11 @@ fn greedy_token(logits: &[f32], blocks: bool) -> Result<u32, EngError> {
     }
 }
 
-/// `FIFI_CPU_GREEDY_BLOCKS` rolls the 256-value blocked argmax scan back to scalar scan
-/// through the shared fail-safe switch (`env_switch::rollback_default_on`): absent uses
-/// [`checked_block_argmax`] for vocabularies >= 256 (bitwise-identical to `check_logits` +
-/// `argmax` on finite, tied, signed-zero, and non-finite rows); explicit `0`/`false`/`off`/`no`
-/// (or any unrecognized value, with a one-time warning) rolls back to the scalar scan.
+/// `FIFI_CPU_GREEDY_BLOCKS` rolls the 256-value blocked argmax scan back to scalar scan through the
+/// shared fail-safe switch (`env_switch::rollback_default_on`). Absent uses
+/// [`checked_block_argmax`] for vocabularies >= 256. That matches `check_logits` + `argmax` bitwise
+/// on finite, tied, signed-zero, and non-finite rows. Explicit `0`/`false`/`off`/`no` (or any
+/// unrecognized value, with a one-time warning) rolls back to the scalar scan.
 fn host_greedy_blocks_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CPU_GREEDY_BLOCKS"))
@@ -2529,10 +2525,9 @@ fn checked_block_argmax(logits: &[f32]) -> Result<u32, EngError> {
 /// more than building the whole ranked order once.
 const HEAP_TOP_K: usize = 4096;
 
-/// The number of ranked entries the prefix path ranks before it falls back to the full ranked
-/// row: with `top_k` off on a row longer than this, the prefix answers only when its weights
-/// provably vanish inside it, which the observed nuclei do by a wide margin at every sampling
-/// temperature in use.
+/// The number of ranked entries the prefix path ranks before falling back to the full ranked row.
+/// With `top_k` off on a longer row, the prefix answers only for weights that provably vanish
+/// inside it. The observed nuclei do this by a wide margin at every sampling temperature in use.
 const PREFIX_ROWS: usize = 1_024;
 
 /// Independent reference for the maximum used to shift ranked weights.
@@ -2563,8 +2558,8 @@ fn compare_ranked(a: &(u32, f32), b: &(u32, f32)) -> Ordering {
     crate::family::route::compare_desc_with_index(a.0 as usize, a.1, b.0 as usize, b.1)
 }
 
-/// A heap entry. Its `Ord` is the ranked order, so the heap's maximum is the ranked worst entry
-/// and a bounded heap pops away exactly the entries the ranked order would truncate.
+/// A heap entry. Its `Ord` is the ranked order, so the heap's maximum is the ranked worst entry. A
+/// bounded heap thus pops away exactly the entries the ranked order would truncate.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     index: u32,
@@ -2597,9 +2592,9 @@ impl Ord for Entry {
     }
 }
 
-/// The ranked `limit` entries of `logits` from one pass with a bounded heap: `limit` entries of
-/// memory, no full candidate allocation, and the reference's tie-break (a tie goes to the lower
-/// index). The result is the same set and order as the reference's sort-then-truncate.
+/// The ranked `limit` entries of `logits` from one pass with a bounded heap. It uses `limit`
+/// entries of memory, no full candidate allocation, and the reference's tie-break (a tie goes to
+/// the lower index). The result is the same set and order as the reference's sort-then-truncate.
 fn top_ranked(logits: &[f32], limit: usize) -> Vec<(u32, f32)> {
     let mut heap: BinaryHeap<Entry> = BinaryHeap::with_capacity(limit);
     for (index, &logit) in logits.iter().enumerate() {
@@ -2623,8 +2618,8 @@ fn top_ranked(logits: &[f32], limit: usize) -> Vec<(u32, f32)> {
     ranked
 }
 
-/// A 32-bit key that orders like the logit values: `order_key(a) < order_key(b)` exactly when
-/// `a < b` as reals, with -0.0 and 0.0 equal, which is how `compare_ranked` compares them.
+/// A 32-bit key that orders like the logit values: `order_key(a) < order_key(b)` exactly for
+/// `a < b` as reals. -0.0 and 0.0 are equal, matching `compare_ranked`.
 fn order_key(logit: f32) -> u32 {
     let canonical = if logit == 0.0 { 0.0 } else { logit };
     if canonical.is_sign_negative() {
@@ -2634,16 +2629,16 @@ fn order_key(logit: f32) -> u32 {
     }
 }
 
-/// The present sort's composite rank key of an entry: `(order_key(logit) << 32) | !index`.
-/// Larger keys rank first and the reversed index breaks ties toward the lower index, exactly
-/// as `compare_ranked` orders them; distinct indices give distinct keys, so the key is a total
+/// The present sort's composite rank key of an entry: `(order_key(logit) << 32) | !index`. Larger
+/// keys rank first and the reversed index breaks ties toward the lower index, exactly
+/// as `compare_ranked` orders them. Distinct indices give distinct keys. Thus the key is a total
 /// order and a key sort reproduces the comparator sort.
 fn ranked_key(entry: &(u32, f32)) -> u64 {
     (u64::from(order_key(entry.1)) << 32) | u64::from(!entry.0)
 }
 
-/// The whole row in ranked order: larger logit first, a tie to the lower index, exactly the
-/// reference sort's order. The composite key (logit key, reversed index) is a total order, so a
+/// The whole row in ranked order: larger logit first, a tie to the lower index, matching the
+/// reference sort's order. The composite key (logit key, reversed index) is a total order. Thus a
 /// key sort reproduces the reference's comparator sort at a fraction of its cost.
 fn ranked_row(logits: &[f32]) -> Vec<(u32, f32)> {
     let mut pairs = candidate_pairs(logits);
@@ -2653,12 +2648,12 @@ fn ranked_row(logits: &[f32]) -> Vec<(u32, f32)> {
     pairs
 }
 
-/// The first `rows` entries of the ranked order, in ranked order, found in O(n): a partial
-/// selection moves the `rows` largest composite keys to the back of the row without the full
-/// sort, and the selected entries are sorted by the same key afterwards, because the order of
-/// the elements around the selection point is unspecified. The entries, keys, and tie-breaks
-/// are exactly `ranked_row`'s, so the result is the head of the full ranked row.
-/// `rows >= logits.len()` returns the whole ranked row.
+/// The first `rows` entries of the ranked order, in ranked order, found in O(n). A partial
+/// selection moves the `rows` largest composite keys to the back of the row without the full sort.
+/// The same key then sorts the selected entries afterwards, because the order of the elements
+/// around the selection point is unspecified. The entries, keys, and tie-breaks are exactly
+/// `ranked_row`'s, so the result is the head of the full ranked row. `rows >= logits.len()` returns
+/// the whole ranked row.
 fn ranked_prefix(logits: &[f32], rows: usize) -> Vec<(u32, f32)> {
     let rows = rows.min(logits.len());
     let mut pairs = candidate_pairs(logits);
@@ -2682,29 +2677,30 @@ fn ranked_prefix(logits: &[f32], rows: usize) -> Vec<(u32, f32)> {
 /// The unnormalised weights of `ranked` in ranked order and their softmax normaliser `total`,
 /// added left to right exactly like the reference's `weights.iter().sum()`.
 ///
-/// The ranked order is required for an exact total: f64 addition is order-dependent, so no
-/// shortcut can produce the reference's sum without the reference's order (a row of 248,076
-/// weights of about 1e-17 before the top weight totals 1.0000000000025 in row order and exactly
-/// 1.0 in ranked order). The one bit-exact saving is a tail that provably vanishes: once an
-/// addition leaves the total unchanged and the next ranked weight is no larger, every later
-/// weight vanishes too, so the rest of the row is dropped without computing its weights.
+/// The ranked order is required for an exact total because f64 addition is order-dependent. No
+/// shortcut can produce the reference's sum without the reference's order. A row of 248,076 weights
+/// of about 1e-17 before the top weight totals 1.0000000000025 in row order and exactly 1.0 in
+/// ranked order. The one bit-exact saving is a tail that provably vanishes. After an addition
+/// leaves the total unchanged and the next ranked weight is no larger, every later weight vanishes
+/// too. The loop drops the rest of the row without computing its weights.
 ///
 /// Ulp-level boundary, the one case this early exit can miss: exp's rounding may make neighbouring
-/// weights non-monotone in the logit order by one ulp. If a vanishing weight is followed by a
-/// weight just large enough to change the total again (only within one ulp of exactly half an ulp
-/// of it), the reference's total can come out one ulp larger. Every cutoff comparison keeps the
-/// reference's direction for exactly-representable cases (`mass >= threshold` to keep,
-/// `cumulative > target` to return), so no other observable sampling behaviour changes.
+/// weights non-monotone in the logit order by one ulp. A vanishing weight followed by a weight
+/// just large enough can still change the total again. That occurs only within one ulp of exactly
+/// half an ulp of the total. There, the reference's total can come out one ulp larger. Every cutoff
+/// comparison keeps the reference's direction for exactly-representable cases
+/// (`mass >= threshold` to keep, `cumulative > target` to return). Thus no other observable
+/// sampling behaviour changes.
 fn ranked_weights(ranked: &[(u32, f32)], temperature: f64) -> (Vec<f64>, f64) {
     let (weights, total, _) = ranked_weights_prefix(ranked, temperature);
     (weights, total)
 }
 
-/// The weights, the normaliser, and whether the tail provably vanished: `closed` is true when
-/// the loop stopped at a weight no larger than a stalled previous one — the same walk over a
-/// longer ranked row stops at the same weight with the same total — and false when every entry
-/// of `ranked` was consumed, so a longer row may still change the total and only the full row
-/// can answer. This is the one loop `ranked_weights` runs.
+/// The weights, the normaliser, and whether the tail provably vanished. `closed` is true for a loop
+/// that stopped at a weight no larger than a stalled previous one. The same walk over a longer
+/// ranked row stops at the same weight with the same total. It is false after consuming every entry
+/// of `ranked`. A longer row may then still change the total, and only the full row can answer.
+/// This is the one loop `ranked_weights` runs.
 fn ranked_weights_prefix(ranked: &[(u32, f32)], temperature: f64) -> (Vec<f64>, f64, bool) {
     // Every validated row, prefix and shortlist is nonempty and ranks the maximum first.
     let top = f64::from(ranked[0].1);
@@ -2726,10 +2722,10 @@ fn ranked_weights_prefix(ranked: &[(u32, f32)], temperature: f64) -> (Vec<f64>, 
     (weights, total, closed)
 }
 
-/// Test-only bookkeeping of which sampling path answered, so a test can assert that the ranked
-/// prefix answered a peaked row and that the full ranked row answered a flat one. The counters
-/// are per thread and the harness runs each test on its own thread, so parallel tests cannot
-/// pollute each other's counts.
+/// Test-only bookkeeping of which sampling path answered. A test can assert that the ranked prefix
+/// answered a peaked row and that the full ranked row answered a flat one. The counters are per
+/// thread and the harness runs each test on its own thread, so parallel tests cannot pollute each
+/// other's counts.
 #[cfg(test)]
 mod sample_path {
     use std::cell::Cell;
@@ -5060,10 +5056,11 @@ mod tests {
         (statistic, buckets.saturating_sub(1))
     }
 
-    /// What an audit expects of its chi-square test: the degrees of freedom that the pooled
-    /// categories give, the upper 0.1% critical value at that many degrees, and the number of
-    /// draws. The audit checks the statistic's degrees against the stated ones, so a change to a
-    /// row that moves the category count cannot leave a critical value for the wrong
+    /// What an audit expects of its chi-square test.
+    /// It records the pooled categories' degrees of freedom, the upper 0.1% critical value at
+    /// those degrees, and the number of draws.
+    /// The audit validates the statistic's degrees against the stated ones.
+    /// Thus a change moving the category count cannot leave a critical value for the wrong
     /// distribution in place.
     struct Expect {
         freedom: usize,

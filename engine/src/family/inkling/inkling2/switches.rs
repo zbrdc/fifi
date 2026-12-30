@@ -1,13 +1,12 @@
-//! The optional CUDA paths of Inkling 2 text serving, each with its environment name and default
-//! (see [`crate::family::switch_table`] for how a value is read). The defaults are the set
+//! The optional CUDA paths of Inkling 2 text serving, each with its environment name and default.
+//! See [`crate::family::switch_table`] for how the table reads a value. The defaults are the set
 //! measured fastest on the RTX 3090 with both published GGUF layouts (UD-IQ1_M and an IQ4_NL
-//! fine-tune), with the same greedy text as the baseline paths. The diagnostic paths stay off.
-//! So does `DECODE_Q8_EXPERTS`, although it measured faster: its q8_1 input window adds numerical
-//! divergence for a 1.57 % served gain, which does not pay in the standard configuration (Dan,
-//! 2026-12-05); `1` selects it.
-//! `LoadPolicy`, `BatchStreamedExperts`, and `PartialResidentAttention` default to `auto`: the
-//! host figures or partial-fit policy choose each path at load time while honoring explicit
-//! `0`/`1` overrides.
+//! fine-tune). These defaults produce the same greedy text as the baseline paths. The diagnostic
+//! paths stay off. `DECODE_Q8_EXPERTS` also stays off, although it measured faster. Its q8_1 input
+//! window adds numerical divergence for a 1.57 % served gain, which does not pay in the standard
+//! configuration (Dan, 2026-12-05). `1` selects that path. `LoadPolicy`, `BatchStreamedExperts`,
+//! and `PartialResidentAttention` default to `auto`. The host's figures or the partial-fit policy
+//! select each path during load. Explicit `0` and `1` overrides still apply.
 crate::family::switch_table::switch_table! {
     #[cfg_attr(
         not(all(feature = "native-cuda", target_os = "linux")),

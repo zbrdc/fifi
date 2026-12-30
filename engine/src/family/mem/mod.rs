@@ -1,14 +1,15 @@
 //! The memory facts every plan reads, and the numbers every host plan shares.
 //!
-//! One [`Facts`] is read per start and handed to every stage of it: the host (`MemTotal`,
-//! `MemAvailable` and the enclosing cgroup's remaining bytes), the card (free and total), and the
-//! free bytes of each directory a plan writes to. A plan takes its figures from the facts it is
-//! given and never re-reads the machine, so two stages of one start cannot read the host in two
-//! frames.
+//! The engine reads one [`Facts`] per start and passes it to each stage of that start. It records
+//! the host (`MemTotal`, `MemAvailable`, and remaining enclosing cgroup bytes). It also records
+//! free and total card bytes, and free bytes for each directory a plan writes to. A plan uses the
+//! given facts and never re-reads the machine. Thus two stages of one start cannot read the host in
+//! two frames.
 //!
-//! The policy numbers of the host side live here too, once: [`os_floor_of`] is the bytes the OS
-//! keeps out of every plan, and [`HOST_MARGIN_BYTES`] is the slack a plan that pins a store keeps
-//! beyond it. A family supplies the byte costs of its own objects, never a floor or a margin.
+//! The policy numbers of the host side also live here once. [`os_floor_of`] is the bytes the
+//! OS keeps out of every plan. [`HOST_MARGIN_BYTES`] is the slack beyond that floor for a
+//! plan that pins a store. A family supplies the byte costs of its own objects, never a floor
+//! or a margin.
 
 // The facts are read by the CUDA-build starts; the host build compiles them without a reader.
 #![allow(dead_code, reason = "the CUDA-build starts read the facts")]
@@ -82,16 +83,16 @@ pub(crate) use resource_ledger::{
     resource_audit_enabled, resource_audit_enabled_for_path,
 };
 
-/// The host memory one more stored prefix entry may take now, by the rule a save of one is
-/// admitted by ([`HostFacts::admit_payload`], which admits against [`HostFacts::payload_spare`]):
-/// `MemAvailable` above the OS floor, and inside a binding cgroup no more than the cgroup's room
-/// less the host margin, where the file cache a model read left behind counts as free. The
-/// unified-memory figure on a Mac (the bytes the OS can hand out without paging: free, inactive
-/// and speculative pages). `None` when the host cannot be read.
+/// The host memory one more stored prefix entry may take now. It follows the admission rule for a
+/// save ([`HostFacts::admit_payload`], against [`HostFacts::payload_spare`]). It uses
+/// `MemAvailable` above the OS floor. Inside a binding cgroup, it is at most the cgroup room minus
+/// the host margin. In a binding cgroup, the file cache left by a model read counts as free. On a
+/// Mac, it is the unified-memory figure (free, inactive, and speculative pages the OS can give
+/// without paging). Returns `None` for an unreadable host.
 ///
-/// The one figure every disk tier reads, for both of its decisions: whether the host is short
-/// enough that the store spills to disk, and whether a disk read may land. A read is therefore
-/// admitted exactly where a save of the same entry is.
+/// The one figure every disk tier reads for two decisions. It decides whether the host is short
+/// enough for the store to spill to disk. It also decides whether a disk read may land. Thus a read
+/// is admitted exactly where a save of the same entry is.
 pub(crate) fn entry_room_bytes(label: &'static str) -> Option<u64> {
     #[cfg(test)]
     if let Some(host) = FAKE_HOST.with(|fake| fake.borrow().clone()) {
@@ -110,11 +111,11 @@ pub(crate) fn entry_room_bytes(label: &'static str) -> Option<u64> {
     }
 }
 
-/// The bytes of snapshots a host store may hold when no planner funds a figure: the machine's
-/// memory less the OS floor the plans keep, less the `resident` bytes the engine already holds,
-/// and no more than the enclosing cgroup leaves a payload (the room the save admission
-/// [`HostFacts::admit_payload`] admits against), so a store never funds an entry that admission
-/// then refuses. `None` when the machine's memory is unknown.
+/// The bytes of snapshots a host store may hold with no planner-funded figure. It equals the
+/// machine's memory minus the OS floor and minus the `resident` bytes the engine already holds. It
+/// is also at most the room the enclosing cgroup leaves for a payload. [`HostFacts::admit_payload`]
+/// admits saves against that same room. Thus a store never funds an entry that admission then
+/// refuses. Returns `None` for unknown machine memory.
 pub(crate) fn host_store_budget(resident: u64) -> Option<u64> {
     let total = physical_memory_bytes()?;
     let host = {
@@ -136,8 +137,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// [`host_store_budget`] of a machine with `total` bytes, `resident` bytes held and `cgroup`
-/// bytes of room left by its cgroup (`None` when no limit binds).
+/// [`host_store_budget`] of a machine with `total` bytes, `resident` bytes held, and `cgroup` bytes
+/// of room left by its cgroup. Use `None` for no binding limit.
 pub(crate) fn host_store_budget_of(total: u64, resident: u64, cgroup: Option<u64>) -> u64 {
     let host = total
         .saturating_sub(os_floor_of(total))
@@ -145,8 +146,8 @@ pub(crate) fn host_store_budget_of(total: u64, resident: u64, cgroup: Option<u64
     cgroup.map_or(host, |room| host.min(room))
 }
 
-/// The bytes this process holds resident now (its resident set, which counts pinned buffers),
-/// or zero when they cannot be read.
+/// The bytes this process holds resident now (its resident set, which counts pinned buffers).
+/// Returns zero for unreadable bytes.
 pub(crate) fn process_resident_bytes() -> u64 {
     HostFacts::read("kv disk", "kv disk")
         .map(|host| host.process_resident())
@@ -175,8 +176,8 @@ pub(crate) const GIB: u64 = 1 << 30;
 /// The smallest OS floor, bytes.
 const MIN_OS_FLOOR_BYTES: u64 = 8 * GIB;
 
-/// The slack a plan that pins a host store keeps free beyond the OS floor, so the plan does not
-/// ride the line (the expert caches kept 2 GiB before there was one rule).
+/// The slack a plan that pins a host store keeps free beyond the OS floor. This slack keeps the
+/// plan off the limit. Before this single rule, the expert caches kept 2 GiB.
 pub(crate) const HOST_MARGIN_BYTES: u64 = 2 * GIB;
 
 /// Host bytes kept free beside the CUDA stream banks for the temporary prefetch buffer
@@ -187,19 +188,21 @@ pub(crate) const CUDA_HOST_STAGING_RESERVE: u64 = 256 << 20;
 /// admission geometry.
 pub(crate) const CUDA_UNGATED_RING_SLOTS: u64 = 16;
 
-/// The flat headroom an admission of one host object (a mapped expert set, a saved prefix, the
-/// tiered path's scratch and heap) keeps free beside it. These admissions keep no OS floor yet;
-/// moving them under [`os_floor_of`] changes what they admit, so it is its own change.
+/// The flat headroom an admission of one host object keeps free beside it. Host objects are a
+/// mapped expert set, a saved prefix, or the tiered path's scratch and heap. These admissions
+/// keep no OS floor yet. Moving them under [`os_floor_of`] changes what they admit, so that is
+/// its own change.
 pub(crate) const HOST_HEADROOM_BYTES: u64 = GIB;
 
 /// Unpinned host headroom reserved on top of [`HostFacts::payload_spare`] before admitting lazy
 /// pinned host-RAM expert slabs (two host margins = 4 GiB).
 pub(crate) const PINNED_EXPERT_CACHE_EXTRA_HEADROOM_BYTES: u64 = 2 * HOST_MARGIN_BYTES;
 
-/// The bytes the OS keeps out of every host plan: a tenth of physical memory, never under 8 GiB,
-/// and never more than a quarter of it, so a small host keeps room for a store (an 8 GiB host
-/// keeps 2 GiB, a 16 GiB host 4 GiB, a 32 GiB host 8 GiB, a 62 GiB host 8 GiB).
-/// The one floor: the host guard, every family's host plan and the facts' `spare` read it here.
+/// The bytes the OS keeps out of every host plan: a tenth of physical memory. It is never under
+/// 8 GiB and never over a quarter of physical memory. This cap leaves room for a store on a small
+/// host. An 8 GiB host keeps 2 GiB, and a 16 GiB host keeps 4 GiB. A 32 GiB host keeps 8 GiB, and a
+/// 62 GiB host keeps 8 GiB. The host guard, every family's host plan, and the facts' `spare` all
+/// read this one floor.
 pub(crate) fn os_floor_of(total: u64) -> u64 {
     total
         .div_ceil(10)
@@ -213,11 +216,11 @@ const MAX_OS_FLOOR_SHARE: u64 = 4;
 /// The machine as a host plan reads it: `MemTotal`, the budget (`available`: `MemAvailable`
 /// clamped by every cgroup ancestor's remaining bytes) and the bytes of the budget kept back.
 ///
-/// `floor` is what a plan that carries its own process terms (heap, margin, staging) keeps back:
-/// the OS floor while the host is the binding limit, nothing while a cgroup is (the cgroup
-/// already fences the process off from the host). `payload_spare` is what a plan that charges only
-/// a payload may spend: the same budget less its floor, plus the host margin when a cgroup binds.
-/// Both are read from one [`HostFacts`], so a plan and the guard that checks it agree.
+/// `floor` is what a plan with its own process terms (heap, margin, staging) keeps back. It is the
+/// OS floor while the host binds, and nothing while a cgroup binds. The cgroup already fences the
+/// process off from the host. `payload_spare` is what a plan that charges only a payload may spend.
+/// It equals the same budget minus its floor, plus the host margin for a binding cgroup. Both come
+/// from one [`HostFacts`], so a plan and the guard that checks it agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HostMemory {
     pub(crate) total: u64,
@@ -248,8 +251,8 @@ impl HostMemory {
         }
     }
 
-    /// A memory from a probed pair `(MemTotal, budget)` with no cgroup knowledge: the host is
-    /// taken as the binding limit and the whole OS floor is kept back.
+    /// A memory from a probed pair `(MemTotal, budget)` with no cgroup knowledge. This takes the
+    /// host as the binding limit and keeps back the whole OS floor.
     pub(crate) fn from_pair(total: u64, available: u64) -> Self {
         Self::with_floor(total, available, os_floor_of(total))
     }
@@ -276,12 +279,12 @@ pub(crate) struct CardFacts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DiskFacts {
     pub(crate) dir: PathBuf,
-    /// `None` when the filesystem could not be read.
+    /// `None` for an unreadable filesystem.
     pub(crate) free: Option<u64>,
 }
 
-/// The free bytes of the filesystem that holds `dir`, probed through the nearest existing
-/// ancestor: a cache directory that does not exist yet lives on its parent's filesystem.
+/// The free bytes of the filesystem that holds `dir`, probed through the nearest existing ancestor.
+/// A cache directory that does not exist yet lives on its parent's filesystem.
 pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     let mut probe = dir;
     while !probe.exists() {
@@ -305,10 +308,9 @@ impl Facts {
         Ok(Self::with_host(HostFacts::read(label, root_label)?))
     }
 
-    /// The facts of one start's first moment: the host and the card read together, so a plan
-    /// that sizes the card and the host reads one snapshot of both. `card` returns the card's
-    /// `(free, total)` bytes (the one CUDA query stays in the caller; this module holds no CUDA
-    /// type).
+    /// The facts of one start's first moment: the host and the card read together. Thus a plan
+    /// that sizes both reads one snapshot of both. `card` returns the card's `(free, total)` bytes.
+    /// The one CUDA query stays in the caller, and this module holds no CUDA type.
     pub(crate) fn read_card(
         (label, root_label): (&'static str, &'static str),
         card: Result<(u64, u64), EngError>,
@@ -318,12 +320,12 @@ impl Facts {
         Ok(Self::with_host(host).with_card(free, total))
     }
 
-    /// The card's free bytes, 0 when no card was read.
+    /// The card's free bytes, or 0 for no card read.
     pub(crate) fn card_free(&self) -> u64 {
         self.card.map_or(0, |card| card.free)
     }
 
-    /// The card's total bytes, 0 when no card was read.
+    /// The card's total bytes, or 0 for no card read.
     pub(crate) fn card_total(&self) -> u64 {
         self.card.map_or(0, |card| card.total)
     }
@@ -352,7 +354,7 @@ impl Facts {
         self
     }
 
-    /// The free bytes read for `dir`, if it was added and readable.
+    /// The free bytes read for an added and readable `dir`.
     pub(crate) fn disk_free(&self, dir: &Path) -> Option<u64> {
         self.disks
             .iter()

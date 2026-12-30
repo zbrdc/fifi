@@ -1,42 +1,42 @@
 //! The Flash-Next decode step on the device: one token, one row, queued on one owned stream.
 //!
-//! WHAT: [`FlashStep`] owns the two arenas the state and step plans describe (the persistent state and the
-//! activations of one token), borrows the trunk weights the loader uploaded and the context and stream of
-//! the caller, and runs the layers in the site order of the host reference
-//! (`family/qwen/flash_next/step.rs`): per layer the attention hyper-connection read, the mixer
-//! (Gated DeltaNet or QSA, `mixer.rs`), the apply, the MLP read, the MoE block and its apply; after
-//! the last layer the final mixer, `lm_head` and the logits. The launch order is the phase order of
-//! `step_plan::Phase`.
+//! WHAT: [`FlashStep`] owns the two arenas that the state and step plans describe: persistent state
+//! and one token's activations. It borrows the uploaded trunk weights plus the caller's context
+//! and stream. It runs the layers in the host reference's site order
+//! (`family/qwen/flash_next/step.rs`). Per layer, it runs the attention hyper-connection read, the
+//! mixer (Gated DeltaNet or QSA, `mixer.rs`), and the apply. It then runs the MLP read, the MoE
+//! block, and its apply. After the last layer, it runs the final mixer, `lm_head`, and the logits.
+//! The launch order is the phase order of `step_plan::Phase`.
 //!
-//! WHY a struct over views: every tensor of the token lives in the step arena at an offset the
-//! planner chose by lifetime, so tensors of different phases share addresses. The launches must
-//! keep the phase order of `step_plan::Phase`.
+//! WHY a struct over views: every token tensor lives in the step arena at a lifetime-chosen offset.
+//! Because of that offset, tensors of different phases share addresses. The launches must keep the
+//! phase order of `step_plan::Phase`.
 //!
-//! Reused: the kernel wrappers of the resident decode (hyper, `gdn_conv`, `gdn_scan_seq`, the
-//! router's strided dot, `attn_prep`, the `qsa_*` kernels, `exl3_linear`), Qwen3.6's EXL3 MoE block
-//! (`run_exl3_moe`, shared with this family) and `CudaWeights` keyed by pack name. New: the
-//! op lists, the Flash sites and the glue between them.
+//! Reused: resident decode kernel wrappers (hyper, `gdn_conv`, `gdn_scan_seq`, the router's strided
+//! dot, `attn_prep`, `qsa_*` kernels, and `exl3_linear`). Also reused: Qwen3.6's EXL3 MoE block
+//! (`run_exl3_moe`, shared with this family) and `CudaWeights` keyed by pack name. New: the op
+//! lists, the Flash sites, and the glue between them.
 //!
 //! MoE: [`FlashStep::moe_block`] is the seam. It runs the layer's MoE through Qwen3.6's block with
-//! the routed experts as an all-resident bank (`Exl3Bank`), which is what the reduced-layer parity
-//! runs use; the split block puts the partial slot bank behind the same call.
+//! routed experts in an all-resident bank (`Exl3Bank`). Reduced-layer parity runs use that bank.
+//! The split block puts the partial slot bank behind the same call.
 //!
 //! One row only: the step plan allows up to 8, the shared MoE block takes one.
 //!
 //! The PLE block is NOT part of this step. The model applies a per-token update to the residual
-//! stream before the attention read of the PLE layer; the caller does it on
-//! the host between two calls, with the stream read back and written again. A range of layers that
-//! would run the PLE layer after an earlier layer of the same call therefore has the wrong stream
-//! from the PLE layer on, and [`FlashStep::run_layers`] refuses it: call it with `0..ple_layer`,
-//! apply the update, then call it with `ple_layer..layers` (or [`FlashStep::run_layer`] one layer
-//! at a time, which does not check). A range that starts at the PLE layer is the caller's promise
-//! that the update was applied. The layer and head tests of `step_tests.rs` run without PLE on both sides, on
-//! purpose, through `run_layers_without_ple`, a test-only entry point.
+//! stream before the PLE layer's attention read. The caller does it on the host between two calls
+//! by reading the stream back and writing it again. A range that runs the PLE layer after an
+//! earlier layer in one call has the wrong stream from the PLE layer onward.
+//! Thus [`FlashStep::run_layers`] refuses that range. Call it with `0..ple_layer`, apply the
+//! update, and then call it with `ple_layer..layers`. Alternatively, call [`FlashStep::run_layer`]
+//! one layer at a time, which does not check. A range whose first layer is the PLE layer promises
+//! that the caller applied the update. The layer and head tests of `step_tests.rs` intentionally
+//! run without PLE on both sides through `run_layers_without_ple`, a test-only entry point.
 //!
-//! Errors: after any error in a launch call the step is poisoned (its stream or state may be half
-//! written) and every later call except [`FlashStep::reset`] refuses, as the host reference does.
-//! [`FlashStep::finish_token`] turns a nonzero status word or EXL3 flag into an error, after the
-//! drain; a step that finished a token with a fault is poisoned too.
+//! Errors: after any error in a launch call, the step is poisoned (its stream or state may be half
+//! written). Every later call except [`FlashStep::reset`] then refuses, matching the host
+//! reference. After the drain, [`FlashStep::finish_token`] turns a nonzero status word or EXL3 flag
+//! into an error. A step that finished a token with a fault is poisoned too.
 
 // Staged: the executor is the first caller of the whole step.
 #![cfg_attr(not(test), allow(dead_code, reason = "staged for the executor"))]
@@ -193,10 +193,10 @@ pub(super) struct FlashStep<'a> {
     /// ([`Self::new_gguf_decode`]): [`GgufDecodePrecision::default`] until
     /// [`Self::set_gguf_decode_precision`]. Any other step never reads it.
     gguf_decode: GgufDecodePrecision,
-    /// True when the QSA attention caches are f32 ([`QsaCacheStorage::F32`]): the mixer writes the key
-    /// and value rows in f32 and reads them with `qsa_attn_exact`, so nothing is rounded at the
-    /// store. The GGUF decode owner's choice ([`FlashStep::new_gguf_decode`], from
-    /// [`gguf_qsa_cache_storage`]); every other step has fp16 caches.
+    /// True for f32 QSA attention caches ([`QsaCacheStorage::F32`]). The mixer writes key and value
+    /// rows in f32 and reads them with `qsa_attn_exact`, so the store rounds nothing. This is the
+    /// GGUF decode owner's choice ([`FlashStep::new_gguf_decode`], from
+    /// [`gguf_qsa_cache_storage`]). Every other step has fp16 caches.
     pub(super) qsa_cache_f32: bool,
     state: DeviceArena,
     scratch: DeviceArena,
@@ -208,7 +208,7 @@ pub(super) struct FlashStep<'a> {
     xq: DeviceBuffer,
     /// Optional YaRN inverse-frequency table (`FIFI_STEP_YARN_FACTOR`, default None).
     pub(super) inv_freq: Option<DeviceBuffer>,
-    /// Attention logit scale (`mscale^2 / sqrt(head_dim)` when YaRN is active).
+    /// Attention logit scale (`mscale^2 / sqrt(head_dim)` with active YaRN).
     pub(super) attn_scale: f32,
     /// Load-time RoPE/YaRN digest (`FIFI_STEP_YARN_FACTOR`, base dims, theta) for Contract 1.
     rope_digest: [u8; 32],
@@ -223,7 +223,7 @@ pub(super) struct FlashStep<'a> {
     /// The phase clock of a GGUF decode owner (the profile switch), shared with its MoE block
     /// and its device. A step without one marks nothing.
     pub(super) clock: Marks,
-    /// Set by any error of a launch call; cleared by [`Self::reset`].
+    /// Set by any error of a launch call. Cleared by [`Self::reset`].
     poisoned: Cell<bool>,
     pub(super) accounting: crate::family::mem::accounting_report::ArenaAccounting,
 }
@@ -250,9 +250,9 @@ pub(super) struct GgufDecode {
     pub(super) qsa_cache: QsaCacheStorage,
 }
 
-/// The bytes of the Q8_1 pack of the widest activation a native projection reads: the hidden
-/// width, the attention and DeltaNet output widths and the expert widths; at least 64 KiB. The
-/// step uploads one at construction; a figure for the step's payload counts it.
+/// The byte size of the Q8_1 pack for the widest activation a native projection reads, at least
+/// 64 KiB. Those widths are hidden, attention output, DeltaNet output, and expert. The step uploads
+/// one pack at construction. A figure for the step's payload counts it.
 pub(super) fn activation_pack_bytes(geometry: &FlashGeometry) -> Result<usize, EngError> {
     let widest = [
         geometry.hidden,
@@ -269,11 +269,10 @@ pub(super) fn activation_pack_bytes(geometry: &FlashGeometry) -> Result<usize, E
         .max(64 << 10))
 }
 
-/// The storage of the QSA attention caches of the GGUF decode owner
-/// ([`FlashStep::new_gguf_decode`]): fp16, unless `FIFI_FLASH_GGUF_QSA_CACHE` is `f32`, which
-/// rounds nothing at the store and takes twice the cache bytes. An opt-in setting until the f32
-/// caches are qualified, so that every step the owner builds follows it; any other value is
-/// refused.
+/// The QSA cache storage of the GGUF decode owner ([`FlashStep::new_gguf_decode`]). It defaults to
+/// fp16, or f32 with `FIFI_FLASH_GGUF_QSA_CACHE` set to `f32`. The f32 option rounds nothing at the
+/// store and uses twice the cache bytes. It stays opt-in until f32 caches are qualified. Thus every
+/// step built by the owner follows it. The function refuses any other value.
 pub(super) fn gguf_qsa_cache_storage() -> Result<QsaCacheStorage, EngError> {
     let value = match std::env::var("FIFI_FLASH_GGUF_QSA_CACHE") {
         Ok(value) => Some(value),
@@ -462,8 +461,8 @@ impl<'a> FlashStep<'a> {
         )
     }
 
-    /// Construct a single-token GGUF decode owner with its exact scratch plan. The QSA caches
-    /// are stored as [`gguf_qsa_cache_storage`] says: fp16 unless the setting opts into f32.
+    /// Construct a single-token GGUF decode owner with its exact scratch plan. QSA caches follow
+    /// [`gguf_qsa_cache_storage`]: fp16 by default, or f32 with the opt-in setting.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn new_gguf_decode_with_index(
         ctx: impl Into<Handle<'a, CudaContext>>,
@@ -688,10 +687,10 @@ impl<'a> FlashStep<'a> {
         self.gguf_decode
     }
 
-    /// True for a step built with the GGUF decode description ([`Self::new_gguf_decode`]): the
-    /// plan holds the decode scratch slot, and a native weight is projected on the owner's terms
-    /// (`project_native`, `project_exact`), one row. Any other step projects a native weight with
-    /// its own q8_1 pack ([`Self::project_native`]), as many rows as it holds.
+    /// True for a step built with the GGUF decode description ([`Self::new_gguf_decode`]). Its plan
+    /// holds the decode scratch slot. It projects one row of a native weight on the owner's terms
+    /// (`project_native`, `project_exact`). Any other step projects a native weight across all rows
+    /// it holds with its own q8_1 pack ([`Self::project_native`]).
     pub(super) fn gguf_decode_step(&self) -> bool {
         self.step_plan.index(Slot::GgufDecodeQ8).is_some()
     }
@@ -700,10 +699,10 @@ impl<'a> FlashStep<'a> {
     /// poison: a new sequence. Uses stream-ordered device-side `cudaMemsetAsync` via
     /// `DeviceBuffer::zero_at` with zero host staging and zero PCIe transfers.
     ///
-    /// With the prefix-resume switch armed, only the fixed state is zeroed (the recurrent
-    /// states, the conv rings, the PLE ring, the words and the raw-key ring): the QSA planes and
-    /// the indexer keys stay in place for a restore to rewind the valid length onto (see
-    /// [`StatePlan::is_position_state`] for why a fresh sequence never observes them).
+    /// With the prefix-resume switch armed, reset zeroes only the fixed state. Fixed state holds
+    /// recurrent states, conv rings, PLE ring, words, and raw-key ring. QSA planes and indexer keys
+    /// stay in place so a restore can rewind the valid length onto them. See
+    /// [`StatePlan::is_position_state`] for why a fresh sequence never observes them.
     pub(super) fn reset(&self) -> Result<(), EngError> {
         self.prefill_window.set(false);
         self.state_plan.reset_arena(
@@ -784,7 +783,7 @@ impl<'a> FlashStep<'a> {
         Ok(())
     }
 
-    /// Poisons the step when `result` is an error.
+    /// Poisons the step on an error `result`.
     fn poison_on<T>(&self, result: Result<T, EngError>) -> Result<T, EngError> {
         if result.is_err() {
             self.poisoned.set(true);
@@ -792,7 +791,7 @@ impl<'a> FlashStep<'a> {
         result
     }
 
-    /// True when an error has poisoned the step.
+    /// True for a step poisoned by an error.
     pub(super) fn is_poisoned(&self) -> bool {
         self.poisoned.get()
     }
@@ -838,7 +837,7 @@ impl<'a> FlashStep<'a> {
         range.buffer().range(range.offset() + at, bytes)
     }
 
-    /// `(slot, row)` alike: a byte range inside slot `slot` starting at `r * width` floats.
+    /// `(slot, row)` alike: a byte range inside slot `slot` from offset `r * width` floats.
     pub(super) fn slot_row_at(
         &self,
         slot: Slot,
@@ -883,7 +882,7 @@ impl<'a> FlashStep<'a> {
         params.buffer().range(params.offset() + OFFSET_STATUS, 4)
     }
 
-    /// The device buffer and offset the token start writes: the words block of the state arena.
+    /// The device buffer and offset that token entry writes: the words block of the state arena.
     pub(super) fn words_buffer(&self) -> Result<(&DeviceBuffer, usize), EngError> {
         let words = self.state_slot(StateSlot::Words)?;
         Ok((self.state.buffer(), words.offset()))
@@ -972,8 +971,8 @@ impl<'a> FlashStep<'a> {
         }
     }
 
-    /// A tensor kept as stored: F16 or BF16 with its dtype, or the Q8_0 blocks of a hyper matrix
-    /// with `Q80AndF16`, which only the hyper-connection kernels read.
+    /// A tensor kept as stored: F16 or BF16 with its dtype, or Q8_0 blocks of a hyper matrix
+    /// tagged `Q80AndF16`. Only the hyper-connection kernels read those blocks.
     pub(super) fn half(&self, name: &str) -> Result<(DeviceRange<'_>, HyperDtype), EngError> {
         half_of(&self.weights, name)
     }
@@ -1193,8 +1192,8 @@ impl<'a> FlashStep<'a> {
     }
 
     /// A projection stored as two half-precision tensors under `prefix.q` and `prefix.k` (the
-    /// GGUF indexer: queries then the key): two dense matvecs into the first and the last
-    /// columns of `out`.
+    /// GGUF indexer: queries then key). It runs two dense matvecs into the first and last columns
+    /// of `out`.
     fn project_dense_pair(
         &self,
         prefix: &str,
@@ -1518,8 +1517,8 @@ impl<'a> FlashStep<'a> {
         row.buffer().range(row.offset() + col * F32, width * F32)
     }
 
-    /// Whether a hyper site's weights pair other than by one dtype: its vectors (`norm`, `inject`)
-    /// F16 and its two matrices Q8_0, which the kernels of dtype `Q80AndF16` read as stored.
+    /// Whether a hyper site uses the mixed-dtype pairing: F16 vectors (`norm`, `inject`) and Q8_0
+    /// matrices. The kernels of dtype `Q80AndF16` read those matrices as stored.
     fn stored_q80(vectors: HyperDtype, matrices: [HyperDtype; 2], inject: HyperDtype) -> bool {
         let [down, up] = matrices;
         inject == vectors
@@ -1613,14 +1612,15 @@ impl<'a> FlashStep<'a> {
         }
     }
 
-    /// The buffers of the MoE block, views of the plan's slots: the block reads `Mixed(Mlp)` and
-    /// writes `BlockOut(Mlp)` (no residual: the hyper apply adds it to the stream).
+    /// The buffers of the MoE block as views of the plan's slots. The block reads
+    /// `Mixed(Mlp)` and writes `BlockOut(Mlp)` with no residual. The hyper apply adds that block
+    /// output to the stream.
     pub(super) fn moe_bufs(&self) -> Result<Exl3MoeBufs<'_>, EngError> {
         self.moe_bufs_at(0)
     }
 
-    /// The buffers of row `r` of the plan's multi-row slots: the split block runs one row at a
-    /// time (M1D lifts it), so a chunk loops it per row.
+    /// The buffers of row `r` in the plan's multi-row slots. The split block runs one row at a time
+    /// (M1D lifts it), so a chunk loops it per row.
     pub(super) fn moe_bufs_at(&self, r: usize) -> Result<Exl3MoeBufs<'_>, EngError> {
         let g = &self.geometry;
         let at = |slot: Slot, width: usize| -> Result<DeviceRange<'_>, EngError> {
@@ -1693,8 +1693,8 @@ impl<'a> FlashStep<'a> {
 
     // ------------------------------------------------------------------ layers and the tail
 
-    /// One layer at position `pos`, in the site order of the host reference. The PLE update, if
-    /// `layer` is the PLE layer, is the caller's to apply before this call.
+    /// One layer at position `pos`, in the site order of the host reference. For a `layer` that is
+    /// the PLE layer, the caller must apply the PLE update before this call.
     pub(super) fn run_layer(
         &self,
         layer: usize,
@@ -1883,9 +1883,9 @@ impl<'a> FlashStep<'a> {
         self.poison_on(result)
     }
 
-    /// Reads the status word behind the queued work (draining the stream's work up to here) and
-    /// turns a fault into an error; a nonzero status or a failed read poisons the step. Call it
-    /// after the last launch of a token, `head` included.
+    /// Drains the queued stream work up to here and reads the status word. It turns a fault into an
+    /// error. A nonzero status or failed read poisons the step. Call it after the last launch of a
+    /// token, including `head`.
     pub(super) fn finish_token(&self) -> Result<(), EngError> {
         let (status, flag) = self.poison_on(self.health())?;
         if status != 0 || flag != 0 {
@@ -1916,8 +1916,8 @@ impl<'a> FlashStep<'a> {
     }
 
     /// Queues `range` of the window's layers for the token at `pos`. Refuses a range outside the
-    /// window, and a range that crosses the PLE layer (see the module doc): the real path is two
-    /// calls, `0..ple_layer` and `ple_layer..layers`, with the host update between them.
+    /// window or crossing the PLE layer (see the module doc). The real path uses two calls,
+    /// `0..ple_layer` and `ple_layer..layers`, with the host update between them.
     pub(super) fn run_layers(
         &self,
         range: std::ops::Range<usize>,
@@ -2009,11 +2009,11 @@ impl<'a> FlashStep<'a> {
 
 /// The MoE block of a layer, as the step calls it between the MLP hyper read and its apply.
 ///
-/// `run` queues the block for one row on `launch.stream`: it reads `bufs.route.norm_row` (the
-/// hyper-mixed row, f32 `[hidden]`), writes the weighted picks plus the gated shared expert (no
-/// residual) to `bufs.route.resid_out`, and returns once that output is complete and ordered on the
-/// stream. `bufs.route.resid_in` is a zero row for the combine. It may wait on the stream and copy
-/// (a partial expert bank does on a miss); the step does not rely on it being non-blocking.
+/// `run` queues the block for one row on `launch.stream`. It reads `bufs.route.norm_row` (the
+/// hyper-mixed row, f32 `[hidden]`). It writes the weighted picks plus the gated shared expert (no
+/// residual) to `bufs.route.resid_out`. It returns after that output is complete and ordered on the
+/// stream. `bufs.route.resid_in` is a zero row for the combine. It may wait on the stream and copy,
+/// as a partial expert bank does on a miss. The step does not rely on it being non-blocking.
 pub(super) trait MoeBlock {
     /// `pos` is the token's position: one decode step is every layer's
     /// run at the same position. The disk-rung miss counter keys on it.
@@ -2027,8 +2027,8 @@ pub(super) trait MoeBlock {
     ) -> Result<(), EngError>;
 }
 
-/// A tensor of `weights` kept as stored: F16 or BF16 with its dtype, or the Q8_0 blocks of a
-/// hyper matrix with `Q80AndF16`, which only the hyper-connection kernels read.
+/// A tensor of `weights` kept as stored: F16 or BF16 with its dtype, or Q8_0 blocks of a hyper
+/// matrix tagged `Q80AndF16`. Only the hyper-connection kernels read those blocks.
 fn half_of<'w>(
     weights: &'w CudaWeights,
     name: &str,

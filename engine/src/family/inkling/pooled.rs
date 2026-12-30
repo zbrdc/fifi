@@ -1,9 +1,9 @@
 //! Shared [`PooledDeviceStep`] adapter migrating Inkling-2 CUDA onto [`PooledStepHost`] and
 //! [`PooledSessions`] without introducing a family-specific scheduler or batching/cache layer.
 //!
-//! Pure VRAM funding admission, switch resolution (`FIFI_STEP_POOLED_SESSIONS`), and
-//! [`PlanDecision`] provenance compile and test on all targets; CUDA execution activates under
-//! `native-cuda` on Linux when resident attention and pooled execution are armed.
+//! Pure VRAM funding admission, switch resolution (`FIFI_STEP_POOLED_SESSIONS`),
+//! and [`PlanDecision`] provenance compile and test on all targets. CUDA execution activates under
+//! `native-cuda` on Linux with resident attention and pooled execution armed.
 
 use crate::EngError;
 use crate::env_switch::parse_auto_or_bool_env as read_env;
@@ -18,8 +18,8 @@ pub(crate) const DEFAULT_INKLING_POOLED_MAX_SEQS: usize =
     crate::family::seq_plan::GLOBAL_SESSION_TARGET;
 
 /// Resolves the shared `FIFI_STEP_POOLED_SESSIONS` preference for Inkling-2 CUDA:
-/// - unset, blank, or `"auto"` uses the global memory-funded pooled path (falls back to one
-///   session when the card funds only one).
+/// - unset, blank, or `"auto"` uses the global memory-funded pooled path (falls back to one session
+///   on a card that funds only one).
 /// - explicit `1|true|on|yes` forces pooled serving.
 /// - explicit `0|false|off|no` rolls back to `SerialDecode`.
 pub(crate) fn inkling_pooled_preference() -> Result<Option<bool>, EngError> {
@@ -28,12 +28,12 @@ pub(crate) fn inkling_pooled_preference() -> Result<Option<bool>, EngError> {
         .map_err(EngError::BadRequest)
 }
 
-/// Computes the maximum number of concurrent Inkling-2 CUDA sessions safely funded by post-weight
-/// free VRAM while preserving the full single-session `CellPool(ceiling)` growth budget, one idle
-/// placeholder part at `INITIAL_CELLS`, and `headroom_bytes`.
+/// Computes the maximum number of concurrent Inkling-2 CUDA sessions that post-weight free VRAM
+/// safely funds. This calculation keeps the full single-session `CellPool(ceiling)` growth budget,
+/// one idle placeholder part at `INITIAL_CELLS`, and `headroom_bytes`.
 ///
-/// Assumes part 0 (`local_kv_bytes + global_at_init`) is already allocated on the device when
-/// `free_after_part0` is sampled.
+/// Assumes part 0 (`local_kv_bytes + global_at_init`) is already allocated on the device at the
+/// time of `free_after_part0` sampling.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn compute_inkling_funded_sessions(
     free_after_part0: u64,

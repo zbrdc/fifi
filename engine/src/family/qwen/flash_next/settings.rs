@@ -37,46 +37,49 @@ pub struct FlashOptions {
     /// Records speculative next-layer expert hints in one-token steps. The default is false.
     /// Hints do not stage storage or change routing.
     pub(crate) expert_prefetch: Option<bool>,
-    /// Serves the model on a CUDA card (a `native-cuda` Linux build). The default is true in a
-    /// build that has the CUDA decoder (when neither `cache_limit_bytes` nor `prefill_budget_bytes`
-    /// names the MLX arm) and false elsewhere; `false` on a CUDA build refuses to
-    /// serve Flash-Next. When true, `cache_limit_bytes` (an MLX allocator key) is not required and is refused if set.
+    /// Serves the model on a CUDA card (a `native-cuda` Linux build). The default is true for a
+    /// build with the CUDA decoder where neither `cache_limit_bytes` nor `prefill_budget_bytes`
+    /// names the MLX arm. The default is false elsewhere. `false` on a CUDA build refuses to serve
+    /// Flash-Next. A true value does not require `cache_limit_bytes` (an MLX allocator key),
+    /// and the parser refuses a set value.
     pub(crate) cuda_decode: Option<bool>,
-    /// CUDA GGUF only: concurrent decode sessions hosted by the pooled executor. Positive;
-    /// unset is one. With a value above one the step plan is sized for an exact shared decode
-    /// window of up to eight rows; the window driver chunks larger counts into exact chunks,
-    /// keeping stateful mixer and routed-expert execution per row.
+    /// CUDA GGUF only: concurrent decode sessions hosted by the pooled executor. The value must be
+    /// positive. An unset value means one. For a value above one, the step plan sizes an exact
+    /// shared decode window of up to eight rows. The window driver splits larger counts into exact
+    /// chunks and keeps stateful mixer and routed-expert execution per row.
     pub(crate) max_seqs: Option<u32>,
     /// CUDA only: the positions the K/V caches hold, a multiple of 4 from 4 to 262144. Unset, the
     /// memory plan chooses it at start. The load refuses a context the card cannot hold next to
     /// the trunk.
     pub(crate) context: Option<u32>,
-    /// CUDA only: how the K/V is stored on the card. Default `f16`; `int8` has no attention
-    /// kernel yet and the settings refuse it.
+    /// CUDA only: how the card stores K/V. The default is `f16`. `int8` has no attention kernel
+    /// yet, so the settings refuse it.
     pub(crate) kv_format: Option<KvFormatName>,
     /// CUDA only: routed-expert slots per layer in video memory, from 11 to 512.
     /// Staged GGUF builds this many slots (default: `top_k + 1`). Other paths plan a minimum.
     pub(crate) slots: Option<u32>,
-    /// CUDA only: rows of one device step during prefill, 1 to 2,048. The unset default is
-    /// 256, the qualified shared width; an explicit `1` selects the per-token prefill
-    /// (the decode shape, served by the single-row path).
+    /// CUDA only: rows of one device step during prefill, 1 to 2,048. The unset default is 256, the
+    /// qualified shared width. An explicit `1` selects the per-token prefill (the decode shape,
+    /// served by the single-row path).
     pub(crate) prefill_rows: Option<u32>,
-    /// CUDA only, shared prefill path only: the chunked-prefill row count at and above which
-    /// an active prefill ring serves the whole chunk; below it the bank's union-admit path
-    /// serves. The legacy (non-shared) path ignores this key and always streams the ring.
-    /// A value above `prefill_rows` never engages the ring (every chunk is below it). Default 32.
+    /// CUDA only, shared prefill path only: the chunked-prefill row count threshold for an active
+    /// prefill ring. At or above this count, the ring serves the whole chunk. Below this count, the
+    /// bank's union-admit path serves. The legacy (non-shared) path ignores this key and always
+    /// streams the ring. A value above `prefill_rows` never engages the ring because every chunk is
+    /// below it. The default is 32.
     pub(crate) ring_rows: Option<u32>,
-    /// CUDA only: the popularity profile file of the expert bank. A load reads it for a
-    /// rank-ordered initial fill, and the bank rewrites it with its own usage counts on shutdown,
-    /// so the next start of the same entry serves warm. A file that does not exist yet is a cold
-    /// start (identity fill); a file that exists but does not parse is refused. Needs
-    /// `cuda_decode`.
+    /// CUDA only: the popularity profile file of the expert bank. A load reads the file for
+    /// a rank-ordered initial fill. On shutdown, the bank rewrites the file with its own
+    /// usage counts, so the next start of the same entry serves warm. A missing file gives a
+    /// cold start (identity fill). A file that exists and does not parse causes a refusal.
+    /// Needs `cuda_decode`.
     pub(crate) expert_stats: Option<PathBuf>,
 }
 
 impl FlashOptions {
-    /// These options with the default of `cuda_decode` given: on a build with the CUDA decoder
-    /// (`cuda_default`) an unset value is the card, unless an MLX allocator key names the MLX arm.
+    /// These options with the default of `cuda_decode` given. On a build with the CUDA decoder
+    /// (`cuda_default`), an unset value selects the card except where an MLX allocator key names
+    /// the MLX arm.
     pub(in crate::family::qwen::flash_next) fn card_default(&self, cuda_default: bool) -> Self {
         // The MLX allocator keys name the MLX arm, so they keep an entry off the card.
         let mlx_keys = self.cache_limit_bytes.is_some() || self.prefill_budget_bytes.is_some();
@@ -108,7 +111,7 @@ impl KvFormatName {
     }
 }
 
-/// The CUDA decoder's own settings, present only when `cuda_decode` is on.
+/// The CUDA decoder's own settings, present only with `cuda_decode` on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CudaSettings {
     pub(crate) context: u32,
@@ -119,8 +122,8 @@ pub(crate) struct CudaSettings {
     pub(crate) expert_stats: Option<PathBuf>,
     /// Rows of one device prefill step (1 = the decode shape). From `prefill_rows`.
     pub(crate) prefill_rows: u32,
-    /// The row threshold of the prefill ring (from `ring_rows`, default 32); the shared
-    /// prefill path only, the legacy path always streams the ring.
+    /// The row threshold of the prefill ring (from `ring_rows`, default 32). This applies to the
+    /// shared prefill path only. The legacy path always streams the ring.
     pub(crate) ring_rows: u32,
 }
 
@@ -134,7 +137,7 @@ pub(crate) const MAX_CUDA_CONTEXT: u32 = 262_144;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 const BANK_SHARE_GIVEN_PERCENT: usize = 10;
 
-/// The context the CUDA decoder serves when the config sets none, and what it was chosen from.
+/// The context the CUDA decoder serves for a config without one, and the basis for that choice.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DefaultContext {
@@ -145,12 +148,12 @@ pub(super) struct DefaultContext {
     pub(super) baseline_slots: usize,
 }
 
-/// The longest context, a multiple of 1024 (or `cap` itself), at which the bank keeps at least
-/// `BANK_SHARE_GIVEN_PERCENT` percent fewer slots than at [`DEFAULT_CUDA_CONTEXT`] and not
-/// fewer than `min_slots`. `slots_at` is the memory plan: the slots per layer a context leaves,
-/// `None` when the plan refuses it; a longer context never leaves more. `cap` is the model's
-/// maximum. `None` when not even the baseline context fits, so the load then reports the plan's
-/// own refusal for it.
+/// The longest context, a multiple of 1024 (or `cap` itself), where the bank keeps at least
+/// `BANK_SHARE_GIVEN_PERCENT` percent fewer slots than at [`DEFAULT_CUDA_CONTEXT`]. The bank also
+/// keeps at least `min_slots` there. `slots_at` is the memory plan: the slots per layer a context
+/// leaves, or `None` for a context the plan refuses. A longer context never leaves more slots.
+/// `cap` is the model's maximum. Returns `None` for a baseline context that does not fit, so the
+/// load then reports the plan's own refusal for it.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(super) fn default_context(
     slots_at: &dyn Fn(u32) -> Option<usize>,
@@ -177,8 +180,8 @@ pub(super) fn default_context(
     })
 }
 
-/// The model's maximum positions from its `config.json` (`max_position_embeddings`, in the
-/// text configuration when there is one).
+/// The model's maximum positions from its `config.json` (`max_position_embeddings`, in the text
+/// configuration for models that have one).
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(super) fn max_positions(config: &[u8]) -> Option<u32> {
     let root = serde_json::from_slice::<serde_json::Value>(config).ok()?;
@@ -186,8 +189,8 @@ pub(super) fn max_positions(config: &[u8]) -> Option<u32> {
     let value = text.get("max_position_embeddings")?.as_u64()?;
     u32::try_from(value).ok().filter(|&value| value > 0)
 }
-/// Default row threshold of the prefill ring (`ring_rows`): on the shared prefill path,
-/// chunks at or above it take the ring's whole-chunk path, chunks below it the bank's
+/// Default row threshold of the prefill ring (`ring_rows`). On the shared prefill path, chunks at
+/// or above this threshold take the ring's whole-chunk path. Chunks below it take the bank's
 /// union-admit path.
 pub(crate) const DEFAULT_RING_ROWS: u32 = 32;
 
@@ -218,8 +221,9 @@ pub struct FlashEnv {
     pub(crate) cache_limit: Option<String>,
     /// `FIFI_FLASH_NEXT_GGUF`, the switch of the unqualified GGUF start.
     pub(crate) gguf_start: Option<String>,
-    /// `INFERENCE_FLASH_NEXT_GGUF_SERVE`, the raw text; [`FlashEnv::gguf_serve`] parses it. A value
-    /// that is not UTF-8 is kept as a placeholder so the parser refuses it, never reads it as unset.
+    /// `INFERENCE_FLASH_NEXT_GGUF_SERVE`, the raw text. [`FlashEnv::gguf_serve`] parses this value.
+    /// A non-UTF-8 value stays as a placeholder, so the parser refuses it and never reads it
+    /// as unset.
     pub(crate) gguf_serve: Option<String>,
 }
 
@@ -245,16 +249,17 @@ impl FlashEnv {
         self.gguf_start.as_deref() == Some("1")
     }
 
-    /// Whether [`GGUF_SERVE`] is on; any set value other than the enable words is refused.
+    /// Whether [`GGUF_SERVE`] is on. The parser refuses any set value other than the enable words.
     pub(crate) fn gguf_serve(&self) -> Result<bool, EngError> {
         gguf_serve_text(self.gguf_serve.as_deref())
     }
 }
 
-/// The default-off polarity of [`GGUF_SERVE`]: unset is off; `1`, `true` or `on` (trimmed and
-/// case-folded, the engine's enable words through `env_switch::env_allows_value`) is on; every
-/// other set value, the disable words included, is refused, so a typo never reads as a choice.
-/// The text core is split out so the rule is testable without the process environment.
+/// The default-off polarity of [`GGUF_SERVE`]. An unset value is off. The values `1`, `true`,
+/// or `on` are on (trimmed and case-folded, the engine's enable words through
+/// `env_switch::env_allows_value`). Every other set value, including disable words, is refused,
+/// so a typo never reads as a choice. The text core is separate so tests can run the rule without
+/// the process environment.
 pub(super) fn gguf_serve_text(raw: Option<&str>) -> Result<bool, EngError> {
     const ACCEPTED: &str = "must be unset, \"1\", \"true\" or \"on\"";
     match raw {
@@ -275,11 +280,11 @@ pub struct FlashSettings {
     /// `generation_config.json`.
     pub(crate) tokenizer_dir: PathBuf,
     pub(crate) manifest: PathBuf,
-    /// True when neither the config nor the environment named the manifest and it was found
+    /// True for a manifest not named by the config or environment, found
     /// as `download-manifest.json` in the model or tokenizer directory.
     pub(crate) manifest_found_in_pack: bool,
-    /// True when the CUDA decoder is on and the config sets no `context`: the memory plan
-    /// chooses it at start (`default_context`) and `cuda.context` holds the placeholder.
+    /// True with the CUDA decoder on and no `context` set in the config. The memory plan chooses it
+    /// at start (`default_context`), and `cuda.context` holds the placeholder.
     pub(crate) context_auto: bool,
     /// The MLX allocator cache limit in bytes (0 with the CUDA decoder, which ignores it).
     pub(crate) cache_limit: u64,
@@ -288,7 +293,7 @@ pub struct FlashSettings {
     pub(crate) prefill_chunk: u32,
     /// The default-off expert hint seam. It performs no prefetch I/O in this slice.
     pub(crate) expert_prefetch: bool,
-    /// The CUDA decoder, when `cuda_decode` is on.
+    /// The CUDA decoder, present with `cuda_decode` on.
     pub(crate) cuda: Option<CudaSettings>,
 }
 
@@ -317,11 +322,11 @@ fn bounded(key: &str, value: u32, low: u32, high: u32) -> Result<u32, EngError> 
 }
 
 /// The settings of a GGUF entry that its CUDA start (`load/gguf/start.rs`) cannot read off
-/// `FlashOptions`: the artifact manifest that pins the tokenizer files, looked up exactly as a
-/// pack's (the key, the environment, then `download-manifest.json` in the model or the tokenizer
-/// directory), and the tokenizer vocabulary size and the prefill chunk with the defaults a pack
-/// takes. A GGUF directory ships no manifest, so the start refuses, naming where it looked, until
-/// one is supplied through those fallbacks.
+/// `FlashOptions`. They include the artifact manifest that pins the tokenizer files. The lookup
+/// matches a pack: the key, the environment, then `download-manifest.json` in the model
+/// or tokenizer directory. They also include the tokenizer vocabulary size and the prefill chunk
+/// with a pack's defaults. A GGUF directory ships no manifest, so the start refuses and names
+/// where it looked until those fallbacks supply one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GgufStartSettings {
     pub(super) manifest: PathBuf,
@@ -422,11 +427,10 @@ fn manifest_path(
     )))
 }
 
-/// The ring budget from its environment variable's value, shared by the
-/// loader and the preflight rows: unset is off (0) and a value that is not
-/// a byte count refuses with the loader's own text, byte for byte. The
-/// value is the raw budget — the plan ring and the reserved-bytes line
-/// consume it as-is; only the free-memory carve saturates against it.
+/// The ring budget from its environment variable's value, shared by the loader and the preflight
+/// rows. An unset value is off (0). A value that is not a byte count refuses with the loader's own
+/// text, byte for byte. The value is the raw budget, which the plan ring and the reserved-bytes
+/// line consume as-is. Only the free-memory carve saturates against it.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn ring_budget_bytes(spec: Option<&str>) -> Result<u64, EngError> {
     match spec {
@@ -437,12 +441,11 @@ pub(crate) fn ring_budget_bytes(spec: Option<&str>) -> Result<u64, EngError> {
     }
 }
 
-/// The one whole-record rule both the loader's ring build and the tuner's
-/// ring candidate read: how many whole expert records a byte budget buys,
-/// capped at `cap_records` — the loader's twice-the-streamed horizon. The
-/// loader sizes the ring's slots with it; the tuner shows the same capped
-/// rule over the free VRAM, so the plan and the start cannot disagree on
-/// the arithmetic.
+/// The one whole-record rule shared by the loader's ring build and the tuner's ring candidate.
+/// It counts the whole expert records a byte budget buys, capped at `cap_records` (the
+/// loader's twice-the-streamed horizon). The loader sizes the ring's slots with this rule. The
+/// tuner shows the same capped rule over free VRAM, so the plan and the start cannot disagree
+/// on the arithmetic.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(super) fn ring_record_count(budget_bytes: u64, record_bytes: u64, cap_records: u64) -> u64 {
     budget_bytes
@@ -451,8 +454,8 @@ pub(super) fn ring_record_count(budget_bytes: u64, record_bytes: u64, cap_record
         .min(cap_records)
 }
 
-/// The CUDA keys. Absent when `cuda_decode` is off; the keys are then refused if present, so a
-/// misspelt switch cannot leave an operator believing the card is in use.
+/// The CUDA keys, absent with `cuda_decode` off. Any present key is then refused, so a misspelt
+/// switch cannot leave an operator believing the card is in use.
 pub(super) fn cuda_settings(options: &FlashOptions) -> Result<Option<CudaSettings>, EngError> {
     if !options.cuda_decode.unwrap_or(false) {
         let stray = [
@@ -575,8 +578,8 @@ impl FlashSettings {
         )
     }
 
-    /// `new` with the default of `cuda_decode` given: a build with the CUDA decoder serves on
-    /// the card unless the entry says `cuda_decode: false` or sets an MLX allocator key.
+    /// `new` with the default of `cuda_decode` given. A build with the CUDA decoder serves on the
+    /// card except for an entry with `cuda_decode: false` or an MLX allocator key.
     fn with_cuda_default(
         model_dir: &Path,
         tokenizer_dir: &Path,
@@ -638,16 +641,16 @@ impl FlashSettings {
     }
 }
 
-/// Whether CUDA prefill reads each chunk's distinct n-gram rows through the row pool. On by
-/// default; `INFERENCE_FLASH_NEXT_NGRAM_BULK=0` reads them one token at a time and `1` names the
-/// default. Strict: any other set value, a non-text value included, is refused.
+/// Whether CUDA prefill reads each chunk's distinct n-gram rows through the row pool. This option
+/// is on by default. `INFERENCE_FLASH_NEXT_NGRAM_BULK=0` reads them one token at a time, and `1`
+/// names the default. Strict: any other set value, a non-text value included, is refused.
 pub(super) fn ngram_bulk() -> Result<bool, EngError> {
     let raw = std::env::var_os("INFERENCE_FLASH_NEXT_NGRAM_BULK");
     ngram_bulk_text(raw.as_ref().map(|value| value.to_string_lossy()).as_deref())
 }
 
-/// The text core of [`ngram_bulk`], split out so the strict rule is testable: this crate denies
-/// `unsafe_code`, so a test cannot carry the variable into the env reader itself.
+/// The text core of [`ngram_bulk`], kept separate so tests can cover the strict rule. This crate
+/// denies `unsafe_code`, so a test cannot pass the variable into the env reader itself.
 pub(super) fn ngram_bulk_text(raw: Option<&str>) -> Result<bool, EngError> {
     match raw {
         None | Some("1") => Ok(true),
@@ -671,9 +674,8 @@ pub(super) fn ple_device() -> Result<bool, EngError> {
     )
 }
 
-/// The text core of [`ple_device`], split out so the strict rule is
-/// testable: this crate denies `unsafe_code`, so a test cannot carry the
-/// variable into the env reader itself.
+/// The text core of [`ple_device`], kept separate so tests can cover the strict rule. This crate
+/// denies `unsafe_code`, so a test cannot pass the variable into the env reader itself.
 pub(super) fn ple_device_text(raw: Option<&str>) -> Result<bool, EngError> {
     match raw {
         Some("1") => Ok(true),
@@ -684,12 +686,11 @@ pub(super) fn ple_device_text(raw: Option<&str>) -> Result<bool, EngError> {
     }
 }
 
-/// Whether chunked prefill batches its two PLE host projections into one blocked product per
-/// chunk (`INFERENCE_FLASH_NEXT_PLE_BATCH=1` opts in): the chunk's embeddings project at once —
-/// the 131 MB of weight matrices stream once per token block instead of once per token — and
-/// each row's pair then feeds the unchanged host step through the fixed projection, so the
-/// numbers stay bit-identical to the per-token path. Strict: any set value other than `1` is
-/// refused.
+/// Whether chunked prefill batches its two PLE host projections into one blocked product per chunk
+/// (`INFERENCE_FLASH_NEXT_PLE_BATCH=1` opts in). The chunk's embeddings project at once, so the
+/// 131 MB of weight matrices stream once per token block instead of once per token. Each row's pair
+/// then feeds the unchanged host step through the fixed projection. Thus the numbers stay
+/// bit-identical to the per-token path. Strict: any set value other than `1` is refused.
 pub(super) fn ple_batch() -> Result<bool, EngError> {
     ple_batch_text(
         std::env::var("INFERENCE_FLASH_NEXT_PLE_BATCH")
@@ -698,9 +699,8 @@ pub(super) fn ple_batch() -> Result<bool, EngError> {
     )
 }
 
-/// The text core of [`ple_batch`], split out so the strict rule is
-/// testable: this crate denies `unsafe_code`, so a test cannot carry the
-/// variable into the env reader itself.
+/// The text core of [`ple_batch`], kept separate so tests can cover the strict rule. This crate
+/// denies `unsafe_code`, so a test cannot pass the variable into the env reader itself.
 pub(super) fn ple_batch_text(raw: Option<&str>) -> Result<bool, EngError> {
     match raw {
         Some("1") => Ok(true),

@@ -2,12 +2,12 @@
 //! Activations and results stay in device buffers between launches.
 //!
 //! [`CudaContext::dense_gemv`] queues one kernel on a [`DeviceStream`] and returns. It allocates
-//! nothing, copies nothing and never synchronizes; a fault in the queued work surfaces at the next
+//! nothing, copies nothing and never synchronizes. A fault in the queued work surfaces at the next
 //! synchronize of the stream. `ld_y` lets the result land inside a wider row.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a status from the
-//! native layer other than an allocation failure latches the backend terminal. A refused call
-//! changes nothing.
+//! Every refusal is a `BadRequest` and happens before any native call. The reason is that any
+//! status from the native layer other than an allocation failure latches the backend terminal. A
+//! refused call changes nothing.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
@@ -21,8 +21,8 @@ use crate::kernels::cuda::native::resident::dense_gemv::{
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 use crate::weights::GgufType;
 
-/// `m` activation rows of `cols` values at stride `ld_x`, against a weight of `rows` rows of
-/// `cols` values; `rows` results per activation row at stride `ld_y`.
+/// `m` activation rows of `cols` values at stride `ld_x`, against a weight of `rows` rows of `cols`
+/// values. The shape produces `rows` results per activation row at stride `ld_y`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DenseGemvShape {
     pub(crate) m: usize,
@@ -57,8 +57,8 @@ impl DenseGemvShape {
     }
 }
 
-/// One launch: `w` `[rows][cols]` of `dtype` and `x` f32 are read; `y` f32 is written, element
-/// `[t][r]` at `t * ld_y + r`, and no other element of it is touched.
+/// One launch reads `w` `[rows][cols]` of `dtype` and `x` f32. It writes `y` f32, element `[t][r]`
+/// at `t * ld_y + r`, and touches no other element of it.
 #[derive(Clone, Copy)]
 pub(crate) struct DenseGemvCall<'b> {
     pub(crate) shape: DenseGemvShape,
@@ -147,8 +147,8 @@ fn group_kernel(
     Ok((kernel, need))
 }
 
-/// The fused and weight-visit kernels a context's dense matvec may take. A context starts with
-/// both off; the session that owns it sets them.
+/// The fused and weight-visit kernels a context's dense matvec may take. A new context has both
+/// off. The session that owns it sets them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DenseGroupPolicy {
     /// One launch for the six or eight attention matvecs of a decode step, and one per
@@ -156,9 +156,9 @@ pub(crate) struct DenseGroupPolicy {
     pub(crate) decode_split: bool,
     /// The weight-visit kernels: measured shapes read their weights once for all rows.
     pub(crate) weight_visit: bool,
-    /// The split decode path's NVFP4 down projection stages a block's eight rows as one
-    /// contiguous span (`FIFI_INKLING_CUDA_NVFP4_DOWN_COOP`, default on; `0`, `false`, `off`, `no`
-    /// and any unrecognized value roll back).
+    /// The split decode path's NVFP4 down projection stages a block's eight rows as one contiguous
+    /// span. Its switch is `FIFI_INKLING_CUDA_NVFP4_DOWN_COOP` (default on). `0`, `false`, `off`,
+    /// `no`, and any unrecognized value roll back.
     pub(crate) nvfp4_down_coop: bool,
 }
 
@@ -173,9 +173,10 @@ fn invalid_shape(shape: DenseGemvShape) -> EngError {
 impl CudaContext {
     /// Queues the matvec of `call.shape.m` activation rows on `stream`.
     ///
-    /// Returns `BadRequest` for a stream or buffer of another adapter, for a shape outside the
-    /// limits, for a short or misaligned range (F32 uses 4-byte alignment, other weights use
-    /// 2-byte alignment), and for a `y` that overlaps `w` or `x`.
+    /// Returns `BadRequest` for a stream or buffer of another adapter, or for a shape outside the
+    /// limits. It also returns that error for a short or misaligned range (F32 uses 4-byte
+    /// alignment, other weights use 2-byte alignment). It returns that error for a `y`
+    /// that overlaps `w` or `x`.
     pub(crate) fn dense_gemv(
         &self,
         stream: &DeviceStream,
@@ -266,8 +267,8 @@ impl CudaContext {
         self.dense_gemv_group_impl(stream, calls, None, false, reuse, None)
     }
 
-    /// Selects Q8_0 row reuse for one attention projection; returns 0, 2, or 4. With
-    /// the policy's weight visit a measured Q8 shape takes the weight-visit kernel, which reads
+    /// Selects Q8_0 row reuse for one attention projection and returns 0, 2, or 4. With the
+    /// policy's weight visit, a measured Q8 shape takes the weight-visit kernel. That kernel reads
     /// the weights once for all rows, and the result is that row count.
     pub(crate) fn dense_gemv_with_q8_row_reuse(
         &self,
@@ -284,11 +285,11 @@ impl CudaContext {
         })
     }
 
-    /// Queues the group in order. Where supported, an explicit row threshold permits WMMA
-    /// (F16 operands, F32 accumulation); only the remaining ordinary GEMVs may opt into exact
-    /// F32 expert tiling. Grouped launchers validate all calls before the first enqueue,
-    /// including capacity, alignment, overlap and adapter ownership. They count actual
-    /// enqueues and never retry a native launch failure.
+    /// Queues the group in order. Where supported, an explicit row threshold permits WMMA (F16
+    /// operands, F32 accumulation). Only the remaining ordinary GEMVs may opt into exact F32 expert
+    /// tiling. Grouped launchers validate all calls before the first enqueue, including capacity,
+    /// alignment, overlap and adapter ownership. They count actual enqueues and never retry a
+    /// native launch failure.
     pub(crate) fn dense_gemv_group_with_tiles(
         &self,
         stream: &DeviceStream,
@@ -306,8 +307,8 @@ impl CudaContext {
         )
     }
 
-    /// `scratch` is a dead arena span throughout this expert stage, never another
-    /// call's operand. Decline the optimization if any range aliases it.
+    /// `scratch` is a dead arena span throughout this expert stage, never another call's operand.
+    /// Decline the optimization for any range that aliases it.
     pub(crate) fn dense_gemv_group_with_panels(
         &self,
         stream: &DeviceStream,
@@ -489,10 +490,9 @@ impl CudaContext {
     }
 }
 
-/// Whether Ampere TF32 Tensor Core prefill GEMM is enabled for `F32`/`BF16`/`F16` weights
-/// (`m >= 16`): fail-safe default on via shared `crate::env_switch::env_allows_default_on`
-/// (absent or `1`/`true`/`on` keeps TF32 enabled; `0`/`false`/`off` or malformed rolls back
-/// to SIMT FP32).
+/// Reports whether `F32`/`BF16`/`F16` weights (`m >= 16`) use Ampere TF32 Tensor Core prefill GEMM.
+/// It has a fail-safe default of on via shared `crate::env_switch::env_allows_default_on`. Absent
+/// or `1`/`true`/`on` keeps TF32 enabled. `0`/`false`/`off` or malformed rolls back to SIMT FP32.
 pub(crate) fn fp_tc_enabled() -> bool {
     crate::env_switch::env_allows_default_on("FIFI_CUDA_GEMM_FP_TC")
 }

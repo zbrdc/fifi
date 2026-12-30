@@ -105,13 +105,13 @@ pub const FLASH_NEXT_PROTOCOL: ChatProtocol = ChatProtocol {
     verification: QWEN_PROTOCOL.verification,
 };
 
-/// Qwen4-35B-A3B (`enable_thinking` + `reasoning_effort` `xhigh`/`high`/`low`, the template's own
-/// names; the template's default is `high`). The next shape shares Flash-Next's calls and history
-/// except that its data is ordinary: the model card's documented usage has a user turn end in a
-/// text `<think>`, which must reach the model as text, not as the control token. Its framing is
-/// its template's own: the generation prompt ends with `<think>` and no newline, and thinking
-/// off renders `<think></think>` with nothing between. The starter binds this protocol from the
-/// checkpoint's geometry.
+/// Qwen4-35B-A3B uses `enable_thinking` + `reasoning_effort` `xhigh`/`high`/`low`, the template's
+/// own names. The template's default is `high`. The next shape shares Flash-Next's calls
+/// and history except that its data is ordinary. The model card's documented usage has a user turn
+/// end in a text `<think>`. That marker must reach the model as text, not as the control token. Its
+/// framing is its template's own. The generation prompt ends with `<think>` and no newline,
+/// and thinking off renders `<think></think>` with nothing between. The starter binds this protocol
+/// from the checkpoint's geometry.
 pub const QWEN4_PROTOCOL: ChatProtocol = ChatProtocol {
     name: "qwen4",
     thinking: ThinkingSchema::FlagAndNamedEfforts {
@@ -204,9 +204,9 @@ pub const MINICPM5_PROTOCOL: ChatProtocol = ChatProtocol {
 
 const MINICPM5_REQUIRED_TOKENS: &[&str] = &["<think>", "</think>", "<|im_start|>", "<|im_end|>"];
 
-/// The file marks `<think>`/`</think>` as plain added tokens (ids 8 and 9, decode through
-/// BPE) and the tool-call markup `<function`, `</function>`, `<param`, `</param>` as
-/// special (ids 18 to 21); only the special four resolve as preserved markers.
+/// The file marks `<think>`/`</think>` as plain added tokens (ids 8 and 9, decode through BPE). It
+/// marks the tool-call markup `<function`, `</function>`, `<param`, `</param>` as special (ids
+/// 18 to 21). Only the special four resolve as preserved markers.
 const MINICPM5_PRESERVED_TOKENS: &[&str] = &[
     "<think>",
     "</think>",
@@ -314,8 +314,9 @@ pub const INKLING_MINI_PROTOCOL: ChatProtocol = inkling_protocol(false);
 /// Inkling 2 Loop (`inkling2_loop`: thinking default-off until qualified, explicit toggles/efforts active).
 pub const INKLING_LOOP_PROTOCOL: ChatProtocol = inkling_protocol(true);
 
-/// Mellum 2.1 (`mellum2_1`: ChatML `<think>`/`</think>` with model-emitted `<think>` when
-/// `enable_thinking` is on, empty `<think>\n\n</think>\n\n` when off, and JSON `<tool_call>`).
+/// Mellum 2.1 (`mellum2_1`): ChatML `<think>`/`</think>`. It uses model-emitted `<think>` with
+/// `enable_thinking` on, empty `<think>\n\n</think>\n\n` with that flag off,
+/// and JSON `<tool_call>`.
 pub const MELLUM_PROTOCOL: ChatProtocol = ChatProtocol {
     name: "mellum",
     thinking: ThinkingSchema::BooleanFlag { default_on: true },
@@ -347,12 +348,13 @@ pub const MELLUM_PROTOCOL: ChatProtocol = ChatProtocol {
     },
 };
 
-/// Canonical Mistral v15 chat template for NemoChonk (the GGUF header's stub is refused in favor
-/// of this renderer, which mirrors `mistral_common` v15 and the pinned checkpoint's
-/// `tekken.json` `model_settings_builder`: `reasoning_effort` `low`/`high`/`max`, default
-/// `high`, `accepts_none` for an omitted setting, corroborated by the official checkpoint
-/// README table `Low / High / Max (default: High)`. The vLLM fork README's default-`low`
-/// note and a local `none`/`high` template are not authoritative and are not used).
+/// Canonical Mistral v15 chat template for NemoChonk. The GGUF header's stub is refused in favor of
+/// this renderer. This renderer mirrors `mistral_common` v15 and the pinned checkpoint's
+/// `tekken.json` `model_settings_builder`. Those settings are `reasoning_effort`
+/// `low`/`high`/`max`, default `high`, and `accepts_none` for an omitted setting. The official
+/// checkpoint README table `Low / High / Max (default: High)` corroborates them. The vLLM fork
+/// README's default-`low` note and a local `none`/`high` template are not authoritative and are
+/// not used.
 pub const NEMOCHONK_TEMPLATE: &str = include_str!("nemochonk/chat_template.jinja");
 
 const NEMOCHONK_PRESERVED_TOKENS: &[&str] = &["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"];
@@ -374,9 +376,9 @@ const NEMOCHONK_REQUIRED_TOKENS: &[&str] = &[
     "[/MODEL_SETTINGS]",
 ];
 
-/// NemoChonk Nano (`reasoning_effort` `low`/`high`/`max`, default `high`, always reasoning,
-/// pinned to the official checkpoint `tekken.json` `model_settings_builder`; Mistral v15
-/// tool syntax `[TOOL_CALLS]name[ARGS]{...}` with no call ids in history).
+/// NemoChonk Nano (`reasoning_effort` `low`/`high`/`max`, default `high`, always reasoning). This
+/// protocol is pinned to the official checkpoint `tekken.json` `model_settings_builder`. It uses
+/// Mistral v15 tool syntax `[TOOL_CALLS]name[ARGS]{...}` with no call ids in history.
 pub const NEMOCHONK_PROTOCOL: ChatProtocol = ChatProtocol {
     name: "nemochonk",
     thinking: ThinkingSchema::EffortOnly {
@@ -458,16 +460,16 @@ pub const MUSE_GLIMMER_PROTOCOL: ChatProtocol = ChatProtocol {
     },
 };
 
-/// Resolves the authoritative [`ChatProtocol`] for any canonical `fifisrv` family identifier.
-/// For a starter that serves more than one model of its lineage this is the first of
-/// [`protocols_for_family`]; the starter binds the checkpoint's own.
+/// Resolves the authoritative [`ChatProtocol`] for any canonical `fifisrv` family identifier. For a
+/// starter that serves more than one model of its lineage, this is the first of
+/// [`protocols_for_family`]. The starter binds the checkpoint's own.
 pub fn protocol_for_family(family: &str) -> Option<ChatProtocol> {
     protocols_for_family(family).first().copied()
 }
 
-/// Every [`ChatProtocol`] a started engine of `family` may have bound: one, except for a starter
-/// that serves more than one model of its lineage (the Qwen next shape: Flash-Next and Qwen4),
-/// where the starter binds the protocol of the checkpoint it loaded.
+/// Every [`ChatProtocol`] a started engine of `family` may have bound. There is one, except for a
+/// starter that serves more than one model of its lineage (the Qwen next shape: Flash-Next
+/// and Qwen4). For that starter, the starter binds the protocol of the checkpoint it loaded.
 pub fn protocols_for_family(family: &str) -> &'static [ChatProtocol] {
     match family {
         "qwen3_6_35b_a3b" | "qwen3_8_27b_dense" | "sensenova" | "sensenova_decision"

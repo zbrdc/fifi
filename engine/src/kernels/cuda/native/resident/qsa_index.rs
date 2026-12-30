@@ -4,12 +4,12 @@
 //! `allow(unsafe_code)` of `native.rs`.
 //!
 //! Safety invariants this file relies on:
-//! - The entries are called only through `CudaContext::launch_on`, on the owning thread and under
-//!   the dispatch guard. They only enqueue and return the launch status.
-//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. Sizes,
-//!   alignment and disjointness (`super::Span`) are proved again here on the extents the kernels
-//!   touch; the C entries repeat the checks on the addresses.
-//! - `pos` and `status` may be absent; an absent one is passed as null.
+//! - Only `CudaContext::launch_on` calls the entries, on the owning thread and under the dispatch
+//!   guard. They only enqueue and return the launch status.
+//! - Every range is a `RawRange`, proved inside a live allocation by `RawRange::new`. This file
+//!   proves sizes, alignment, and disjointness (`super::Span`) again on the kernel-touched extents.
+//!   The C entries repeat the checks on the addresses.
+//! - `pos` and `status` may be absent. An absent range is passed as null.
 //! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
 //!   device before `cudaFree`.
 //! - The argument structs are live locals that the entries read only during the call. Their
@@ -149,7 +149,7 @@ pub(in crate::kernels::cuda) struct QsaDims {
 }
 
 impl QsaDims {
-    /// True when every dimension is inside the limits of `qsa_index.h`.
+    /// Reports whether every dimension is inside the limits of `qsa_index.h`.
     pub(in crate::kernels::cuda) fn inside(self) -> bool {
         (1..=QSA_MAX_HEADS).contains(&self.heads)
             && (32..=QSA_MAX_DIM).contains(&self.dim)
@@ -159,7 +159,7 @@ impl QsaDims {
             && (1..=QSA_MAX_CAP_BLOCKS).contains(&self.cap_blocks)
     }
 
-    /// The key cache in bytes for `format`; cannot overflow inside the limits.
+    /// The key cache in bytes for `format`. This value cannot overflow inside the limits.
     pub(in crate::kernels::cuda) fn keys_bytes_for(self, format: QsaIndexKeyFormat) -> usize {
         self.cap_blocks * format.block_bytes(self.dim)
     }
@@ -193,8 +193,8 @@ pub(in crate::kernels::cuda) struct QsaIndexBytes {
     pub(in crate::kernels::cuda) keys: usize,
 }
 
-/// The touched bytes of an index call under `format`, or `None` when a dimension is outside the
-/// limits, the row is too narrow for the indexer columns, or a size overflows.
+/// The touched bytes of an index call under `format`. Returns `None` for a dimension outside the
+/// limits, a row too narrow for the indexer columns, or a size overflow.
 pub(in crate::kernels::cuda) fn index_need_for(
     dims: QsaDims,
     rows: QsaRows,

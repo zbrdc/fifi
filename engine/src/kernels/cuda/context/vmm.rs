@@ -42,7 +42,7 @@ const VMM_CAPABILITY_GATE: &str = "cuda.vmm";
 /// Concrete CUDA driver adapter implementing [`VmmDriverOps`] for one [`CudaContext`] lease.
 ///
 /// Updates process-wide [`LIVE_BYTES`] immediately upon `cuMemCreate` and decrements it ONLY
-/// when `cuMemRelease` positively returns `INFERENCE_CUDA_OK`. Any failed release or terminal
+/// after `cuMemRelease` positively returns `INFERENCE_CUDA_OK`. Any failed release or terminal
 /// teardown retains conservative physical accounting.
 pub(crate) struct LiveVmmDriver {
     lease: Rc<Lease>,
@@ -506,7 +506,7 @@ impl DeviceVmmBuffer {
     /// subsequent structural mutation MUST drain `stream`'s queued work before unmapping.
     ///
     /// Permits active leases owned by this buffer's gate even after a concurrent exclusion attempt
-    /// advanced `backing_generation`, so in-flight readers can always register their completion
+    /// advanced `backing_generation`. Thus in-flight readers can always register their completion
     /// fence before releasing the lease.
     pub(crate) fn record_lease_fence(
         &self,
@@ -526,10 +526,10 @@ impl DeviceVmmBuffer {
         Ok(fence_id)
     }
 
-    /// Capture-aware variant of [`Self::record_lease_fence`]: during CUDA Graph capture no kernels
-    /// execute on hardware (the graph binding is verified and fenced on replay instead), so this
-    /// validates adapter and lease ownership and returns `Ok(None)`; outside capture it records
-    /// the reusable per-stream [`DeviceEvent`] fence.
+    /// Capture-aware variant of [`Self::record_lease_fence`]. During CUDA Graph capture, no kernels
+    /// execute on hardware. Replay checks and fences the graph binding instead. Thus during capture
+    /// this method checks adapter and lease ownership and returns `Ok(None)`. Outside capture, it
+    /// records the reusable per-stream [`DeviceEvent`] fence.
     pub(crate) fn record_lease_fence_if_not_capturing(
         &self,
         ctx: &CudaContext,
@@ -668,8 +668,8 @@ impl DeviceVmmBuffer {
         core.close()
     }
 
-    /// Verifies that `lease` is active, belongs to this buffer's [`VmmLeaseGate`] (pointer
-    /// identity), and covers a valid in-bounds virtual address range.
+    /// Checks that `lease` is active, belongs to this buffer's [`VmmLeaseGate`] (pointer identity),
+    /// and covers a valid in-bounds virtual address range.
     fn validate_active_lease(
         &self,
         core: &VmmBackingCore<LiveVmmDriver, ResourceLedgerVmmHooks>,
@@ -698,7 +698,7 @@ impl DeviceVmmBuffer {
         Ok(())
     }
 
-    /// Full submission check: verifies active lease gate ownership AND current `backing_generation`.
+    /// Checks active lease gate ownership AND current `backing_generation` for a full submission.
     fn validate_submission_lease(
         &self,
         core: &VmmBackingCore<LiveVmmDriver, ResourceLedgerVmmHooks>,
@@ -715,7 +715,7 @@ impl DeviceVmmBuffer {
         Ok(())
     }
 
-    /// Validates that `lease` is active, belongs to this buffer's gate, matches the current
+    /// Checks that `lease` is active, belongs to this buffer's gate, matches the current
     /// `backing_generation`, and completely covers `[offset .. offset + bytes)` (`bytes > 0`).
     pub(crate) fn validate_submission_range(
         &self,
@@ -744,9 +744,9 @@ impl DeviceVmmBuffer {
 
 /// Deferred teardown owner stored inside `graph::run_or_defer`.
 ///
-/// If the capture window closes normally, [`Self::run`] executes ordered `close()`. If the
-/// capture window abandons its deferred closures (e.g., on panic unwind before `TERMINAL` latches),
-/// [`Drop`] quarantines all live chunks with zero native driver calls.
+/// On a normal capture-window close, [`Self::run`] executes ordered `close()`. For a capture window
+/// that abandons its deferred closures, [`Drop`] quarantines all live chunks with zero native
+/// driver calls. Abandonment occurs, for example, on panic unwind before `TERMINAL` latches.
 struct DeferredVmmClose(Option<VmmBackingCore<LiveVmmDriver, ResourceLedgerVmmHooks>>);
 
 impl DeferredVmmClose {
@@ -798,7 +798,7 @@ impl Drop for DeviceVmmBuffer {
 
 impl DeviceBuffer {
     /// Wraps an owned [`DeviceVmmBuffer`] inside [`BufferStorage::Vmm`] with `alloc_cache: None`.
-    /// Unleased raw pointer access via `raw_view()` stays refused; consumers access VMM memory
+    /// Unleased raw pointer access via `raw_view()` stays refused. Consumers access VMM memory
     /// through [`Self::vmm`] and [`DeviceVmmBuffer::acquire_lease`].
     pub(crate) fn from_vmm(vmm: DeviceVmmBuffer) -> Self {
         let lease = Rc::clone(&vmm.lease);
@@ -950,11 +950,11 @@ impl CudaContext {
         Ok(DeviceBuffer::from_vmm(vmm))
     }
 
-    /// Allocates a VMM-backed [`DeviceBuffer`] bound to [`ResourceLedgerVmmHooks`] when
-    /// `switch.enabled` and device capabilities allow it, otherwise falls back cleanly to a
-    /// conventional [`DeviceBuffer`] with a machine-readable [`VmmFallbackDecision`].
+    /// Allocates a VMM-backed [`DeviceBuffer`] bound to [`ResourceLedgerVmmHooks`]
+    /// where `switch.enabled` is true and device capabilities allow it. Otherwise it falls back
+    /// cleanly to a conventional [`DeviceBuffer`] with a machine-readable [`VmmFallbackDecision`].
     ///
-    /// Short-circuits before probing the driver when `switch.enabled` is false so disabled VMM
+    /// Short-circuits before probing the driver for a false `switch.enabled`. Thus disabled VMM
     /// paths never record spurious hardware capability refusals.
     pub(crate) fn allocate_vmm_or_conventional(
         &self,

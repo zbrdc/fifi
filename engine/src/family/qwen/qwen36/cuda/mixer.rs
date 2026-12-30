@@ -1,23 +1,23 @@
 //! The eager mixer blocks of the resident step: one DeltaNet layer or one attention layer of one
 //! decode step, queued on ONE stream.
 //!
-//! A block runs from the residual stream to the MoE input. WHAT it launches is the op list of
-//! `mixer_ops.rs`, and every non-slot argument of a wrapper call comes from `mixer_shapes.rs`;
-//! this file only resolves ranges and turns each op into one wrapper call. Everything is queued
-//! on the resident path. Paged attention synchronizes its bounded host/device transfer slots.
+//! A block runs from the residual stream to the MoE input. The op list of `mixer_ops.rs` defines
+//! what the block launches. Every non-slot argument of a wrapper call comes from `mixer_shapes.rs`.
+//! This file only resolves ranges and turns each op into one wrapper call. The resident path queues
+//! everything. Paged attention synchronizes its bounded host/device transfer slots.
 //!
-//! Errors. The geometry, the weight shapes and the ranges are proved when the session builds
-//! `MixerGeometry`, `MixerWeights` and `MixerViews`. `run_block` first checks that the stream owns
-//! the state and that the state is valid (`BadRequest`, nothing queued). **Any `Err` after that
-//! means the caller poisons the state** (`ResidentState::poison`): a wrapper refusal during a
-//! block is a defect and the earlier kernels of the block, of the layers before it and of the
-//! step are already queued. `cancel_enqueue` is only for a failure before `run_block` was called.
+//! Errors. The session proves the geometry, weight shapes, and ranges as it builds `MixerGeometry`,
+//! `MixerWeights`, and `MixerViews`. First, `run_block` checks that the stream owns the state
+//! and that the state is valid (`BadRequest`, nothing queued). **Any `Err` after that means the
+//! caller poisons the state** (`ResidentState::poison`). A wrapper refusal during a block is a
+//! defect. Earlier kernels of the block, of earlier layers, and of the step are already queued.
+//! `cancel_enqueue` applies only to a failure before a `run_block` call.
 //!
 //! Status writers in a block, in queue order: `attn_prep` ORs mask 4 into `StepParams.status` on a
-//! refused position, and under Int8G32 the rows entry holds the same rule while `kv8_append` ORs 4
-//! only on a word that entry already refused. They run after `step_begin` and before the router and
-//! `argmax`, as `step_plan.rs` requires. A block takes the `Pos`, `KvLen` and `Status` words as
-//! 4-byte ranges (`ResidentState::step_field`), never the 32-byte block.
+//! refused position. Under Int8G32, the rows entry holds the same rule. Under Int8G32, `kv8_append`
+//! ORs 4 only on a word that entry already refused. They run after `step_begin` and before the
+//! router and `argmax`, as `step_plan.rs` requires. A block takes the `Pos`, `KvLen`, and `Status`
+//! words as 4-byte ranges (`ResidentState::step_field`), never the 32-byte block.
 use crate::family::decode_step::layer_table::LayerTable;
 
 use super::{
@@ -95,9 +95,10 @@ impl KindOps {
     }
 }
 
-/// The card op lists of every layer kind (Native weights), for one card of the multi-device
-/// step: the local launches of `block_ops_card` with the ring markers in place. The coordinator
-/// runs these against the card's own stream and serves the markers from the peer ring.
+/// The card op lists of every layer kind (Native weights) for one card of the multi-device step.
+/// Each list holds the local launches of `block_ops_card` with the ring markers in place. The
+/// coordinator runs these lists against the card's own stream and serves the markers from the
+/// peer ring.
 pub(super) struct CardKindOps {
     pub(super) delta: Vec<CardOp>,
     pub(super) attn: Vec<CardOp>,
@@ -196,10 +197,10 @@ impl<'a> MixerViews<'a> {
         Ok(Self { views })
     }
 
-    /// The card variant of [`Self::new`] for the multi-device shards: the slots come from the
-    /// CARD op lists (whose gathers and fp16 append name KRows/VRows under both modes, which
-    /// the single-device Fp16 list never does), resolved against the card plan
-    /// `StepPlan::for_card` builds. Every card of the table builds its own views.
+    /// The card variant of [`Self::new`] for the multi-device shards. The slots come from the CARD
+    /// op lists and resolve against the card plan that `StepPlan::for_card` builds. Under both
+    /// modes, the CARD gathers and fp16 append name KRows/VRows. The single-device Fp16 list never
+    /// does. Every card of the table builds its own views.
     pub(super) fn for_card(
         plan: &StepPlan,
         arena: &'a DeviceArena,
@@ -218,9 +219,9 @@ impl<'a> MixerViews<'a> {
         Ok(Self { views })
     }
 
-    /// The pure slot enumeration of [`Self::for_card`]: every LOCAL op of the card lists names
-    /// a slot the card plan holds (the markers carry no slots; the ring moves ranges the
-    /// coordinator already holds).
+    /// The pure slot enumeration of [`Self::for_card`]. Every LOCAL op of the card lists names a
+    /// slot that the card plan holds. The markers carry no slots. The ring moves ranges that the
+    /// coordinator already holds.
     #[cfg(test)]
     pub(super) fn card_slot_indices(
         plan: &StepPlan,
@@ -260,10 +261,10 @@ impl<'a> MixerViews<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct BlockIo<'a> {
-    /// `f32 [hidden]`; holds the residual on entry and, on exit, the residual after the mixer add
-    /// (this is `resid_in` of the MoE block).
+    /// `f32 [hidden]`. Holds the residual on entry and, on exit, the residual after the mixer add.
+    /// This is `resid_in` of the MoE block.
     pub(super) resid: DeviceRange<'a>,
-    /// Host mirror of the device `pos` word at the start of the step (`ResidentState::enqueue_rows`).
+    /// Host mirror of the device `pos` word at step entry (`ResidentState::enqueue_rows`).
     pub(super) admit_pos: usize,
 }
 
@@ -280,18 +281,18 @@ pub(super) struct MixerParts<'a> {
     pub(super) table: &'a LayerTable,
     pub(super) weights: MixerWeights<'a>,
     pub(super) views: MixerViews<'a>,
-    /// The layout the op lists and the weight lookups were built for: taken from the session
-    /// options, which the step has checked against the loaded weights.
+    /// The layout that the op lists and weight lookups were built for. It comes from the session
+    /// options. The step checked those options against the loaded weights.
     pub(super) layout: WeightLayout,
     /// The KV mode the op lists were built for: the attention core is the fp16 pair under `Fp16`
     /// and the KV8 rows/append/q8-decode triple under `Int8G32`.
     pub(super) kv_mode: KvMode,
-    /// Whether the MoE epilogue must produce the fp16 pack: the tiled-experts hybrid overrides
-    /// the expert stacks to tiles beside the native session, so their launches read `XfMoe`
-    /// instead of `Q8Moe`.
+    /// Whether the MoE epilogue must produce the fp16 pack. The tiled-experts hybrid overrides the
+    /// expert stacks to tiles beside the native session. Thus their launches read `XfMoe` instead
+    /// of `Q8Moe`.
     pub(super) moe_tiled: bool,
     pub(super) paged: Option<&'a PagedResources>,
-    /// Present only when armed and admitted: sparse decode resources, else every op runs dense.
+    /// Sparse decode resources, present only while armed and admitted. Else every op runs dense.
     pub(super) sparse: Option<&'a SparseExec>,
 }
 
@@ -302,9 +303,9 @@ pub(super) struct Mixers<'a> {
     inv_freq: Option<&'a crate::kernels::cuda::DeviceBuffer>,
 }
 
-/// `(offset, length)` in bytes of the tail of a slot of `slot_bytes` bytes that starts at column
-/// `col` of the shared f32 row. The tail ends at the end of the slot, so a matmul's `y` range is
-/// never shorter than its need.
+/// `(offset, length)` in bytes of the tail of a slot of `slot_bytes` bytes, from column `col` of
+/// the shared f32 row. The tail ends at the end of the slot. Thus a matmul's `y` range is never
+/// shorter than its need.
 pub(super) fn tail_extent(slot_bytes: usize, col: usize) -> Result<(usize, usize), EngError> {
     let offset = col
         .checked_mul(F32)

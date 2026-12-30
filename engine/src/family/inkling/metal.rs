@@ -1,7 +1,7 @@
 //! Zero-copy Metal GPU projection backend for safetensors checkpoints (e.g. Inkling 2 Mini).
 //!
 //! Wraps the mapped safetensors file once via [`MetalContext::wrap_mapped`] and accelerates:
-//! - BF16 dense projections via [`MetalContext::dense_gemv`], and
+//! - BF16 dense projections via [`MetalContext::dense_gemv`].
 //! - ModelOpt NVFP4 / MXFP8 routed-expert projections via [`MetalContext::fp_quant_matvec`].
 //!
 //! Callers MUST ensure [`MetalSafetensorsProjection`] is dropped before the backing
@@ -48,19 +48,19 @@ pub(crate) fn fused_moe_enabled() -> bool {
     *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_METAL_INKLING_FUSED_MOE"))
 }
 
-/// Expert-grouped multi-row MoE prefill (default-on for qualified native Metal prefill;
-/// fail-safe rollback via `env_switch::env_allows_default_on` — `FIFI_METAL_INKLING_GROUPED_MOE=0`
-/// or any non-enable value restores token-major `fp_quant_moe`).
+/// Expert-grouped multi-row MoE prefill, default-on for qualified native Metal prefill. Fail-safe
+/// rollback uses `env_switch::env_allows_default_on`. Setting `FIFI_METAL_INKLING_GROUPED_MOE=0`
+/// or any non-enable value restores token-major `fp_quant_moe`.
 pub(crate) fn grouped_moe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED
         .get_or_init(|| crate::env_switch::env_allows_default_on("FIFI_METAL_INKLING_GROUPED_MOE"))
 }
 
-/// Q-tiled multi-query relative attention prefill (default-on for qualified native Metal prefill;
-/// fail-safe rollback via `env_switch::env_allows_default_on` —
-/// `FIFI_METAL_INKLING_TILED_REL_ATTN=0` or any non-enable value restores token-by-token
-/// `relative_attention`).
+/// Q-tiled multi-query relative attention prefill, default-on for qualified native
+/// Metal prefill. Fail-safe rollback uses `env_switch::env_allows_default_on`. Setting
+/// `FIFI_METAL_INKLING_TILED_REL_ATTN=0` or any non-enable value restores
+/// token-by-token `relative_attention`.
 pub(crate) fn tiled_rel_attn_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -854,7 +854,8 @@ impl MetalSafetensorsProjection {
             .collect())
     }
 
-    /// Resolves `name` as a BF16 2D projection and returns its file byte start, or `Ok(None)` if not BF16.
+    /// Resolves `name` as a BF16 2D projection and returns its file byte start. For any non-BF16
+    /// tensor, it returns `Ok(None)`.
     fn bf16_start(
         metadata: &SafetensorsShardReader,
         name: &str,
@@ -1586,9 +1587,9 @@ impl MetalSafetensorsProjection {
             .map(|r| r.shape.format)
     }
 
-    /// Reads logical positions `first_pos..first_pos + count` directly from `visit_slot`'s Metal
-    /// K and V rings in canonical oldest-first raw-byte order (zero float conversion), handling
-    /// ring wraparound in at most two contiguous bulk transfers per plane.
+    /// Reads logical positions `first_pos..first_pos + count` directly from `visit_slot`'s Metal K
+    /// and V rings. Data arrives in canonical oldest-first raw-byte order with zero float
+    /// conversion. Ring wraparound uses at most two contiguous bulk transfers per plane.
     pub(crate) fn read_relative_ring_raw_range(
         &self,
         visit_slot: usize,
@@ -1643,8 +1644,9 @@ impl MetalSafetensorsProjection {
     }
 
     /// Writes `count` logical rows starting at `first_pos` (canonical oldest-first raw native
-    /// bytes) directly into `visit_slot`'s Metal K (`is_value = false`) or V (`is_value = true`)
-    /// ring at their exact modulo-capacity ring slots in at most two bulk transfers.
+    /// bytes) directly into `visit_slot`'s Metal K or V ring. Set `is_value = false` for K
+    /// and `is_value = true` for V. Writes land at exact modulo-capacity ring slots in at most two
+    /// bulk transfers.
     pub(crate) fn write_relative_ring_raw_slice(
         &self,
         visit_slot: usize,
@@ -2832,9 +2834,9 @@ struct MultiMoeStacks {
     caps: [f32; 2],
 }
 
-/// Encodes a multi-row BF16 projection using shared hardware MMA (`frame.dense_gemm_mma`,
-/// single dispatch for arbitrary `m >= 2`) when enabled, or tiled `frame.dense_gemm` (`2..=16`
-/// rows per tile) and `frame.dense_gemv` for single-row tails.
+/// Encodes a multi-row BF16 projection. For `m >= 2` with hardware MMA enabled, it uses shared
+/// `frame.dense_gemm_mma` as a single dispatch. Otherwise it uses tiled `frame.dense_gemm`
+/// (`2..=16` rows per tile) and `frame.dense_gemv` for single-row tails.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_bf16_tiled<'a>(
     frame: &mut crate::kernels::metal::Frame,

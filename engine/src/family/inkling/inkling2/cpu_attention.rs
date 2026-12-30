@@ -80,15 +80,15 @@ pub(crate) struct VisitState {
     /// The position of the visit's next row.
     position: usize,
     conv: VisitConvs,
-    /// Set while the K/V rows and the four convolution histories of this visit exist only in
-    /// the device ring and the resident token arenas, so the deques above are empty. Every
+    /// Set while the K/V rows and the four convolution histories of this visit exist only in the
+    /// device ring and the resident token arenas. Thus the deques above are empty. Every
     /// host-orchestrated consumer calls `CpuForward::materialize_resident` first.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     resident: bool,
-    /// Set while the K/V rows of this visit exist only in the device ring, so the deques above
-    /// are empty, and the convolution histories are on the host: a device prompt visit leaves
-    /// its state so. Host consumers of the rows call `CpuForward::materialize_resident`, or
-    /// `CpuForward::materialize_ring` for one visit, first.
+    /// Set while the K/V rows of this visit exist only in the device ring and the convolution
+    /// histories remain on the host. Thus the deques above are empty. A device prompt visit leaves
+    /// its state so. Host consumers of the rows call `CpuForward::materialize_resident`,
+    /// or `CpuForward::materialize_ring` for one visit, first.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     ring_only: bool,
 }
@@ -166,9 +166,9 @@ impl CpuForward {
         self.prepare_attention_row(attn, heads, state, projected, (false, scale))
     }
 
-    /// The row's prepared Q, K, V and relative coefficients. `scale` is the row's
-    /// [`TextMath::query_scale`], applied to the clipped query and relative coefficients
-    /// unless the device clips them (`resident_query`).
+    /// The row's prepared Q, K, V, and relative coefficients. `scale` is the row's
+    /// [`TextMath::query_scale`]. Without device clipping (`resident_query`), that value applies to
+    /// the clipped query and relative coefficients.
     fn prepare_attention_row(
         &self,
         attn: &str,
@@ -1124,7 +1124,8 @@ impl VisitState {
     }
 
     /// Reconstructs a materialized host [`VisitState`] bit-identically from canonical snapshot
-    /// slices (`conv_bytes` newest-first padded to `past`; `key_bytes`/`value_bytes` oldest-first).
+    /// slices. `conv_bytes` is newest-first padded to `past`, and `key_bytes`/`value_bytes`
+    /// are oldest-first.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_snapshot_parts(
         position: usize,
@@ -1218,8 +1219,8 @@ impl VisitState {
         })
     }
 
-    /// Reconstructs a host [`VisitState`] carrying only convolution tails and `position` (leaving
-    /// host K/V empty when K/V planes live natively in Metal or CUDA device rings).
+    /// Reconstructs a host [`VisitState`] carrying only convolution tails and `position`. Leaves
+    /// host K/V empty for K/V planes that live natively in Metal or CUDA device rings.
     #[cfg(any(
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
         all(feature = "native-cuda", target_os = "linux")
@@ -1272,7 +1273,7 @@ impl VisitState {
         self.resident
     }
 
-    /// The device committed the row at `position`; the host keeps the cursor only.
+    /// The device committed the row at `position`. The host keeps the cursor only.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn advance_resident(&mut self) {
         self.keys.clear();
@@ -1289,8 +1290,8 @@ impl VisitState {
         self.ring_only
     }
 
-    /// The device ring committed the K/V rows of the next `rows` positions; the host keeps
-    /// none of the visit's rows and its convolution histories as they are.
+    /// The device ring committed the K/V rows of the next `rows` positions. The host keeps none of
+    /// the visit's rows and leaves its convolution histories as they are.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn advance_ring(&mut self, rows: usize) {
         self.keys.clear();
@@ -1299,8 +1300,8 @@ impl VisitState {
         self.ring_only = true;
     }
 
-    /// Adopts the ring's K/V rows read back from the device, oldest last as the ring yields
-    /// them; the deques run newest first.
+    /// Adopts the ring's K/V rows read back from the device, oldest last as the ring yields them.
+    /// The deques run newest first.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn adopt_ring(
         &mut self,
@@ -1334,9 +1335,9 @@ impl VisitState {
         self.ring_only = ring_only;
     }
 
-    /// Adopts rows read back from the device. When `kv` is `None`, adopts only the four
-    /// convolution histories and leaves KV rows in device rings (`ring_only = position > 0`),
-    /// avoiding unnecessary KV download/dequantization during native persistence.
+    /// Adopts rows read back from the device. For `kv` equal to `None`, adopts only the four
+    /// convolution histories and leaves KV rows in device rings (`ring_only = position > 0`).
+    /// That avoids unnecessary KV download/dequantization during native persistence.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     #[allow(clippy::type_complexity)]
     pub(super) fn adopt_resident(
@@ -1468,9 +1469,9 @@ impl VisitState {
         hash.finish()
     }
 
-    /// Quantitative twin of [`Self::parity_fingerprint`] for the trace: the position of the
-    /// oldest kept row and, per row oldest first, the L2 norm and the maximum magnitude of its
-    /// K and V rows. A visit whose rows only the device ring holds reports no rows.
+    /// Quantitative twin of [`Self::parity_fingerprint`] for the trace. Reports the oldest kept row
+    /// position and, per row oldest first, the L2 norm and maximum magnitude of its K and V rows. A
+    /// visit whose rows only the device ring holds reports no rows.
     #[cfg(test)]
     pub(super) fn parity_row_stats(&self) -> (usize, Vec<[f32; 4]>) {
         fn stats(row: &[f32]) -> [f32; 2] {
@@ -1631,9 +1632,9 @@ pub(super) struct PrefillBridge<'a> {
     kv: bool,
 }
 
-/// The MLP output convolution of a prompt visit on the device: the experts write their raw rows
-/// into the admitted plane, one launch convolves every row, and the raw tail becomes the visit's
-/// history.
+/// The MLP output convolution of a prompt visit on the device. The experts write their raw rows
+/// into the admitted plane. One launch convolves every row, and the raw tail becomes the
+/// visit's history.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 impl CpuForward {
     pub(super) fn admit_prompt_mlp_conv(
@@ -1754,8 +1755,8 @@ impl PrefillBridge<'_> {
     }
 
     /// Consumes a device-resident attention projection tile across attention sub-tiles with zero
-    /// host readback and zero host synchronization. Does not mutate `state`; the caller commits
-    /// `state` atomically at chunk end after verifying sticky chunk statuses.
+    /// host readback and zero host synchronization. Does not mutate `state`. The caller commits
+    /// `state` atomically at chunk end after checking sticky chunk statuses.
     pub(super) fn consume_deferred_tile(
         &self,
         forward: &CpuForward,
@@ -1882,8 +1883,8 @@ impl PrefillBridge<'_> {
         }
     }
 
-    /// The device K/V preparation of one sub-tile: the visit's raw history and weights, and the
-    /// dynamic taps of each row when the visit has them.
+    /// The device K/V preparation of one sub-tile: the visit's raw history and weights, and each
+    /// row's dynamic taps where present.
     fn kv_prep<'s>(
         &'s self,
         forward: &'s CpuForward,
@@ -2158,7 +2159,7 @@ pub(super) fn note_resident_queries(chained: bool) {
     });
 }
 
-/// Multiplies every value by `scale`; a scale of exactly 1 leaves the rows alone.
+/// Multiplies every value by `scale`. A scale of exactly 1 leaves the rows alone.
 fn scale_rows(rows: &mut [f32], scale: f32) {
     if scale != 1.0 {
         for value in rows {

@@ -1,10 +1,9 @@
 //! Device tests of the CUDA projector.
 //!
-//! The gates decode the device tiles back to the GGUF block layout and compare
-//! them with the source bytes, so the repack is checked against the file rather
-//! than against itself. Blocks come from a fixed xorshift stream so a failure
-//! reproduces exactly. Each device test is skipped when no device is visible;
-//! INFERENCE_CUDA_REQUIRE_DEVICE turns that skip into a failure.
+//! The gates decode the device tiles back to the GGUF block layout and compare them with the source
+//! bytes. Thus the gates check the repack against the file, not against itself. Blocks come from a
+//! fixed xorshift stream, so a failure reproduces exactly. Each device test skips with no visible
+//! device. INFERENCE_CUDA_REQUIRE_DEVICE turns that skip into a failure.
 
 use super::*;
 use crate::family::project::{DenseProjector, DenseWeight};
@@ -39,14 +38,14 @@ const Q6K_SCALE_BASE: usize = 96 * 16;
 pub(super) const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 pub(super) const NMSE_BOUND: f64 = 1e-5;
 const ALIGN: usize = 32;
-/// Two loads of the 1 GiB token_embd may raise the peak resident set by less than
-/// this: a chunk plus its tile buffer is 128 MiB at most, and a whole-tensor read
-/// would add at least the 1 GiB tensor.
+/// Two loads of the 1 GiB token_embd may raise the peak resident set by less than this. A
+/// chunk plus its tile buffer is 128 MiB at most. A whole-tensor read would add at least the
+/// 1 GiB tensor.
 const LARGE_RSS_BOUND_KB: u64 = 512 * 1024;
 /// Mirrors `context::CHUNK_LIMIT` (64 MiB of tile bytes per upload chunk).
 const CHUNK_BYTES: usize = 64 << 20;
-/// 3648 rows of 32768 values: 456 groups of 147456 tile bytes, so the upload
-/// splits into a chunk of 455 groups and a chunk of one group.
+/// 3648 rows of 32768 values form 456 groups of 147456 tile bytes. Thus the upload splits into a
+/// chunk of 455 groups and a chunk of one group.
 const CHUNK_ROWS: usize = 3648;
 const CHUNK_K: usize = 32768;
 const CHUNK_BLOCKS_PER_ROW: usize = CHUNK_K / BLOCK_VALUES;
@@ -385,8 +384,8 @@ impl Layout {
         }
     }
 
-    /// Q8_0 in 256-value units: the eight 34-byte blocks of one row and tile
-    /// column are contiguous in the source, so they act as one 272-byte block.
+    /// Q8_0 uses 256-value units. The eight 34-byte blocks of one row and tile column are
+    /// contiguous in the source, so they act as one 272-byte block.
     pub(super) fn q8_0(n_rows: usize, blocks_per_row: usize) -> Self {
         Self {
             block_bytes: Q8_0_BLOCKS_PER_256 * Q8_0_BLOCK_BYTES,
@@ -940,8 +939,7 @@ fn q8_0_shape_case(test: &str, shapes: &[(usize, usize)], limits: GgufLimits) {
     }
 }
 
-/// The per-token NMSE and argmax gates of [`q8_0_shape_case`]; returns the
-/// worst NMSE.
+/// Runs the per-token NMSE and argmax gates of [`q8_0_shape_case`]. Returns the worst NMSE.
 fn gate_shape_tokens(label: &str, dense: &DenseWeight, device: &[f32], x: &[f32]) -> f64 {
     let (n_rows, k) = (dense.rows, dense.cols);
     let mut reference = DenseProjector::default();
@@ -967,9 +965,9 @@ fn gate_shape_tokens(label: &str, dense: &DenseWeight, device: &[f32], x: &[f32]
     worst
 }
 
-/// Reduced shapes for the default native-cuda run: `k / 256` = 2, 8 and 20
-/// blocks per row, a 32-row GDN gate, and 48 rows at 20 blocks, the one
-/// split-K case (two K halves added with atomicAdd).
+/// Reduced shapes for the default native-cuda run. They cover `k / 256` = 2, 8 and 20 blocks per
+/// row and a 32-row GDN gate. They also cover 48 rows at 20 blocks, the one split-K case (two K
+/// halves added with atomicAdd).
 #[test]
 fn q8_0_linear_matches_the_dense_projector_at_reduced_surveyed_shapes() {
     q8_0_shape_case(
@@ -979,7 +977,7 @@ fn q8_0_linear_matches_the_dense_projector_at_reduced_surveyed_shapes() {
     );
 }
 
-/// Full-size surveyed shapes (50 to 60 MB of Q8_0 each). Ignored by default; the device gates run
+/// Full-size surveyed shapes (50 to 60 MB of Q8_0 each). Ignored by default. The device gates run
 /// it on the 3090 and the Xavier with
 /// `cargo test --features native-cuda -- --ignored q8_0_linear_matches_the_dense_projector_at_full_surveyed_shapes`.
 #[test]
@@ -1244,10 +1242,9 @@ impl StackFixture {
     }
 }
 
-/// The device output of expert `expert` of the stack `w` for the tokens in `x`.
-/// One token goes through `Projector::expert_linear`; several go through the
-/// context's row-range matmul, since the trait method is single-token by
-/// contract.
+/// The device output of expert `expert` of the stack `w` for the tokens in `x`. One token goes
+/// through `Projector::expert_linear`. Several tokens go through the context's row-range matmul,
+/// because the trait method is single-token by contract.
 fn expert_output(
     projector: &mut CudaProjector,
     loaded: &CudaWeights,
@@ -1266,9 +1263,9 @@ fn expert_output(
     }
 }
 
-/// Every expert of a 3-D stack against the dense projector on its own slice, for
-/// one token and seventeen (see [`expert_output`]). The live device bytes must
-/// return to their start when the load drops.
+/// Every expert of a 3-D stack against the dense projector on its own slice, for one token
+/// and seventeen (see [`expert_output`]). After the load drops, the live device bytes must return
+/// to their start.
 fn expert_case(test: &str, ty: GgufType, make_blocks: fn(&mut Rng, usize) -> Vec<u8>) {
     if !device_present(test) {
         return;
@@ -1310,12 +1307,12 @@ fn q4k_expert_linear_matches_the_dense_projector_per_expert() {
     );
 }
 
-/// A Q4_K stack uploaded in several chunks, with chunk boundaries inside an
-/// expert, against the dense projector for the first, a middle and the last
-/// expert (one token and seventeen). Neither the chunk-size tests (one matrix)
-/// nor the per-expert tests (one chunk) cover a stack that spans chunks. A
-/// chunk written at the wrong device offset puts one expert's tiles in another's
-/// place. The live device bytes must return to their start when the load drops.
+/// Tests a Q4_K stack uploaded in several chunks, with chunk boundaries inside an expert. It
+/// compares the stack against the dense projector for the first, a middle and the last expert (one
+/// token and seventeen). Neither the chunk-size tests (one matrix) nor the per-expert tests (one
+/// chunk) cover a stack that spans chunks. A chunk written at the wrong device offset puts one
+/// expert's tiles in another's place. After the load drops, the live device bytes must return to
+/// their start.
 #[test]
 fn a_q4k_expert_stack_uploaded_in_chunks_matches_the_dense_projector() {
     const NAME: &str = "a_q4k_expert_stack_uploaded_in_chunks_matches_the_dense_projector";
@@ -2059,13 +2056,11 @@ pub(crate) fn grant_load(ctx: &CudaContext, mapped: u64) -> Result<CudaWeights, 
     Ok(loaded)
 }
 
-/// The mixer's dense type at its true block boundaries: a Q4_K slice's
-/// device bytes are the plan's bytes, and the bytes it uploads equal the
-/// independently reassembled reference (`assemble_slice` over the same
-/// source), for a block-aligned column half and a row band - the load
-/// layout a multi-device card's dense weights see, FOR THIS GEOMETRY; the
-/// integrated loader and the other packed types keep their own coverage
-/// (expert stacks: the Q8_0 sliced test above).
+/// Tests the mixer's dense type at its true block boundaries. A Q4_K slice's device bytes are the
+/// plan's bytes. The uploaded bytes equal the independently reassembled reference (`assemble_slice`
+/// over the same source). The test covers a block-aligned column half and a row band, the load
+/// layout a multi-device card's dense weights see, FOR THIS GEOMETRY. The integrated loader and the
+/// other packed types keep their own coverage (expert stacks: the Q8_0 sliced test above).
 #[test]
 fn a_sliced_q4k_native_load_uploads_the_reassembled_blocks() {
     const NAME: &str = "a_sliced_q4k_native_load_uploads_the_reassembled_blocks";
@@ -2172,8 +2167,8 @@ fn linear_rejects_a_wrong_input_length_before_the_device_call() {
     );
 }
 
-/// Compile-time probes: `probe` resolves only when `T` is neither `Send` nor
-/// `Sync`. For a `Send` type both impls apply and the call is ambiguous.
+/// Compile-time probes: `probe` resolves only for a `T` that is neither `Send` nor `Sync`. For a
+/// `Send` type both impls apply and the call is ambiguous.
 trait AmbiguousIfSend<A> {
     fn probe() {}
 }
@@ -2626,11 +2621,10 @@ fn tiles_at_chunk_limit(ty: GgufType, source: &[u8], chunk_limit: usize) -> Vec<
     download_tiles(&projector, tiled_of(&loaded, "w"))
 }
 
-/// The same tensor must give the same tiles whatever the chunk size, and those
-/// tiles must decode to the source (T1). The default limit holds the whole
-/// 8-group tensor in one chunk. The small limits give chunks of 1 group
-/// (8 chunks), 3 groups (3, 3, 2), 7 groups (7, 1) and a limit that rounds
-/// down to 3 groups.
+/// The same tensor must give the same tiles for every chunk size, and those tiles must decode to
+/// the source (T1). The default limit holds the whole 8-group tensor in one chunk. The small limits
+/// give chunks of 1 group (8 chunks), 3 groups (3, 3, 2), and 7 groups (7, 1). Another small limit
+/// rounds down to 3 groups.
 fn chunked_tiles_case(
     test: &str,
     ty: GgufType,
@@ -2685,9 +2679,9 @@ fn q8_0_tiles_are_identical_at_every_chunk_size() {
     );
 }
 
-/// Uploads `ty` with a limit of three groups plus five bytes and checks the read
-/// pattern of the source: chunks of 3, 3 and 2 whole groups, in order, at the
-/// source offset of each. `group_src` is the source bytes of one 8-row group.
+/// Uploads `ty` with a limit of three groups plus five bytes and checks the source read pattern.
+/// The reads must be chunks of 3, 3 and 2 whole groups, in order, at the source offset of each.
+/// `group_src` is the source bytes of one 8-row group.
 fn read_pattern_case(
     ty: GgufType,
     make_blocks: fn(&mut Rng, usize) -> Vec<u8>,
@@ -2735,9 +2729,9 @@ fn read_pattern_case(
     assert_tiles_match_source(ty, &tiles, &source, N_ROWS, K);
 }
 
-/// Q4_K and Q8_0 have as many source bytes as tile bytes in a group (2304 and
-/// 4352). Q6_K does not (3360 and 3584), so only it fails if the plan
-/// takes the source offsets or lengths from the tile size.
+/// Q4_K and Q8_0 have as many source bytes as tile bytes in a group (2304 and 4352). Q6_K does not
+/// (3360 and 3584). Thus only it fails for a plan that takes the source offsets or lengths from the
+/// tile size.
 #[test]
 fn the_source_is_read_in_whole_group_chunks_in_order() {
     const NAME: &str = "the_source_is_read_in_whole_group_chunks_in_order";
@@ -2825,10 +2819,10 @@ fn assert_backend_still_loads_and_projects(projector: &mut CudaProjector) {
     );
 }
 
-/// A tensor `bad` after a small valid one, scanned in chunks of five blocks, with
-/// the overflowing scale in the last block (a late chunk, at a local index that is
-/// not zero). The error must carry the index from the tensor start, and no upload
-/// may run: the page-cache drop after `w` would fail on the pipe with ESPIPE.
+/// Places a tensor `bad` after a small valid one and scans it in chunks of five blocks. The
+/// overflowing scale sits in the last block (a late chunk, at a local index that is not zero). The
+/// error must carry the index from the tensor start, and no upload may run. Otherwise the
+/// page-cache drop after `w` would fail on the pipe with ESPIPE.
 fn late_chunk_overflow_case(test: &str, bad: Entry, block_bytes: usize, want: &str) {
     if !device_present(test) {
         return;
@@ -2904,8 +2898,8 @@ fn peak_rss_kb() -> u64 {
 /// Asserts that the loads since `rss_before_kb` raised the peak resident set
 /// by less than `LARGE_RSS_BOUND_KB`, and prints both figures.
 ///
-/// `VmHWM` never shrinks, so the difference is not negative; `saturating_sub`
-/// only avoids a debug panic if a reader returns 0.
+/// `VmHWM` never shrinks, so the difference is not negative. `saturating_sub` only avoids a debug
+/// panic for a reader that returns 0.
 fn assert_peak_rss_bounded(rss_before_kb: u64, tensor_bytes: u64) {
     let rss_after_kb = peak_rss_kb();
     let rss_delta_kb = rss_after_kb.saturating_sub(rss_before_kb);
@@ -2920,13 +2914,12 @@ fn assert_peak_rss_bounded(rss_before_kb: u64, tensor_bytes: u64) {
     );
 }
 
-/// Largest tensor of the GGUF named by INFERENCE_CUDA_LARGE_TENSOR_GGUF that the
-/// loader can upload. Loads it twice (the first time cold: its pages are dropped
-/// from the page cache first), prints both times and the peak resident set of
-/// the process, then checks the tiles of a sample of 8-row groups against the
-/// source blocks read back from the file. The 27B token_embd is 1,042,944,000
-/// bytes of Q6_K, above the old 960 MiB staging limit. Nothing but the sampled
-/// groups of the source is held beside the downloaded tiles.
+/// Largest tensor of the GGUF named by INFERENCE_CUDA_LARGE_TENSOR_GGUF that the loader can upload.
+/// Loads it twice (the first time cold, with its pages dropped from the page cache first). Prints
+/// both times and the peak resident set of the process. Then checks the tiles of a sample of 8-row
+/// groups against the source blocks read back from the file. The 27B token_embd is
+/// 1,042,944,000 bytes of Q6_K, above the old 960 MiB staging limit. Nothing but the sampled groups
+/// of the source is held beside the downloaded tiles.
 ///
 /// `VmHWM` is process-wide, so run this test alone with `--exact`. A peak
 /// from an earlier test in the same process would hide a regression.
@@ -2990,11 +2983,10 @@ fn the_largest_tensor_of_a_named_gguf_uploads_in_chunks_and_matches_the_source()
     assert_sampled_groups_match_source(tensor, &oracle, &tiles, (n_rows, k));
 }
 
-/// Checks the first and last three groups, about 60 evenly spaced ones and 64
-/// pseudo-random ones against their source bytes. The expected bytes come from
-/// positioned reads of `file`, a handle the loader never touched, at the tensor
-/// offset the header recorded; `GgufWeights::read_range`, which the upload
-/// uses, is not the oracle.
+/// Checks the first and last three groups, about 60 evenly spaced ones and 64 pseudo-random ones
+/// against their source bytes. The expected bytes come from positioned reads of `file` at the
+/// tensor offset the header recorded. The loader never touched that handle.
+/// `GgufWeights::read_range`, which the upload uses, is not the oracle.
 fn assert_sampled_groups_match_source(
     tensor: &GgufTensor,
     file: &File,
@@ -3029,16 +3021,16 @@ fn assert_sampled_groups_match_source(
     );
 }
 
-/// The GGUF to measure, when the operator names one with INFERENCE_CUDA_MEASURE_GGUF.
-/// Only the trim step reads it. The measured runs open the trimmed copy instead.
+/// The GGUF to measure, named by the operator with INFERENCE_CUDA_MEASURE_GGUF. Only the trim step
+/// reads it. The measured runs open the trimmed copy instead.
 fn measure_path() -> Option<PathBuf> {
     std::env::var_os("INFERENCE_CUDA_MEASURE_GGUF")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
 
-/// The directory for the trimmed copy, from INFERENCE_CUDA_MEASURE_TRIM_DIR. It must be
-/// named whenever INFERENCE_CUDA_MEASURE_GGUF is set.
+/// The directory for the trimmed copy, from INFERENCE_CUDA_MEASURE_TRIM_DIR. The operator must name
+/// it for every run with INFERENCE_CUDA_MEASURE_GGUF set.
 fn trim_dir() -> PathBuf {
     std::env::var_os("INFERENCE_CUDA_MEASURE_TRIM_DIR")
         .filter(|value| !value.is_empty())
@@ -3108,14 +3100,14 @@ fn measure_cap() -> u64 {
     })
 }
 
-/// Whether the loader can upload a tensor: the plan rejects any type or shape the
-/// CUDA backend cannot hold (`device_bytes` fails for them), and `load` has no other
-/// per-tensor limit. Every uploadable name loads.
+/// Whether the loader can upload a tensor. The plan rejects any type or shape the CUDA backend
+/// cannot hold (`device_bytes` fails for them). `load` has no other per-tensor limit. Every
+/// uploadable name loads.
 fn uploadable(tensor: &GgufTensor) -> bool {
     plan::device_bytes(tensor.name(), tensor.ggml_type(), tensor.dims()).is_ok()
 }
 
-/// Tensors of the measured file that one run leaves out: those the loader cannot
+/// Tensors of the measured file that one run leaves out. These are tensors the loader cannot
 /// upload (the file may hold types such as Q5_K), and uploadable ones past the cap.
 struct Skipped {
     unsupported: usize,
@@ -3351,8 +3343,8 @@ fn write_zeros(out: &mut impl Write, count: u64) {
         .expect("write padding");
 }
 
-/// Parses the finished copy and compares it with the source: the same metadata keys,
-/// then the kept tensors in the same order with the same type, dimensions, and size.
+/// Parses the finished copy and compares it with the source. The two must have the same metadata
+/// keys. Then the kept tensors must match in order, type, dimensions, and size.
 fn check_trimmed(dest: &Path, source: &GgufHeader, kept: &[&GgufTensor]) {
     let file = File::open(dest).expect("reopen the trimmed GGUF");
     let len = file.metadata().expect("stat the trimmed GGUF").len();
@@ -3474,9 +3466,9 @@ fn measure_load_memory_for_one_page_cache_mode() {
 }
 
 /// The time the pre-upload Q8_0 scale scan adds to a load. It reads every Q8_0 tensor of
-/// INFERENCE_CUDA_MEASURE_SCAN_GGUF the way `check_scale_ranges` does, once after
-/// dropping the file from the page cache (cold) and once more (warm), and prints read
-/// and check time apart. Nothing is uploaded.
+/// INFERENCE_CUDA_MEASURE_SCAN_GGUF the way `check_scale_ranges` does. It runs once after dropping
+/// the file from the page cache (cold) and once more (warm). It prints read and check time apart.
+/// Nothing is uploaded.
 #[test]
 fn measure_q8_0_scale_scan_time() {
     const NAME: &str = "measure_q8_0_scale_scan_time";
@@ -3627,8 +3619,8 @@ const EVICTED_MAX: u64 = 8 * 4096;
 /// measured on the Xavier (`read_ahead_kb` 128). A load that skipped the drop
 /// leaves the whole tensor data, 14 MiB or more in these fixtures.
 const LOAD_RESIDUAL_MAX: u64 = 2 << 20;
-/// Rows of the Q6_K tensor of the scan test: 3.4 MB of source, well above any
-/// readahead tail, so only the second eviction can clear it.
+/// Rows of the Q6_K tensor of the scan test. That is 3.4 MB of source, well above any readahead
+/// tail, so only the second eviction can clear it.
 const SCAN_Q6_ROWS: usize = 8192;
 
 fn fixture_path(fixture: &Fixture) -> PathBuf {
@@ -3640,9 +3632,9 @@ fn warm(path: &Path) {
     std::fs::read(path).expect("read the fixture file");
 }
 
-/// True when the filesystem of `path` honours `posix_fadvise(DONTNEED)` and
-/// `fincore` can see it. Otherwise prints why the test cannot judge residency
-/// and returns false: a skip is never a pass (see `SKIPPED` in the logs).
+/// True for a `path` whose filesystem honours `posix_fadvise(DONTNEED)` and lets `fincore` see it.
+/// Otherwise prints why the test cannot judge residency and returns false. A skip is never a pass
+/// (see `SKIPPED` in the logs).
 fn droppable(path: &Path, name: &str) -> bool {
     let file = File::open(path).expect("open the fixture file");
     // Dirty pages survive the call, so write the fixture out first.
@@ -4054,8 +4046,8 @@ const Q5_0_TILE_COLS: usize = 128;
 const Q5_0_K: usize = 896;
 
 impl Layout {
-    /// Q5_0 in 128-value units: the four 22-byte blocks of one row and tile
-    /// column are contiguous in the source, so they act as one 88-byte block.
+    /// Q5_0 uses 128-value units. The four 22-byte blocks of one row and tile column are contiguous
+    /// in the source, so they act as one 88-byte block.
     pub(super) fn q5_0(n_rows: usize, tiles_per_row: usize) -> Self {
         Self {
             block_bytes: 4 * Q5_0_BLOCK_BYTES,
@@ -4295,9 +4287,9 @@ fn a_q5_0_tensor_with_k_off_the_grid_fails_the_load_before_any_upload() {
     assert_error(result, "Checkpoint", "tensor q5 (Q50) has 8 rows of 864");
 }
 
-/// The fusion grouping is pure name arithmetic: a full four-name group fuses (in column
-/// order), a `qkv` missing any sibling never does, and unrelated names - the full-attention
-/// `attn_q`, a bare `attn_gate`, the output head - are never grouped.
+/// The fusion grouping is pure name arithmetic. A full four-name group fuses in column order, and a
+/// `qkv` missing any sibling never does. Unrelated names (the full-attention `attn_q`, a bare
+/// `attn_gate`, and the output head) are never grouped.
 #[test]
 fn gdn_inproj_groups_need_the_full_sibling_set() {
     let names = [
@@ -4323,14 +4315,14 @@ fn gdn_inproj_groups_need_the_full_sibling_set() {
     assert!(gdn_inproj_groups(&partial).is_empty());
 }
 
-/// The fused GDN input projection on device, run with INFERENCE_CUDA_GDN_FUSE_INPROJ=1: the
-/// four sibling Q8_0 tensors of a block upload as ONE native weight under the qkv name whose
-/// device bytes are exactly the four sources row-concatenated (the repack adds and drops
-/// nothing), the siblings never load separately, the projector holds exactly the sources'
-/// byte total - the same bytes four separate uploads would hold (VRAM delta 0) - and a tensor
-/// loaded AFTER the group still resolves by name (the sibling skips compact the vector, so a
-/// stale index slot would break the lookup; review F1). The upload runs with a chunk limit
-/// that straddles source boundaries, so the read closure must stitch inside a chunk (F2).
+/// The fused GDN input projection on device, run with INFERENCE_CUDA_GDN_FUSE_INPROJ=1. The four
+/// sibling Q8_0 tensors of a block upload as ONE native weight under the qkv name. Its device bytes
+/// are exactly the four sources row-concatenated (the repack adds and drops nothing). The siblings
+/// never load separately. The projector holds the sources' exact byte total, the same as four
+/// separate uploads (VRAM delta 0). A tensor loaded AFTER the group still resolves by name. The
+/// sibling skips compact the vector, so a stale index slot would break the lookup (review F1). The
+/// upload runs with a chunk limit that straddles source boundaries, so the read closure must stitch
+/// inside a chunk (F2).
 #[test]
 fn fused_gdn_inproj_device_bytes_are_the_concatenated_sources_at_no_extra_vram() {
     const NAME: &str =
@@ -4446,9 +4438,9 @@ fn fused_gdn_inproj_device_bytes_are_the_concatenated_sources_at_no_extra_vram()
     );
 }
 
-/// The fused in-projection guard, host-side: a mixed-type group (a stock Q5_K_M file
-/// mixes Q5_K with Q6_K) refuses at the shape step, naming the part, because the fused
-/// launch would decode the Q6_K segment with the qkv part's decoder.
+/// The fused in-projection guard on the host side. A mixed-type group (a stock Q5_K_M file mixes
+/// Q5_K with Q6_K) refuses at the shape step and names the part. The reason is that the fused
+/// kernel call would decode the Q6_K segment with the qkv part's decoder.
 #[test]
 fn fused_gdn_inproj_refuses_mixed_sibling_types_by_name() {
     let entries = [

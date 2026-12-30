@@ -70,13 +70,14 @@ pub(crate) enum GpuKvSlabBackingMode {
     /// Conventional fixed-size `cudaMalloc` head-major slabs (`[n_kv_head][total_blocks*128][elem]`).
     Conventional,
     /// Stock-driver CUDA VMM head-major slabs with fixed per-head virtual stride aligned to
-    /// runtime-queried VMM granularity. `scale_vmm == false` keeps the smaller `k_scales`/`v_scales`
-    /// planes conventionally allocated (and `ResourceLedger`-committed) to avoid scale-plane VMM
-    /// granularity stranding; `scale_vmm == true` backs scales with VMM as well.
+    /// runtime-queried VMM granularity. `scale_vmm == false` keeps the smaller
+    /// `k_scales`/`v_scales` planes conventionally allocated (and `ResourceLedger`-committed) to
+    /// avoid scale-plane VMM granularity stranding. `scale_vmm == true` backs scales with VMM
+    /// as well.
     VmmHeadMajorFixedVaStride { scale_vmm: bool },
-    /// Stock-driver CUDA VMM block-major slabs (`[total_blocks][n_kv_head][128][elem]`) providing
-    /// a single contiguous VA tail across all KV heads with half the minimum growth rung of
-    /// head-major slabs when `n_kv_head >= 2`.
+    /// Stock-driver CUDA VMM block-major slabs (`[total_blocks][n_kv_head][128][elem]`) provide a
+    /// single contiguous VA tail across all KV heads. For `n_kv_head >= 2`, they have half the
+    /// minimum growth rung of head-major slabs.
     VmmBlockMajorSlab { scale_vmm: bool },
 }
 
@@ -426,9 +427,9 @@ impl VmmSlabPlan {
         self.delta_chunk_indices(shape, lo, hi, self.scale_chunks_per_head)
     }
 
-    /// Rounds `target_blocks` upward to the largest block boundary that still fits inside the
-    /// exact same set of retained physical code chunks (never evacuating live blocks out of a
-    /// chunk that must remain physically mapped anyway).
+    /// Rounds `target_blocks` upward to the largest block boundary fitting the same retained
+    /// physical code chunks. This avoids evacuating live blocks from a chunk that must remain
+    /// physically mapped.
     fn aligned_shrink_boundary(&self, shape: Kv8BtSlabShape, target_blocks: usize) -> usize {
         let clamped = target_blocks.clamp(2, shape.total_blocks);
         let keep_chunks = self.code_chunks_for_blocks(shape, clamped);
@@ -789,9 +790,9 @@ pub(crate) struct GpuKvSequenceHandle {
     /// sequence's active request (shrunk by `shared_prefix_blocks` on GPU prefix attach, cleared
     /// on reset/drop). Prevents over-admitting cold unshared bursts into mid-prefill OOM.
     reserved_private_blocks: usize,
-    /// Number of logical blocks in `host_blocks` currently evicted to cold tiers (`NULL_BLOCK`).
-    /// When `0`, every logical block `0..host_blocks.len()` is hot in `GpuKvBlockPool` VRAM and
-    /// CUDA Graph / fast block-table attention applies directly.
+    /// Number of logical blocks in `host_blocks` currently evicted to cold tiers (`NULL_BLOCK`). At
+    /// `0`, every logical block `0..host_blocks.len()` is hot in `GpuKvBlockPool` VRAM. CUDA Graph
+    /// / fast block-table attention then applies directly.
     cold_block_count: usize,
 }
 
@@ -1012,8 +1013,8 @@ pub(crate) struct GpuKvBlockPool {
     backing_mode: GpuKvSlabBackingMode,
     vmm_plan: Option<VmmSlabPlan>,
     vmm_hooks: Option<ResourceLedgerVmmHooks>,
-    /// Authoritative [`ResourceLedger`] commitment for fixed conventional scale planes when VMM
-    /// backing uses `scale_vmm == false`. Released automatically on drop.
+    /// Authoritative [`ResourceLedger`] commitment for fixed conventional scale planes under VMM
+    /// backing with `scale_vmm == false`. Drops release this commitment automatically.
     _fixed_scale_commitment: Option<CommittedAllocation>,
     fallback_decision: Option<VmmFallbackDecision>,
     backing_generation: u64,
@@ -1065,7 +1066,7 @@ impl GpuKvBlockPool {
     }
 
     /// Allocates `num_layers` physical KV8 slabs with `block_tokens` tokens per block
-    /// (`{16, 32, 64, 128, 256}`; block `0` reserved as `NULL_BLOCK`).
+    /// (`{16, 32, 64, 128, 256}`, with block `0` reserved as `NULL_BLOCK`).
     pub(crate) fn new_with_block_tokens(
         ctx: &CudaContext,
         num_layers: usize,
@@ -1126,10 +1127,10 @@ impl GpuKvBlockPool {
     /// Creates an elastic VMM-capable [`GpuKvBlockPool`] bound to authoritative
     /// [`ResourceLedgerVmmHooks`].
     ///
-    /// Probes runtime VMM capability and allocation granularity, evaluates `cfg.switch_cfg` via
-    /// [`decide_vmm_or_conventional`], and falls back cleanly to conventional allocation (recording
-    /// the structured [`VmmFallbackDecision`]) whenever `FIFI_CUDA_VMM` is off, rolled back with
-    /// `=0`, or unsupported on the active device.
+    /// Probes runtime VMM capability and allocation granularity and evaluates `cfg.switch_cfg` via
+    /// [`decide_vmm_or_conventional`]. Falls back to conventional allocation and records the
+    /// structured [`VmmFallbackDecision`]. That fallback runs for `FIFI_CUDA_VMM` off, `=0`
+    /// rollback, or an unsupported active device.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_elastic_vmm(
         ctx: &CudaContext,
@@ -1450,8 +1451,8 @@ impl GpuKvBlockPool {
             .acquire_leased()
     }
 
-    /// Executes `f` with a leased [`Kv8BtSlab`] for `layer`, guaranteeing that completion fences
-    /// are recorded on `stream` even if `f` returns an error after partially enqueueing work.
+    /// Executes `f` with a leased [`Kv8BtSlab`] for `layer`. Always records completion fences on
+    /// `stream`, including after an error from `f` following partial enqueueing.
     pub(crate) fn with_leased_layer_slab<T>(
         &self,
         ctx: &CudaContext,
@@ -1491,8 +1492,8 @@ impl GpuKvBlockPool {
     /// with zero D2D copying of existing KV payloads and single aggregate credit pre-reservation.
     ///
     /// Leaves the pool, block tables, and `ResourceLedger` physical accounting unchanged on OOM,
-    /// cancellation, or partial mapping failure (retaining conservative quarantine accounting if a
-    /// rollback handle release itself fails).
+    /// cancellation, or partial mapping failure. On a rollback handle release failure, retains
+    /// conservative quarantine accounting.
     pub(crate) fn grow_blocks(
         &mut self,
         new_mapped_blocks: usize,
@@ -1644,17 +1645,17 @@ impl GpuKvBlockPool {
     /// identities, CoW refcounts, and asynchronous reader fences.
     ///
     /// Steps:
-    /// 1. Align `target_mapped_blocks` up to the retained physical chunk boundary (no wasted
-    ///    evacuation inside a chunk that must remain mapped anyway).
-    /// 2. Refuse/defer if any `DeferredUnpin` async fork fence is active.
+    /// 1. Align `target_mapped_blocks` up to the retained physical chunk boundary to avoid wasted
+    ///    evacuation inside a chunk that must remain mapped.
+    /// 2. Refuse/defer for any active `DeferredUnpin` async fork fence.
     /// 3. Evict idle (`refcount == 1`) cached prefix leaves strictly `>= aligned_target`.
     /// 4. For any remaining live/shared blocks `>= aligned_target`, verify enough free low blocks
-    ///    `< aligned_target` exist (evicting idle low prefix leaves only if needed); copy each
-    ///    block into a low slot via `kv8_bt_copy_block` under leased slabs, synchronize `stream`,
-    ///    and atomically remap `PagedBlockPool`, `PrefixBlockCache`, and every affected
+    ///    `< aligned_target` exist, evicting idle low prefix leaves only as needed. Copy each
+    ///    block into a low slot via `kv8_bt_copy_block` under leased slabs and synchronize
+    ///    `stream`. Atomically remap `PagedBlockPool`, `PrefixBlockCache`, and every affected
     ///    `GpuKvSequenceHandle` (`host_blocks` + `device_table` upload + sync).
-    /// 5. Drain VMM reader fences and unmap/release tail VMM chunks across all layers, then shrink
-    ///    `PagedBlockPool` and advance `backing_generation` (forcing CUDA Graph recapture).
+    /// 5. Drain VMM reader fences and unmap/release tail VMM chunks across all layers. Shrink
+    ///    `PagedBlockPool` and advance `backing_generation`, forcing CUDA Graph recapture.
     pub(crate) fn shrink_blocks(
         &mut self,
         ctx: &CudaContext,
@@ -1674,8 +1675,8 @@ impl GpuKvBlockPool {
     }
 
     /// [`Self::shrink_blocks`] variant that also names transient active-host staging block pins.
-    /// Transient blocks are verified as known owners, never treated as excess, and prevent
-    /// contraction if they sit in the tail that would be unmapped.
+    /// The pool verifies transient blocks as known owners and never treats them as excess.
+    /// Transient blocks in the tail scheduled for unmapping prevent contraction.
     pub(crate) fn shrink_blocks_with_transient(
         &mut self,
         ctx: &CudaContext,
@@ -2173,9 +2174,10 @@ impl GpuKvBlockPool {
         Ok(before_phys.saturating_sub(after_phys))
     }
 
-    /// Computes safely reclaimable physical tail bytes strictly respecting live sequence pins,
-    /// committed private reservations, active `DeferredUnpin` fences, poisoned VMM states, and
-    /// runtime-queried VMM chunk granularity (never equating `backed - occupied` with reclaimable).
+    /// Computes safely reclaimable physical tail bytes. Respects live sequence pins,
+    /// committed private reservations, active `DeferredUnpin` fences, poisoned VMM
+    /// states, and runtime-queried VMM chunk granularity. Never equates
+    /// `backed - occupied` with reclaimable.
     pub(crate) fn safely_reclaimable_physical_bytes(&self) -> u64 {
         let Some(plan) = self.vmm_plan else {
             return 0;
@@ -2210,7 +2212,7 @@ impl GpuKvBlockPool {
             .saturating_mul(plan.chunk_bytes as u64)
     }
 
-    /// Returns a complete elastic backing telemetry snapshot separating logical capacity, VA
+    /// Returns a complete elastic backing telemetry snapshot. Separates logical capacity, VA
     /// reservation, committed physical backing, conventional sidecars, occupied bytes, granularity
     /// stranding, quarantined allocations, and safely reclaimable physical tail capacity.
     pub(crate) fn elastic_telemetry(&self) -> GpuKvElasticTelemetry {
@@ -2381,8 +2383,8 @@ impl GpuKvBlockPool {
     }
 
     /// Updates `seq`'s private physical block reservation for an incoming request (`need_blocks`).
-    /// Returns `EngError::MemoryPlan` (causing the worker to queue cleanly) if the pool cannot
-    /// currently back `need_blocks` private blocks alongside other live sessions' reservations.
+    /// Returns `EngError::MemoryPlan`, causing the worker to queue, for insufficient capacity to
+    /// back `need_blocks` private blocks alongside other live sessions' reservations.
     pub(crate) fn reserve_private_blocks(
         &mut self,
         seq: &mut GpuKvSequenceHandle,
@@ -2449,8 +2451,8 @@ impl GpuKvBlockPool {
     /// Verifies that every live physical block pin in the slab is accounted for by the named
     /// active/dormant/transient owners, prefix-cache pins, or deferred-unpin fences.
     ///
-    /// Returns `None` when any pin is unaccounted for, so callers cannot publish a liveness or
-    /// excess figure that ignores an unknown reference.
+    /// Returns `None` for any unaccounted pin. Callers thus cannot publish a liveness or excess
+    /// figure that ignores an unknown reference.
     pub(crate) fn verify_owner_pins(
         &self,
         active_blocks: &[u32],
@@ -2593,7 +2595,7 @@ impl GpuKvBlockPool {
         self.pool.available_blocks()
     }
 
-    /// Effective usable block ceiling including lazy elastic VMM capacity when armed.
+    /// Effective usable block ceiling including lazy elastic VMM capacity on armed pools.
     pub(crate) fn effective_usable_blocks(&self) -> usize {
         if self.vmm_plan.is_some() {
             self.max_blocks().saturating_sub(1)
@@ -2722,13 +2724,13 @@ impl GpuKvBlockPool {
         Ok(())
     }
 
-    /// Resets `seq` in place, pins all matching full 128-token prefix blocks for `prefix_probe`
-    /// (up to `total_fed` tokens, keeping `device_table` at its fixed address), and allocates
-    /// private physical blocks for any remaining uncached blocks up to `total_fed`.
+    /// Resets `seq` in place and pins all matching full 128-token prefix blocks for `prefix_probe`
+    /// up to `total_fed` tokens. Keeps `device_table` at its fixed address and allocates private
+    /// physical blocks for any remaining uncached blocks up to `total_fed`.
     ///
-    /// `prefix_probe` should contain at least `total_fed + 1` tokens when available so an exact
-    /// block-boundary `total_fed` matches every full block under `leave_tail = 1`.
-    /// Returns the number of full prefix tokens pinned directly on the GPU (`matched_blocks * 128`).
+    /// Supply at least `total_fed + 1` tokens in `prefix_probe` where available. An exact
+    /// block-boundary `total_fed` then matches every full block under `leave_tail = 1`. Returns the
+    /// number of full prefix tokens pinned directly on the GPU (`matched_blocks * 128`).
     pub(crate) fn attach_prefix_in_place(
         &mut self,
         stream: &DeviceStream,
@@ -2822,9 +2824,9 @@ impl GpuKvBlockPool {
     /// privately owned (`refcount == 1`), allocating fresh blocks or performing Copy-on-Write
     /// privatization of any shared block before mutation. Updates `seq.device_table` in place.
     ///
-    /// Atomic on allocation failure: all required extension and CoW blocks are allocated up front
-    /// before mutating `seq.host_blocks`, `seq.device_table`, or releasing any existing pins, so
-    /// an OOM error leaves `seq` and the pool completely untouched.
+    /// Atomic on allocation failure. Allocates all required extension and CoW blocks
+    /// before mutating `seq.host_blocks`, `seq.device_table`, or releasing any existing pins.
+    /// Thus an OOM error leaves `seq` and the pool untouched.
     pub(crate) fn ensure_writable_range(
         &mut self,
         ctx: &CudaContext,
@@ -3244,8 +3246,8 @@ impl GpuKvBlockPool {
         Ok(at)
     }
 
-    /// Prepares `seq` in-place for a tiered restore of `fed` tokens where `cold_range` full
-    /// blocks remain unmapped (`NULL_BLOCK`, parked in host RAM/NVMe) while all other blocks in
+    /// Prepares `seq` in-place for a tiered restore of `fed` tokens. Full blocks in `cold_range`
+    /// remain unmapped (`NULL_BLOCK`, parked in host RAM/NVMe). All other blocks in
     /// `0..need_blocks` receive freshly allocated hot physical blocks in `GpuKvBlockPool`.
     pub(crate) fn prepare_tiered_restore_handle(
         &mut self,
@@ -3294,9 +3296,9 @@ impl GpuKvBlockPool {
     }
 
     /// Writes positions `skip_tokens..fed` of `layer` from a contiguous `BoltSnapshot` layer slice
-    /// (`0..fed`) into `seq`'s block-table slab, skipping the `0..skip_tokens` prefix already
-    /// pinned on the GPU (`skip_tokens` must be a multiple of 128).
-    /// Returns the total byte length of the layer slice (`0..fed`) so the caller advances `at`.
+    /// (`0..fed`) into `seq`'s block-table slab. Skips the `0..skip_tokens` prefix already pinned
+    /// on the GPU (`skip_tokens` must be a multiple of 128). Returns the total byte length of the
+    /// layer slice (`0..fed`) so the caller advances `at`.
     pub(crate) fn write_layer_snapshot(
         &self,
         stream: &DeviceStream,
@@ -3389,10 +3391,10 @@ impl GpuKvBlockPool {
         Ok(at)
     }
 
-    /// Ensures at least `n` free blocks exist in the pool: on elastic VMM pools below
-    /// `max_blocks()`, expands mapped physical chunks lazily on demand (amortized to >= 32 blocks)
-    /// before falling back to LRU eviction of idle cached prefix leaves when physical admission
-    /// hits capacity.
+    /// Ensures at least `n` free blocks exist in the pool. On elastic VMM pools below
+    /// `max_blocks()`, expands mapped physical chunks lazily on demand (amortized to >= 32
+    /// blocks). After physical admission hits capacity, falls back to LRU eviction of idle cached
+    /// prefix leaves.
     fn ensure_available_blocks(&mut self, n: usize) -> Result<(), EngError> {
         if n == 0 || self.pool.available_blocks() >= n {
             return Ok(());
@@ -3448,11 +3450,12 @@ impl GpuKvBlockPool {
 
     /// Attaches a new sequence for `prompt_tokens` under `namespace`:
     /// 1. Pins any full matching prefix blocks from `namespace`'s radix trie (`leave_tail = 1`).
-    /// 2. Allocates private physical blocks for the uncached suffix (evicting idle cached leaves
-    ///    if necessary).
+    /// 2. Allocates private physical blocks for the uncached suffix, evicting idle cached leaves
+    ///    as needed.
     /// 3. Uploads the sequence's block table into its fixed-address device buffer on `stream`.
     ///
-    /// Returns `(handle, matched_tokens)` where `handle.token_len()` starts at `matched_tokens`.
+    /// Returns `(handle, matched_tokens)` with `handle.token_len()` initially equal
+    /// to `matched_tokens`.
     pub(crate) fn attach_sequence(
         &mut self,
         ctx: &CudaContext,
@@ -3519,8 +3522,8 @@ impl GpuKvBlockPool {
         Ok((handle, prefix_match.matched_tokens))
     }
 
-    /// Ensures `seq` has a mapped physical block for its next logical token (`seq.token_len()`),
-    /// allocating one fresh block if `seq.token_len()` starts a new 128-token block and updating
+    /// Ensures `seq` has a mapped physical block for its next logical token (`seq.token_len()`).
+    /// Allocates one fresh block for a `seq.token_len()` opening a new 128-token block. Updates
     /// `seq.device_table` in place on `stream`.
     pub(crate) fn ensure_capacity_for_token(
         &mut self,
@@ -3596,11 +3599,11 @@ impl GpuKvBlockPool {
     /// Evicts `logical_block` from `seq` in-place (preserving `seq.device_table`'s fixed VA for
     /// CUDA Graph stability), unpinning `seq`'s reference to the underlying physical block.
     ///
-    /// - If `seq` was the last holder (`refcount` drops to `0`), the physical block returns to the
-    ///   free list immediately; when `zero_evicted` is `true`, its four KV8 planes across all
-    ///   layers are zero-filled on `stream` under active VMM leases for cross-tenant hygiene.
-    /// - If another live sequence or `PrefixBlockCache` still holds a reference (`refcount > 0`),
-    ///   the physical block remains intact and unzeroed for its remaining readers.
+    /// - For the last holder `seq` (`refcount` drops to `0`), the physical block returns to the
+    ///   free list immediately. With `zero_evicted` set to `true`, the pool zero-fills its four KV8
+    ///   planes across all layers on `stream` under active VMM leases for cross-tenant hygiene.
+    /// - For another live sequence or `PrefixBlockCache` holding a reference (`refcount > 0`), the
+    ///   physical block remains intact and unzeroed for its remaining readers.
     ///
     /// Returns `Ok(true)` iff the physical GPU block was freed (`refcount == 0`).
     pub(crate) fn evict_logical_block_from_handle(
@@ -3922,8 +3925,8 @@ impl GpuKvBlockPool {
 
     /// Copy-on-Write forks `parent` at `parent.token_len()`:
     /// - Shares every full 128-token block (`refcount += 1`, zero bytes copied).
-    /// - When `parent.token_len() % 128 != 0`, allocates one private child tail block, queues
-    ///   single-launch D2D block copies across all layers on `stream`, and records a CUDA
+    /// - For `parent.token_len() % 128 != 0`, allocates one private child tail block and queues
+    ///   single-launch D2D block copies across all layers on `stream`. Records a CUDA
     ///   [`DeviceEvent`] guarding the [`DeferredUnpin`] fence on the parent's partial tail block.
     pub(crate) fn fork_sequence(
         &mut self,
@@ -4022,8 +4025,8 @@ impl GpuKvBlockPool {
         })
     }
 
-    /// Waits for `copy_done` (if present) and completes the [`DeferredUnpin`] fence so the
-    /// parent's partial tail block can be recycled once its own sequence releases it.
+    /// Waits for any present `copy_done` and completes the [`DeferredUnpin`] fence. The parent's
+    /// partial tail block can then be recycled after its own sequence releases it.
     pub(crate) fn complete_fork_unpin(
         &mut self,
         copy_done: Option<&DeviceEvent>,
@@ -4048,8 +4051,8 @@ impl GpuKvBlockPool {
             .ok_or_else(|| EngError::BadRequest("k_codes is not VMM-backed".into()))
     }
 
-    /// Releases all block pins held by `seq`. Private blocks return immediately to the free list;
-    /// shared or prefix-cached blocks stay pinned until all remaining holders release or evict.
+    /// Releases all block pins held by `seq`. Private blocks return immediately to the free list.
+    /// Shared or prefix-cached blocks stay pinned until all remaining holders release or evict.
     pub(crate) fn release_sequence(&mut self, seq: GpuKvSequenceHandle) -> Result<(), EngError> {
         self.reserved_private_blocks = self
             .reserved_private_blocks
@@ -4097,10 +4100,10 @@ struct ActiveKvStageSlot {
 /// [`GpuKvBlockPool`] physical blocks and [`PingPongStaging`].
 ///
 /// Reserves a bounded `2 * wave_blocks` window of physical blocks inside the authoritative
-/// [`GpuKvBlockPool`] (zero competing allocators or cache managers) and exposes fixed-address
-/// per-wave `device_table` buffers so CUDA Graphs can replay across cold host-backed KV waves
-/// while overlapping `copy_stream` coalesced H2D staging with `compute_stream` attention via
-/// hardware [`DeviceEvent`] fences.
+/// [`GpuKvBlockPool`] with zero competing allocators or cache managers. Exposes fixed-address
+/// per-wave `device_table` buffers for CUDA Graph replay across cold host-backed KV waves.
+/// Overlaps `copy_stream` coalesced H2D staging with `compute_stream` attention via hardware
+/// [`DeviceEvent`] fences.
 pub(crate) struct ActiveHostKvStagePool {
     wave_blocks: usize,
     slots: [ActiveKvStageSlot; 2],
@@ -4238,8 +4241,8 @@ impl ActiveHostKvStagePool {
         self.bytes_staged
     }
 
-    /// Visits every physical block reserved by the active-host staging slots so the shared slab
-    /// owner verifier accounts for these transient owners rather than treating them as unknown.
+    /// Visits every physical block reserved by the active-host staging slots. The shared slab owner
+    /// verifier thus accounts for these transient owners rather than treating them as unknown.
     pub(crate) fn for_each_phys_block(&self, f: &mut dyn FnMut(u32)) {
         for slot in &self.slots {
             for &block in &slot.phys_blocks {
@@ -4439,7 +4442,7 @@ impl ActiveHostKvStagePool {
     }
 
     /// Returns the physical block backing wave block `block_idx` of `slot_idx` after a successful
-    /// [`Self::stage_wave_async`], for callers that publish the staged wave into an existing
+    /// [`Self::stage_wave_async`]. Callers use this to publish the staged wave into an existing
     /// sequence's private blocks with the shared `kv8_bt_copy_block` kernel.
     pub(crate) fn staged_phys_block(
         &self,
@@ -4525,11 +4528,11 @@ impl ActiveHostKvStagePool {
     }
 }
 
-/// Where a snapshot read puts one contiguous run at host offset `dst`: `bytes` device bytes at
-/// `src_off` of `buf`, or bytes that are already in host memory (an evicted block).
+/// Destination of one contiguous snapshot read run at host offset `dst`. Holds either `bytes`
+/// device bytes at `src_off` of `buf`, or bytes already in host memory (an evicted block).
 ///
-/// `dst` is relative to the first byte of this read call; a sink writing into a larger buffer
-/// adds its own base offset.
+/// `dst` is relative to the first byte of this read call. A sink writing into a larger buffer adds
+/// its own base offset.
 pub(crate) trait SnapshotSink<'a> {
     fn device_run(
         &mut self,
@@ -4541,8 +4544,8 @@ pub(crate) trait SnapshotSink<'a> {
     fn host_run(&mut self, bytes: &[u8], dst: usize) -> Result<(), EngError>;
 }
 
-/// [`SnapshotSink`] of the plain reads: every run is read into `out` at once, so each call
-/// returns only when its bytes are in host memory.
+/// [`SnapshotSink`] of the plain reads. Reads every run into `out` at once, so each call returns
+/// only after its bytes are in host memory.
 struct DirectSink<'a> {
     stream: &'a DeviceStream,
     out: &'a mut [u8],

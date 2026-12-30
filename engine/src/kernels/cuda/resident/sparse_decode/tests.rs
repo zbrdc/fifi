@@ -1,15 +1,16 @@
-//! Device tests of the sparse-attention decode wrapper: attention over the SELECTED cells
-//! with the production Q8 arithmetic. The oracle is INDEPENDENT of the CUDA logic - a plain
-//! f64 loop over the same dequantized values (`f32(f16 scale bits) * int8 code`, exact f16 to
-//! f32 conversion), softmax and weighted V sum in f64 - so agreement (contract tolerance
-//! 1e-3 absolute on outputs of magnitude O(1)) is a property of the kernel, not of a copy of
-//! it. The GQA mapping is pinned structurally: the oracle writes `oracle[(kvh * G + g) * D +
-//! d]` and the comparison reads the kernel's `out` at exactly that offset.
+//! Device tests of the sparse-attention decode wrapper: attention over the SELECTED cells with the
+//! production Q8 arithmetic. The oracle is INDEPENDENT of the CUDA logic. It runs a plain f64 loop
+//! over the same dequantized values (`f32(f16 scale bits) * int8 code`, exact f16 to f32
+//! conversion). It also computes softmax and weighted V sum in f64. Thus agreement (contract
+//! tolerance 1e-3 absolute on outputs of magnitude O(1)) is a property of the kernel, not of a copy
+//! of it. The test pins the GQA mapping structurally. The oracle writes
+//! `oracle[(kvh * G + g) * D + d]`, and the comparison reads the kernel's `out` at exactly
+//! that offset.
 //!
-//! Selection content mirrors the `sparse_topk` output format: ascending top-K picks in
+//! Selection content mirrors the `sparse_topk` output format. It holds ascending top-K picks in
 //! `[sink, kv_len - recent)`, then sinks `[0, sink)`, then the recent window
-//! `[kv_len - recent, kv_len)`. Paging and prefix-restore identity are orchestration
-//! properties (phase 4d); here the indices ARE physical cells by construction.
+//! `[kv_len - recent, kv_len)`. Paging and prefix-restore identity are orchestration properties
+//! (phase 4d). Here the indices ARE physical cells by construction.
 //!
 //! Runs on the device only: without one, each test returns early (`device_present` honors
 //! INFERENCE_CUDA_REQUIRE_DEVICE, so the device window runs them strictly).
@@ -48,9 +49,9 @@ struct Fixture {
     proj: Option<Vec<f32>>,
 }
 
-/// Deterministic fixture: standard-normal q, int8 codes against |N(0,1)| * 4/127 fp16 scales
-/// (the spread the production decode tests use, so dequantized values span ~N(0,1)), and a
-/// random ascending pick set per head disjoint from sinks and the recent window.
+/// Deterministic fixture with standard-normal q and int8 codes against |N(0,1)| * 4/127 fp16
+/// scales. That spread matches the production decode tests, so dequantized values span ~N(0,1).
+/// Each head gets a random ascending pick set disjoint from sinks and the recent window.
 fn fixture(rng: &mut Rng, pick_len: usize) -> Fixture {
     fixture_with(rng, KV_HEADS, PER_KV_HEAD, D, pick_len)
 }
@@ -147,8 +148,9 @@ impl Fixture {
         s as f64 * self.v_codes[(kvh * CELLS + cell) * self.d + d] as f64
     }
 
-    /// The independent subset oracle: f64 scores against the dequantized keys, a stable f64
-    /// softmax over the head's selected multiset, and a weighted sum of dequantized V rows.
+    /// The independent subset oracle. It computes f64 scores against the dequantized keys and a
+    /// stable f64 softmax over the head's selected multiset. It then computes a weighted sum of
+    /// dequantized V rows.
     fn oracle(&self) -> Vec<f32> {
         let n_head = self.n_head();
         let d_len = self.d;

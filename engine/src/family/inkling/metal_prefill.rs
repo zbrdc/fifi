@@ -1,16 +1,17 @@
 //! GPU-resident multi-row prefill pipeline for Inkling 2 Mini on Apple Metal (Slice 4).
 //!
-//! Keeps depth streams (`stream_a`, `stream_b`, `prelude`), cross-pass message banks, attention
-//! projections/prep, causal 4-tap convolutions, relative KV rings, and router selection entirely
-//! GPU-resident across all 48 visits of a chunk (`m <= 64`).
+//! Keeps depth streams (`stream_a`, `stream_b`, `prelude`), cross-pass message banks, and attention
+//! projections/prep entirely GPU-resident across all 48 visits of a chunk (`m <= 64`). Also keeps
+//! causal 4-tap convolutions, relative KV rings, and router selection entirely GPU-resident across
+//! the same visits.
 //!
 //! Eliminates all intermediate CPU depth-attention, cross-pass bank, RMSNorm, short-conv,
 //! relative-prep, and activation host<->GPU copy stages. For `m >= 2`, each visit encodes stages
-//! `[ctrl .. router_select]` into one `MetalFrame`, drains once to read compact router picks
-//! (~3 KiB), plans expert tiles via the shared zero-alloc `ExpertGroupPlan`, uploads ~4 KiB of
-//! tile metadata, and pipelines `[fp_quant_moe_grouped, mlp_sconv]` directly into the next visit's
-//! `MetalFrame` (49 syncs/chunk vs 288 previously). For `m == 1`, all 48 visits execute in a
-//! single `MetalFrame` (1 sync) using device-routed `fp_quant_moe_routed`.
+//! `[ctrl .. router_select]` into one `MetalFrame` and drains once to read compact router picks (~3
+//! KiB). It plans expert tiles via the shared zero-alloc `ExpertGroupPlan` and uploads ~4 KiB of
+//! tile metadata. Then it pipelines `[fp_quant_moe_grouped, mlp_sconv]` directly into the next
+//! visit's `MetalFrame` (49 syncs/chunk vs 288 previously). For `m == 1`, all 48 visits execute in
+//! a single `MetalFrame` (1 sync) using device-routed `fp_quant_moe_routed`.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -118,7 +119,8 @@ pub(crate) mod resident_prefill_profile {
 }
 
 /// Fixed-lifetime reusable GPU scratch workspace for multi-row Inkling prefill (`m <= 64`).
-/// Allocated lazily once on first resident prefill call; zero per-visit or per-chunk allocations.
+/// Allocated lazily once on the first resident prefill call. Zero per-visit or per-chunk
+/// allocations occur.
 pub(super) struct InklingResidentPrefill {
     max_m: usize,
     stream_stride: usize,
@@ -1344,8 +1346,8 @@ impl PrefillVisitCtx<'_, '_> {
 }
 
 impl MetalSafetensorsProjection {
-    /// Returns the total Metal allocation bytes of the reusable resident prefill workspace (0 if
-    /// never initialized).
+    /// Returns the total Metal allocation bytes of the reusable resident prefill workspace. Returns
+    /// 0 for an uninitialized workspace.
     pub(crate) fn resident_prefill_workspace_bytes(&self) -> usize {
         self.resident_prefill
             .borrow()
@@ -1454,8 +1456,9 @@ impl MetalSafetensorsProjection {
     /// Runs ONE full multi-row Inkling 2 Mini prefill chunk (`1 <= m <= 64`, `embed_rows` -> all
     /// 48 visits updating GPU KV rings and GPU 4-tap conv histories) completely GPU-resident.
     ///
-    /// Returns `Ok(true)` when executed on the resident path, or `Ok(false)` to fall back to the
-    /// legacy grouped path if a required BF16 weight is unavailable or `m > MAX_RESIDENT_PREFILL_M`.
+    /// Returns `Ok(true)` after running on the resident path. Returns `Ok(false)` to fall back
+    /// to the legacy grouped path for an unavailable required BF16 weight
+    /// or for `m > MAX_RESIDENT_PREFILL_M`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prefill_chunk_resident(
         &self,

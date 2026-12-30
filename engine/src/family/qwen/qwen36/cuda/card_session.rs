@@ -1,24 +1,21 @@
-//! The multi-device serving session: the eager [`CardStack`] token driver
-//! behind the shared [`DecodeSession`] seam, and the start-level enum that
-//! keeps one executor type over the single-device and multi-device steps.
+//! The multi-device serving session is the eager [`CardStack`] token driver behind the shared
+//! [`DecodeSession`] seam. A start-level enum keeps one executor type over the single-device
+//! and multi-device steps.
 //!
-//! The default is the eager whole-token driver ([`run_card_token`]):
-//! per token, every card runs its mixer and MoE blocks with the ring
-//! exchanges inside, the tail head projection covers each card's vocabulary
-//! shard, and the host reads back the status words and the logits shards.
-//! The failure model of `multi.rs` is enforced at the read-back: every
-//! card's step-status word and ring status word fold BEFORE a token is
-//! handed out, and any nonzero word poisons the session irrevocably - no
-//! corrupted token is returned, and after a failure every later call
-//! refuses by name.
+//! The default is the eager whole-token driver ([`run_card_token`]). Per token, every card runs its
+//! mixer and MoE blocks with the ring exchanges inside. The tail head projection covers each card's
+//! vocabulary shard. Then the host reads back the status words and the logits shards. The read-back
+//! enforces the failure model of `multi.rs`. Every card's step-status word and ring status word
+//! fold BEFORE a token is handed out. Any nonzero word poisons the session irrevocably. No
+//! corrupted token is returned, and after a failure every later call refuses by name.
 //!
-//! Experimental chunked prefill is opt-in; prefix reuse is disabled while it
-//! is active, pending numeric-path and turn-chain qualification. Speculation,
-//! tiered experts, host-paged KV, and EXL3 are refused at start.
+//! Experimental chunked prefill is opt-in. Prefix reuse is disabled while it is active, pending
+//! numeric-path and turn-chain qualification. Speculation, tiered experts, host-paged KV, and EXL3
+//! are refused at start.
 //!
-//! Lifetime: like `QwenResidentStep`, the owners the views borrow - the
-//! [`CardStack`], the per-card [`CudaWeights`] - are leaked for the process
-//! lifetime by the start, so every view the session holds is `'static`.
+//! Lifetime matches `QwenResidentStep`. The start leaks the owners the views borrow: the
+//! [`CardStack`] and the per-card [`CudaWeights`]. They stay leaked for the process lifetime,
+//! so every view the session holds is `'static`.
 
 use std::sync::Arc;
 
@@ -89,21 +86,19 @@ pub(crate) struct CardSession {
     poisoned: bool,
     /// The least free VRAM seen on any card while serving (a throttled reading).
     marks: crate::family::mem::fill::FreeMarks,
-    /// The prefix store of the session: one entry is one `ExportedState`
-    /// per card (the card's sliced KV planes plus its DeltaNet state), so
-    /// an entry's host cost is one replica of cache plus two delta pools.
+    /// The prefix store of the session. One entry is one `ExportedState` per card (the card's
+    /// sliced KV planes plus its DeltaNet state). Thus an entry's host cost is one replica of cache
+    /// plus two delta pools.
     prefix: PrefixSlot<Vec<ExportedState>, (CudaPrefillPath, PrefixIdentity)>,
     /// The numeric path every entry of this session saves and restores under.
     prefix_path: CudaPrefillPath,
-    /// The load-time identity half of every save/restore path: constant for this session's
-    /// loaded model (the GGUF header digest and the pinned tokenizer digest), so live
-    /// behaviour is unchanged; a persisted or cross-step store refuses entries another
-    /// load wrote.
+    /// The load-time identity half of every save/restore path. It stays constant for this session's
+    /// loaded model (the GGUF header digest and the pinned tokenizer digest). Thus live behaviour
+    /// is unchanged. A persisted or cross-step store refuses entries another load wrote.
     identity: PrefixIdentity,
     numerical_terms: Option<crate::family::execution_identity::NumericalTerms>,
-    /// The chunk resources, built at start when Q36_P2P_CHUNK is set:
-    /// the session is the stepper the worker drives, so the chunk
-    /// dispatch lives here.
+    /// The chunk resources, built at start for a set Q36_P2P_CHUNK. The session is the stepper the
+    /// worker drives, so the chunk dispatch lives here.
     chunk: Option<super::card_prefill::CardChunk>,
     prefix_lookup: PrefixReport,
     /// Experimental: prompt-only feeds need state, not the vocabulary row.
@@ -401,8 +396,8 @@ impl CardSession {
         Ok(())
     }
 
-    /// Reject inconsistent snapshots before the first peer write. Once a native copy starts,
-    /// a failure requires a full reset because earlier peers may already hold the new state.
+    /// Reject inconsistent snapshots before the first peer write. After a native copy starts, a
+    /// failure requires a full reset because earlier peers may already hold the new state.
     fn import_prefix_shards(&mut self, saved: &[ExportedState]) -> Result<(), EngError> {
         self.require_healthy()?;
         let tokens = prefix_shard_depth(saved, self.sequence.states.len())?;
@@ -609,9 +604,9 @@ impl CardSession {
         Ok(())
     }
 
-    /// The one launch path of a token: run the whole distributed step, fold
-    /// the status words, and optionally retain the already-computed shard winners.
-    /// The caller advances `fed` after the requested readback succeeds.
+    /// The single execution path of a token. It runs the whole distributed step, folds the status
+    /// words, and optionally retains the already-computed shard winners. The caller advances `fed`
+    /// after the requested readback succeeds.
     fn run_token(&mut self, token: u32, output: TokenOutput) -> Result<Vec<(i32, f32)>, EngError> {
         self.require_healthy()?;
         check_token_id(token, self.sampler_vocab)?;
@@ -1047,7 +1042,7 @@ impl ExecutorOps for CardSession {
         st.reset(self)
     }
 
-    /// A heterogeneous card set does not score: the refusal precedes the session reset, and the
+    /// A heterogeneous card set does not score. The refusal precedes the session reset. The
     /// capability is withdrawn so the routes and the worker never dispatch a score here.
     fn supports_score(&self) -> bool {
         self.scoring.supports_score()
@@ -1082,8 +1077,8 @@ impl ExecutorOps for CardSession {
         out
     }
 
-    /// Advertise the admitted chunk size only when experimental card chunking is active.
-    /// Otherwise the worker keeps its existing per-token-path fallback.
+    /// Advertise the admitted chunk size only with experimental card chunking active. Otherwise the
+    /// worker keeps its existing per-token-path fallback.
     fn prefill_piece(&self) -> Option<usize> {
         self.chunk.as_ref().map(|chunk| chunk.rows())
     }
@@ -1146,10 +1141,9 @@ impl ExecutorOps for CardSession {
         self.prefix.catalog_for_path(&path, |_| None)
     }
 
-    /// Snapshots every card's state (its sliced KV planes plus its DeltaNet
-    /// slots) into the host store under the shared session rules. An entry
-    /// is one `ExportedState` per card, so restoring hands each card back
-    /// its own slice; the recorded slice identity refuses a mismatched deal.
+    /// Snapshots every card's state (its sliced KV planes plus its DeltaNet slots) into the host
+    /// store under the shared session rules. An entry is one `ExportedState` per card, so restoring
+    /// hands each card back its own slice. The recorded slice identity refuses a mismatched deal.
     fn save_prefix(
         &mut self,
         st: &DecodeSession,

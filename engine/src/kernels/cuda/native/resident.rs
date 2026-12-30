@@ -4,27 +4,27 @@
 //!
 //! Safety invariants every wrapper here relies on:
 //! - A handle (`RawStream`, `RawEvent`, `RawPinned`) is created once and consumed once by its
-//!   destroy function. It has no `Drop`: the owner in `context` calls destroy so that a failed
-//!   destroy is reported and latches the backend.
+//!   destroy function. It has no `Drop`: the owner in `context` calls destroy so that a
+//!   failed destroy is reported and latches the backend.
 //! - A device range is proved in bounds before the native call (`RawRange::new`). The launch
-//!   wrappers (`pack_launch`, `matmul_launch`) also prove sizes, alignment and, between the ranges
-//!   one call writes and the ranges it reads, disjointness; the native entries repeat these checks
-//!   on the addresses. The allocation stays valid until queued work finishes because
-//!   `inference_cuda_free` synchronizes the whole device before `cudaFree`.
+//!   wrappers (`pack_launch`, `matmul_launch`) also prove sizes, alignment, and disjointness
+//!   between the ranges one call writes and the ranges it reads. The native entries repeat
+//!   these checks on the addresses. The allocation stays valid until queued work finishes
+//!   because `inference_cuda_free` synchronizes the whole device before `cudaFree`.
 //! - Launch-only wrappers return the launch status only. A fault in queued work surfaces at
 //!   the next synchronize.
-//! - Every call runs under the process dispatch guard and on the thread that owns the context.
-//!   Pinned memory is read only by that thread and only after an event recorded after the copy
-//!   completed.
-//! - Stream capture and executable graphs (`RawGraphExec`) live in the child `graph`, which
-//!   states its own invariants: a capture begins and ends on one thread, and a graph is consumed
-//!   once.
-//! - No raw pointer and no unsafe function leaves this module; handles are opaque.
+//! - Every call runs under the process dispatch guard and on the thread that owns the
+//!   context. Pinned memory is read only by that thread and only after an event recorded
+//!   after the copy completed.
+//! - Stream capture and executable graphs (`RawGraphExec`) live in the child `graph`.
+//!   That child states its own invariants: a capture opens and ends on one thread, and a
+//!   graph is consumed once.
+//! - No raw pointer and no unsafe function leaves this module. Handles are opaque.
 //!
-//! Per-kernel entries live in child modules `native/resident/<n>.rs`, one per kernel, declared
-//! by one line after the imports below. A child starts with its own safety-invariants doc and may
-//! use this module's private items (`RawStream`, `RawRange`, `checked`, `Span`). The recipe is in
-//! the doc of `kernels::cuda::resident`.
+//! Per-kernel entries live in child modules `native/resident/<n>.rs`, one per kernel, declared by
+//! one line after the imports below. A child opens with its own safety-invariants doc and may use
+//! this module's private items (`RawStream`, `RawRange`, `checked`, `Span`). The recipe is in the
+//! doc of `kernels::cuda::resident`.
 
 #![cfg_attr(
     not(test),
@@ -44,10 +44,10 @@ pub(in crate::kernels::cuda) fn exact_transcendentals() -> bool {
     *EXACT.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CUDA_EXACT_TRANSCENDENTALS"))
 }
 
-/// Default-on switch (`FIFI_CUDA_Q8_1_ROUNDED`, set `0`/`false`/`off`/`no` to disable): routes
-/// decode `block_q8_1` producers (`quantize_q8_1`, `add_rmsnorm_q8`, `swiglu_q8`, `block_ops`,
-/// `gelu_ffn`, `attn_decode_q8`) to fp16-rounded scale + ties-to-even codes; unused `ds.y` is
-/// always `+0.0h`.
+/// Default-on switch (`FIFI_CUDA_Q8_1_ROUNDED`, set `0`/`false`/`off`/`no` to disable). This switch
+/// routes decode `block_q8_1` producers (`quantize_q8_1`, `add_rmsnorm_q8`, `swiglu_q8`,
+/// `block_ops`, `gelu_ffn`, `attn_decode_q8`) to fp16-rounded scale + ties-to-even codes. Unused
+/// `ds.y` is always `+0.0h`.
 pub(in crate::kernels::cuda) fn rounded_q8_1() -> bool {
     static ROUNDED: OnceLock<bool> = OnceLock::new();
     *ROUNDED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CUDA_Q8_1_ROUNDED"))
@@ -222,9 +222,9 @@ impl<'a> RawRange<'a> {
         })
     }
 
-    /// Constructs a raw byte range backed by a lease-validated CUDA VMM virtual reservation.
-    /// Callers (`CudaContext::raw_range`) must have validated an active [`VmmBackingLease`]
-    /// bound to lifetime `'a` before calling this constructor.
+    /// Constructs a raw byte range backed by a lease-checked CUDA VMM virtual reservation. Callers
+    /// (`CudaContext::raw_range`) must check an active [`VmmBackingLease`] bound to lifetime `'a`
+    /// before calling this constructor.
     pub(in crate::kernels::cuda) fn new_leased_vmm(
         va_base: u64,
         alloc_bytes: usize,
@@ -409,8 +409,8 @@ pub(in crate::kernels::cuda) fn stream_create() -> Result<RawStream, DeviceFailu
         .ok_or_else(invalid_argument)
 }
 
-/// Synchronizes, then destroys the stream. When the synchronize fails nothing
-/// is destroyed and the failure is returned.
+/// Synchronizes, then destroys the stream. On a failed synchronize, nothing is destroyed and the
+/// failure is returned.
 pub(in crate::kernels::cuda) fn stream_destroy(stream: RawStream) -> Result<(), DeviceFailure> {
     let mut stage = STAGE_NONE;
     // SAFETY: `stream` came from `stream_create` and is consumed here, so it is
@@ -473,10 +473,10 @@ pub(in crate::kernels::cuda) fn event_record(
     checked(status, stage)
 }
 
-/// Asks the event's completion question without blocking: `true` once the recorded work
-/// is done, `false` while the stream is still behind it. A never-recorded event answers
-/// `true`, which is why the callers that need the guarantee build the record and the
-/// query as one operation (see `DeviceEvent::query`).
+/// Asks the event's completion question without blocking: `true` after the recorded work is
+/// done, `false` while the stream is still behind it. A never-recorded event answers
+/// `true`. Thus callers that need the guarantee build the record and the query as one
+/// operation (see `DeviceEvent::query`).
 pub(in crate::kernels::cuda) fn event_query(event: &RawEvent) -> Result<bool, DeviceFailure> {
     let mut done: c_int = 0;
     let mut stage = STAGE_NONE;
@@ -498,7 +498,7 @@ pub(in crate::kernels::cuda) fn event_create_timing() -> Result<RawEvent, Device
         .ok_or_else(invalid_argument)
 }
 
-/// Records the timing event with the external-record flag: inside a stream capture the record
+/// Records the timing event with the external-record flag. Inside a stream capture, the record
 /// becomes an event-record node of the captured graph, so replays re-record it.
 pub(in crate::kernels::cuda) fn event_record_external(
     event: &RawEvent,
@@ -618,8 +618,8 @@ pub(in crate::kernels::cuda) fn pinned_alloc(bytes: usize) -> Result<RawPinned, 
     Ok(RawPinned { ptr, bytes })
 }
 
-/// Waits for the device, then frees the memory. When the wait fails nothing is
-/// freed and the failure is returned.
+/// Waits for the device, then frees the memory. On a failed wait, nothing is freed and the failure
+/// is returned.
 pub(in crate::kernels::cuda) fn pinned_free(pinned: RawPinned) -> Result<(), DeviceFailure> {
     let mut stage = STAGE_NONE;
     // SAFETY: `pinned` came from `pinned_alloc` and is consumed here, so it is
@@ -642,7 +642,7 @@ pub(crate) fn host_register(host: &[u8]) -> Result<(), DeviceFailure> {
     checked(status, stage)
 }
 
-/// Releases the page lock [`host_register`] took on `host`; no copy may be in flight.
+/// Releases the page lock [`host_register`] took on `host`. No copy may be in flight.
 pub(crate) fn host_unregister(host: &[u8]) -> Result<(), DeviceFailure> {
     let mut stage = STAGE_NONE;
     // SAFETY: the caller guarantees the pointer was registered and no DMA touches it now.
@@ -650,9 +650,8 @@ pub(crate) fn host_unregister(host: &[u8]) -> Result<(), DeviceFailure> {
     checked(status, stage)
 }
 
-/// Queues a copy of `src` into the pinned memory on `stream`. The copy has not
-/// finished when the call returns; read the memory only after an event
-/// recorded behind it has completed.
+/// Queues a copy of `src` into the pinned memory on `stream`. The copy has not finished at return
+/// time. Read the memory only after an event recorded behind it completes.
 pub(in crate::kernels::cuda) fn copy_d2h_async(
     host: &RawPinned,
     src: RawRange<'_>,
@@ -703,11 +702,11 @@ pub(in crate::kernels::cuda) fn copy_h2d_pageable(
     complete_pageable_copy(host, stream, checked(status, stage), true)
 }
 
-/// Enqueues a pageable-host slice into a device range behind earlier work on `stream` and
-/// returns without waiting for the copy. A pageable `cudaMemcpyAsync` consumes the source
-/// before it returns, so the caller's bytes may be reused as soon as this does; this is
-/// why it takes `&[u8]` and not the pinned [`RawPinned`] handle. Pinned sources must use
-/// [`copy_h2d_async_at`], whose contract covers the post-return DMA window.
+/// Enqueues a pageable-host slice into a device range behind earlier work on `stream` and returns
+/// without waiting for the copy. A pageable `cudaMemcpyAsync` consumes the source before it
+/// returns, so the caller's bytes may be reused right after return. That is why this call takes
+/// `&[u8]` and not the pinned [`RawPinned`] handle. Pinned sources must use [`copy_h2d_async_at`],
+/// whose contract covers the post-return DMA window.
 pub(in crate::kernels::cuda) fn copy_h2d_enqueue(
     dst: RawRange<'_>,
     host: &[u8],
@@ -784,8 +783,8 @@ pub(in crate::kernels::cuda) fn copy_d2d_async(
     checked(status, stage)
 }
 
-/// Like [`copy_d2d_async`], permitting disjoint ranges within the same allocation (e.g. in-place
-/// VMM slab evacuation inside one reserved virtual range) while still rejecting zero-length,
+/// Like [`copy_d2d_async`], this permits disjoint ranges within the same allocation (e.g. in-place
+/// VMM slab evacuation inside one reserved virtual range). It still rejects zero-length,
 /// mismatched-size, or overlapping device address ranges fail-closed.
 pub(in crate::kernels::cuda) fn copy_d2d_nonoverlapping_async(
     source: RawRange<'_>,
@@ -816,9 +815,9 @@ pub(in crate::kernels::cuda) fn copy_d2d_nonoverlapping_async(
     checked(status, stage)
 }
 
-/// Enqueues a device-side fill of `value` (one byte) over `dst`, behind the work queued
-/// earlier on `stream`, and returns without waiting: the next work on the stream sees the
-/// fill. Launch-only; a fault in the fill surfaces at the next synchronize.
+/// Enqueues a device-side fill of `value` (one byte) over `dst`, behind earlier work on `stream`,
+/// and returns without waiting. The next work on the stream sees the fill. This wrapper is
+/// launch-only. A fault in the fill surfaces at the next synchronize.
 pub(in crate::kernels::cuda) fn memset_async(
     dst: RawRange<'_>,
     value: u8,
@@ -904,9 +903,8 @@ fn complete_pageable_copy(
 
 /// The first `min(bytes, 8)` bytes of the pinned memory, zero padded.
 ///
-/// The read is volatile because the device writes the memory behind the
-/// compiler's back. The caller must have waited for the copy (see the module
-/// doc); this function cannot check it.
+/// The read is volatile because the device writes the memory behind the compiler's back. The caller
+/// must have waited for the copy (see the module doc). This function cannot check it.
 pub(in crate::kernels::cuda) fn pinned_read(pinned: &RawPinned) -> [u8; 8] {
     let mut out = [0u8; 8];
     let base = pinned.ptr.as_ptr().cast::<u8>().cast_const();
@@ -919,9 +917,9 @@ pub(in crate::kernels::cuda) fn pinned_read(pinned: &RawPinned) -> [u8; 8] {
     out
 }
 
-/// Queues a copy of `src` into the pinned memory at byte `host_offset` on `stream`, behind the
-/// work queued earlier on it. The copy has not finished when the call returns; the safe owner
-/// (`PinnedBuf`) tracks it and refuses every read until an event recorded behind it completed.
+/// Queues a copy of `src` into the pinned memory at byte `host_offset` on `stream`, behind earlier
+/// queued work on it. The copy has not finished at return time. The safe owner (`PinnedBuf`) tracks
+/// it and refuses every read until an event recorded behind it completes.
 pub(in crate::kernels::cuda) fn copy_d2h_async_at(
     host: &RawPinned,
     host_offset: usize,
@@ -963,11 +961,10 @@ pub(in crate::kernels::cuda) fn pinned_zero(pinned: &RawPinned) {
 
 /// Copies `out.len()` bytes at `offset` of the pinned memory into `out`.
 ///
-/// Precondition the caller must discharge (this function cannot check it): no device-to-host
-/// copy into `[offset, offset + out.len())` is in flight. The only caller, `PinnedBuf::read`,
-/// refuses to run while a copy is pending and clears the pending state only after it verified
-/// that an event recorded behind the last copy completed. Returns an error for a range outside
-/// the allocation.
+/// Precondition the caller must discharge (this function cannot check it): no device-to-host copy
+/// into `[offset, offset + out.len())` is in flight. The only caller, `PinnedBuf::read`, refuses to
+/// run while a copy is pending. It clears the pending state only after it checked that an event
+/// recorded behind the last copy completed. Returns an error for a range outside the allocation.
 pub(in crate::kernels::cuda) fn pinned_read_into(
     pinned: &RawPinned,
     offset: usize,
@@ -995,11 +992,10 @@ pub(in crate::kernels::cuda) fn pinned_read_into(
     Ok(())
 }
 
-/// Reads `out.len()` f32 words at byte `offset` (a multiple of 4) out of the pinned
-/// allocation, one volatile word read each — the f32 twin of [`pinned_read_into`] for
-/// blocks the device writes as little-endian f32 and the host consumes per layer (the
-/// chunk route's hidden rows; a per-byte read plus per-value `from_le_bytes` measured
-/// 10-15 ms/layer at m 1,922).
+/// Reads `out.len()` f32 words at byte `offset` (a multiple of 4) out of the pinned allocation, one
+/// volatile word read each. This is the f32 twin of [`pinned_read_into`] for blocks the device
+/// writes as little-endian f32. The host consumes them per layer (the chunk route's hidden rows). A
+/// per-byte read plus per-value `from_le_bytes` measured 10-15 ms/layer at m 1,922.
 pub(in crate::kernels::cuda) fn pinned_read_f32_into(
     pinned: &RawPinned,
     offset: usize,
@@ -1062,8 +1058,8 @@ pub(in crate::kernels::cuda) fn pinned_write_from(
     Ok(())
 }
 
-/// Copies a host slice through pinned staging into a device allocation.
-/// The pinned buffer is intermediate scratch; the device ends up with `host`.
+/// Copies a host slice through pinned staging into a device allocation. The pinned buffer is
+/// intermediate scratch. The device ends up with `host`.
 pub(in crate::kernels::cuda) fn upload_pinned(
     device: &RawDevice,
     pinned: &RawPinned,
@@ -1099,9 +1095,9 @@ pub(in crate::kernels::cuda) struct PackRaw<'a> {
     pub(in crate::kernels::cuda) k: usize,
 }
 
-/// What one matmul launch reads and writes: `tiled` is the shape of the rows
-/// that start at `weight`, `xf` is the packed input of `m` tokens and `y`
-/// receives `m` rows of `tiled.n_rows` values.
+/// What one matmul launch reads and writes: `tiled` is the shape of the rows with their first
+/// row at `weight`. `xf` is the packed input of `m` tokens. `y` receives `m` rows of
+/// `tiled.n_rows` values.
 pub(in crate::kernels::cuda) struct MatmulRaw<'a> {
     pub(in crate::kernels::cuda) tiled: Tiled,
     pub(in crate::kernels::cuda) weight: DeviceView<'a>,
@@ -1204,8 +1200,8 @@ impl<'a> Span<'a> {
         self.base.same_base(&other.base)
     }
 
-    /// True when the two spans share no byte. Every span lies inside its
-    /// allocation, so the sums cannot overflow; a saturated sum would only refuse.
+    /// True for two spans that share no byte. Every span lies inside its allocation, so the sums
+    /// cannot overflow. A saturated sum would only refuse.
     pub(in crate::kernels::cuda) fn apart(&self, other: &Self) -> bool {
         !self.same_allocation(other)
             || self.start.saturating_add(self.len) <= other.start
@@ -1295,8 +1291,8 @@ fn check_matmul(call: &MatmulRaw<'_>) -> Result<(c_int, c_int, c_int), DeviceFai
     Ok((m, n_rows, k))
 }
 
-/// Queues the pack of `x` into `xf` on `stream`: the zeroing of the whole `xf`
-/// when `m` is at most 16, then the pack kernel.
+/// Queues the pack of `x` into `xf` on `stream`. For `m` at most 16, it queues the zeroing of the
+/// whole `xf` first, then the pack kernel.
 pub(in crate::kernels::cuda) fn pack_launch(
     stream: &RawStream,
     call: &PackRaw<'_>,
@@ -1321,8 +1317,8 @@ pub(in crate::kernels::cuda) fn pack_launch(
     checked(status, stage)
 }
 
-/// Queues the tiled matmul of `call` on `stream`: the split-K zeroing of `y` when
-/// the shape splits, then the kernel.
+/// Queues the tiled matmul of `call` on `stream`. For a split shape, it queues the split-K zeroing
+/// of `y`, then the kernel.
 pub(in crate::kernels::cuda) fn matmul_launch(
     stream: &RawStream,
     call: &MatmulRaw<'_>,
@@ -1535,8 +1531,8 @@ fn attn_prep_rows_args(call: &AttnPrepRowsRaw<'_>) -> AttnPrepRowsArgsRaw {
     }
 }
 
-/// Queues the f32 rows attention preparation kernel on `stream`: per-head RMSNorm of q and k,
-/// rope at the device position, the `q` output and the k/v f32 rows at `[t]`.
+/// Queues the f32 rows attention preparation kernel on `stream`. It applies per-head RMSNorm to q
+/// and k and rope at the device position. It writes the `q` output and the k/v f32 rows at `[t]`.
 pub(in crate::kernels::cuda) fn attn_prep_rows_launch(
     stream: &RawStream,
     call: AttnPrepRowsRaw<'_>,

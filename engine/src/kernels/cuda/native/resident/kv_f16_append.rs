@@ -2,21 +2,21 @@
 //! (declared in `native/resident/kv_f16_append.h`). Child module of `native/resident.rs`, so it
 //! inherits the `allow(unsafe_code)` of `native.rs`.
 //!
-//! The kernel is the store arm of the vendored attn_prep on its own launch: the gathered,
-//! post-rope k rows and post-norm v rows of one step, f32 `[m][n_kv_head][head_dim]` each,
-//! converted with `__float2half` into the fused kernel's fp16 plane layout
+//! The kernel is the store arm of the vendored attn_prep on its own launch. It takes the gathered,
+//! post-rope k rows and post-norm v rows of one step, f32 `[m][n_kv_head][head_dim]` each. It
+//! converts them with `__float2half` into the fused kernel's fp16 plane layout
 //! `[cells][n_kv_head][head_dim]`, row `*pos + t`.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns
-//!   the context and under the dispatch guard. It only enqueues.
-//! - Every range is a `RawRange`, proved inside a live allocation. Sizes, alignment and
-//!   disjointness are proved again here, on the extents the kernel touches, before the call;
-//!   the C entry repeats the alignment and shape checks on the addresses.
-//! - The C argument struct is built in one `unsafe` block that cites those checks.
-//! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes
-//!   the device before `cudaFree`.
-//! - The `extern` declarations, the `repr(C)` mirror and every raw pointer are private to this
+//! - Only `CudaContext::launch_on` calls the launch entry, on the thread that owns the context
+//!   and under the dispatch guard. It only enqueues.
+//! - Every range is a `RawRange`, proved inside a live allocation. This file proves sizes,
+//!   alignment, and disjointness again on the kernel's touched extents before the call. The C entry
+//!   repeats the alignment and shape checks on the addresses.
+//! - One `unsafe` block builds the C argument struct and cites those checks.
+//! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
+//!   device before `cudaFree`.
+//! - The `extern` declarations, the `repr(C)` mirror, and every raw pointer are private to this
 //!   file. Nothing is re-exported.
 
 use std::ffi::{c_int, c_void};
@@ -69,8 +69,8 @@ pub(in crate::kernels::cuda) struct KvF16Ints {
     pub(in crate::kernels::cuda) cells: c_int,
 }
 
-/// The ranges of the entry: the f32 k and v rows in, the two fp16 caches out, and the device
-/// words (the position of token 0, read; the status word, mask 4 OR-ed in on a refused launch).
+/// The ranges of the entry: the f32 k and v rows in and the two fp16 caches out. The device words
+/// are token 0's position (read) and the status word, with mask 4 OR-ed in on a refused launch.
 pub(in crate::kernels::cuda) struct KvF16DataRaw<'a> {
     pub(in crate::kernels::cuda) k: RawRange<'a>,
     pub(in crate::kernels::cuda) v: RawRange<'a>,
@@ -101,11 +101,11 @@ fn needs(ints: &KvF16Ints) -> Result<Needs, DeviceFailure> {
     })
 }
 
-/// Proves every range of the entry: sizes (the f32 rows, the fp16 caches, the two 4-byte words),
-/// alignments (4 for the f32 reads and the words, 16 for the caches, as attn_prep requires of
-/// them), and that the three written ranges (both caches, the status word) share no byte with
-/// each other or with the three read ranges. The two read rows may overlap each other, and the
-/// two words may alias the rows, exactly as the other append entries allow.
+/// Proves every range of the entry. It proves the sizes of the f32 rows, the fp16 caches, and the
+/// two 4-byte words. It proves alignments: 4 for the f32 reads and words, 16 for the caches, per
+/// attn_prep. The three written ranges (both caches and the status word) share no byte with each
+/// other or with the three read ranges. The two read rows may overlap each other. The two words may
+/// alias the rows, exactly as the other append entries allow.
 fn check(io: &KvF16DataRaw<'_>) -> Result<(), DeviceFailure> {
     let need = needs(&io.ints)?;
     if !(io.k.fits(need.rows, 4)
@@ -129,8 +129,7 @@ fn check(io: &KvF16DataRaw<'_>) -> Result<(), DeviceFailure> {
     Ok(())
 }
 
-/// Queues the fp16 append (m rows at the device position word) on `stream`. Returns when it is
-/// queued.
+/// Queues the fp16 append (m rows at the device position word) on `stream`. Returns after queueing.
 pub(in crate::kernels::cuda) fn kv_f16_append_launch(
     stream: &RawStream,
     io: KvF16DataRaw<'_>,

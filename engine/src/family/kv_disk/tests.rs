@@ -1663,8 +1663,9 @@ fn a_blocked_start_plans_no_tier_before_it_reads_the_environment() {
     );
 }
 
-/// Prints the cost of each stage of a verified read of a 256 MiB object: the bare read, the
-/// checksum, the digest and the whole read through the cache. Run on purpose with --ignored.
+/// Prints the cost of each stage of a verified read of a 256 MiB object. These stages are the
+/// bare read, the checksum, the digest, and the whole read through the cache. Run on purpose
+/// with --ignored.
 #[test]
 #[ignore = "a measurement, not a check"]
 fn read_stage_costs_probe() {
@@ -1961,8 +1962,8 @@ fn a_process_that_dies_midway_through_a_save_leaves_nothing_a_start_can_read() {
     assert_eq!(cache.entry_count(), 1);
 }
 
-/// The child of the test above: begins a save of 8 MiB, feeds half of it, waits until the writer
-/// has staged bytes, and aborts the process.
+/// The child of the test above begins a save of 8 MiB and feeds half of it. It waits until the
+/// writer holds staged bytes, then aborts the process.
 #[test]
 #[ignore = "run by the test that kills it"]
 fn die_midway_child() {
@@ -2027,7 +2028,7 @@ fn a_write_that_fails_midway_is_a_failed_save_that_leaves_no_entry_and_no_object
     assert_eq!(report.orphans, 0, "no object was left behind");
 }
 
-/// The child of the test above, under a 12 MiB file-size limit (the start-up probe writes 8).
+/// The child of the test above, under a 12 MiB file-size limit (the startup probe writes 8).
 #[test]
 #[ignore = "run by the test that limits it"]
 fn limited_write_child() {
@@ -2064,8 +2065,8 @@ fn limited_write_child() {
     assert_eq!(staged, 0, "the failed save left a staged file");
 }
 
-/// The open flag for uncached reads where the platform has one; Apple platforms turn caching
-/// off on the descriptor instead.
+/// The open flag for uncached reads where the platform has one. Apple platforms turn caching off on
+/// the descriptor instead.
 fn direct_flag() -> i32 {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {

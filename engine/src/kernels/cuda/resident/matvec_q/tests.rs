@@ -1,10 +1,10 @@
 //! Device tests of `matvec_q` (the Rust wrapper against the in-house native matvec kernels).
 //! Device tests assume `--test-threads=1`.
 //!
-//! The host reference decodes the native GGUF blocks and the stored `block_q8_1` values exactly as
-//! the kernels read them, and accumulates in f64. Each kernel accumulates f32 in a fixed warp
-//! order, so the tolerance is `64 * 2^-24 * sum(|term|)` per output; the max error and the max
-//! error ratio are reported.
+//! The host reference decodes the native GGUF blocks and the stored `block_q8_1` values exactly
+//! as the kernels read them, and accumulates in f64. Each kernel accumulates f32 in a fixed warp
+//! order, so the tolerance is `64 * 2^-24 * sum(|term|)` per output. The test reports the max error
+//! and the max error ratio.
 //!
 //! Q5_0 note: both dense and expert Q5_0 kernels fold `-16` directly into signed int8 weights
 //! (`q - 16 in [-16, 15]`) and match the unified `d * (q - 16) * (xd * xq)` reference without
@@ -56,9 +56,9 @@ pub(in crate::kernels::cuda) mod reference {
         (lo4 as i32) | ((((qh >> (2 * quarter)) & 3) as i32) << 4)
     }
 
-    /// One of the 16 packed 6-bit sub-scales of the ggml aux shuffle, mirroring
-    /// `Q3kDecoder::scale_of` (prefill/gemm_dq_decoders.cuh) and the CPU oracle: scale `is`
-    /// is byte is&3 of row is>>2, low nibble of ks[(row&1)*4 + byte] at shift 4*(row>>1),
+    /// One of the 16 packed 6-bit sub-scales of the ggml aux shuffle. It mirrors
+    /// `Q3kDecoder::scale_of` (prefill/gemm_dq_decoders.cuh) and the CPU oracle. Scale `is` is byte
+    /// is&3 of row is>>2. That scale is the low nibble of ks[(row&1)*4 + byte] at shift 4*(row>>1),
     /// plus the 2-bit high field of ks[8+byte] at shift 2*row.
     fn q3k_scale_of(ks: &[u8], is: usize) -> i32 {
         let (row, byte) = (is >> 2, is & 3);
@@ -157,13 +157,12 @@ pub(in crate::kernels::cuda) mod reference {
         }
     }
 
-    /// The Q8_0 fused form of the in-house kernel, mirrored on the host: exact
-    /// integer dp4a per 32-value block, both f16 scales folded in as one f32
-    /// multiply, one fused multiply-add per block into the b&32 split
-    /// accumulators, then the lane xor-tree reduce. `f32::mul_add` is the
-    /// single-rounding fused form the kernel pins with `__fmaf_rn`; this
-    /// function is the arithmetic contract the device test compares against
-    /// bit-for-bit, and the host golden test below pins without a card.
+    /// The Q8_0 fused form of the in-house kernel, mirrored on the host. It computes an exact
+    /// integer dp4a per 32-value block and folds both f16 scales into one f32 multiply. It adds one
+    /// fused multiply-add per block into the b&32 split accumulators, then runs the lane xor-tree
+    /// reduce. `f32::mul_add` is the single-rounding fused form that the kernel pins with
+    /// `__fmaf_rn`. This function is the arithmetic contract that the device test compares against
+    /// bit-for-bit. The host golden test below pins this contract without a card.
     pub(super) fn q80_fused_row_dot(w_row: &[u8], x_q8_col: &[u8], k: usize) -> f32 {
         let w_blocks = k / 32;
         let mut lane_part = [0.0f32; 32];
@@ -314,14 +313,13 @@ fn read_f32(ctx: &CudaContext, buffer: &DeviceBuffer, len: usize) -> Vec<f32> {
     testkit::floats(&testkit::read_bytes(ctx, buffer, len))
 }
 
-/// The column-invariant contract of `matvec_q_invariant`, pinned for every quant arm:
-/// a wide launch at the format's column bound (16 columns for Q8_0, Q4_K, Q5_0 and Q6_K;
-/// 8 columns for the remaining formats) and that many one-column launches over the same
-/// weight bytes and activation rows agree bit-for-bit. The vendored MMVQ launcher alone does
-/// not promise this past four columns (its launch geometry changes with the column count — the
-/// plain entry diverged at 5.3e-4 relative, which broke the dense prefill arm), so the invariant
-/// entry routes Q8_0, Q4_K, Q5_0 and Q6_K to in-house warp-per-row kernels that batch at every
-/// width.
+/// The column-invariant contract of `matvec_q_invariant`, pinned for every quant arm. A wide launch
+/// at the column bound matches that many one-column launches over the same weight bytes
+/// and activation rows bit-for-bit. That bound is 16 columns for Q8_0, Q4_K, Q5_0 and Q6_K, and 8
+/// columns for the remaining formats. The vendored MMVQ launcher alone does not promise this past
+/// four columns, because its launch geometry changes with the column count. The plain entry
+/// diverged at 5.3e-4 relative, which broke the dense prefill arm. Thus the invariant entry routes
+/// Q8_0, Q4_K, Q5_0 and Q6_K to in-house warp-per-row kernels that batch at every width.
 #[test]
 fn matvec_invariant_columns_match_single_column_launches() {
     if !testkit::device_present("matvec_invariant_columns_match_single_column_launches") {
@@ -575,9 +573,9 @@ fn quant_sizes_are_pure_and_exact() {
     assert_eq!(MATRIX_ROW_PADDING, 512);
 }
 
-/// The in-house Q5_K kernel against the same host reference machinery as the vendored four,
-/// including a row count the vendored matvec would refuse (13: no row groups) and the padded
-/// activation shape (2304 pads to 2560 on the x side only).
+/// Tests the in-house Q5_K kernel against the same host reference machinery as the vendored four.
+/// It covers a row count that the vendored matvec would refuse (13: no row groups). It also covers
+/// the padded activation shape (2304 pads to 2560 on the x side only).
 #[test]
 fn matvec_q5k_matches_the_integer_reference() {
     if !testkit::device_present("matvec_q5k_matches_the_integer_reference") {
@@ -687,10 +685,10 @@ fn matvec_q5k_refuses_bad_shapes_before_the_adapter() {
     }
 }
 
-/// The in-house Q3_K kernel against the same host reference machinery, at the plan
-/// line's shapes: k 256/512/1024, rows 13 as a non-multiple (the whole-row exemption),
-/// and both column bounds 1 and 8. k 2304 pins the padded column stride: x pads to 2560
-/// (80 q8_1 blocks per column, 72 weight blocks).
+/// Tests the in-house Q3_K kernel against the same host reference machinery at the plan line's
+/// shapes. Those shapes use k 256/512/1024, rows 13 as a non-multiple (the whole-row exemption),
+/// and both column bounds 1 and 8. k 2304 pins the padded column stride: x pads to 2560 (80 q8_1
+/// blocks per column, 72 weight blocks).
 #[test]
 fn matvec_q3k_matches_the_integer_reference() {
     if !testkit::device_present("matvec_q3k_matches_the_integer_reference") {
@@ -757,8 +755,8 @@ fn matvec_q3k_matches_the_integer_reference() {
     println!("matvec q3k: max tolerance ratio {max_ratio:.3}");
 }
 
-/// One flipped bit per field — an hmask bit, a qs pair, a scale nibble — must each
-/// move an output: this pins that every field of the 110-byte block feeds the dot.
+/// One flipped bit per field — an hmask bit, a qs pair, a scale nibble — must each move an output.
+/// This pins that every field of the 110-byte block feeds the dot.
 #[test]
 fn matvec_q3k_catches_one_flipped_field() {
     if !testkit::device_present("matvec_q3k_catches_one_flipped_field") {
@@ -915,10 +913,10 @@ fn matvec_q3k_plans_the_resident_matvec() {
     );
 }
 
-/// The native value table (native/iq4_nl_values.cuh) is the CPU constant KVALUES_IQ4NL
-/// (weights/gguf_tables.rs), numerically: the header's 16 floats are parsed and compared,
-/// so the CUDA table cannot drift from the oracle's. No device needed. The table rides
-/// kernel arguments (make_iq4nl_table); it is deliberately NOT a __constant__ array.
+/// The native value table (native/iq4_nl_values.cuh) matches the CPU constant KVALUES_IQ4NL
+/// (weights/gguf_tables.rs) numerically. The test parses and compares the header's 16 floats,
+/// so the CUDA table cannot drift from the oracle's. No device needed. The table rides kernel
+/// arguments (make_iq4nl_table). It is deliberately NOT a __constant__ array.
 #[test]
 fn iq4xs_value_table_pins_to_the_cpu_constant() {
     let header = std::fs::read_to_string(concat!(
@@ -945,9 +943,9 @@ fn iq4xs_value_table_pins_to_the_cpu_constant() {
     );
 }
 
-/// The native IQ tables (native/resident/iq_tables.cuh) are the CPU constants of
-/// weights/gguf_tables.rs, numerically: each table's integers are parsed from the header's text
-/// and compared, so the device tables cannot drift from the oracle's. `iq1s_grid_gpu` is the
+/// The native IQ tables (native/resident/iq_tables.cuh) match the CPU constants of
+/// weights/gguf_tables.rs numerically. The test parses and compares each table's integers from the
+/// header's text, so the device tables cannot drift from the oracle's. `iq1s_grid_gpu` is the
 /// packing of `IQ1S_GRID` for the device lanes. No device needed.
 #[test]
 fn iq_tables_pin_to_the_cpu_constants() {
@@ -1039,9 +1037,9 @@ fn iq_tables_pin_to_the_cpu_constants() {
     }
 }
 
-/// The in-house IQ4_XS kernel against the CPU oracle through the same host reference
-/// machinery: k on and off the padded grid, a row count no vendored matvec takes (13), and
-/// ncols 1 and 8.
+/// Tests the in-house IQ4_XS kernel against the CPU oracle through the same host reference
+/// machinery. It covers k on and off the padded grid, a row count no vendored matvec takes (13),
+/// and ncols 1 and 8.
 #[test]
 fn matvec_iq4xs_matches_the_integer_reference() {
     if !testkit::device_present("matvec_iq4xs_matches_the_integer_reference") {
@@ -1108,9 +1106,8 @@ fn matvec_iq4xs_matches_the_integer_reference() {
     println!("matvec iq4xs: max tolerance ratio {max_ratio:.3}");
 }
 
-/// One flipped bit per field — the super scale d, both scale fields, and one qs nibble (a
-/// table index) — must each move an output: this pins that every field of the 136-byte
-/// super-block feeds the dot.
+/// One flipped bit per field must move an output: the super scale d, both scale fields, and one qs
+/// nibble (a table index). This pins that every field of the 136-byte super-block feeds the dot.
 #[test]
 fn matvec_iq4xs_catches_one_flipped_field() {
     if !testkit::device_present("matvec_iq4xs_catches_one_flipped_field") {
@@ -1554,11 +1551,11 @@ fn matvec_writes_only_its_rows() {
 /// The padded tail of a live column is written by the quantizer and never read by the matvec.
 ///
 /// k 2304 is on every type's grid (9 x 256) and pads to 2560, so each live column ends in 8 padded
-/// q8_1 blocks. The buffer is exactly the live columns (no unused capacity columns: those are
-/// never read whatever they hold) and starts as 0xFF. After the quantize the tail of every live
-/// column must be zero (the quantizer writes it), and the result of the matvec must be
-/// bit-identical after that tail is overwritten with poison (a matvec that read the padded width
-/// would change).
+/// q8_1 blocks. The buffer holds only the live columns and initially contains 0xFF. It has no
+/// unused capacity columns, because those columns are never read whatever they hold. After the
+/// quantize, the tail of every live column must be zero because the quantizer writes it. The result
+/// of the matvec must be bit-identical after poison overwrites that tail. A matvec that read the
+/// padded width would change.
 #[test]
 fn matvec_q_is_not_affected_by_stale_activation_padding() {
     if !testkit::device_present("matvec_q_is_not_affected_by_stale_activation_padding") {
@@ -1647,15 +1644,16 @@ fn matvec_q_is_not_affected_by_stale_activation_padding() {
 const FLUSH_K: usize = 1024;
 const FLUSH_ROWS: usize = 250_000;
 
-/// A device buffer of `bytes` bytes (a multiple of 4) filled with the quiet NaN 0x7fc00000, the
-/// poison of the bench outputs: unlike 0xAA, which is the finite -3.0e-13, it fails a non-NaN assert.
+/// A device buffer of `bytes` bytes (a multiple of 4) filled with the quiet NaN 0x7fc00000,
+/// the poison of the bench outputs. Unlike 0xAA (the finite -3.0e-13), this value fails a
+/// non-NaN assert.
 pub(in crate::kernels::cuda) fn nan_filled(ctx: &CudaContext, bytes: usize) -> DeviceBuffer {
     let pattern = 0x7fc0_0000_u32.to_le_bytes();
     let fill: Vec<u8> = pattern.iter().copied().cycle().take(bytes).collect();
     testkit::upload_bytes(ctx, &fill)
 }
 
-/// Times `launch` `iters` times between two events and returns the microseconds per launch; the
+/// Times `launch` `iters` times between two events and returns the microseconds per launch. The
 /// warmup before the window is `iters.min(10)` launches.
 pub(in crate::kernels::cuda) fn bench(
     ctx: &CudaContext,
@@ -1679,8 +1677,8 @@ pub(in crate::kernels::cuda) fn bench(
     warm * 1000.0 / iters as f32
 }
 
-/// The L2 flush of the cold column: a dense Q8_0 matvec over `FLUSH_ROWS` rows of the flush
-/// buffer, so the launch before a cold one is timed reads every byte of it.
+/// The L2 flush of the cold column is a dense Q8_0 matvec over `FLUSH_ROWS` rows of the flush
+/// buffer. Thus the launch before a cold one is timed reads every byte of the buffer.
 fn flush_rig<'a>(ctx: &'a CudaContext, stream: &'a DeviceStream) -> impl Fn() + 'a {
     let w_bytes = QuantType::Q80
         .weight_bytes(FLUSH_ROWS, FLUSH_K)
@@ -1749,9 +1747,9 @@ impl AbRig<'_> {
         (warm_us, cold[cold.len() / 2])
     }
 
-    /// One row of the table: both routes timed on the same shape, the rate of the weight bytes
-    /// each reads, and the largest gap between their outputs. Both routes now use the exact
-    /// quantized integer dot for every format (including Q5_0 via `q - 16`).
+    /// One row of the table lists both routes timed on the same shape. It also lists the rate of
+    /// the weight bytes each route reads and the largest gap between their outputs. Both routes now
+    /// use the exact quantized integer dot for every format (including Q5_0 via `q - 16`).
     fn report(
         &self,
         label: &str,
@@ -1784,10 +1782,10 @@ impl AbRig<'_> {
     }
 }
 
-/// The invariant entry on a batch of eight columns, the width the Gemma 4 resident matvec
-/// launches in: the cold time of the eight-column launch beside that of a one-column launch on
-/// the same shape, for the four types its in-house arms serve. An ignored bench: it needs an
-/// exclusive timing slot on the device.
+/// Benchmarks the invariant entry on a batch of eight columns, the width the Gemma 4 resident
+/// matvec launches in. It compares the cold time of the eight-column launch beside a one-column
+/// launch on the same shape. It covers the four types that its in-house arms serve. This ignored
+/// bench needs an exclusive timing slot on the device.
 #[test]
 #[ignore = "bench: exclusive timing slot"]
 fn matvec_q_invariant_wide_batch_bench() {
@@ -1880,9 +1878,9 @@ fn matvec_q_invariant_wide_batch_bench() {
     }
 }
 
-/// The in-house window kernel against the default in-house warp-per-row matvec on the dense
-/// shapes of the design table, one route after the other on the same buffers. An ignored bench:
-/// it needs an exclusive timing slot on the device.
+/// Compares the in-house window kernel against the default in-house warp-per-row matvec on the
+/// dense shapes of the design table. It runs one route after the other on the same buffers. This
+/// ignored bench needs an exclusive timing slot on the device.
 #[test]
 #[ignore = "bench: exclusive timing slot"]
 fn matvec_window_vs_inhouse_dense_ab_bench() {
@@ -2296,7 +2294,7 @@ fn ids_buffer(ctx: &CudaContext, ids: &[i32]) -> DeviceBuffer {
     testkit::upload_bytes(ctx, &bytes)
 }
 
-/// Fails when another check refuses the call instead of the one under test.
+/// Fails for any refusal from a check other than the one under test.
 pub(in crate::kernels::cuda) fn assert_bad_request(
     result: Result<(), EngError>,
     case: &str,
@@ -2572,12 +2570,12 @@ fn matvec_q_rejects_unsound_calls_before_launching() {
     );
 }
 
-/// The GDN input-projection fusion A/B: production launches the four Q8_0 siblings that read one
-/// q8_1 row (attn_qkv 8192 rows, attn_gate 4096, ssm_beta 32, ssm_alpha 32, k 2048) as four
-/// `matvec_q` calls; the fused arm concatenates the weights row-wise into one 12352-row matrix (a
-/// load-time repack, no kernel change) and launches once. Gate: bitwise per segment before any
-/// timing (`rows` batching cannot change a row's dot), then exclusive timing, 30 interleaved reps
-/// per arm.
+/// The GDN input-projection fusion A/B test. Production launches the four Q8_0 siblings that read
+/// one q8_1 row as four `matvec_q` calls. The shapes are attn_qkv 8192 rows, attn_gate 4096,
+/// ssm_beta 32, ssm_alpha 32, and k 2048. The fused arm concatenates the weights row-wise into one
+/// 12352-row matrix (a load-time repack, no kernel change) and launches once. The gate requires
+/// bitwise equality per segment before any timing (`rows` batching cannot change a row's dot).
+/// Exclusive timing follows with 30 interleaved reps per arm.
 #[test]
 #[ignore = "bench: exclusive timing slot"]
 fn matvec_q_gdn_sibling_fusion_ab_bench() {
@@ -2777,8 +2775,8 @@ fn matvec_q40_matches_the_integer_reference() {
     println!("matvec q40: max tolerance ratio {max_ratio:.3}");
 }
 
-/// The in-house Q8_0 arm against the same host reference machinery as the other in-house
-/// arms, including a row count the vendored matvec would refuse (13: no row groups) and the
+/// Tests the in-house Q8_0 arm against the same host reference machinery as the other in-house
+/// arms. It includes a row count the vendored matvec would refuse (13: no row groups) and the
 /// padded activation shape.
 #[test]
 fn matvec_q80_matches_the_integer_reference() {
@@ -2872,8 +2870,8 @@ fn matvec_q80_matches_the_integer_reference() {
     println!("matvec q80: max tolerance ratio {max_ratio:.3}");
 }
 
-/// The in-house Q4_K arm against the same host reference machinery as the other in-house
-/// arms, including a row count the vendored matvec would refuse (13: no row groups) and the
+/// Tests the in-house Q4_K arm against the same host reference machinery as the other in-house
+/// arms. It includes a row count the vendored matvec would refuse (13: no row groups) and the
 /// padded activation shape.
 #[test]
 fn matvec_q4k_matches_the_integer_reference() {
@@ -2946,8 +2944,8 @@ fn matvec_q4k_matches_the_integer_reference() {
     println!("matvec q4k: max tolerance ratio {max_ratio:.3}");
 }
 
-/// The in-house Q5_0 arm against the same host reference machinery as the other in-house
-/// arms, including a row count the vendored matvec would refuse (13: no row groups) and the
+/// Tests the in-house Q5_0 arm against the same host reference machinery as the other in-house
+/// arms. It includes a row count the vendored matvec would refuse (13: no row groups) and the
 /// padded activation shape. Every shape of the list is already on the 32-value grid.
 #[test]
 fn matvec_q50_matches_the_integer_reference() {
@@ -3010,8 +3008,8 @@ fn matvec_q50_matches_the_integer_reference() {
     println!("matvec q50: max tolerance ratio {max_ratio:.3}");
 }
 
-/// The in-house Q6_K arm against the same host reference machinery as the other in-house
-/// arms, including a row count the vendored matvec would refuse (13: no row groups) and the
+/// Tests the in-house Q6_K arm against the same host reference machinery as the other in-house
+/// arms. It includes a row count the vendored matvec would refuse (13: no row groups) and the
 /// padded activation shape. The reference's Q6_K path is the exact quantized form.
 #[test]
 fn matvec_q6k_matches_the_integer_reference() {
@@ -3142,13 +3140,12 @@ fn matvec_q_matches_invariant_entry_bit_for_bit() {
     }
 }
 
-/// The fused arithmetic contract, pinned without a card: the host mirror of the
-/// kernel (exact dp4a integers, one fmaf per block, the b&32 split, the lane
-/// xor tree) must produce these exact f32 bits on the fixed rig below. Any
-/// change to the accumulation form - unfused mul+add, a different split, a
-/// different reduce order - moves a bit and fails here before it reaches a
-/// card. The device test above asserts the kernel matches this same mirror
-/// bit-for-bit when a card exists, so the two legs pin both directions.
+/// The fused arithmetic contract, pinned without a card. The host mirror of the kernel uses exact
+/// dp4a integers, one fmaf per block, the b&32 split, and the lane xor tree. That mirror must
+/// produce these exact f32 bits on the fixed rig below. Any change to the accumulation form -
+/// unfused mul+add, a different split, a different reduce order - moves a bit. That change fails
+/// here before it reaches a card. With a card present, the device test above asserts the kernel
+/// matches this same mirror bit-for-bit. Thus the two legs pin both directions.
 #[test]
 fn matvec_q80_fused_host_golden_pins_the_accumulation_form() {
     let (k, rows) = (2560usize, 4usize);
@@ -3180,9 +3177,9 @@ fn matvec_q80_fused_host_golden_pins_the_accumulation_form() {
     );
 }
 
-/// One flipped weight nibble must move an output past the stated tolerance:
-/// this pins that the bound of the match test is tight enough to catch a
-/// single decoded value, not just gross layout errors.
+/// One flipped weight nibble must move an output past the stated tolerance. This pins that the
+/// bound of the match test is tight enough to catch a single decoded value, not just gross
+/// layout errors.
 #[test]
 fn matvec_q40_catches_one_flipped_code() {
     if !testkit::device_present("matvec_q40_catches_one_flipped_code") {
@@ -3272,13 +3269,14 @@ fn matvec_q40_refuses_bad_shapes_before_the_adapter() {
     }
 }
 
-/// The column-invariant Q8_0 entry over native blocks reproduces, bit for bit, a host replay of its
-/// documented arithmetic at every launched shape and width through 16: four lanes cooperate on each
-/// 32-value block (`blk_in_warp = lane >> 2`, `sub = lane & 3`, eight values per lane), each
-/// computing an exact integer dot scaled by the product of the two f16 scales and fused into its
-/// lane accumulator, then folded by the xor tree of a warp; up to four warps share a row when
-/// `rows <= 2048`, capped by `k / 256` (1 warp for `<= 2`, 2 for `<= 4`, 4 otherwise), with the
-/// row's first warp adding the warp sums in share order.
+/// The column-invariant Q8_0 entry over native blocks reproduces a host replay of its documented
+/// arithmetic bit for bit. It holds at every launched shape and width through 16. Four lanes
+/// cooperate on each 32-value block (`blk_in_warp = lane >> 2`, `sub = lane & 3`, eight values per
+/// lane). Each lane computes an exact integer dot, scales it by the product of the two f16 scales,
+/// and fuses it into its lane accumulator. The xor tree of a warp then folds those accumulators.
+/// For `rows <= 2048`, up to four warps share a row. That count is capped by `k / 256`:
+/// 1 warp for `<= 2`, 2 for `<= 4`, and 4 otherwise. The row's first warp adds the warp sums in
+/// share order.
 #[test]
 fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
     if !testkit::device_present("the_q8_0_invariant_entry_replays_its_arithmetic") {
@@ -3402,13 +3400,13 @@ fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
     }
 }
 
-/// The Q4_K kernel enables `FastAligned` (`uint4` headers, `uint2` codes, `int2` `act1` loads)
-/// when `w` is 16-byte aligned and `x_q8` is 8-byte aligned with an 8-byte-aligned row stride.
-/// Offsetting `w` by 4 bytes (4-byte aligned, clearing 16-byte alignment), `w` by 8 bytes
-/// (8-byte aligned, clearing 16-byte alignment), or `x_q8` by 4 bytes (4-byte aligned, clearing
-/// 8-byte alignment), or padding `x_row_bytes` by 4 bytes (4-byte aligned, clearing 8-byte stride)
-/// forces the `FastAligned = false` 2-byte-read fallback. All fallback cases must match the aligned
-/// launch bit-for-bit across `WarpsPerRow` values (1, 2, 4), `RowsPerWarp` modes (1 and 2,
+/// For 16-byte-aligned `w` and 8-byte-aligned `x_q8` with an 8-byte-aligned row stride, the Q4_K
+/// kernel enables `FastAligned` (`uint4` headers, `uint2` codes, `int2` `act1` loads). The test
+/// checks four cases that force the `FastAligned = false` 2-byte-read fallback. It offsets `w`
+/// by 4 bytes (4-byte aligned) or 8 bytes (8-byte aligned) to clear 16-byte alignment. It offsets
+/// `x_q8` by 4 bytes (4-byte aligned) to clear 8-byte alignment. It also pads `x_row_bytes` by 4
+/// bytes (4-byte aligned) to clear the 8-byte stride. Every fallback case must match the aligned
+/// launch bit-for-bit. It covers `WarpsPerRow` values (1, 2, 4), `RowsPerWarp` modes (1 and 2,
 /// including odd row counts), and widths up to `ncols = 16`.
 #[test]
 fn matvec_q4k_unaligned_weights_match_aligned_bit_for_bit() {
@@ -3527,11 +3525,11 @@ fn matvec_q4k_unaligned_weights_match_aligned_bit_for_bit() {
     }
 }
 
-/// Column j of any 1..=16-column invariant launch over Q4_K, Q5_0, Q6_K, or Q8_0 must be
-/// bit-identical to a 1-column launch over the same weight and activation bytes, across
-/// `WarpsPerRow` values 1, 2, and 4, padded activation strides, and odd row counts (testing
-/// `RowsPerWarp = 2` with a trailing lone row). Also verifies `ncols = 17` is refused on the
-/// invariant entry while `ncols = 9` stays refused on the vendored entry.
+/// Take any 1..=16-column invariant launch over Q4_K, Q5_0, Q6_K, or Q8_0. Its column j must be
+/// bit-identical to a 1-column launch over the same weight and activation bytes. This must hold
+/// across `WarpsPerRow` values 1, 2, and 4, padded activation strides, and odd row counts (testing
+/// `RowsPerWarp = 2` with a trailing lone row). The test also checks that the invariant entry
+/// refuses `ncols = 17` while the vendored entry keeps refusing `ncols = 9`.
 #[test]
 fn matvec_invariant_all_widths_1_to_16_match_single_column() {
     if !testkit::device_present("matvec_invariant_all_widths_1_to_16_match_single_column") {

@@ -1,6 +1,6 @@
-//! What the resident step owns for a session and the weights it resolves beyond the mixers: the
-//! arena of one row, the layer table, the shapes of the MoE, embedding and head weights, and the
-//! lookups that turn them into typed weights.
+//! What the resident step owns for a session and the weights it resolves beyond the mixers. This
+//! includes the arena of one row, the layer table, and the shapes of the MoE, embedding, and head
+//! weights. It also includes the lookups that turn those weights into typed weights.
 //!
 //! The shapes are pure host arithmetic from `StepDims` (no model number is written here) and are
 //! tested on the CPU. The lookups read `CudaWeights` and are covered by the scratch device run.
@@ -98,11 +98,10 @@ impl MoeSpecs {
         })
     }
 
-    /// The specs of `card` under `table`: every expert's and the shared
-    /// expert's intermediate width becomes the card's slice (gate/up rows,
-    /// down columns); the router, the residual width and the expert count
-    /// stay full, because routing and the residual row are replicated. The
-    /// checks then validate the CARD's loaded (sliced) shapes by name.
+    /// The specs of `card` under `table`. Every expert's and the shared expert's intermediate width
+    /// becomes the card's slice (gate/up rows, down columns). The router, the residual width,
+    /// and the expert count stay full, because routing and the residual row are replicated. The
+    /// checks then accept or refuse the CARD's loaded (sliced) shapes by name.
     pub(super) fn for_card(
         dims: &StepDims,
         table: &ShardTable,
@@ -235,11 +234,11 @@ pub(super) fn check_paged_modes(paged: bool, capture: bool, chunked: bool) -> Re
     Ok(())
 }
 
-/// Refuses the session options stage 1 cannot run before anything is planned or allocated.
-/// `forked_experts` makes the plan allocate one `XfDown` slot per routed expert
-/// (`step_plan.rs`), while the step launches the single `Slot::XfDown(0)` pack of the unforked
-/// plan: accepting it would silently compute a wrong result. Per-expert `XfDown` slots are a
-/// stage-2 item (stage 1b, branch streams), so the option is refused with a typed error.
+/// Refuses the session options that stage 1 cannot run, before planning or allocation.
+/// `forked_experts` makes the plan allocate one `XfDown` slot per routed expert (`step_plan.rs`).
+/// However, the step launches the single `Slot::XfDown(0)` pack of the unforked plan. Accepting
+/// that option would silently compute a wrong result. Per-expert `XfDown` slots are a stage-2 item
+/// (stage 1b, branch streams). Thus the call refuses the option with a typed error.
 pub(super) fn check_stage1_options(options: &StepOptions) -> Result<(), EngError> {
     if options.forked_experts {
         return Err(EngError::BadRequest(
@@ -408,8 +407,8 @@ pub(super) struct StepResources {
     pub(super) inv_freq: Option<DeviceBuffer>,
     pub(super) names: GlobalNames,
     pub(super) paged: Option<PagedResources>,
-    /// The query-aware sparse decode resources, present only when the env flag armed them,
-    /// the KV mode is the q8 resident path, and VRAM admission passed (R3, fail-open).
+    /// The query-aware sparse decode resources (R3, fail-open). Present only with the env flag
+    /// armed, KV mode on the q8 resident path, and VRAM admission passed.
     pub(super) sparse: Option<SparseExec>,
 }
 
@@ -481,12 +480,12 @@ impl StepResources {
     }
 }
 
-/// VRAM kept free beyond the sparse planes when admitting them (probe value; 4e-3 measures it).
+/// VRAM kept free beyond the sparse planes during admission (probe value). 4e-3 measures it.
 const DEFAULT_SPARSE_HEADROOM: u64 = crate::family::mem::DEVICE.sparse_headroom;
 
-/// R3 admission: exact geometry from the session shape, `context_tokens` as the cell capacity
-/// (never a reduced one), and a fail-open outcome — any refusal or error leaves dense Q8
-/// authoritative and the sparse path dark, loudly.
+/// R3 admission takes exact geometry from the session shape and uses `context_tokens` as the cell
+/// capacity (never a reduced one). The outcome is fail-open. Any refusal or error loudly leaves
+/// dense Q8 authoritative and the sparse path dark.
 fn admit_sparse(
     context: &CudaContext,
     dims: &StepDims,
@@ -671,7 +670,7 @@ pub(super) fn moe_layer_parts<'w>(
     })
 }
 
-/// The native embedding gather reads Q4_K blocks; the native head is one `matvec_q` over the
+/// The native embedding gather reads Q4_K blocks. The native head is one `matvec_q` over the
 /// Q6_K blocks.
 #[derive(Clone, Copy)]
 pub(super) enum GlobalWeight<'w> {

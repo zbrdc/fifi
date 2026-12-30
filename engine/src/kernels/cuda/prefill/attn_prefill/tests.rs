@@ -1,8 +1,8 @@
-//! Tests of the prefill attention wrapper: the host-only plan and sizing tests (1 to 3b, the
-//! head-count row of test 20, the launch plan's 21 and 22), the refusal tables, and the device
-//! tests 6 to 10, 13 to 15, 18, 19, 23 and 24. The f64 reference reads the same fp16 K/V bits,
-//! rounds q to fp16 and computes the softmax in f64; every bound below is derived in the test
-//! that uses it, never tuned. Sizing at the 262,144-position extent stays on the host.
+//! Tests of the prefill attention wrapper. Host-only plan and sizing tests cover 1 to 3b, the
+//! head-count row of test 20, and launch plan tests 21 and 22. Other cases cover the refusal tables
+//! and device tests 6 to 10, 13 to 15, 18, 19, 23, and 24. The f64 reference reads the same fp16
+//! K/V bits, rounds q to fp16, and computes the softmax in f64. Every bound below is derived in the
+//! test that uses it, never tuned. Sizing at the 262,144-position extent stays on the host.
 //!
 //! Device-test structure: every device test runs its device phase as `Result`-only, drops every
 //! owner, then asserts on host `Vec`s. The tests run with `--test-threads=1`. Argued, not
@@ -385,8 +385,8 @@ fn launch_plan(m: usize, kv_len: usize) -> CpfAttnPlan {
     cpf_attn_launch_plan(q36(m), kv_len, 0, CPF_ATTN_SM_COUNT).expect("the launch plan")
 }
 
-/// Test 21: at depth the launch plan raises the split count to fill whole waves of the 82
-/// SMs (one block each), never past the part cap or the keys of the shortest tile.
+/// Test 21: at depth, the launch plan raises the split count to fill whole waves of the 82 SMs (one
+/// block each). It never exceeds the part cap or the keys of the shortest tile.
 #[test]
 fn cpf_attn_launch_plan_fills_whole_waves_at_depth() {
     // M 512 at 128K: base 64 q-tiles x 2 kv heads = 128 blocks per split. 2 splits = 3.12
@@ -457,11 +457,11 @@ fn cpf_attn_launch_plan_fills_whole_waves_at_depth() {
     }
 }
 
-/// The launch plan keeps a split count only when every query tile activates all of them; with
-/// min_keys fixed at CPF_ATTN_MIN_KEYS, full activation implies s <= ceil(count / min_keys) for
-/// every tile, so the plan needs no separate bound on s. Pinned over the plan's whole domain:
-/// every split count up to CPF_ATTN_MAX_SPLITS and every tile key count up to 262,144
-/// positions.
+/// The launch plan keeps only a split count that every query tile fully activates. With min_keys
+/// fixed at CPF_ATTN_MIN_KEYS, full activation implies s <= ceil(count / min_keys) for every
+/// tile. Thus the plan needs no separate bound on s. This property is pinned over the plan's
+/// whole domain: every split count up to CPF_ATTN_MAX_SPLITS and every tile key count up to
+/// 262,144 positions.
 #[test]
 fn cpf_attn_full_activation_implies_the_min_keys_bound() {
     for s in 1..=super::CPF_ATTN_MAX_SPLITS {
@@ -476,8 +476,8 @@ fn cpf_attn_full_activation_implies_the_min_keys_bound() {
     }
 }
 
-/// Test 22: while some query tile has no keys for more splits, the launch plan is the split
-/// plan; and its refusals.
+/// Test 22: while some query tile has no keys for more splits, the launch plan equals the split
+/// plan. Also tests its refusals.
 #[test]
 fn cpf_attn_launch_plan_keeps_the_split_plan_while_a_tile_cannot_use_more_splits() {
     // T18 (M 1,024 at p0 0): tile 0 holds 8 keys, so the plan is s_A = 1 split.
@@ -523,8 +523,8 @@ const SCALE: f32 = 0.0625;
 pub(crate) const OUT_FILL: u8 = 0x55;
 /// The byte that fills `part` before a launch (canary of the inactive splits).
 pub(crate) const PART_FILL: u8 = 0xa7;
-/// Slack bytes after every range, so a "short", "shifted" or "moved" slot still builds a
-/// range inside its buffer and the case reaches its own guard, not the range boundary.
+/// Slack bytes after every range let a "short", "shifted", or "moved" slot build a range inside its
+/// buffer. Thus the case reaches its own guard, not the range boundary.
 pub(crate) const SLACK: usize = 1 << 20;
 const D: usize = 256;
 const GROUP: usize = 8;
@@ -1315,10 +1315,10 @@ fn attn_prefill_shape_rules_are_pinned() {
 
 // ---- the f64 reference ---------------------------------------------------------------------
 
-/// The f64 reference of one (token, head) row: it reads the same fp16 K/V bits as the kernels,
-/// rounds q to fp16 (the kernel's q̂) and computes the softmax in f64 over the row's `keys`
-/// visible keys, so only the kernel's fp16 P rounding and its f32 tile depth remain as error
-/// terms.
+/// The f64 reference of one (token, head) row. It reads the same fp16 K/V bits as the kernels
+/// and rounds q to fp16 (the kernel's q̂). It computes the softmax in f64 over the row's
+/// `keys` visible keys. Thus only the kernel's fp16 P rounding and its f32 tile depth remain
+/// as error terms.
 fn ref_row(q_row: &[f32], k: &[u16], v: &[u16], kvh: usize, keys: usize, scale: f64) -> Vec<f64> {
     ref_row_in(q_row, k, v, kvh, 0..keys, scale)
 }
@@ -1377,10 +1377,10 @@ fn v_scale(v: &[u16]) -> f64 {
         .fold(1.0, f64::max)
 }
 
-/// The cache a ring of `ring` rows holds once the positions 0..`positions` of `logical` (a
-/// linear cache) were written in order: position p in row p % ring, a later position
-/// overwriting an earlier one. Rows from `ring` on hold fp16 NaN, which no call may read.
-/// Ring 0 is the linear cache itself.
+/// The cache a ring of `ring` rows holds after positions 0..`positions` of `logical` (a linear
+/// cache) are written in order. Position p goes into row p % ring, and a later position overwrites
+/// an earlier one. Rows from `ring` on hold fp16 NaN, which no call may read. Ring 0 is the linear
+/// cache itself.
 fn ring_cache(logical: &Data, positions: usize, ring: usize) -> Data {
     let (mut k, mut v) = (logical.k.clone(), logical.v.clone());
     if ring > 0 {
@@ -1405,17 +1405,17 @@ fn ring_cache(logical: &Data, positions: usize, ring: usize) -> Data {
 
 /// Test 6: one row against today's `attn_decode` on the same cache and the same q bits.
 ///
-/// Derived bound (not tuned): our kernel rounds q̂ to fp16 where attn_decode keeps f32, so per
-/// score |Δs_j| <= scale * 2^-11 * Σ_d |q_d||k_d|, and our p̂ is fp16 where attn_decode's is
-/// f32 (a 2^-11 relative term on the output). First order through the softmax:
+/// Derived bound (not tuned): our kernel rounds q̂ to fp16, whereas attn_decode keeps f32. Thus per
+/// score |Δs_j| <= scale * 2^-11 * Σ_d |q_d||k_d|. Our p̂ is fp16, whereas attn_decode's is f32 (a
+/// 2^-11 relative term on the output). First order through the softmax:
 /// |Δout| <= (2 * max_j |Δs_j| + 2^-11) * max(max|V|, 1). The test data pins
-/// scale * Σ_d |q_d||k_d| <= 0.5 for every key and ASSERTS that pin on the host before the
-/// launch, so the bound evaluates to 2^-10 * max(max|V|, 1). The bound is first order: it
-/// carries the two fp16 rounding terms, not the f32 accumulation-order difference of the two
-/// kernels (attn_decode's SIMT FMA reduction over min_keys 32 splits against the MMA
-/// fragments over the planner's splits), which is O(keys * 2^-24) relative and sits in the
-/// measured headroom. A frozen tolerance should rest on the measured maximum reported here,
-/// not on this as a complete derivation.
+/// scale * Σ_d |q_d||k_d| <= 0.5 for every key. It ASSERTS that pin on the host before the launch.
+/// Thus the bound evaluates to 2^-10 * max(max|V|, 1). The bound is first order and carries only
+/// the two fp16 rounding terms. It omits the f32
+/// accumulation-order difference between attn_decode's SIMT FMA reduction over min_keys 32 splits
+/// and the MMA fragments over the planner's splits. That difference is O(keys * 2^-24) relative
+/// and sits in the measured headroom. A frozen tolerance should rest on the measured maximum
+/// reported here, not on this as a complete derivation.
 #[test]
 fn attn_prefill_matches_one_row_attn_decode_on_the_same_cache() {
     if !testkit::device_present("attn_prefill_matches_one_row_attn_decode_on_the_same_cache") {
@@ -1522,26 +1522,24 @@ fn attn_prefill_matches_one_row_attn_decode_on_the_same_cache() {
 
 /// Test 7: the f64 reference on multi-tile, multi-split chunks with a late large score.
 ///
-/// Derived bound: the reference and the kernel share the fp16 q̂ and the fp16 K/V bits, so
-/// the remaining error terms are the kernel's fp16 p̂ (a 2^-11 relative weight error, which
-/// through a convex average contributes <= 2^-11 * max|V|), the f32 tile depth (the online
-/// softmax accumulates at most kv_len / 32 <= 128 tiles of 32 keys in f32: <= 2^-13 * max|V|
-/// at kv_len <= 4,096) and the f32 exp/max path, which here also holds the f32-against-f64
-/// score accumulation (<= 2^-13 * max(max|V|, 1)); the total 2^-11 + 2^-13 + 2^-13 =
-/// 3 * 2^-13 = 2^-10.42 is bounded as 2^-9 * max(max|V|, 1). A dropped
-/// correction factor (mutant M4) leaves the early tiles unrescaled and overshoots by far
-/// more than the bound; the late large score row is what detects it.
+/// Derived bound: the reference and the kernel share the fp16 q̂ and the fp16 K/V bits. Three error
+/// terms remain. First, the kernel's fp16 p̂ adds a 2^-11 relative weight error. Through a convex
+/// average, this contributes <= 2^-11 * max|V|. Second, the f32 tile depth matters. The online
+/// softmax accumulates at most kv_len / 32 <= 128 tiles of 32 keys in f32. At kv_len <= 4,096, this
+/// contributes <= 2^-13 * max|V|. Third, the f32 exp/max path also holds the f32-against-f64 score
+/// accumulation (<= 2^-13 * max(max|V|, 1)). The total 2^-11 + 2^-13 + 2^-13 = 3 * 2^-13 = 2^-10.42
+/// is bounded as 2^-9 * max(max|V|, 1). A dropped correction factor (mutant M4) leaves the early
+/// tiles unrescaled and overshoots by far more than the bound. The late large score row detects it.
 ///
-/// Every output must be finite first (a NaN delta never exceeds the running worst). At p0 = 60,
-/// m = 8 the planner's 32-key split boundary at position 64 falls inside the one query tile
-/// (rows at 60..67): split 2's only key tile holds no key of rows 60..63, which must leave
-/// their partials at zero, not NaN; p0 = 100, m = 40 meets the same hole at position 128 in
-/// tile 3.
+/// Every output must be finite first (a NaN delta never exceeds the running worst). At p0 = 60
+/// and m = 8, the planner's 32-key split boundary at position 64 falls inside the one query tile
+/// (rows at 60..67). Split 2's only key tile holds no key of rows 60..63. Thus their partials must
+/// stay at zero, not NaN. At p0 = 100 and m = 40, the same hole occurs at position 128 in tile 3.
 ///
-/// A debug build checks the 3,968-key case on every 8th row plus the last (the f64
-/// reference is too slow unoptimized for every row in one hold); release checks every row.
-/// Test 7 at one geometry: `shape_of` builds the chunk shape and `kv_heads` counts the kv
-/// heads of its cache (16 query heads at both geometries).
+/// A debug build checks the 3,968-key case on every 8th row plus the last. The f64 reference is too
+/// slow unoptimized for every row in one hold. Release builds check every row. Test 7 at one
+/// geometry: `shape_of` builds the chunk shape, and `kv_heads` counts the kv heads of its cache (16
+/// query heads at both geometries).
 fn check_matches_the_f64_host_reference(
     shape_of: impl Fn(usize, usize, i64) -> AttnPrefillShape,
     kv_heads: usize,
@@ -1698,12 +1696,12 @@ fn attn_prefill_arms_each_physical_device_before_launch() {
     }
 }
 
-/// Test 8: the causal mask by absolute position. The chunk sits at p0 = 66 with m = 31, so
-/// the boundary row's own key is at position 96 = 3 * 32: exactly the start of a key tile,
-/// which a skip that tests `tile_begin >= P` would drop (mutant M13). Row 0 sees exactly its
-/// 67 keys; the cache cells no token may read (positions > 96) hold fp16 NaN and must not
-/// leak into any output. The bound is test 7's 2^-9 without its max(max|V|, 1) factor: a
-/// deliberate tightening (max|V| > 1 in this data), never a loosening.
+/// Test 8: the causal mask by absolute position. The chunk sits at p0 = 66 with m = 31. Thus the
+/// boundary row's own key is at position 96 = 3 * 32, the first key of a key tile. A skip
+/// that tests `tile_begin >= P` would drop it (mutant M13). Row 0 sees exactly its 67 keys. The
+/// cache cells no token may read (positions > 96) hold fp16 NaN and must not leak into any output.
+/// The bound is test 7's 2^-9 without its max(max|V|, 1) factor. This is a deliberate tightening
+/// (max|V| > 1 in this data), never a loosening.
 #[test]
 fn attn_prefill_causal_mask_drops_future_keys() {
     if !testkit::device_present("attn_prefill_causal_mask_drops_future_keys") {
@@ -1760,10 +1758,10 @@ fn attn_prefill_causal_mask_drops_future_keys() {
     }
 }
 
-/// Test 9: the GQA mapping. The 16 query heads map to their kv head by h / 8: heads 0..7
-/// read kv head 0's planes and 8..15 kv head 1's, against per-kv-head caches and per-head q
-/// rows (a h % n_kv_head mapping swaps most heads onto the wrong plane and fails). The
-/// bound is test 8's deliberately unscaled 2^-9.
+/// Test 9: the GQA mapping. The 16 query heads map to their kv head by h / 8. Heads 0..7 read kv
+/// head 0's planes, and 8..15 read kv head 1's. Tests run against per-kv-head caches and per-head q
+/// rows. A h % n_kv_head mapping swaps most heads onto the wrong plane and fails. The bound is test
+/// 8's deliberately unscaled 2^-9.
 #[test]
 fn attn_prefill_gqa_groups_map_the_first_eight_heads_to_kv_head_zero() {
     if !testkit::device_present("attn_prefill_gqa_groups_map_the_first_eight_heads_to_kv_head_zero")
@@ -1809,14 +1807,14 @@ fn attn_prefill_gqa_groups_map_the_first_eight_heads_to_kv_head_zero() {
     }
 }
 
-/// Test 10: the window cuts each row to its own last `window` positions, so a query tile reads
-/// the union of its rows' windows. A window taken from the tile's last row alone drops the j
-/// oldest keys of the row j places before it, and with a window below the query tile of 8
-/// leaves the tile's first rows no key at all (NaN). Cases: a linear cache at window 40 over
-/// two 32-key splits, window 5 (below the query tile), and a ring of 83 rows whose positions
-/// wrap (position p in row p % 83; the rows from 83 on hold fp16 NaN). Each row is checked
-/// against the f64 reference over its own window at test 7's derived bound,
-/// 2^-9 * max(max|V|, 1).
+/// Test 10: the window cuts each row to its own last `window` positions. Thus a query tile reads
+/// the union of its rows' windows. A window taken from the tile's last row alone drops the j oldest
+/// keys of the row j places before it. With a window size below the query tile of 8, that window
+/// leaves the tile's first rows with no key at all (NaN). Three cases run: a linear cache at window
+/// 40 over two
+/// 32-key splits, window 5 (below the query tile), and a ring of 83 rows. In the ring, positions
+/// wrap as position p in row p % 83. Rows from 83 on hold fp16 NaN. Each row is checked against the
+/// f64 reference over its own window at test 7's derived bound, 2^-9 * max(max|V|, 1).
 #[test]
 fn attn_prefill_window_cuts_each_row_to_its_own_window() {
     if !testkit::device_present("attn_prefill_window_cuts_each_row_to_its_own_window") {
@@ -1882,19 +1880,19 @@ fn attn_prefill_window_cuts_each_row_to_its_own_window() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Test 23: the window at depth, which tests 7 and 10 do not reach. A chunk of 64 tokens at
-/// p0 8,192 with a window of 1,000 over a ring of 1,200 rows (window + m - 1 = 1,063 fits):
-/// position p lives in row p % 1,200, so the ring holds positions 7,056..8,255 and wraps.
-/// Each query tile loads the union of its rows' windows, from 7,193 + 8 * tile on; the middle
-/// key tiles of each union are fully visible to every row of the tile (a kernel may take a
-/// mask-free path there), and the first and last are cut per row. The ring rows of positions
-/// 7,056..7,192, inside the ring but outside every tile's union, hold fp16 NaN: a key range
-/// or a mask that reaches below a union leaks NaN.
+/// Test 23: the window at depth, which tests 7 and 10 do not reach. A chunk of 64 tokens sits at p0
+/// 8,192 with a window of 1,000 over a ring of 1,200 rows. The span window + m - 1 = 1,063 fits in
+/// the ring. Position p lives in row p % 1,200, so the ring holds positions 7,056..8,255 and wraps.
+/// Each query tile loads the union of its rows' windows, from 7,193 + 8 * tile on. Middle key tiles
+/// of each union are fully visible to every row. A kernel may take a mask-free path there. The
+/// first and last key tiles are cut per row. Ring rows for positions 7,056..7,192 lie inside the
+/// ring but outside every tile's union. They hold fp16 NaN, so a key range or mask reaching below a
+/// union leaks NaN.
 ///
-/// Every output must be finite; then each row is checked against the f64 reference over its
-/// own window of the linear cache, at test 7's derived bound 2^-9 * max(max|V|, 1) with
-/// max|V| over the positions the chunk may read (its f32 tile-depth term covers 128 tiles;
-/// a split here holds at most 8 and a row at most 33).
+/// Every output must be finite. Then each row is checked against the f64 reference over its own
+/// window of the linear cache. The bound is test 7's derived 2^-9 * max(max|V|, 1), with max|V|
+/// over the positions the chunk may read. Its f32 tile-depth term covers 128 tiles. A split here
+/// holds at most 8 and a row at most 33.
 #[test]
 fn attn_prefill_window_at_depth_reads_only_each_rows_window() {
     if !testkit::device_present("attn_prefill_window_at_depth_reads_only_each_rows_window") {
@@ -1967,33 +1965,33 @@ fn attn_prefill_window_at_depth_reads_only_each_rows_window() {
 }
 
 /// Test 25: the fast path's two tile-boundary comparisons (`full` in the dsplit kernel, the
-/// "fully visible tile skips the mask" branch), which no earlier geometry pins. Both clauses
-/// are exact at one key tile of the geometries below; an off-by-one survives every earlier
-/// device geometry, because either error moves one key across one row's softmax weight, within
+/// "fully visible tile skips the mask" branch). No earlier geometry pins them. Both clauses are
+/// exact at one key tile of the geometries below. An off-by-one survives every earlier device
+/// geometry. The reason is that either error moves one key across one row's softmax weight, within
 /// ~1/(keys + 2) of the right answer:
 ///
-/// - Geometry A, the causal boundary: window 0, p0 = 94, m = 8, one split over all keys.
-///   p0 = 94 = 2 * 32 + 30, so the tile's first row P_first = 94 ≡ 30 (mod 32) and the key
-///   tile at base 64 ends at key 95 = P_first + 1: the `kTile - 1` term is exact there. A
-///   `kTile - 2` mutant would call that tile fully visible and let row 94 read key 95. (No
-///   earlier window-0 geometry has p0 + t0 ≡ 30 mod 32.)
-/// - Geometry B, the window boundary: window 40, p0 = 33, m = 8. The tile's `first` clamps
-///   to 0 and its last row's own position is max_p = 40 = W, so the window clause
-///   `first + base > max_p - W` is exact at base 0 (0 > 0). A `>=` mutant would call the
-///   tile fully visible and let row 40 read key 0.
+/// - Geometry A, the causal boundary: window 0, p0 = 94, m = 8, one split over all keys. Since p0 =
+///   94 = 2 * 32 + 30, the tile's first row is P_first = 94 ≡ 30 (mod 32). The key tile at base
+///   64 ends at key 95 = P_first + 1, so the `kTile - 1` term is exact there. A `kTile - 2` mutant
+///   would call that tile fully visible and let row 94 read key 95. No earlier window-0 geometry
+///   has p0 + t0 ≡ 30 mod 32.
+/// - Geometry B, the window boundary: window 40, p0 = 33, m = 8. The tile's `first` clamps to
+///   0, and its last row's own position is max_p = 40 = W. Thus the window clause
+///   `first + base > max_p - W` is exact at base 0 (0 > 0). A `>=` mutant would call the tile fully
+///   visible and let row 40 read key 0.
 ///
-/// The host computes and prints the key-tile / row-group pair where each boundary is exact
-/// (the query tile is tile 0; a kernel row group rg holds tokens 2 rg and 2 rg + 1 of its
-/// tile). Then test 23's shape: the hard gate first — every output finite, the fixture
-/// having prefilled `out` with 0x55 so an unwritten value reads ~1.1e13 and fails the bound
-/// below — then each row against the f64 reference over its own window, at test 7's derived
-/// 2^-9 * max(max|V|, 1) with max|V| over the positions the chunk may read (the whole cache:
-/// a window-0 row reads from position 0, and B's rows read back to row 0 or 1 of 41). The
-/// depth here is at most 3 key tiles per row, against test 7's 124, whose bound form this
-/// is; like every bound here it is derived, never tuned. The reference is gated like the
-/// output: every reference value must be finite before it enters a delta, and the loop keeps
-/// a NaN delta as the worst (`!(delta <= worst)`), so a hole in the reference's own key
-/// range (the window-0 lesson of the first cut) cannot pass silently.
+/// The host computes and prints the key-tile / row-group pair where each boundary is exact. The
+/// query tile is tile 0. A kernel row group rg holds tokens 2 rg and 2 rg + 1 of its tile. Then
+/// comes test 23's shape with the hard gate first: every output must be finite. The fixture
+/// prefilled `out` with 0x55, so an unwritten value reads ~1.1e13 and fails the bound below. Each
+/// row is then checked against the f64 reference over its own window at test 7's derived 2^-9 *
+/// max(max|V|, 1). Here max|V| spans the positions that the chunk may read. That covers the whole
+/// cache: a window-0 row reads from position 0, and B's rows read back to row 0 or 1 of 41. The
+/// depth here is at most 3 key tiles per row, against test 7's 124, whose bound form this is. Like
+/// every bound here, it is derived, never tuned. The reference is gated like the output: every
+/// reference value must be finite before it enters a delta. The loop keeps a NaN delta as the worst
+/// (`!(delta <= worst)`). Thus a hole in the reference's own key range (the window-0 lesson of the
+/// first cut) cannot pass silently.
 #[test]
 fn attn_prefill_fast_path_tile_boundaries_are_exact() {
     if !testkit::device_present("attn_prefill_fast_path_tile_boundaries_are_exact") {
@@ -2166,10 +2164,10 @@ fn attn_prefill_is_deterministic() {
     );
 }
 
-/// Test 13b: one capture of the two launches, replayed, is bitwise the eager launch (prefill
-/// is eager, so capture is a bonus, and this test documents a refused capture instead of
-/// failing). The kernels are warmed before the window: a first launch loads the module, which
-/// a capture forbids.
+/// Test 13b: one replayed capture of the two launches matches the eager launch bitwise. Prefill
+/// is eager, so capture is a bonus. This test documents a refused capture instead of failing.
+/// The kernels are warmed before the window because a first launch loads the module, which a
+/// capture forbids.
 #[test]
 fn attn_prefill_inside_a_capture_equals_eager() {
     if !testkit::device_present("attn_prefill_inside_a_capture_equals_eager") {
@@ -2225,11 +2223,11 @@ fn attn_prefill_inside_a_capture_equals_eager() {
     }
 }
 
-/// Test 14: the sigmoid output gate. Both calls share the q bits, the cache and the combine
-/// order, so their A/L quotients are bit-equal and the gated output is that quotient times
-/// sigmoid(gate): |gated - ungated * sigmoid| <= 2^-22 * max(|gated|, 1) (the kernel's f32
-/// expf and division against the f64 sigmoid cost ~2^-23 relative, the extra f32 multiply
-/// 2^-24; 2^-22 covers the three).
+/// Test 14: the sigmoid output gate. Both calls share the q bits, the cache, and the combine order.
+/// Thus their A/L quotients are bit-equal, and the gated output is that quotient times
+/// sigmoid(gate). That gives |gated - ungated * sigmoid| <= 2^-22 * max(|gated|, 1). The kernel's
+/// f32 expf and division against the f64 sigmoid cost ~2^-23 relative. The extra f32 multiply costs
+/// 2^-24. Together, 2^-22 covers all three.
 #[test]
 fn attn_prefill_applies_the_sigmoid_output_gate() {
     if !testkit::device_present("attn_prefill_applies_the_sigmoid_output_gate") {
@@ -2275,9 +2273,9 @@ fn attn_prefill_applies_the_sigmoid_output_gate() {
     println!("T14: worst ratio {worst:.3} of the derived bound");
 }
 
-/// Test 15: the kernels write only their ranges. The slack after `out` and `part` keeps its
-/// fill bytes (the canaries), and the cells of the INACTIVE splits of `part` keep theirs:
-/// the combine reads a cell only where the part kernel wrote it.
+/// Test 15: the kernels write only their ranges. The slack after `out` and `part` keeps its fill
+/// bytes (the canaries). The cells of the INACTIVE splits of `part` also keep their fill bytes. The
+/// combine reads a cell only where the part kernel wrote it.
 #[test]
 fn attn_prefill_writes_only_its_ranges() {
     if !testkit::device_present("attn_prefill_writes_only_its_ranges") {
@@ -2468,13 +2466,12 @@ fn attn_prefill_report_ms() {
     let _ = m;
 }
 
-/// The fp16 half of test 19: the north-star row — p0 = 131,072, M = 512, a single-layer fp16
-/// rig of 131,584 rows (2 x 128.5 MiB), median of 11 launches after 2 warm-ups. The per-chunk
-/// (x10) number is REPORTED next to llama.cpp's 349 ms per 512-chunk at 128K depth and the
-/// 250 ms target, not asserted. A correctness spot check on 4 rows (2 heads) runs in the same
-/// process so the timed kernel is the correct one. Ignored by default: run by name in one 3090
-/// hold. The split is the split plan's (s_A = 2); test 24 runs the same rig with the launch
-/// plan's.
+/// The fp16 half of test 19: the north-star row (p0 = 131,072, M = 512). It uses a single-layer
+/// fp16 rig of 131,584 rows (2 x 128.5 MiB), median of 11 launches after 2 warm-ups. The per-chunk
+/// (x10) number is REPORTED next to llama.cpp's 349 ms per 512-chunk at 128K depth and the 250 ms
+/// target, not asserted. A correctness spot check on 4 rows (2 heads) runs in the same process to
+/// ensure the timed kernel is the right one. Ignored by default: run by name in one 3090 hold. The
+/// split is the split plan's (s_A = 2). Test 24 runs the same rig with the launch plan's split.
 #[test]
 #[ignore = "the 128K north-star rig: run by name in one GPU hold"]
 fn attn_prefill_report_ms_at_128k() {
@@ -2485,12 +2482,13 @@ fn attn_prefill_report_ms_at_128k() {
     north_star_rig(plan_for(512, 2, 131_584));
 }
 
-/// Test 24: the T19 acceptance row (<= 250 ms per 512-chunk over 10 layers) by the launch plan
-/// the driver calls, `cpf_attn_launch_plan(.., 131,584, 0, 82)`: test 19's rig and row (with
-/// its 4-row f64 spot check) at the launch plan's split count, after one line with the split
-/// count, the T19 line and the per-layer floors (compute at 71 TFLOP/s, and the K/V bytes the
-/// query tiles read from L2). Reported, not asserted; release-gated like test 19 (a debug build
-/// runs the spot check only). Ignored by default: one 3090 hold.
+/// Test 24: the T19 acceptance row (<= 250 ms per 512-chunk over 10 layers). It uses the launch
+/// plan that the driver calls, `cpf_attn_launch_plan(.., 131,584, 0, 82)`. It uses test 19's rig
+/// and row, with its 4-row f64 spot check, at the launch plan's split count. It first prints one
+/// line with the split count, the T19 line, and the per-layer floors. The floors cover compute at
+/// 71 TFLOP/s and the K/V bytes that query tiles read from L2. Reported, not asserted.
+/// Release-gated like test 19 (a debug build runs the spot check only). Ignored by default: one
+/// 3090 hold.
 #[test]
 #[ignore = "the 128K acceptance row by the launch plan: run by name in one GPU hold"]
 fn attn_prefill_report_ms_at_128k_by_the_launch_plan() {
@@ -2520,15 +2518,14 @@ fn attn_prefill_report_ms_at_128k_by_the_launch_plan() {
     });
 }
 
-/// The north-star rig of tests 19 and 24 at the given split: p0 = 131,072, M = 512 over a
-/// single-layer fp16 cache of 131,584 rows, timed by [`report_north_star`] in release, then
-/// the f64 spot check.
+/// The north-star rig of tests 19 and 24 at the given split (p0 = 131,072, M = 512) over a
+/// single-layer fp16 cache of 131,584 rows. In release, [`report_north_star`] times the rig,
+/// followed by the f64 spot check.
 ///
 /// A debug build runs one launch on a tiled fill (a random block of a prime number of rows,
-/// repeated) and checks two rows: the release rig's host work (a fully random 2 x 128.5 MiB
-/// fill and eight f64 reference rows over 131K keys) does not fit one 150 s hold
-/// unoptimized, and the debug run is there for the overflow checks of the 128K arithmetic,
-/// not for the timing.
+/// repeated) and checks two rows. The release rig's host work does not fit one 150 s hold
+/// unoptimized. That work does a fully random 2 x 128.5 MiB fill and eight f64 reference rows over
+/// 131K keys. The debug run tests the overflow checks of the 128K arithmetic, not the timing.
 fn north_star_rig(split: CpfAttnSplit) {
     /// Rows of the random block a debug fill repeats: prime, so a wrong key row is almost
     /// never a copy of the right one.

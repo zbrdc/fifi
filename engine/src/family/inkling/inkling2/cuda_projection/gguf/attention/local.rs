@@ -413,8 +413,8 @@ impl ResidentAttention {
     }
 }
 
-/// Scratch reused by successive local visits on one stream; the caller owns the
-/// persistent histories and weights.
+/// Scratch reused by successive local visits on one stream. The caller owns the persistent
+/// histories and weights.
 pub(super) struct ResidentWorkspace {
     aux: DeviceBuffer,
     scratch: DeviceBuffer,
@@ -426,7 +426,7 @@ pub(super) struct ResidentWorkspace {
 pub(in crate::family::inkling::inkling2) struct ResidentStatus<'a> {
     pub effective: [DeviceRange<'a>; 2],
     pub controller_health: DeviceRange<'a>,
-    /// The six gate half health words; `None` without a bank.
+    /// The six gate half health words. Holds `None` without a bank.
     pub gate_health: Option<DeviceRange<'a>>,
     /// `2 * hidden` zero words for identity control, only needed without a bank.
     pub zeros: Option<DeviceRange<'a>>,
@@ -439,9 +439,9 @@ pub(in crate::family::inkling::inkling2) struct ResidentParts<'a> {
     pub hidden: usize,
 }
 
-/// Word offsets and sizes inside one slot's aux, the layout `relative_prep` reads:
-/// the position word (unused here), four weight rows, then the K and V histories, which
-/// the kernel shifts in place.
+/// Word offsets and sizes inside one slot's aux, matching the layout `relative_prep` reads. It
+/// holds the position word (unused here), four weight rows, and then the K and V histories. The
+/// kernel shifts those histories in place.
 #[derive(Clone, Copy)]
 struct AuxLayout {
     at: [usize; 6],
@@ -456,8 +456,9 @@ struct ScratchLayout {
     words: usize,
 }
 
-/// What the output half of the chain reads: the scratch rows the dense side wrote, the
-/// log's processed K and V, the attention status word and the two output scratch rows.
+/// What the output half of the chain reads. It reads the scratch rows written by the dense side
+/// and the log's processed K and V. It also reads the attention status word and the two output
+/// scratch rows.
 struct PrepRows<'a> {
     q: DeviceRange<'a>,
     relative: DeviceRange<'a>,
@@ -577,11 +578,11 @@ impl ResidentAttention {
         self.state.borrow_mut().next_position[slot] = position;
     }
 
-    /// Launch-only form of `step_local` for rows that stay on the device. `dense` queues
-    /// the controller and projection GEMVs into four scratch rows and the caller's log;
-    /// the prep then shifts the caller's K/V histories through the aux scratch, the
-    /// attention step appends to the ring, and the output projection and `attn_sconv`
-    /// convolution write `out`. The slot's cursor is unknown until completion is published.
+    /// Launch-only form of `step_local` for rows that stay on the device. `dense` queues the
+    /// controller and projection GEMVs into four scratch rows and the caller's log. The prep then
+    /// shifts the caller's K/V histories through the aux scratch. The attention step appends to the
+    /// ring. The output projection and `attn_sconv` convolution then write `out`. The slot's cursor
+    /// stays unknown until the caller publishes completion.
     pub(in crate::family::inkling::inkling2) fn enqueue_resident_local<'a>(
         &'a self,
         context: &CudaContext,
@@ -618,9 +619,9 @@ impl ResidentAttention {
         self.enqueue_resident_output(context, stream, request, (shape, projection), rows)
     }
 
-    /// The dense closure, then the prep launch over the caller's own weight rows and K/V
-    /// histories: nothing is staged into the aux scratch, which only holds the effective taps
-    /// of a global visit. The kernel shifts the caller's histories in place.
+    /// Runs the dense closure, then the prep launch over the caller's own weight rows and K/V
+    /// histories. This step stages nothing into the aux scratch. That scratch holds only the
+    /// effective taps of a global visit. The kernel shifts the caller's histories in place.
     fn enqueue_resident_prep<'a>(
         &'a self,
         context: &CudaContext,

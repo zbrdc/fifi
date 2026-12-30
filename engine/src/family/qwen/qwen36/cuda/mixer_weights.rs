@@ -1,15 +1,15 @@
 //! The weights of the mixer blocks, resolved by name once.
 //!
-//! `MixerWeights::new` walks the dense and raw specs of `MixerGeometry` for each wanted layer,
-//! finds the tensor by the name `LayerTable` gives, and refuses a tensor of another shape, type or
-//! stack depth with a `Checkpoint` error at session build, never at launch. A block then asks a
-//! layer for a weight by role. There is no pure part to test on the CPU beyond the specs and
-//! `check_dense`; the resolution against a real `CudaWeights` is covered by a scratch device run.
+//! `MixerWeights::new` walks the dense and raw specs of `MixerGeometry` for each wanted layer
+//! and finds each tensor by its `LayerTable` name. It refuses a tensor of another shape, type,
+//! or stack depth with a `Checkpoint` error at session build, never at launch. A block then asks a
+//! layer for a weight by role. There is no pure part to test on the CPU beyond the specs
+//! and `check_dense`. A scratch device run covers resolution against a real `CudaWeights`.
 //!
-//! A dense entry is [`DenseWeight`], the tiles of the Tiled load or the file's own blocks of the
-//! Native load; `new` takes the session's layout and refuses a tensor of the other layout by name,
-//! so a mixed load cannot reach a launch (beside `CudaWeights::layout`'s own mixed refusal). The
-//! Native rows%4 rule is `mixer_geometry::check_native_dense`.
+//! A dense entry is [`DenseWeight`]. It holds the tiles of the Tiled load or the file's own blocks
+//! of the Native load. `new` takes the session's layout and refuses a tensor of the other layout by
+//! name. Thus a mixed load cannot reach a launch (beside `CudaWeights::layout`'s own mixed
+//! refusal). The Native rows%4 rule is `mixer_geometry::check_native_dense`.
 use crate::family::decode_step::dense_spec::{DenseSpec, check_dense};
 use crate::family::decode_step::layer_table::LayerTable;
 use crate::family::decode_step::mixer_geometry::{MixerGeometry, check_native_dense};
@@ -97,7 +97,7 @@ fn raw_f32<'w>(
 }
 
 impl<'w> MixerWeights<'w> {
-    /// Resolves the layers in `wanted` (every layer when the session serves tokens) in `layout`.
+    /// Resolves the layers in `wanted` in `layout` (every layer for a token-serving session).
     pub(super) fn new(
         geometry: &MixerGeometry,
         table: &LayerTable,
@@ -117,8 +117,9 @@ impl<'w> MixerWeights<'w> {
         Ok(Self { layers })
     }
 
-    /// The ready weight sets of the device rigs (the resident block tests of the native layout):
-    /// one entry per layer in order, `None` for an unresolved layer, exactly what `new` builds.
+    /// The ready weight sets of the device rigs (the resident block tests of the native layout).
+    /// Each set holds one entry per layer in order, with `None` for an unresolved layer. This
+    /// matches exactly what `new` builds.
     #[cfg(test)]
     pub(super) fn from_layers(layers: Vec<Option<LayerWeights<'w>>>) -> Self {
         Self { layers }
@@ -158,9 +159,9 @@ impl<'w> MixerWeights<'w> {
     }
 }
 
-/// Resolves one dense spec of `layer` in `layout`: the tiles (shape-checked by `check_dense`) or
-/// the native blocks (shape-checked plus the rows%4 rule of `check_native_dense`). Tiled
-/// overrides may also resolve under a native session; unsupported layouts refuse at lookup.
+/// Resolves one dense spec of `layer` in `layout`. The entry holds tiles (shape-checked by
+/// `check_dense`) or native blocks (shape-checked plus the rows%4 rule of `check_native_dense`).
+/// Tiled overrides may also resolve under a native session. Unsupported layouts refuse at lookup.
 pub(super) fn dense_weight<'w>(
     weights: &'w CudaWeights,
     name: &str,

@@ -1,35 +1,34 @@
 //! The `ExecutorOps` adapter of the resident Qwen3.6 step.
 //!
 //! `QwenResidentStep` is the adapter itself, not a new trait. It is the model side of the shared
-//! decode session (`family/session.rs`): it implements [`TokenStepper`], and the session type is
-//! the shared [`DecodeSession`], which owns the committed tokens, the pending token, the finish
-//! flag, EOS, the output limit, the context limit and cancellation. This file holds no finish rule
-//! of its own. The device state lives in the step.
+//! decode session (`family/session.rs`) and implements [`TokenStepper`]. The session type is the
+//! shared [`DecodeSession`]. It owns the committed tokens, the pending token, the finish flag, EOS,
+//! the output limit, the context limit, and cancellation. This file holds no finish rule of its
+//! own. The device state lives in the step.
 //!
-//! The call order and behaviour are those of the Flash-Next and Q36 executors: `reset`,
-//! `boundary`, `prefill` for each chunk, then `decode` until a finish. A prompt feeds every token
-//! but the last through `feed` (the logits are computed and not read: one code path), and each
-//! `decode` uses device sampling by default: greedy uses argmax; top_k1..20 reads compact
-//! candidates for the same host draw. Q36_CUDA_DEVICE_SHORTLIST=0 restores the host path.
-//! Unsupported requests retain the full host path; the device argmax is still only the chain
-//! value for non-greedy requests, not the sampler's choice.
+//! The call order and behaviour match the Flash-Next and Q36 executors: `reset`, `boundary`,
+//! `prefill` for each chunk, then `decode` until a finish. A prompt feeds every token except the
+//! last through `feed`. The step computes those logits and does not read them, keeping one code
+//! path. Each `decode` uses device sampling by default. Greedy decoding uses argmax. top_k1..20
+//! reads compact candidates for the same host draw. Q36_CUDA_DEVICE_SHORTLIST=0 restores the host
+//! path. Unsupported requests retain the full host path. For non-greedy requests, the device argmax
+//! is still only the chain value, not the sampler's choice.
 //!
-//! Errors. A failure inside the step poisons the state (`step.rs`) and the original error is
-//! returned unchanged. After any error the caller resets the session before it reuses it; the
-//! engine worker owns that recovery (`sched/worker.rs`), exactly as for the Q36 executor.
+//! Errors. A failure inside the step poisons the state (`step.rs`) and returns the original error
+//! unchanged. After any error, the caller resets the session before reusing it. The engine worker
+//! owns that recovery (`sched/worker.rs`), exactly as for the Q36 executor.
 //!
 //! `Projector` stays the parity oracle for `linear` and `expert_linear`, and `rows` keeps
 //! returning `BadRequest`: nothing here touches either.
 //!
-//! Prefix reuse adds no rule of its own: the two methods below are the same glue as the Mac arm,
+//! Prefix reuse adds no rule of its own. The two methods below are the same glue as the Mac arm,
 //! and the shared session rules decide everything. What differs is the state value. The CUDA export
-//! COPIES slot 0 and the first `tokens` KV rows to host bytes and the restore copies them back into
-//! the same buffers.
-//! These copies preserve saved bytes, but chunk partitioning can change after a restore.
-//! Comparisons against cold chunked prefill use numerical tolerances, not bitwise equality.
-//! Tiered prefix saving is experimental and requires `Q36_TIERED_PREFIX=1`; its numerical behavior
-//! must be checked against a fresh prefill. A capture needs no invalidation: the graph bakes
-//! addresses, not positions, and the next token rewrites the `pos`/`kv_len` words from the
+//! copies slot 0 and the first `tokens` KV rows to host bytes. The restore copies those bytes back
+//! into the same buffers. These copies preserve saved bytes, but chunk partitioning can change
+//! after a restore. Comparisons against cold chunked prefill use numerical tolerances, not bitwise
+//! equality. Tiered prefix saving is experimental and requires `Q36_TIERED_PREFIX=1`. Check its
+//! numerical behavior against a fresh prefill. A capture needs no invalidation because the graph
+//! bakes addresses, not positions. The next token rewrites the `pos`/`kv_len` words from the
 //! imported `tokens` count.
 
 use super::prefix::{CudaPrefillPath, CudaSavedPrefix, entry_bytes, stored_prefix_report};
@@ -61,10 +60,10 @@ use std::time::Instant;
 
 type Result<T> = std::result::Result<T, EngError>;
 
-/// The prefill arm `feed_rows` takes for one chunk-gate verdict. THE ONE SWITCH of the chunk path:
-/// every refusal maps to the per-token arm, and the accept maps to the `Chunked` arm (the `m_sess`
-/// cap of the accept verdict) and the driver call in `feed_rows`; the exhaustive match there is
-/// what makes the switch one call.
+/// The prefill arm `feed_rows` takes for one chunk-gate verdict. This enum is the one switch of the
+/// chunk path. Every refusal maps to the per-token arm. The accept maps to the `Chunked` arm (with
+/// the `m_sess` cap of the accept verdict) and the driver call in `feed_rows`. The exhaustive match
+/// there makes the switch one call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChunkPath {
     /// One token per step: the default `TokenStepper::feed_rows` loop's own arm.
@@ -80,8 +79,8 @@ pub(super) fn chunk_path_of(verdict: &ChunkVerdict) -> ChunkPath {
     }
 }
 
-/// The rows of a worker piece at `p0`: the admitted arena, cut by the piece-time model at the
-/// depth the piece ends at (the same rule the chunk loop plans its pieces by).
+/// The rows of a worker piece at `p0`. This equals the admitted arena, cut by the piece-time model
+/// at the piece's end depth. The chunk loop plans its pieces by the same rule.
 pub(super) fn piece_of(verdict: &ChunkVerdict, p0: usize, sm_count: usize) -> Option<usize> {
     match verdict {
         ChunkVerdict::Ready { m_sess } => Some(piece_rows(MEASURED_ANCHORS, sm_count, p0, *m_sess)),
@@ -89,9 +88,9 @@ pub(super) fn piece_of(verdict: &ChunkVerdict, p0: usize, sm_count: usize) -> Op
     }
 }
 
-/// Feeds `tokens` one by one, stopping at the first failure: the default
-/// `TokenStepper::feed_rows` loop's own body, shared by the CUDA override so the two cannot
-/// drift while the chunk path is staged.
+/// Feeds `tokens` one by one and stops at the first failure. This is the default
+/// `TokenStepper::feed_rows` loop's body. The CUDA override shares it so the two cannot drift
+/// while the chunk path is staged.
 pub(super) fn feed_per_token(step: &mut impl TokenStepper, tokens: &[u32]) -> Result<()> {
     tokens.iter().try_for_each(|&token| step.feed(token))
 }
@@ -339,13 +338,13 @@ impl ExecutorOps for QwenResidentStep<'_> {
     /// No transient routing or draft state exists: the step keeps nothing between turns.
     fn boundary(&mut self, _st: &mut DecodeSession) {}
 
-    /// Pinned CUDA stages Block and Tip entries; the admitted limits determine how many entries
-    /// remain. The caller supplies `kind`, and the session rules validate the save point.
+    /// Pinned CUDA stages Block and Tip entries. The admitted limits determine how many entries
+    /// remain. The caller supplies `kind`, and the session rules check the save point.
     ///
-    /// Tiered mode saves only under `Q36_TIERED_PREFIX=1`: the exported state is the
-    /// step's KV planes and position (banks are weights and never part of a save), so
-    /// nothing structurally blocks a tiered save — but the combination was never
-    /// qualified, so the flag ships it dark exactly like every other new path.
+    /// Tiered mode saves only under `Q36_TIERED_PREFIX=1`. The exported state holds the step's KV
+    /// planes and position, and banks are weights that a save never includes. Thus nothing
+    /// structurally blocks a tiered save. However, the combination was never qualified, so the flag
+    /// ships it dark like every other new path.
     fn save_prefix(&mut self, st: &DecodeSession, key: &[u32], kind: SaveKind) -> Result<bool> {
         if self.prefix_limits().entries == 0 {
             return Ok(false);
@@ -393,7 +392,7 @@ impl ExecutorOps for QwenResidentStep<'_> {
         out
     }
 
-    /// Copies the saved entry into the reset state when the session rules accept the prompt.
+    /// Copies the saved entry into the reset state after the session rules accept the prompt.
     fn restore_prefix(&mut self, st: &mut DecodeSession, prompt: &[u32]) -> Result<usize> {
         self.complete_prefix_save()?;
         let began = Instant::now();
@@ -421,11 +420,10 @@ impl ExecutorOps for QwenResidentStep<'_> {
 }
 
 impl QwenResidentStep<'_> {
-    /// The prefill path every entry of this step is saved and restored under: the one value a
-    /// `CudaPrefillPath` holds today, from one place, so a second variant (chunked prefill) changes
-    /// only this body — exactly like the Mac glue.
-    /// Writes the one prefill line of a job, once: the first decode after the prefill, or
-    /// the next reset when no decode ran.
+    /// The prefill path under which every entry of this step is saved and restored: the one value
+    /// `CudaPrefillPath` holds today, from one place. Thus a second variant (chunked prefill)
+    /// changes only this body, like the Mac glue. Writes the one prefill line of a job once: on the
+    /// first decode after the prefill, or on the next reset with no decode.
     pub(super) fn log_prefill_job(&mut self) {
         // A session that has not fed a row yet has nothing to report: an empty line at the
         // first reset would name no path and no pieces.
@@ -444,12 +442,12 @@ impl QwenResidentStep<'_> {
         (path, self.prefix_identity())
     }
 
-    /// One stderr line per saved or restored entry; the turn gate's log parser reads the copy
-    /// times. The save or restore it reports has already completed, so the line cannot fail the
-    /// call: a charge that cannot be computed is named in the line instead. The line's `positions`
-    /// is the entry's COMMITTED row count, `key.len() - 1` (the pending token is not a row), while
-    /// the request log's `reused_tokens` is `key.len()`: that parser adds one to this line's
-    /// `positions` to get the reused count.
+    /// Writes one stderr line per saved or restored entry. The turn gate's log parser reads the
+    /// copy times. The reported save or restore has already completed, so this line cannot fail the
+    /// call. Instead, the line names any charge that it cannot compute. The line's `positions` is
+    /// the entry's committed row count, `key.len() - 1` (the pending token is not a row). By
+    /// contrast, the request log's `reused_tokens` is `key.len()`. That parser adds one to this
+    /// line's `positions` to get the reused count.
     fn log_prefix(&self, what: &str, began: Instant) {
         let positions = self.tokens();
         let charge = entry_bytes(self.state_layout(), positions)

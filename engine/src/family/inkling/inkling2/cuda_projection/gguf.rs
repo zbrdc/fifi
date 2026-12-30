@@ -72,7 +72,7 @@ pub(in crate::family::inkling::inkling2) struct GgufCuda {
     token_controllers: Projections,
     /// The optional groups that no admission step placed on the device.
     unresident: UnresidentProjections,
-    /// Why prefill and decode run without GPU relative attention; `None` when they do not.
+    /// Why prefill and decode run without GPU relative attention, or `None` otherwise.
     host_attention: Option<&'static str>,
     packed_gguf: bool,
     group_projections: bool,
@@ -104,9 +104,10 @@ pub(in crate::family::inkling::inkling2) struct GgufCuda {
     moe_heat: Option<StepMoeHeat>,
     moe_evict: Option<RefCell<MoeEvictController>>,
     phase_residency: Option<RefCell<PhaseResidencyRuntime>>,
-    /// True only when opt-in `FIFI_MOE_EVICT=1` enabled runtime per-expert compaction.
-    /// Kept false for `FIFI_MOE_EVICT` unset (even if the conditional startup whole-layer
-    /// `ResidentAttention` fallback fired) and for explicit `FIFI_MOE_EVICT=0` rollback.
+    /// True only for runtime per-expert compaction enabled by opt-in `FIFI_MOE_EVICT=1`.
+    /// Kept false for `FIFI_MOE_EVICT` unset, including after the conditional startup
+    /// whole-layer `ResidentAttention` fallback fires. Also kept false for explicit
+    /// `FIFI_MOE_EVICT=0` rollback.
     runtime_per_expert_evict: bool,
     stream_banks: Option<RefCell<crate::expert_tier::CudaStreamBanks>>,
     expert_codes: DeviceBuffer,
@@ -215,8 +216,7 @@ struct InklingTransitionTarget<'a, 'b> {
     file: Option<&'a MappedFile>,
 }
 
-/// Names a candidate whose re-upload was refused; the promotion loop skips it without a
-/// receipt.
+/// Names a candidate whose re-upload was refused. The promotion loop skips it without a receipt.
 fn note_refused_candidate(cuda: &GgufCuda, layer: u32, need: u64, err: &EngError) {
     if !Switch::Profile.on() {
         return;
@@ -593,7 +593,7 @@ pub(in crate::family::inkling::inkling2) struct UnresidentProjections {
 }
 
 impl UnresidentProjections {
-    /// The `/v1/engines` row's `degradation` text; `None` when every optional group is resident.
+    /// The `/v1/engines` row's `degradation` text, or `None` with every optional group resident.
     pub(in crate::family::inkling::inkling2) fn degradation(self) -> Option<String> {
         (self.groups > 0).then(|| {
             format!(
@@ -604,12 +604,12 @@ impl UnresidentProjections {
     }
 }
 
-/// How long a load's recovery window lasts. The window opens when the first allocation that
-/// serving needs is found missing (GPU relative attention, or the optional projection groups
-/// under `FIFI_INKLING_CUDA_WAIT_FOR_PROJECTIONS`); every later wait of the same load runs only
+/// How long a load's recovery window lasts. The window opens on the first missing allocation
+/// that serving needs (GPU relative attention, or the optional projection groups under
+/// `FIFI_INKLING_CUDA_WAIT_FOR_PROJECTIONS`). Every later wait of the same load runs only
 /// until that instant, so a load never waits the grace twice. A load that still cannot admit the
-/// attention fails (`FIFI_INKLING_CUDA_ALLOW_SLOW_FALLBACK` permits the host path); the groups
-/// stay optional unless `FIFI_INKLING_CUDA_REQUIRE_RESIDENT_PROJECTIONS` refuses them.
+/// attention fails (`FIFI_INKLING_CUDA_ALLOW_SLOW_FALLBACK` permits the host path). The groups stay
+/// optional except where `FIFI_INKLING_CUDA_REQUIRE_RESIDENT_PROJECTIONS` refuses them.
 const RECOVERY_GRACE: Duration = Duration::from_secs(5);
 /// The pause before each retry in the window.
 const RECOVERY_POLL: Duration = Duration::from_millis(100);
@@ -621,7 +621,7 @@ struct RecoveryWindow {
 }
 
 impl RecoveryWindow {
-    /// The instant every wait of this load shares; the first caller opens the window.
+    /// The instant every wait of this load shares. The first caller opens the window.
     fn deadline(&mut self) -> Instant {
         *self
             .deadline
@@ -761,7 +761,7 @@ impl AttentionControllers<'_> {
     }
 
     /// The controllers, projections, step and tile rows of a chained tile run over `rows` rows,
-    /// or none when the run does not fit.
+    /// or none for a run that does not fit.
     #[allow(clippy::type_complexity)]
     fn chained_admission<'s, const N: usize>(
         &'s self,
@@ -794,8 +794,8 @@ impl AttentionControllers<'_> {
         Ok((capacity >= 2).then_some(([q, k, v], weights, step, capacity)))
     }
 
-    /// Read-only pre-flight check verifying all three controllers, requested projections, and
-    /// chained workspace capacity (`>= 2`) admit a single-stream device-tile run.
+    /// Read-only pre-flight check that all three controllers, requested projections, and chained
+    /// workspace capacity (`>= 2`) admit a single-stream device-tile run.
     pub(in crate::family::inkling::inkling2) fn can_chain_device_tiles<const N: usize>(
         &self,
         requests: [Option<Projection<'_>>; N],
@@ -861,8 +861,8 @@ impl AttentionControllers<'_> {
         Ok(true)
     }
 
-    /// Deferred single-stream [`Self::grouped_chained_device_tiles_on`]: keeps both non-`keep`
-    /// outputs and sidecar rows on the device and copies each tile's `3 * count` controller-norm
+    /// Deferred single-stream [`Self::grouped_chained_device_tiles_on`]. Keeps both non-`keep`
+    /// outputs and sidecar rows on the device. Copies each tile's `3 * count` controller-norm
     /// health words D2D into `health_dst`, with zero per-tile D2H copy or host synchronization.
     #[allow(clippy::type_complexity)]
     pub(in crate::family::inkling::inkling2) fn grouped_chained_device_tiles_deferred_on<
@@ -1168,20 +1168,19 @@ fn upload_optional_projections(
     Ok(())
 }
 
-/// What the wait needs: whether its grace is over, the pause before each round of attempts,
-/// and one attempt at a group. `upload_optional_projections` supplies the device and the real
-/// clock; the tests a script.
+/// What the wait needs: whether its grace is over, the pause before each round of attempts, and one
+/// attempt at a group. `upload_optional_projections` supplies the device and the real clock. The
+/// tests supply a script.
 trait ProjectionWait {
     fn expired(&self) -> bool;
     fn pause(&mut self);
     fn try_place(&mut self, group: &[GgufDenseUpload<'_>]) -> Result<bool, EngError>;
 }
 
-/// Waits for the memory a transient consumer took and places the groups the first pass left,
-/// until none is left, the grace is over, or an attempt fails. It runs before the admission
-/// steps that read `dense` and free memory to decide the prefill path: a wait here recovers
-/// the groups and keeps the fast decisions.
-/// Returns the number of placement attempts.
+/// Waits for the memory a transient consumer took and places the groups the first pass left. It
+/// stops after no group is left, the grace is over, or an attempt fails. It runs before the
+/// admission steps that read `dense` and free memory to decide the prefill path. A wait here
+/// recovers the groups and keeps the fast decisions. Returns the number of placement attempts.
 fn wait_for_left_groups(
     wait: &mut impl ProjectionWait,
     left: &mut Vec<&[GgufDenseUpload<'_>]>,
@@ -1226,7 +1225,7 @@ impl ProjectionWait for DeviceWait<'_> {
 
 /// What the admission wait of the relative attention needs: whether the recovery window is over,
 /// the pause before each retry, and one admission attempt. The device supplies the real clock
-/// and memory; the tests a script.
+/// and memory. The tests supply a script.
 trait AdmissionWait {
     fn expired(&self) -> bool;
     fn pause(&mut self);
@@ -1290,11 +1289,11 @@ impl AdmissionWait for DeviceAdmission<'_> {
 }
 
 /// Waits in the recovery window for the memory the relative attention needs and retries its
-/// admission. Serving needs it: without it prefill and decode run on the host path, about two
+/// admission. Serving needs it. Without it, prefill and decode run on the host path, about two
 /// orders of magnitude slower, so a load that still cannot admit it fails. The opt-in
-/// `FIFI_INKLING_CUDA_ALLOW_SLOW_FALLBACK` serves on the host path instead and the row says so.
-/// The retry admits with the qualified progressive default of the attempt that left the plan
-/// unadmitted.
+/// `FIFI_INKLING_CUDA_ALLOW_SLOW_FALLBACK` serves on the host path instead and the row says
+/// so. The retry admits with the qualified progressive default of the attempt that left the
+/// plan unadmitted.
 fn recover_attention(
     plan: attention::Plan,
     context: &CudaContext,
@@ -1345,8 +1344,8 @@ fn recover_attention(
     Ok(None)
 }
 
-/// Uploads one group when free device memory covers it and leaves the headroom once it is
-/// resident. `false` leaves the group on the host.
+/// Uploads one group where free device memory covers it and leaves the headroom after it
+/// becomes resident. `false` leaves the group on the host.
 fn upload_group(
     context: &CudaContext,
     group: &[GgufDenseUpload<'_>],
@@ -1382,9 +1381,9 @@ fn left_groups<'a, 'm>(
     (of, left)
 }
 
-/// Accounts the optional groups that no admission step placed, so that the `/v1/engines`
-/// row says when this engine stages its controllers on every prefill tile for its whole
-/// life. `refuse` fails the load instead; `waited` says whether the load waited first.
+/// Accounts the optional groups that no admission step placed. That lets the `/v1/engines` row
+/// report whether this engine stages its controllers on every prefill tile for its whole life.
+/// `refuse` fails the load instead. `waited` says whether the load waited first.
 fn settle_projections(
     optional: &[GgufDenseUpload<'_>],
     placed: impl Fn(&str) -> bool,
@@ -2333,8 +2332,8 @@ impl GgufCuda {
         &self.context
     }
 
-    /// The `/v1/engines` row's `degradation` text: what serving does without, `None` when
-    /// nothing.
+    /// The `/v1/engines` row's `degradation` text: what serving does without, or `None` with
+    /// nothing missing.
     pub(in crate::family::inkling::inkling2) fn degradation(&self) -> Option<String> {
         let parts = [
             self.host_attention.map(str::to_owned),
@@ -2723,10 +2722,10 @@ impl GgufCuda {
         Ok((evicted_count, total_freed))
     }
 
-    /// Runtime per-expert restoration on idle VRAM slack driven by
-    /// `MoeEvictController::plan`. Restores compacted/evicted layers back to
-    /// contiguous `whole_layer` residency when all experts of a layer return to GPU, enabling
-    /// `ResidentToken` CUDA Graph re-entry. Returns `(restored_experts_delta, bytes_restored)`.
+    /// Runtime per-expert restoration on idle VRAM slack driven by `MoeEvictController::plan`.
+    /// Restores compacted/evicted layers back to contiguous `whole_layer` residency after all
+    /// experts of a layer return to GPU. This enables `ResidentToken` CUDA Graph re-entry. Returns
+    /// `(restored_experts_delta, bytes_restored)`.
     pub(in crate::family::inkling::inkling2) fn restore_experts_on_slack(
         &self,
         layers: &[residency::ExpertLayer<'_>],
@@ -2850,9 +2849,9 @@ impl GgufCuda {
         Ok((restored_count, total_restored))
     }
 
-    /// Evaluates opt-in adaptive zero-net-VRAM in-place expert swaps (`FIFI_MOE_EVICT_POLICY`
-    /// != `static`) at epoch boundaries for compacted layers. O(1) no-op when static (default),
-    /// no layers are compacted, or cadence/epoch cooldown has not elapsed.
+    /// Evaluates opt-in adaptive zero-net-VRAM in-place expert swaps (`FIFI_MOE_EVICT_POLICY` !=
+    /// `static`) at epoch boundaries for compacted layers. It is an O(1) no-op for the default
+    /// static policy, with no compacted layers, or before cadence/epoch cooldown elapses.
     pub(in crate::family::inkling::inkling2) fn plan_compacted_rebalance(
         &self,
         is_prefill: bool,
@@ -3002,10 +3001,10 @@ impl GgufCuda {
             .map(|attn| (&self.context, attn))
     }
 
-    /// Ensures progressive physical global KV rings cover `needed_tokens`, reclaiming adaptive
-    /// expert cache slots (and lowest-visit whole layers if necessary) before growing visit-by-visit
-    /// via bit-exact D2D copy of `[0..populated_tokens]`.
-    /// Returns `Ok(true)` if global KV rings were resized (caller must invalidate CUDA graphs).
+    /// Ensures progressive physical global KV rings cover `needed_tokens`. Before growing, it
+    /// reclaims adaptive expert cache slots, and lowest-visit whole layers as needed. It grows
+    /// visit-by-visit via bit-exact D2D copy of `[0..populated_tokens]`. Returns `Ok(true)` for a
+    /// call that resized global KV rings (caller must invalidate CUDA graphs).
     pub(crate) fn ensure_progressive_kv(
         &self,
         populated_tokens: usize,
@@ -3014,9 +3013,9 @@ impl GgufCuda {
         self.ensure_progressive_kv_inner(populated_tokens, needed_tokens, true)
     }
 
-    /// Releases any lazily retained prefill device expert workspace (`~142 MiB` on 512-row
-    /// prompts) after a device synchronize so phase transitions and progressive KV growth recover
-    /// the full expert VRAM budget.
+    /// Releases any lazily retained prefill device expert workspace (`~142 MiB` on 512-row prompts)
+    /// after a device synchronize. Thus phase transitions and progressive KV growth recover the
+    /// full expert VRAM budget.
     fn release_prefill_workspace(&self) -> u64 {
         let Some(ws_cell) = self.device_prefill.as_ref() else {
             return 0;
@@ -4271,10 +4270,10 @@ pub(in crate::family::inkling::inkling2) fn can_repack(bytes: &[u8]) -> bool {
     tail.is_empty() && blocks.iter().all(|b| !b[..4].contains(&0xff))
 }
 
-/// Selects the minimum set of whole resident expert layers needed to satisfy `deficit_bytes`
-/// under `max_evict_pct`, prioritizing single-visit outer layers over multi-visit looped core
-/// layers (and larger VRAM layers first within the same visit count). Returns `None` if the
-/// safety cap cannot cover `deficit_bytes` so uncompensated evictions are never attempted.
+/// Selects the minimum set of whole resident expert layers needed to satisfy `deficit_bytes` under
+/// `max_evict_pct`. It prefers single-visit outer layers over multi-visit looped core layers,
+/// and larger VRAM layers first within the same visit count. Returns `None` for a safety cap
+/// that cannot cover `deficit_bytes`, so uncompensated evictions are never attempted.
 fn select_whole_layers_for_deficit(
     whole_layers: &[u32],
     layer_vram: &[u64],
@@ -4392,8 +4391,8 @@ mod moe_evict_tests {
 }
 
 /// Arm J promotes only whole cold layers, never per-expert compacted layers owned by
-/// `MoeEvictController` (preventing Arm J `prepare_decode_residency` from evicting a compacted
-/// layer out from under adaptive replacement).
+/// `MoeEvictController`. This prevents Arm J `prepare_decode_residency` from evicting a compacted
+/// layer out from under adaptive replacement.
 fn arm_j_promotable_layer(is_compacted: bool, has_cold: bool) -> bool {
     !is_compacted && has_cold
 }
@@ -4419,9 +4418,9 @@ fn resident_attention_admission(
 }
 
 /// Resolves whether `stream_banks` upgrades to batched `gguf_moe` staging (`batch_streamed`).
-/// Auto-arms when the effective eviction policy (`evict_active`) is engaged (either explicit
-/// `FIFI_MOE_EVICT=1` or conditional-default `ResidentAttention` fallback), while always honoring
-/// an explicit `FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS=0/1` override for clean rollback.
+/// Auto-arms with an engaged effective eviction policy (`evict_active`): explicit
+/// `FIFI_MOE_EVICT=1` or conditional-default `ResidentAttention` fallback. It always honors an
+/// explicit `FIFI_INKLING_CUDA_BATCH_STREAMED_EXPERTS=0/1` override for clean rollback.
 fn batch_streamed_allowed(full_expert_fit: bool, evict_active: bool) -> bool {
     batch_streamed_for_env(
         Switch::BatchStreamedExperts.value(),

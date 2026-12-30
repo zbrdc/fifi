@@ -2,23 +2,23 @@
 //! `native/prefill/gdn_scan_seq.h`). Child module of `native/prefill.rs`, so it inherits
 //! the `allow(unsafe_code)` of `native.rs`.
 //!
-//! The kernels are the vendored xavier-qwen per-token math restated in a value-sliced launch
-//! with the q/k L2 norms in the ggml form; the wrapper's tests pin both against an f64
-//! reference and against the decode kernel. The `form` bits select the Hugging Face rules
-//! (grouped key heads, `rsqrt(sum + eps)` L2 norms, sigmoid output gate) per rule.
+//! The kernels are the vendored xavier-qwen per-token math restated in a value-sliced launch with
+//! the q/k L2 norms in the ggml form. The wrapper's tests pin both against an f64 reference
+//! and against the decode kernel. The `form` bits select the Hugging Face rules (grouped key heads,
+//! `rsqrt(sum + eps)` L2 norms, sigmoid output gate) per rule.
 //!
 //! Safety invariants this file relies on:
-//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that
-//!   owns the context and under the process dispatch guard. It only enqueues the two
-//!   kernels (the scan, then the out-gate) and returns; the stream is live for the call.
-//! - Every range is a `RawRange`, proved inside a live allocation by `raw_range`. Sizes,
-//!   alignment and disjointness (`super::resident::Span`) are proved again here, on the
-//!   extents the kernels touch, before the call; the C entry repeats them on the addresses.
+//! - The launch entry is called only through `CudaContext::launch_on`, on the thread that owns the
+//!   context and under the process dispatch guard. It only enqueues the two kernels (the scan, then
+//!   the out-gate) and returns. The stream is live for the call.
+//! - Every range is a `RawRange`, proved inside a live allocation by `raw_range`. Sizes, alignment
+//!   and disjointness (`super::resident::Span`) are proved again here, on the extents the kernels
+//!   touch, before the call. The C entry repeats them on the addresses.
 //! - The C argument struct is built in one `unsafe` block that cites those checks.
-//! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes
-//!   the device before `cudaFree`.
-//! - The `extern` declaration, the `repr(C)` mirror and every raw pointer are private to
-//!   this file. Nothing is re-exported.
+//! - A device allocation outlives the queued work because `inference_cuda_free` synchronizes the
+//!   device before `cudaFree`.
+//! - The `extern` declaration, the `repr(C)` mirror and every raw pointer are private to this file.
+//!   Nothing is re-exported.
 
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
@@ -177,17 +177,17 @@ pub(in crate::kernels::cuda) struct DecayRows<'a> {
     pub(in crate::kernels::cuda) norm_eps: f32,
 }
 
-/// What one scan launch reads and writes: `conv` the conv output rows, `proj` the projection
-/// rows (z, beta, alpha), the per-head weights, the in-place `state`, the `o_out` rows
-/// (written pre-norm by the scan kernel, rewritten in place by the out-gate kernel), the
-/// optional prefill status word, the integers and the form bits.
+/// What one scan launch reads and writes: `conv` the conv output rows, `proj` the projection rows
+/// (z, beta, alpha), and the per-head weights. It also includes the in-place `state`, the `o_out`
+/// rows, the optional prefill status word, the integers and the form bits. The scan kernel writes
+/// those rows pre-norm, and the out-gate kernel rewrites them in place.
 pub(in crate::kernels::cuda) struct GdnScanSeqRaw<'a> {
     pub(in crate::kernels::cuda) conv: RawRange<'a>,
     pub(in crate::kernels::cuda) proj: RawRange<'a>,
-    /// The per-head gates, `Some` exactly when the form has no `FORM_CHANNEL_DECAY` bit.
+    /// The per-head gates, `Some` exactly for a form with no `FORM_CHANNEL_DECAY` bit.
     pub(in crate::kernels::cuda) a: Option<RawRange<'a>>,
     pub(in crate::kernels::cuda) dt_bias: Option<RawRange<'a>>,
-    /// The decay rows, `Some` exactly when the form has the bit.
+    /// The decay rows, `Some` exactly for a form that has the bit.
     pub(in crate::kernels::cuda) decay: Option<DecayRows<'a>>,
     pub(in crate::kernels::cuda) norm_w: RawRange<'a>,
     pub(in crate::kernels::cuda) state: RawRange<'a>,
@@ -328,9 +328,9 @@ fn c_args(io: &GdnScanSeqRaw<'_>) -> GdnScanSeqArgsRaw {
     }
 }
 
-/// Queues the scan kernels on `stream`: the value-sliced sequential scan (the state updated
-/// in place, the pre-norm rows written), then the gated output RMSNorm in place on the same
-/// rows.
+/// Queues the scan kernels on `stream`. First comes the value-sliced sequential scan (the state
+/// updated in place, the pre-norm rows written). Next comes the gated output RMSNorm in place on
+/// the same rows.
 pub(in crate::kernels::cuda) fn gdn_scan_seq_launch(
     stream: &RawStream,
     io: GdnScanSeqRaw<'_>,
@@ -396,8 +396,8 @@ pub(in crate::kernels::cuda) fn gdn_scan_seq_dev_pos_launch(
 }
 
 /// The same launch with `gdn_scan_seq_cols_k` owning `block_cols` value columns per block (one of
-/// [`GDN_SCAN_BLOCK_COLS`]; the entry refuses any other value). Same checks, same bytes written as
-/// [`gdn_scan_seq_launch`].
+/// [`GDN_SCAN_BLOCK_COLS`]). The entry refuses any other value. Same checks, same bytes written
+/// as [`gdn_scan_seq_launch`].
 pub(in crate::kernels::cuda) fn gdn_scan_seq_cols_launch(
     stream: &RawStream,
     io: GdnScanSeqRaw<'_>,
@@ -420,10 +420,10 @@ pub(in crate::kernels::cuda) fn gdn_scan_seq_cols_launch(
     checked(status, stage)
 }
 
-/// Queues the chunk-parallel WY scan (the state updated in place, the pre-norm rows
-/// written), then the same gated output RMSNorm in place on the same rows. Same checks and
-/// same written bytes as [`gdn_scan_seq_launch`]; the scan values differ from the
-/// sequential kernel's only by rounding.
+/// Queues the chunk-parallel WY scan (the state updated in place, the pre-norm rows written).
+/// Then queues the same gated output RMSNorm in place on the same rows. Same checks and same
+/// written bytes as [`gdn_scan_seq_launch`]. The scan values differ from the sequential kernel's
+/// only by rounding.
 pub(in crate::kernels::cuda) fn gdn_scan_chunk_launch(
     stream: &RawStream,
     io: GdnScanSeqRaw<'_>,
@@ -442,9 +442,9 @@ pub(in crate::kernels::cuda) fn gdn_scan_chunk_launch(
     checked(status, stage)
 }
 
-/// The launch of `gdn_scan_seq_cols_k` with a deliberately violated p0 bound, so its own device re-check
-/// (no state load, NaN rows, mask 8) is the code under test; every other rule of the call holds.
-/// Mutation-test build only.
+/// The launch of `gdn_scan_seq_cols_k` with a deliberately violated p0 bound. Thus its own device
+/// re-check (no state load, NaN rows, mask 8) is the code under test. Every other rule of the call
+/// holds. Mutation-test build only.
 #[cfg(all(test, feature = "cuda-gdn-mutants"))]
 pub(in crate::kernels::cuda) fn gdn_scan_seq_cols_bad_bounds(
     stream: &RawStream,
@@ -466,10 +466,9 @@ pub(in crate::kernels::cuda) fn gdn_scan_seq_cols_bad_bounds(
     checked(status, stage)
 }
 
-/// Queues the same two kernels with a deliberately violated p0 bound, so the kernels' own
-/// device re-check (no state load, NaN rows, mask 8) is the code under test; every other
-/// rule of the call holds, so the guard's writes touch valid memory. Qualified fault path
-/// only.
+/// Queues the same two kernels with a deliberately violated p0 bound. Thus the kernels' own device
+/// re-check (no state load, NaN rows, mask 8) is the code under test. Every other rule of the call
+/// holds, so the guard's writes touch valid memory. Qualified fault path only.
 #[cfg(all(test, feature = "cuda-fault-qualification"))]
 pub(in crate::kernels::cuda) fn gdn_scan_seq_fault_bad_bounds(
     stream: &RawStream,
@@ -485,10 +484,9 @@ pub(in crate::kernels::cuda) fn gdn_scan_seq_fault_bad_bounds(
     checked(status, stage)
 }
 
-/// The chunk-parallel twin of [`gdn_scan_seq_fault_bad_bounds`]: the same deliberately
-/// violated p0 bound, but against `gdn_scan_chunk_k`, whose device re-check (no state
-/// load, NaN of its full (m x kCols) o_out tile per block, mask 8) is the code under test.
-/// Qualified fault path only.
+/// The chunk-parallel twin of [`gdn_scan_seq_fault_bad_bounds`]: the same deliberately violated p0
+/// bound, but against `gdn_scan_chunk_k`. Its device re-check (no state load, NaN of its full (m x
+/// kCols) o_out tile per block, mask 8) is the code under test. Qualified fault path only.
 #[cfg(all(test, feature = "cuda-fault-qualification"))]
 pub(in crate::kernels::cuda) fn gdn_scan_chunk_fault_bad_bounds(
     stream: &RawStream,

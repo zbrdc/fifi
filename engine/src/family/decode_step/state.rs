@@ -1,18 +1,18 @@
 //! The resident state owner.
 //!
-//! [`ResidentState`] holds the three device buffers of [`StateLayout`] for one session: DeltaNet
-//! recurrent and convolution state, the KV cache, and the persistent words (`StepParams`, the
-//! result pair, the prefill status word). Addresses never change after allocation (captured graphs
-//! bake them in), so there is no grow and no reallocation; `reset` and `import_state` write in
-//! place. The type is thread confined because its buffers are. Slot 0 is the committed state. The
-//! rows, the pending steps and the health live in the pure [`StateBook`]; the host export lives in
-//! `export`.
+//! [`ResidentState`] holds the three device buffers of [`StateLayout`] for one session. These
+//! buffers store DeltaNet recurrent and convolution state, the KV cache, and the persistent words
+//! (`StepParams`, the result pair, the prefill status word). Addresses never change
+//! after allocation (captured graphs bake them in), so there is no grow and no reallocation.
+//! `reset` and `import_state` write in place. The type is thread confined because its buffers are.
+//! Slot 0 is the committed state. The rows, the pending steps, and the health live in the pure
+//! [`StateBook`]. The host export lives in `export`.
 //!
-//! Every host copy goes through `DeviceBuffer::read_at` / `write_at` (`buffer_io.rs`), which take
-//! the `DeviceStream` that owns the work on the buffer, queue the copy behind that work and wait
-//! for that stream only. Every state call checks that the stream is the one the state was allocated
-//! with (`DeviceStream::id`, `context/stream.rs`). Bytes produced on another stream (a forked
-//! expert branch) must be joined into the owning stream with [`join_branches`] first.
+//! Every host copy goes through `DeviceBuffer::read_at` / `write_at` (`buffer_io.rs`). These calls
+//! take the `DeviceStream` that owns the work on the buffer, queue the copy behind that work,
+//! and wait for that stream only. Every state call checks that the stream is the one the state was
+//! allocated with (`DeviceStream::id`, `context/stream.rs`). Bytes produced on another stream (a
+//! forked expert branch) must be joined into the owning stream with [`join_branches`] first.
 //!
 //! The device is little endian, so every value is read and written as little-endian bytes.
 use crate::family::graph_state::book::{Admitted, CommitRefusal, Health, StateBook};
@@ -67,7 +67,7 @@ mod prefix_refusal_tests;
 #[cfg(test)]
 mod tests;
 
-/// Names the element orders of `state_layout.rs`. Change it whenever one of them changes.
+/// Names the element orders of `state_layout.rs`. Change it each time one of them changes.
 pub(crate) const LAYOUT_TAG: &str = "qwen36-gguf-xq-1";
 const F32: usize = size_of::<f32>();
 
@@ -75,9 +75,9 @@ const F32: usize = size_of::<f32>();
 const _: () = assert!(OFFSET_KV_LEN == OFFSET_POS + 4 && OFFSET_KV_SLOT == OFFSET_POS + 8);
 
 /// One 4-byte field of the `StepParams` block. A kernel that reads or writes a single field takes
-/// that 4-byte range and never the 32-byte block: the router would otherwise OR its bit into
-/// `token_id` (byte 0). `TokenId` is the id the embedding gathers; `kv_slot` gets a variant when a
-/// kernel takes it.
+/// that 4-byte range and never the 32-byte block. Otherwise the router would OR its bit into
+/// `token_id` (byte 0). `TokenId` is the id the embedding gathers. The `kv_slot` field gets a
+/// variant for the first kernel that takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StepField {
     TokenId,
@@ -301,9 +301,9 @@ pub(crate) struct ResidentState {
 impl ResidentState {
     /// Allocates the buffers and zeroes the DeltaNet state and the words, ordered on `stream`,
     /// which becomes the owning stream. `Int8G32` allocates the four KV8 planes of
-    /// `state_layout.rs` and zeroes their codes and scales, so a cell that no step appended
-    /// holds scale 0 and code 0 (it dequantizes to 0, never NaN); the `Fp16` path is unchanged
-    /// (its KV plane holds no valid row until a step appends one, as before).
+    /// `state_layout.rs` and zeroes their codes and scales. Thus a cell that no step appended holds
+    /// scale 0 and code 0 (it dequantizes to 0, never NaN). The `Fp16` path is unchanged (its KV
+    /// plane holds no valid row until a step appends one, as before).
     pub(crate) fn allocate(
         context: &CudaContext,
         stream: &DeviceStream,
@@ -313,9 +313,9 @@ impl ResidentState {
         Self::allocate_with_kv_heads(context, stream, dims, options, dims.shape.attn.heads_kv)
     }
 
-    /// The sliced form: the KV pool holds only `kv_heads` heads per plane -
-    /// a multi-device card's own K/V head groups - and the identity records
-    /// the slice so it never imports into a differently shaped layout.
+    /// The sliced form: the KV pool holds only `kv_heads` heads per plane (a multi-device card's
+    /// own K/V head groups). The identity records the slice so it never imports into a differently
+    /// shaped layout.
     pub(crate) fn allocate_with_kv_heads(
         context: &CudaContext,
         stream: &DeviceStream,
@@ -404,7 +404,7 @@ impl ResidentState {
         &self.layout
     }
 
-    /// Physical KV device bytes; paged mode holds only its two transfer slots.
+    /// Physical KV device bytes. Paged mode holds only its two transfer slots.
     pub(crate) fn kv_bytes(&self) -> usize {
         match &self.kv {
             KvStorage::Resident(buffer) => buffer.bytes(),
@@ -448,7 +448,7 @@ impl ResidentState {
         ))
     }
 
-    /// Binds this resident state's host backing (when paged or device-first cached) and physical
+    /// Binds this resident state's host backing (in paged or device-first cached mode) and physical
     /// accelerator buffers to an authoritative shared [`ResourceLedger`].
     pub(crate) fn bind_resource_ledger(
         &self,
@@ -541,8 +541,8 @@ impl ResidentState {
         self.identity.kv_transform
     }
 
-    /// Arms an opt-in KV basis/quantization transform on an empty resident state.
-    /// Fails closed if tokens are already committed or the transform disagrees with `kv_mode` or `head_dim`.
+    /// Arms an opt-in KV basis/quantization transform on an empty resident state. Fails closed for
+    /// already-committed tokens or a transform that disagrees with `kv_mode` or `head_dim`.
     #[allow(
         dead_code,
         reason = "armed by qualification harnesses and device tests before serving promotion"
@@ -631,20 +631,20 @@ impl ResidentState {
         Ok(admitted)
     }
 
-    /// Takes back the newest `enqueue_rows` when the step failed before `run_block` queued
-    /// anything. After an `Err` from `run_block` call `poison` instead.
+    /// Takes back the newest `enqueue_rows` after a step failure before `run_block` queued
+    /// anything. After an `Err` from `run_block`, call `poison` instead.
     pub(crate) fn cancel_enqueue(&mut self) -> Result<(), EngError> {
         self.book.cancel_last()
     }
 
-    /// Commits the oldest pending step after the host read its result pair; `status` is the pair's
+    /// Commits the oldest pending step after the host read its result pair. `status` is the pair's
     /// status word. **In stage 1 any non-zero status bit (1, 2, 4, 8 or unknown) poisons the
-    /// state** and commits nothing; the refusal is the wrapper's status class (`Backend`,
-    /// `StepStatus::error()`, precedence 4 > 8 > 1 > 2) behind `CommitRefusal::Status`, which
-    /// converts to `EngError` with that class. Stage 1 commits whole steps only (`accepted` equals
-    /// the step's advance): a lower count means the step already ran, the DeltaNet slot is ahead of
-    /// `tokens` (there is no per-row snapshot) and the step cannot be undone, so
-    /// `CommitRefusal::Partial` POISONS too. Any other refusal changes nothing.
+    /// state** and commits nothing. The refusal is the wrapper's status class (`Backend`,
+    /// `StepStatus::error()`, precedence 4 > 8 > 1 > 2) behind `CommitRefusal::Status`.
+    /// That variant converts to `EngError` with that class. Stage 1 commits whole steps only
+    /// (`accepted` equals the step's advance). A lower count means the step already ran and cannot
+    /// be undone. The DeltaNet slot is then ahead of `tokens`, with no per-row snapshot.
+    /// Thus `CommitRefusal::Partial` POISONS too. Any other refusal changes nothing.
     pub(crate) fn commit_step(
         &mut self,
         accepted: usize,
@@ -653,30 +653,30 @@ impl ResidentState {
         self.book.commit(accepted, status)
     }
 
-    /// Admits a step of `advance` rows into the state book (rule 1 of
-    /// `book.rs`): the card session enqueues its one-row steps so the books
-    /// carry the token count the prefix export reads.
+    /// Admits a step of `advance` rows into the state book (rule 1 of `book.rs`). The card session
+    /// enqueues its one-row steps so the books carry the token count the prefix export reads.
     pub(crate) fn enqueue_step(&mut self, advance: usize) -> Result<(), EngError> {
         self.book.enqueue(advance).map(|_| ())
     }
 
-    /// Marks the state untrustworthy until the next `reset` or a successful `import_state`: the
-    /// executor calls it for ANY non-zero status bit of a step or prefill report (1, 2, 4, 8 or
-    /// unknown bits) and for any error after the first launch of a step. Host flag only: it stops
-    /// new work at `enqueue_rows` and gates commit, export and `revalidate`. It cannot cancel
-    /// kernels already queued; see `poison_device`.
+    /// Marks the state untrustworthy until the next `reset` or a successful `import_state`. The
+    /// executor calls it for ANY non-zero status bit of a step or prefill report (1, 2, 4, 8
+    /// or unknown bits). The executor also calls it for any error after the first kernel call of a
+    /// step. Host flag only: it stops new work at `enqueue_rows` and gates commit, export,
+    /// and `revalidate`. It cannot cancel kernels already queued. See `poison_device`.
     pub(crate) fn poison(&mut self) {
         self.resident_tip = None;
         self.book.poison();
     }
 
-    /// `poison`, plus a write of -1 into `pos`, `kv_len` and `kv_slot` (12 bytes; `status` and
-    /// `token_id` stay, so mask bits the host still needs survive). The write is queued on
+    /// `poison`, plus a write of -1 into `pos`, `kv_len`, and `kv_slot` (12 bytes). `status`
+    /// and `token_id` stay, so mask bits the host still needs survive. The write is queued on
     /// `stream` BEHIND everything already queued, so it cannot stop replays that were queued
-    /// before it: those run on valid words and their results are discarded. It protects launches
-    /// queued after it (graph replays that bypass `enqueue_rows`: their consumers find an invalid
-    /// word and stop, the poison-consumer rule). The caller must stop enqueuing, synchronize the
-    /// stream before it reads anything, and `reset`. The call blocks the host (`write_at`).
+    /// before it. Those earlier replays run on valid words and their results are discarded. It
+    /// protects kernel calls queued after it (graph replays that bypass `enqueue_rows`). Their
+    /// consumers find an invalid word and stop, which is the poison-consumer rule. The caller must
+    /// stop enqueuing, synchronize the stream before it reads anything, and `reset`. The call
+    /// blocks the host (`write_at`).
     #[expect(dead_code, reason = "first caller: prefill (0049)")]
     pub(crate) fn poison_device(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
         self.book.begin_poison_device(stream.id())?;
@@ -695,9 +695,9 @@ impl ResidentState {
 
     /// Publishes `tokens` committed rows after a clean prefill chunk. Allowed only from a prefill
     /// opened by `begin_prefill`: a state poisoned by a status report stays poisoned until reset.
-    /// `prefill_status` is the prefill status word the caller read after joining every other
-    /// stream into `stream`; non-zero poisons. This call waits for `stream` itself, so the
-    /// chunk's writes have finished; a failed wait poisons. A start block is owed afterwards.
+    /// `prefill_status` is the prefill status word the caller read after joining every other stream
+    /// into `stream`. A non-zero word poisons. This call waits for `stream` itself, so the chunk's
+    /// writes have finished. A failed wait poisons. A start block is owed afterwards.
     #[cfg_attr(not(test), expect(dead_code, reason = "first caller: prefill (0049)"))]
     pub(crate) fn revalidate(
         &mut self,
@@ -712,10 +712,10 @@ impl ResidentState {
 
     /// Zeroes the prefill status word via a 4-byte stream-ordered async `DeviceBuffer::zero_at`
     /// (`cudaMemsetAsync`) of `Word::PrefillStatus`, ordered on `stream` behind any queued work.
-    /// Called at chunk open, right after `begin_prefill`: the stream is drained at a chunk boundary
-    /// (the previous chunk ended with its status read), so a bit left by an earlier chunk cannot
-    /// fail this one. A failed enqueue leaves the state `PrefillOpen`, not poisoned: an open chunk
-    /// already refuses decode, commit, export and a new `begin_prefill`, `reset` accepts any
+    /// Called at chunk open, right after `begin_prefill`. The stream is drained at a chunk boundary
+    /// because the previous chunk ended with its status read. Thus a bit left by an earlier chunk
+    /// cannot fail this one. A failed enqueue leaves the state `PrefillOpen`, not poisoned. An open
+    /// chunk already refuses decode, commit, export, and a new `begin_prefill`. `reset` accepts any
     /// health, and the driver poisons on any error of the chunk body.
     #[cfg_attr(
         not(test),
@@ -727,13 +727,13 @@ impl ResidentState {
         self.words.zero_at(stream, Word::PrefillStatus.offset(), 4)
     }
 
-    /// Reads the prefill status word after the chunk's work, once per chunk, at chunk close:
-    /// one ordered 4-byte D2H on `stream` (`read_at` queues the copy behind the chunk's
-    /// launches and waits for the stream, the sync pattern of every host copy of this type),
-    /// after joining every other stream into `stream`, as `revalidate` requires of its caller.
-    /// The value goes to `revalidate` as `prefill_status`, which maps it (`status_error`,
-    /// precedence 4 > 8 > 1 > 2). A failed read leaves the state `PrefillOpen`, not poisoned,
-    /// for the same reasons as a failed clear.
+    /// Reads the prefill status word after the chunk's work, once per chunk, at chunk close. It
+    /// performs one ordered 4-byte D2H on `stream`, after joining every other stream into `stream`,
+    /// as `revalidate` requires of its caller. `read_at` queues the copy behind the chunk's kernel
+    /// calls and waits for the stream, the sync pattern of every host copy of this type. The value
+    /// goes to `revalidate` as `prefill_status`, which maps it (`status_error`, precedence 4 > 8 >
+    /// 1 > 2). A failed read leaves the state `PrefillOpen`, not poisoned, for the same reasons
+    /// as a failed clear.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "first caller: the chunked prefill driver")
@@ -747,12 +747,12 @@ impl ResidentState {
         Ok(i32::from_le_bytes(word))
     }
 
-    /// Writes the start block of a step chain (`StepParams::new(token, pos)`), ordered on
-    /// `stream`. Only at a committed boundary with `pos == tokens`: with replays in flight the
-    /// device owns the words (token chaining), and a `pos` that differs from the host mirror
-    /// attends over rows that were never written. Stage 1 per-row order: this call, then
-    /// `enqueue_rows`, `run_block`, `commit_step`. Required after a reset, an import and a
-    /// prefill: `enqueue_rows` refuses until it has run. A failed write poisons the state (rule 3).
+    /// Writes the start block of a step chain (`StepParams::new(token, pos)`), ordered on `stream`.
+    /// Call this only at a committed boundary with `pos == tokens`. With replays in flight the
+    /// device owns the words (token chaining). A `pos` that differs from the host mirror attends
+    /// over rows that were never written. Stage 1 per-row order: this call, then `enqueue_rows`,
+    /// `run_block`, `commit_step`. Required after a reset, an import, and a prefill: `enqueue_rows`
+    /// refuses until it runs. A failed write poisons the state (rule 3).
     pub(crate) fn write_step_params(
         &mut self,
         stream: &DeviceStream,
@@ -791,20 +791,20 @@ impl ResidentState {
         self.book.begin_block(stream.id())
     }
 
-    /// The book guard of the chunk body: the owning stream and an open prefill chunk; `check_block`
+    /// The book guard of the chunk body: the owning stream and an open prefill chunk. `check_block`
     /// requires `Valid` and refuses every chunk.
     pub(crate) fn check_chunk(&self, stream: &DeviceStream) -> Result<(), EngError> {
         self.book.begin_prefill_word(stream.id(), "run_chunk")
     }
 
     /// Zeroes every DeltaNet slot and the words in place, ordered on `stream`, and forgets the KV
-    /// positions and the pending steps (the fills run behind all work queued on the stream).
+    /// positions and the pending steps. The fills run behind all work queued on the stream.
     ///
     /// Reset invariant under Int8G32: a reset leaves the STALE codes and scales in every cell >=
-    /// the new kv_len — nothing rewrites or clears them. That is correct only because
-    /// `attn_decode_q8` reads cells `[0, kv_len)` and every cell it does read was appended in the
-    /// CURRENT session before it is read: `pos` restarts at 0 after the reset, so the decode at
-    /// position p (kv_len = p + 1) reads exactly the cells the tokens 0..=p of this session
+    /// the new kv_len. Nothing rewrites or clears them. That is correct only
+    /// because `attn_decode_q8` reads cells `[0, kv_len)`, and every cell it reads was appended in
+    /// the CURRENT session before that read. `pos` restarts at 0 after the reset. Thus the decode
+    /// at position p (kv_len = p + 1) reads exactly the cells that tokens 0..=p of this session
     /// appended. The step device test pins it: 64 tokens of a foreign prompt, a reset, then P5 is
     /// bitwise a fresh session's P5.
     pub(crate) fn reset(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
@@ -831,11 +831,10 @@ impl ResidentState {
         Ok(())
     }
 
-    /// Zeroes every DeltaNet slot from `first_slot` on, ordered on `stream`: one
-    /// stream-ordered device-side fill per record/conv block (the fills run behind all work
-    /// queued on the stream; the host never pages zeros in and never syncs per chunk - the
-    /// pageable storm this replaced could wedge a `cuStreamSynchronize` on the patched
-    /// libcuda at deep contexts).
+    /// Zeroes every DeltaNet slot from `first_slot` on, ordered on `stream`. This uses one
+    /// stream-ordered device-side fill per record/conv block. The fills run behind all work queued
+    /// on the stream. The host never pages zeros in and never syncs per chunk. The pageable storm
+    /// this replaced could wedge a `cuStreamSynchronize` on the patched libcuda at deep contexts.
     fn clear_delta(&self, stream: &DeviceStream, first_slot: usize) -> Result<(), EngError> {
         for (offset, bytes) in delta_clear_ranges(&self.layout.delta, first_slot)? {
             self.delta.zero_at(stream, offset, bytes)?;
@@ -843,9 +842,8 @@ impl ResidentState {
         Ok(())
     }
 
-    /// Zeroes the whole KV pool in place, ordered on `stream` (the fill runs behind all work
-    /// queued on the stream), as ONE device-side fill: the Int8G32 codes and scales start
-    /// at 0.
+    /// Zeroes the whole KV pool in place, ordered on `stream`, as ONE device-side fill. The fill
+    /// runs behind all work queued on the stream. The Int8G32 codes and scales start at 0.
     fn clear_kv(&self, stream: &DeviceStream) -> Result<(), EngError> {
         self.resident_kv()?.zero_at(stream, 0, self.layout.kv.total)
     }
@@ -925,9 +923,9 @@ impl ResidentState {
     }
 }
 
-/// The byte ranges [`ResidentState::clear_delta`] zeroes for slots `first_slot..`:
-/// pure layout arithmetic (host-computable, no device), so the cover is pinned by the
-/// host tests - the device half is one `zero_at` per range.
+/// The byte ranges [`ResidentState::clear_delta`] zeroes for slots `first_slot..`. This is pure
+/// layout arithmetic (host-computable, no device), so the host tests pin the cover. The device half
+/// is one `zero_at` per range.
 fn delta_clear_ranges(
     pool: &DeltaPool,
     first_slot: usize,
@@ -942,12 +940,11 @@ fn delta_clear_ranges(
     Ok(ranges)
 }
 
-/// Orders work queued on branch streams before whatever the owning stream queues next: each
-/// branch records its event and `main` waits for it (fork and join, `DeviceStream::record` and
-/// `wait`). `main` must own `state`. The copies of this module wait for their own stream only, so
-/// a caller that ran a forked step (stage 1b) joins first, also before a reset after a poison.
-/// The record and its wait are queued next to each other, so one event may serve several
-/// branches.
+/// Orders work queued on branch streams before whatever the owning stream queues next. Each branch
+/// records its event and `main` waits for it (fork and join, `DeviceStream::record` and `wait`).
+/// `main` must own `state`. The copies of this module wait for their own stream only. Thus a caller
+/// that ran a forked step (stage 1b) joins first, also before a reset after a poison. The record
+/// and its wait are queued next to each other, so one event may serve several branches.
 #[expect(dead_code, reason = "first caller: the forked step (stage 1b)")]
 pub(crate) fn join_branches(
     state: &ResidentState,

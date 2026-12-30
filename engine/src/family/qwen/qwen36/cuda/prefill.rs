@@ -3,14 +3,14 @@
 //! causal-length writes before each native attention tile.
 //!
 //! The chunked-prefill driver admits the chunk, allocates the arena from
-//! [`super::prefill_plan::chunk_tensors`], fills the attention `part` buffer, uploads the ids and
-//! owns the protocol around [`run_chunk_body`]. This module holds the slot views, the checked chunk
-//! rows, the pure call-shape builders, the stage lists, the constructor checks and the stage
-//! functions themselves. No function here allocates device memory, reads a device word or records
-//! an event, with one exception: the serve-phase hook of [`phase_timing::serve`], which records
-//! timing events only when `FIFI_Q36_SERVE_PHASE` arms it. KV8 attention tiles update one device
-//! word with `write_at`, which waits for the owning stream. The body also calls
-//! [`super::state::ResidentState::check_chunk`].
+//! [`super::prefill_plan::chunk_tensors`], and fills the attention `part` buffer. It also
+//! uploads the ids and owns the protocol around [`run_chunk_body`]. This module holds the slot
+//! views, the checked chunk rows, the pure call-shape builders, the stage lists, the constructor
+//! checks, and the stage functions. No function here allocates device memory, reads a device
+//! word, or records an event. The one exception is the serve-phase hook of
+//! [`phase_timing::serve`], which records timing events only while `FIFI_Q36_SERVE_PHASE` arms
+//! it. KV8 attention tiles update one device word with `write_at`, which waits for the owning
+//! stream. The body also calls [`super::state::ResidentState::check_chunk`].
 use crate::family::decode_step::layer_table::LayerTable;
 
 use super::{
@@ -82,9 +82,9 @@ use kernel_diagnostics::{
     diagnostic_dense, diagnostic_dense_input, diagnostic_routed, diagnostic_shared,
 };
 
-/// Every slot of the chunk arena exactly once, in `chunk_tensors` order: the view checks take the
-/// arena as the plan of exactly this set, so a slot added to the plan without this module fails
-/// [`super::prefill_tests`].
+/// Every slot of the chunk arena appears exactly once, in `chunk_tensors` order. The view checks
+/// take the arena as the plan of this exact set. Thus a slot added to the plan without this module
+/// fails [`super::prefill_tests`].
 pub(super) const ALL_SLOTS: [ChunkSlot; 35] = [
     ChunkSlot::Hidden,
     ChunkSlot::IdsTok,
@@ -123,9 +123,9 @@ pub(super) const ALL_SLOTS: [ChunkSlot; 35] = [
     ChunkSlot::Down,
 ];
 
-/// The rows of one chunk: `m` rows at the positions `p0..p0 + m` of a session whose arena was
-/// planned for `m_sess` rows. Constructed against the caller's `cap` and `m_sess`; the body
-/// re-checks the state's own cap (a chunk built against a larger cap than the state's).
+/// The rows of one chunk: `m` rows at positions `p0..p0 + m` of a session whose arena was planned
+/// for `m_sess` rows. The constructor builds the chunk against the caller's `cap` and `m_sess`. The
+/// body re-checks the state's own cap (a chunk built against a larger cap than the state's).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ChunkRows {
     p0: usize,
@@ -133,7 +133,7 @@ pub(crate) struct ChunkRows {
 }
 
 impl ChunkRows {
-    /// Guards, in order: (R1) `m` in `1..=m_sess`; (R2) `p0 + m` must not overflow; (R3)
+    /// Guards, in order. (R1) `m` in `1..=m_sess`. (R2) `p0 + m` must not overflow. (R3)
     /// `p0 + m <= cap`, else `ContextLimit`.
     pub(super) fn new(p0: usize, m: usize, cap: usize, m_sess: usize) -> Result<Self, EngError> {
         if m == 0 || m > m_sess {
@@ -177,10 +177,10 @@ fn not_a_view(slot: ChunkSlot) -> EngError {
     EngError::BadRequest(format!("prefill chunk: slots: {slot:?} is not a view"))
 }
 
-/// (V1) the arena holds exactly the list's tensors; (V2) no slot twice; (V3) every slot of
-/// [`ALL_SLOTS`] present, and no slot beyond them.
-/// Only a card plan (`card: true`) may additionally carry `Zero`; a single-device plan is
-/// refused even with it. The order is binding: every refusal names its guard.
+/// (V1) The arena holds exactly the list's tensors. (V2) No slot appears twice. (V3) Every slot of
+/// [`ALL_SLOTS`] is present, and no slot beyond them. Only a card plan (`card: true`) may
+/// additionally carry `Zero`. A single-device plan is refused even with it. The order is binding:
+/// every refusal names its guard.
 pub(super) fn check_view_list(
     arena_len: usize,
     slots: &[ChunkSlot],
@@ -218,10 +218,10 @@ pub(super) fn check_view_list(
     Ok(())
 }
 
-/// (V4) after [`check_view_list`]: each view sits exactly where `plan_arena` puts the list's
-/// tensors, so the arena IS the plan of this list and the lifetimes the plan honoured are the
-/// list's. A bytes check alone cannot see two same-size slots in swapped order; the offset half
-/// can.
+/// (V4) After [`check_view_list`], each view sits exactly where `plan_arena` puts the list's
+/// tensors. Thus the arena IS the plan of this list, and the lifetimes the plan honoured are
+/// the list's. A bytes check alone cannot see two same-size slots in swapped order. The offset
+/// half can.
 pub(super) fn check_view_layout(
     list: &[(ChunkSlot, ArenaTensor)],
     actual: &[(usize, usize)],
@@ -258,7 +258,7 @@ impl<'a> ChunkViews<'a> {
         Self::check(list, arena, false)
     }
 
-    /// Card variant: the plan may carry [`ChunkSlot::Zero`]; single-device plans are refused.
+    /// Card variant: the plan may carry [`ChunkSlot::Zero`]. Single-device plans are refused.
     pub(super) fn new_card(
         list: &[(ChunkSlot, ArenaTensor)],
         arena: &'a DeviceArena,
@@ -285,7 +285,7 @@ impl<'a> ChunkViews<'a> {
     }
 
     /// The arena view of `slot`, with the refusal of [`slot_position`] but without a list of the
-    /// slots: the stage functions call this a few thousand times per chunk.
+    /// slots. The stage functions call this a few thousand times per chunk.
     pub(super) fn get(&self, slot: ChunkSlot) -> Result<DeviceRange<'a>, EngError> {
         self.views
             .iter()
@@ -302,10 +302,9 @@ impl<'a> ChunkViews<'a> {
     }
 }
 
-/// The stages of one mixer layer of a chunk, in launch order; `NormA`, `QuantA`, `NormF`, `Route`
-/// and `Moe` are shared between the two kinds. The `Moe*` variants are timing-event
-/// labels recorded inside the tiered MoE arm, never stage-loop entries — the shared
-/// prefix groups them.
+/// The stages of one mixer layer of a chunk, in launch order. `NormA`, `QuantA`, `NormF`, `Route`,
+/// and `Moe` are shared between the two kinds. The `Moe*` variants are timing-event labels recorded
+/// inside the tiered MoE arm, never stage-loop entries. The shared prefix groups them.
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stage {
@@ -323,8 +322,8 @@ pub(super) enum Stage {
     AttnOut,
     NormF,
     Route,
-    /// The whole MoE section in the stage loop's terms; the tiered arm records the
-    /// finer Moe* marks inside it.
+    /// The whole MoE section in the stage loop's terms. The tiered arm records the finer Moe* marks
+    /// inside it.
     Moe,
     MoeStart,
     MoeShared,
@@ -339,7 +338,7 @@ pub(super) enum Stage {
     MoeCombine,
 }
 
-/// The stages of the Resident MoE arm (10-17), in launch order; the order is binding.
+/// The stages of the Resident MoE arm (10-17), in launch order. The order is binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MoeStage {
     SharedQuant,
@@ -358,7 +357,7 @@ pub(super) enum MoeStage {
     Combine,
 }
 
-/// The stage list of one layer of `kind`; any other kind refuses `prefill chunk: kind`.
+/// The stage list of one layer of `kind`. Any other kind refuses `prefill chunk: kind`.
 pub(super) fn layer_stages(kind: AttentionKind) -> Result<Vec<Stage>, EngError> {
     match kind {
         AttentionKind::DeltaNet => Ok(vec![
@@ -471,7 +470,7 @@ pub(super) fn moe_stage_phase(stage: MoeStage) -> Phase {
     }
 }
 
-/// The arena slots a stage reads and writes; the persistent state, the weights and `part` are not
+/// The arena slots a stage reads and writes. The persistent state, the weights, and `part` are not
 /// arena slots.
 pub(super) fn stage_slots(stage: Stage) -> (&'static [ChunkSlot], &'static [ChunkSlot]) {
     match stage {
@@ -603,10 +602,10 @@ pub(super) fn moe_stage_slots(stage: MoeStage) -> (&'static [ChunkSlot], &'stati
     }
 }
 
-/// The `(offset, length)` of the up half's sub-view of a `Gu` slot of `gu_bytes` bytes
-/// (stage 13b): the grouped launch has no column offset, so the up launch writes the tail
-/// that starts at column `dims.inter` — the same constant that sets [`routed_swiglu`]'s
-/// `up_off` and half its `ld_in`, never a literal.
+/// The `(offset, length)` of the up half's sub-view of a `Gu` slot of `gu_bytes` bytes (stage 13b).
+/// The grouped launch has no column offset, so the up launch writes the tail from column
+/// `dims.inter`. That is the same constant that sets [`routed_swiglu`]'s `up_off` and half its
+/// `ld_in`, never a literal.
 pub(super) fn routed_up_view(gu_bytes: usize, dims: &MoeDims) -> Result<(usize, usize), EngError> {
     tail_extent(gu_bytes, dims.inter)
 }
@@ -750,9 +749,9 @@ pub(super) struct BufFacts {
     pub(super) fixup_bytes: Option<usize>,
 }
 
-/// Guards, in order: (B1) `m_sess` in `1..=4096` (the chunk cap, `M_MAX`); (B2) `part`
-/// at least the flat attention cap; (B3) `part` at a 16-byte-aligned offset; (B4) `nsm >= 1`;
-/// (B5) `Fixup` at least the fixup floor of `nsm` SMs.
+/// Guards, in order. (B1) `m_sess` in `1..=4096` (the chunk cap, `M_MAX`). (B2) `part` at least the
+/// flat attention cap. (B3) `part` at a 16-byte-aligned offset. (B4) `nsm >= 1`. (B5) `Fixup` at
+/// least the fixup floor of `nsm` SMs.
 pub(super) fn check_bufs(f: &BufFacts) -> Result<(), EngError> {
     if f.m_sess == 0 || f.m_sess > M_MAX {
         return Err(EngError::BadRequest(format!(
@@ -794,7 +793,7 @@ pub(super) struct ChunkBufs<'a> {
     views: ChunkViews<'a>,
     part: DeviceRange<'a>,
     kv8_staging: Option<Kv8Staging<'a>>,
-    /// The multiprocessor count the constructor was given; stage 5a's `sm_count`.
+    /// The multiprocessor count passed to the constructor. This is stage 5a's `sm_count`.
     nsm: usize,
     m_sess: usize,
 }
@@ -858,10 +857,10 @@ pub(super) struct ModelFacts {
     pub(super) layers: Vec<LayerFacts>,
 }
 
-/// Guards, in order: (D1) the layer count; (D2) the scan epsilon bit for bit; then per layer,
-/// in layer order, (D3) the kind, (D4) every dense role Native, (D5) every stack Native,
-/// (D6) every shared projection Native, (D7) the stack depth, (D8) the stack shapes,
-/// (D9) the q8 layout groups.
+/// Guards, in order. (D1) The layer count. (D2) The scan epsilon bit for bit. Each layer in layer
+/// order checks (D3) the kind, (D4) every dense role Native, and (D5) every stack Native. Each
+/// layer also checks (D6) every shared projection Native, (D7) the stack depth, (D8) the stack
+/// shapes, and (D9) the q8 layout groups.
 pub(super) fn check_model(f: &ModelFacts, expected_layers: usize) -> Result<(), EngError> {
     if f.layers.len() != expected_layers {
         return Err(EngError::BadRequest(format!(
@@ -942,9 +941,9 @@ fn model_facts(
     model_facts_with(table, geometry, dims, weights, layers, None)
 }
 
-/// The card twin's seam: `moe` overrides the inter-dimensional facts (the
-/// card's inter and shared-inter slices) while every other dimension and
-/// every weight check stays the single-device rule.
+/// The card twin's seam: `moe` overrides the inter-dimensional facts (the card's inter
+/// and shared-inter slices). Every other dimension and every weight check stays the
+/// single-device rule.
 fn model_facts_with(
     table: &LayerTable,
     geometry: &MixerGeometry,
@@ -1074,8 +1073,8 @@ fn model_facts_with(
     })
 }
 
-/// The types a tiered load holds for one layer: the gate, up and down projections of the shared
-/// expert and of the routed banks, as loaded.
+/// The types a tiered load holds for one layer, as loaded. These cover the gate, up, and down
+/// projections of the shared expert and the routed banks.
 #[derive(Clone, Copy)]
 pub(super) struct TieredTypes {
     pub(super) shared: [Option<QuantType>; 3],
@@ -1145,10 +1144,9 @@ impl<'a, 'w> ChunkModel<'a, 'w> {
         self
     }
 
-    /// The card twin: the same model with the CARD's inter dimensions (the
-    /// shard table's deal for this card) and the card's per-layer MoE views.
-    /// Every stack check then validates the card's slices, and `dims_at`
-    /// shapes the chunk MoE stages for them.
+    /// The card twin: the same model with the CARD's inter dimensions (the shard table's deal for
+    /// this card) and the card's per-layer MoE views. Every stack rule then checks the card's
+    /// slices, and `dims_at` shapes the chunk MoE stages for them.
     pub(super) fn card(
         table: &'a LayerTable,
         geometry: &'a MixerGeometry,
@@ -1269,8 +1267,8 @@ pub(super) struct RunFacts {
 }
 
 /// The guards of [`ChunkRun::new`]: the chunk fits the buffers, and the model holds no more layers
-/// than the state (a `leading(n)` rig model is a valid prefix; an exact layer count would refuse
-/// the test rigs).
+/// than the state. A `leading(n)` rig model is a valid prefix. An exact layer count would refuse
+/// the test rigs.
 pub(super) fn check_run(f: &RunFacts) -> Result<(), EngError> {
     if f.m == 0 || f.m > f.m_sess {
         return Err(EngError::BadRequest(format!(
@@ -1304,8 +1302,8 @@ pub(super) struct ChunkRun<'r, 'w> {
     bufs: &'r ChunkBufs<'r>,
     rows: ChunkRows,
     sparse: Option<ChunkSparse<'r>>,
-    /// The tiered runtime, present when the session is tiered AND the chunk flag is
-    /// on: the chunk MoE stage routes through the bank stacks + CPU misses.
+    /// The tiered runtime, present for a tiered session with the chunk flag on. The chunk MoE stage
+    /// routes through the bank stacks + CPU misses.
     tiered: Option<&'r std::cell::RefCell<TieredRuntime<'w>>>,
     segmented_parts: std::cell::Cell<usize>,
     #[cfg(test)]
@@ -1495,7 +1493,7 @@ impl ChunkRun<'_, '_> {
     }
 }
 
-/// True when the dequantizing GEMM serves `weight` on `ctx`: dequantizing-only types,
+/// True for a `weight` served by the dequantizing GEMM on `ctx`: dequantizing-only types,
 /// pre-Ampere GPUs, or off-grid `k`.
 fn use_gemm_dq(ctx: &crate::kernels::cuda::CudaContext, weight: &NativeWeight) -> bool {
     weight.quant().uses_dequantizing_gemm() || !dense_gemm_q_serves(ctx, weight)
@@ -1508,10 +1506,9 @@ fn delta_trace_on() -> bool {
     *ON.get_or_init(|| std::env::var("FIFI_DELTA_TRACE").is_ok())
 }
 
-/// The dequantizing-GEMM arm of a dense projection: the weight rides one of the
-/// in-house dequant types, so `gemm_dq` reads the f32 activation rows directly --
-/// no q8_1 quantize pass feeds the role -- and writes the f32 output rows in place
-/// at `col_off`.
+/// The dequantizing-GEMM arm of a dense projection: the weight rides one of the in-house dequant
+/// types. Thus `gemm_dq` reads the f32 activation rows directly, and no q8_1 quantize pass feeds
+/// the role. It writes the f32 output rows in place at `col_off`.
 #[allow(clippy::too_many_arguments)] // one launch description: weight, activation, output
 fn dense_gemm_dq(
     ctx: &crate::kernels::cuda::CudaContext,
@@ -1640,8 +1637,8 @@ pub(super) fn quant_a(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<
     quantize_q8x(run, ctx, ctx.weights.native(rep)?)
 }
 
-/// Quantizes the layer's shared `Q8X` buffer into universal packed Q8_1, unless it is already
-/// quantized for this layer.
+/// Quantizes the layer's shared `Q8X` buffer into universal packed Q8_1. Skips this step for a
+/// buffer already quantized for this layer.
 fn quantize_q8x(
     run: &ChunkRun<'_, '_>,
     ctx: &LayerCtx<'_, '_>,
@@ -1662,10 +1659,10 @@ fn quantize_q8x(
 }
 
 /// Stage 3d, the four DeltaNet in-projections. With the fusion flag on (the same
-/// `INFERENCE_CUDA_GDN_FUSE_INPROJ` the native loader fuses under) the four weights are ONE wide
-/// qkv matrix, so every launch reads its SEGMENT of that one upload: `gemm_q` schedules its
+/// `INFERENCE_CUDA_GDN_FUSE_INPROJ` the native loader fuses under), the four weights are ONE wide
+/// qkv matrix. Thus every launch reads its SEGMENT of that one upload. `gemm_q` schedules its
 /// stream-k blocks from (n, m, k), and one wide launch is NOT bitwise the four narrow ones.
-/// Same-shape launches over the same bytes are, so the prefill keeps four launches and the fusion
+/// Same-shape launches over the same bytes are. Thus the prefill keeps four launches and the fusion
 /// keeps its one upload.
 fn call_weight_k(weight: &crate::kernels::cuda::NativeWeight) -> usize {
     weight.k()
@@ -1945,8 +1942,8 @@ pub(super) fn kv8_row_extent(
     })
 }
 
-/// `(attention bytes, K offset, V offset, one row-block's bytes)`. Attention scratch is
-/// reused across tiles; all-M K/V and the independent word remain disjoint from it.
+/// `(attention bytes, K offset, V offset, one row-block's bytes)`. Attention scratch is reused
+/// across tiles. All-M K/V and the independent word remain disjoint from it.
 pub(super) fn kv8_scratch_layout(
     m: usize,
     capacity: usize,
@@ -2124,7 +2121,7 @@ pub(super) fn kv8_segment_query_rows(
     }
 }
 
-/// Q/output rows are packed; projection gates retain the full fused projection stride.
+/// Q/output rows are packed. Projection gates retain the full fused projection stride.
 fn kv8_attention_rows<'a>(
     run: &'a ChunkRun<'_, '_>,
     row: usize,
@@ -2152,8 +2149,8 @@ fn kv8_attention_rows<'a>(
     ])
 }
 
-/// Stage 5a alone is tiled. Prep/StoredHalf append have already written every chunk key;
-/// FULL span and the tile-local first length preserve each query's absolute causal prefix.
+/// Stage 5a alone is tiled. Prep/StoredHalf append have already written every chunk key. FULL span
+/// and the tile-local first length preserve each query's absolute causal prefix.
 fn attn_flash_kv8(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<(), EngError> {
     let g = run.model.geometry;
     let parts = kv8_parts(run)?;
@@ -2523,8 +2520,8 @@ pub(super) fn norm_f(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<(
     )
 }
 
-/// The native blocks of a MoE projection or stack; `check_model` refused every other load
-/// (D5, D6), so this only fails on a model that skipped its check.
+/// The native blocks of a MoE projection or stack. `check_model` refused every other load (D5, D6),
+/// so this only fails on a model that skipped its check.
 fn native_dense<'b>(weight: &'b DenseWeight<'_>) -> Result<&'b NativeWeight, EngError> {
     match weight {
         DenseWeight::Native(weight) => Ok(weight),
@@ -2543,10 +2540,10 @@ fn native_stack<'b>(stack: &'b StackWeights<'_>) -> Result<&'b NativeWeight, Eng
     }
 }
 
-/// The one in/out contract of the MoE block: in, `x2` f32 `[m][hidden]` read only, the router's
-/// `ids` i32 `[m][top_k]` read only, `weights` f32 `[m][top_k]`, `shared_gate` f32 `[m]` and `h`
-/// f32 `[m][hidden]`; out, `h = h + Σ_r weights[t][r]·down_r + shared_gate[t]·shared_t` in place,
-/// plus status bits into `status`.
+/// The one in/out contract of the MoE block. Inputs: `x2` f32 `[m][hidden]` (read only), router
+/// `ids` i32 `[m][top_k]` (read only), `weights` f32 `[m][top_k]`, `shared_gate` f32 `[m]`, and `h`
+/// f32 `[m][hidden]`. Output: `h = h + Σ_r weights[t][r]·down_r + shared_gate[t]·shared_t` in
+/// place, plus status bits into `status`.
 pub(super) struct MoeChunkIo<'b> {
     pub(super) m: usize,
     pub(super) dims: MoeDims,
@@ -2587,29 +2584,27 @@ pub(super) fn run_chunk_moe(
     }
 }
 
-/// Per-stage chunk trace prints, on only with Q36_TIERED_TRACE=1 (production logs stay
-/// quiet; the diagnostics earned their keep during bring-up).
+/// Per-stage chunk trace prints, on only with Q36_TIERED_TRACE=1. Production logs stay quiet. The
+/// diagnostics earned their keep during bring-up.
 fn tiered_trace() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("Q36_TIERED_TRACE").is_some_and(|v| v == "1"))
 }
 
-/// The tiered chunk MoE: the shared expert unchanged, the routed stages against the
-/// BANK stacks and the COLD STAGING stacks with host-built grouped ids, and only the
-/// OVERFLOW misses (beyond the staging cut) served by the CPU pool.
+/// The tiered chunk MoE keeps the shared expert unchanged. The routed stages run against the BANK
+/// stacks and the COLD STAGING stacks with host-built grouped ids. Only the OVERFLOW misses (beyond
+/// the staging cut) are served by the CPU pool.
 ///
-/// The stages mirror `run_chunk_shared` + `run_chunk_routed` + `combine_chunk_moe`
-/// with four differences: (1) the route readback is HOST-side — M rows of ids and
-/// weights come back in one pinned batch, classified three ways by `begin_chunk_layer`
-/// (bank hit | cold staging channel with its REAL weight | overflow miss); (2) the
-/// grouped ids are ONE dense upload plus two SPAN wraps — the bank and cold launches
-/// read adjacent column spans of the same tables (the kernel addresses each expert's
-/// columns absolutely, so the two launches' gate/up/down write DISJOINT token-slot
-/// rows of the shared Gu/Down buffers); (3) the cold experts are staged first:
-/// stack-major pinned-ring DMAs into the staging bank, enqueue-only, stream-ordered
-/// before the cold launches; (4) the CPU partial joins via one extra M-row
-/// `moe_combine` (top_k 1, weights ones, in place) only when the staging cut left
-/// overflow picks.
+/// The stages mirror `run_chunk_shared` + `run_chunk_routed` + `combine_chunk_moe` with four
+/// differences. (1) The route readback is HOST-side: M rows of ids and weights come back in one
+/// pinned batch. `begin_chunk_layer` classifies them three ways: bank hit, cold staging channel
+/// with its REAL weight, or overflow miss. (2) The grouped ids are ONE dense upload plus two SPAN
+/// wraps. The bank and cold launches read adjacent column spans of the same tables. The kernel
+/// addresses each expert's columns absolutely. Thus the two launches' gate/up/down write DISJOINT
+/// token-slot rows of the shared Gu/Down buffers. (3) The cold experts are staged first:
+/// stack-major pinned-ring DMAs into the staging bank, enqueue-only, stream-ordered before the cold
+/// launches. (4) The CPU partial joins via one extra M-row `moe_combine` (top_k 1, weights ones, in
+/// place) only for overflow picks left by the staging cut.
 fn run_chunk_tiered(
     launch: &Launch<'_>,
     runtime: &mut TieredRuntime<'_>,
@@ -2879,22 +2874,20 @@ fn run_chunk_tiered(
     Ok(())
 }
 
-/// The grouped-ids layout of one chunk layer's picks over TWO weight stacks: the bank
-/// slots and the cold staging channels. `ids_dst` (the m*top_k flat pick indices)
-/// holds the bank columns first (slot order), then the cold columns (channel order) —
-/// still a permutation of the token slots; `expert_bounds` (slots + cold + 1 rising
-/// bounds) spans the whole domain, so the bank launch reads its head as its own table
-/// and the cold launch its tail (the kernel treats each expert's pair as ABSOLUTE
-/// column offsets into the one full-width q8_1 buffer and the one ids_dst table,
-/// gemm_q_common.cuh). Grouping is two passes: every pick with a slot of its own claims
-/// its group and marks the row's used slots (a cold pick claims its CHANNEL — distinct
-/// per row, since a row's picks are distinct experts); then the OVERFLOW misses (weight
-/// 0.0, the picks the CPU serves beyond the staging cut) spread round-robin over the
-/// slots, SKIPPING every slot their own row already holds a column in. One column per
-/// (row, slot) is what keeps every group at <= m entries and ids_dst a permutation —
-/// a plain round-robin broke both the moment a spread miss landed on a slot its token
-/// had already hit (a hot slot holding all m rows gained misses on top: "expert N
-/// holds m+k columns, above m", the check_host_ids refusal).
+/// The grouped-ids layout of one chunk layer's picks spans TWO weight stacks: the bank slots
+/// and the cold staging channels. `ids_dst` (the m*top_k flat pick indices) holds the bank columns
+/// first (slot order), then the cold columns (channel order). It remains a permutation of the token
+/// slots. `expert_bounds` (slots + cold + 1 rising bounds) spans the whole domain. Thus the bank
+/// launch reads its head as its own table, and the cold launch reads its tail. In
+/// gemm_q_common.cuh, the kernel treats each expert's pair as ABSOLUTE column offsets into the one
+/// full-width q8_1 buffer and the one ids_dst table. Grouping takes two passes. Every pick with a
+/// slot of its own claims its group and marks the row's used slots. A cold pick claims its CHANNEL,
+/// which is distinct per row since a row's picks are distinct experts. Then the OVERFLOW misses
+/// (weight 0.0, the picks the CPU serves beyond the staging cut) spread round-robin over the slots.
+/// They skip every slot their own row already holds a column in. One column per (row, slot) keeps
+/// every group at <= m entries and ids_dst a permutation. A plain round-robin broke both the moment
+/// a spread miss landed on a slot its token had already hit. A hot slot holding all m rows gained
+/// misses on top: "expert N holds m+k columns, above m", the check_host_ids refusal.
 #[derive(Debug)]
 pub(super) struct TieredChunkGroups {
     pub(super) ids_dst: Vec<i32>,
@@ -3016,21 +3009,20 @@ pub(super) fn group_tiered_picks(
     })
 }
 
-/// The three id sets of one chunk layer over one table upload: the dense set (the
-/// scatter and the gather), the bank span and the cold span (the two grouped-launch
-/// families). The cold set is `None` when the layer stages no expert (a grouped launch
-/// refuses `n_experts < 1`).
+/// The three id sets of one chunk layer share one table upload: the dense set (scatter and gather),
+/// the bank span, and the cold span. The bank and cold spans are the two grouped-launch families.
+/// The cold set is `None` for a layer that stages no expert (a grouped launch refuses
+/// `n_experts < 1`).
 pub(super) struct TieredLaunchIds<'b> {
     pub(super) combined: GemmQIds<'b>,
     pub(super) bank: GemmQIds<'b>,
     pub(super) cold: Option<GemmQIds<'b>>,
 }
 
-/// Builds, uploads and wraps the grouped ids from the chunk plan: one dense
-/// `GemmQIds::from_host` writes the combined tables (the full permutation), then the
-/// bank and cold launches WRAP the same device tables over their column spans — the
-/// bank reads the bounds head, the cold the tail at byte offset `slots * 4`, so no
-/// second upload can race the launches' reads.
+/// Builds, uploads, and wraps the grouped ids from the chunk plan. One dense `GemmQIds::from_host`
+/// writes the combined tables (the full permutation). Then the bank and cold launches WRAP the same
+/// device tables over their column spans. The bank reads the bounds head, and the cold reads the
+/// tail at byte offset `slots * 4`. Thus no second upload can race the launches' reads.
 fn build_tiered_host_ids<'b>(
     stream: &crate::kernels::cuda::DeviceStream,
     plan: &super::super::tiered::host::ChunkLayerPlanHost,
@@ -3466,8 +3458,8 @@ fn chunk_layer<T>(blocks: &[T], layer: usize) -> Result<&T, EngError> {
 }
 
 /// One layer of the chunk: the state ranges by the layer's `ordinal`, the weights by `layer`
-/// itself, every stage in `layer_stages` order. `gpu_marks`, when given, receives one
-/// timing event per stage launch (the piece's GPU-time profile under Q36_TIERED_TRACE).
+/// itself, every stage in `layer_stages` order. A given `gpu_marks` receives one timing event per
+/// stage launch (the piece's GPU-time profile under Q36_TIERED_TRACE).
 pub(super) fn run_chunk_layer(
     launch: &Launch<'_>,
     run: &ChunkRun<'_, '_>,
@@ -3568,10 +3560,10 @@ pub(super) fn run_chunk_layer(
     Ok(())
 }
 
-/// The chunk layer loop: every host guard before the first launch, then the embedding and every
-/// layer on the state's owning stream. Resolves the prefill word ONCE; every stage takes it as a
-/// range. KV8 accepts bulk M up to 4096. Unstaged attention uses tiles up to 16; each tile
-/// initializes its independent part-tail carrier with a blocking write. FP16 and staged KV8
+/// The chunk layer loop: every host guard runs before the first launch, then the embedding
+/// and every layer run on the state's owning stream. Resolves the prefill word ONCE. Every stage
+/// takes it as a range. KV8 accepts bulk M up to 4096. Unstaged attention uses tiles up to 16. Each
+/// tile initializes its independent part-tail carrier with a blocking write. FP16 and staged KV8
 /// attention are enqueue-only. Normal chunk publication is unchanged.
 pub(super) fn run_chunk_body(launch: &Launch<'_>, run: &ChunkRun<'_, '_>) -> Result<(), EngError> {
     run.state.check_chunk(launch.stream)?;
@@ -3687,9 +3679,9 @@ fn window_kv_scratch<'a>(
     Ok((split, part, k_rows, v_rows))
 }
 
-/// Runs the embedding and all transformer layers of a batched multi-sequence decode window,
-/// reusing the chunk prefill arena and projections while dispatching the four per-sequence state
-/// stages through the `multi_row` kernels.
+/// Runs the embedding and all transformer layers of a batched multi-sequence decode window. It
+/// reuses the chunk prefill arena and projections. It dispatches the four per-sequence state stages
+/// through the `multi_row` kernels.
 pub(super) fn run_window_body(
     launch: &Launch<'_>,
     run: &ChunkRun<'_, '_>,
@@ -3917,9 +3909,9 @@ fn stage_name(stage: Stage) -> &'static str {
     stage_meta(stage).1
 }
 
-/// Phase attribution of one chunk body: [`run_chunk_body`] with a timing event after
-/// every stage of every layer. The timed body mirrors the production body arm-for-arm;
-/// the production loop is the source of truth — keep the two in sync when a stage changes.
+/// Phase attribution of one chunk body: [`run_chunk_body`] with a timing event after every stage of
+/// every layer. The timed body mirrors the production body arm-for-arm. The production loop is the
+/// source of truth. Keep the two in sync for any stage change.
 ///
 /// The module itself is compiled unconditionally: the production loop's `FIFI_Q36_SERVE_PHASE`
 /// hook (see [`serve`]) reuses `PhaseMarks` for serve-side attribution.
@@ -4160,18 +4152,16 @@ pub(super) mod phase_timing {
         Ok(())
     }
 
-    /// The serve-side attribution hook: `FIFI_Q36_SERVE_PHASE`, read once per process.
-    /// Armed, the production chunk loop records one event per stage (single-threaded per
-    /// engine, so a thread-local cell owns the marks) and every chunk prints its share
-    /// line after the status read that completes the stream. The switch follows the
-    /// strict rule of the engine switches: unset and `0` stay off, `1` arms, any
-    /// other value (empty and non-UTF-8 included) fails the first chunk that would carry
-    /// marks with `BadRequest`, and the memoised refusal fails every later chunked
-    /// request until restart. Instrumentation failures of the armed path — event pool,
-    /// record, readback — close the backend's process-wide terminal latch: the chunk's
-    /// next device operation fails and the engine refuses all work until restart. The
-    /// marks are dropped and the failure noted on stderr, but the process does not
-    /// recover.
+    /// The serve-side attribution hook: `FIFI_Q36_SERVE_PHASE`, read once per process. Armed, the
+    /// production chunk loop records one event per stage (single-threaded per engine, so a
+    /// thread-local cell owns the marks). Every chunk prints its share line after the status read
+    /// that completes the stream. The switch follows the strict rule of the engine switches: unset
+    /// and `0` stay off, and `1` arms. Any other value (empty and non-UTF-8 included) fails the
+    /// first chunk that would carry marks with `BadRequest`. The memoised refusal then fails every
+    /// later chunked request until restart. Instrumentation failures of the armed path (event pool,
+    /// record, readback) close the backend's process-wide terminal latch. The chunk's next device
+    /// operation fails, and the engine refuses all work until restart. The marks are dropped
+    /// and the failure noted on stderr, but the process does not recover.
     pub(in crate::family::qwen::qwen36::cuda) mod serve {
         use super::*;
         use std::cell::RefCell;
@@ -4214,18 +4204,18 @@ pub(super) mod phase_timing {
             static MARKS: RefCell<Option<(String, PhaseMarks)>> = const { RefCell::new(None) };
         }
 
-        /// The ring capacity of one chunk: the production `layer_stages` tops at 10
-        /// stages per layer; 20 per layer leaves slack for a split stage without a
-        /// panic-prone exact count (the rig's sub-marked MoE layer tops at 16).
+        /// The ring capacity of one chunk: the production `layer_stages` tops at 10 stages per
+        /// layer. 20 per layer leaves slack for a split stage without a panic-prone exact count.
+        /// The rig's sub-marked MoE layer tops at 16.
         fn capacity(layers: usize) -> usize {
             2 + layers.saturating_mul(20)
         }
 
-        /// The share-line class of a stage recorded on a layer of `kind`: attention-
-        /// layer stages count as attention, delta-net stages as gdn, and the trailing
-        /// MoE stages (normf, route, moe) as moe on both kinds. Derived from the
-        /// recorded tag so there is one mapping; every_recorded_tag_is_pinned_by_table
-        /// pins each literal tag and its class for every stage of both kinds.
+        /// The share-line class of a stage recorded on a layer of `kind`. Attention-layer stages
+        /// count as attention, delta-net stages as gdn, and trailing MoE stages (normf, route, moe)
+        /// as moe on both kinds. It is derived from the recorded tag so there is one mapping.
+        /// every_recorded_tag_is_pinned_by_table pins each literal tag and its class for every
+        /// stage of both kinds.
         pub(crate) fn stage_class(stage: Stage, kind: AttentionKind) -> &'static str {
             tag_class(stage_tag(stage, kind))
         }
@@ -4241,8 +4231,8 @@ pub(super) mod phase_timing {
             }
         }
 
-        /// Records one stage boundary of the chunk in flight, class-prefixed by the
-        /// layer kind. No-op unless armed.
+        /// Records one stage boundary of the chunk in flight, class-prefixed by the layer kind.
+        /// No-op while disarmed.
         pub(crate) fn note_stage(
             stream: &DeviceStream,
             stage: Stage,
@@ -4265,9 +4255,9 @@ pub(super) mod phase_timing {
             stages
         }
 
-        /// The class a recorded tag splits on: the `class:` prefix of a layer-stage
-        /// tag, or the fixed class of a bare chunk-boundary tag (`embed` for the
-        /// embedding span, `moe` for the zero-length open/end marks).
+        /// The class a recorded tag splits on: the `class:` prefix of a layer-stage tag, or the
+        /// fixed class of a bare chunk-boundary tag. Bare tags use `embed` for the embedding span
+        /// and `moe` for the zero-length open/end marks.
         pub(crate) fn tag_class(tag: &str) -> &'static str {
             match tag.split_once(':') {
                 Some((class, _)) => match class {
@@ -4283,8 +4273,8 @@ pub(super) mod phase_timing {
             }
         }
 
-        /// The share line of one chunk's spans: per-class and top-stage sums, each as a
-        /// percentage of the whole span time. Pure; a zero whole prints 0%, never NaN.
+        /// The share line of one chunk's spans: per-class and top-stage sums, each as a percentage
+        /// of the whole span time. Pure: a zero whole prints 0%, never NaN.
         pub(crate) fn share_line(spans: &[(&'static str, f32)]) -> String {
             let whole: f32 = spans.iter().map(|(_, ms)| ms).sum();
             let pct = |ms: f32| if whole > 0.0 { 100.0 * ms / whole } else { 0.0 };
@@ -4304,7 +4294,7 @@ pub(super) mod phase_timing {
             line
         }
 
-        /// Begins the marks of one chunk. No-op unless armed.
+        /// Initializes the marks of one chunk. No-op while disarmed.
         pub(crate) fn begin(
             ctx: &CudaContext,
             p0: usize,
@@ -4326,7 +4316,7 @@ pub(super) mod phase_timing {
             Ok(())
         }
 
-        /// Records one stage boundary of the chunk in flight. No-op unless armed.
+        /// Records one stage boundary of the chunk in flight. No-op while disarmed.
         pub(crate) fn note(stream: &DeviceStream, tag: &'static str) -> Result<(), EngError> {
             if !armed()? {
                 return Ok(());
@@ -4352,9 +4342,9 @@ pub(super) mod phase_timing {
             MARKS.with_borrow_mut(Option::take);
         }
 
-        /// Ends the chunk: prints the share line, legal only after the caller's status
-        /// read completed the stream. Per-class and per-stage sums over every span of
-        /// the chunk, each as a share of the whole. No-op unless armed.
+        /// Ends the chunk: prints the share line, legal only after the caller's status read
+        /// completed the stream. Per-class and per-stage sums cover every span of the chunk, each
+        /// as a share of the whole. No-op while disarmed.
         pub(crate) fn end() -> Result<(), EngError> {
             if !armed()? {
                 return Ok(());

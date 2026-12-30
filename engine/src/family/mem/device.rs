@@ -2,9 +2,9 @@
 //! (or on unified memory), once.
 //!
 //! A family supplies the byte costs of its own objects and reads what it keeps back from here.
-//! Before there was one table, the same ideas were literals in a dozen files, and two stages of one
-//! Qwen3.6 start disagreed about the headroom (the ladder promised slots against 256 MiB, the bank
-//! admission charged 1 GiB). Each field names who reads it.
+//! Before there was one table, the same ideas were literals in a dozen files. Two stages of one
+//! Qwen3.6 start disagreed about the headroom. The ladder promised slots against 256 MiB, while the
+//! bank admission charged 1 GiB. Each field names who reads it.
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -12,8 +12,8 @@ const GIB: u64 = 1 << 30;
 /// The device policy numbers. Read the fields through [`DEVICE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DevicePolicy {
-    /// The flat per-part charge of chunked attention; equal to the kernel cap
-    /// `CPF_ATTN_PART_CAP`, which a const assertion in the kernel plan checks.
+    /// The flat per-part charge of chunked attention. It equals the kernel cap `CPF_ATTN_PART_CAP`,
+    /// which a const assertion in the kernel plan checks.
     pub(crate) part_charge: u64,
     /// What the fixed CUDA admission keeps below measured free VRAM before any charge
     /// (`budget = free - margin`). Read by the Qwen3.6 fixed admission and by every estimate that
@@ -24,16 +24,16 @@ pub(crate) struct DevicePolicy {
     /// The measurement gap an estimate cannot close (probe free VRAM against the serving
     /// process's own post-load reading). Slack inside it is borderline, not a verdict.
     pub(crate) uncertainty_band: u64,
-    /// What a plan adds for the allocations the serving process makes after it measured free
-    /// memory (the prefill arena, the decode arena, eager module workspace) and, for an estimate
-    /// that runs in another process, the serving context beyond a fresh probe's. Measured on the
-    /// Qwen3.6 Q4_K_M server of the 2026-11-03 qualification (n=1); charged as one floor, never a
-    /// precise term. Flash-Next borrows it for its own post-load allocations.
+    /// What a plan adds for allocations that the serving process makes after measuring free memory
+    /// (prefill arena, decode arena, eager module workspace). For an estimate in another process,
+    /// this also covers the serving context beyond a fresh probe's. Measured on the Qwen3.6 Q4_K_M
+    /// server of the 2026-11-03 qualification (n=1). Charged as one floor, never a precise term.
+    /// Flash-Next borrows it for its own post-load allocations.
     pub(crate) runtime_overhead_floor: u64,
-    /// The device bytes a Qwen3.6 weight load takes beyond the tensor bytes it plans: the kernel
-    /// modules the start loads eagerly and the context's own workspace. Measured as the free bytes
-    /// before the load less after it, less the planned tensor bytes, on the UD-IQ4_XS file on a
-    /// 3090 (n=1): 269,850,112, rounded up to a whole MiB.
+    /// The device bytes a Qwen3.6 weight load takes beyond its planned tensor bytes. Those bytes
+    /// cover kernel modules loaded eagerly at start and the context's own workspace. Measured on
+    /// the UD-IQ4_XS file on a 3090 (n=1) as free bytes before the load less free bytes after, less
+    /// planned tensor bytes. The value is 269,850,112, rounded up to a whole MiB.
     pub(crate) load_unplanned: u64,
     /// The device bytes a legacy (non-fixed) admission keeps free: the Qwen3.6 admission
     /// headroom, its free-after-load floor, and the tiered bank admission's reserve.
@@ -44,7 +44,7 @@ pub(crate) struct DevicePolicy {
     pub(crate) flint_bank_margin: u64,
     /// Device bytes the Bolt load keeps free beside its weights, KV cache and scratch.
     pub(crate) bolt_headroom: u64,
-    /// VRAM kept free beyond the Qwen3.6 sparse planes when admitting them.
+    /// VRAM kept free beyond the Qwen3.6 sparse planes during their admission.
     pub(crate) sparse_headroom: u64,
     /// VRAM the expert tier leaves free after its resident experts and the dense weight cache.
     pub(crate) expert_tier_headroom: u64,
@@ -52,11 +52,11 @@ pub(crate) struct DevicePolicy {
     pub(crate) raon_headroom: u64,
     /// Inkling controller admission keeps this for lazy staging and allocator rounding.
     pub(crate) inkling_controller_margin: u64,
-    /// Free bytes the filesystem of an on-disk cache keeps beyond an entry's bytes: a write that
-    /// would leave less is skipped, so a cache never takes the last bytes of a shared disk.
+    /// Free bytes the filesystem of an on-disk cache keeps beyond an entry's bytes. The cache skips
+    /// any write that would leave less, so the cache never takes the last bytes of a shared disk.
     pub(crate) disk_free_reserve: u64,
-    /// Device bytes a step keeps free when it puts a token embedding table on the device for
-    /// the token tail: with less left after the table, the table stays on the host.
+    /// Device bytes a step keeps free while putting a token embedding table on the device for the
+    /// token tail. With less left after the table, the table stays on the host.
     pub(crate) embedding_table_reserve: u64,
     /// The room family reserves leave for memory outside their tensor estimates on unified
     /// memory (the Mac prefill reserve and its derivation).
@@ -88,14 +88,15 @@ pub(crate) const DEVICE: DevicePolicy = DevicePolicy {
 };
 
 /// Capacity-aware expert-tier VRAM headroom derived from effective CUDA-allocatable capacity
-/// (`cudaMemGetInfo().total`, which excludes driver/display/firmware reservations reported in
-/// `nvidia-smi`'s physical board total — e.g. `5,780.7 MiB` vs `6,141 MiB` on a 6 GiB RTX 4050).
+/// (`cudaMemGetInfo().total`). That capacity excludes driver/display/firmware reservations
+/// reported in `nvidia-smi`'s physical board total (for example, `5,780.7 MiB` vs `6,141 MiB` on a
+/// 6 GiB RTX 4050).
 ///
 /// GPUs with `>= 24 GiB` allocatable VRAM keep the full shipped [`DEVICE.expert_tier_headroom`]
 /// (`3 GiB`). Smaller cards scale at `total / 8` down to a floor of [`DEVICE.bolt_headroom`]
-/// (`512 MiB`), so constrained cards (e.g. 6 GiB -> ~723 MiB of 5,781 MiB CUDA-allocatable,
-/// 8 GiB -> 1 GiB) do not lose half their physical VRAM to a 24 GiB desktop reserve while still
-/// leaving well above `runtime_overhead_floor` for runtime allocations. Passing `0` (unknown
+/// (`512 MiB`). Thus constrained cards do not lose half their physical VRAM to a 24 GiB desktop
+/// reserve. They still leave well above `runtime_overhead_floor` for runtime allocations. Examples
+/// are 6 GiB -> ~723 MiB of 5,781 MiB CUDA-allocatable and 8 GiB -> 1 GiB. Passing `0` (unknown
 /// total) fails safe to [`DEVICE.expert_tier_headroom`].
 pub(crate) const fn expert_tier_headroom_for_total(total_vram_bytes: u64) -> u64 {
     if total_vram_bytes == 0 {

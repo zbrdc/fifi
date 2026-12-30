@@ -1,33 +1,34 @@
 //! Safe wrappers of the row-batched argmax of a K-row verify window: [`CudaContext::argmax_rows`]
 //! and [`CudaContext::window_status_fold`] (both kernels live in `native/resident/step_params.cu`).
 //!
-//! `argmax_rows` runs the greedy argmax of `argmax` (the largest value, the lowest index on a tie,
-//! a NaN never wins) on each of `m` logits rows, with the same grid shape per row, so each row's
-//! token is the token of the single-row kernel on that row. The result table holds one
-//! `(token, bits)` pair per row, `bits` being that row's own mask 2 (a non-finite value in the row)
-//! and nothing else: the single-row kernel stores `before | bits`, the return value of `atomicOr`
-//! on the shared status word, which with K rows in flight depends on block scheduling, so a pair
-//! could show another row's bits. No atomic runs in `argmax_rows` and it writes nothing into the
-//! step parameters (not `status`, not `token_id`).
+//! `argmax_rows` runs the greedy argmax of `argmax` on each of `m` logits rows. Greedy argmax picks
+//! the largest value, the lowest index on a tie, and a NaN never wins. It uses the same grid shape
+//! per row, so each row's token matches the single-row kernel on that row. The result table holds
+//! one `(token, bits)` pair per row. `bits` holds only that row's own mask 2 (a non-finite value in
+//! the row). By contrast, the single-row kernel stores `before | bits`, the return value of
+//! `atomicOr` on the shared status word. With K rows in flight, that return value depends on block
+//! scheduling, so a pair could show another row's bits. No atomic runs in `argmax_rows`, and it
+//! writes nothing into the step parameters (not `status`, not `token_id`).
 //!
-//! `window_status_fold` runs after all rows. It ORs the pairs' bits and the EXL3 arithmetic flag
-//! into `params.status` once, and stores the window word `w` (`status` after the OR) and a zero pad
-//! word after the pairs. It only reads the pairs and clears nothing: `argmax_rows` stores every
-//! pair whole in every window and the fold stores `w` whole, so the host reads the table
-//! (`8 m + 8` bytes) after one synchronization with no preparation of the buffer. Router (mask 1),
-//! invalid-state (mask 4) and arithmetic (mask 16) bits live in `w` only; the host refuses a
-//! window with any non-zero pair bit or a non-zero `w` (`family::qwen::qwen36::krow::check_status`).
+//! `window_status_fold` runs after all rows. It ORs the pairs' bits and the EXL3
+//! arithmetic flag into `params.status` once. It stores the window word `w` (`status`
+//! after the OR) and a zero pad word after the pairs. It only reads the pairs and clears
+//! nothing. `argmax_rows` stores every pair whole in every window, and the fold stores `w`
+//! whole. Thus the host reads the table (`8 m + 8` bytes) after one synchronization with
+//! no buffer preparation. Router (mask 1), invalid-state (mask 4), and arithmetic (mask
+//! 16) bits live in `w` only. The host refuses a window with any non-zero pair bit or a
+//! non-zero `w` (`family::qwen::qwen36::krow::check_status`).
 //!
 //! `verify_greedy` runs after `argmax_rows` and compares the pair tokens with the window ids on the
-//! device: the accepted run `a` (the leading rows `i < m - 1` whose token equals `ids[i + 1]`) and
-//! the bonus (the token of row `a`) are stored after the window word and its pad, as words
-//! `2 m + 2` and `2 m + 3`. The report of a window is therefore `8 m + 16` bytes, and the shortlist
-//! records of the K-row shortlist (`resident::shortlist`) follow it at the next multiple of 16, so
-//! the host reads all of it with one copy ([`WindowReport`]).
+//! device. The accepted run `a` counts the leading rows `i < m - 1` whose token equals
+//! `ids[i + 1]`. The bonus is the token of row `a`. The kernel stores both values after the window
+//! word and its pad, as words `2 m + 2` and `2 m + 3`. The report of a window is therefore
+//! `8 m + 16` bytes. The shortlist records of the K-row shortlist (`resident::shortlist`) follow at
+//! the next multiple of 16. Thus the host reads all of it with one copy ([`WindowReport`]).
 //!
 //! Order of a K-row window's tail: `lm_head`, `argmax_rows`, `window_status_fold`, `verify_greedy`,
-//! the K-row shortlist, the advance. The fold must be the last kernel that writes the status word;
-//! the two after it write no status.
+//! the K-row shortlist, the advance. The fold must be the last kernel that writes the status word.
+//! The two kernels after it write no status.
 
 // The window fold and the greedy verify have no caller since the K-row verify step was removed;
 // their tests run them. `argmax_rows` itself serves the draft head.
@@ -57,8 +58,8 @@ pub(crate) fn window_report_bytes(m: usize) -> usize {
     (m + 2) * RESULT_PAIR_BYTES
 }
 
-/// Byte offset, from the start of the table, of the first shortlist record of an `m`-row window:
-/// the report rounded up to the 16 bytes a record needs.
+/// Byte offset from the table base to the first shortlist record of an `m`-row window. It equals
+/// the report size rounded up to the 16 bytes a record needs.
 pub(crate) fn window_shortlist_offset(m: usize) -> usize {
     window_report_bytes(m).next_multiple_of(16)
 }
@@ -68,8 +69,8 @@ pub(crate) fn window_full_report_bytes(m: usize) -> usize {
     window_shortlist_offset(m) + m * SHORTLIST_RECORD_BYTES
 }
 
-/// Bytes the host reads for an `m`-row window: the whole report with the shortlist records, or the
-/// table and the verify words alone when the shortlist did not run.
+/// Bytes the host reads for an `m`-row window. It covers the whole report with the shortlist
+/// records, or only the table and verify words without a shortlist run.
 pub(crate) fn window_read_bytes(m: usize, with_shortlist: bool) -> usize {
     if with_shortlist {
         window_full_report_bytes(m)
@@ -89,11 +90,11 @@ pub(crate) struct ArgmaxRowsCall<'b> {
     pub(crate) m: usize,
     /// Values per row.
     pub(crate) n: usize,
-    /// Floats between the starts of two logits rows (`>= n`).
+    /// Floats between the first elements of two logits rows (`>= n`).
     pub(crate) ld: usize,
     /// `(m - 1) * ld + n` floats, 4-byte aligned. Read only.
     pub(crate) logits: DeviceRange<'b>,
-    /// Scratch of [`argmax_rows_part_bytes`], 4-byte aligned; needs no initialization.
+    /// Scratch of [`argmax_rows_part_bytes`], 4-byte aligned. It needs no initialization.
     pub(crate) part: DeviceRange<'b>,
     /// The result table: at least `m` pairs (`8 m` bytes), 8-byte aligned. Pair `r` is
     /// `(token, bits)` of row `r`.
@@ -105,7 +106,7 @@ pub(crate) struct WindowFoldCall<'b> {
     pub(crate) m: usize,
     /// The step parameters: `status` is ORed into.
     pub(crate) params: DeviceRange<'b>,
-    /// The EXL3 sticky flag word; bit 0 is folded into mask 16 and the word is zeroed.
+    /// The EXL3 sticky flag word. The kernel folds bit 0 into mask 16 and zeros the word.
     pub(crate) flag: DeviceRange<'b>,
     /// The result table of [`window_result_bytes`] bytes, 8-byte aligned: the `m` pairs are read,
     /// `w` and the pad are written.
@@ -134,8 +135,8 @@ pub(crate) struct WindowResult {
 }
 
 impl WindowResult {
-    /// Decodes the `8 m + 8` bytes of an `m`-row table (little endian). `None` unless `bytes` is
-    /// exactly that long and the pad word is zero.
+    /// Decodes the `8 m + 8` bytes of an `m`-row table (little endian). Returns `None` for any
+    /// other length of `bytes` or a non-zero pad word.
     pub(crate) fn from_bytes(bytes: &[u8], m: usize) -> Option<Self> {
         if bytes.len() != window_result_bytes(m) {
             return None;
@@ -154,9 +155,8 @@ impl WindowResult {
     }
 }
 
-/// One window's whole report as the host reads it with one copy after the window's
-/// synchronization: the table, the two `verify_greedy` words and, when the K-row shortlist ran, one
-/// record per row.
+/// One window's whole report as the host reads it with one copy after synchronization. It holds the
+/// table, the two `verify_greedy` words, and (for a K-row shortlist run) one record per row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WindowReport {
     pub(crate) table: WindowResult,
@@ -164,7 +164,7 @@ pub(crate) struct WindowReport {
     pub(crate) accepted: i32,
     /// The token of row `accepted`.
     pub(crate) bonus: i32,
-    /// The shortlist record of each row (empty when the shortlist did not run).
+    /// The shortlist record of each row (empty without a shortlist run).
     pub(crate) shortlists: Vec<[u8; SHORTLIST_RECORD_BYTES]>,
 }
 
@@ -207,10 +207,10 @@ fn check_m(m: usize) -> Result<std::ffi::c_int, EngError> {
 }
 
 impl CudaContext {
-    /// Enqueues the row-batched greedy argmax (two kernels) on `stream`. Row `r` of `call.logits`
-    /// gets its token in pair `r` of `call.result` and its own status bits next to it; nothing is
-    /// written to the step parameters. The pairs are stored whole, so every launch rewrites every
-    /// pair.
+    /// Enqueues the row-batched greedy argmax (two kernels) on `stream`. Row `r` of
+    /// `call.logits` gets its token in pair `r` of `call.result` and its own status bits next to
+    /// it. Nothing writes to the step parameters. The pairs are stored whole, so every launch
+    /// rewrites every pair.
     pub(crate) fn argmax_rows(
         &self,
         stream: &DeviceStream,
@@ -346,11 +346,11 @@ pub(crate) struct VerifyOneHotCall<'b> {
     pub(crate) m: usize,
     /// Values per logits row.
     pub(crate) n: usize,
-    /// Floats between the starts of two logits rows (`>= n`).
+    /// Floats between the first elements of two logits rows (`>= n`).
     pub(crate) ld: usize,
     /// `(m - 1) * ld + n` floats, 4-byte aligned. Read only.
     pub(crate) logits: DeviceRange<'b>,
-    /// `m - 1` int32 draft ids, 4-byte aligned. Read only; `None` when `m == 1`.
+    /// `m - 1` int32 draft ids, 4-byte aligned. Read only, and `None` for `m == 1`.
     pub(crate) drafts: Option<DeviceRange<'b>>,
     /// `m` pairs (`8 * m` bytes), 8-byte aligned. Row `r` is `(token, accepted)`.
     pub(crate) result: DeviceRange<'b>,
@@ -364,8 +364,8 @@ pub(crate) struct VerifyOneHotCall<'b> {
 
 impl CudaContext {
     /// Enqueues the device-side OneHot speculative verification on `stream`. Row `r` of
-    /// `call.logits` is verified against draft `r` (or sampled as the bonus row when
-    /// `r == m - 1`) and writes `(token, accepted)` to pair `r` of `call.result`.
+    /// `call.logits` is verified against draft `r`, or sampled as the bonus row for `r == m - 1`.
+    /// The kernel writes `(token, accepted)` to pair `r` of `call.result`.
     pub(crate) fn verify_onehot_rows(
         &self,
         stream: &DeviceStream,

@@ -10,9 +10,9 @@
 //!   so a bad call is refused with `invalid_argument` and never reaches the device.
 //! - The C struct is built in one `unsafe` block that cites those checks.
 //! - Every allocation stays valid until queued work finishes, because `inference_cuda_free`
-//!   synchronizes the whole device before `cudaFree`; the launch is asynchronous.
-//! - The extern declaration, the `repr(C)` mirror and every raw pointer stay private to this file;
-//!   nothing is re-exported.
+//!   synchronizes the whole device before `cudaFree`. The launch is asynchronous.
+//! - The extern declaration, the `repr(C)` mirror and every raw pointer stay private to this file.
+//!   Nothing is re-exported.
 
 use std::ffi::{c_int, c_void};
 use std::ptr;
@@ -127,7 +127,7 @@ fn check_router(io: &RouterRaw<'_>) -> Result<(), DeviceFailure> {
 }
 
 /// Queues the two router kernels on `stream`: the logits against `w` (and `w_shared`), then the
-/// softmax, the top-k selection and the renormalization. Returns when both are queued.
+/// softmax, the top-k selection and the renormalization. Returns after both are queued.
 pub(in crate::kernels::cuda) fn router_launch(
     stream: &RawStream,
     io: RouterRaw<'_>,
@@ -256,7 +256,7 @@ pub(in crate::kernels::cuda) struct RouterLogitsRaw<'a> {
     pub(in crate::kernels::cuda) ints: RouterInts,
 }
 
-/// The profile of a selection bias; `resident::RouterSigmoidBias` states the two contracts.
+/// The profile of a selection bias. `resident::RouterSigmoidBias` states the two contracts.
 pub(in crate::kernels::cuda) enum RouterSigmoidBiasRaw<'a> {
     KernelRounded(RawRange<'a>),
     HostRounded {

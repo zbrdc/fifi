@@ -1,37 +1,39 @@
-//! Routed-expert quantized matvec against a native-layout expert stack:
-//! [`CudaContext::matvec_expert`] queues ONE launch for the used slots, with the per-slot expert
-//! ids read on the DEVICE when the kernel runs (the router's `ids` buffer), and returns when it
-//! is queued. It allocates nothing, copies nothing and never synchronizes — with one lazy
-//! exception on [`ExpertKernel::InHouse`] for the six table-backed codebook formats (`IQ1_S`,
-//! `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`): the first launch uploads a shared 25 KiB
-//! read-only lookup table buffer once per [`CudaContext`]. Call
-//! [`CudaContext::ensure_iq_expert_tables`] before opening a CUDA graph capture if any of those
-//! six formats will run on [`ExpertKernel::InHouse`] inside the capture without an earlier eager
-//! launch; every subsequent launch (and every non-table format) allocates and copies nothing.
+//! Routed-expert quantized matvec against a native-layout expert stack.
+//! [`CudaContext::matvec_expert`] queues ONE launch for the used slots and returns immediately. The
+//! kernel reads per-slot expert ids on the DEVICE from the router's `ids` buffer at run time. The
+//! call allocates nothing, copies nothing, and never synchronizes. One lazy exception exists on
+//! [`ExpertKernel::InHouse`] for six table-backed codebook formats (`IQ1_S`, `IQ2_XXS`, `IQ2_XS`,
+//! `IQ2_S`, `IQ3_XXS`, `IQ3_S`). Their first launch uploads a shared 25 KiB read-only lookup table
+//! buffer once per [`CudaContext`]. For those six formats on [`ExpertKernel::InHouse`] inside a
+//! CUDA graph capture without an earlier eager launch, call
+//! [`CudaContext::ensure_iq_expert_tables`] before opening the capture. Every subsequent launch,
+//! and every non-table format, allocates and copies nothing.
 //!
-//! `w_stack` holds `n_expert` experts of `rows` x `k` native blocks back to back; `x_q8` holds one
-//! shared padded activation row (`x_per_slot` false, the gate/up view: every slot reads row 0) or
-//! one row per used slot (`x_per_slot` true, the down view); `y` is f32 `[n_used][y_slot_stride]`
-//! with `y_slot_stride >= rows` (the step's ExpertGu is `[top_k][gate|up]`, so gate and up are two
-//! launches into one `[slot][2*rows]` buffer at offsets 0 and `rows`).
+//! `w_stack` holds `n_expert` experts of `rows` x `k` native blocks back to back. `x_q8` holds
+//! either one shared padded activation row or one row per used slot. The shared row is for
+//! `x_per_slot` false (the gate/up view, every slot reads row 0). The per-slot rows are for
+//! `x_per_slot` true (the down view). `y` is f32 `[n_used][y_slot_stride]` with
+//! `y_slot_stride >= rows`. The step's ExpertGu is `[top_k][gate|up]`, so gate and up are two
+//! launches into one `[slot][2*rows]` buffer at offsets 0 and `rows`.
 //!
-//! Ids contract: the kernel reads `ids[s]` when it runs, so a captured graph replay follows a
-//! rewritten ids word. An id outside `[0, n_expert)` — the router writes -1 only on a faulted row —
-//! makes the kernel write the quiet NaN `0x7fc00000` to that slot's rows and read no weight (the id
-//! range guard); the resident step keeps the router status-word check.
+//! Ids contract: the kernel reads `ids[s]` at run time, so a captured graph replay follows a
+//! rewritten ids word. The router writes -1 only on a faulted row. An id outside `[0, n_expert)`
+//! triggers the id range guard. The kernel writes the quiet NaN `0x7fc00000` to that slot's rows
+//! and reads no weight. The resident step keeps the router status-word check.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call. In order: the backend is
-//! usable; `k` is a positive multiple of the type's block size; `rows` and `n_expert` are above
-//! zero; `n_used` is in `1..=32` and at most `n_expert`; `y_slot_stride >= rows`; every range
-//! holds the bytes the call uses and is 4-byte aligned; `y` overlaps none of `w_stack`, `x_q8`,
-//! `ids`. A refused call changes nothing.
+//! Every refusal is a `BadRequest` before any native call. The checks run in this order. First, the
+//! backend is usable. Second, `k` is a positive multiple of the type's block size. Third, `rows`
+//! and `n_expert` are above zero. Fourth, `n_used` is in `1..=32` and at most `n_expert`. Fifth,
+//! `y_slot_stride >= rows`. Sixth, every range holds its used bytes and is 4-byte aligned. Seventh,
+//! `y` overlaps none of `w_stack`, `x_q8`, or `ids`. A refused call changes nothing.
 //!
-//! [`ExpertKernel::of`] routes each [`QuantType`] ([`QuantType::expert_uses_window`]) to either
-//! the in-house sub-warp routed-expert kernel (`native/resident/matvec_expert_q.cu`) or the
-//! in-house window kernel (`native/resident/matvec_gguf.cu`). `matvec_expert_q.cu` implements 13
-//! formats (Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
-//! and IQ4_XS). The default route covers 12 of 13. IQ3_S stays on the window kernel until fused-GLU
-//! latency beats the window path. [`CudaContext::matvec_expert_on`] names the kernel
+//! [`ExpertKernel::of`] routes each [`QuantType`] ([`QuantType::expert_uses_window`]) to one of two
+//! kernels. One is the in-house sub-warp routed-expert kernel
+//! (`native/resident/matvec_expert_q.cu`). It supports 13 formats: Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL,
+//! Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, and IQ4_XS. The default route covers 12 of
+//! 13. IQ3_S stays on the window kernel until fused-GLU latency beats the window path. The other is
+//! the in-house window kernel (`native/resident/matvec_gguf.cu`). [`CudaContext::matvec_expert_on`]
+//! names the kernel
 //! explicitly for comparisons.
 
 use crate::EngError;
@@ -53,10 +55,10 @@ use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 pub(crate) enum ExpertKernel {
     /// The in-house window kernel (`matvec_gguf.cu`): any row count, up to 32 used slots per launch.
     Window,
-    /// The in-house sub-warp routed-expert kernel (`matvec_expert_q.cu`): any row count, up to
-    /// 32 used slots per launch, implementing 13 formats (Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0,
-    /// IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, and IQ4_XS). Default route covers 12 of 13
-    /// (IQ3_S remains on `Window` until fused-GLU latency beats the window path).
+    /// The in-house sub-warp routed-expert kernel (`matvec_expert_q.cu`). It handles any row count
+    /// and up to 32 used slots per launch. It supports 13 formats (Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL,
+    /// Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, and IQ4_XS). The default route covers
+    /// 12 of 13. IQ3_S remains on `Window` until fused-GLU latency beats the window path.
     InHouse,
 }
 
@@ -83,9 +85,9 @@ pub(crate) struct ExpertMatvecCall<'b> {
     pub(crate) rows: usize,
     pub(crate) n_expert: usize,
     pub(crate) n_used: usize,
-    /// The fused GLU gate stack (`None` = plain dot). When `Some` the launch writes
-    /// silu(gate)*up per y element; it must carry the same type, k, rows and n_expert as
-    /// `w_stack`, and only the shared-x view (`x_per_slot == false`) may take it.
+    /// The fused GLU gate stack (`None` = plain dot). With `Some`, the launch writes silu(gate)*up
+    /// per y element. It must carry the same type, k, rows, and n_expert as `w_stack`. Only the
+    /// shared-x view (`x_per_slot == false`) may take it.
     pub(crate) glu_gate: Option<DeviceRange<'b>>,
 }
 

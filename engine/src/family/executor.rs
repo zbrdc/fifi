@@ -28,8 +28,8 @@ pub(crate) struct BatchPolicy {
     /// While no stream decodes, a tick feeds each cold prompt a whole planned piece, for up to
     /// this many cold prompts. 1 keeps the shared budget of one piece per tick for all of them.
     pub(crate) idle_pieces: usize,
-    /// A pooled session that has idled this long is released, while one session stays when the
-    /// engine is idle. `None` keeps every session for the life of the engine.
+    /// A pooled session that idled this long is released, while one session stays for an idle
+    /// engine. `None` keeps every session for the life of the engine.
     pub(crate) idle_trim: Option<std::time::Duration>,
 }
 
@@ -42,7 +42,7 @@ impl Default for BatchPolicy {
     }
 }
 
-/// The most cold prompts that take a whole piece in one idle tick when an executor opts in.
+/// The most cold prompts that take a whole piece in one idle tick for an executor that opts in.
 pub(crate) const IDLE_PIECES_PER_TICK: usize = 8;
 
 /// Engine handle, tokenizer bundle, and admitted context limit returned by a family factory.
@@ -53,10 +53,10 @@ pub struct StartedEngine {
     pub context_limit: u32,
 }
 
-/// How long a batch engine sits with no request before it keeps one session. A chat user pauses
-/// for seconds between turns, so a pool that outlives that spares the next burst its allocations;
-/// a pool that outlives minutes holds the memory of a burst (seven sessions on a Bolt engine is
-/// 6.5 GiB) for the life of the process.
+/// How long a batch engine sits with no request before it keeps one session. A chat user pauses for
+/// seconds between turns, so a pool that outlives that spares the next burst its allocations. A
+/// pool that outlives minutes holds a burst's memory for the life of the process. Seven sessions on
+/// a Bolt engine are 6.5 GiB.
 pub(crate) const DEFAULT_SESSION_IDLE_TRIM: std::time::Duration =
     std::time::Duration::from_secs(30);
 
@@ -163,7 +163,7 @@ pub(crate) struct GenerationState {
     pub(crate) cancel: Arc<AtomicBool>,
     /// The sampler of this job. The executor draws from it inside `decode`.
     pub(crate) sampler: Sampler,
-    /// Reset when the worker creates a generation, including on prefix hits.
+    /// Reset on each generation the worker creates, including on prefix hits.
     pub(crate) draft_budget: DraftBudget,
     max_tokens: Option<u32>,
     /// The minimum number of non-EOS tokens before EOS may end the job. Zero disables the floor.
@@ -372,7 +372,7 @@ impl GenerationState {
         }
     }
 
-    /// Attaches an unbounded logprob batch sender wired by `Job::new` when `logprobs` is armed.
+    /// Attaches an unbounded logprob batch sender wired by `Job::new` with `logprobs` armed.
     pub(crate) fn set_logprobs_sender(
         &mut self,
         tx: tokio::sync::mpsc::UnboundedSender<Vec<TokenLogprob>>,
@@ -413,7 +413,7 @@ impl GenerationState {
             .map(|limit| limit.saturating_sub(self.generated))
     }
 
-    /// The tokens that count toward `max_tokens`; an EOS token never counts.
+    /// The tokens that count toward `max_tokens`. An EOS token never counts.
     pub(crate) fn record_generated(&mut self, count: u32) {
         self.generated = self.generated.saturating_add(count);
     }
@@ -434,16 +434,16 @@ pub(crate) enum BackgroundPhase {
     Idle,
 }
 
-/// Opt-out switch for non-blocking asynchronous NVMe promotion + copy-stream H2D restoration
-/// (default ON; set `FIFI_ASYNC_DISK_PROMOTE=0`/`false`/`off`/`no` for synchronous rollback).
+/// Opt-out switch for non-blocking asynchronous NVMe promotion + copy-stream H2D restoration.
+/// Default is ON. Set `FIFI_ASYNC_DISK_PROMOTE=0`/`false`/`off`/`no` for synchronous rollback.
 pub(crate) const ASYNC_DISK_PROMOTE_VAR: &str = "FIFI_ASYNC_DISK_PROMOTE";
 
 pub(crate) fn async_disk_promote_enabled() -> bool {
     crate::env_switch::rollback_default_on(ASYNC_DISK_PROMOTE_VAR)
 }
 
-/// Opt-in per-request prefix save/restore timing trace (`FIFI_PREFIX_RESTORE_TIMING=1`).
-/// Default off; emits one compact JSON line per save/restore splitting match vs state restore.
+/// Opt-in per-request prefix save/restore timing trace (`FIFI_PREFIX_RESTORE_TIMING=1`). Default is
+/// off. Emits one compact JSON line per save/restore splitting match vs state restore.
 pub(crate) fn prefix_restore_timing_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED
@@ -453,12 +453,12 @@ pub(crate) fn prefix_restore_timing_enabled() -> bool {
 /// Outcome of attempting to start an asynchronous background NVMe promotion for a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AsyncDiskPromoteStart {
-    /// No background disk read is needed (or async promotion is off); proceed synchronously.
+    /// No background disk read is needed (or async promotion is off). Proceed synchronously.
     NotNeeded,
-    /// Concurrent reader cap reached, same prefix is already loading, or combined landing
-    /// memory exceeds host room; caller should wait and retry.
+    /// Concurrent reader cap reached, same prefix is already loading, or combined landing memory
+    /// exceeds host room. Caller should wait and retry.
     Busy,
-    /// Background NVMe read + SHA-256 verification has started under this opaque promotion ID.
+    /// Background NVMe read + SHA-256 check has started under this opaque promotion ID.
     Started(u64),
 }
 
@@ -468,13 +468,13 @@ pub(crate) enum AsyncDiskPromoteStart {
 pub(crate) struct SessionCapacityBounds {
     /// Total KV cells shared across concurrent sessions (`CellPool::total`).
     pub(crate) total_cells: usize,
-    /// Maximum KV cells a single session can obtain when no other live sessions hold VRAM.
+    /// Maximum KV cells a single session can obtain with no other live sessions holding VRAM.
     pub(crate) max_session_cells: usize,
 }
 
 /// The calls the engine worker makes on an executor, in the worker's call order. `check_prompt`
-/// comes first: the worker asks it at the start of every job, before it resets a session or
-/// feeds a token, so a prompt that cannot fit is refused before any engine work.
+/// comes first. The worker asks it at the start of every job, before it resets a session or feeds a
+/// token. Thus a prompt that cannot fit is refused before any engine work.
 pub(crate) trait ExecutorOps {
     type Session;
     /// Existing executors keep their single-session path.
@@ -487,9 +487,9 @@ pub(crate) trait ExecutorOps {
             "this executor does not support independent batch sessions".into(),
         ))
     }
-    /// Advances a row-ordered window. Outer errors invalidate every affected session; inner
-    /// errors refuse only that row before its feed. A Backend error at either level is terminal
-    /// before any publication. This default never simulates batching.
+    /// Advances a row-ordered window. Outer errors invalidate every affected session. Inner errors
+    /// refuse only that row before its feed. A Backend error at either level is terminal before any
+    /// publication. This default never simulates batching.
     fn decode_window(
         &mut self,
         _sessions: &mut [&mut Self::Session],
@@ -499,65 +499,64 @@ pub(crate) trait ExecutorOps {
             "this executor does not support decode windows".into(),
         ))
     }
-    /// Whether every token this executor commits is drawn through the job's `Sampler`, or through
-    /// a device shortcut that stands down while a constraint is attached
-    /// (`Sampler::blocks_device_draw`). When this is `true`, a request's output constraint
-    /// (`response_format`, `text.format`, or a forced `tool_choice`) is enforced. An executor that
-    /// emits tokens without consulting the sampler says `false`: the workers then refuse a
-    /// constrained request instead of answering it with unconstrained text.
+    /// Whether every token this executor commits is drawn through the job's `Sampler` or a device
+    /// shortcut. That shortcut stands down while a constraint is attached
+    /// (`Sampler::blocks_device_draw`). A `true` return value means the executor enforces a
+    /// request's output constraint (`response_format`, `text.format`, or a forced `tool_choice`).
+    /// An executor that emits tokens without consulting the sampler says `false`. The workers then
+    /// refuse a constrained request instead of answering it with unconstrained text.
     ///
-    /// The default is `true` for host-verified executors whose sampler enforces the constraint;
-    /// executors that script tokens without the sampler (`fake`) or backends not yet
-    /// qualified on hardware (Apple Metal / MLX) override this to `false`.
+    /// The default is `true` for host-checked executors whose sampler enforces the constraint. Two
+    /// kinds of executors override this to `false`. These are executors that script tokens without
+    /// the sampler (`fake`) and backends not yet qualified on hardware (Apple Metal / MLX).
     fn enforces_output_constraints(&self) -> bool {
         true
     }
-    /// Whether a new session can be allocated now. The batch worker asks before a timed retry of a
-    /// job that the executor refused for lack of memory, so a retry that cannot fit does not pay an
-    /// allocation, a zero fill and a stream drain while other streams decode. The default says yes.
+    /// Whether a new session can be allocated now. The batch worker asks before a timed retry of
+    /// a job that the executor refused for lack of memory. Thus a retry that cannot fit avoids
+    /// an allocation, a zero fill, and a stream drain while other streams decode. The default
+    /// says yes.
     fn can_admit_session(&self) -> bool {
         true
     }
-    /// Whether evicting prefix entries can free the memory a new session needs. Executors whose
-    /// entries share the session budget (Qwen3.6) say yes, and the worker evicts one entry at a
-    /// time before it reports a denial. An executor whose entries live in host memory while its
-    /// sessions live on the device says no: a device shortage is not cured by dropping them, and
-    /// they stay.
+    /// Whether evicting prefix entries can free the memory a new session needs. Executors
+    /// whose entries share the session budget (Qwen3.6) say yes. The worker then evicts one entry
+    /// at a time before it reports a denial. An executor says no for entries in host memory
+    /// and sessions on the device. Dropping host entries does not cure a device shortage, so those
+    /// entries stay.
     fn eviction_frees_session_memory(&self) -> bool {
         true
     }
-    /// The choices of the batch worker that an executor opts into once it has measured them. The
-    /// default keeps the worker's shared budget and keeps every session for the life of the
-    /// engine.
+    /// The choices of the batch worker that an executor opts into after it has measured them. The
+    /// default keeps the worker's shared budget and keeps every session for the life of the engine.
     fn batch_policy(&self) -> BatchPolicy {
         BatchPolicy::default()
     }
     /// The prompt rows the batch worker feeds per tick, over all cold slots together, while a
     /// stream decodes, beside the decode rows. `None` keeps the worker's rule: the iteration's
-    /// rows, never below one row per live slot, less the decode rows; the cold prompts are
-    /// dealt whole pieces from that budget, at least one a tick and at most one each, and they
-    /// take turns. `Some(n)` makes the share independent of the piece size: the worker feeds at
-    /// least one planned piece and at most `n` rows when `n` is larger, and a cold slot may run
-    /// several pieces in a tick until its part is spent. With no stream decoding every cold
-    /// prompt takes whole pieces whatever the share. Only the batch worker reads it.
+    /// rows, never below one row per live slot, less the decode rows. The cold prompts take turns
+    /// and receive whole pieces from that budget, at least one a tick and at most one each.
+    /// `Some(n)` makes the share independent of the piece size. The worker feeds at least one
+    /// planned piece, and at most `n` rows for a larger `n`. A cold slot may run several pieces in
+    /// a tick until its part is spent. With no stream decoding, every cold prompt takes whole
+    /// pieces whatever the share. Only the batch worker reads it.
     fn prompt_rows_per_tick(&self) -> Option<usize> {
         None
     }
     /// An executor with a context limit returns the typed over-length refusal for a prompt
-    /// that cannot fit; it changes no state. Executors without a limit accept every prompt.
+    /// that cannot fit. It changes no state. Executors without a limit accept every prompt.
     fn check_prompt(&self, _prompt_tokens: usize) -> Result<()> {
         Ok(())
     }
     /// The committed tokens of the session.
     fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32];
-    /// The fed position and the pending token of one session, when this executor's session
-    /// exposes them: the token-position kind of the state contract. `None` is the report of a
-    /// session that keeps both inside its executor, and the caller records that kind as dropped
-    /// rather than guessing it. Both workers ask this at a job's end: the serial worker after its
-    /// last decode step, the batch worker at a finished row's end. The answer is the named
-    /// session's own position; a position held in state shared across the rows of a decode window
-    /// is not one, and an executor that runs windows reports `None` unless it tracks the position
-    /// per session.
+    /// The fed position and pending token of one session, for an executor whose session exposes
+    /// them: the token-position kind of the state contract. `None` is the report of a session
+    /// that keeps both inside its executor. The caller then records that kind as dropped rather
+    /// than guessing it. Both workers ask this at a job's end: the serial worker after its last
+    /// decode step, the batch worker at a finished row's end. The answer is the named session's own
+    /// position. A position held in state shared across the rows of a decode window is not one. An
+    /// executor that runs windows reports `None` without per-session position tracking.
     fn state_positions(&self, _st: &Self::Session) -> Option<(usize, Option<u32>)> {
         None
     }
@@ -623,9 +622,8 @@ pub(crate) trait ExecutorOps {
         st: &mut Self::Session,
         generation: &mut GenerationState,
     ) -> Result<DecodeBatch>;
-    /// Whether this executor implements [`Self::score`]. The default is `false` so an
-    /// executor that cannot expose a logits row advertises absence rather than a refusal
-    /// discovered only when a score is requested.
+    /// Whether this executor implements [`Self::score`]. The default is `false`, so an executor
+    /// that cannot expose a logits row advertises absence rather than refusing on a score request.
     fn supports_score(&self) -> bool {
         false
     }
@@ -669,9 +667,9 @@ pub(crate) trait ExecutorOps {
     }
     /// Clears transient routing and draft state at a turn boundary.
     fn boundary(&mut self, st: &mut Self::Session);
-    /// The number of prompt tokens that one worker piece feeds when this executor plans its own
-    /// chunks. The worker refreshes this hint between pieces. `None` means the caller's
-    /// fallback; `Some(0)` is invalid and is checked at startup and between pieces.
+    /// The number of prompt tokens that one worker piece feeds for an executor that plans its own
+    /// chunks. The worker refreshes this hint between pieces. `None` means the caller's fallback.
+    /// `Some(0)` is invalid and is checked at startup and between pieces.
     fn prefill_piece(&self) -> Option<usize> {
         None
     }
@@ -692,20 +690,20 @@ pub(crate) trait ExecutorOps {
     fn expert_placement(&self) -> Option<&super::expert_placement::ExpertPlacement> {
         None
     }
-    /// What a ready executor serves without because device memory was short when it was
-    /// built, in its own words. `None` is the planned resident path. The worker publishes it
-    /// once, after the build, and `/v1/engines` carries a `Some` as the row's `degradation`.
+    /// What a ready executor serves without because device memory was short at build time, in its
+    /// own words. `None` is the planned resident path. The worker publishes it once, after the
+    /// build, and `/v1/engines` carries a `Some` as the row's `degradation`.
     fn residency_degradation(&self) -> Option<String> {
         None
     }
     /// The limits of this executor's prefix store: how many pinned roots and how many LRU entries
-    /// it holds. The worker asks once per job and plans its save points with the answer: it emits a
-    /// root point only when `roots > 0`, so a job with a root boundary behaves like a job without
-    /// one on an engine that keeps no roots. It emits periodic points only when `entries >= 2`,
+    /// it holds. The worker asks once per job and plans its save points with the answer. It emits a
+    /// root point only for `roots > 0`. Thus a job with a root boundary behaves like a job without
+    /// one on an engine that keeps no roots. It emits periodic points only for `entries >= 2`,
     /// because with one entry the tip would replace a periodic entry at once. The default is a
     /// store of zero roots and one entry. An executor that enables the set overrides this method
-    /// and must answer with the limits of its own store (the Qwen3.6 engine will answer two roots
-    /// and six entries).
+    /// and must answer with its own store's limits. The Qwen3.6 engine will answer two roots
+    /// and six entries.
     fn prefix_limits(&self) -> StoreLimits {
         StoreLimits::default()
     }
@@ -716,51 +714,53 @@ pub(crate) trait ExecutorOps {
     fn prefix_store_active(&self) -> bool {
         self.prefix_limits().entries > 0
     }
-    /// The block prefix-match spacing (default ON): `None` only on the fail-safe rollback (a
-    /// set value keeps the feature on solely for `1`/`true`/`on`, trimmed and case-folded;
-    /// everything else, including non-UTF-8, disables); `Some(tokens)` cuts one rolling
+    /// The block prefix-match spacing (default ON). `None` applies only on the fail-safe rollback.
+    /// A set value keeps the feature on solely for `1`/`true`/`on`, trimmed and case-folded.
+    /// Everything else, including non-UTF-8, disables the feature. `Some(tokens)` cuts one rolling
     /// intermediate entry per stored path at the last block boundary below the tip. Each stored
     /// path holds at most one rolling Block. A protected store may retain a recent longer Block
-    /// instead of a shorter replacement. The default reads `ENGINESRV_PREFIX_BLOCK_MATCH` and
-    /// `ENGINESRV_PREFIX_BLOCK_TOKENS` once; a test fake overrides this to control the spacing
+    /// instead of a shorter replacement. The default reads `ENGINESRV_PREFIX_BLOCK_MATCH`
+    /// and `ENGINESRV_PREFIX_BLOCK_TOKENS` once. A test fake overrides this to control the spacing
     /// without the environment.
     fn prefix_block_spacing(&self) -> Option<usize> {
         crate::family::session::prefix_block_spacing()
     }
-    /// Alignment granularity required for saved tip checkpoints when reuse is lattice-aligned, or
-    /// `None` when any token boundary may be persisted directly.
+    /// Alignment granularity required for saved tip checkpoints under lattice-aligned reuse,
+    /// or `None` to persist any token boundary directly.
     fn aligned_tip_checkpoint_piece(&self) -> Option<usize> {
         None
     }
     /// Lattice granularity enforced by [`Self::save_prefix`] (whether RAM-only or disk-backed),
-    /// or `None` when any token boundary may be saved directly.
+    /// or `None` to save any token boundary directly.
     fn prefix_lattice_piece(&self) -> Option<usize> {
         self.aligned_tip_checkpoint_piece()
     }
-    /// Exact KV / chunk feed multiple enforced below `prefix_len` before saving a scoring prefix
-    /// (`fed` tokens committed into the model, leaving `prefix_len - fed` tokens for the trailing
-    /// tail), or `None` when [`Self::prefix_lattice_piece`] alone applies.
+    /// Exact KV / chunk feed multiple enforced below `prefix_len` before saving a scoring prefix.
+    /// Feeding to that multiple commits `fed` tokens into the model, leaving `prefix_len - fed`
+    /// tokens for the trailing tail. It is `None`
+    /// where [`Self::prefix_lattice_piece`] alone applies.
     fn score_prefix_fed_align(&self) -> Option<usize> {
         None
     }
-    /// Saves the session as an entry of the engine's prefix store. `kind` names the save point:
-    /// `SaveKind::Root` a pinned root at the end of the first system message, `SaveKind::Periodic`
-    /// a periodic checkpoint of a long prompt, and `SaveKind::Tip` the last message boundary. `key`
-    /// holds the committed prompt tokens of the session. Returns `Ok(false)` when this executor
-    /// cannot save or when the memory plan denies the charge. It never changes the session.
-    /// Executors that keep no prefix state use this default.
+    /// Saves the session as an entry of the engine's prefix store. `kind` names the save point.
+    /// `SaveKind::Root` is a pinned root at the end of the first system message.
+    /// `SaveKind::Periodic` is a periodic checkpoint of a long prompt. `SaveKind::Tip` is the last
+    /// message boundary. `key` holds the committed prompt tokens of the session. Returns
+    /// `Ok(false)` for an executor that cannot save, or for a charge denied by the memory plan. It
+    /// never changes the session. Executors that keep no prefix state use this default.
     fn save_prefix(&mut self, _st: &Self::Session, _key: &[u32], _kind: SaveKind) -> Result<bool> {
         Ok(false)
     }
-    /// Replaces the reset session with the saved prefix state. It does so only when the saved key is
-    /// shorter than `prompt`, equals its first tokens, and comes from the current numeric path.
-    /// Returns the number of prompt tokens that the state covers, or 0 with the session unchanged.
+    /// Replaces the reset session with the saved prefix state. It does so only for a saved key
+    /// that is shorter than `prompt`, equals its first tokens, and comes from the current
+    /// numeric path. Returns the number of prompt tokens that the state covers, or 0 with the
+    /// session unchanged.
     fn restore_prefix(&mut self, _st: &mut Self::Session, _prompt: &[u32]) -> Result<usize> {
         Ok(0)
     }
     /// [`Self::restore_prefix`] for a job whose last message boundary is `tip` prompt tokens. The
-    /// worker calls this one. An executor whose restore depends on where the worker cuts the
-    /// prompt overrides it; the default does not read the tip.
+    /// worker calls this one. An executor whose restore depends on where the worker cuts the prompt
+    /// overrides it. The default does not read the tip.
     fn restore_prefix_under(
         &mut self,
         st: &mut Self::Session,
@@ -769,13 +769,12 @@ pub(crate) trait ExecutorOps {
     ) -> Result<usize> {
         self.restore_prefix(st, prompt)
     }
-    /// The prefix-store report of this executor, which the worker takes once per job after the
-    /// prefill and carries in `JobUsage`: the entries the store holds, the charged bytes of their
-    /// snapshots, the kind of the entry the job restored, and the prompt tokens shared with a
-    /// stored key beyond the restored prefix. Executors that keep no prefix report use this
-    /// default: `None`, and the request log then omits its four `prefix_*` keys even for a request
-    /// with a boundary (no false zeros). The Flash-Next executor keeps this default: it reports
-    /// nothing.
+    /// The prefix-store report of this executor, taken by the worker once per job after prefill
+    /// and carried in `JobUsage`. It lists the held entries, the charged bytes of their snapshots,
+    /// and the kind of the restored entry. It also lists the prompt tokens shared with a stored key
+    /// beyond the restored prefix. Executors that keep no prefix report use this default: `None`.
+    /// The request log then omits its four `prefix_*` keys even for a request with a boundary (no
+    /// false zeros). The Flash-Next executor keeps this default: it reports nothing.
     fn prefix_report(&self) -> Option<PrefixReport> {
         None
     }
@@ -784,12 +783,11 @@ pub(crate) trait ExecutorOps {
     fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
         Vec::new()
     }
-    /// The expert-bank admit-path counters of this executor, which the worker snapshots
-    /// before and after the prefill and logs as a per-request delta in `JobUsage`: admit
-    /// passes and misses, the miss and rows-per-expert route histograms, and the upload
-    /// bytes and wall time of the admit copy spans. Decode traffic never enters them.
-    /// Executors without an expert bank use this default: `None`, and the request log
-    /// omits the `prefill_bank_*` keys (no false zeros).
+    /// The expert-bank admit-path counters of this executor. The worker snapshots them
+    /// before and after prefill and logs a per-request delta in `JobUsage`. They hold admit passes
+    /// and misses, the miss and rows-per-expert route histograms, and the admit copy spans' upload
+    /// bytes and wall time. Decode traffic never enters them. Executors without an expert bank use
+    /// this default: `None`, and the request log omits the `prefill_bank_*` keys (no false zeros).
     fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
         None
     }
@@ -798,12 +796,12 @@ pub(crate) trait ExecutorOps {
     fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
         None
     }
-    /// Portable dormant KV recall and tiering snapshot when `FIFI_KV_DORMANT_RECALL=1` is armed
-    /// on this executor (`None` when dormant recall is off).
+    /// Portable dormant KV recall and tiering snapshot with `FIFI_KV_DORMANT_RECALL=1` armed on
+    /// this executor (`None` while dormant recall is off).
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         None
     }
-    /// Opt-in routed-MoE working-set heat and shadow eviction snapshot (`None` when off).
+    /// Opt-in routed-MoE working-set heat and shadow eviction snapshot (`None` while off).
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         None
     }
@@ -811,25 +809,25 @@ pub(crate) trait ExecutorOps {
     fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
         None
     }
-    /// Opt-in physical routed-MoE expert eviction controller snapshot (`None` when off).
+    /// Opt-in physical routed-MoE expert eviction controller snapshot (`None` while off).
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         None
     }
-    /// Active native KV representation label on this executor (`None` when unreported).
+    /// Active native KV representation label on this executor (`None` where unreported).
     fn kv_dtype_label(&self) -> Option<String> {
         None
     }
-    /// Active native KV transform on this executor ([`KvTransformMeta::NONE`] when untransformed).
+    /// Active native KV transform on this executor ([`KvTransformMeta::NONE`] where untransformed).
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         crate::family::kv_format::KvTransformMeta::NONE
     }
-    /// Evicts ONE of the engine's evictable prefix entries per the incremental denial order: dead
-    /// tips first, then redundant single-chain interior anchors, then anchor leaves, then branch
-    /// points (a shared header), oldest first within each tier; `protect` (the denied job's
-    /// restored anchor) goes last; roots stay pinned. Returns the number of bytes the eviction
-    /// released from the session budget, or `None` when no evictable entry remains - the caller's
-    /// eviction loop ends there and the denial stands for classification. Executors that keep no
-    /// prefix state use this default: nothing to free.
+    /// Evicts ONE of the engine's evictable prefix entries per the incremental denial order. Order:
+    /// dead tips first, then redundant single-chain interior anchors, then anchor leaves, then
+    /// branch points (a shared header), oldest first within each tier. `protect` (the denied job's
+    /// restored anchor) goes last. Roots stay pinned. Returns the bytes released from the session
+    /// budget, or `None` with no evictable entry remaining. On an empty result, the caller's
+    /// eviction loop ends and the denial stands for classification. Executors that keep no prefix
+    /// state use this default: nothing to free.
     // shortcut: the freed-byte count is not logged anywhere - the sched worker has no log
     // channel; log it where the server's request log lives when a failing test needs it.
     fn evict_one_prefix_entry(&mut self, _protect: Option<u64>) -> Option<u64> {
@@ -842,10 +840,10 @@ pub(crate) trait ExecutorOps {
     fn restored_anchor_of(&self, _st: &Self::Session) -> Option<u64> {
         None
     }
-    /// The entry a restart of `prompt` would restore first: an admission-rebuild eviction protects
-    /// it, because no session exists there to carry the lineage and the rebuild must not free the
-    /// very anchor its next attempt restores. Executors that keep no prefix state use this default:
-    /// no candidate.
+    /// The entry a restart of `prompt` would restore first. An admission-rebuild eviction protects
+    /// it for two reasons. No session exists there to carry the lineage. Also, the rebuild must not
+    /// free the very anchor its next attempt restores. Executors that keep no prefix state use this
+    /// default: no candidate.
     fn restore_candidate(&self, _prompt: &[u32]) -> Option<u64> {
         None
     }
@@ -856,7 +854,7 @@ pub(crate) trait ExecutorOps {
         false
     }
     /// Optional deadline until deferred idle background work (such as long-idle session parking)
-    /// becomes ready when no immediate background step is pending yet.
+    /// becomes ready with no immediate background step pending yet.
     fn next_background_wait(&self) -> Option<std::time::Duration> {
         None
     }
@@ -870,12 +868,12 @@ pub(crate) trait ExecutorOps {
     }
     /// Finishes the background work before the engine thread ends, within a bound.
     fn background_drain(&mut self) {}
-    /// True when this executor persists prefix snapshots to a durable disk tier (`kv_disk`).
+    /// True for an executor that persists prefix snapshots to a durable disk tier (`kv_disk`).
     fn has_disk_tier(&self) -> bool {
         false
     }
-    /// Starts an off-thread NVMe read + verification into the host `PrefixStore` when disk holds
-    /// a longer prefix of `prompt` than RAM, keeping disk I/O off the active decode worker.
+    /// Starts an off-thread NVMe read + check into the host `PrefixStore` for a disk prefix of
+    /// `prompt` longer than RAM. This keeps disk I/O off the active decode worker.
     fn start_async_disk_promote(
         &mut self,
         _prompt: &[u32],
@@ -897,8 +895,8 @@ pub(crate) trait ExecutorOps {
     /// Cancels all in-flight asynchronous NVMe promotions cleanly without deleting valid entries.
     fn cancel_async_disk_promote(&mut self) {}
     /// Starts an incremental copy-stream H2D prefix restore directly into `st`'s inactive device
-    /// buffers, returning `Ok(Some(covered))` when an async H2D restore is active or `Ok(None)`
-    /// to fall back to synchronous [`Self::restore_prefix_under`].
+    /// buffers. Returns `Ok(Some(covered))` for an active async H2D restore, or `Ok(None)` to fall
+    /// back to synchronous [`Self::restore_prefix_under`].
     fn begin_async_h2d_restore(
         &mut self,
         _st: &mut Self::Session,
@@ -908,7 +906,7 @@ pub(crate) trait ExecutorOps {
         Ok(None)
     }
     /// Advances an active copy-stream H2D restore by up to `max_chunks` pinned staging chunks.
-    /// Returns `Ok(true)` once the transfer has finished and been fenced onto the compute stream.
+    /// Returns `Ok(true)` after the transfer finishes and is fenced onto the compute stream.
     fn step_async_h2d_restore(
         &mut self,
         _st: &mut Self::Session,
@@ -962,11 +960,11 @@ pub(crate) trait ExecutorOps {
     ) -> Result<()> {
         Ok(())
     }
-    /// Shared atomic telemetry handle for `/metrics`, when parking or semantic anchors are armed.
+    /// Shared atomic telemetry handle for `/metrics`, with parking or semantic anchors armed.
     fn session_park_telemetry_arc(&self) -> Option<Arc<SessionParkTelemetry>> {
         None
     }
-    /// The execution owner's accounting publication point, when it owns one.
+    /// The execution owner's accounting publication point, where it owns one.
     fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
         None
     }
@@ -976,17 +974,17 @@ pub(crate) trait ExecutorOps {
     ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         None
     }
-    /// Shared physical NVMe budget (`KvDisk` + Honeycomb) owned by this executor, when armed.
+    /// Shared physical NVMe budget (`KvDisk` + Honeycomb) owned by this executor, while armed.
     fn shared_disk_budget(&mut self) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
         None
     }
     /// The largest prompt, in tokens, that the session budget could still admit for a fresh attempt
-    /// of `st`: the pool-derived effective ceiling, not the configured context limit. The worker
-    /// reports it as `PromptTooLong::limit_tokens` when an admission cannot be served even after
-    /// the eviction, so a client can compact to a size that fits. The ceiling counts the pool's
-    /// free bytes plus the bytes `st` itself would release on its next reset, because every attempt
-    /// begins from a reset session. `None` means the executor budgets nothing and reports no
-    /// ceiling.
+    /// of `st`. This is the pool-derived effective ceiling, not the configured context limit. The
+    /// worker reports it as `PromptTooLong::limit_tokens` for an unserved admission after eviction.
+    /// A client can then compact to a size that fits. The ceiling counts the pool's free bytes plus
+    /// the bytes `st` itself would release on its next reset. The reason is that every attempt
+    /// starts from a reset session. `None` means the executor budgets nothing and reports
+    /// no ceiling.
     fn pool_prompt_ceiling(&self, _st: &Self::Session) -> Option<u64> {
         None
     }
@@ -995,8 +993,8 @@ pub(crate) trait ExecutorOps {
         None
     }
     /// Whether in-flight cold-prefix coalescing (`FIFI_HONEYCOMB_COALESCE`) is qualified to be
-    /// enabled automatically on this executor and hardware when the environment override is unset.
-    /// Unqualified executors and devices keep the default `false` (opt-in via `=1`); qualified
+    /// enabled automatically on this executor and hardware with the environment override unset.
+    /// Unqualified executors and devices keep the default `false` (opt-in via `=1`). Qualified
     /// paths return `true` while honoring explicit `FIFI_HONEYCOMB_COALESCE=0` rollback.
     fn coalesce_qualified_default(&self) -> bool {
         false
@@ -1004,25 +1002,26 @@ pub(crate) trait ExecutorOps {
 }
 
 /// Runs one model state through the shared decode policy. With [`Self::with_reuse`], a request
-/// whose prompt begins like an earlier one starts from a kept state instead of position 0.
+/// whose prompt starts like an earlier one starts from a kept state instead of position 0.
 ///
 /// # Prompt reuse
 ///
-/// A reused request has the bits of a cold start: the same request, with the same boundary
-/// mark, served by this engine from an empty store. Chunks of more than a few rows give a row
-/// bits that depend on the chunk it sits in, so the two runs must cut the prompt alike. They do,
-/// because a state is kept only at a multiple of the worker's piece and put back only below the
-/// tip of the request:
+/// A reused request has the bits of a cold start. A cold start is the same request, with the
+/// same boundary mark, served by this engine from an empty store. Chunks of more than a few
+/// rows give a row bits that depend on the chunk it sits in. Thus the two runs must cut the
+/// prompt alike. They do for two reasons. A state is kept only at a multiple of the worker's
+/// piece. It is put back only below the tip of the request:
 ///
-/// - a cold start cuts every piece at a multiple of the piece below its tip, cuts once at the
-///   tip and starts its pieces again there;
-/// - a kept key is a multiple of the piece, so a cold start of any prompt whose tip lies above
-///   it ends a chunk there, and the pieces after a restore fall where the cold ones fall;
-/// - a key at or above the tip is not taken: the cold start would have cut at its tip below it.
+/// - a cold start cuts every piece at a multiple of the piece below its tip. It cuts once at
+///   the tip and starts its pieces again there.
+/// - a kept key is a multiple of the piece. Thus a cold start of any prompt with a tip above
+///   the key ends a chunk there. The pieces after a restore fall where the cold ones fall.
+/// - a key at or above the tip is not taken. The cold start would have cut at its tip below
+///   the key.
 ///
-/// The rows a cache holds by position stay on the device, so one sequence is held at a time.
-/// The model counts a generation up when a sequence starts at position 0, and a restore drops
-/// every longer entry before a row is written over.
+/// The rows a cache holds by position stay on the device, so one sequence is held at a time. The
+/// model counts a generation up as a sequence starts at position 0. A restore drops every longer
+/// entry before a row is written over.
 /// Both save paths refuse a key off the lattice with or without a disk tier (#521).
 fn aligned_piece_for(piece: Option<usize>, has_kept_bytes: bool) -> Option<usize> {
     if !has_kept_bytes {
@@ -1059,7 +1058,7 @@ struct Reuse {
     admit: HostAdmit,
     /// True while every prefill piece since reset or restore landed on the `piece` lattice.
     on_lattice: bool,
-    /// Opt-in persistent disk tier for spilling and promoting verified step checkpoints.
+    /// Opt-in persistent disk tier for spilling and promoting checked step checkpoints.
     disk_tier: Option<StepDiskTier>,
     /// The store's limits, reported to the worker by [`ExecutorOps::prefix_limits`].
     limits: StoreLimits,
@@ -1113,10 +1112,10 @@ impl<S: TokenStepper> SerialDecode<S> {
         self
     }
 
-    /// Turns prompt reuse on for a model that keeps its state. `piece` is the prompt piece of
-    /// the worker that drives this executor, `budget` the host bytes the kept states may take
-    /// together (`None` when the host's memory is unknown: each save then asks `admit` alone),
-    /// and `admit` the host admission of one more state.
+    /// Turns prompt reuse on for a model that keeps its state. `piece` is the prompt piece of the
+    /// worker that drives this executor. `budget` is the host bytes the kept states may take
+    /// together. (`None` applies for unknown host memory: each save then asks `admit` alone.)
+    /// `admit` is the host admission of one more state.
     pub(crate) fn with_reuse(self, piece: usize, budget: Option<u64>, admit: HostAdmit) -> Self {
         self.with_reuse_limits(piece, budget, admit, KEPT_LIMITS)
     }
@@ -1145,8 +1144,8 @@ impl<S: TokenStepper> SerialDecode<S> {
         self
     }
 
-    /// Enables recent-longer block protection on the underlying [`PrefixStore`] so a Tip save on a
-    /// turn that restored an earlier Tip preserves a rolling Block ancestor beside it.
+    /// Enables recent-longer block protection on the underlying [`PrefixStore`]. Thus a Tip save on
+    /// a turn that restored an earlier Tip preserves a rolling Block ancestor beside it.
     #[allow(
         dead_code,
         reason = "wired by rolling-block resume executors and tests"
@@ -1174,8 +1173,8 @@ impl<S: TokenStepper> SerialDecode<S> {
         self
     }
 
-    /// Overrides the rolling block spacing reported by [`ExecutorOps::prefix_block_spacing`] when
-    /// prompt reuse is armed.
+    /// Overrides the rolling block spacing reported by [`ExecutorOps::prefix_block_spacing`] with
+    /// prompt reuse armed.
     #[allow(
         dead_code,
         reason = "wired by rolling-block resume executors and tests"
@@ -1194,8 +1193,8 @@ impl<S: TokenStepper> SerialDecode<S> {
         self
     }
 
-    /// Attaches an opt-in persistent disk tier to an executor whose prompt reuse is enabled.
-    /// Leaves behavior untouched when prompt reuse is off.
+    /// Attaches an opt-in persistent disk tier to an executor whose prompt reuse is enabled. Leaves
+    /// behavior untouched while prompt reuse is off.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_disk_tier(mut self, mut tier: StepDiskTier) -> Self {
         if let Some(reuse) = self.reuse.as_mut() {
@@ -1205,7 +1204,7 @@ impl<S: TokenStepper> SerialDecode<S> {
         self
     }
 
-    /// Diagnostics counters of the attached disk tier, or `None` when the disk tier is off.
+    /// Diagnostics counters of the attached disk tier, or `None` while the disk tier is off.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn disk_tier_stats(&self) -> Option<StepDiskStats> {
         self.reuse
@@ -1259,10 +1258,10 @@ impl<S: TokenStepper> SerialDecode<S> {
     }
 }
 
-/// Validates `request` against `exec`'s context limit, resets `st`, optionally restores/saves
-/// the shared prompt prefix through `exec`'s existing prefix store when `!include_prompt_logprobs`,
-/// runs `run`, and invokes `exec.boundary(st)` on both `Ok` and `Err` so transient caches are
-/// always released.
+/// Checks `request` against `exec`'s context limit and resets `st`. For
+/// `!include_prompt_logprobs`, optionally restores/saves the shared prompt prefix through `exec`'s
+/// existing prefix store. Runs `run`, then invokes `exec.boundary(st)` on both `Ok` and `Err`
+/// so transient caches are always released.
 pub(crate) fn score_serial_session<E: ExecutorOps>(
     exec: &mut E,
     st: &mut E::Session,
@@ -1419,10 +1418,10 @@ fn score_prefix_save_at(prefix_len: usize, align: usize, fed_align: Option<usize
     prefix_len - (prefix_len % align)
 }
 
-/// Prefills `prompt[from..to]` in `piece` chunks. When `hold_pending` is true (`align == 1` with
-/// `score_prefix_fed_align`), the underlying `DecodeSession::prefill` holds one token pending so an
-/// empty session receives `piece + 1` tokens on chunk 0 to emit an exact `piece`-row batch; when
-/// `hold_pending` is false (including `SerialDecode` lattice executors with `align > 1`), every
+/// Prefills `prompt[from..to]` in `piece` chunks. For `hold_pending` true (`align == 1` with
+/// `score_prefix_fed_align`), the underlying `DecodeSession::prefill` holds one token pending.
+/// Thus an empty session receives `piece + 1` tokens on chunk 0 to emit an exact `piece`-row batch.
+/// For `hold_pending` false (including `SerialDecode` lattice executors with `align > 1`), every
 /// chunk stays within `piece` and preserves exact `align`-multiple history lengths.
 #[allow(clippy::too_many_arguments)]
 fn prefill_score_range<E: ExecutorOps>(
@@ -1711,9 +1710,9 @@ fn score_serial_compact_rows(
     )
 }
 
-/// Scores one prepared serial session through its existing [`TokenStepper`]. Validates the
-/// request length, sets the request budget, checks cancellation before feeding any prompt token,
-/// and runs the prompt/continuation row walk so every serial executor shares one scoring contract.
+/// Scores one prepared serial session through its existing [`TokenStepper`]. Checks the request
+/// length, sets the request budget, and checks cancellation before feeding any prompt token. Runs
+/// the prompt/continuation row walk so every serial executor shares one scoring contract.
 pub(crate) fn score_serial_rows(
     step: &mut impl TokenStepper,
     request: &ScoreRequest,
@@ -2210,9 +2209,9 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         }
     }
 
-    /// Keeps the state at `key` when a cold start of a longer prompt ends a chunk there. A
-    /// host without the room skips the save; the request is served the same. When an opt-in
-    /// disk tier is attached, eligible saves are queued for non-blocking background spill.
+    /// Keeps the state at `key` for a cold start of a longer prompt that ends a chunk there. A host
+    /// without the room skips the save. The request is served the same. With an opt-in disk tier
+    /// attached, eligible saves are queued for non-blocking background spill.
     fn save_prefix(&mut self, st: &Self::Session, key: &[u32], kind: SaveKind) -> Result<bool> {
         if self.step.has_direct_park_store() {
             let _ = st.prepare_prefix_save(key, self.step.fed())?;
@@ -2295,11 +2294,12 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         self.restore_prefix_under(st, prompt, prompt.len())
     }
 
-    /// Puts back the longest kept state whose key the prompt begins with below `tip`, and
-    /// drops every longer one when KV rows share one device buffer: the rest of the prompt is
-    /// written over the rows those describe. When a disk tier is attached and holds a strictly
-    /// longer admissible checkpoint than RAM, promotes it (full `StateSnapshot` when the stepper
-    /// supports it, otherwise `Kept` with checkpoint-aware evict-and-shorten) before restoring.
+    /// Puts back the longest kept state whose key the prompt starts with below `tip`. Drops
+    /// every longer state where KV rows share one device buffer: the rest of the prompt is
+    /// written over the rows those describe. For an attached disk tier holding a strictly longer
+    /// admissible checkpoint than RAM, promotes that checkpoint before restoring. Promotion uses
+    /// full `StateSnapshot` for a stepper that supports it, otherwise `Kept` with
+    /// checkpoint-aware evict-and-shorten.
     fn restore_prefix_under(
         &mut self,
         st: &mut Self::Session,
@@ -3016,9 +3016,9 @@ where
         }
     }
 
-    /// The wrapper is transparent for scoring too: the arm that is running owns both the
-    /// capability answer and the implementation, so a speculative arm that cannot expose a
-    /// logits row is not reported as a scoring executor.
+    /// The wrapper is transparent for scoring too. The arm that is running owns both the capability
+    /// answer and the implementation. Thus a speculative arm that cannot expose a logits row is not
+    /// reported as a scoring executor.
     fn supports_score(&self) -> bool {
         match self {
             Self::Plain(a) => a.supports_score(),
