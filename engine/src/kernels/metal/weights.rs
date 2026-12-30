@@ -2014,7 +2014,7 @@ mod tests {
         };
         let bundle = CassetteBundle::from_parts(manifest, payload).expect("bundle");
         let reg = Arc::new(Mutex::new(CassetteRegistry::default()));
-        reg.lock().unwrap().insert("c1", bundle).expect("insert");
+        reg.lock().unwrap().register("c1", bundle).expect("register");
         let mut weights = super::MetalWeights::from_map(map);
         let target = CassetteTargetMetadata {
             arch: None,
