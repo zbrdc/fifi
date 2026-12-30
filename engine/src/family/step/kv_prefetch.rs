@@ -1479,7 +1479,12 @@ mod tests {
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("create temp spill dir");
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&path)
+                .expect("create temp spill dir");
             Self(path)
         }
     }
