@@ -4091,7 +4091,7 @@ mod kv_request_tests {
         assert!(!resolve_short_direct_q8(None, true, Some((8, 6))));
         assert!(!resolve_short_direct_q8(None, false, Some((7, 5))));
         assert!(!resolve_short_direct_q8(None, false, None));
-        for off in ["0", "false", "off", "no", "bogus"] {
+        for off in ["0", "false", "off", "no", "", "yes", "bogus"] {
             assert!(
                 !resolve_short_direct_q8(Some(OsStr::new(off)), false, Some((8, 6))),
                 "{off:?} must disable discrete sm_86 default"
