@@ -666,6 +666,13 @@ mod tests {
         );
     }
 
+    /// Checks a reply body against the schema of the named response in the contract.
+    /// A path parameter is percent-encoded, because the pointer is part of a URI.
+    fn assert_contract(response: &str, body: &Value) {
+        let pointer = format!("/paths/{response}/content/application~1json/schema");
+        crate::server::contract::assert_pointer(&pointer, body);
+    }
+
     fn spawn_cassette_engine(
         max_seqs: usize,
         buf: Option<Arc<Mutex<Vec<u8>>>>,
@@ -745,6 +752,7 @@ mod tests {
         assert_no_store(&hdrs);
         let doc: Value = serde_json::from_slice(&raw).expect("json");
         assert_eq!(doc["enabled"], false);
+        assert_contract("~1v1~1cassettes/get/responses/200", &doc);
 
         for (method, uri, body) in [
             (
@@ -834,6 +842,27 @@ mod tests {
             let doc: Value = serde_json::from_slice(&raw).expect("json");
             assert_eq!(doc["id"], cid);
             assert_eq!(doc["patch_bytes"], 4);
+            assert_contract(
+                "~1v1~1engines~1%7Bid%7D~1cassettes/post/responses/201",
+                &doc,
+            );
+        }
+
+        for (uri, response) in [
+            ("/v1/cassettes", "~1v1~1cassettes/get/responses/200"),
+            (
+                "/v1/engines/e1/cassettes",
+                "~1v1~1engines~1%7Bid%7D~1cassettes/get/responses/200",
+            ),
+        ] {
+            let (st, _, raw) = testkit::send(
+                &app,
+                json_req(Method::GET, uri, Some(testkit::API_KEY), None),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let doc: Value = serde_json::from_slice(&raw).expect("json");
+            assert_contract(response, &doc);
         }
 
         // Seed chat_cache and verify activation clears it and mutates target slice.
@@ -853,9 +882,27 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let doc: Value = serde_json::from_slice(&raw).expect("json");
         assert_eq!(doc["active_id"], "cuda");
+        assert_contract(
+            "~1v1~1engines~1%7Bid%7D~1cassettes~1select/post/responses/200",
+            &doc,
+        );
         assert_eq!(doc["generation"], 1);
         assert_eq!(*mem.lock().expect("mem"), vec![0, 1, 9, 9, 9, 9, 6, 7]);
         assert_eq!(cache.stats().3, 0);
+
+        let (st, _, raw) = testkit::send(
+            &app,
+            json_req(
+                Method::GET,
+                "/v1/engines/e1/cassettes",
+                Some(testkit::API_KEY),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let doc: Value = serde_json::from_slice(&raw).expect("json");
+        assert_contract("~1v1~1engines~1%7Bid%7D~1cassettes/get/responses/200", &doc);
 
         // No-op re-select of already-active cassette must not clear chat_cache.
         cache.insert([2u8; 32], sample_cached_response());
@@ -946,12 +993,16 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let doc: Value = serde_json::from_slice(&raw).expect("json");
         assert!(doc["active_id"].is_null());
+        assert_contract(
+            "~1v1~1engines~1%7Bid%7D~1cassettes~1select/post/responses/200",
+            &doc,
+        );
         assert_eq!(doc["generation"], 3);
         assert_eq!(doc["snapshot_bytes"], 0);
         assert_eq!(*mem.lock().expect("mem"), base);
 
         for cid in ["cuda", "sql", "bad"] {
-            let (st, _, _) = testkit::send(
+            let (st, _, raw) = testkit::send(
                 &app,
                 json_req(
                     Method::DELETE,
@@ -962,6 +1013,11 @@ mod tests {
             )
             .await;
             assert_eq!(st, StatusCode::OK);
+            let doc: Value = serde_json::from_slice(&raw).expect("json");
+            assert_contract(
+                "~1v1~1engines~1%7Bid%7D~1cassettes~1%7Bcassette_id%7D/delete/responses/200",
+                &doc,
+            );
         }
 
         let (st, _, raw) = testkit::send(
@@ -1183,6 +1239,7 @@ mod tests {
         assert_eq!(st1, StatusCode::CREATED);
         let d1: Value = serde_json::from_slice(&raw1).expect("json");
         assert_eq!(d1["replaced"], false);
+        assert_contract("~1v1~1engines~1%7Bid%7D~1cassettes/post/responses/201", &d1);
 
         let (st2, _, raw2) = testkit::send(
             &app,
@@ -1197,6 +1254,7 @@ mod tests {
         assert_eq!(st2, StatusCode::OK);
         let d2: Value = serde_json::from_slice(&raw2).expect("json");
         assert_eq!(d2["replaced"], true);
+        assert_contract("~1v1~1engines~1%7Bid%7D~1cassettes/post/responses/200", &d2);
 
         // Selecting "ok" and attempting to overwrite it via POST returns 409 Conflict.
         let (st_sel, _, _) = testkit::send(
