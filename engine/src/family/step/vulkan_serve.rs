@@ -366,11 +366,15 @@ fn is_non_thinking_qwen_template_error(err: &EngError) -> bool {
     matches!(
         err,
         EngError::Checkpoint(msg)
-            if msg.starts_with("qwen protocol ")
-                && (msg.contains("produced identical output for thinking on and off")
-                    || msg.contains("does not honor open suffix")
-                    || msg.contains("does not emit")
-                    || msg.contains("requires token"))
+            if msg == "qwen protocol chat template produced identical output for thinking on and off"
+                || (msg.starts_with("qwen protocol chat template ")
+                    && ((msg.contains("does not honor open suffix ")
+                        && msg.ends_with(" under thinking toggle"))
+                        || ((msg.contains("does not emit ") || msg.contains("still emits "))
+                            && (msg.ends_with(" when thinking is on")
+                                || msg.ends_with(" when thinking is off")))))
+                || (msg.starts_with("qwen protocol requires token ")
+                    && msg.ends_with(" in the tokenizer vocabulary"))
     )
 }
 
@@ -384,6 +388,11 @@ fn load_vulkan_bundle(
         match load_bundle_with_protocol(gguf_path, tokenizer_dir, crate::family::QWEN_PROTOCOL) {
             Ok(bundle) => return Ok(bundle),
             Err(err) if is_non_thinking_qwen_template_error(&err) => {
+                tracing::warn!(
+                    arch,
+                    reason = %err.describe(),
+                    "vulkan_dense: falling back from QWEN_PROTOCOL to ChatProtocol::GENERIC for non-thinking template"
+                );
                 return load_bundle_with_protocol(gguf_path, tokenizer_dir, ChatProtocol::GENERIC);
             }
             Err(err) => return Err(err),
@@ -735,7 +744,20 @@ mod tests {
                 .to_owned()
         )));
         assert!(is_non_thinking_qwen_template_error(&EngError::Checkpoint(
+            "qwen protocol chat template does not honor open suffix \"<think>\" under thinking toggle"
+                .to_owned()
+        )));
+        assert!(is_non_thinking_qwen_template_error(&EngError::Checkpoint(
+            "qwen protocol chat template does not emit \"<think>\" when thinking is on".to_owned()
+        )));
+        assert!(is_non_thinking_qwen_template_error(&EngError::Checkpoint(
+            "qwen protocol chat template still emits \"<think>\" when thinking is off".to_owned()
+        )));
+        assert!(is_non_thinking_qwen_template_error(&EngError::Checkpoint(
             "qwen protocol requires token \"<think>\" in the tokenizer vocabulary".to_owned()
+        )));
+        assert!(!is_non_thinking_qwen_template_error(&EngError::Checkpoint(
+            "qwen protocol chat template does not emit \"<tool_call>\" in tool probe".to_owned()
         )));
         assert!(!is_non_thinking_qwen_template_error(&EngError::Checkpoint(
             "qwen protocol chat template failed thinking-on load probe: syntax".to_owned()
