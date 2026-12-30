@@ -1331,6 +1331,57 @@ pub(crate) fn shared_header(
     Ok(header)
 }
 
+/// The header for the identity digest of the checkpoint at `path`, read before its weights are
+/// open. A split set gives the merged header, in which every tensor carries its shard. A single
+/// file gives its one header. [`shared_header`] of the first shard alone leaves the later shards
+/// of a split set out of `gguf_identity_digest`.
+pub(crate) fn shared_identity_header(
+    path: &std::path::Path,
+    max_header_bytes: u64,
+) -> Result<std::sync::Arc<GgufHeader>, EngError> {
+    let first = shared_header(path, max_header_bytes)?;
+    let Some(split) = first.split().filter(|split| split.count > 1) else {
+        return Ok(first);
+    };
+    let name = super::shard_name_of(path).ok_or_else(|| {
+        EngError::Checkpoint(format!(
+            "{} is shard {} of a split GGUF set of {}, but its file name does not follow \
+             the <name>-00001-of-0000N.gguf pattern, so the other shards cannot be found",
+            path.display(),
+            split.no + 1,
+            split.count
+        ))
+    })?;
+    if u64::from(name.number) != split.no + 1 || u64::from(name.count) != split.count {
+        return Err(EngError::Checkpoint(format!(
+            "{}: the file name says shard {} of {}, the file's own split metadata says shard \
+             {} of {}",
+            path.display(),
+            name.number,
+            name.count,
+            split.no + 1,
+            split.count
+        )));
+    }
+    let mut headers = Vec::with_capacity(name.count as usize);
+    for number in 1..=name.count {
+        let shard_path = name.sibling(path, number);
+        if number != name.number && !shard_path.is_file() {
+            return Err(EngError::Checkpoint(format!(
+                "split GGUF set is incomplete: shard {number} of {} is missing ({})",
+                name.count,
+                shard_path.display()
+            )));
+        }
+        headers.push(
+            shared_header(&shard_path, max_header_bytes)?
+                .as_ref()
+                .clone(),
+        );
+    }
+    Ok(std::sync::Arc::new(GgufHeader::merge_split(headers)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::GgufType;

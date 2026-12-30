@@ -77,7 +77,7 @@ pub use gguf::{
     ArrayMeta, GgufHeader, GgufTensor, GgufType, MetaValue, MoeQuantClass, SMALL_VECTOR_BYTES,
     SplitInfo, VecDotQuant, check_split_set, sha256_hex, sha256_stream, verify_sha256,
 };
-pub(crate) use gguf::{hash_sampled_edges, shared_header};
+pub(crate) use gguf::{hash_sampled_edges, shared_header, shared_identity_header};
 pub(crate) use gguf_dequant::project_f32_rows;
 pub use gguf_dequant::{
     check_dequantizable, dequantize, dequantize_into, dequantize_nvfp4_expert_into,

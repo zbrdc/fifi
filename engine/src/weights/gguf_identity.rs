@@ -384,4 +384,36 @@ mod tests {
         assert_eq!(name_err.kind(), io::ErrorKind::InvalidData);
         assert!(name_err.to_string().contains("not a split shard"));
     }
+
+    #[test]
+    fn identity_header_before_the_open_covers_a_split_set_and_keeps_a_single_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p1, _, merged) = write_split_pair(&dir, "base", 7, 10);
+        let (p1_edit, _, _) = write_split_pair(&dir, "edit", 8, 10);
+        // The header of the first shard alone does not see the edit in the second shard.
+        let first = super::super::shared_header(&p1, 1 << 20).unwrap();
+        let first_of_edit = super::super::shared_header(&p1_edit, 1 << 20).unwrap();
+        assert_eq!(
+            gguf_identity_digest(&first, &p1, None).unwrap(),
+            gguf_identity_digest(&first_of_edit, &p1_edit, None).unwrap()
+        );
+        let header = super::super::shared_identity_header(&p1, 1 << 20).unwrap();
+        let base = gguf_identity_digest(&header, &p1, None).unwrap();
+        assert_eq!(base, gguf_identity_digest(&merged, &p1, None).unwrap());
+        let edited = super::super::shared_identity_header(&p1_edit, 1 << 20).unwrap();
+        assert_ne!(base, gguf_identity_digest(&edited, &p1_edit, None).unwrap());
+
+        let single = dir.path().join("single.gguf");
+        std::fs::write(&single, model(7)).unwrap();
+        let one = super::super::shared_identity_header(&single, 1 << 20).unwrap();
+        assert_eq!(
+            gguf_identity_digest(&one, &single, None).unwrap(),
+            gguf_identity_digest(
+                &super::super::shared_header(&single, 1 << 20).unwrap(),
+                &single,
+                None
+            )
+            .unwrap()
+        );
+    }
 }

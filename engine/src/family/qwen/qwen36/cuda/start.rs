@@ -1070,7 +1070,7 @@ pub(crate) fn start_shared_step(
         max_header_bytes: 32 << 20,
         max_tensor_bytes: 8 << 30,
     };
-    let header = crate::weights::shared_header(&gguf, limits.max_header_bytes)?;
+    let header = crate::weights::shared_identity_header(&gguf, limits.max_header_bytes)?;
     // The disk tier the saved prefixes are kept on, when it is effectively on. The shared step
     // does not verify a pinned full-file digest, so none enters the entries' names.
     let disk = crate::family::step::state_disk::DiskPlan::of(disk_plan(settings)?, || {

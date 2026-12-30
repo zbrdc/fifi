@@ -1887,7 +1887,7 @@ pub(crate) fn select_explicit_gguf_card_reuse(
     };
     let plain_reuse = prefix_reuse.then_some(crate::family::executor::KEPT_LIMITS);
     let disk = if pooled && prefix_reuse {
-        let header = crate::weights::shared_header(gguf_path, max_header_bytes)?;
+        let header = crate::weights::shared_identity_header(gguf_path, max_header_bytes)?;
         explicit_gguf_disk_plan(
             label,
             family_dir,

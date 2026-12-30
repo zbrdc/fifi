@@ -21,7 +21,7 @@ use crate::{
     tokenizer::tekken::{bundle_from_tekken_dir_with_template, bundle_from_tekken_for_gguf},
     weights::{
         GgufWeights, Hidden, MetaValue, gguf_identity_digest, pack_digest_with_manifests,
-        sha256_hex, shared_header,
+        sha256_hex, shared_header, shared_identity_header,
     },
 };
 
@@ -138,7 +138,7 @@ pub fn start_engine(
             if prefix_reuse {
                 match &backend {
                     Backend::Gguf(file) => {
-                        let header = shared_header(file, LIMITS.max_header_bytes)?;
+                        let header = shared_identity_header(file, LIMITS.max_header_bytes)?;
                         sha256_hex(&gguf_identity_digest(&header, file, None).map_err(|e| {
                             EngError::Checkpoint(format!("nemochonk identity: {e}"))
                         })?)
