@@ -1171,6 +1171,26 @@ where
     }
 }
 
+/// Reports whether a [`TokenStepper`] overrides [`TokenStepper::feed_rows`] with a bulk path.
+///
+/// [`RowFeedStep::forward_rows`] sends one `tracing::debug!` event (`reason = "serial"`, `rows`)
+/// for a multi-token serial fallback. It skips the event for zero or one token and omits token ids.
+#[cfg(any(test, feature = "native-cuda"))]
+trait RowFeedStep: TokenStepper {
+    const BULK_FEED_ROWS: bool = false;
+
+    fn forward_rows(&mut self, tokens: &[u32]) -> Result<()> {
+        let (operation, rows) = (Self::OPERATION, tokens.len());
+        if rows > 1 && !Self::BULK_FEED_ROWS {
+            tracing::debug!(operation, reason = "serial", rows);
+        }
+        TokenStepper::feed_rows(self, tokens)
+    }
+}
+
+#[cfg(any(test, feature = "native-cuda"))]
+impl<D: TokenDevice, F: TokenFeeds> RowFeedStep for TokenDriver<D, F> {}
+
 #[cfg(feature = "native-cuda")]
 impl<D, F> DeviceStep for FlashDeviceStep<D, F>
 where
@@ -1189,10 +1209,7 @@ where
 
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<()> {
         self.at_position(pos);
-        for &token in tokens {
-            TokenStepper::feed(&mut self.driver, token)?;
-        }
-        Ok(())
+        self.driver.forward_rows(tokens)
     }
 
     fn logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>> {
@@ -1582,3 +1599,455 @@ pub(in super::super) mod chunk;
 pub(in super::super) mod fakes;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod feed_rows_tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+    use super::{RowFeedStep, TokenStepper};
+    use crate::EngError;
+
+    type Captured = Arc<Mutex<Vec<BTreeMap<String, String>>>>;
+
+    #[derive(Clone, Default)]
+    struct CaptureLayer {
+        events: Captured,
+    }
+
+    struct MapVisitor(BTreeMap<String, String>);
+
+    impl Visit for MapVisitor {
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_i64(&mut self, field: &Field, value: i64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let text = format!("{value:?}").trim_matches('"').to_string();
+            self.0.insert(field.name().to_string(), text);
+        }
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            let mut visitor = MapVisitor(BTreeMap::new());
+            event.record(&mut visitor);
+            if visitor.0.contains_key("reason") {
+                self.events.lock().unwrap().push(visitor.0);
+            }
+        }
+    }
+
+    fn capture_events<T>(body: impl FnOnce() -> T) -> (T, Vec<BTreeMap<String, String>>) {
+        let layer = CaptureLayer::default();
+        let captured = Arc::clone(&layer.events);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        // Keep a second live `Dispatch` so parallel tests cannot cache `Interest::never()`.
+        let _keep_multi_dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let out = tracing::dispatcher::with_default(&dispatch, || {
+            tracing::callsite::rebuild_interest_cache();
+            body()
+        });
+        let events = captured.lock().unwrap().clone();
+        (out, events)
+    }
+
+    #[derive(Default)]
+    struct BulkStepper {
+        bulk_calls: Vec<Vec<u32>>,
+        serial_calls: Vec<u32>,
+    }
+
+    impl TokenStepper for BulkStepper {
+        const OPERATION: &'static str = "fake_bulk";
+
+        fn feed(&mut self, token: u32) -> Result<(), EngError> {
+            self.serial_calls.push(token);
+            Ok(())
+        }
+
+        fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+            self.bulk_calls.push(tokens.to_vec());
+            Ok(())
+        }
+
+        fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
+            Ok(Vec::new())
+        }
+
+        fn fed(&self) -> usize {
+            self.bulk_calls.iter().map(Vec::len).sum()
+        }
+
+        fn reset(&mut self) -> Result<(), EngError> {
+            self.bulk_calls.clear();
+            self.serial_calls.clear();
+            Ok(())
+        }
+    }
+
+    impl RowFeedStep for BulkStepper {
+        const BULK_FEED_ROWS: bool = true;
+    }
+
+    #[derive(Default)]
+    struct SerialStepper {
+        serial_calls: Vec<u32>,
+        fail_on: Option<u32>,
+    }
+
+    impl TokenStepper for SerialStepper {
+        const OPERATION: &'static str = "fake_serial";
+
+        fn feed(&mut self, token: u32) -> Result<(), EngError> {
+            self.serial_calls.push(token);
+            if self.fail_on == Some(token) {
+                return Err(EngError::Backend {
+                    operation: Self::OPERATION,
+                    message: "injected failure".to_owned(),
+                });
+            }
+            Ok(())
+        }
+
+        fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
+            Ok(Vec::new())
+        }
+
+        fn fed(&self) -> usize {
+            self.serial_calls.len()
+        }
+
+        fn reset(&mut self) -> Result<(), EngError> {
+            self.serial_calls.clear();
+            self.fail_on = None;
+            Ok(())
+        }
+    }
+
+    impl RowFeedStep for SerialStepper {}
+
+    #[test]
+    fn forward_rows_reaches_bulk_override_once_and_stays_quiet() {
+        let mut stepper = BulkStepper::default();
+        let (res, events) = capture_events(|| stepper.forward_rows(&[4, 5, 4]));
+        res.unwrap();
+        assert_eq!(stepper.bulk_calls, vec![vec![4, 5, 4]]);
+        assert!(stepper.serial_calls.is_empty());
+        assert_eq!(stepper.fed(), 3);
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn forward_rows_logs_multi_row_serial_fallback_once_and_keeps_tail_quiet() {
+        let mut stepper = SerialStepper::default();
+        let (res, events) = capture_events(|| stepper.forward_rows(&[4, 5, 4]));
+        res.unwrap();
+        assert_eq!(stepper.serial_calls, vec![4, 5, 4]);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let keys: Vec<&str> = events[0].keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["operation", "reason", "rows"]);
+        assert_eq!(events[0]["operation"], "fake_serial");
+        assert_eq!(events[0]["reason"], "serial");
+        assert_eq!(events[0]["rows"], "3");
+
+        let (tail_res, tail_events) = capture_events(|| stepper.forward_rows(&[2]));
+        tail_res.unwrap();
+        let (empty_res, empty_events) = capture_events(|| stepper.forward_rows(&[]));
+        empty_res.unwrap();
+        assert_eq!(stepper.serial_calls, vec![4, 5, 4, 2]);
+        assert!(tail_events.is_empty(), "{tail_events:?}");
+        assert!(empty_events.is_empty(), "{empty_events:?}");
+    }
+
+    #[test]
+    fn forward_rows_serial_stops_at_first_error() {
+        let mut stepper = SerialStepper {
+            serial_calls: Vec::new(),
+            fail_on: Some(2),
+        };
+        let (res, events) = capture_events(|| stepper.forward_rows(&[1, 2, 3]));
+        assert!(matches!(res, Err(EngError::Backend { .. })));
+        assert_eq!(stepper.serial_calls, vec![1, 2]);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["rows"], "3");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    mod adapter {
+        use std::cell::Cell;
+
+        use super::capture_events;
+        use crate::EngError;
+        use crate::family::kv_disk::RecurrenceDescriptor;
+        use crate::family::mem::accounting_report::AccountingOwner;
+        use crate::family::qwen::flash_next::cuda::driver::fakes::{
+            FakeDevice, FakeFeeds, LOGITS, SAMPLER_VOCAB, STREAM, shape,
+        };
+        use crate::family::qwen::flash_next::cuda::driver::{
+            FlashDeviceStep, FlashStateDevice, StartSink, StartVectors, StateIo, StateSlot,
+            TokenDevice, TokenDriver, TokenFeeds, TokenFeedsFork,
+        };
+        use crate::family::step::snapshot::SnapshotShape;
+        use crate::family::step::stepper::DeviceStep;
+
+        #[derive(Default)]
+        struct ForkFeeds(FakeFeeds);
+
+        impl TokenFeeds for ForkFeeds {
+            fn begin(&mut self, token: u32) -> Result<StartVectors, EngError> {
+                self.0.begin(token)
+            }
+
+            fn ple_update(&mut self, token: u32, stream: &[f32]) -> Result<Vec<f32>, EngError> {
+                self.0.ple_update(token, stream)
+            }
+
+            fn reset(&mut self) {
+                self.0.reset();
+            }
+        }
+
+        impl TokenFeedsFork for ForkFeeds {
+            fn fork_fresh(&self) -> Self {
+                Self::default()
+            }
+        }
+
+        struct AdapterFake {
+            inner: FakeDevice,
+            poisoned: Cell<bool>,
+        }
+
+        impl AccountingOwner for AdapterFake {}
+
+        impl StartSink for AdapterFake {
+            fn write_step_params(&mut self, token: i32, pos: i32) -> Result<(), EngError> {
+                self.inner.write_step_params(token, pos)
+            }
+
+            fn write_stream(&mut self, stream: &[f32]) -> Result<(), EngError> {
+                self.inner.write_stream(stream)
+            }
+
+            fn write_ple_embedding(&mut self, embedding: &[f32]) -> Result<(), EngError> {
+                self.inner.write_ple_embedding(embedding)
+            }
+        }
+
+        impl TokenDevice for AdapterFake {
+            fn begin_token(&mut self) -> Result<(), EngError> {
+                self.inner.begin_token()
+            }
+
+            fn layers(
+                &mut self,
+                range: std::ops::Range<usize>,
+                pos: usize,
+            ) -> Result<(), EngError> {
+                self.inner.layers(range, pos)
+            }
+
+            fn read_stream(&mut self) -> Result<Vec<f32>, EngError> {
+                self.inner.read_stream()
+            }
+
+            fn write_stream_back(&mut self, stream: &[f32]) -> Result<(), EngError> {
+                self.inner.write_stream_back(stream)
+            }
+
+            fn head(&mut self) -> Result<(), EngError> {
+                self.inner.head()
+            }
+
+            fn read_logits(&mut self) -> Result<Vec<f32>, EngError> {
+                self.inner.read_logits()
+            }
+
+            fn check_health(&mut self) -> Result<(), EngError> {
+                self.inner.check_health()
+            }
+
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.poisoned.set(false);
+                self.inner.reset()
+            }
+        }
+
+        impl StateIo for AdapterFake {
+            fn read_fixed_state(&self) -> Result<Vec<(StateSlot, Vec<u8>)>, EngError> {
+                Ok(Vec::new())
+            }
+
+            fn fixed_state_bytes(&self) -> u64 {
+                0
+            }
+
+            fn write_fixed_state(&mut self, _: &[(StateSlot, Vec<u8>)]) -> Result<(), EngError> {
+                Ok(())
+            }
+
+            fn device_snapshot_shape(&self, _: usize) -> Option<Result<SnapshotShape, EngError>> {
+                Some(Ok(SnapshotShape {
+                    recurrent_kind: None,
+                    ring: None,
+                    record: None,
+                    extra_fixed: None,
+                    visits: Vec::new(),
+                    visit_transforms: Vec::new(),
+                    position_encoding: None,
+                    recurrence: RecurrenceDescriptor::stock(),
+                }))
+            }
+        }
+
+        impl FlashStateDevice for AdapterFake {
+            type StatePart = ();
+
+            fn new_state_part(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+
+            fn swap_state_part(&mut self, _: &mut ()) {}
+
+            fn state_bytes(&self) -> u64 {
+                0
+            }
+
+            fn embedding_rows(&self) -> usize {
+                SAMPLER_VOCAB
+            }
+
+            fn state_is_poisoned(&self) -> bool {
+                self.poisoned.get()
+            }
+
+            fn sync_stream(&self) -> Result<(), EngError> {
+                Ok(())
+            }
+        }
+
+        fn adapter() -> FlashDeviceStep<AdapterFake, ForkFeeds> {
+            let dev = AdapterFake {
+                inner: FakeDevice::default(),
+                poisoned: Cell::new(false),
+            };
+            let driver = TokenDriver::new(dev, ForkFeeds::default(), shape()).unwrap();
+            FlashDeviceStep::new(driver).unwrap()
+        }
+
+        #[test]
+        fn flash_device_step_feed_rows_nonzero_pos_multi_row_tail_and_logits() {
+            let mut step = adapter();
+
+            let (empty_res, empty_events) = capture_events(|| step.feed_rows(&[], 2));
+            empty_res.unwrap();
+            assert_eq!(step.driver.pos, 2);
+            assert!(step.driver.device.inner.log.is_empty());
+            assert!(empty_events.is_empty(), "{empty_events:?}");
+
+            // Positions 2 and 3 with distinct tokens so order and position are observable.
+            let (multi_res, multi_events) = capture_events(|| step.feed_rows(&[4, 5], 2));
+            multi_res.unwrap();
+            assert_eq!(step.driver.pos, 4);
+            assert_eq!(
+                step.driver.feeds.0.updates,
+                vec![(4, vec![11.0; STREAM]), (5, vec![14.0; STREAM])]
+            );
+            assert_eq!(step.driver.device.inner.stream, vec![27.5; STREAM]);
+            assert_eq!(multi_events.len(), 1, "{multi_events:?}");
+            let keys: Vec<&str> = multi_events[0].keys().map(String::as_str).collect();
+            assert_eq!(keys, vec!["operation", "reason", "rows"]);
+            assert_eq!(multi_events[0]["operation"], "flash_next_cuda");
+            assert_eq!(multi_events[0]["reason"], "serial");
+            assert_eq!(multi_events[0]["rows"], "2");
+
+            // Singleton tail at position 4 stays quiet.
+            let (tail_res, tail_events) = capture_events(|| step.feed_rows(&[1], 4));
+            tail_res.unwrap();
+            assert_eq!(step.driver.pos, 5);
+            assert_eq!(step.driver.feeds.0.updates.len(), 3);
+            assert_eq!(step.driver.feeds.0.updates[2], (1, vec![12.0; STREAM]));
+            assert_eq!(step.driver.device.inner.stream, vec![27.5; STREAM]);
+            assert!(tail_events.is_empty(), "{tail_events:?}");
+
+            // Final logits at position 5: 2 + (1+5 + 2+5) + 0.5 + (3+5 + 4+5) = 32.5 per element.
+            let logits = step.logits(2, 5).unwrap();
+            assert_eq!(logits.len(), LOGITS);
+            for (i, value) in logits.iter().enumerate() {
+                assert_eq!(*value, 32.5 * i as f32);
+            }
+            let params: Vec<&str> = step
+                .driver
+                .device
+                .inner
+                .log
+                .iter()
+                .filter(|line| line.starts_with("params "))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                params,
+                vec!["params 4 2", "params 5 3", "params 1 4", "params 2 5"]
+            );
+        }
+
+        #[test]
+        fn flash_device_step_feed_rows_stops_at_first_host_error() {
+            let mut step = adapter();
+            step.driver.feeds.0.fail_begin = Some(5);
+            let (res, events) = capture_events(|| step.feed_rows(&[4, 5, 1], 1));
+            assert!(matches!(res, Err(EngError::Checkpoint(_))));
+            assert_eq!(step.driver.pos, 2);
+            assert!(!step.driver.poisoned);
+            assert_eq!(step.driver.feeds.0.updates, vec![(4, vec![9.0; STREAM])]);
+            let params: Vec<&str> = step
+                .driver
+                .device
+                .inner
+                .log
+                .iter()
+                .filter(|line| line.starts_with("params "))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(params, vec!["params 4 1"]);
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0]["rows"], "3");
+        }
+
+        #[test]
+        fn flash_device_step_feed_rows_stops_and_poisons_on_first_device_error() {
+            let mut step = adapter();
+            step.driver.device.inner.fail = Some("layers");
+            let (res, events) = capture_events(|| step.feed_rows(&[4, 5, 1], 1));
+            assert!(matches!(res, Err(EngError::Backend { .. })));
+            assert_eq!(step.driver.pos, 1);
+            assert!(step.driver.poisoned);
+            assert!(step.driver.feeds.0.updates.is_empty());
+            let params: Vec<&str> = step
+                .driver
+                .device
+                .inner
+                .log
+                .iter()
+                .filter(|line| line.starts_with("params "))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(params, vec!["params 4 1"]);
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0]["rows"], "3");
+        }
+    }
+}
