@@ -9159,17 +9159,14 @@ mod tests {
         assert_eq!(doc["effective_physical"]["backed_bytes"], 4 * GIB);
     }
 
-    #[test]
-    fn hot_path_100k_updates_and_snapshots_perform_zero_heap_allocations_with_bounded_overhead() {
-        // First self-check that the thread-local allocator probe catches real allocations.
-        {
-            let probe_check = ThreadAllocGuard::start();
-            let v: Vec<u64> = black_box(vec![1, 2, 3, 4]);
-            let (allocs, bytes) = probe_check.counts();
-            assert!(allocs >= 1 && bytes >= 32, "probe must catch Vec alloc");
-            drop(v);
-        }
+    /// The run of the hot path that the two tests below measure: one snapshot per twelve
+    /// updates, 130,000 operations in total.
+    const HOT_PATH_UPDATE_ITERS: u64 = 120_000;
+    const HOT_PATH_SNAPSHOT_STRIDE: u64 = 12;
 
+    /// Runs the hot path under the thread-local allocation probe. Returns the heap allocations,
+    /// the allocated bytes and the nanoseconds per operation.
+    fn timed_hot_path() -> (u64, u64, f64) {
         let ledger = ResourceLedger::discrete(24 * GIB, 64 * GIB);
         // Warm once before measuring: on macOS pthread::Mutex lazily allocates its
         // 64 B OnceBox on the first lock() call, independent of steady-state updates.
@@ -9180,14 +9177,11 @@ mod tests {
             0,
         );
         let _ = black_box(ledger.snapshot());
-        const UPDATE_ITERS: u64 = 120_000;
-        const SNAPSHOT_STRIDE: u64 = 12; // 10,000 full snapshots + 120,000 updates = 130,000 ops
-
         let guard = ThreadAllocGuard::start();
         let t0 = Instant::now();
         let mut checksum = 0u64;
 
-        for i in 0..UPDATE_ITERS {
+        for i in 0..HOT_PATH_UPDATE_ITERS {
             let cat = ResourceCategory::ALL[(i as usize) % ResourceCategory::COUNT];
             let dom = if (i & 1) == 0 {
                 PhysicalMemoryDomain::DiscreteDevice
@@ -9199,7 +9193,7 @@ mod tests {
             ledger.set_live_bytes(dom, cat, bytes / 2);
             let _ = ledger.add_credits(dom, cat, 4096);
             let _ = ledger.sub_credits(dom, cat, 4096);
-            if i.is_multiple_of(SNAPSHOT_STRIDE) {
+            if i.is_multiple_of(HOT_PATH_SNAPSHOT_STRIDE) {
                 let snap = black_box(ledger.snapshot());
                 checksum = checksum.wrapping_add(snap.effective_physical.backed_bytes);
             }
@@ -9210,21 +9204,43 @@ mod tests {
         drop(guard);
 
         black_box(checksum);
-        assert_eq!(
-            allocs, 0,
-            "expected 0 heap allocations in hot path over {UPDATE_ITERS} updates, got {allocs} ({alloc_bytes} B)"
-        );
-        assert_eq!(alloc_bytes, 0);
-
-        let total_ops = UPDATE_ITERS + (UPDATE_ITERS / SNAPSHOT_STRIDE);
+        let total_ops = HOT_PATH_UPDATE_ITERS + (HOT_PATH_UPDATE_ITERS / HOT_PATH_SNAPSHOT_STRIDE);
         let ns_per_op = elapsed.as_nanos() as f64 / total_ops as f64;
         eprintln!(
-            "resource_ledger_hot_path: ops={total_ops} (updates={UPDATE_ITERS}, snapshots={}), elapsed_ms={:.3}, ns_per_op={ns_per_op:.2}, heap_allocs={allocs}",
-            UPDATE_ITERS / SNAPSHOT_STRIDE,
+            "resource_ledger_hot_path: ops={total_ops} (updates={HOT_PATH_UPDATE_ITERS}, snapshots={}), elapsed_ms={:.3}, ns_per_op={ns_per_op:.2}, heap_allocs={allocs}",
+            HOT_PATH_UPDATE_ITERS / HOT_PATH_SNAPSHOT_STRIDE,
             elapsed.as_secs_f64() * 1000.0
         );
-        // Unoptimized debug or contended CI containers still easily stay well under 5,000 ns/op;
-        // release builds run in ~15-60 ns/op.
+        (allocs, alloc_bytes, ns_per_op)
+    }
+
+    #[test]
+    fn hot_path_100k_updates_and_snapshots_perform_zero_heap_allocations() {
+        // First self-check that the thread-local allocator probe catches real allocations.
+        {
+            let probe_check = ThreadAllocGuard::start();
+            let v: Vec<u64> = black_box(vec![1, 2, 3, 4]);
+            let (allocs, bytes) = probe_check.counts();
+            assert!(allocs >= 1 && bytes >= 32, "probe must catch Vec alloc");
+            drop(v);
+        }
+
+        let (allocs, alloc_bytes, _) = timed_hot_path();
+        assert_eq!(
+            allocs, 0,
+            "expected 0 heap allocations in hot path over {HOT_PATH_UPDATE_ITERS} updates, got {allocs} ({alloc_bytes} B)"
+        );
+        assert_eq!(alloc_bytes, 0);
+    }
+
+    #[test]
+    #[ignore = "time bound needs an exclusive CPU slot (#560), run from engine/: fifi-build --label fix-560-bound --max-sec 3600 --exclusive -- cargo test --locked --lib -- --ignored --exact --nocapture family::mem::resource_ledger::tests::hot_path_overhead_stays_under_5000_ns_per_op"]
+    fn hot_path_overhead_stays_under_5000_ns_per_op() {
+        // An unoptimized build on an idle host measures 1,600-1,700 ns/op and a release build
+        // 15-60 ns/op. The same unoptimized build measured 8,300-10,000 ns/op with zero
+        // allocations during a parallel host suite run (#560), so the bound runs only under
+        // controlled admission.
+        let (_, _, ns_per_op) = timed_hot_path();
         assert!(
             ns_per_op < 5_000.0,
             "hot-path ResourceLedger overhead {ns_per_op:.2} ns/op exceeded 5,000 ns/op bound"
