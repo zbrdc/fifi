@@ -2416,12 +2416,12 @@ mod batched_decode_parity {
     }
 
     impl SyntheticCheckpoint {
-        fn new(poison_unembed: bool) -> Self {
+        fn new(poison_embed: bool) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let mut b = TensorBuilder::new();
             // All BF16 / U8 / F8_E4M3 tensors first so F32 tensors stay aligned with zero gaps.
             for name in ["model.llm.embed.weight", "model.llm.unembed.weight"] {
-                if poison_unembed && name == "model.llm.unembed.weight" {
+                if poison_embed && name == "model.llm.embed.weight" {
                     let nan_bytes = 0x7fc0u16.to_le_bytes();
                     let mut raw = Vec::with_capacity(VOCAB * HIDDEN * 2);
                     for _ in 0..(VOCAB * HIDDEN) {
@@ -2692,8 +2692,8 @@ mod batched_decode_parity {
     }
 
     #[test]
-    fn inkling_metal_serial_part_nan_unembed_poisons_failed_part() {
-        const CHILD: &str = "family::inkling::metal_qual::batched_decode_parity::inkling_metal_serial_part_nan_unembed_poisons_failed_part";
+    fn inkling_metal_serial_part_nan_embed_poisons_failed_part() {
+        const CHILD: &str = "family::inkling::metal_qual::batched_decode_parity::inkling_metal_serial_part_nan_embed_poisons_failed_part";
         use crate::family::inkling::inkling2::CpuForward;
         use crate::family::step::metal_pooled::SerialPartStepper;
 
@@ -2706,18 +2706,32 @@ mod batched_decode_parity {
         let mut p0 = SerialPartStepper::new_part(&mut fwd, 16).expect("p0");
         let mut p1 = SerialPartStepper::new_part(&mut fwd, 16).expect("p1");
         let err = SerialPartStepper::step_parts_logits(&mut fwd, &mut [&mut p0, &mut p1], &[1, 2])
-            .expect_err("NaN unembed must fail closed");
-        assert!(
-            !matches!(err, EngError::BadRequest(_)),
-            "expected backend/checkpoint error, got {err:?}"
-        );
+            .expect_err("NaN embed must fail closed");
+        let is_fallback_child = std::env::var_os("INKLING_POISON_FALLBACK_CHILD").is_some();
+        if !is_fallback_child {
+            assert!(
+                matches!(
+                    err,
+                    EngError::Backend {
+                        operation: "inkling_metal_batched_decode",
+                        ..
+                    } | EngError::Checkpoint(_)
+                ),
+                "expected batched backend/checkpoint error, got {err:?}"
+            );
+        } else {
+            assert!(
+                !matches!(err, EngError::BadRequest(_)),
+                "expected non-BadRequest fallback error, got {err:?}"
+            );
+        }
         let err2 = SerialPartStepper::step_parts_logits(&mut fwd, &mut [&mut p0, &mut p1], &[1, 2])
             .expect_err("poisoned part must refuse reuse");
         assert!(
             matches!(err2, EngError::BadRequest(ref msg) if msg.contains("failed")),
             "expected failed-part refusal, got {err2:?}"
         );
-        if std::env::var_os("INKLING_POISON_FALLBACK_CHILD").is_none() {
+        if !is_fallback_child {
             let exe = std::env::current_exe().expect("test binary");
             let out = std::process::Command::new(exe)
                 .args(["--exact", CHILD, "--test-threads", "1", "--nocapture"])
