@@ -4942,8 +4942,11 @@ fn sliced_gate_plans_count_only_matching_whole_heads() {
     let bytes = (8 * Q8_0_BLOCK_BYTES) as u64;
     assert_eq!((q.bytes, g.bytes), (bytes, bytes));
     assert_eq!(gate_region(q, g, 2).unwrap(), (8, 64, bytes));
-    assert_eq!(local.index.len(), 1);
-    assert_eq!(local.index["q"], 0);
+    assert_eq!(local.gated, vec![(0, 1, 2)]);
+    assert!(local.fused.is_empty());
+    let skip: std::collections::HashSet<usize> =
+        local.gated.iter().map(|&(_, gate, _)| gate).collect();
+    assert_eq!(sequential_upload_order(&local.tensors, &skip), vec![0]);
     assert!(
         plan(&both, true).is_err(),
         "worker fusion remains unsupported"
