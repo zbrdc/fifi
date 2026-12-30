@@ -1367,6 +1367,7 @@ mod tests {
     use std::{fs::OpenOptions, io::Write, path::PathBuf};
 
     use super::*;
+    use crate::weights::host_backing::assert_admission_policy_refusal;
     use crate::weights::{dequantize, sha256_hex};
 
     const LIMITS: GgufLimits = GgufLimits {
@@ -2338,8 +2339,10 @@ mod tests {
         .expect("from_open_shards");
         let backing = match opened {
             Ok(b) => b,
-            Err(_) => {
-                // Provenance::Bare / non-Linux fallback check: switch-disabled path still works.
+            Err(reason) => {
+                assert_admission_policy_refusal(reason);
+                // The admission refused on this host: bare cgroup provenance, unified memory,
+                // headroom, or a non-Linux host. The switch-disabled path must still work.
                 assert_eq!(
                     weights.maybe_attach_host_backing(true),
                     ("cold_storage_fallback", Some("switch_disabled"), false)
@@ -2439,41 +2442,48 @@ mod tests {
 
         // When admitted backing is attached, independent region staging succeeds and exposes a
         // stable LogicalBackingId + sub_region taxonomy across worker lifetimes.
-        if let Ok(Ok(backing)) = SharedHostWeightBacking::from_open_shards(
+        let opened = SharedHostWeightBacking::from_open_shards(
             &weights.files,
             &weights.paths,
             &weights.file_lens,
             &weights.file_mtimes,
             false,
-        ) {
-            weights.attach_host_backing(Arc::clone(&backing));
-            let id = weights.host_backing_logical_id().expect("logical id");
-            let expert_id = id.sub_region(
-                0,
+        )
+        .expect("from_open_shards");
+        let backing = match opened {
+            Ok(backing) => backing,
+            Err(reason) => {
+                assert_admission_policy_refusal(reason);
+                return;
+            }
+        };
+        weights.attach_host_backing(Arc::clone(&backing));
+        let id = weights.host_backing_logical_id().expect("logical id");
+        let expert_id = id.sub_region(
+            0,
+            LogicalRegionKind::ExpertBlock {
+                layer: 0,
+                expert: 7,
+            },
+        );
+        assert_eq!(expert_id.short_hex(), id.short_hex());
+        let outcome = weights
+            .stage_tensor_region(
+                "blk.0.ffn_gate_exps.weight",
+                16 * 1024,
+                16 * 1024,
                 LogicalRegionKind::ExpertBlock {
                     layer: 0,
                     expert: 7,
                 },
-            );
-            assert_eq!(expert_id.short_hex(), id.short_hex());
-            let outcome = weights
-                .stage_tensor_region(
-                    "blk.0.ffn_gate_exps.weight",
-                    16 * 1024,
-                    16 * 1024,
-                    LogicalRegionKind::ExpertBlock {
-                        layer: 0,
-                        expert: 7,
-                    },
-                    &cancel,
-                )
-                .expect("region stage")
-                .expect("backing present");
-            assert_eq!(outcome.len, 16 * 1024);
-            assert!(!outcome.canceled);
-            assert!(weights.reclaim_host_backing() > 0);
-            assert!(weights.host_backing_logical_id().is_none());
-        }
+                &cancel,
+            )
+            .expect("region stage")
+            .expect("backing present");
+        assert_eq!(outcome.len, 16 * 1024);
+        assert!(!outcome.canceled);
+        assert!(weights.reclaim_host_backing() > 0);
+        assert!(weights.host_backing_logical_id().is_none());
     }
 
     #[test]

@@ -1255,6 +1255,25 @@ impl SharedHostWeightBacking {
     }
 }
 
+/// The canary of a test that goes on after the admission refused its shard set.
+/// The refusal must be one the admission policy gives a healthy set on this host.
+/// Any other reason fails the test instead of skipping its backed half (#471).
+/// A bad path, changed metadata or a guard that did not open is such a reason.
+#[cfg(test)]
+pub(crate) fn assert_admission_policy_refusal(reason: &str) {
+    assert!(
+        matches!(
+            reason,
+            "unverified_cgroup_provenance"
+                | "cgroup_room_insufficient"
+                | "host_spare_below_margin"
+                | "host_spare_insufficient_for_backing"
+                | "integrated_unified_memory_uses_cold_stream"
+        ) || (!cfg!(target_os = "linux") && reason == "host_facts_unavailable"),
+        "unexpected admission refusal: {reason}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1413,15 +1432,7 @@ mod tests {
         let backing = match opened {
             Ok(b) => b,
             Err(reason) => {
-                assert!(
-                    reason == "unverified_cgroup_provenance"
-                        || reason == "cgroup_room_insufficient"
-                        || reason == "host_spare_below_margin"
-                        || reason == "host_spare_insufficient_for_backing"
-                        || reason == "integrated_unified_memory_uses_cold_stream"
-                        || (!cfg!(target_os = "linux") && reason == "host_facts_unavailable"),
-                    "unexpected admission refusal: {reason}"
-                );
+                assert_admission_policy_refusal(reason);
                 // Still exercise the core SharedHostWeightBacking reader/staging/reclaim engine
                 // directly over MappedFile on every host the admission refused.
                 let mapped = vec![
