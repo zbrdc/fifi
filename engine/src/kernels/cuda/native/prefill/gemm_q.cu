@@ -49,6 +49,7 @@ WeightSpec weight_spec(int type) {
     case gguf::kIq1M:               return {256, gguf::Iq1M::kBlockBytes, kKGrid, 4u * gguf::Iq1M::kHostTabWords};
     case gguf::kQ2_0:               return {64, gguf::Q2_0::kBlockBytes, kKActGrid, 4u * gguf::Q2_0::kHostTabWords};
     case gguf::kQ4_0:               return {32, gguf::Q4_0::kBlockBytes, kKActGrid, 4u * gguf::Q4_0::kHostTabWords};
+    case gguf::kQ2K:                return {256, gguf::Q2K::kBlockBytes, kKGrid, 4u * gguf::Q2K::kHostTabWords};
     case gguf::kQ3K:                return {256, gguf::Q3K::kBlockBytes, kKGrid, 4u * gguf::Q3K::kHostTabWords};
     case gguf::kMxfp4:              return {32, gguf::Mxfp4::kBlockBytes, kKActGrid, 4u * gguf::Mxfp4::kHostTabWords};
     default:                        return {0, 0, 0, 0u};
@@ -283,6 +284,7 @@ static int launch_dense_impl(
                 req_err = gemm_q_ampere::typed_required_fixup_bytes<gemm_q_ampere::WeightType::NVFP4>(
                     args->n, args->k, args->m, dev.nsm, dev.device, &required);
                 break;
+            case gguf::kQ2K:
             case gguf::kQ3K:
             case gguf::kIq2Xxs:
             case gguf::kIq2Xs:
@@ -399,6 +401,12 @@ static int launch_dense_impl(
                 break;
             case gguf::kQ4_0:
                 err = gemm_q_ampere::launch_codebook_dense<gguf::Q4_0>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    args->table, args->table_bytes, args->n, args->k, args->m, args->ld,
+                    dev.nsm, dev.device, s);
+                break;
+            case gguf::kQ2K:
+                err = gemm_q_ampere::launch_codebook_dense<gguf::Q2K>(
                     args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
                     args->table, args->table_bytes, args->n, args->k, args->m, args->ld,
                     dev.nsm, dev.device, s);

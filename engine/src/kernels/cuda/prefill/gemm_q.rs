@@ -81,11 +81,12 @@ pub(crate) enum GemmQType {
     Q20,
     Mxfp4,
     Q40,
+    Q2K,
     Q3K,
 }
 
 impl GemmQType {
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::Q50,
         Self::Q80,
         Self::Q4K,
@@ -104,6 +105,7 @@ impl GemmQType {
         Self::Q20,
         Self::Mxfp4,
         Self::Q40,
+        Self::Q2K,
         Self::Q3K,
     ];
 
@@ -125,6 +127,9 @@ impl GemmQType {
 
     /// Maps a codebook / 2-bit [`QuantType`] served by `gemm_q_codebook.cuh` onto its `gemm_q`
     /// variant.
+    ///
+    /// `Q2_K` stays intentionally excluded (and out of [`Self::of`]) so [`Self::of_prefill`]
+    /// returns `None` until the kernel is GPU-qualified and promoted in a follow-up slice.
     pub(crate) fn of_codebook(ty: QuantType) -> Option<Self> {
         match ty {
             QuantType::Iq2Xxs => Some(Self::Iq2Xxs),
@@ -206,6 +211,7 @@ impl GemmQType {
             Self::Q20 => 42,
             Self::Mxfp4 => 39,
             Self::Q40 => 2,
+            Self::Q2K => 10,
             Self::Q3K => 11,
         }
     }
@@ -217,6 +223,7 @@ impl GemmQType {
             Self::Q4K
             | Self::Q5K
             | Self::Q6K
+            | Self::Q2K
             | Self::Q3K
             | Self::Iq2Xxs
             | Self::Iq2Xs
@@ -244,6 +251,7 @@ impl GemmQType {
             Self::Iq3Xxs => 98,
             Self::Iq1S => 50,
             Self::Q40 | Self::Iq4Nl | Self::Q20 => 18,
+            Self::Q2K => 84,
             Self::Q3K | Self::Iq3S => 110,
             Self::Iq2S => 82,
             Self::Iq4Xs => 136,

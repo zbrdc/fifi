@@ -51,6 +51,7 @@ WeightSpec weight_spec(int type) {
     case gguf::kIq1M:               return {256, gguf::Iq1M::kBlockBytes, kKGrid, 4u * gguf::Iq1M::kHostTabWords};
     case gguf::kQ2_0:               return {64, gguf::Q2_0::kBlockBytes, kKActGrid, 4u * gguf::Q2_0::kHostTabWords};
     case gguf::kQ4_0:               return {32, gguf::Q4_0::kBlockBytes, kKActGrid, 4u * gguf::Q4_0::kHostTabWords};
+    case gguf::kQ2K:                return {256, gguf::Q2K::kBlockBytes, kKGrid, 4u * gguf::Q2K::kHostTabWords};
     case gguf::kQ3K:                return {256, gguf::Q3K::kBlockBytes, kKGrid, 4u * gguf::Q3K::kHostTabWords};
     case gguf::kMxfp4:              return {32, gguf::Mxfp4::kBlockBytes, kKActGrid, 4u * gguf::Mxfp4::kHostTabWords};
     default:                        return {0, 0, 0, 0u};
@@ -653,6 +654,12 @@ extern "C" int inference_cuda_gemm_q_mmid(const inference_cuda_gemm_q_mmid_args 
                     args->table, args->table_bytes, args->expert_stride, args->n, args->k,
                     args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
                 break;
+            case gguf::kQ2K:
+                err = gemm_q_ampere::launch_codebook_mmid<gguf::Q2K>(
+                    args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
+                    args->table, args->table_bytes, args->expert_stride, args->n, args->k,
+                    args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
+                break;
             case gguf::kQ3K:
                 err = gemm_q_ampere::launch_codebook_mmid<gguf::Q3K>(
                     args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
@@ -726,6 +733,9 @@ extern "C" int inference_cuda_gemm_q_codebook_mmid_tile(
                 rows, n_experts, total_cols, m, compact));
         case gguf::kQ4_0:
             return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Q4_0>(
+                rows, n_experts, total_cols, m, compact));
+        case gguf::kQ2K:
+            return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Q2K>(
                 rows, n_experts, total_cols, m, compact));
         case gguf::kQ3K:
             return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Q3K>(

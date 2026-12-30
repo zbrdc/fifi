@@ -1,19 +1,21 @@
 /*
  * In-house Ampere INT8 Tensor Core Prefill GEMM (dense and grouped mmid) for
  * GGUF codebook and 2-bit weight formats:
- *   - K=256 super-blocks: Q3_K (11), IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ1_S (19),
- *     IQ3_S (21), IQ2_S (22), IQ4_XS (23), IQ1_M (29)
+ *   - K=256 super-blocks: Q2_K (10, default-off), Q3_K (11), IQ2_XXS (16), IQ2_XS (17),
+ *     IQ3_XXS (18), IQ1_S (19), IQ3_S (21), IQ2_S (22), IQ4_XS (23), IQ1_M (29)
  *   - K=128 grid blocks:  Q4_0 (2, 4x32B=72B), IQ4_NL (20, 4x32B=72B), Q2_0 (42, 2x64B=36B),
  *     MXFP4 (39, 4x32B=68B)
  *
  * Reuses the universal Q8_1 activation layout and shared sm_80+ primitives from
  * gemm_q_common.cuh and the exact window decoders from resident/gguf_decode.cuh:
  *   - Two-stage cp.async.cg.16 raw-to-SMEM loader (boundary-safe for any even block size)
- *   - All-256-thread CTA unpack directly to swizzled int8 + float scales
+ *   - All-256-thread CTA unpack directly to swizzled int8 + float scales (plus per-16
+ *     float mins for kHasMin types such as Q2_K)
  *   - Exact x8 packed int8 transform for IQ1_S/IQ1_M (+/-0.125 shift -> int8 in [-9, 9])
  *   - Fast mma.m16n8k32.s8 for 32-element-scaled types (Q4_0, IQ4_NL, Q2_0, MXFP4, IQ4_XS,
- *     IQ3_XXS, IQ3_S, IQ2_XXS, IQ1_S) and mma.m16n8k16.s8 for 16-element-scaled types (Q3_K,
- *     IQ2_XS, IQ2_S, IQ1_M)
+ *     IQ3_XXS, IQ3_S, IQ2_XXS, IQ1_S) and mma.m16n8k16.s8 for 16-element-scaled types (Q2_K,
+ *     Q3_K, IQ2_XS, IQ2_S, IQ1_M); kHasMin types compute per-16 activation qsum16 in-register
+ *     via mma.m16n8k16.s8 with A = 0x01010101u (zero extra SMEM or x_ds ABI changes)
  *   - Lookup tables ride by-value kernel arguments (never __constant__; see
  *     native/constant_bank_guard.rs) and are staged into SMEM once per CTA
  *     after grouped empty-tile early exit.
@@ -48,7 +50,7 @@ __host__ __device__ constexpr bool cb_k32_scale() {
 /* Native bytes loaded per row per step: 128 values for K=128 types, 256 values for K=256 types. */
 template <class T>
 __host__ __device__ constexpr int cb_step_bytes() {
-    static_assert(!T::kHasMin, "gemm_q_codebook does not support kHasMin types");
+    static_assert(!T::kHasMin || !cb_k32_scale<T>(), "kHasMin types require 16-element scaling");
     if constexpr (cb_is_k128<T>()) {
         static_assert(4 % T::kWinPerBlock == 0, "K=128 types must divide 4 windows evenly");
         constexpr int bytes = (4 / T::kWinPerBlock) * T::kBlockBytes;
@@ -91,12 +93,18 @@ __host__ __device__ constexpr int cb_swsc_bytes(int BM) {
     return BM * (cb_k32_scale<T>() ? 16 : 32);
 }
 
+template <class T>
+__host__ __device__ constexpr int cb_swmn_bytes(int BM) {
+    return T::kHasMin ? (BM * 32) : 0;
+}
+
 template <class T, int BM, int BN, int X_BUFS = 2, int RAW_BUFS_OVR = 0>
 __host__ __device__ constexpr size_t cb_smem_bytes() {
     static_assert(X_BUFS == 1 || X_BUFS == 2, "X_BUFS must be 1 or 2");
     constexpr int RAW_BUFS  = cb_raw_bufs<T>(BN, RAW_BUFS_OVR);
     constexpr int RAW_STAGE = BM * cb_raw_stride<T>();
-    constexpr int W_BYTES   = RAW_BUFS * RAW_STAGE + BM * 128 + cb_swsc_bytes<T>(BM);
+    constexpr int W_BYTES   = RAW_BUFS * RAW_STAGE + BM * 128 +
+                              cb_swsc_bytes<T>(BM) + cb_swmn_bytes<T>(BM);
     constexpr int X_BYTES   = X_BUFS * (BN * 128 + 4 * BN * static_cast<int>(sizeof(float)));
     constexpr int TAB_BYTES = T::kTabWords * 4;
     constexpr size_t main_b = static_cast<size_t>(W_BYTES + X_BYTES + TAB_BYTES);
@@ -132,7 +140,8 @@ __host__ __device__ constexpr bool cb_compact_wins_large_tc() {
 }
 
 static_assert(cb_compact_fits_2cta<gguf::Q4_0>() && cb_compact_fits_2cta<gguf::Iq4Nl>() &&
-              cb_compact_fits_2cta<gguf::Q2_0>() && cb_compact_fits_2cta<gguf::Q3K>() &&
+              cb_compact_fits_2cta<gguf::Q2_0>() && cb_compact_fits_2cta<gguf::Q2K>() &&
+              cb_compact_fits_2cta<gguf::Q3K>() &&
               cb_compact_fits_2cta<gguf::Iq4Xs>() && cb_compact_fits_2cta<gguf::Iq3Xxs>() &&
               cb_compact_fits_2cta<gguf::Iq3S>() && cb_compact_fits_2cta<gguf::Iq2Xxs>() &&
               cb_compact_fits_2cta<gguf::Iq2Xs>() && cb_compact_fits_2cta<gguf::Mxfp4>(),
@@ -354,6 +363,7 @@ template <class T, int BM, bool NO_UNROLL = false>
 __device__ __forceinline__ void unpack_w_cb_half(
         uint32_t *s_wq_u32,
         float *s_wsc,
+        float *s_wmn,
         const uint8_t *s_raw,
         const uint32_t *stab,
         uint32_t w_align,
@@ -384,6 +394,10 @@ __device__ __forceinline__ void unpack_w_cb_half(
             } else {
                 s_wsc[r * 8 + wi * 2 + 0] = 0.0f;
                 s_wsc[r * 8 + wi * 2 + 1] = 0.0f;
+                if constexpr (T::kHasMin) {
+                    s_wmn[r * 8 + wi * 2 + 0] = 0.0f;
+                    s_wmn[r * 8 + wi * 2 + 1] = 0.0f;
+                }
             }
             return;
         }
@@ -423,6 +437,10 @@ __device__ __forceinline__ void unpack_w_cb_half(
         } else {
             s_wsc[r * 8 + wi * 2 + 0] = wn.s0;
             s_wsc[r * 8 + wi * 2 + 1] = wn.s1;
+            if constexpr (T::kHasMin) {
+                s_wmn[r * 8 + wi * 2 + 0] = wn.m0;
+                s_wmn[r * 8 + wi * 2 + 1] = wn.m1;
+            }
         }
     };
     if constexpr (NO_UNROLL) {
@@ -459,9 +477,12 @@ __device__ __forceinline__ void process_codebook_tile(
     constexpr int M_TILES   = WM / 16;
     constexpr int N_TILES   = WN / 8;
     constexpr bool COMPACT_TILE = (BM == 128 && BN <= 64);
-    constexpr bool COMPACT_64   = GROUPED && (BM == 128) && (BN == 64);
+    constexpr bool COMPACT_64   = (GROUPED && (BM == 128) && (BN == 64)) ||
+                                  (T::kHasMin && (BM == 64) && (BN == 64));
     constexpr int K32_N_GRP = COMPACT_TILE ? 1 : ((N_TILES >= 8) ? 4 : N_TILES);
-    constexpr int K16_N_GRP = COMPACT_64 ? 1 : (COMPACT_TILE ? ((N_TILES >= 2) ? 2 : 1) : ((N_TILES >= 8) ? 2 : N_TILES));
+    constexpr int K16_N_GRP = COMPACT_64
+        ? 1
+        : (COMPACT_TILE ? ((N_TILES >= 2) ? 2 : 1) : ((N_TILES >= 8) ? 2 : N_TILES));
     static_assert(N_TILES % K32_N_GRP == 0 && N_TILES % K16_N_GRP == 0,
                   "MMA N-group size must divide N_TILES evenly");
 
@@ -471,13 +492,16 @@ __device__ __forceinline__ void process_codebook_tile(
     constexpr int UNPACK_BASE = RAW_BUFS * RAW_STAGE;
     constexpr int XQ_STAGE    = BN * 128;
     constexpr int XD_STAGE    = 4 * BN * static_cast<int>(sizeof(float));
-    constexpr int XQ_BASE     = UNPACK_BASE + BM * 128 + cb_swsc_bytes<T>(BM);
+    constexpr int XQ_BASE     = UNPACK_BASE + BM * 128 + cb_swsc_bytes<T>(BM) + cb_swmn_bytes<T>(BM);
     constexpr int XD_BASE     = XQ_BASE + X_BUFS * XQ_STAGE;
     constexpr int TAB_BASE    = XD_BASE + X_BUFS * XD_STAGE;
 
     auto sraw_ptr = [&](int b) -> uint8_t * { return smem + (RAW_BUFS == 2 ? b * RAW_STAGE : 0); };
     uint8_t *swq  = smem + UNPACK_BASE;
     float   *swsc = reinterpret_cast<float *>(smem + UNPACK_BASE + BM * 128);
+    float   *swmn = T::kHasMin
+        ? reinterpret_cast<float *>(smem + UNPACK_BASE + BM * 128 + cb_swsc_bytes<T>(BM))
+        : nullptr;
     auto sxq_ptr  = [&](int b) -> uint8_t * { return smem + XQ_BASE + (X_BUFS == 2 ? b * XQ_STAGE : 0); };
     auto sxd_ptr  = [&](int b) -> float *   { return reinterpret_cast<float *>(smem + XD_BASE + (X_BUFS == 2 ? b * XD_STAGE : 0)); };
     uint32_t *stab = reinterpret_cast<uint32_t *>(smem + TAB_BASE);
@@ -506,7 +530,7 @@ __device__ __forceinline__ void process_codebook_tile(
         }
     }
 
-    auto run_half = [&](const uint8_t *wq, const float *wsc,
+    auto run_half = [&](const uint8_t *wq, const float *wsc, const float *wmn,
                         const uint8_t *xq, const float *xd) {
         if constexpr (cb_k32_scale<T>()) {
             #pragma unroll 1
@@ -598,6 +622,16 @@ __device__ __forceinline__ void process_codebook_tile(
                     for (int k = 0; k < K16_N_GRP; ++k) {
                         const int ni = n0 + k;
                         int c0[M_TILES][4], c1[M_TILES][4];
+                        int qs0_0 = 0, qs0_1 = 0, qs1_0 = 0, qs1_1 = 0;
+                        if constexpr (T::kHasMin) {
+                            /* All-1s A computes exact per-16 activation int8 sums qsum16 in-register
+                             * without changing the universal per-32 x_ds ABI or staging s_xs16. */
+                            int dummy2, dummy3;
+                            mma_m16n8k16_s8(qs0_0, qs0_1, dummy2, dummy3,
+                                            0x01010101u, 0x01010101u, b0[k]);
+                            mma_m16n8k16_s8(qs1_0, qs1_1, dummy2, dummy3,
+                                            0x01010101u, 0x01010101u, b1[k]);
+                        }
                         #pragma unroll
                         for (int mi = 0; mi < M_TILES; ++mi) {
                             mma_m16n8k16_s8(c0[mi][0], c0[mi][1], c0[mi][2], c0[mi][3],
@@ -607,14 +641,29 @@ __device__ __forceinline__ void process_codebook_tile(
                         }
                         #pragma unroll
                         for (int mi = 0; mi < M_TILES; ++mi) {
-                            const float v0 = fmaf(static_cast<float>(c0[mi][0]), s0[mi].x,
-                                                  static_cast<float>(c1[mi][0]) * s0[mi].y);
-                            const float v1 = fmaf(static_cast<float>(c0[mi][1]), s0[mi].x,
-                                                  static_cast<float>(c1[mi][1]) * s0[mi].y);
-                            const float v2 = fmaf(static_cast<float>(c0[mi][2]), s1[mi].x,
-                                                  static_cast<float>(c1[mi][2]) * s1[mi].y);
-                            const float v3 = fmaf(static_cast<float>(c0[mi][3]), s1[mi].x,
-                                                  static_cast<float>(c1[mi][3]) * s1[mi].y);
+                            float v0 = fmaf(static_cast<float>(c0[mi][0]), s0[mi].x,
+                                            static_cast<float>(c1[mi][0]) * s0[mi].y);
+                            float v1 = fmaf(static_cast<float>(c0[mi][1]), s0[mi].x,
+                                            static_cast<float>(c1[mi][1]) * s0[mi].y);
+                            float v2 = fmaf(static_cast<float>(c0[mi][2]), s1[mi].x,
+                                            static_cast<float>(c1[mi][2]) * s1[mi].y);
+                            float v3 = fmaf(static_cast<float>(c0[mi][3]), s1[mi].x,
+                                            static_cast<float>(c1[mi][3]) * s1[mi].y);
+                            if constexpr (T::kHasMin) {
+                                /* Load per-16 mins inside the mi loop to avoid holding m0/m1 live
+                                 * across ldmatrix/MMA and keep 128-reg mb=2 kernels spill-free. */
+                                const int r0 = warp_m + mi * 16 + group_id;
+                                const float2 m0 = *reinterpret_cast<const float2 *>(wmn + r0 * 8 + g * 2);
+                                const float2 m1 = *reinterpret_cast<const float2 *>(wmn + (r0 + 8) * 8 + g * 2);
+                                v0 -= fmaf(static_cast<float>(qs0_0), m0.x,
+                                           static_cast<float>(qs1_0) * m0.y);
+                                v1 -= fmaf(static_cast<float>(qs0_1), m0.x,
+                                           static_cast<float>(qs1_1) * m0.y);
+                                v2 -= fmaf(static_cast<float>(qs0_0), m1.x,
+                                           static_cast<float>(qs1_0) * m1.y);
+                                v3 -= fmaf(static_cast<float>(qs0_1), m1.x,
+                                           static_cast<float>(qs1_1) * m1.y);
+                            }
                             acc[mi][ni][0] = fmaf(v0, dB[k].x, acc[mi][ni][0]);
                             acc[mi][ni][1] = fmaf(v1, dB[k].y, acc[mi][ni][1]);
                             acc[mi][ni][2] = fmaf(v2, dB[k].x, acc[mi][ni][2]);
@@ -648,14 +697,14 @@ __device__ __forceinline__ void process_codebook_tile(
             k128, tile_n, col_end, x_cols, x_cols_pad, tx);
     };
 
-    auto run_half_active = [&](const uint8_t *wq, const float *wsc,
+    auto run_half_active = [&](const uint8_t *wq, const float *wsc, const float *wmn,
                                const uint8_t *xq, const float *xd) {
         if constexpr (USE_HALF_N) {
             if (small_n && warp_n >= BN / 2) {
                 return;
             }
         }
-        run_half(wq, wsc, xq, xd);
+        run_half(wq, wsc, wmn, xq, xd);
     };
 
     if constexpr (X_BUFS == 1) {
@@ -667,7 +716,7 @@ __device__ __forceinline__ void process_codebook_tile(
         cp_async_commit();
         cp_async_wait<0>();
         __syncthreads();
-        unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
+        unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, swmn, sraw_ptr(0),
                                             stab, w_align, step_start, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
         __syncthreads();
 
@@ -681,7 +730,7 @@ __device__ __forceinline__ void process_codebook_tile(
                 issue_w_cb_raw<T, BM, COMPACT_64, W_EVICT_FIRST>(sraw_ptr(0), w, w_step, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
                 cp_async_commit();
             }
-            run_half_active(swq, swsc, sxq_ptr(0), sxd_ptr(0));
+            run_half_active(swq, swsc, swmn, sxq_ptr(0), sxd_ptr(0));
             if (has_next) {
                 __syncthreads();
                 issue_x_cb(sxq_ptr(0), sxd_ptr(0), kh_n);
@@ -693,7 +742,7 @@ __device__ __forceinline__ void process_codebook_tile(
                 }
                 const int w_step = cb_is_k128<T>() ? kh_n : (kh_n >> 1);
                 const int w_half = cb_is_k128<T>() ? 0 : (kh_n & 1);
-                unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
+                unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, swmn, sraw_ptr(0),
                                                     stab, w_align, w_step, w_half, tile_m, rows,
                                                     n_steps_total, row_mod, has_tail64, tx);
                 cp_async_wait<0>();
@@ -706,7 +755,7 @@ __device__ __forceinline__ void process_codebook_tile(
         cp_async_commit();
         cp_async_wait<0>();
         __syncthreads();
-        unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
+        unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, swmn, sraw_ptr(0),
                                             stab, w_align, step_start, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
         __syncthreads();
 
@@ -721,11 +770,11 @@ __device__ __forceinline__ void process_codebook_tile(
                 issue_x_cb(sxq_ptr(nxt), sxd_ptr(nxt), kh_n);
                 cp_async_commit();
             }
-            run_half_active(swq, swsc, sxq_ptr(cur), sxd_ptr(cur));
+            run_half_active(swq, swsc, swmn, sxq_ptr(cur), sxd_ptr(cur));
             if (has_next) {
                 cp_async_wait<0>();
                 __syncthreads();
-                unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(nxt),
+                unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, swmn, sraw_ptr(nxt),
                                                     stab, w_align, kh_n, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
                 __syncthreads();
             }
@@ -750,10 +799,10 @@ __device__ __forceinline__ void process_codebook_tile(
                 cp_async_commit();
             }
 
-            unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(w_cur),
+            unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, swmn, sraw_ptr(w_cur),
                                                 stab, w_align, kb, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
             __syncthreads();
-            run_half_active(swq, swsc, sxq_ptr(0), sxd_ptr(0));
+            run_half_active(swq, swsc, swmn, sxq_ptr(0), sxd_ptr(0));
 
             if (has_next) cp_async_wait<1>(); else cp_async_wait<0>();
             __syncthreads();
@@ -763,10 +812,10 @@ __device__ __forceinline__ void process_codebook_tile(
                 cp_async_commit();
             }
 
-            unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(w_cur),
+            unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, swmn, sraw_ptr(w_cur),
                                                 stab, w_align, kb, 1, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
             __syncthreads();
-            run_half_active(swq, swsc, sxq_ptr(1), sxd_ptr(1));
+            run_half_active(swq, swsc, swmn, sxq_ptr(1), sxd_ptr(1));
 
             if (has_next) {
                 cp_async_wait<0>();
@@ -781,7 +830,7 @@ __device__ __forceinline__ void process_codebook_tile(
         cp_async_commit();
         cp_async_wait<0>();
         __syncthreads();
-        unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
+        unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, swmn, sraw_ptr(0),
                                             stab, w_align, step_start, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
         __syncthreads();
 
@@ -799,13 +848,13 @@ __device__ __forceinline__ void process_codebook_tile(
                 issue_x_cb(sxq_ptr(nxt), sxd_ptr(nxt), kh_n);
                 cp_async_commit();
             }
-            run_half_active(swq, swsc, sxq_ptr(cur), sxd_ptr(cur));
+            run_half_active(swq, swsc, swmn, sxq_ptr(cur), sxd_ptr(cur));
             if (has_next) {
                 cp_async_wait<0>();
                 __syncthreads();
                 const int w_step = cb_is_k128<T>() ? kh_n : (kh_n >> 1);
                 const int w_half = cb_is_k128<T>() ? 0 : (kh_n & 1);
-                unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
+                unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, swmn, sraw_ptr(0),
                                                     stab, w_align, w_step, w_half, tile_m, rows,
                                                     n_steps_total, row_mod, has_tail64, tx);
                 __syncthreads();

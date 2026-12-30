@@ -440,6 +440,7 @@ fn table_for(ty: GemmQType) -> (*const c_void, usize) {
         | GemmQType::Nvfp4
         | GemmQType::Q20
         | GemmQType::Q40
+        | GemmQType::Q2K
         | GemmQType::Q3K => &[],
     };
     if slice.is_empty() {
