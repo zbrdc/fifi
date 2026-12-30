@@ -44,7 +44,8 @@ pub enum PreflightKind {
     SenseNova,
     SenseNovaDecision,
     NemoChonk,
-    Raon1CudaOnly,
+    /// Serves on CUDA or opt-in Apple Silicon Metal (`FIFI_RAON_METAL=1`).
+    Raon1,
     Gemma4,
     Inkling2,
     Qwen36,
@@ -245,7 +246,7 @@ pub const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: raon1::serve::FAMILY,
-        preflight: PreflightKind::Raon1CudaOnly,
+        preflight: PreflightKind::Raon1,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: Some("raon1"),

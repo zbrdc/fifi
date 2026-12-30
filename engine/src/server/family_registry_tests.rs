@@ -371,7 +371,7 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
                 "sensenova_decision",
                 registry::PreflightKind::SenseNovaDecision
             ),
-            ("raon1", registry::PreflightKind::Raon1CudaOnly),
+            ("raon1", registry::PreflightKind::Raon1),
             ("inkling2_loop", registry::PreflightKind::Inkling2),
             ("mellum2_1", registry::PreflightKind::Shallow),
             ("minicpm5", registry::PreflightKind::Shallow),

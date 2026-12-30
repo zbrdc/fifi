@@ -394,7 +394,7 @@ fn dispatch_family_preflight(
                 checks,
             )
         }
-        PreflightKind::Raon1CudaOnly => {
+        PreflightKind::Raon1 => {
             let metal_opt_in = if ctx.facts.backends.cuda {
                 false
             } else {
