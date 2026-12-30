@@ -2204,7 +2204,8 @@ mod batched_decode_parity {
             let embeds: Vec<Vec<f32>> = toks.iter().map(|&t| synthetic_embed(t)).collect();
             let tail_opts: Vec<Option<Vec<VisitConvTails<'_>>>> = (0..3)
                 .map(|s| {
-                    (step == 0 && s == 1).then(|| SyntheticFixture::tail_refs(&exported_tails[s]))
+                    (step == 0 && !batched_parts[s].conv_synced)
+                        .then(|| SyntheticFixture::tail_refs(&exported_tails[s]))
                 })
                 .collect();
             let mut refs: Vec<&mut MetalRelativePart> = batched_parts.iter_mut().collect();
