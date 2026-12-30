@@ -5184,16 +5184,16 @@ mod tests {
             buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
             buf.extend_from_slice(s.as_bytes());
         };
+        push_str(&mut out, "general.architecture");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut out, "qwen4exp");
+        kv_count += 1;
         let mut push_u32 = |key: &str, val: u32| {
             push_str(&mut out, key);
             out.extend_from_slice(&4u32.to_le_bytes());
             out.extend_from_slice(&val.to_le_bytes());
             kv_count += 1;
         };
-        push_str(&mut out, "general.architecture");
-        out.extend_from_slice(&8u32.to_le_bytes());
-        push_str(&mut out, "qwen4exp");
-        kv_count += 1;
         push_u32("general.alignment", 32);
         push_u32("qwen4exp.attention.head_count_kv", 2);
         push_u32("qwen4exp.attention.key_length", 256);
