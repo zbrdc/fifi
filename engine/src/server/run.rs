@@ -2927,6 +2927,29 @@ mod tests {
         ));
     }
 
+    /// A build with no backend qualified for prefix reuse names the family, not a backend it
+    /// was never asked for: the reason reaches the startup note and `GET /v1/system`, and it
+    /// used to name CUDA. Every build but the CUDA Linux build reaches that return, the host
+    /// arms among them.
+    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+    #[test]
+    fn a_build_without_a_qualified_backend_names_the_family_in_the_reason() {
+        for family in [
+            crate::family::qwen::flash_next::factory::FAMILY,
+            crate::family::flint::FAMILY,
+        ] {
+            let (reuse, reason) = crate::family::serve_config::default_prefix_reuse_reason(
+                &engine_of(family, None),
+                None,
+            );
+            assert!(!reuse, "{family}");
+            assert_eq!(
+                reason,
+                format!("{family} is not qualified for prefix reuse on this build")
+            );
+        }
+    }
+
     /// The pinned table itself, shared by build so the CUDA branch compiles
     /// (and is pinned) in the container clippy run even where it cannot run.
     fn pinned_default(family: &str, q36: &Option<Q36Options>, p2p: bool) -> bool {
