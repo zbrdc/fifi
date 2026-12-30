@@ -22,6 +22,12 @@ fn parse_expert_tensor_name(name: &str) -> Result<(u32, usize, String), EngError
     let (layer_str, suffix) = rest
         .split_once('.')
         .ok_or_else(|| bad(format!("unsupported Inkling cassette tensor {name:?}")))?;
+    if layer_str.is_empty()
+        || !layer_str.bytes().all(|b| b.is_ascii_digit())
+        || (layer_str.len() > 1 && layer_str.starts_with('0'))
+    {
+        return Err(bad(format!("invalid Inkling cassette layer in {name:?}")));
+    }
     let layer = layer_str
         .parse::<u32>()
         .map_err(|_| bad(format!("invalid Inkling cassette layer in {name:?}")))?;
@@ -130,7 +136,21 @@ impl CassetteBackend for InklingGgufCassetteBackend<'_> {
             expert_count: Some(self.weights.expert_count),
             source_file_size: Some(self.weights.mapping.as_ref().len() as u64),
         };
-        validate_manifest_against_target(manifest, &target)
+        validate_manifest_against_target(manifest, &target)?;
+        for entry in &manifest.entries {
+            let resolved = self.resolve_entry(entry, entry.byte_len)?;
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            if let Some(cuda) = self.weights.cuda.as_ref() {
+                let id = crate::expert_tier::ExpertId {
+                    layer: resolved.layer,
+                    expert: resolved.slot as u32,
+                };
+                cuda.validate_cassette_slice(id, resolved.part, entry.byte_len)?;
+            }
+            #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+            let _ = resolved;
+        }
+        Ok(())
     }
 
     fn read_slice(&mut self, entry: &CassetteEntry, out: &mut [u8]) -> Result<(), EngError> {
@@ -536,8 +556,76 @@ mod tests {
                         "blk.0.ffn_gate_up_exps.weight",
                         "F32",
                         0,
-                        orig_s1,
-                        new_s1,
+                        orig_s1.clone(),
+                        new_s1.clone(),
+                    )],
+                ),
+            ),
+            (
+                "wrong_layer_field",
+                make_bundle(
+                    "inkling2_loop",
+                    2,
+                    file_size,
+                    vec![(
+                        1,
+                        1,
+                        "blk.0.ffn_gate_up_exps.weight",
+                        "F32",
+                        16,
+                        orig_s1.clone(),
+                        new_s1.clone(),
+                    )],
+                ),
+            ),
+            (
+                "leading_zero_layer",
+                make_bundle(
+                    "inkling2_loop",
+                    2,
+                    file_size,
+                    vec![(
+                        0,
+                        1,
+                        "blk.00.ffn_gate_up_exps.weight",
+                        "F32",
+                        16,
+                        orig_s1.clone(),
+                        new_s1.clone(),
+                    )],
+                ),
+            ),
+            (
+                "plus_sign_layer",
+                make_bundle(
+                    "inkling2_loop",
+                    2,
+                    file_size,
+                    vec![(
+                        0,
+                        1,
+                        "blk.+0.ffn_gate_up_exps.weight",
+                        "F32",
+                        16,
+                        orig_s1.clone(),
+                        new_s1.clone(),
+                    )],
+                ),
+            ),
+            (
+                "wrong_byte_len",
+                make_bundle(
+                    "inkling2_loop",
+                    2,
+                    file_size,
+                    vec![(
+                        0,
+                        1,
+                        "blk.0.ffn_gate_up_exps.weight",
+                        "F32",
+                        16,
+                        orig_s1[..8].to_vec(),
+                        new_s1[..8].to_vec(),
                     )],
                 ),
             ),
@@ -556,5 +644,22 @@ mod tests {
             assert!(!outcome.active_after, "case {name} must remain inactive");
             assert!(weights.cassette_overrides.is_empty());
         }
+        let bad_slot = CassetteEntry {
+            layer: 0,
+            slot: 2,
+            tensor: "blk.0.ffn_gate_up_exps.weight".into(),
+            tensor_type: "F32".into(),
+            abs_offset: 32,
+            byte_len: 16,
+            orig_sha256: sha256_hex(&orig_s1),
+            new_sha256: sha256_hex(&new_s1),
+            orig_payload_offset: 0,
+            new_payload_offset: 16,
+        };
+        let backend = InklingGgufCassetteBackend::new(&mut weights);
+        assert!(matches!(
+            backend.resolve_entry(&bad_slot, 16),
+            Err(EngError::BadRequest(_))
+        ));
     }
 }

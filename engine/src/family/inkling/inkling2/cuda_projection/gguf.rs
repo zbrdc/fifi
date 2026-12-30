@@ -2473,6 +2473,17 @@ impl GgufCuda {
         Ok(())
     }
 
+    pub(in crate::family::inkling::inkling2) fn validate_cassette_slice(
+        &self,
+        id: ExpertId,
+        part: usize,
+        slice_len: usize,
+    ) -> Result<(), EngError> {
+        self.resident
+            .borrow()
+            .validate_cassette_slice(id, part, self.experts_per_layer, slice_len)
+    }
+
     pub(in crate::family::inkling::inkling2) fn read_cassette_slice(
         &self,
         id: ExpertId,

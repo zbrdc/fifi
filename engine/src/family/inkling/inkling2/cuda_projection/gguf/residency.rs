@@ -945,10 +945,26 @@ impl ResidentExperts {
         let offset = slot
             .checked_mul(stride)
             .ok_or_else(|| bad("Inkling cassette bank offset overflow"))?;
-        if offset.saturating_add(stride) > raw.bytes() {
+        if offset
+            .checked_add(stride)
+            .ok_or_else(|| bad("Inkling cassette bank offset overflow"))?
+            > raw.bytes()
+        {
             return Err(bad("Inkling cassette offset exceeds resident bank bounds"));
         }
         Ok(Some((raw, offset)))
+    }
+
+    /// Validates that one expert slice targets a cold slot or an original packed GPU bank.
+    pub(super) fn validate_cassette_slice(
+        &self,
+        id: ExpertId,
+        part: usize,
+        experts: u32,
+        slice_len: usize,
+    ) -> Result<(), EngError> {
+        self.cassette_original_bank(id, part, experts, slice_len)
+            .map(|_| ())
     }
 
     /// Reads one resident expert slice from an original packed GPU bank into `out`.
