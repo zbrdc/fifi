@@ -2027,7 +2027,16 @@ mod cuda_tests {
             card.batched(),
             "Muse Glimmer CardDevice must report batched"
         );
-        let prefix = 48usize;
+        let prefix = match std::env::var("FIFI_MUSE_PARITY_PREFIX") {
+            Ok(raw) => {
+                let parsed: usize = raw
+                    .parse()
+                    .expect("FIFI_MUSE_PARITY_PREFIX must be a positive integer");
+                assert!(parsed > 0, "FIFI_MUSE_PARITY_PREFIX must be > 0");
+                parsed
+            }
+            Err(_) => 48usize,
+        };
         let windows = 8usize;
         let streams: Vec<Vec<u32>> = (0..4usize)
             .map(|s| window_parity::hashed_ids(prefix + windows, spec.vocab, s as u32 + 1))

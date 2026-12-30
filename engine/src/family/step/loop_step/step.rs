@@ -243,6 +243,9 @@ pub(crate) struct LoopStep<'a> {
     /// Whether multi-sequence decode window CUDA Graph capture/replay is enabled
     /// (`FIFI_STEP_WINDOW_GRAPH`, default off pending qualification).
     window_graph_enabled: bool,
+    /// Whether single-pass short-context KV8 decode (`attn_q8_short_k`) is enabled
+    /// (`FIFI_STEP_SHORT_Q8_DIRECT`, auto-on for discrete `sm_80+` CUDA).
+    short_direct_q8: bool,
     /// High-water byte size of `cow_pool.window_rows_buf` seen by `window_replays` so orphaned
     /// graphs are reclaimed immediately on table-buffer growth.
     window_cow_buf_bytes: Cell<usize>,
@@ -2339,8 +2342,16 @@ impl<'a> LoopStep<'a> {
                 family,
             )?
             .map(RefCell::new);
-        let _ = ctx.is_integrated();
-        let _ = ctx.device_attributes_cached();
+        let integrated = ctx.is_integrated().unwrap_or(true);
+        let cc = ctx
+            .device_attributes_cached()
+            .ok()
+            .map(|attrs| attrs.compute_capability);
+        let short_direct_q8 = resolve_short_direct_q8(
+            std::env::var_os(STEP_SHORT_Q8_DIRECT_VAR).as_deref(),
+            integrated,
+            cc,
+        );
         ctx.ensure_aux_lane()?;
         Ok(Self {
             accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
@@ -2419,6 +2430,7 @@ impl<'a> LoopStep<'a> {
             batched_window: sessions::step_batched_window_from_env(),
             batched_window_unnormed: crate::family::decode_step::window::unnormed_from_env()?,
             window_graph_enabled: crate::family::decode_step::window::step_window_graph_from_env()?,
+            short_direct_q8,
             window_cow_buf_bytes: Cell::new(0),
             window: None,
             window_kv_scratch: None,
@@ -2623,7 +2635,8 @@ impl<'a> LoopStep<'a> {
     }
 
     fn short_direct_q8_eligible(&self) -> bool {
-        if !self.q8_kv
+        if !self.short_direct_q8
+            || !self.q8_kv
             || !self.kv_transform.is_none()
             || self.verify_window_active.get()
             || self.dormant.is_some()
@@ -2632,16 +2645,7 @@ impl<'a> LoopStep<'a> {
             return false;
         }
         let hd = self.attn_dims.head_dim;
-        if hd != 128 && hd != 256 {
-            return false;
-        }
-        let integrated = self.ctx.is_integrated().unwrap_or(true);
-        let cc = self
-            .ctx
-            .device_attributes_cached()
-            .ok()
-            .map(|attrs| attrs.compute_capability);
-        !integrated && cc.is_some_and(|(major, _)| major >= 8)
+        hd == 128 || hd == 256
     }
 
     fn decode_bucket_for(&self, pos: usize) -> usize {
@@ -4077,6 +4081,56 @@ mod kv_request_tests {
             KvStepRequest::ExplicitReference
         );
     }
+
+    #[test]
+    fn short_direct_q8_switch_honors_capability_default_and_rollback() {
+        use super::resolve_short_direct_q8;
+        use std::ffi::OsStr;
+
+        assert!(resolve_short_direct_q8(None, false, Some((8, 6))));
+        assert!(!resolve_short_direct_q8(None, true, Some((8, 6))));
+        assert!(!resolve_short_direct_q8(None, false, Some((7, 5))));
+        assert!(!resolve_short_direct_q8(None, false, None));
+        for off in ["0", "false", "off", "no", "bogus"] {
+            assert!(
+                !resolve_short_direct_q8(Some(OsStr::new(off)), false, Some((8, 6))),
+                "{off:?} must disable discrete sm_86 default"
+            );
+        }
+        for on in ["1", "true", "on"] {
+            assert!(
+                resolve_short_direct_q8(Some(OsStr::new(on)), true, Some((8, 6))),
+                "{on:?} must opt in on integrated sm_86"
+            );
+            assert!(
+                resolve_short_direct_q8(Some(OsStr::new(on)), false, Some((7, 5))),
+                "{on:?} must opt in on discrete sm_75"
+            );
+        }
+        assert!(!resolve_short_direct_q8(
+            Some(OsStr::new("0")),
+            true,
+            Some((8, 6))
+        ));
+        assert!(!resolve_short_direct_q8(
+            Some(OsStr::new("bogus")),
+            true,
+            Some((8, 6))
+        ));
+    }
+}
+
+/// Capability-scoped switch for single-pass short-context KV8 decode (`attn_q8_short_k`).
+/// Defaults on for discrete `sm_80+` CUDA. Set `0`, `false`, `off`, or `no` to roll back.
+pub(crate) const STEP_SHORT_Q8_DIRECT_VAR: &str = "FIFI_STEP_SHORT_Q8_DIRECT";
+
+fn resolve_short_direct_q8(
+    raw: Option<&std::ffi::OsStr>,
+    integrated: bool,
+    cc: Option<(i32, i32)>,
+) -> bool {
+    let qualified_default = !integrated && cc.is_some_and(|(major, _)| major >= 8);
+    crate::env_switch::eval_scoped_switch(STEP_SHORT_Q8_DIRECT_VAR, raw, qualified_default)
 }
 
 #[cfg(test)]
