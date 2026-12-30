@@ -7516,11 +7516,6 @@ fn loop_step_q8_hadamard_end_to_end() {
 
     let discrete_ampere_or_newer = f.ctx.is_ampere().unwrap_or(false)
         && !crate::kernels::cuda::device_is_integrated().unwrap_or(true);
-    let expected_default = if discrete_ampere_or_newer {
-        KvTransformMeta::FWHT_Q8_D256
-    } else {
-        KvTransformMeta::NONE
-    };
     assert_eq!(
         crate::family::step::attend::resolve_step_kv_transform_for_open(
             None,
@@ -7532,9 +7527,9 @@ fn loop_step_q8_hadamard_end_to_end() {
             false,
             false,
         )
-        .expect("qualified GQA=8 d=256 capability resolution"),
-        expected_default,
-        "unset FIFI_KV_HADAMARD must follow qualified discrete Ampere+ LoopStep capability default"
+        .expect("eligible GQA=8 d=256 capability resolution"),
+        KvTransformMeta::NONE,
+        "unset FIFI_KV_HADAMARD stays untransformed until a receipt qualifies the Hadamard form"
     );
     assert_eq!(
         crate::family::step::attend::resolve_step_kv_transform_for_open(
