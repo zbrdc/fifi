@@ -1,14 +1,14 @@
 //! The indexer-scored selection of a sparse attention visit.
 //!
-//! An indexer projects the hidden row into `heads` normed and roped queries and one raw key
-//! stream a fraction of the attention's width. Every `ratio` raw keys pool into one block key
-//! (their mean, then the norm, then rope at the block's first position); a block's score is the
-//! f64 sum over the heads of `max(query . key, 0)`, over `sqrt(head_dim)`. The token attends to
-//! the positions of the best `budget / ratio` blocks in ranked order, then to the open tail after
-//! the last complete block, which is always attended; [`read_selected`] is the attention over
-//! those positions. Qwen4's reference indexer
-//! (`Qwen4MoeTextQSAIndexer` and `select_compression_indices` with its tail) is the source of
-//! every rule; Flash-Next's QSA step runs it.
+//! An indexer projects the hidden row into `heads` normed and roped queries and one raw key stream.
+//! That stream is a fraction of the attention's width. Every `ratio` raw keys pool into one block
+//! key: their mean, then the norm, then rope at the block's first position. A block's score is the
+//! f64 sum over the heads of `max(query . key, 0)`, over `sqrt(head_dim)`. The token attends to the
+//! positions of the best `budget / ratio` blocks in ranked order. It then attends to the open tail
+//! after the last complete block, which is always attended. [`read_selected`] is the attention over
+//! those positions. Qwen4's reference indexer (`Qwen4MoeTextQSAIndexer`
+//! and `select_compression_indices` with its tail) is the source of every rule. Flash-Next's QSA
+//! step runs it.
 
 // The scoring that names an indexer is a seam of the gated step layer (see `recipe`); a host
 // build reaches only the math and its tests.
@@ -149,8 +149,8 @@ impl Indexer {
     }
 }
 
-/// The indexer queries of the token at `pos`, one per indexer head: rms0 of the head's slice of
-/// the indexer projection row `ip` with the indexer query norm, then rope at `pos`.
+/// The indexer queries of the token at `pos`, one per indexer head. Each query is rms0 of the
+/// head's slice of the indexer projection row `ip` with the indexer query norm, then rope at `pos`.
 pub(crate) fn queries(
     dims: IndexerDims,
     ip: &[f32],
@@ -171,8 +171,8 @@ pub(crate) fn queries(
 }
 
 /// The indexer key of block `b` from its `ratio` raw indexer keys `raw` (`[r][head_dim]`, the
-/// block's positions in order): each divided by `ratio` and summed in position order, then rms0
-/// with the indexer key norm and rope at the block's first position.
+/// block's positions in order). Each key is divided by `ratio` and summed in position order, then
+/// rms0 with the indexer key norm and rope at the block's first position.
 pub(crate) fn block_key(
     dims: IndexerDims,
     raw: &[f32],
@@ -222,9 +222,9 @@ pub(crate) fn block_scores(
     Ok(score)
 }
 
-/// The positions the token at `pos` attends to: the `budget / ratio` best blocks by `score`
-/// (descending, the lower block first on ties), each as its `ratio` positions in the ranked
-/// order, then the open tail of positions after the last completed block.
+/// The positions the token at `pos` attends to. First come the `budget / ratio` best blocks by
+/// `score` (descending, the lower block first on ties), each as its `ratio` positions in the ranked
+/// order. Then comes the open tail of positions after the last completed block.
 pub(crate) fn select_positions(
     dims: IndexerDims,
     score: &[f64],
@@ -259,9 +259,9 @@ pub(crate) fn select_positions(
     Ok(selected)
 }
 
-/// The receipt of one selection: what the geometry asked for, what the position offered and
-/// what the token attends to. The budget is the geometry's, in positions; the capacity is the
-/// blocks it holds (`budget / ratio`), which no selection exceeds; the visible blocks are the
+/// The receipt of one selection: what the geometry asked for, what the position offered
+/// and what the token attends to. The budget is the geometry's, in positions. The capacity is the
+/// blocks it holds (`budget / ratio`), which no selection exceeds. The visible blocks are the
 /// complete ones at the position, the groups the selection chose among.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
@@ -280,10 +280,10 @@ pub(crate) struct Receipt {
     pub(crate) positions: Vec<usize>,
 }
 
-/// The selection of the token at `pos` with its receipt: the indexer queries of its projection
-/// row `ip` ([`queries`]), the scores of every complete block of the indexer keys `ik`
-/// (`[position][head_dim]`, one raw key per cached position; [`block_scores`]) and the positions
-/// kept ([`select_positions`]).
+/// The selection of the token at `pos` with its receipt. The function computes the indexer
+/// queries of its projection row `ip` ([`queries`]). It scores every complete block of the
+/// indexer keys `ik` (`[position][head_dim]`, one raw key per cached position, [`block_scores`]).
+/// It then returns the receipt with the positions kept ([`select_positions`]).
 pub(crate) fn select(
     dims: IndexerDims,
     ip: &[f32],
@@ -304,10 +304,10 @@ pub(crate) fn select(
     })
 }
 
-/// The widths of the attention that reads the selected positions, with its rotary rule: the
-/// query and gate projection is `[heads][head_dim | head_dim]`, the keys and values have
-/// `kv_heads` heads, `scale` multiplies every score, `eps` is the norm's, and the rope
-/// (`rotary_dim`, `theta`) is the rule the indexer's own shares.
+/// The widths of the attention that reads the selected positions, with its rotary rule. The query
+/// and gate projection is `[heads][head_dim | head_dim]`. The keys and values have `kv_heads`
+/// heads. `scale` multiplies every score, and `eps` is the norm's. The rope (`rotary_dim`, `theta`)
+/// is the rule the indexer's own shares.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttentionDims {
     pub heads: usize,
@@ -319,10 +319,10 @@ pub(crate) struct AttentionDims {
     pub theta: f32,
 }
 
-/// The attention of the token at `pos` over the cache positions `selected`, in their order:
-/// from the query and gate projection `qp` (`[heads][head_dim | head_dim]`) with the query norm
-/// `q_norm`, against `kv`, the key and value planes `[position][kv_heads][head_dim]`. Returns
-/// `[heads][head_dim]`, the input of the output projection.
+/// The attention of the token at `pos` over the cache positions `selected`, in their order. It uses
+/// the query and gate projection `qp` (`[heads][head_dim | head_dim]`) with the query norm
+/// `q_norm`. It attends against `kv`, the key and value planes `[position][kv_heads][head_dim]`.
+/// Returns `[heads][head_dim]`, the input of the output projection.
 pub(crate) fn read_selected(
     dims: AttentionDims,
     qp: &[f32],
@@ -380,16 +380,16 @@ pub(crate) fn read_selected(
     Ok(out)
 }
 
-/// The `len` cached values from `at` on, refused when the plane is shorter.
+/// The `len` cached values from `at` on, refused for a shorter plane.
 fn kv_row(plane: &[f32], at: usize, len: usize) -> Result<&[f32], EngError> {
     plane
         .get(at..at + len)
         .ok_or_else(|| EngError::BadRequest(format!("sparse attention plane holds no row at {at}")))
 }
 
-/// The relative gap between the last block kept and the first dropped, at each selection that
-/// drops blocks, so a test can tell a selection that the activation rounding of another
-/// implementation may flip from one it cannot.
+/// The relative gap between the last block kept and the first dropped, at each selection that drops
+/// blocks. A test uses it to tell a selection that another implementation's activation rounding may
+/// flip from one it cannot.
 #[cfg(test)]
 pub(crate) mod margins {
     use std::cell::RefCell;
@@ -1109,7 +1109,7 @@ pub(crate) fn quantize_block_key_int8g32(key: &[f32]) -> Result<Vec<u8>, EngErro
 
 /// Scores every completed block `b < (pos + 1) / ratio` directly against packed `Int8G32` block
 /// records (`[cap_blocks][dim + (dim / 32) * 2]`) without materializing an f32 key workspace.
-/// Matches `qsa_score_int8g32_k` (omits the `1 / sqrt(dim)` constant when `scaled == false`).
+/// Matches `qsa_score_int8g32_k` (omits the `1 / sqrt(dim)` constant for `scaled == false`).
 #[cfg(test)]
 pub(crate) fn block_scores_int8g32(
     dims: IndexerDims,

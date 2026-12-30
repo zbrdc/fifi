@@ -1,31 +1,30 @@
 //! Derived attention state: KVQ code pages fitted from sealed exact rows.
 //!
 //! Exact K/V rows are the canonical attention state ([`super::layout::StepStateLayout`],
-//! [`super::host_state::HostStepState`], snapshots). A derived page is a deterministic
-//! function of a sealed row range, its metric and the codec configuration, and it is never
-//! the only copy of the rows it codes. Nothing reads a page yet: fitting one changes no
-//! attention output.
+//! [`super::host_state::HostStepState`], snapshots). A derived page is a deterministic function of
+//! a sealed row range, its metric and the codec configuration. A derived page is never the only
+//! copy of the rows it codes. Nothing reads a page yet: fitting one changes no attention output.
 //!
-//! Identity. [`DerivedIdentity`] is a SHA-256 over every transformation input: codec
-//! version and bit cap, chunk size and bit averages, the page key (tenant scope, state
-//! slot, logical visit, KV head, plane, row range), the row width, the digest of the exact
-//! rows and the digest of the metric. Pages with equal identity are interchangeable; a
-//! difference in any input is a different page.
+//! Identity. [`DerivedIdentity`] is a SHA-256 over every transformation input. Those inputs are the
+//! codec version and bit cap, the chunk size and bit averages, and the page key. The page key holds
+//! the tenant scope, state slot, logical visit, KV head, plane, and row range. The identity also
+//! covers the row width, the digest of the exact rows, and the digest of the metric. Pages with
+//! equal identity are interchangeable. A difference in any input is a different page.
 //!
-//! Validity. A page is fitted only over rows below the caller's committed count, and it is
-//! dropped when its canonical inputs stop holding: [`DerivedStore::truncate`] on rollback,
-//! [`DerivedStore::revalidate`] when sealed rows change, [`DerivedStore::clear`] when the
-//! whole state is replaced.
+//! Validity. A page is fitted only over rows below the caller's committed count. The store drops a
+//! page after its canonical inputs stop holding. [`DerivedStore::truncate`] drops pages on
+//! rollback. [`DerivedStore::revalidate`] drops pages after sealed rows change.
+//! [`DerivedStore::clear`] drops pages after the whole state is replaced.
 //!
-//! Bytes. Every page is charged through the `Quota`/`Charge` pair of the paged KV host
-//! backing, and the charge leaves with the last page owner. [`DerivedStore::charge`] routes
-//! through `Quota` bound to [`crate::family::mem::resource_ledger::ResourceLedger`] via
-//! [`DerivedStore::bind_resource_ledger`] (aligned with `ResourceCostEstimator`/
-//! `MemoryHeadroomInput` admission); no second ledger lives here.
+//! Bytes. Every page is charged through the `Quota`/`Charge` pair of the paged KV host backing,
+//! and the charge leaves with the last page owner. [`DerivedStore::charge`] routes through `Quota`
+//! bound to [`crate::family::mem::resource_ledger::ResourceLedger`] via
+//! [`DerivedStore::bind_resource_ledger`] (aligned with
+//! `ResourceCostEstimator`/`MemoryHeadroomInput` admission). No second ledger lives here.
 //!
-//! Generality. A page is keyed by tenant scope, state slot and logical visit, so repeated
-//! logical visits over shared weights, pages shared between sequences of equal identity,
-//! topology-aware placement and tenant isolation stay possible.
+//! Generality. A page is keyed by tenant scope, state slot, and logical visit. Thus repeated
+//! logical visits over shared weights stay possible. The same key keeps pages shared between
+//! sequences of equal identity, topology-aware placement, and tenant isolation possible.
 
 use std::{fmt, sync::Arc};
 
@@ -43,7 +42,7 @@ const METRIC_DOMAIN: &[u8] = b"fifi/kvq-derived-metric/v1";
 /// The two reference counts of an `Arc`, the same figure the paged KV backing charges.
 const ARC_HEADER: usize = 2 * size_of::<usize>();
 
-/// The codec the pages are fitted with; a change here changes every identity.
+/// The codec the pages are fitted with. A change here changes every identity.
 pub(crate) const CODEC_VERSION: u32 = 1;
 /// The most bits one component takes (`kvq_codec::fit_bits`).
 pub(crate) const BIT_CAP: u8 = 8;
@@ -108,7 +107,7 @@ impl Plane {
 /// Codec configuration shared by every page of a store. Every field enters the identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodecConfig {
-    /// Rows per page. A page is fitted once this many rows are sealed.
+    /// Rows per page. A page is fitted after this many rows are sealed.
     pub chunk_rows: usize,
     /// Average bits per K component and per V component.
     pub key_bits: u8,
@@ -125,9 +124,9 @@ impl CodecConfig {
         }
     }
 
-    /// Nominal words of one packed row at a uniform allocation: offset-binary codes,
-    /// then the fp16 gain of V. Test-only, for the planning figure of [`budget_bytes`];
-    /// a fitted page records its actual count.
+    /// Nominal words of one packed row at a uniform allocation: offset-binary codes, then the fp16
+    /// gain of V. Test-only, for the planning figure of [`budget_bytes`]. A fitted page records its
+    /// actual count.
     #[cfg(test)]
     pub(crate) fn row_words(&self, plane: Plane, row_width: usize) -> usize {
         let bits = match plane {
@@ -141,7 +140,7 @@ impl CodecConfig {
 /// What a page derives from. Each field enters the identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PageKey {
-    /// Tenant scope digest (`chunk_identity`); pages never cross it.
+    /// Tenant scope digest (`chunk_identity`). Pages never cross it.
     pub tenant: [u8; 32],
     /// State slot: repeated logical visits over shared weights own their rows.
     pub slot: usize,
@@ -238,7 +237,7 @@ pub(crate) struct PlaneView<'a> {
 
 #[derive(Debug)]
 pub(crate) enum DerivedError {
-    /// The page reaches beyond the committed rows; only sealed rows are fitted.
+    /// The page reaches beyond the committed rows. Only sealed rows are fitted.
     UnsealedRows {
         first_row: u64,
         rows: usize,
@@ -331,7 +330,7 @@ impl DerivedPage {
 /// The derived pages of one host state, charged against one host-byte quota.
 pub(crate) struct DerivedStore {
     quota: Arc<Quota>,
-    /// Tenant scope of the state (`chunk_identity::tenant_scope_digest`); it enters every page key.
+    /// Tenant scope of the state (`chunk_identity::tenant_scope_digest`). It enters every page key.
     tenant: [u8; 32],
     config: CodecConfig,
     pages: Vec<(DerivedIdentity, Arc<DerivedPage>)>,
@@ -638,9 +637,9 @@ impl DerivedStore {
     }
 }
 
-/// Bytes the K2V1 pages of one state hold: `visits * heads` K and V pages per chunk of
-/// `rows`, each with its kernel table. A test-only planning figure that pins the ledger's
-/// numbers; the fitted pages report their own.
+/// Bytes the K2V1 pages of one state hold: `visits * heads` K and V pages per chunk of `rows`, each
+/// with its kernel table. A test-only planning figure that pins the ledger's numbers. The fitted
+/// pages report their own.
 #[cfg(test)]
 pub(crate) fn budget_bytes(
     visits: usize,

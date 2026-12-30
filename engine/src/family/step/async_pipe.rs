@@ -3,18 +3,19 @@
 //! Overlaps device execution of round `r + 1` with host post-processing of round `r`:
 //!
 //! - At most [`MAX_IN_FLIGHT_ROUNDS`] (2) rounds may be queued simultaneously.
-//! - Each queued round records the speculative/optimistic starting position `assumed_pos` and
-//!   token count `nextn` it expected from prior rounds.
-//! - When the oldest round commits `accepted_tokens <= nextn`, its position overshoot
-//!   `overshoot = nextn - accepted_tokens` shifts the effective starting position of the already
-//!   queued next round (`corrected_pos = next_assumed_pos - overshoot`), keeping device `seqlen_k`
+//! - Each queued round records the speculative/optimistic starting position `assumed_pos` and token
+//!   count `nextn` it expected from prior rounds.
+//! - On commit of `accepted_tokens <= nextn` by the oldest round, its position overshoot
+//!   `overshoot = nextn - accepted_tokens` shifts the next queued round's effective starting
+//!   position (`corrected_pos = next_assumed_pos - overshoot`). This keeps device `seqlen_k`
 //!   identical to synchronous one-round execution.
-//! - If the oldest round hits EOS or a stop condition while round `r + 1` is already in flight,
-//!   round `r + 1` is marked `NoOp`: its eventual completion emits zero tokens, leaves the
-//!   committed position unchanged, and blocks further round submissions until [`InFlightPipeline::flush_all`].
-//! - Per-round metadata/resources `M` (for example device buffers or completion events) are
-//!   deferred by one completion step before returning in `ready_to_release`, ensuring no handle
-//!   is freed while still referenced by an in-flight graph.
+//! - For an oldest round that hits EOS or a stop condition while round `r + 1` is already in
+//!   flight, the pipeline marks round `r + 1` as `NoOp`. Its eventual completion emits zero
+//!   tokens, leaves the committed position unchanged, and blocks further round submissions
+//!   until [`InFlightPipeline::flush_all`].
+//! - The pipeline defers per-round metadata/resources `M` (for example device buffers or completion
+//!   events) by one completion step before returning them in `ready_to_release`. This ensures no
+//!   handle is freed while still referenced by an in-flight graph.
 
 use std::collections::VecDeque;
 
@@ -134,12 +135,12 @@ pub(crate) const fn async_overlap_support() -> AsyncOverlapSupport {
     }
 }
 
-/// Immutable launch identity of one queued decode round.
+/// Immutable dispatch identity of one queued decode round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RoundKey {
-    /// Monotonically increasing identifier assigned when the round is queued.
+    /// Monotonically increasing identifier assigned as the round enters the queue.
     pub(crate) round_id: u64,
-    /// Optimistic starting position assumed when this round was queued.
+    /// Optimistic starting position assumed at round queue time.
     pub(crate) assumed_pos: usize,
     /// Number of tokens evaluated by this round (`>= 1`).
     pub(crate) nextn: usize,
@@ -153,25 +154,26 @@ pub(crate) enum RoundOutcome {
         accepted_tokens: usize,
         hit_stop: bool,
     },
-    /// Round was cancelled after an earlier stop or explicit abort; outputs are discarded.
+    /// Round was cancelled after an earlier stop or explicit abort. Outputs are discarded.
     NoOp,
 }
 
-/// Result returned when the oldest in-flight round finishes on the device.
+/// Result returned after the oldest in-flight round finishes on the device.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RoundCommit<M> {
     /// Original identity of the completed round.
     pub(crate) key: RoundKey,
     /// Effective starting position of this round after any preceding overshoot correction.
     pub(crate) effective_pos: usize,
-    /// Committed sequence position after applying this round (`effective_pos + emitted_tokens`
-    /// when committed; unchanged on [`RoundOutcome::NoOp`]).
+    /// Committed sequence position after applying this round. It is
+    /// `effective_pos + emitted_tokens` for a committed round, and unchanged
+    /// on [`RoundOutcome::NoOp`].
     pub(crate) committed_pos: usize,
     /// Tokens emitted by this round (`0` on [`RoundOutcome::NoOp`]).
     pub(crate) emitted_tokens: usize,
     /// Exact device position overshoot (`nextn - accepted_tokens`, or `0` on `NoOp`).
     pub(crate) overshoot: usize,
-    /// Adjusted effective position for the still-in-flight next round, when one is active.
+    /// Adjusted effective position for an active still-in-flight next round.
     pub(crate) next_corrected_pos: Option<usize>,
     /// Whether the round committed or became a discarded no-op.
     pub(crate) outcome: RoundOutcome,
@@ -224,9 +226,9 @@ impl<M> InFlightPipeline<M> {
     /// Queues a new decode round with optimistic starting position `assumed_pos`, token count
     /// `nextn`, and per-round deferred resource handle `metadata`.
     ///
-    /// Refuses if `nextn == 0`, if the pipeline already has [`MAX_IN_FLIGHT_ROUNDS`] rounds in
-    /// flight, or if the pipeline was stopped/aborted and has not yet been flushed via
-    /// [`Self::flush_all`].
+    /// Refuses in three cases: `nextn == 0`, the pipeline already has
+    /// [`MAX_IN_FLIGHT_ROUNDS`] rounds in flight, or the pipeline was stopped/aborted without
+    /// a flush via [`Self::flush_all`].
     pub(crate) fn begin_round(
         &mut self,
         assumed_pos: usize,
@@ -264,9 +266,9 @@ impl<M> InFlightPipeline<M> {
         Ok(key)
     }
 
-    /// Completes the oldest in-flight round, applies overshoot correction to any queued successor,
-    /// suppresses the successor to `NoOp` on stop, and defers release of this round's metadata by
-    /// one step.
+    /// Completes the oldest in-flight round and applies overshoot correction to any queued
+    /// successor. It also suppresses the successor to `NoOp` on stop and defers release of this
+    /// round's metadata by one step.
     pub(crate) fn complete_oldest(
         &mut self,
         accepted_tokens: usize,
@@ -367,7 +369,7 @@ impl<M> InFlightPipeline<M> {
         }
     }
 
-    /// Drains all deferred releases (and any uncompleted in-flight metadata) in FIFO order and
+    /// Drains all deferred releases (and any uncompleted in-flight metadata) in FIFO order. It also
     /// clears the stopped state so the pipeline is clean for a prefill step or session reset.
     pub(crate) fn flush_all(&mut self) -> Vec<M> {
         let mut released = Vec::with_capacity(self.deferred_release.len() + self.in_flight.len());
@@ -397,13 +399,13 @@ impl<M> InFlightPipeline<M> {
         self.next_round_id
     }
 
-    /// Effective starting position of the oldest in-flight round, if any.
+    /// Effective starting position of the oldest in-flight round, where one exists.
     pub(crate) fn peek_oldest_effective_pos(&self) -> Option<usize> {
         self.in_flight.front().map(|slot| slot.effective_pos)
     }
 }
 
-/// Launch parameters supplied to the enqueue closure of [`TwoRoundOverlapDriver`].
+/// Dispatch parameters supplied to the enqueue closure of [`TwoRoundOverlapDriver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RoundLaunch {
     pub(crate) round_id: u64,

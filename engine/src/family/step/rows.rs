@@ -1,11 +1,11 @@
 //! The device seam, the activation rows of a chunk and the projections over them.
 //!
-//! [`Device`] is the small backend boundary of the shared resident step: its associated types name
-//! one backend's context, stream/frame, weight map, buffer, range and projection weight, and its
-//! methods carry the backend's norm, projection, residual add, activation join and output head.
-//! [`StepIo`], [`Map`], [`Norm`], [`Rows`] and [`Out`] default to [`DefaultDevice`] (`Cuda` on
-//! `native-cuda`, `Metal` on `native-metal`), so CUDA family callers stay unchanged while Metal
-//! steps share the same walk, sites, feed-forward and head.
+//! [`Device`] is the small backend boundary of the shared resident step. Its associated types name
+//! one backend's context, stream/frame, weight map, buffer, range, and projection weight. Its
+//! methods carry the backend's norm, projection, residual add, activation join, and output head.
+//! [`StepIo`], [`Map`], [`Norm`], [`Rows`], and [`Out`] default to [`DefaultDevice`] (`Cuda` on
+//! `native-cuda`, `Metal` on `native-metal`). CUDA family callers thus stay unchanged while Metal
+//! steps share the same walk, sites, feed-forward, and head.
 
 use super::attend;
 #[cfg(feature = "native-cuda")]
@@ -349,8 +349,8 @@ pub(crate) trait Device: Copy + 'static {
         q8_out: Self::Range<'_>,
     ) -> Result<(), EngError>;
 
-    /// RMS norm writing f32 `y` only (skipping dead `q8_1` packing when downstream projections
-    /// read f32 rows). Backends without a distinct f32-only path fall back to [`Self::norm`].
+    /// RMS norm writing f32 `y` only (skipping dead `q8_1` packing for downstream projections
+    /// reading f32 rows). Backends without a distinct f32-only path fall back to [`Self::norm`].
     fn norm_f32(
         io: &StepIo<'_, Self>,
         n: usize,
@@ -399,8 +399,8 @@ pub(crate) trait Device: Copy + 'static {
         false
     }
 
-    /// Runs `aux_work` and `main_work` concurrently across a fork/done event pair when the
-    /// backend carries an auxiliary stream; falls back sequentially on single-stream backends.
+    /// Runs `aux_work` and `main_work` concurrently across a fork/done event pair on backends with
+    /// an auxiliary stream. Falls back sequentially on single-stream backends.
     fn fork_join<R>(
         io: &StepIo<'_, Self>,
         aux_work: impl FnOnce(&StepIo<'_, Self>) -> Result<(), EngError>,
@@ -441,8 +441,8 @@ pub(crate) trait Device: Copy + 'static {
         q8_rows: bool,
     ) -> Result<(), EngError>;
 
-    /// Optional single-pass fused SwiGLU projection: `act = (up . x) * silu(gate . x)`.
-    /// Returns `Ok(true)` when executed in place; `Ok(false)` falls back to `gate` + `up` + `swiglu_join`.
+    /// Optional single-pass fused SwiGLU projection: `act = (up . x) * silu(gate . x)`. Returns
+    /// `Ok(true)` on in-place execution. `Ok(false)` falls back to `gate` + `up` + `swiglu_join`.
     #[allow(clippy::too_many_arguments)]
     fn try_swiglu_project(
         _io: &StepIo<'_, Self>,
@@ -456,8 +456,8 @@ pub(crate) trait Device: Copy + 'static {
         Ok(false)
     }
 
-    /// Joins gate and up rows under `gelu_tanh(gate) * up`, the gate and up rows each in their
-    /// own packed buffer; `q8_rows` says whether a reader needs the q8_1 rows.
+    /// Joins gate and up rows under `gelu_tanh(gate) * up`, each in its own packed buffer.
+    /// `q8_rows` reports whether a reader needs the q8_1 rows.
     fn gelu_tanh_join(
         io: &StepIo<'_, Self>,
         n: usize,
@@ -934,8 +934,8 @@ pub(crate) trait Device: Copy + 'static {
     ) -> Result<(), EngError>;
 
     /// Like [`Self::rotary_attend`], optionally packing normalized `q8_1` activations into
-    /// `attended_q8` in the same launch (`Ok(true)` when packed so callers skip standalone
-    /// quantization).
+    /// `attended_q8` in the same launch (`Ok(true)` signals packed output so callers skip
+    /// standalone quantization).
     #[allow(clippy::too_many_arguments)]
     fn rotary_attend_q8(
         io: &StepIo<'_, Self>,
@@ -962,9 +962,9 @@ pub(crate) trait Device: Copy + 'static {
         Ok(false)
     }
 
-    /// One indexer-scored attention visit over `n` rows: the rotary read's append of the keys
-    /// and values, then the indexer's queries, block scores and selection, and the attention
-    /// over the chosen blocks. A backend that does not run it refuses the visit by name.
+    /// One indexer-scored attention visit over `n` rows. Runs the rotary read's key and value
+    /// append, then the indexer's queries, block scores, selection, and attention over the chosen
+    /// blocks. A backend that does not run it refuses the visit by name.
     #[allow(clippy::too_many_arguments)]
     fn sparse_attend(
         io: &StepIo<'_, Self>,
@@ -1208,8 +1208,8 @@ pub(crate) fn raw<'a>(
     }
 }
 
-/// The weight map of a step: the tensors of the device load and the tensors a model derived
-/// from them at load, each under its name. `family` names the model in refusals.
+/// The weight map of a step: tensors of the device load and tensors derived at load by a model,
+/// each under its name. `family` names the model in refusals.
 pub(crate) struct Map<'a, D: Device = DefaultDevice> {
     pub(crate) family: &'static str,
     pub(crate) weights: &'a D::Weights,
@@ -1230,7 +1230,7 @@ impl<'a, D: Device> Map<'a, D> {
         D::native(self.weights, self.family, name)
     }
 
-    /// The tensor `name`, resident as its raw bytes: a derived tensor when the model made one
+    /// The tensor `name`, resident as its raw bytes: a derived tensor where the model made one
     /// under that name.
     pub(crate) fn raw(&self, name: &str) -> Result<D::Range<'a>, EngError> {
         D::raw_range(self.weights, self.derived, self.family, name)
@@ -1243,15 +1243,14 @@ impl<'a, D: Device> Map<'a, D> {
 }
 
 pub(crate) use super::EXACT_BATCH_ROWS;
-/// The most rows of a chunk whose every projection goes through the matvec: up to four
-/// activation columns it reads the weights once and gives every column the bits of a
-/// one-column launch. On an RTX 3090 its weight sweep took 1.06 times one column at two columns
-/// and 1.45 at four. Against an exact route (every weight decoded, f32 activations) on
-/// SenseNova-Loop, rows of such chunks then sit as close as a one-row step (mean KL 0.0015),
-/// where the batched product left them at 0.0038.
+/// The most rows of a chunk whose every projection goes through the matvec. For up to four
+/// activation columns it reads the weights once and gives every column the bits of a one-column
+/// launch. On an RTX 3090 its weight sweep took 1.06 times one column at two columns and 1.45 at
+/// four. Against an exact route (every weight decoded, f32 activations) on SenseNova-Loop, those
+/// rows sit as close as a one-row step (mean KL 0.0015). The batched product left them at 0.0038.
 pub(crate) const FEW_ROWS: usize = 4;
-/// The most rows a speculative verify window carries: few enough that a mixer serving few
-/// rows by the one-row rule serves every row of the window that way.
+/// The most rows a speculative verify window carries. The limit is small enough that a mixer
+/// serving few rows by the one-row rule serves every window row that way.
 pub(crate) const VERIFY_WINDOW_ROWS: usize = EXACT_BATCH_ROWS;
 /// The most rows the CUDA dense matvec takes, including strided destinations.
 #[cfg(feature = "native-cuda")]
@@ -1339,20 +1338,20 @@ fn gemm_q_min_rows() -> usize {
     })
 }
 
-/// Width from which a row's norm takes the wide block, and the most rows of a chunk that do: a
-/// few rows then norm with the bits of a one-row step, and faster than in the narrow block.
+/// Width from which a row's norm takes the wide block, and the most rows of a chunk that do. A few
+/// rows then norm with the bits of a one-row step, faster than in the narrow block.
 #[cfg(feature = "native-cuda")]
 const WIDE_NORM: usize = 4096;
 #[cfg(any(test, feature = "native-cuda"))]
 const WIDE_ROWS: usize = 16;
 
-/// Returns `true` when `Cuda::norm` routes `(n, d)` through `add_rmsnorm_q8_vec128`.
+/// Returns `true` for `(n, d)` pairs routed by `Cuda::norm` through `add_rmsnorm_q8_vec128`.
 #[cfg(any(test, feature = "native-cuda"))]
 pub(crate) fn norm_uses_vec128(n: usize, d: usize) -> bool {
     n <= WIDE_ROWS && (512..=8192).contains(&d) && d.is_multiple_of(512)
 }
 
-/// Returns `true` when `Cuda::norm_f32` routes `(n, d)` through `add_rmsnorm_f32_vec128`.
+/// Returns `true` for `(n, d)` pairs routed by `Cuda::norm_f32` through `add_rmsnorm_f32_vec128`.
 #[cfg(any(test, feature = "native-cuda"))]
 pub(crate) fn norm_f32_uses_vec128(n: usize, d: usize) -> bool {
     n <= WIDE_ROWS && (d == 256 || ((512..=8192).contains(&d) && d.is_multiple_of(512)))
@@ -1375,8 +1374,8 @@ pub(crate) fn launch_rmsnorm_q8(
     ctx.add_rmsnorm_q8(stream, call)
 }
 
-/// One RMS norm: rows of `d` values at `x`, plus the rows at `delta` when given, scaled by
-/// `weight`. With `delta`, the sum also lands back in `x`.
+/// One RMS norm: rows of `d` values at `x`, plus the optional rows at `delta`, scaled by `weight`.
+/// With `delta`, the sum also lands back in `x`.
 pub(crate) struct Norm<'x, 'w, D: Device = DefaultDevice> {
     pub(crate) d: usize,
     pub(crate) eps: f32,
@@ -1385,8 +1384,8 @@ pub(crate) struct Norm<'x, 'w, D: Device = DefaultDevice> {
     pub(crate) weight: D::Range<'w>,
 }
 
-/// The activation rows a projection reads: q8_1 rows for the quantized matvec and, when the
-/// producer wrote them, the f32 rows for the batched matrix product or dense product.
+/// The activation rows a projection reads: q8_1 rows for the quantized matvec. For a batched matrix
+/// product or dense product, the struct also carries optional f32 rows written by the producer.
 pub(crate) struct Rows<'a, D: Device = DefaultDevice> {
     pub(crate) q8: &'a D::Buffer,
     pub(crate) f32: Option<&'a D::Buffer>,
@@ -1410,8 +1409,8 @@ impl<'a, D: Device> Rows<'a, D> {
     }
 }
 
-/// A single f32 activation row through a native GGUF matrix. The ranges can be slices of a
-/// step arena; neither route needs chunk buffers or a weight map.
+/// A single f32 activation row through a native GGUF matrix. The ranges can be slices of a step
+/// arena. Neither route needs chunk buffers or a weight map.
 #[cfg(feature = "native-cuda")]
 #[derive(Clone, Copy)]
 pub(crate) struct NativeRow<'a> {
@@ -1488,10 +1487,10 @@ impl NativeRow<'_> {
         fence
     }
 
-    /// Process-wide rollback switch (`FIFI_CUDA_FUSED_DENSE_GLU`) gating fused single-column
-    /// dense `gate` + `up` + SwiGLU (`matvec_gguf_f32_glu`) across `step::ffn::gated` and
-    /// Flash-Next shared-expert decode. Default-on within qualified scope; `0`/`false`/`off`/`no`
-    /// (or any malformed value, fail-closed) rolls back to separate `gate`/`up` + `swiglu_rows`.
+    /// Process-wide rollback switch (`FIFI_CUDA_FUSED_DENSE_GLU`) gating fused single-column dense
+    /// `gate` + `up` + SwiGLU (`matvec_gguf_f32_glu`) across `step::ffn::gated` and Flash-Next
+    /// shared-expert decode. Default-on within qualified scope. `0`/`false`/`off`/`no` (or any
+    /// malformed value, fail-closed) rolls back to separate `gate`/`up` + `swiglu_rows`.
     pub(crate) fn fused_dense_glu_enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CUDA_FUSED_DENSE_GLU"))
@@ -1506,8 +1505,8 @@ impl NativeRow<'_> {
             && gate.n_rows() == up.n_rows()
     }
 
-    /// Attempts the single-pass fused exact SwiGLU projection when enabled by
-    /// [`Self::fused_dense_glu_enabled`] and eligible under [`Self::can_exact_swiglu`].
+    /// Attempts the single-pass fused exact SwiGLU projection with
+    /// [`Self::fused_dense_glu_enabled`] enabled and [`Self::can_exact_swiglu`] satisfied.
     pub(crate) fn try_exact_swiglu(
         ctx: &CudaContext,
         stream: &DeviceStream,
@@ -1567,7 +1566,7 @@ impl NativeRow<'_> {
         up_fence
     }
 
-    /// Opt into q8_1 activation arithmetic. Check both launches before writing scratch.
+    /// Opt into q8_1 activation arithmetic. Verify both launches before writing scratch.
     pub(crate) fn quantized(
         &self,
         ctx: &CudaContext,
@@ -1605,7 +1604,8 @@ pub(crate) struct StepIo<'a, D: Device = DefaultDevice> {
     /// Scratch of the batched product: its fix-up words.
     pub(crate) fixup: &'a D::Buffer,
     /// Projections of Q4_K and Q6_K weights read the f32 rows and decode every weight value,
-    /// with no q8_1 step: slower, and the accuracy reference of the quantized routes.
+    /// without a q8_1 step. That path is slower and serves as the accuracy reference of the
+    /// quantized routes.
     pub(crate) exact: bool,
 }
 
@@ -1634,7 +1634,7 @@ impl<D: Device> Clone for Out<'_, D> {
 impl<D: Device> Copy for Out<'_, D> {}
 
 impl<'b, D: Device> Out<'b, D> {
-    /// `n` rows of `width` floats back to back at the start of `buffer`.
+    /// `n` rows of `width` floats back to back at the beginning of `buffer`.
     pub(crate) fn packed(buffer: &'b D::Buffer, n: usize, width: usize) -> Result<Self, EngError> {
         Ok(Self {
             dst: D::buffer_range(buffer, 0, n * width * 4)?,
@@ -1679,7 +1679,7 @@ impl<'a, D: Device> StepIo<'a, D> {
         D::norm(self, n, norm, y, q8_out)
     }
 
-    /// [`Self::norm`] skipping `q8_1` packing when no downstream op consumes `q8_out`.
+    /// [`Self::norm`] skipping `q8_1` packing with no downstream op consuming `q8_out`.
     pub(crate) fn norm_f32(
         &self,
         n: usize,
@@ -5933,8 +5933,8 @@ impl StepIo<'_, Cuda> {
     }
 
     /// [`Self::project_into`] through the matvec for rows that land apart. The matvec writes its
-    /// rows back to back: a few rows go there in one launch, into the scratch of the batched
-    /// product, and one copy spreads them; more rows go one at a time.
+    /// rows back to back. A few rows go there in one launch into batched-product scratch, and one
+    /// copy spreads them. More rows go one at a time.
     fn project_apart(
         &self,
         weight: &NativeWeight,
@@ -5974,7 +5974,7 @@ impl StepIo<'_, Cuda> {
     }
 
     /// The projection `y[t] = W x[t]` of `n` f32 rows through the F16 or BF16 matrix `w`, `rows`
-    /// by `cols`. Larger non-exact F16 chunks run on f16 tensor cores with f32 accumulation;
+    /// by `cols`. Larger non-exact F16 chunks run on f16 tensor cores with f32 accumulation.
     /// BF16 matrices, few-row steps, and the exact route keep the scalar f32 matvec.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn half_project(
@@ -6020,8 +6020,8 @@ impl StepIo<'_, Cuda> {
         )
     }
 
-    /// Quantizes `n` rows of `width` f32 values (x * sigmoid(gate) when a gate is given) into
-    /// q8_1 rows, and also writes the f32 product when `out` has f32 rows.
+    /// Quantizes `n` rows of `width` f32 values (x * sigmoid(gate) with a given gate) into q8_1
+    /// rows. Also writes the f32 product for `out` buffers with f32 rows.
     pub(crate) fn quantize(
         &self,
         n: usize,
@@ -8312,8 +8312,8 @@ fn encode_metal_attn_chunk(
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) mod projection_capture;
 
-/// A test's switch: the weights of one shape and type take the decoding routes while every
-/// other weight stays on its own, so an anatomy test can find which products carry an error.
+/// A test's switch: the weights of one shape and type take the decoding routes while every other
+/// weight stays on its own. An anatomy test can thus find which products carry an error.
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) mod exact_class {
     use super::{NativeWeight, QuantType};

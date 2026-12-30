@@ -1,21 +1,21 @@
 //! The low-rank attention mixer of a visit: every head reads one cached latent row per position.
 //!
 //! The query takes two projections with a norm between them and ends as a content part and a
-//! rotary part per head. One projection writes the key and value of a row as a single latent
-//! row with its rotary part; the prep norms it, turns the rotary part at the row's position and
-//! stores it in the layer's cache. A per-head factor carries the query's content part into the
-//! latent space, so the score of a head is one dot product over a cached row; a second factor
+//! rotary part per head. One projection writes the key and value of a row as a single latent row
+//! with its rotary part. The prep norms that row, turns the rotary part at the row's position,
+//! and stores it in the layer's cache. A per-head factor carries the query's content part into the
+//! latent space. Thus the score of a head is one dot product over a cached row. A second factor
 //! carries the attended latent back to the head width. A projected gate scales the result
 //! before the output projection.
 //!
-//! The score has four forms over the same compact cache. A chunk of 2..=[`FEW_ROWS`] rows and
-//! every call under the exact switch absorb into latent space and score a row at a time with f32
+//! The score has four forms over the same compact cache. A chunk of 2..=[`FEW_ROWS`] rows and every
+//! call under the exact switch absorb into latent space. They score a row at a time with f32
 //! queries, keeping pure-f32 bits. A single non-exact row absorbs and scores up to 64 heads
-//! together per block on tensor cores (reading the position from `StepParams` when graph-captured).
-//! A larger non-exact chunk expands cached latents per key tile into per-head f16 keys and values
-//! (reusing the idle absorbed/mixed/part scratch buffers) and runs unabsorbed FlashAttention over
-//! 192 score + 128 value dims, skipping absorb/reduce/project; non-standard geometries fall back
-//! to the absorbed tf32/f16 tensor-core chunk path.
+//! together per block on tensor cores. For a graph-captured call, it reads the position from
+//! `StepParams`. A larger non-exact chunk expands cached latents per key tile into per-head f16
+//! keys and values. It reuses the idle absorbed/mixed/part scratch buffers. It runs unabsorbed
+//! FlashAttention over 192 score + 128 value dims, skipping absorb/reduce/project. Non-standard
+//! geometries fall back to the absorbed tf32/f16 tensor-core chunk path.
 
 #[cfg(any(test, feature = "native-cuda"))]
 use super::super::rows::FEW_ROWS;
@@ -29,8 +29,8 @@ use crate::kernels::cuda::resident::block_ops::{BlockOp, MLA_GROUP, MlaShape};
 #[cfg(not(feature = "native-cuda"))]
 const MLA_GROUP: usize = 8;
 
-/// The partial rows a visit may launch at most; the scratch is sized for them (`1024 = 128`
-/// splits × 8 head groups, covering up to 64-head × 128-split decode in `16.125 MiB`).
+/// The partial rows a visit may launch at most. The scratch holds room for them: `1024 = 128`
+/// splits × 8 head groups. That covers up to 64-head × 128-split decode in `16.125 MiB`.
 pub(crate) const PART_ROWS: usize = 1024;
 /// Maximum keys expanded per tile in unabsorbed chunk attention.
 #[cfg_attr(
@@ -45,7 +45,7 @@ const TILE_ROWS: usize = 8;
 /// The fewest keys a split of a score holds.
 #[cfg(any(test, feature = "native-cuda"))]
 const SPLIT_KEYS: usize = 1024;
-/// The blocks a chunk score launches at least when its keys allow: a short chunk at depth
+/// The minimum blocks a chunk score launches, subject to its key count. A short chunk at depth
 /// splits its keys so that every multiprocessor of a large card has a block.
 #[cfg(any(test, feature = "native-cuda"))]
 const SCORE_BLOCKS: usize = 160;
@@ -199,8 +199,8 @@ pub(crate) struct LatentRows<'a, D: Device = DefaultDevice> {
     /// The normed input rows.
     pub(crate) input: Rows<'a, D>,
     pub(crate) query_low: &'a D::Buffer,
-    /// The q8_1 rows of the normed low query; its f32 rows go to [`Self::out`], which the
-    /// visit writes last.
+    /// The q8_1 rows of the normed low query. Its f32 rows go to [`Self::out`], which the visit
+    /// writes last.
     pub(crate) query_low_q8: &'a D::Buffer,
     pub(crate) query: &'a D::Buffer,
     pub(crate) latent: &'a D::Buffer,
@@ -360,7 +360,7 @@ pub(crate) fn mix_multi_cache<D: Device>(
     io.mv_role("attn_output", &names.out, rows.gated, rows.out, n)
 }
 
-/// Keys per tile for unabsorbed chunk attention, or 0 when the geometry or scratch declines it.
+/// Keys per tile for unabsorbed chunk attention, or 0 for a geometry or scratch that declines it.
 #[cfg(any(test, feature = "native-cuda"))]
 fn unabsorbed_tile_keys(
     d: Dims,
@@ -410,7 +410,8 @@ pub(crate) fn absorbed_row_cap(
 }
 
 /// Runs latent attention over `n` rows at `p0..` from `rows.query` and `rows.cache` into
-/// `rows.attended` (unabsorbed tiled path when eligible, otherwise sub-tiled absorbed path).
+/// `rows.attended`. Eligible inputs use the unabsorbed tiled path. Other inputs use the sub-tiled
+/// absorbed path.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn attend(
     io: &StepIo<'_>,

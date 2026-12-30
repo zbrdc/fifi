@@ -2,8 +2,8 @@
 //! and the one walk over them.
 //!
 //! A visit has two halves, a mixer and a feed-forward. Each half reads its input at the layer's
-//! residual site, norms it, runs its branch and applies the branch at the site. A model
-//! supplies the list, its widths and the rows it works in; [`Walk`] is the walk every model runs.
+//! residual site, norms the input, runs its branch, and applies the branch at the site. A model
+//! supplies the list, its widths, and the rows it works in. [`Walk`] is the walk every model runs.
 
 use std::marker::PhantomData;
 use std::ops::RangeInclusive;
@@ -38,9 +38,9 @@ use crate::weights::query_gate::GateFuse;
 
 /// One visit of a model.
 pub(crate) struct Layer {
-    /// The norm weights of the mixer half and of the feed-forward half. `None`: the site's read
-    /// writes the normed branch input itself, and the walk launches no norm for that half (a
-    /// plain or routed site always takes one).
+    /// The norm weights of the mixer half and of the feed-forward half. For `None`, the site's read
+    /// writes the normed branch input itself, and the walk runs no norm for that half. A plain
+    /// or routed site always takes one.
     pub(crate) norms: [Option<String>; 2],
     pub(crate) site: Site,
     pub(crate) mixer: Mixer,
@@ -100,8 +100,8 @@ impl ForwardSteerConfig {
 
     /// Resolves an optional per-request [`crate::tokenizer::ReasoningEffort`] to a scalar weight.
     ///
-    /// `None` returns `default_scale`. `ReasoningEffort::None` uses `"none"` when present or
-    /// `0.0` (unsteered base model). Any other effort must match `named_scales` verbatim.
+    /// `None` returns `default_scale`. `ReasoningEffort::None` resolves to `"none"` or
+    /// `0.0` (unsteered base model) on absence. Any other effort must match `named_scales` verbatim.
     pub(crate) fn resolve_effort(
         &self,
         effort: Option<crate::tokenizer::ReasoningEffort>,
@@ -200,7 +200,7 @@ impl ForwardSteerConfig {
 ))]
 impl ForwardSteerConfig {
     /// Reports whether `part_scales` share one normalized steering scale.
-    /// When `includes_active` is true, every part must also match `self.scale`.
+    /// With `includes_active` set to true, every part must also match `self.scale`.
     pub(crate) fn parts_share_scale(
         &self,
         part_scales: impl IntoIterator<Item = Option<f32>>,
@@ -273,9 +273,9 @@ pub(crate) fn validate_forward_steer_bytes(
 pub(crate) enum Site {
     /// One stream: the branches add onto it.
     Plain,
-    /// Two streams a router mixes before each branch and merges after it. `routers` names the
-    /// weight and the bias of the router of each half; `fork` starts both streams from the
-    /// residual.
+    /// Two streams a router mixes before each branch and merges after it. `routers` names
+    /// the weight and the bias of the router of each half. `fork` starts both streams from
+    /// the residual.
     #[cfg(feature = "native-cuda")]
     Routed {
         routers: [[String; 2]; 2],
@@ -285,28 +285,29 @@ pub(crate) enum Site {
     /// each half.
     Mixed { halves: [[String; 3]; 2] },
     /// A gated residual of streams. Each half norms the streams in groups and reads their mean
-    /// under learned mixes into its branch input; its branch reaches each stream under a gate
-    /// the same mixes produce. `halves` names, per half, the norm weight, the mix's down and up
-    /// matrices and the gate's inject matrix; a file that stores down and inject as one tensor
-    /// names it twice. The site's read writes the normed branch input, so the layer's norms are
-    /// `None`. The walks refuse it until a model provides its read.
+    /// under learned mixes into its branch input. Its branch reaches each stream under a gate the
+    /// same mixes produce. `halves` names, per half, the norm weight, the mix's down and up
+    /// matrices, and the gate's inject matrix. A file that stores down and inject as one tensor
+    /// names that tensor twice. The site's read writes the normed branch input, so the layer's
+    /// norms are `None`. The walks refuse it until a model provides its read.
     #[allow(
         dead_code,
         reason = "constructed by Recipe::layers until a model opens from a recipe"
     )]
     Gated { halves: [[String; 4]; 2] },
-    /// Static multi-stream hyper-connection site (`hc_static_read` + `hyper_mix_apply`).
-    /// `halves` names `[read_w, norm_w, mix_t, write_w]` for each half; `read` fuses the RMSNorm
+    /// Static multi-stream hyper-connection site (`hc_static_read` + `hyper_mix_apply`). `halves`
+    /// names `[read_w, norm_w, mix_t, write_w]` for each half. `read` fuses the RMSNorm
     /// so `layer.norms` must be `[None, None]`.
     #[cfg(feature = "native-cuda")]
     #[allow(dead_code, reason = "constructed by wide-residual recipes in Slice 2C")]
     StaticHyper { halves: [Option<[String; 4]>; 2] },
-    /// One stream whose branch rows are RMS-normed before they join it. `post` names the norm
-    /// weight of each half's branch rows, `scale` an optional layer output scale (a raw tensor of
-    /// one value read by [`Model::scalar`]), and `eps` an optional RMSNorm epsilon overriding
-    /// [`Model::eps`] (e.g. sandwich post-norm checkpoints with distinct pre/post epsilons).
-    /// When `scale` is `Some`, the feed-forward half scales its summed rows and writes the other
-    /// plane; when `None`, it adds the normed branch rows directly.
+    /// One stream whose branch rows are RMS-normed before they join the stream. `post` names the
+    /// norm weight of each half's branch rows. `scale` names an optional layer output scale, a
+    /// raw tensor of one value read by [`Model::scalar`]. `eps` names an optional RMSNorm
+    /// epsilon overriding [`Model::eps`] (e.g., sandwich post-norm checkpoints with distinct
+    /// pre/post epsilons). For `scale` equal to `Some`, the feed-forward half scales its summed
+    /// rows and writes the other plane. For `None`, the feed-forward half adds the normed branch
+    /// rows directly.
     PostNorm {
         post: [String; 2],
         scale: Option<String>,
@@ -314,14 +315,14 @@ pub(crate) enum Site {
     },
     /// Attention residuals over depth: one current row and an append-only list of sealed,
     /// RMS-normed block rows. Each half reads a softmax mix of the sealed rows and the normed
-    /// current row under its learned query; a `None` query means that half reads the current
-    /// row as it stands, with no mix (a first layer has no sealed rows for its attention half to
-    /// mix). The forward half's branch adds onto the current row. The mixer half's branch adds
-    /// onto it too unless `seal` is set: then the current row is sealed (appended, normed) and
-    /// the branch output becomes the new current row, so a block starts at its first visit's
-    /// attention. `repeat` places the visit in a range of layers the model visits more than
-    /// once. A site with no query, no seal and no place in a repeat is [`Site::Plain`], and
-    /// `Layer::check_with_external_routed` / `Layer::check_with` refuses it.
+    /// current row under its learned query. A `None` query means that half reads the current row
+    /// as it stands, with no mix. A first layer has no sealed rows for its attention half to mix.
+    /// The forward half's branch adds onto the current row. Without `seal`, the mixer half's branch
+    /// also adds onto the current row. With that flag set, the site seals (appends and norms) the
+    /// current row and the branch output becomes the new current row. Thus a block starts at its
+    /// first visit's attention. `repeat` places the visit in a range of layers the model visits
+    /// more than once. A site with no query, no seal, and no place in a repeat is [`Site::Plain`].
+    /// `Layer::check_with_external_routed` / `Layer::check_with` refuses that site.
     DepthAttention {
         queries: [Option<String>; 2],
         seal: bool,
@@ -344,19 +345,19 @@ pub(crate) enum Repeat {
     Leave,
 }
 
-/// One visit of a layer list walked with [`looped_visits`]: the layer it reads and the pass it
-/// is in (the layers outside the looped range are pass 0).
+/// One visit of a layer list walked with [`looped_visits`]: the layer it reads and the pass it is
+/// in. The layers outside the looped range are pass 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Visit {
     pub layer: usize,
     pub pass: usize,
 }
 
-/// The visits of a layer list that walks `core` `passes` times: the layers before it once,
-/// `core` itself `passes` times, the layers after it once. `passes = 1` is the stock list, which
-/// never consults `core`. The family builds one [`Layer`] per visit, each with its own state
-/// slot, so the shared walk keeps no notion of passes. A `BadRequest` when `passes` is zero or
-/// `core` does not lie inside `0..num_layers`.
+/// The visits of a layer list that walks `core` `passes` times: the layers before it once, `core`
+/// itself `passes` times, the layers after it once. `passes = 1` is the stock list, which never
+/// consults `core`. The family builds one [`Layer`] per visit, each with its own state slot, so the
+/// shared walk keeps no notion of passes. Returns a `BadRequest` for zero `passes` or for `core`
+/// outside `0..num_layers`.
 pub(crate) fn looped_visits(
     num_layers: usize,
     core: RangeInclusive<usize>,
@@ -415,12 +416,13 @@ pub(crate) fn layer_visit_report(
     })
 }
 
-/// Numbers the state slot of every visit in `layers` within its mixer kind: the `n`th delta
-/// visit takes delta slot `n`, the `n`th attention visit attention slot `n`. A family that
-/// walks [`looped_visits`] builds one [`Layer`] per visit from the physical layer's recipe, whose
-/// slots number the physical layers; this renumbers them per visit, the assignment
-/// `StepStateLayout::from_step_layers` validates and `State::from_layout` allocates: one slot per
-/// visit, so every pass over the core carries its own state while the weights stay one load.
+/// Numbers the state slot of every visit in `layers` within its mixer kind. The `n`th delta visit
+/// takes delta slot `n`, and the `n`th attention visit takes attention slot `n`. A family
+/// that walks [`looped_visits`] builds one [`Layer`] per visit from the physical layer's recipe,
+/// whose slots number the physical layers. This function renumbers those slots per visit.
+/// `StepStateLayout::from_step_layers` validates that assignment, and `State::from_layout`
+/// allocates one slot per visit. Thus every pass over the core carries its own state while the
+/// weights stay one load.
 pub(crate) fn number_slots(layers: &mut [Layer]) {
     let (mut delta, mut mamba, mut attend) = (0, 0, 0);
     for layer in layers {
@@ -442,10 +444,10 @@ pub(crate) fn number_slots(layers: &mut [Layer]) {
     }
 }
 
-/// The physical attention layer behind each attention slot of a walk: [`number_slots`] numbers
-/// the walk's attention visits in order, so slot `n` is the `n`th visit whose layer is in
-/// `attention_layers`, and it reads that layer's one weight upload. The `n`th entry is the
-/// index of that visit's layer in `attention_layers`.
+/// The physical attention layer behind each attention slot of a walk. [`number_slots`] numbers the
+/// walk's attention visits in order. Thus slot `n` is the `n`th visit whose layer is in
+/// `attention_layers`, and reads that layer's one weight upload. The `n`th entry is the index of
+/// that visit's layer in `attention_layers`.
 pub(crate) fn attention_slots(visits: &[Visit], attention_layers: &[usize]) -> Vec<usize> {
     visits
         .iter()
@@ -459,10 +461,10 @@ pub(crate) fn attention_slots(visits: &[Visit], attention_layers: &[usize]) -> V
 
 /// How an attention layer scores its queries against cached keys and values.
 pub(crate) enum Scoring {
-    /// Rotary (or NoPE when `rot_dims == 0`) attention over KV caches, reading block `stem`.
-    /// `gate` names a separate output gate tensor when present (merged into Q per head by the
-    /// loader); `None` when the checkpoint has no gate or already fuses it. `norms` says query and
-    /// key heads carry learned per-head RMSNorm weights. `sinks` names optional per-head raw
+    /// Rotary (or NoPE for `rot_dims == 0`) attention over KV caches, reading block `stem`. A
+    /// present `gate` names a separate output gate tensor, merged into Q per head by the loader.
+    /// `None` means the checkpoint has no gate or already fuses the gate. `norms` says query
+    /// and key heads carry learned per-head RMSNorm weights. `sinks` names optional per-head raw
     /// attention sink logits.
     Rotary {
         stem: String,
@@ -486,12 +488,12 @@ pub(crate) enum Scoring {
         attend: Box<Scoring>,
         indexer: Box<super::indexer::Indexer>,
     },
-    /// Full attention under per-head query and key norms and a model's own rotary rule: the
-    /// projections and the head norms of block `stem`, an optional divisor mask of the rotary
-    /// frequencies (`rope_table`). `shared_values`: the layer has no value projection and reads
-    /// its values off the raw key projection. `shared_kv`: the layer has no key/value projections
+    /// Full attention under per-head query and key norms and a model's own rotary rule. Holds the
+    /// projections and head norms of block `stem`, plus an optional divisor mask of the rotary
+    /// frequencies (`rope_table`). `shared_values`: the layer has no value projection and reads its
+    /// values off the raw key projection. `shared_kv`: the layer has no key/value projections
     /// or key norm and attends into an earlier layer's physical KV plane. [`Model::qknorm`] runs
-    /// it.
+    /// this mixer.
     #[cfg(feature = "native-cuda")]
     QkNorm {
         stem: String,
@@ -639,8 +641,8 @@ impl MambaNames {
         ]
     }
 
-    /// Dense 2D projection tensors promoted to `Q8_0` during CUDA native loads when stored as
-    /// plain floats (`in_proj`, `out_proj`).
+    /// Dense 2D projection tensors promoted to `Q8_0` during CUDA native loads for plain-float
+    /// storage (`in_proj`, `out_proj`).
     #[cfg(any(test, feature = "native-cuda"))]
     pub(crate) fn dense_tensors(&self) -> [&str; 2] {
         [&self.in_proj, &self.out_proj]
@@ -667,7 +669,7 @@ impl Mixer {
         }
     }
 
-    /// The attention scoring when this mixer is [`Mixer::Attend`].
+    /// The attention scoring for a [`Mixer::Attend`] mixer.
     pub(crate) fn scoring(&self) -> Option<&Scoring> {
         match self {
             Self::Attend { scoring, .. } => Some(scoring),
@@ -787,7 +789,7 @@ impl Forward {
     }
 }
 
-/// Where a half stands when a model may look at its rows.
+/// Where a half stands for a model that may look at its rows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stage {
     /// The normed input of the branch is written.
@@ -798,8 +800,9 @@ pub(crate) enum Stage {
 }
 
 impl Layer {
-    /// Whether this layer writes persistent cross-token state (KV cache, recurrent state, or depth
-    /// residuals). Trailing layers returning `false` can be skipped when a chunk emits no logits.
+    /// Whether this layer writes persistent cross-token state (KV cache, recurrent state,
+    /// or depth residuals). Trailing layers returning `false` can be skipped for a chunk
+    /// that emits no logits.
     #[cfg(any(test, feature = "native-cuda"))]
     pub(crate) fn writes_persistent_state(&self) -> bool {
         if !matches!(self.site, Site::Plain | Site::PostNorm { .. })
@@ -899,8 +902,8 @@ impl Layer {
         names
     }
 
-    /// Dense 2D projection tensors of this layer that a CUDA native load promotes to Q8_0 when the
-    /// file stores them as F32, F16 or BF16. Excludes 1D/raw tensors (norms, site weights, delta
+    /// Dense 2D projection tensors of this layer that a CUDA native load promotes to Q8_0 for F32,
+    /// F16, or BF16 file storage. Excludes 1D/raw tensors (norms, site weights, delta
     /// conv/a/dt_bias/norm, routers) and 3D routed expert stacks.
     #[cfg(any(test, feature = "native-cuda"))]
     pub(crate) fn dense_tensors(&self) -> Vec<String> {
@@ -1105,9 +1108,10 @@ impl Layer {
         }
     }
 
-    /// Resolves every tensor the layer names, stopping a load rather than a step if one is missing.
-    /// With `external_routed = true`, skips `Forward::Routed` stack validation because an external
-    /// [`crate::family::step::expert_store::CompactedExpertStore`] owns routed expert stacks.
+    /// Resolves every tensor the layer names, stopping a load rather than a step for a missing
+    /// tensor. With `external_routed = true`, skips `Forward::Routed` stack validation
+    /// because an external [`crate::family::step::expert_store::CompactedExpertStore`] owns
+    /// routed expert stacks.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn check_with_external_routed(
         &self,
@@ -1185,7 +1189,7 @@ fn unsupported<T>(family: &str, what: &str) -> Result<T, EngError> {
 pub(crate) trait Model<D: Device = DefaultDevice> {
     fn family(&self) -> &'static str;
     fn layers(&self) -> &[Layer];
-    /// What the projections share; `exact` puts them on the decoding routes.
+    /// What the projections share. `exact` puts them on the decoding routes.
     fn io(&self, exact: bool) -> StepIo<'_, D>;
     /// Whether the branches of an `n`-row chunk take the decoding routes.
     fn exact(&self, _n: usize) -> bool {
@@ -1201,18 +1205,17 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
         Ok(())
     }
     /// What visit `visit` of a chunk of `n` rows at `p0` needs before its first half (see
-    /// [`Visits::enter`]).
-    /// The n-gram input rows folded into the residual after `visit`, when the model has them. The
-    /// default does nothing; a model whose recipe names input rows implements this, and refuses
-    /// at its open when it cannot apply them.
+    /// [`Visits::enter`]). The n-gram input rows folded into the residual after `visit`, for a
+    /// model that has them. The default does nothing. A model whose recipe names input rows
+    /// implements this method. For input rows it cannot apply, the model refuses at its open.
     fn input_rows(&self, _visit: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
         Ok(())
     }
     fn enter(&self, _visit: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
         Ok(())
     }
-    /// Optional external routed-MoE executor (e.g. `CompactedExpertStore`). Returns `Ok(true)` if
-    /// executed externally, or `Ok(false)` to run the default `moe::forward_on` path.
+    /// Optional external routed-MoE executor (e.g. `CompactedExpertStore`). Returns `Ok(true)` for
+    /// external execution, or `Ok(false)` to run the default `moe::forward_on` path.
     fn forward_routed_external(
         &self,
         _visit: usize,
@@ -1241,7 +1244,8 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn delta_heads_form(&self) -> delta::GdnHeadsForm {
         delta::GdnHeadsForm::GgmlSilu
     }
-    /// Optional on-device per-row recurrent checkpoints active during a multi-row verify walk.
+    /// Optional on-device per-row recurrent checkpoints active during a multi-row
+    /// verification walk.
     #[cfg(feature = "native-cuda")]
     fn running_checkpoints(&self) -> Option<&super::state::RunningCheckpoints> {
         None
@@ -1250,8 +1254,9 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn mamba(&self, _visit: usize, _slot: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
         unsupported(self.family(), "a Mamba-2 mixer on this device walk")
     }
-    /// Whether an `n`-row chunk is a speculative verify window: a few rows, whose mixers then
-    /// serve one row at a time by the one-row rule, so each keeps the bits of a one-row step.
+    /// Whether an `n`-row chunk is a speculative verification window. In a window of a few rows,
+    /// mixers serve one row at a time by the one-row rule. Thus each row keeps the bits of a
+    /// one-row step.
     fn verify_window(&self, _n: usize) -> bool {
         false
     }
@@ -1276,9 +1281,9 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn attend_window(&self, _slot: usize) -> Option<usize> {
         None
     }
-    /// The mixer of an attention layer scoring under per-head query and key norms ([`Scoring::QkNorm`]):
-    /// visit `visit` (slot `slot`) over `n` rows at `p0`, reading the rows its read left and
-    /// writing `core.mix_out`.
+    /// The mixer of an attention layer scoring under per-head query and key norms
+    /// ([`Scoring::QkNorm`]). Runs visit `visit` (slot `slot`) over `n` rows at `p0`, reading the
+    /// rows its read left and writing `core.mix_out`.
     #[cfg(feature = "native-cuda")]
     fn qknorm(&self, _visit: usize, _slot: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
         unsupported(self.family(), "a query/key-normed attention layer")
@@ -1418,8 +1423,8 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn mixed_site(&self) -> Result<site::Mixed<'_, D>, EngError> {
         unsupported(self.family(), "a mixed residual site")
     }
-    /// The gated site: how many streams a row holds, the low rank of their mix, and the buffers a
-    /// read leaves for the branch and for the matching apply.
+    /// The gated site: how many streams a row holds, and the low rank of their mix. Also names the
+    /// buffers a read leaves for the branch and for the matching apply.
     #[cfg(any(
         feature = "native-cuda",
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
@@ -1473,9 +1478,9 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn forward_steer(&self, _visit: usize) -> Option<(&str, f32)> {
         None
     }
-    /// True when a plain forward half at `visit` may defer its residual add into the next layer's
-    /// mixer RMSNorm. Callers that trace intermediate residuals or lack a plain next mixer norm must
-    /// keep `false`.
+    /// True for a plain forward half at `visit` allowed to defer its residual add into the next
+    /// layer's mixer RMSNorm. Callers that trace intermediate residuals or lack a plain next mixer
+    /// norm must keep `false`.
     fn can_defer_forward_delta(&self, _visit: usize) -> bool {
         false
     }
@@ -1509,10 +1514,10 @@ impl<'m, M: Model<D>, D: Device> DeviceWalk<'m, M, D> {
     }
 }
 
-/// Returns the `(role, tensor_name)` pairs that consume `core.normed` inside `mixer` when
-/// every consumer of `core.normed` in that mixer routes through `project_role_into`. Returns
-/// `None` for mixers that read `core.normed_q8` through another path (e.g. per-channel delta,
-/// latent, relative), so `read` never skips `q8_1` packing for them.
+/// Returns the `(role, tensor_name)` pairs that consume `core.normed` inside `mixer`, provided
+/// every consumer of `core.normed` in that mixer routes through `project_role_into`. Returns `None`
+/// for mixers that read `core.normed_q8` through another path (e.g. per-channel delta, latent,
+/// relative). Thus `read` never skips `q8_1` packing for them.
 fn mixer_input_roles(mixer: &Mixer) -> Option<Vec<(&'static str, String)>> {
     match mixer {
         Mixer::Delta { names, .. } => match &names.rule {
@@ -1548,8 +1553,9 @@ fn mixer_input_roles(mixer: &Mixer) -> Option<Vec<(&'static str, String)>> {
     }
 }
 
-/// True when every mixer input projection reading `core.normed` uses f32 rows directly
-/// (either `io.exact` or `matvec_dq`), so packing `core.normed_q8` in `read` is dead work.
+/// True for a mixer where every input projection reading `core.normed` uses f32 rows directly
+/// (either `io.exact` or `matvec_dq`). In that case, packing `core.normed_q8` in `read` is
+/// dead work.
 fn mixer_skips_q8<D: Device>(io: &StepIo<'_, D>, mixer: &Mixer, n: usize) -> bool {
     let Some(pairs) = mixer_input_roles(mixer) else {
         return false;
@@ -2022,8 +2028,9 @@ impl<M: Model> Visits for Walk<'_, M> {
         Ok(())
     }
 
-    /// The model's own entry runs first, so it still sees the states a rewind replaces (the
-    /// last pass's, for a model that reads across passes); then a depth site marks or rewinds.
+    /// The model's own entry runs first so it still sees the states a rewind replaces. For a model
+    /// that reads across passes, those are the last pass's states. Then a depth site marks
+    /// or rewinds.
     fn enter(&mut self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
         self.0.enter(visit, n, p0)?;
         let Site::DepthAttention { repeat, .. } = DeviceWalk::new(self.0).layer(visit)?.site else {
@@ -2039,8 +2046,8 @@ impl<M: Model> Visits for Walk<'_, M> {
         }
     }
 
-    /// A plain site reads the residual, and its feed-forward read adds the mixer rows in the
-    /// same launch; the other sites read the input their mix writes.
+    /// A plain site reads the residual, and its feed-forward read adds the mixer rows in the same
+    /// call. The other sites read the input their mix writes.
     fn read(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
         let (m, layer) = (self.0, DeviceWalk::new(self.0).layer(visit)?);
         let (core, io, h) = (m.core(), m.io(false), m.hidden());
@@ -2865,9 +2872,9 @@ pub(crate) fn dense_tensors(layers: &[Layer], head: Option<&str>) -> Vec<String>
     names
 }
 
-/// Every tensor a card holds for `layers`, in load order: the head, each block's tensors once (a
-/// block walked twice is loaded once), and the final norm for non-gated sites. The embedding stays
-/// on the host.
+/// Every tensor a card holds for `layers`, in load order: the head, each block's tensors once,
+/// and the final norm for non-gated sites. A block walked twice is loaded once. The embedding
+/// stays on the host.
 pub(crate) fn tensors(layers: &[Layer]) -> Vec<String> {
     let mut names = vec!["output.weight".to_owned()];
     let mut seen = std::collections::HashSet::new();
@@ -2885,8 +2892,8 @@ pub(crate) fn tensors(layers: &[Layer]) -> Vec<String> {
 /// Shortest leading layer prefix covering every layer that writes persistent cross-token state.
 /// Trailing layers after this prefix can be skipped during no-logits prefill chunks without
 /// affecting cached state or subsequent tokens. Models with stateful hooks (`enter`, `input_rows`,
-/// `tap`) must bypass this prefix skip whenever those hooks must observe trailing layers (as
-/// `GemmaStep` does while tracing).
+/// `tap`) must bypass this prefix skip for hooks that must observe trailing layers (as `GemmaStep`
+/// does while tracing).
 #[cfg(any(test, feature = "native-cuda"))]
 pub(crate) fn state_writing_prefix(layers: &[Layer]) -> usize {
     layers

@@ -1,9 +1,9 @@
 //! Portable per-visit host snapshot representation for `family::step`.
 //!
-//! [`SnapshotShape`] describes the canonical byte order of a [`StateSnapshot`]: optional
-//! recurrent convolution rings and state records (tagged by [`RecurrentKind`]), followed by each
-//! attention visit's stored key plane and optional value plane in that visit's own
-//! [`KvRowShape`], [`KvFormat`], and sliding-window policy.
+//! [`SnapshotShape`] describes the canonical byte order of a [`StateSnapshot`]. First come optional
+//! recurrent convolution rings and state records (tagged by [`RecurrentKind`]). Each attention
+//! visit's stored key plane and optional value plane follow in that visit's own [`KvRowShape`],
+//! [`KvFormat`], and sliding-window policy.
 //!
 //! This module contains no CUDA or Metal types so host builds, disk-tier persistence, and device
 //! runners share one snapshot contract.
@@ -56,11 +56,11 @@ impl VisitSnapshotShape {
     }
 }
 
-/// What a [`StateSnapshot`] holds, in the order of its buffer: the recurrent ring and record
-/// (when the state carries them, each whole, tagged by [`RecurrentKind`]), optional auxiliary
-/// fixed rings (such as QSA open-block raw rings and PLE conv ring), then for every attention
-/// visit the stored positions of its key plane, optional value plane, and optional pooled QSA
-/// indexer keys.
+/// What a [`StateSnapshot`] holds, in the order of its buffer. First are the recurrent ring
+/// and record (present for states that carry them, each whole, tagged by [`RecurrentKind`]). Next
+/// are optional auxiliary fixed rings (such as QSA open-block raw rings and PLE conv ring). Then,
+/// for every attention visit, follow the stored positions of its key plane, optional value plane,
+/// and optional pooled QSA indexer keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SnapshotShape {
     pub(crate) recurrent_kind: Option<RecurrentKind>,
@@ -68,13 +68,13 @@ pub(crate) struct SnapshotShape {
     pub(crate) record: Option<usize>,
     pub(crate) extra_fixed: Option<usize>,
     pub(crate) visits: Vec<VisitSnapshotShape>,
-    /// Per-visit KV transform and stored representation metadata. Normalized to empty when every
-    /// visit uses [`KvTransformMeta::NONE`] so legacy unrotated shapes remain bit-equal.
+    /// Per-visit KV transform and stored representation metadata. Normalized to empty with every
+    /// visit using [`KvTransformMeta::NONE`] so legacy unrotated shapes remain bit-equal.
     pub(crate) visit_transforms: Vec<KvTransformMeta>,
     pub(crate) position_encoding: Option<PositionEncoding>,
     /// The looped-depth walk the shape's visits list realizes (stock for a plain list). The
-    /// per-visit list already names every visit; the descriptor adds the passes, the core and
-    /// the adapter digest to the load identity.
+    /// per-visit list already names every visit. The descriptor adds the passes, the core and the
+    /// adapter digest to the load identity.
     pub(crate) recurrence: RecurrenceDescriptor,
 }
 
@@ -201,8 +201,9 @@ pub(crate) fn snapshot_plane_bytes(
 }
 
 /// Snapshot byte size of one KV plane including any leading attention-sink sidecar declared by
-/// `transform` (`PreserveF16` or `PreserveInt8`, via [`KvSinkSidecarLayout::plane_bytes_for_policy`]).
-/// Identical to [`snapshot_plane_bytes`] when `sink_tokens == 0`.
+/// `transform` (`PreserveF16` or `PreserveInt8`, via
+/// [`KvSinkSidecarLayout::plane_bytes_for_policy`]). Identical to [`snapshot_plane_bytes`]
+/// for `sink_tokens == 0`.
 pub(crate) fn snapshot_plane_bytes_with_transform(
     rows: usize,
     row_shape: KvRowShape,
@@ -302,7 +303,7 @@ impl SnapshotShape {
         })
     }
 
-    /// Normalizes per-visit transform metadata: returns an empty vector when all visits use
+    /// Normalizes per-visit transform metadata: returns an empty vector for all visits using
     /// [`KvTransformMeta::NONE`], preserving bit-equality with legacy unrotated shapes.
     pub(crate) fn normalize_visit_transforms(
         transforms: impl IntoIterator<Item = KvTransformMeta>,
@@ -323,13 +324,14 @@ impl SnapshotShape {
             .unwrap_or(KvTransformMeta::NONE)
     }
 
-    /// True if any attention visit carries a non-identity transform or carrier representation.
+    /// True for any attention visit carrying a non-identity transform or carrier representation.
     #[cfg(test)]
     pub(crate) fn has_visit_transforms(&self) -> bool {
         self.visit_transforms.iter().any(|tx| !tx.is_none())
     }
 
-    /// Attaches validated per-visit transforms (or clears when all are [`KvTransformMeta::NONE`]).
+    /// Attaches validated per-visit transforms (or clears them
+    /// where all are [`KvTransformMeta::NONE`]).
     #[cfg(any(test, feature = "native-cuda"))]
     pub(crate) fn with_visit_transforms(
         mut self,
@@ -349,7 +351,7 @@ impl SnapshotShape {
         Ok(self)
     }
 
-    /// The same shape realized by `recurrence` (the stock walk unless set by the family).
+    /// The same shape realized by `recurrence` (the stock walk for a family that leaves it unset).
     #[cfg_attr(
         not(feature = "native-cuda"),
         allow(dead_code, reason = "set by CUDA families")
@@ -574,7 +576,7 @@ impl SnapshotShape {
     }
 
     /// Identity of a loaded step, independent of whether a disk tier is open.
-    /// Metal embeds position encoding in the shape; CUDA's plan carries
+    /// Metal embeds position encoding in the shape. CUDA's plan carries
     /// RoPE separately. Preserve the existing Metal digest stream.
     pub(crate) fn numerical_terms(
         &self,
@@ -602,9 +604,9 @@ impl SnapshotShape {
         }
     }
 
-    /// Full per-visit canonical description for versioned disk load identities: records recurrent
-    /// mixer kind, fixed buffer sizes, every attention visit's geometry, K/V formats and sliding
-    /// window policy, and the position encoding.
+    /// Full per-visit canonical description for versioned disk load identities. It records
+    /// recurrent mixer kind, fixed buffer sizes, every attention visit's geometry, K/V formats
+    /// and sliding window policy, and the position encoding.
     pub(crate) fn describe_canonical(&self) -> String {
         let extra = match self.extra_fixed {
             Some(bytes) => format!("; extra {bytes} B"),
@@ -669,8 +671,9 @@ impl SnapshotShape {
         format!("{rec}; visits [{}]; pos={pos}", visits.join(", "))
     }
 
-    /// Compact shape description preserving legacy uniform-visit text when all visits share one
-    /// non-sliding F16 or Int8G32 geometry with DeltaNet state and no explicit position encoding.
+    /// Compact shape description preserving legacy uniform-visit text. That legacy text applies
+    /// where all visits share one non-sliding F16 or Int8G32 geometry with DeltaNet state and no
+    /// explicit position encoding.
     #[cfg(test)]
     pub(crate) fn describe(&self) -> String {
         if self.position_encoding.is_none()
@@ -764,11 +767,11 @@ impl SnapshotShape {
     }
 }
 
-/// Self-contained host snapshot of a step [`State`] at `fed` committed positions: the recurrent
-/// buffers and the canonical kept positions of every attention key/value plane (in logical
-/// position order starting at `first_stored_rows[visit]`), back to back in one buffer in the
-/// order [`SnapshotShape`] names. The buffer has a second owner while the disk tier's writer
-/// copies it out, so a spill reads it in place and a disk read becomes it whole.
+/// Self-contained host snapshot of a step [`State`] at `fed` committed positions. One buffer holds
+/// the recurrent buffers and the canonical kept positions of every attention key/value plane back
+/// to back, in the order [`SnapshotShape`] names. Positions appear in logical position order
+/// starting at `first_stored_rows[visit]`. The buffer has a second owner while the disk tier's
+/// writer copies it out. Thus a spill reads it in place and a disk read becomes it whole.
 #[derive(Clone)]
 pub(crate) struct StateSnapshot {
     pub(crate) fed: usize,
@@ -778,8 +781,8 @@ pub(crate) struct StateSnapshot {
 }
 
 impl StateSnapshot {
-    /// The snapshot of `fed` positions whose buffer is `data`, laid out as `shape` says; refuses
-    /// a buffer of another length.
+    /// The snapshot of `fed` positions whose buffer is `data`, laid out as `shape` says. Refuses a
+    /// buffer of another length.
     pub(crate) fn from_parts(
         shape: SnapshotShape,
         fed: usize,
@@ -844,8 +847,8 @@ impl StateSnapshot {
         Self::from_parts(shape, kept.rows, data)
     }
 
-    /// Splits this snapshot's buffer into a [`Kept`] according to `part_lengths` (or, when empty,
-    /// the non-empty part sizes of `self.shape.parts(self.fed)`).
+    /// Splits this snapshot's buffer into a [`Kept`] according to `part_lengths` (or, for an empty
+    /// slice, the non-empty part sizes of `self.shape.parts(self.fed)`).
     pub(crate) fn into_kept_with_lengths(self, part_lengths: &[usize]) -> Result<Kept, EngError> {
         let lengths: Vec<usize> = if part_lengths.is_empty() {
             self.shape
@@ -900,8 +903,8 @@ impl StateSnapshot {
         }
     }
 
-    /// Converts this snapshot's full buffer into a single-part [`Kept`] without copying when
-    /// uniquely owned.
+    /// Converts this snapshot's full buffer into a single-part [`Kept`]. It copies nothing under
+    /// unique ownership.
     pub(crate) fn into_single_kept(self) -> Kept {
         let data = Rc::try_unwrap(self.data).unwrap_or_else(|rc| (*rc).clone());
         Kept {

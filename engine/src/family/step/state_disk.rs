@@ -1,18 +1,19 @@
 //! The shared step's unified, versioned on-disk prefix tier.
 //!
 //! Every model family running on `family::step` persists and restores its saved prefixes through
-//! one [`HostFamily`] adapter ([`StateFamily`]) and one versioned layout contract
-//! (`step-state-v2` / `step.state-snapshot.v2`). A saved prefix is a host [`StateSnapshot`]:
-//! optional recurrent convolution rings and state records (tagged by `RecurrentKind`), followed by
-//! each attention visit's canonical stored key plane and optional value plane in that visit's own
+//! one [`HostFamily`] adapter ([`StateFamily`]) and one versioned layout contract (`step-state-v2`
+//! / `step.state-snapshot.v2`). A saved prefix is a host [`StateSnapshot`]. It holds optional
+//! recurrent convolution rings and state records tagged by `RecurrentKind`. Then come each
+//! attention visit's canonical stored key plane and optional value plane in that visit's own
 //! geometry, format, and sliding-window policy.
 //!
-//! [`StateFamily`] maps each non-empty snapshot part to one object (fixed state first, then one
-//! `Pages` object per full or sliding-window plane), streams stored snapshot buffers in place with
-//! zero packing copies, and lands verified reads in one allocation admitted by
-//! `mem::entry_room_bytes`. [`StepDiskTier`] wraps [`HostStoreDisk`] + [`StateFamily`] +
-//! [`CheckpointPlan`] for single-session `SerialDecode` executors (such as Raon-1) with both full
-//! `StateSnapshot` persistence (surviving process restarts) and `Kept` evict-and-shorten promotion.
+//! [`StateFamily`] maps each non-empty snapshot part to one object. Fixed state comes first,
+//! followed by one `Pages` object per full or sliding-window plane. This adapter streams stored
+//! snapshot buffers in place with zero packing copies. It lands checked reads in one allocation
+//! admitted by `mem::entry_room_bytes`. [`StepDiskTier`] wraps [`HostStoreDisk`] +
+//! [`StateFamily`] + [`CheckpointPlan`] for single-session `SerialDecode` executors (such
+//! as Raon-1). It provides both full `StateSnapshot` persistence (surviving process restarts)
+//! and `Kept` evict-and-shorten promotion.
 
 use std::{marker::PhantomData, rc::Rc, time::Instant};
 
@@ -43,17 +44,18 @@ use crate::{
 /// What the shared tier calls the card step in its log lines.
 pub(crate) const TIER_LABEL: &str = "card step";
 
-/// Names the versioned layout of a step snapshot's buffer: bump whenever [`StateSnapshot`] stores
-/// its parts, per-visit metadata, or canonical ordering differently. Entries written under earlier
-/// tags (such as `card-step-state-v1`) hash to a different namespace and fall back to cold prefill.
+/// Names the versioned layout of a step snapshot's buffer. Bump this tag on any change to
+/// how [`StateSnapshot`] stores its parts, per-visit metadata, or canonical ordering. Entries
+/// written under earlier tags (such as `card-step-state-v1`) hash to a different namespace and fall
+/// back to cold prefill.
 pub(crate) const LAYOUT_TAG: &str = "step-state-v2";
 
 /// Versioned snapshot schema carried inside [`FamilyContract::snapshot_schema`].
 pub(crate) const SNAPSHOT_SCHEMA: &str = "step.state-snapshot.v2";
 
-/// Pure policy resolver for [`mlx_canonical_snapshot_flagged`]: canonical `step-state-v2` MLX
-/// disk snapshots are enabled by default; explicit rollback values (`0`, `false`, `off`) restore
-/// legacy v1 persistence.
+/// Pure policy resolver for [`mlx_canonical_snapshot_flagged`]. By default, canonical
+/// `step-state-v2` MLX disk snapshots are enabled. Explicit rollback values (`0`, `false`, `off`)
+/// restore legacy v1 persistence.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -66,7 +68,8 @@ pub(crate) fn mlx_canonical_snapshot_enabled(setting: Option<&str>) -> bool {
 }
 
 /// Default-on gate for canonical `step-state-v2` MLX disk persistence (Qwen3.6 and Flint MLX).
-/// Rollback: `FIFI_MLX_CANONICAL_SNAPSHOT=0` (read once per process; restart to change).
+/// Rollback: `FIFI_MLX_CANONICAL_SNAPSHOT=0`. The process reads this variable once, and a change
+/// needs a restart.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn mlx_canonical_snapshot_flagged() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -76,9 +79,9 @@ pub(crate) fn mlx_canonical_snapshot_flagged() -> bool {
     })
 }
 
-/// Pure policy resolver for `FIFI_MLX_INCREMENTAL_SNAPSHOT`: incremental `PageChunk` framed
-/// disk persistence is enabled by default for canonical MLX loads; explicit rollback values
-/// (`0`, `false`, `off`, `no`) restore whole-layer `Pages` objects.
+/// Pure policy resolver for `FIFI_MLX_INCREMENTAL_SNAPSHOT`. Incremental `PageChunk` framed disk
+/// persistence is enabled by default for canonical MLX loads. Explicit rollback values (`0`,
+/// `false`, `off`, `no`) restore whole-layer `Pages` objects.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -90,8 +93,9 @@ pub(crate) fn mlx_incremental_snapshot_enabled(setting: Option<&str>) -> bool {
     )
 }
 
-/// Default-on gate for incremental `PageChunk` canonical MLX disk persistence.
-/// Rollback: `FIFI_MLX_INCREMENTAL_SNAPSHOT=0` (read once per process; restart to change).
+/// Default-on gate for incremental `PageChunk` canonical MLX disk persistence. Rollback:
+/// `FIFI_MLX_INCREMENTAL_SNAPSHOT=0`. The process reads this variable once, and a change needs
+/// a restart.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 fn mlx_incremental_snapshot_flagged() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -134,18 +138,18 @@ pub(crate) fn family_contract(
     }
 }
 
-/// The shared step as the host-store adapter sees it: the shape of its snapshots and the most
-/// positions a session of the load can reach (not what the part in the step holds now). `P` is
-/// the path its prefix store keeps entries under.
+/// The shared step as the host-store adapter sees it. It stores the snapshot shape and the most
+/// positions a session of the load can reach. That limit is not what the part in the step holds
+/// now. `P` is the path its prefix store keeps entries under.
 pub(crate) struct StateFamily<'a, P> {
     shape: &'a SnapshotShape,
     longest: usize,
-    /// When set, slices linear global attention visits into row-major `PageChunk` frames of this
+    /// A set value slices linear global attention visits into row-major `PageChunk` frames of this
     /// height (e.g. for Inkling Metal F16/Int8 rings).
     row_major_frame_rows: Option<usize>,
-    /// The host memory one more stored entry may take, read when a read begins and after a save:
-    /// the figure a save of an entry is admitted against, so a read lands exactly the entries the
-    /// store would keep, and the store goes to disk when a save would be refused.
+    /// The host memory one more stored entry may take, read at the start of a read and after a
+    /// save. Saves admit an entry against this figure. Thus a read lands exactly the entries the
+    /// store would keep. A save that would be refused sends the store to disk.
     available: fn(&'static str) -> Option<u64>,
     path: PhantomData<fn() -> P>,
 }
@@ -179,10 +183,10 @@ impl<P: PartialEq + Clone> HostFamily for StateFamily<'_, P> {
     type Path = P;
     type Landing = Vec<u8>;
 
-    /// A stored snapshot offers its buffer: the writer copies it out while the store still holds
-    /// it, so a spill makes no packed copy. A snapshot laid out otherwise is not this load's. The
-    /// walk the load loops under is this family's: the disk namespace is bound to it, and a device
-    /// export stamps every snapshot with the stock descriptor.
+    /// A stored snapshot offers its buffer. The writer copies that buffer out while the store still
+    /// holds it, so a spill makes no packed copy. A snapshot laid out otherwise is not this load's.
+    /// The walk the load loops under is this family's. The disk namespace is bound to this walk,
+    /// and a device export stamps every snapshot with the stock descriptor.
     fn view(&self, snapshot: &StateSnapshot) -> Option<SnapshotView> {
         snapshot
             .shape()
@@ -211,9 +215,10 @@ impl<P: PartialEq + Clone> HostFamily for StateFamily<'_, P> {
         entry_layout(self.shape, positions)
     }
 
-    /// One allocation of the entry's bytes, admitted as a save of the same entry is: against the
-    /// host memory one more entry may take now, which the store, the queued writes and every other
-    /// owner already hold out of. The read takes nothing more than this until it is stored.
+    /// One allocation of the entry's bytes, admitted in the same way as a save of that entry.
+    /// Admission runs against the host memory one more entry may take now. The store, the queued
+    /// writes, and every other owner already hold their share out of that memory. The read takes
+    /// nothing more than this allocation until it is stored.
     fn begin_landing(
         &mut self,
         _tier: &mut DiskTier,
@@ -274,8 +279,8 @@ pub(crate) fn canonical_slab_layout(
     }
 }
 
-/// Load-identity layout description for a canonical [`SnapshotShape`], including frame size when
-/// incremental `PageChunk` persistence is active.
+/// Load-identity layout description for a canonical [`SnapshotShape`]. For active incremental
+/// `PageChunk` persistence, this description includes the frame size.
 #[cfg_attr(
     not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
     allow(dead_code)
@@ -290,10 +295,10 @@ pub(crate) fn canonical_layout_tag(shape: &SnapshotShape, frame_rows: Option<usi
     }
 }
 
-/// The layout of an entry of `positions`: one object per part of the snapshot's buffer, back to
-/// back in its order. The recurrent ring and record are fixed state tagged by their mixer kind
-/// (`convolution`, `deltanet`, `mamba`); full and sliding-window attention planes are pages. A
-/// part of no bytes has no object.
+/// The layout of an entry of `positions` holds one object per part of the snapshot's buffer, back
+/// to back in its order. The recurrent ring and record are fixed state tagged by their mixer kind
+/// (`convolution`, `deltanet`, `mamba`). Full and sliding-window attention planes are pages. A part
+/// of no bytes has no object.
 pub(crate) fn entry_layout(
     shape: &SnapshotShape,
     positions: usize,
@@ -595,10 +600,11 @@ fn build_entry_layout_framed(
     Ok(layout)
 }
 
-/// Incremental `ObjectRole::PageChunk` layout for a canonical `StateSnapshot` of `positions`:
-/// fixed-state objects first, then each full linear attention visit sliced into immutable
-/// `frame_rows`-row `PageChunk` objects (packing K + V sub-tensors across heads so full frames are
-/// content-identical across growing prefix lengths). Windowed/indexed visits emit whole `Pages`.
+/// Incremental `ObjectRole::PageChunk` layout for a canonical `StateSnapshot` of `positions`.
+/// Fixed-state objects come first. Each full linear attention visit is sliced into immutable
+/// `frame_rows`-row `PageChunk` objects. Those objects pack K + V sub-tensors across heads
+/// so full frames are content-identical across growing prefix lengths. Windowed/indexed visits
+/// emit whole `Pages`.
 #[allow(dead_code, reason = "used by MLX PageChunk snapshot persistence")]
 pub(crate) fn entry_layout_framed(
     shape: &SnapshotShape,
@@ -652,11 +658,11 @@ pub(crate) fn entry_layout_framed(
     )
 }
 
-/// Incremental `ObjectRole::PageChunk` layout for a row-major canonical `StateSnapshot` (where
-/// each attention plane is stored `[pos 0..fed][heads_kv * head_bytes]`, as in native Metal
-/// relative-attention rings). Fixed-state objects come first, each full linear global visit is
+/// Incremental `ObjectRole::PageChunk` layout for a row-major canonical `StateSnapshot`. Each
+/// attention plane uses `[pos 0..fed][heads_kv * head_bytes]`, as in native Metal
+/// relative-attention rings. Fixed-state objects come first. Each full linear global visit is
 /// sliced into immutable `frame_rows`-row `PageChunk` objects (one contiguous K frame + one
-/// contiguous V frame), and windowed/indexed visits emit whole `Pages`.
+/// contiguous V frame). Windowed/indexed visits emit whole `Pages`.
 #[allow(
     dead_code,
     reason = "used by Inkling Metal PageChunk snapshot persistence"
@@ -711,10 +717,10 @@ pub(crate) fn entry_layout_framed_row_major(
     )
 }
 
-/// What names a shared-step load to an entry kept outside the process: the checkpoint, the
-/// tokenizer and template digests, the dynamic [`FamilyContract`], the canonical per-visit
-/// layout description under [`LAYOUT_TAG`], the numeric path, and the looped-depth walk the
-/// shape realizes.
+/// Identity values that name a shared-step load to an entry kept outside the process. They include
+/// the checkpoint, the tokenizer and template digests, and the dynamic [`FamilyContract`]. They
+/// also include the canonical per-visit layout description under [`LAYOUT_TAG`], the numeric path,
+/// and the looped-depth walk the shape realizes.
 pub(crate) fn load_identity(
     identity: &PrefixIdentity,
     shape: &SnapshotShape,
@@ -748,9 +754,9 @@ pub(crate) fn bind_step_tenant_scope<S, P>(
     }
 }
 
-/// What a pooled card start needs to keep its saved prefixes on disk: the tier's directory and
-/// bounds, why it is on, and the checkpoint, tokenizer and template digests its entries are named
-/// by. `session_park::open_card_disk` opens the tier from it.
+/// State that a pooled card start needs to keep its saved prefixes on disk. It holds the tier's
+/// directory and bounds, why the tier is on, and the checkpoint, tokenizer, and template digests
+/// naming its entries. `session_park::open_card_disk` opens the tier from this struct.
 #[cfg_attr(
     all(not(feature = "native-cuda"), not(test)),
     expect(dead_code, reason = "constructed by CUDA pooled-card starts and tests")
@@ -762,9 +768,9 @@ pub(crate) struct DiskPlan {
 }
 
 impl DiskPlan {
-    /// The disk plan of a start whose tier `planned` resolved: none while the tier is off,
-    /// otherwise its directory and origin with the digests `identity` names the load's entries by
-    /// (asked for only when the tier is on).
+    /// The disk plan of a start whose tier `planned` resolved. This method returns none while the
+    /// tier is off. Otherwise it returns the directory and origin with the digests from `identity`
+    /// that name the load's entries. It requests those digests only for an active tier.
     #[cfg_attr(
         all(not(feature = "native-cuda"), not(test)),
         expect(dead_code, reason = "called by CUDA pooled-card starts and tests")
@@ -873,8 +879,8 @@ fn evict_store_until_room<P: PartialEq + Clone>(
 }
 
 impl StepDiskTier {
-    /// Builds a [`StepDiskTier`] directly from a validated [`StepStateLayout`] and its
-    /// [`CheckpointPlan`].
+    /// Builds a [`StepDiskTier`] directly from a checked [`StepStateLayout`]
+    /// and its [`CheckpointPlan`].
     #[cfg_attr(
         not(test),
         expect(
@@ -952,8 +958,8 @@ impl StepDiskTier {
         self.disk.record_read_sample(bytes, ms);
     }
 
-    /// Estimates `T_restore + T_delta_prefill` vs `T_cold_prefill` once restore byte throughput
-    /// and the applicable prefill throughput regime have been measured.
+    /// Estimates `T_restore + T_delta_prefill` vs `T_cold_prefill` after measuring restore byte
+    /// throughput and the applicable prefill throughput regime.
     pub(crate) fn estimate_restore_cost(
         &self,
         total_prompt_tokens: usize,
@@ -1191,11 +1197,11 @@ impl StepDiskTier {
         self.record_restore_sample(stats.bytes, elapsed_ms);
     }
 
-    /// Streams the best admissible `piece`-aligned verified disk checkpoint strictly longer than
-    /// `ram_best_len` directly into `stepper`'s device KV rings without allocating a monolithic
-    /// host `Vec<u8>` landing. Honors the shared F3d breakeven cost gate and rolls back cleanly
-    /// (`stepper.abort_streaming_restore()`) on any corrupt or unreadable object before trying
-    /// shorter candidates.
+    /// Streams the best admissible `piece`-aligned checked disk checkpoint strictly longer
+    /// than `ram_best_len` directly into `stepper`'s device KV rings. It avoids allocating a
+    /// monolithic host `Vec<u8>` landing. It honors the shared F3d breakeven cost gate. It rolls
+    /// back cleanly (`stepper.abort_streaming_restore()`) on any corrupt or unreadable object
+    /// before trying shorter candidates.
     pub(crate) fn promote_streaming_for_prompt<S: crate::family::session::TokenStepper>(
         &mut self,
         stepper: &mut S,
@@ -1321,7 +1327,7 @@ impl StepDiskTier {
                 .has_scoped(key, self.active_tenant.as_deref())
     }
 
-    /// Enqueues a full [`StateSnapshot`] for zero-copy background persistence when eligible.
+    /// Enqueues an eligible full [`StateSnapshot`] for zero-copy background persistence.
     pub(crate) fn spill_snapshot(
         &mut self,
         key: &[u32],
@@ -1383,8 +1389,8 @@ impl StepDiskTier {
         true
     }
 
-    /// Packs a [`Kept`] snapshot according to this tier's [`SnapshotShape`] and enqueues it for
-    /// background persistence when eligible.
+    /// Packs a [`Kept`] snapshot according to this tier's [`SnapshotShape`]. Enqueues an eligible
+    /// packed snapshot for background persistence.
     pub(crate) fn spill_if_eligible<P: PartialEq>(
         &mut self,
         _store: &PrefixStore<Kept, P>,
@@ -1409,8 +1415,8 @@ impl StepDiskTier {
         self.spill_snapshot(key, kind, snapshot)
     }
 
-    /// Promotes the longest verified full [`StateSnapshot`] from disk strictly longer than
-    /// `ram_best_len` using [`HostStoreDisk::promote`] and [`StateFamily`].
+    /// Promotes the longest checked full [`StateSnapshot`] from disk strictly longer
+    /// than `ram_best_len` using [`HostStoreDisk::promote`] and [`StateFamily`].
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn promote_snapshot(
         &mut self,
@@ -1420,9 +1426,10 @@ impl StepDiskTier {
         self.promote_snapshot_aligned(below, ram_best_len, 1)
     }
 
-    /// Promotes the longest `piece`-aligned verified full [`StateSnapshot`] from disk strictly
-    /// longer than `ram_best_len`, skipping off-lattice entries and shortening cleanly when tight
-    /// host RAM admission or corrupt manifests reject a longer candidate.
+    /// Promotes the longest `piece`-aligned checked full [`StateSnapshot`] from disk
+    /// strictly longer than `ram_best_len`. It skips off-lattice entries. Tight host RAM
+    /// admission or corrupt manifests may reject a longer candidate. In that case, this
+    /// method shortens cleanly.
     pub(crate) fn promote_snapshot_aligned(
         &mut self,
         below: &[u32],
@@ -1432,10 +1439,10 @@ impl StepDiskTier {
         self.promote_snapshot_for_prompt(below, below.len(), ram_best_len, piece)
     }
 
-    /// Promotes the fastest admissible `piece`-aligned verified full [`StateSnapshot`] from disk
-    /// strictly longer than `ram_best_len`. When prefill throughput has been calibrated and the
-    /// cost gate is enabled, skips candidates whose `T_restore + T_delta_prefill` exceeds
-    /// recomputation (`T_cold_prefill`) without removing their valid manifests from disk.
+    /// Promotes the fastest admissible `piece`-aligned checked full [`StateSnapshot`] from disk
+    /// strictly longer than `ram_best_len`. With calibrated prefill throughput and an enabled cost
+    /// gate, it skips candidates whose `T_restore + T_delta_prefill` exceeds recomputation
+    /// (`T_cold_prefill`). It leaves their valid manifests on disk.
     pub(crate) fn promote_snapshot_for_prompt(
         &mut self,
         below: &[u32],
@@ -1510,9 +1517,9 @@ impl StepDiskTier {
         None
     }
 
-    /// Promotes the longest admissible [`Kept`] checkpoint from disk strictly longer than what
-    /// `store` already holds, evicting RAM entries and shortening to an earlier saved checkpoint
-    /// when tight RAM admission declines a longer candidate.
+    /// Promotes the longest admissible [`Kept`] checkpoint from disk strictly longer
+    /// than what `store` already holds. It evicts RAM entries, and after tight RAM admission
+    /// declines a longer candidate, it shortens to an earlier saved checkpoint.
     pub(crate) fn promote_prefix_budgeted<P: PartialEq + Clone>(
         &mut self,
         store: &mut PrefixStore<Kept, P>,
@@ -1738,8 +1745,8 @@ impl StepDiskTier {
         }
     }
 
-    /// Verifies that every indexed disk manifest still has its underlying content-addressed
-    /// objects on disk, removing any stale manifests cleanly.
+    /// Checks that every indexed disk manifest still has its underlying content-addressed objects
+    /// on disk, removing any stale manifests cleanly.
     #[cfg_attr(
         not(test),
         expect(
@@ -1779,7 +1786,7 @@ impl StepDiskTier {
         self.last_tier
     }
 
-    /// Updates [`Self::last_tier`] after a RAM restore when disk was not used.
+    /// Updates [`Self::last_tier`] after a RAM restore without disk use.
     pub(crate) fn note_ram_restore(&mut self, restored_len: usize) {
         self.disk.tier.hit = None;
         self.last_tier = restore_tier(Some(&mut self.disk), restored_len, None);
@@ -1994,7 +2001,7 @@ pub(crate) fn open_gguf_host_store_disk_resolved(
 
 /// Plans and opens an opt-in [`HostStoreDisk`] for any GGUF-backed CUDA family using the shared
 /// `step-state-v2` load identity. Requires an explicit `kv_cache` configuration or environment
-/// opt-in (`FIFI_KV_CACHE=1` / `FIFI_KV_CACHE_DIR`); enabling in-memory `prefix_reuse` alone never
+/// opt-in (`FIFI_KV_CACHE=1` / `FIFI_KV_CACHE_DIR`). Enabling in-memory `prefix_reuse` alone never
 /// opens a default cache directory or writes conversation-derived state to disk.
 #[cfg(any(feature = "native-cuda", test))]
 #[allow(clippy::too_many_arguments)]
@@ -2037,9 +2044,9 @@ pub(crate) fn open_gguf_host_store_disk(
 }
 
 /// Arbitrates between active Honeycomb direct session parking, explicit persistent disk flags,
-/// `--kv-cache` configuration, and `device_only_kv`. Fails loudly when explicit legacy
-/// persistence (`disk_env_var=1`) conflicts with Honeycomb direct parking, and logs clearly when
-/// transient Honeycomb parking supersedes `--kv-cache` persistence.
+/// `--kv-cache` configuration, and `device_only_kv`. Fails loudly on conflicts between explicit
+/// legacy persistence (`disk_env_var=1`) and Honeycomb direct parking. Logs clearly for transient
+/// Honeycomb parking that supersedes `--kv-cache` persistence.
 pub(crate) fn resolve_kv_disk_policy(
     label: &str,
     disk_env_var: &str,
@@ -2081,8 +2088,8 @@ pub(crate) fn resolve_kv_disk_policy(
 }
 
 /// Plans and opens a portable [`StepDiskTier`] for any single-session family using the shared
-/// versioned [`StateFamily`] contract (`step-state-v2`). When `default_on` is false, the tier
-/// activates only when `kv_cache` is explicitly configured (or opted in via environment).
+/// versioned [`StateFamily`] contract (`step-state-v2`). With `default_on` set to false, the tier
+/// activates only for an explicitly configured `kv_cache` (or environment opt-in).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_serial_disk_tier(
     label: &'static str,
@@ -2185,7 +2192,7 @@ pub(crate) fn open_serial_disk_tier_framed_row_major(
 
 /// Hard default bound on simultaneously incomplete rows buffered in host memory during concurrent
 /// streaming restore. With `<= 4` concurrent readers, at most 1–2 rows per reader are split across
-/// chunk boundaries simultaneously; capping pending fragments guarantees bounded host RAM even
+/// chunk boundaries simultaneously. Capping pending fragments guarantees bounded host RAM even
 /// under adversarial or heavily fragmented chunk schedules.
 #[cfg_attr(
     not(any(
@@ -2279,7 +2286,7 @@ pub(crate) struct RowStreamingReassembler {
 /// Plans the canonical byte layout of a row-major [`SnapshotShape`] slab at `positions`,
 /// returning `(total_bytes, fixed_bytes, plane_spans)`.
 ///
-/// Fails closed if any visit carries a pooled QSA indexer plane, since row-major slab streaming
+/// Fails closed for any visit carrying a pooled QSA indexer plane, because row-major slab streaming
 /// does not cover `IndexKeys`.
 pub(crate) fn plan_snapshot_slab(
     shape: &SnapshotShape,
@@ -2345,9 +2352,9 @@ pub(crate) fn plan_snapshot_slab(
     Ok((total_bytes, fixed_bytes, planes))
 }
 
-/// Pushes one or two disjoint `(slab_offset, &mut [u8])` destination slices covering a canonical
-/// plane (`rows` rows of `row_bytes` bytes at `slab_start`, logical start `first_logical_pos`)
-/// into a unified-memory Metal linear buffer or modulo-`physical_rows` ring buffer.
+/// Pushes one or two disjoint `(slab_offset, &mut [u8])` destination slices into a unified-memory
+/// Metal linear buffer or modulo-`physical_rows` ring buffer. Those slices cover a canonical plane
+/// of `rows` rows of `row_bytes` bytes at `slab_start`, with logical start `first_logical_pos`.
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_metal_plane_targets<'a>(
@@ -2408,9 +2415,9 @@ pub(crate) type MetalRingTarget<'a> = (
     usize,
 );
 
-/// Reads canonical row-major K/V planes and leading fixed bytes directly into unified-memory
-/// Metal ring buffers via disjoint `(slab_offset, &mut [u8])` slices. Returns `Ok(Some(fixed))`
-/// on success, `Ok(None)` to fall back to chunked streaming, or `Err(removed)` if `read` fails.
+/// Reads canonical row-major K/V planes and leading fixed bytes directly into unified-memory Metal
+/// ring buffers via disjoint `(slab_offset, &mut [u8])` slices. Returns `Ok(Some(fixed))` on
+/// success, `Ok(None)` to fall back to chunked streaming, or `Err(removed)` on `read` failure.
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn direct_restore_metal_rings(
     rings: Vec<MetalRingTarget<'_>>,
@@ -2569,8 +2576,8 @@ pub(crate) fn pack_snapshot_planes(
     StateSnapshot::from_parts(shape.clone(), positions, buf)
 }
 
-/// Validates `data` against `shape` at `positions`, writes each visit's K and optional V plane
-/// in place through `write_plane`, and returns the leading fixed-state slice.
+/// Checks `data` against `shape` at `positions`, writes each visit's K and optional V plane in
+/// place through `write_plane`, and returns the leading fixed-state slice.
 #[cfg_attr(
     not(any(
         test,
@@ -2819,9 +2826,9 @@ impl RowStreamingReassembler {
         Ok(())
     }
 
-    /// Places one verified byte fragment at `slab_offset`, calling `write_rows(visit_slot,
-    /// first_logical_pos, count, is_value, raw_bytes)` for every complete aligned row or run of
-    /// full rows.
+    /// Places one checked byte fragment at `slab_offset`, calling
+    /// `write_rows(visit_slot, first_logical_pos, count, is_value, raw_bytes)` for every complete
+    /// aligned row or run of full rows.
     pub(crate) fn place_chunk<F>(
         &mut self,
         mut slab_offset: usize,
@@ -2974,7 +2981,7 @@ impl RowStreamingReassembler {
         Ok(())
     }
 
-    /// Verifies exact complete coverage of `[0..total_bytes)` with zero missing bytes and zero
+    /// Checks exact complete coverage of `[0..total_bytes)` with zero missing bytes and zero
     /// unfinished partial rows, returning the reconstructed fixed-state prefix buffer.
     pub(crate) fn finish(self, expected_positions: usize) -> Result<Vec<u8>, EngError> {
         if self.positions != expected_positions {
@@ -3007,8 +3014,9 @@ impl RowStreamingReassembler {
     }
 }
 
-/// Plans and opens an opt-in [`StepDiskTier`] from a [`PrefixIdentity`] and [`SnapshotShape`].
-/// Stays off unless `kv_cache` or `FIFI_KV_CACHE=1` / `FIFI_KV_CACHE_DIR` is explicitly configured.
+/// Plans and opens an opt-in [`StepDiskTier`] from a [`PrefixIdentity`]
+/// and [`SnapshotShape`]. Stays off without an explicit `kv_cache` or `FIFI_KV_CACHE=1` /
+/// `FIFI_KV_CACHE_DIR` configuration.
 #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_prefix_identity_disk_tier(
@@ -3056,9 +3064,9 @@ pub(crate) fn open_prefix_identity_disk_tier(
 
 /// Plans and opens an opt-in [`StepDiskTier`] for any GGUF-backed single-session [`SerialDecode`]
 /// family using the shared versioned [`StateFamily`] contract (`step-state-v2`). Requires an
-/// explicit `kv_cache` configuration or environment opt-in (`FIFI_KV_CACHE=1` / `FIFI_KV_CACHE_DIR`);
-/// enabling in-memory `prefix_reuse` alone never opens a default cache directory or writes
-/// conversation-derived state to disk.
+/// explicit `kv_cache` configuration or environment opt-in (`FIFI_KV_CACHE=1` /
+/// `FIFI_KV_CACHE_DIR`). Enabling in-memory `prefix_reuse` alone never opens a default cache
+/// directory or writes conversation-derived state to disk.
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_serial_gguf_disk_tier(
@@ -3153,9 +3161,9 @@ impl HostSnapshotReuse {
         }
     }
 
-    /// Opens an explicit-opt-in [`HostSnapshotReuse`] for `layout` and checkpoint identity when
-    /// `prefix_reuse` is enabled; opens persistent [`HostStoreDisk`] only when explicitly requested
-    /// by `kv_cache` or `FIFI_KV_CACHE*`.
+    /// Opens an explicit-opt-in [`HostSnapshotReuse`] for `layout` and checkpoint identity with
+    /// `prefix_reuse` enabled. Opens persistent [`HostStoreDisk`] only on explicit request by
+    /// `kv_cache` or `FIFI_KV_CACHE*`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_explicit(
         label: &'static str,
@@ -3377,8 +3385,8 @@ impl HostSnapshotReuse {
         self.disk.as_mut().map(HostStoreDisk::ensure_shared_budget)
     }
 
-    /// Binds `ledger` onto the attached [`HostStoreDisk`] (when present) so persistent disk
-    /// allocations publish into the executor's [`crate::family::mem::resource_ledger::ResourceLedger`].
+    /// Binds `ledger` onto any attached [`HostStoreDisk`] so persistent disk allocations publish
+    /// into the executor's [`crate::family::mem::resource_ledger::ResourceLedger`].
     pub(crate) fn attach_resource_ledger(
         &mut self,
         ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
@@ -3544,7 +3552,7 @@ impl HostSnapshotReuse {
         saved
     }
 
-    /// Promotes any longer disk entry if needed and restores the longest stored prefix strictly
+    /// Promotes any needed longer disk entry and restores the longest stored prefix strictly
     /// shorter than `prompt`.
     pub(crate) fn restore(
         &mut self,

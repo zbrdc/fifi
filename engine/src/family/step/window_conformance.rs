@@ -82,23 +82,23 @@ pub(crate) enum WindowConformance {
 /// path's class is the weakest class proven across its known geometries and checkpoints, so a
 /// dense-fixture `Exact` never upgrades the served pooled window.
 ///
-/// Width 1 is the one-row decode, the parity reference every probe compares against, hence
-/// `Exact` on all nine paths. Widths 2..=8 are `Unverified` everywhere: the landed pooled measurement on the
-/// routed Qwen3.6-35B-A3B-Q4_K_M checkpoint (RTX 3090, 2026-12-17;
-/// `doc/reference/window-parity-sweep.md` pooled section and the `EXACT_BATCH_ROWS` doc in
-/// `step/mod.rs`) found 5 to 8 of 8 rows differing per session, max absolute logit difference
-/// 0.164 to 1.025, and 4 of 160 greedy flips, while the dense synthetic per-operation proof
-/// stays exact for 1..=8. Muse Glimmer CUDA also runs on `LoopStep`
-/// (`family/step/loop_step/serve.rs`). After fixing F16 split-KV `min_keys`
-/// (`multi_row_attend_min_keys`) and final RMSNorm dispatch (`launch_rmsnorm_q8`), the 2026-12-27
-/// four-session Muse Glimmer 1.5 RTX 3090 measurement (`doc/reference/window-parity-sweep.md`,
-/// `#172`) matched single-row decode bit-exact (`greedy_flips=0`, `max_abs_diff=0.000000`),
-/// replacing the 2026-12-20 2-of-4 greedy mismatch. `LoopStepCard` remains `Unverified` above
-/// width 1 because routed Qwen3.6 still lacks a qualified bound under the weakest-class rule.
-/// The resident `run_window_body`, Flash-Next, Nemotron35, and Gemma4 Bolt routes have no landed
-/// receipt. Live Apple silicon Mac receipts exist for `Q36MlxWindow` (short prompt),
-/// `FlintMlxWindow` (`M=4`), and `MetalStepWindow` (`4`-peer `F16`/`Q8`). `InklingMetalWindow` has
-/// synthetic parity only. All nine paths stay `Unverified` above width 1 pending qualified bounds.
+/// Width 1 is the one-row decode, the parity reference every probe compares against, hence `Exact`
+/// on all nine paths. Widths 2..=8 are `Unverified` everywhere. The landed pooled measurement used
+/// the routed Qwen3.6-35B-A3B-Q4_K_M checkpoint on RTX 3090 (2026-12-17). That receipt sits in
+/// `doc/reference/window-parity-sweep.md` (pooled section) and the `EXACT_BATCH_ROWS` doc in
+/// `step/mod.rs`. The measurement found 5 to 8 of 8 rows differing per session, max absolute logit
+/// difference 0.164 to 1.025, and 4 of 160 greedy flips. Meanwhile, the dense synthetic
+/// per-operation proof stays exact for 1..=8. Muse Glimmer CUDA also runs on `LoopStep`
+/// (`family/step/loop_step/serve.rs`). F16 split-KV `min_keys` (`multi_row_attend_min_keys`)
+/// and final RMSNorm dispatch (`launch_rmsnorm_q8`) were fixed first. The 2026-12-27 four-session
+/// Muse Glimmer 1.5 RTX 3090 measurement (`doc/reference/window-parity-sweep.md`, `#172`) then
+/// matched single-row decode bit-exact (`greedy_flips=0`, `max_abs_diff=0.000000`). It replaced the
+/// 2026-12-20 2-of-4 greedy mismatch. `LoopStepCard` remains `Unverified` above width 1 because
+/// routed Qwen3.6 still lacks a qualified bound under the weakest-class rule. The resident
+/// `run_window_body`, Flash-Next, Nemotron35, and Gemma4 Bolt routes have no landed receipt. Live
+/// Apple silicon Mac receipts exist for `Q36MlxWindow` (short prompt), `FlintMlxWindow` (`M=4`),
+/// and `MetalStepWindow` (`4`-peer `F16`/`Q8`). `InklingMetalWindow` has synthetic parity only.
+/// All nine paths stay `Unverified` above width 1 pending qualified bounds.
 const TABLE: [(WindowPath, [WindowConformance; EXACT_BATCH_ROWS]); 9] = [
     (
         WindowPath::LoopStepCard,
@@ -144,7 +144,7 @@ const TABLE: [(WindowPath, [WindowConformance; EXACT_BATCH_ROWS]); 9] = [
     ),
 ];
 
-/// Width 1 is the one-row reference (`Exact`); every wider row carries the path's note.
+/// Width 1 is the one-row reference (`Exact`). Every wider row carries the path's note.
 const fn unverified_above_one_row(note: &'static str) -> [WindowConformance; EXACT_BATCH_ROWS] {
     let mut row = [WindowConformance::Unverified { note }; EXACT_BATCH_ROWS];
     row[0] = WindowConformance::Exact;
@@ -152,7 +152,7 @@ const fn unverified_above_one_row(note: &'static str) -> [WindowConformance; EXA
 }
 
 /// The recorded class of `path` at `width`. Widths outside the exact batch window are
-/// `Unsupported`; the record never widens a device launch.
+/// `Unsupported`. The record never widens a device launch.
 pub(crate) fn window_conformance(path: WindowPath, width: usize) -> WindowConformance {
     if width == 0 || width > EXACT_BATCH_ROWS {
         return WindowConformance::Unsupported {

@@ -4,7 +4,7 @@
 //! `seed_last_seen`, and timeout/wrap constants alongside [`LayerServer::spawn_shards`] and the
 //! resident `tiered_classify_lru_to_mailbox` / `tiered_wait_add` kernels. Families with resident
 //! slot stacks (e.g., Flash-Next GGUF caches) wire `arm`, `classify`, `wait_add`, and `finish`
-//! around their existing router / shared / routed-expert phases without re-implementing LRU pick
+//! around their existing router / shared / routed-expert phases. They do not re-implement LRU pick
 //! readbacks, per-layer host syncs, or `RequestPort` adapters.
 
 use std::cell::Cell;
@@ -82,8 +82,9 @@ fn identity_slot_row_bytes(experts: usize, slots: usize) -> Vec<u8> {
 }
 
 impl MailboxDecode {
-    /// Opens [`MailboxDecode`] when `FIFI_MOE_EVICT_MAILBOX=1` is set and the checkpoint supports
-    /// shard-mapped `LayerServer::spawn_shards`; returns `Ok(None)` when disabled or ineligible.
+    /// Opens [`MailboxDecode`] for checkpoints that support shard-mapped
+    /// `LayerServer::spawn_shards` with `FIFI_MOE_EVICT_MAILBOX=1` set. For a disabled switch
+    /// or ineligible checkpoint, it returns `Ok(None)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_open_from_env(
         ctx: &CudaContext,

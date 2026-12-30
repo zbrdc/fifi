@@ -1,13 +1,14 @@
 //! CUDA shared raw-byte double-buffered cold-staging pool and unified staged-projection dispatch
 //! for [`super::CompactedExpertStore`].
 //!
-//! When `FIFI_EXPERT_RAW_STAGE_POOL` resolves to `true`, [`RawStagePool`] allocates one pair of
-//! raw-byte ping-pong device banks (`[RawStageBank; 2]`, `staging_reserve_bytes / 2` per bank) and
-//! one shared pinned host DMA ring (admitted against [`HostFacts`] / `HostLedger` before pinning)
-//! sized across all layer triples. Each layer dynamically carves 256-byte-aligned `[gate, up, down]`
-//! sub-ranges matching its `[GgufType; 3]` `slice_bytes`, eliminating the `1 / n_triples` capacity
-//! split of per-triple banks while preserving GPU-only `ready` (RAW) and `consumed` (WAR)
-//! [`DeviceEvent`] synchronization and reporting exact VRAM + pinned host bytes to `ResourceLedger`.
+//! With `FIFI_EXPERT_RAW_STAGE_POOL` resolved to `true`, [`RawStagePool`] allocates one pair of
+//! raw-byte ping-pong device banks (`[RawStageBank; 2]`, `staging_reserve_bytes / 2` per bank). It
+//! also allocates one shared pinned host DMA ring, sized across all layer triples and admitted
+//! against [`HostFacts`] / `HostLedger` before pinning. Each layer dynamically carves
+//! 256-byte-aligned `[gate, up, down]` sub-ranges matching its `[GgufType; 3]` `slice_bytes`. This
+//! eliminates the `1 / n_triples` capacity split of per-triple banks. The pool preserves GPU-only
+//! `ready` (RAW) and `consumed` (WAR) [`DeviceEvent`] synchronization. It also reports exact VRAM +
+//! pinned host bytes to `ResourceLedger`.
 
 use std::sync::Arc;
 
@@ -737,9 +738,9 @@ pub(super) fn matvec_staged_routed(
     }
 }
 
-/// Launches grouped routed GEMM (`gemm_q_mmid` on Ampere+ when eligible, `gemm_dq_mmid` fallback)
-/// over a dynamically carved `StagedProjection` sub-range by delegating to shared
-/// [`routed_gemm_grouped`].
+/// Launches grouped routed GEMM over a dynamically carved `StagedProjection` sub-range by
+/// delegating to shared [`routed_gemm_grouped`]. It uses `gemm_q_mmid` on eligible Ampere+ devices
+/// and falls back to `gemm_dq_mmid`.
 pub(super) fn routed_gemm_staged(
     ctx: &CudaContext,
     stream: &DeviceStream,

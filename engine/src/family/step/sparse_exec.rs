@@ -1,13 +1,13 @@
 //! Shared sparse-attention device resources, geometry admission, and projection basis.
 //!
 //! The sketch plane tracks the committed K state on the same append boundary as KV writes.
-//! Selection validity against the cache basis (prefix-restore rewind, plane allocation) is
-//! enforced by [`sketch_binding::SketchPrefix`]: the launch gate refuses any row whose visible
-//! keys exceed the session's contiguous sketch prefix.
+//! [`sketch_binding::SketchPrefix`] enforces selection validity against the cache basis
+//! (prefix-restore rewind, plane allocation). The launch gate refuses any row whose visible keys
+//! exceed the session's contiguous sketch prefix.
 //!
-//! Admission is explicit and fail-closed: [`SparseExec::new`] computes the exact device bytes
-//! of every plane, requires `memory_info` headroom on top, and returns `BadRequest` rather than
-//! shrinking rank, capacity, or context length silently.
+//! Admission is explicit and fail-closed. [`SparseExec::new`] computes the exact device bytes of
+//! every plane and requires `memory_info` headroom on top. It returns `BadRequest` rather
+//! than shrinking rank, capacity, or context length silently.
 
 use crate::EngError;
 #[cfg(feature = "native-cuda")]
@@ -31,7 +31,7 @@ pub(crate) struct SparseGeometry {
     pub(crate) n_q_head: usize,
     pub(crate) n_kv_head: usize,
     pub(crate) head_dim: usize,
-    /// Sparse-eligible (full-attention) layers; sliding layers stay dense.
+    /// Sparse-eligible (full-attention) layers. Sliding layers stay dense.
     pub(crate) layers: usize,
     /// KV plane cells per head (linear-cache capacity).
     pub(crate) capacity: usize,
@@ -123,8 +123,8 @@ pub(crate) fn plane_bytes(geom: &SparseGeometry, cfg: &SparseConfig) -> u64 {
     plane_bytes_with_block_tokens(geom, cfg, None)
 }
 
-/// Exact device bytes of persistent sparse planes, optionally including `[n_kv_head][blocks]`
-/// per-block score-mass reductions when `block_tokens` is `Some(bt)`.
+/// Exact device bytes of persistent sparse planes. With `block_tokens` set to `Some(bt)`, this
+/// includes `[n_kv_head][blocks]` per-block score-mass reductions.
 pub(crate) fn plane_bytes_with_block_tokens(
     geom: &SparseGeometry,
     cfg: &SparseConfig,
@@ -150,7 +150,7 @@ pub(crate) const MAX_SCORE_PARTIALS_SAMPLES: usize = 8;
 /// Maximum split factor backed by `SparseExec::score_partials` (matches `sketch_score_split_count`).
 pub(crate) const AUTO_SCORE_PARTIALS_SPLITS: usize = 32;
 
-/// Device bytes allocated for `SparseExec::score_partials` when `block_sketch` is enabled.
+/// Device bytes allocated for `SparseExec::score_partials` with `block_sketch` enabled.
 pub(crate) fn score_partials_bytes(n_q_head: usize, rank: usize) -> u64 {
     n_q_head as u64
         * MAX_SCORE_PARTIALS_SAMPLES as u64
@@ -158,8 +158,8 @@ pub(crate) fn score_partials_bytes(n_q_head: usize, rank: usize) -> u64 {
         * 4
 }
 
-/// Exact device bytes of persistent sparse planes, optionally enabling block-summary-only mode
-/// (omitting per-token `sketch` and `scores` planes when `block_sketch && block_only`).
+/// Exact device bytes of persistent sparse planes, optionally enabling block-summary-only mode.
+/// This omits per-token `sketch` and `scores` planes for `block_sketch && block_only`.
 pub(crate) fn plane_bytes_with_full_options(
     geom: &SparseGeometry,
     cfg: &SparseConfig,
@@ -171,7 +171,7 @@ pub(crate) fn plane_bytes_with_full_options(
 }
 
 /// Like [`plane_bytes_with_full_options`], sizing Level-2 Quest `bounds` and `block_scores`
-/// for `sketch_block_tokens` (defaults to `block_tokens` when `None`).
+/// for `sketch_block_tokens`. A `None` value defaults to `block_tokens`.
 pub(crate) fn plane_bytes_with_sketch_options(
     geom: &SparseGeometry,
     cfg: &SparseConfig,
@@ -231,7 +231,7 @@ impl SparseConfig {
         self.top_k + self.sink + self.recent
     }
 
-    /// True when `visible_keys` exceeds the forced sink+recent bands, leaving at least one candidate.
+    /// True for `visible_keys` above the forced sink+recent bands, leaving at least one candidate.
     pub(crate) fn basis_valid_for(&self, visible_keys: usize) -> bool {
         visible_keys > self.sink + self.recent
     }
@@ -737,12 +737,13 @@ impl SparseExec {
         self.block_scores.as_ref().map_or(0, |b| b.bytes() as u64)
     }
 
-    /// Quest sub-block width in tokens (`== block_tokens` unless sub-block Quest is configured).
+    /// Quest sub-block width in tokens (`== block_tokens` without configured sub-block Quest).
     pub(crate) fn sketch_block_tokens(&self) -> usize {
         self.sketch_block_tokens.or(self.block_tokens).unwrap_or(0)
     }
 
-    /// Number of Quest sub-blocks covering `capacity` (`== blocks()` unless sub-block Quest is active).
+    /// Number of Quest sub-blocks covering `capacity` (`== blocks()` without active
+    /// sub-block Quest).
     pub(crate) fn sketch_blocks(&self) -> usize {
         self.sketch_block_tokens
             .or(self.block_tokens)
@@ -787,10 +788,10 @@ impl SparseExec {
             .ok_or_else(|| rule("block_scores buffer not allocated".into()))
     }
 
-    /// Runs Quest block-sketch scoring (using the multi-CTA split-reduce kernel whenever
-    /// `sketch_score_split_count > 1` fits the preallocated partials buffer) and copies both
-    /// `block_scores[0..need_span_bytes]` and the 4-byte `status` word back into a reused pinned
-    /// host buffer with a single stream synchronization.
+    /// Runs Quest block-sketch scoring. It uses the multi-CTA split-reduce kernel for any
+    /// `sketch_score_split_count > 1` fitting the preallocated partials buffer. It copies
+    /// `block_scores[0..need_span_bytes]` and the 4-byte `status` word into a reused pinned host
+    /// buffer with a single stream synchronization.
     #[allow(
         clippy::too_many_arguments,
         reason = "forwards preallocated device ranges, score shape, and pinned host readback buffer without extra wrapper allocation"
@@ -955,7 +956,7 @@ impl SparseExec {
         &self.counts
     }
 
-    /// Private decode status word (`u32` mask; read via `sparse_decode::status_refused`).
+    /// Private decode status word (`u32` mask, read via `sparse_decode::status_refused`).
     pub(crate) fn status_range(&self) -> Result<DeviceRange<'_>, EngError> {
         self.status.range(0, 4)
     }
@@ -1148,7 +1149,7 @@ impl SparseExec {
         self.sketch_prefix.note_appended(pos);
     }
 
-    /// Advances the sketch-valid prefix after committing `rows` prefill tokens starting at `p0`.
+    /// Advances the sketch-valid prefix after committing `rows` prefill tokens from `p0`.
     pub(crate) fn note_prefill(&self, p0: usize, rows: usize) {
         self.sketch_prefix.note_prefill(p0, rows);
     }
@@ -1164,7 +1165,7 @@ impl SparseExec {
         }
     }
 
-    /// True when `[0..visible_keys)` is covered by this session's sketch prefix.
+    /// True for `[0..visible_keys)` covered by this session's sketch prefix.
     pub(crate) fn sketch_covers(&self, visible_keys: usize) -> bool {
         visible_keys <= self.sketch_prefix.get()
     }

@@ -1,37 +1,36 @@
 //! The shared resident step on one device: what a model's forward pass needs that is not its
 //! own math.
 //!
-//! A step runs a chunk of token rows layer by layer, and decoding is the chunk of one row, so
-//! prefill and decode are one walk. [`walk`] holds that walk around a model's layers: the pieces
-//! of a feed, the bounds and the head rows. [`rows`] holds the [`rows::Device`] seam, the
-//! activation rows a projection reads and the projections themselves, chosen by the type of each
-//! weight tensor.
+//! A step runs a chunk of token rows layer by layer. Decoding is a chunk of one row, so prefill
+//! and decode share one walk. [`walk`] holds that walk around a model's layers: the pieces of a
+//! feed, the bounds, and the head rows. [`rows`] holds the [`rows::Device`] seam and the
+//! activation rows that a projection reads. It also holds the projections, chosen by the type of
+//! each weight tensor.
 //!
-//! [`ffn`] holds the gated feed-forward block over those projections, [`moe`] the routed block
-//! of a router, a shared expert and the kept experts, [`experts`] the routed expert projections
-//! of a chunk, and [`site`] the residual sites: the plain add and the routed
+//! [`ffn`] holds the gated feed-forward block over those projections. [`moe`] holds the routed
+//! block of a router, a shared expert, and the kept experts. [`experts`] holds the routed expert
+//! projections of a chunk. [`site`] holds the residual sites: the plain add and the routed
 //! two-stream site. [`depth`] is the depth-attention site, attention residuals over depth.
 //!
 //! [`delta`] and [`attend`] are the mixers of a visit: the gated delta rule and the gated full
-//! attention, each over one row or a chunk. A chunk a model declares a verify window
-//! ([`recipe::Model::verify_window`]) is served row by row by the one-row rule even though it
-//! has several rows, so each of its rows keeps the bits of a one-row step; a prompt's chunk
-//! takes the chunk scan.
+//! attention. Each runs over one row or a chunk. A chunk that a model declares with
+//! [`recipe::Model::verify_window`] may have several rows. Even so, the one-row rule serves
+//! that chunk row by row so each row keeps the bits of a one-row step. A prompt's chunk takes the
+//! chunk scan.
 //!
-//! [`layout`] describes the byte geometry of a step's carried state (attention planes,
-//! non-pageable recurrent slabs, sliding-window ring bounds, checkpoint intervals, checksums and
-//! disk-tier slab spans) using pure host arithmetic. [`state`] is what a step carries from token
-//! to token: the rings, records and cache planes of its visits. [`keep`] copies the part of it
-//! that cannot be cut back to an earlier position, so a later request can start from that
-//! position. [`scratch`] is where a step's scratch comes from: one declaration both plans and
-//! allocates it. [`head`] is the final norm and the projection onto the vocabulary.
-//! [`replay`] records one-row or budgeted multi-layout steps and replays them under a session
-//! VRAM limit with generation-based invalidation. [`async_pipe`] tracks a bounded two-round
-//! in-flight decode pipeline with overshoot correction and deferred resource release. [`verify`]
-//! wires shared multi-row speculative verification, recurrent rollback, and multi-round
-//! coordination over any step backend. [`tail`]
-//! is the token tail of a decode step: the embedding gather before it and the pick after it, on
-//! the device.
+//! [`layout`] describes the byte geometry of a step's carried state using pure host arithmetic.
+//! That geometry covers attention planes, non-pageable recurrent slabs, sliding-window ring bounds,
+//! checkpoint intervals, checksums, and disk-tier slab spans. [`state`] is what a step carries from
+//! token to token: the rings, records, and cache planes of its visits. [`keep`] copies the part of
+//! the state that cannot be cut back to an earlier position. Thus a later request can resume from
+//! that position. [`scratch`] is where a step's scratch comes from: one declaration both plans
+//! and allocates it. [`head`] is the final norm and the projection onto the vocabulary. [`replay`]
+//! records one-row or budgeted multi-layout steps and replays them under a session VRAM limit with
+//! generation-based invalidation. [`async_pipe`] tracks a bounded two-round in-flight decode
+//! pipeline with overshoot correction and deferred resource release. [`verify`] wires shared
+//! multi-row speculative verification, recurrent rollback, and multi-round coordination over any
+//! step backend. [`tail`] is the token tail of a decode step: the embedding gather before it
+//! and the pick after it, on the device.
 //!
 //! [`recipe`] is a model's list of layers, each naming its tensors, and the one walk over them. A
 //! model supplies that list, its widths and the rows it works in.
@@ -498,37 +497,37 @@ pub(crate) mod vulkan_serve;
     )
 )]
 pub(crate) mod walk;
-/// Window-level decode conformance record per executor path; static host data the preflight
-/// surfaces as an Info check, with the evidence pointers in its module doc.
+/// Window-level decode conformance record per executor path. Preflight surfaces this static host
+/// data as an Info check, with evidence pointers in its module doc.
 pub(crate) mod window_conformance;
-/// Serial-versus-window parity sweep over any [`DeviceStep`]; the families' device tests
-/// call it with their steps.
+/// Serial-versus-window parity sweep over any [`DeviceStep`]. The families' device tests call it
+/// with their steps.
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) mod window_parity;
 
-/// Shared exact direct-launch row contract. Up to this many rows the shared decode paths use
-/// row-invariant arithmetic proven bit-exact against one-row serial execution (the
-/// multi-column decode matvec covers 1..=8 columns and the fused SwiGLU q8 kernel covers
-/// 1..=8 slots). Every row-dependent decode threshold stays at or below this width until a
-/// backend conformance test extends the contract. Caller windows are sized at runtime; each
-/// executor chunks them at its own qualified `direct_window_rows` width, so a larger caller
-/// window never widens a device launch without evidence.
+/// Shared exact direct-launch row contract. Up to this many rows, the shared decode paths use
+/// row-invariant arithmetic proven bit-exact against one-row serial execution. The multi-column
+/// decode matvec covers 1..=8 columns. The fused SwiGLU q8 kernel covers 1..=8 slots. Every
+/// row-dependent decode threshold stays at or below this width until a backend conformance test
+/// extends the contract. Caller windows are sized at runtime. Each executor chunks caller windows
+/// at its own qualified `direct_window_rows` width, so a larger caller window never widens a device
+/// launch without evidence.
 ///
-/// That proof is per operation, on device unit tests with synthetic fixtures, and does not
+/// That proof covers each operation in device unit tests with synthetic fixtures. It does not
 /// cover the served multi-session pooled window, which is measured rather than assumed. An
-/// admitted CUDA run of the pooled window parity probe (December 2026; direct width 8; eight
-/// sessions over eight windows on a real routed Qwen3.6 checkpoint) compared each pooled
-/// logits row with the same session's one-row decode at the same positions. In the
-/// eight-session arm 5 to 8 of 8 rows differed per session; the largest absolute logit
-/// difference over all arms ran from 0.164 to 1.025; 4 of 160 compared window rows changed
-/// their greedy token. Pooled-window exactness is therefore unqualified at this width, and
-/// this eight-row direct bound stays the safe reference: extend the contract only with a
+/// admitted CUDA run tested the pooled window parity probe in December 2026 at direct
+/// width 8. That run evaluated eight sessions over eight windows on a real routed Qwen3.6
+/// checkpoint. It compared each pooled logits row with the same session's one-row decode at the
+/// same positions. In the eight-session arm, 5 to 8 of 8 rows differed per session. The largest
+/// absolute logit difference over all arms ran from 0.164 to 1.025. 4 of 160 compared window rows
+/// changed their greedy token. Pooled-window exactness is therefore unqualified at this width,
+/// and this eight-row direct bound stays the safe reference. Extend the contract only with a
 /// backend conformance test that covers the pooled window.
 pub(crate) const EXACT_BATCH_ROWS: usize = 8;
 
-/// Resolve a runtime caller/plan request to the direct width currently qualified for exact
-/// composed execution. This is deliberately a clamp, not a scheduler window limit: callers may
-/// request more rows and chunk them, while an unqualified direct launch can never grow implicitly.
+/// Resolve a runtime caller/plan request to the direct width currently qualified for exact composed
+/// execution. This is deliberately a clamp, not a scheduler window limit. Callers may request more
+/// rows and chunk them, while an unqualified direct launch can never grow implicitly.
 #[cfg_attr(
     not(any(
         feature = "native-cuda",
@@ -543,8 +542,8 @@ pub(crate) fn qualified_direct_rows(requested: usize) -> usize {
     requested.clamp(1, EXACT_BATCH_ROWS)
 }
 
-/// The phase clock of a step: the device time and the host time of each phase, one shared
-/// timing event behind every mark. The clock itself builds with the CUDA backend; the phases
+/// The phase clock of a step records the device time and the host time of each phase. One shared
+/// timing event backs every mark. The clock itself builds with the CUDA backend. The phases
 /// and their totals are plain host code.
 #[cfg_attr(
     not(any(test, feature = "native-cuda")),
@@ -581,8 +580,9 @@ pub(crate) fn packed_kv_geometry_ok(heads: usize, kv_heads: usize, head_dim: usi
         )
 }
 
-/// Returns `true` when `pair` selects a genuine packed low-bit or asymmetric K/V representation
-/// executed through `kv_packed_attn.cu` rather than uniform `F16`, `F32`, or `Int8G32`.
+/// Returns `true` for a `pair` that selects a genuine packed low-bit or asymmetric K/V
+/// representation executed through `kv_packed_attn.cu`. This excludes uniform `F16`, `F32`,
+/// or `Int8G32`.
 pub(crate) fn is_packed_kv_pair(pair: crate::family::kv_format::KvPlanePair) -> bool {
     use crate::family::kv_format::KvFormat;
     let is_f16 = pair.k == KvFormat::F16 && pair.v == KvFormat::F16;
@@ -591,8 +591,9 @@ pub(crate) fn is_packed_kv_pair(pair: crate::family::kv_format::KvPlanePair) -> 
     !is_f16 && !is_f32 && !is_q8
 }
 
-/// Parses an explicit `FIFI_STEP_KV_FORMAT` override: `Some(true)` for `q8`/`int8`/`1`/`on`/`true`,
-/// `Some(false)` for `f16`/`fp16`/`0`/`off`/`false`, or `None` when unset/unrecognized.
+/// Parses an explicit `FIFI_STEP_KV_FORMAT` override. It returns `Some(true)`
+/// for `q8`/`int8`/`1`/`on`/`true`, `Some(false)` for `f16`/`fp16`/`0`/`off`/`false`, or `None`
+/// for unset or unrecognized values.
 pub(crate) fn parse_step_kv_format_override(raw: Option<&str>) -> Option<bool> {
     let v = raw?.trim();
     if v.eq_ignore_ascii_case("q8")
@@ -641,7 +642,7 @@ pub(crate) fn parse_step_kv_plane_pair(
     Ok(Some(pair))
 }
 
-/// True when `pair` is one of the 8 compiled packed `(k, v)` kernel pairs implemented in
+/// True for any `pair` among the 8 compiled packed `(k, v)` kernel pairs implemented in
 /// `kv_packed_attn.cu` (`mode_pair_supported`).
 pub(crate) const fn is_compiled_packed_kv_pair(
     pair: crate::family::kv_format::KvPlanePair,
@@ -660,9 +661,9 @@ pub(crate) const fn is_compiled_packed_kv_pair(
     )
 }
 
-/// Resolves the active [`KvPlanePair`] for a step geometry, keeping all packed representations
-/// strictly opt-in/default-off until independently qualified and failing closed on any
-/// unimplemented representation or asymmetric combination.
+/// Resolves the active [`KvPlanePair`] for a step geometry. All packed representations stay
+/// strictly opt-in and default-off until independent qualification. The resolver fails closed on
+/// any unimplemented representation or asymmetric combination.
 pub(crate) fn resolve_step_kv_plane_pair(
     heads: usize,
     kv_heads: usize,

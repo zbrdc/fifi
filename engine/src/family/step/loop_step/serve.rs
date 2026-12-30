@@ -1,12 +1,11 @@
 //! Serves a model of the lineage from the card step: a stepper over [`LoopStep`] for the shared
-//! serial decode session. The file's header says which model it is; the layer list, the device
-//! load and the step follow from that, so every model of the lineage starts here.
+//! serial decode session. The file's header says which model it is. The layer list, the device
+//! load, and the step follow from that, so every model of the lineage starts here.
 //!
-//! The engine thread builds everything CUDA inside the worker's `make`. A request's prompt rows
-//! take the prefill in pieces of the admitted geometry's rows ([`PrefillGeometry`]); the pending
-//! token and every drawn token take one decode step, and the head's row is read back for the
-//! host sampler. The embedding row is gathered on the host: the table is not part of the device
-//! load.
+//! The engine thread builds everything CUDA inside the worker's `make`. Prompt rows prefill in
+//! pieces of the admitted geometry's rows ([`PrefillGeometry`]). The pending token and every drawn
+//! token take one decode step, and the engine reads back the head's row for the host sampler. The
+//! host gathers the embedding row: the table is not part of the device load.
 //!
 //! Lifetime: [`LoopStep`] owns `Rc<CudaWeights>` directly and frees device weights on drop
 //! after draining pending stream work, so multiple engines can load and unload without a restart.
@@ -39,8 +38,8 @@ use crate::weights::{GgufLimits, GgufWeights};
 /// Family-supplied parser resolving a GGUF checkpoint into its [`Model`] and [`Routing`].
 type ModelResolver = fn(&Arc<GgufWeights>) -> Result<(Model, Routing), EngError>;
 
-/// The device load of `model`: every tensor its layers name, in the blocks of the file, with dense
-/// plain-float (`F32`/`F16`/`BF16`) projections encoded to `Q8_0` blocks through the shared loader.
+/// The device load of `model`: every tensor its layers name, in the blocks of the file. The shared
+/// loader encodes dense plain-float (`F32`/`F16`/`BF16`) projections to `Q8_0` blocks.
 #[cfg(test)]
 pub(crate) fn load_model(
     ctx: &Rc<CudaContext>,
@@ -227,10 +226,10 @@ pub(crate) fn load_card_step(
     Ok((ctx, gguf, model, step, dense_blocks))
 }
 
-/// Starts the card engine of one GGUF file and returns it with the context it serves and whether
-/// an opt-in on-disk prefix cache is armed: the model's `trained` context (or explicit
-/// `context_limit`), cut to the positions the device admits once the weights and the step's scratch
-/// are on it.
+/// Starts the card engine of one GGUF file. Returns it with the context it serves and whether an
+/// opt-in on-disk prefix cache is armed. That context is the model's `trained` context (or explicit
+/// `context_limit`). This function cuts it to the positions the device admits after the weights
+/// and the step's scratch are loaded onto it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     file: PathBuf,
@@ -291,10 +290,10 @@ pub(crate) fn pools_sessions(max_seqs: Option<usize>, dflash2: bool) -> bool {
 }
 
 /// Like [`start`], optionally hosting up to `max_seqs` concurrent sessions through
-/// [`PooledSessions`] with batched multi-sequence decode windows and a host [`PrefixStore`]
-/// bounded by `prefix_limits`, with the disk tier of `disk` behind it. The single-session card
-/// executor keeps prompt states under `plain_reuse`, or keeps none when it is `None` (prefix
-/// reuse off), and keeps none on disk.
+/// [`PooledSessions`] with batched multi-sequence decode windows. A host [`PrefixStore`] bounded by
+/// `prefix_limits` sits in front of the disk tier of `disk`. The single-session card executor keeps
+/// prompt states under `plain_reuse`, or keeps none for `None` (prefix reuse off), and keeps none
+/// on disk.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_with_sessions(
     file: PathBuf,

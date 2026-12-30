@@ -2,17 +2,17 @@
 //!
 //! Mirrors the specialist [`QwenResidentStep`] pooled-sessions design directly on the shared
 //! `family::step` trunk:
-//! - [`LoopPart`] owns one sequence's per-visit KV/DeltaNet [`State`], 32-byte `StepParams`
-//!   buffer, recorded single-token CUDA graphs (`replays`), and logical fed
-//!   token count. Swapping a part in/out is a pure handle exchange with zero device work.
+//! - [`LoopPart`] owns one sequence's per-visit KV/DeltaNet [`State`], 32-byte `StepParams` buffer,
+//!   recorded single-token CUDA graphs (`replays`), and logical fed token count. Swapping a part
+//!   in/out is a pure handle exchange with zero device work.
 //! - [`LoopStep::grow_part`] reallocates a part's KV planes on demand while preserving every
-//!   already-written position (head-major codes+scales for `Int8G32`, cell-major for `F16`) and
-//!   all recurrent/conv state.
+//!   already-written position (head-major codes+scales for `Int8G32`, cell-major for `F16`) and all
+//!   recurrent/conv state.
 //! - [`LoopStep::step_parts_drawn`] steps concurrent sequences through all trunk visits in exact
-//!   windows of at most eight rows, sharing norms, dense projections, routed MoE (`moe::forward_on`), shared
-//!   FFN, final norm, and LM head while dispatching per-sequence DeltaNet and Attention via the
-//!   existing `multi_row` CUDA kernels and drawing each sequence's next token on device via
-//!   [`WindowScratch`].
+//!   windows of at most eight rows. It shares norms, dense projections, routed MoE
+//!   (`moe::forward_on`), shared FFN, final norm, and LM head. It dispatches per-sequence DeltaNet
+//!   and Attention via the existing `multi_row` CUDA kernels and draws each sequence's next token
+//!   on device via [`WindowScratch`].
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -44,12 +44,12 @@ use crate::kernels::cuda::resident::gdn_conv::ConvShape;
 use crate::kernels::cuda::resident::gdn_delta::{DeltaShape, DeltaWeights};
 use crate::kernels::cuda::resident::multi_row::{ConvMultiCall, DeltaMultiCall, PrepMultiCall};
 
-/// Opt-out switch for batched multi-sequence decode windows in shared [`LoopStep`]
-/// (enabled by default; set `FIFI_STEP_BATCHED_WINDOW=0`/`false`/`off`/`no` to time-slice).
+/// Opt-out switch for batched multi-sequence decode windows in shared [`LoopStep`]. Enabled by
+/// default. Set `FIFI_STEP_BATCHED_WINDOW=0`/`false`/`off`/`no` to time-slice.
 pub(crate) const STEP_BATCHED_WINDOW_VAR: &str = "FIFI_STEP_BATCHED_WINDOW";
 
-/// Opt-out switch for pooled multi-session serving in shared [`LoopStep`]
-/// (enabled by default; set `FIFI_STEP_POOLED_SESSIONS=0`/`false`/`off`/`no` for `serial_reuse`).
+/// Opt-out switch for pooled multi-session serving in shared [`LoopStep`]. Enabled by default. Set
+/// `FIFI_STEP_POOLED_SESSIONS=0`/`false`/`off`/`no` for `serial_reuse`.
 pub(crate) const STEP_POOLED_SESSIONS_VAR: &str = "FIFI_STEP_POOLED_SESSIONS";
 
 pub(super) fn step_batched_window_from_env() -> bool {
@@ -73,8 +73,8 @@ pub(crate) struct LoopPrefixPath {
     head_dim: usize,
 }
 
-/// One sequence's carried device state and recorded single-row graphs when hosted by
-/// [`crate::family::pooled_sessions::PooledSessions`].
+/// One sequence's carried device state and recorded single-row graphs, hosted
+/// by [`crate::family::pooled_sessions::PooledSessions`].
 pub(crate) struct LoopPart {
     // Declaration order is drop order: recorded graphs drop before the state and params buffers
     // whose device addresses they bake in.
@@ -107,8 +107,9 @@ impl LoopPart {
     }
 
     /// Physical device bytes of this part's private KV/state planes by
-    /// `(GlobalKv, SlidingWindowKv, RecurrentState)`. `None` when the part shares blocks with a
-    /// CoW pool or delegates its KV to an external block pool, whose pool summary is authoritative.
+    /// `(GlobalKv, SlidingWindowKv, RecurrentState)`. Returns `None` for a part that shares
+    /// blocks with a CoW pool or delegates its KV to an external block pool, whose pool summary
+    /// is authoritative.
     pub(crate) fn category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
         if self.cow.is_some() || self.state.is_external_kv() {
             return None;
@@ -845,9 +846,9 @@ impl LoopStep<'_> {
         Ok(())
     }
 
-    /// Contracts an inactive private linear `part` toward `cells` (`>= part.fed`), reallocating
-    /// the state through the same layout-preserving copy used for growth. Returns the device
-    /// bytes reclaimed; shared CoW, VMM-backed and unshrinkable states are the pool/VMM path's job.
+    /// Contracts an inactive private linear `part` toward `cells` (`>= part.fed`), reallocating the
+    /// state through the same layout-preserving copy used for growth. Returns the device bytes
+    /// reclaimed. Shared CoW, VMM-backed and unshrinkable states are the pool/VMM path's job.
     pub(crate) fn shrink_linear_part(
         &mut self,
         part: &mut LoopPart,
@@ -967,8 +968,8 @@ impl LoopStep<'_> {
     }
 
     /// Contracts the shared VMM-backed GPU CoW KV8 block pool down to the chunk-aligned boundary
-    /// covering `target_blocks`, evacuating any live tail blocks across `self.active_cow` and
-    /// `parts` while preserving shared prefixes and strictly invalidating stale CUDA Graphs.
+    /// covering `target_blocks`. It evacuates any live tail blocks across `self.active_cow`
+    /// and `parts`, preserving shared prefixes and strictly invalidating stale CUDA Graphs.
     pub(crate) fn shrink_cow_pool(
         &mut self,
         target_blocks: usize,
@@ -1001,9 +1002,9 @@ impl LoopStep<'_> {
         Ok(report)
     }
 
-    /// Contracts elastic VMM physical KV backing across either the shared CoW KV8 pool or idle
-    /// oversized F16 `LoopPart`s during progressive KV contraction, returning reclaimed physical
-    /// bytes.
+    /// Contracts elastic VMM physical KV backing across either the shared CoW KV8 pool
+    /// or idle oversized F16 `LoopPart`s during progressive KV contraction. Returns reclaimed
+    /// physical bytes.
     pub(crate) fn contract_vmm_backing(
         &mut self,
         target_tokens: usize,
@@ -1078,7 +1079,7 @@ impl LoopStep<'_> {
         step_cow_block_headroom(self.cow_pool.as_ref(), self.dormant.as_deref())
     }
 
-    /// Free device memory now, or `None` when the card cannot be queried.
+    /// Free device memory now, or `None` on a card that cannot be queried.
     pub(crate) fn free_device_bytes(&self) -> Option<u64> {
         self.ctx.memory_info().ok().map(|info| info.free as u64)
     }
@@ -1113,10 +1114,10 @@ impl LoopStep<'_> {
         input_rows::snapshot_shape_with_ext(self.state.snapshot_shape(), rec, self.ngram.as_ref())
     }
 
-    /// The choices this step resolved at open that change the numbers it computes, in words:
-    /// the cache form, the projection routes of a decode row and of a prefill chunk, the rows of
-    /// a chunk and the routing of a two-stream range. A prefix kept outside the process is named
-    /// by them, so a load that computes otherwise never reads one.
+    /// The choices this step resolved at open that change the numbers it computes, in words. These
+    /// are the cache form and the projection routes of a decode row and of a prefill chunk. They
+    /// also cover the rows of a chunk and the routing of a two-stream range. A prefix kept outside
+    /// the process is named by them, so a load that computes otherwise never reads one.
     pub(crate) fn numeric_path(&self) -> String {
         attend::format_step_numeric_path_label(
             self.kv_format_label(),
@@ -1134,10 +1135,10 @@ impl LoopStep<'_> {
         self.dormant.is_some()
     }
 
-    /// Lazily ensures the bounded 16 MiB pinned stage, dedicated copy stream, and handoff event
-    /// are ready for an incremental copy-stream H2D restore on an inactive [`LoopPart`].
-    /// Returns `Ok(false)` when pinned staging is disabled, busy, unavailable, or dormant KV
-    /// recall is active (caller falls back cleanly to synchronous `import_snapshot`).
+    /// Lazily ensures the bounded 16 MiB pinned stage, dedicated copy stream, and handoff event are
+    /// ready for an incremental copy-stream H2D restore on an inactive [`LoopPart`]. Returns
+    /// `Ok(false)` for disabled, busy, or unavailable pinned staging, or active dormant KV recall
+    /// (caller falls back cleanly to synchronous `import_snapshot`).
     pub(crate) fn ensure_async_h2d_ready(&self) -> Result<bool, EngError> {
         let ok = self.dormant.is_none() && self.cow_pool.is_none() && self.ngram.is_none();
         self.stage_owner.ensure_ready(&self.ctx, ok)
@@ -1198,7 +1199,8 @@ impl LoopStep<'_> {
     }
 
     /// Exports the active sequence's delta-rule buffers and first `fed` KV positions into a
-    /// self-contained host [`StateSnapshot`], using bounded pinned async staging when available.
+    /// self-contained host [`StateSnapshot`]. It uses bounded pinned async staging
+    /// where available.
     pub(crate) fn export_snapshot(&self, fed: usize) -> Result<StateSnapshot, EngError> {
         let base = export_step_snapshot(
             &self.ctx,
@@ -1212,9 +1214,10 @@ impl LoopStep<'_> {
         input_rows::splice_ngram_export(base, &self.stream, self.ngram.as_ref())
     }
 
-    /// Restores a host [`StateSnapshot`] into the active sequence's device buffers using bounded
-    /// pinned async staging when available, optionally recording the restored prefix `tokens` into
-    /// the active dormant causal chain so future demotions keep content-addressed chunk identity.
+    /// Restores a host [`StateSnapshot`] into the active sequence's device buffers with bounded
+    /// pinned async staging where available. It optionally records the restored prefix `tokens`
+    /// into the active dormant causal chain so future demotions keep content-addressed
+    /// chunk identity.
     pub(crate) fn import_snapshot(
         &mut self,
         snap: &StateSnapshot,
@@ -1257,8 +1260,8 @@ impl LoopStep<'_> {
         self.has_hot_resident_state() && self.cow_pool.is_none()
     }
 
-    /// Exposes `(state, stream)` for shared `PooledStepHost` parking/anchors unless dormant KV
-    /// recall splits state outside the resident planes.
+    /// Exposes `(state, stream)` for shared `PooledStepHost` parking/anchors, except while dormant
+    /// KV recall splits state outside the resident planes.
     pub(crate) fn step_state_if_hot(&self) -> Option<(&State, &DeviceStream)> {
         (self.supports_full_snapshot() && self.ngram.is_none())
             .then_some((&self.state, &self.stream))
@@ -1386,8 +1389,8 @@ impl LoopStep<'_> {
     }
 
     /// The direct trunk width qualified for this step. Planned opens derive it from the
-    /// memory-funded session count; direct opens retain the currently qualified composed width.
-    /// The pooled host chunks larger caller windows exactly at this value.
+    /// memory-funded session count. Direct opens retain the currently qualified composed width. The
+    /// pooled host chunks larger caller windows exactly at this value.
     pub(crate) fn direct_window_rows(&self) -> usize {
         crate::family::step::qualified_direct_rows(
             self.funded_sessions
@@ -1434,7 +1437,7 @@ impl LoopStep<'_> {
     }
 
     /// Steps two or more inactive sequence parts together in exact chunks at the runtime direct
-    /// width and draws each sequence's next token on the device from its own sampler.
+    /// width. It draws each sequence's next token on the device from its own sampler.
     pub(crate) fn step_parts_drawn<F>(
         &mut self,
         parts: &mut [&mut LoopPart],

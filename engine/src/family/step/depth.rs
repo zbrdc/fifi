@@ -1,20 +1,20 @@
 //! The depth-attention residual site ([`Site::DepthAttention`](super::recipe::Site)): attention
 //! residuals over depth, kept on the device.
 //!
-//! Each of the chunk's `n` rows owns one state, `1 + capacity` rows of `width` floats: its
-//! current row, then its sealed rows, each stored RMS-normed. Every row of a chunk crosses the
-//! same visits, so all states hold the same number of sealed rows, and that count at each visit
-//! is a fact of the layer list ([`blocks`]): the launches take it as an argument and keep no
-//! count of their own, so a recorded step replays them as recorded.
+//! Each of the chunk's `n` rows owns one state of `1 + capacity` rows of `width` floats. Each state
+//! holds its current row and then its sealed rows, each stored RMS-normed. Every row of a chunk
+//! crosses the same visits, so all states hold the same number of sealed rows. That count at each
+//! visit is a fact of the layer list ([`blocks`]). The launches take that count as an argument
+//! and keep no count of their own. Thus a recorded step replays them as recorded.
 //!
 //! A read mixes the sealed rows and the normed current row of every state under a learned query
-//! ([`Depth::mix`]). The mixer half's branch then either adds onto the current row or, at a
-//! sealing visit, becomes the new current row after the old one is sealed ([`Depth::apply`]).
-//! The forward half's branch adds. A range of layers visited more than once marks the states at
-//! its first visit and rewinds them at each later pass's first visit ([`Depth::mark`],
+//! ([`Depth::mix`]). The mixer half's branch adds onto the current row. At a sealing visit, it
+//! instead seals the old current row and becomes the new current row ([`Depth::apply`]). The
+//! forward half's branch adds. A range of layers visited more than once marks the states at its
+//! first visit. It rewinds those states at each later pass's first visit ([`Depth::mark`],
 //! [`Depth::rewind`]). A model whose later passes read the pass before (its bank) gives a second
-//! plane of states: a rewind then writes the mark into the other plane and the walk continues
-//! there, so the plane it leaves still holds the last pass ([`planes`], [`Depth::bank`]). Each
+//! plane of states. A rewind writes the mark into the other plane, and the walk continues there.
+//! Thus the plane it leaves still holds the last pass ([`planes`], [`Depth::bank`]). Each
 //! state's launches are a block per state, so a chunk row has the bits of a one-row step of the
 //! same inputs.
 
@@ -26,7 +26,7 @@ use crate::EngError;
 const F32: usize = size_of::<f32>();
 const MAX_MIX_JOBS: usize = 8;
 
-/// `rows` stream states, each starting `stride` rows of the width after the previous one.
+/// `rows` stream states, each placed `stride` rows of the width after the previous one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DepthStates {
     pub(crate) rows: usize,
@@ -61,8 +61,8 @@ pub(crate) struct DepthMixJob<'s, 'r, D: Device = DefaultDevice> {
     pub(crate) blocks: usize,
 }
 
-/// The sealed rows every state holds as each visit of `layers` starts, from no sealed rows: a
-/// seal adds one after the visit's mixer half, a mark keeps the count and a rewind returns to it.
+/// The sealed rows every state holds at entry to each visit of `layers`, from no sealed rows. A
+/// seal adds one after the visit's mixer half. A mark keeps the count, and a rewind returns to it.
 /// A layer of another site keeps the count.
 pub(crate) fn blocks(layers: &[Layer]) -> Vec<usize> {
     let (mut now, mut marked) = (0, 0);
@@ -84,9 +84,9 @@ pub(crate) fn blocks(layers: &[Layer]) -> Vec<usize> {
         .collect()
 }
 
-/// The plane of states each visit of `layers` reads and writes, for a site with `count` planes
-/// (1 or 2): with two, every rewind moves to the other plane, so the one it leaves keeps the
-/// pass before. A layer of another site keeps the plane.
+/// The plane of states each visit of `layers` reads and writes, for a site with `count` planes (1
+/// or 2). With two planes, every rewind moves to the other plane. Thus the plane it leaves keeps
+/// the pass before. A layer of another site keeps the plane.
 pub(crate) fn planes(layers: &[Layer], count: usize) -> Vec<usize> {
     let mut plane = 0;
     layers
@@ -114,17 +114,18 @@ pub(crate) struct Depth<'a, D: Device = DefaultDevice> {
     pub(crate) eps: f32,
     /// Every row's state, `1 + capacity` rows apart: plane 0.
     pub(crate) states: &'a D::Buffer,
-    /// Plane 1, the same shape, for a model that reads the pass before; `None` for one plane.
+    /// Plane 1, the same shape, for a model that reads the pass before. It is `None` for one plane.
     pub(crate) bank: Option<&'a D::Buffer>,
-    /// A copy of the states, as the mark left them; `None` for a model with no repeated range.
+    /// A copy of the states, as the mark left them. It is `None` for a model with no
+    /// repeated range.
     pub(crate) mark: Option<&'a D::Buffer>,
-    /// One float: left alone, or quiet NaN once a launch saw a value that was not finite.
+    /// One float: left alone, or quiet NaN after a launch saw a value that was not finite.
     pub(crate) health: &'a D::Buffer,
 }
 
-/// The depth site a model gives the walk: the site, the sealed rows at each visit
-/// ([`blocks`] of its layers), the plane of each visit ([`planes`] for the site's plane count)
-/// and the rows a read writes, `width` floats per chunk row.
+/// The depth site a model gives the walk holds the site and the sealed rows at each visit
+/// ([`blocks`] of its layers). It also holds the plane of each visit ([`planes`] for the site's
+/// plane count). Finally, it holds the rows a read writes, `width` floats per chunk row.
 pub(crate) struct DepthSite<'a, D: Device = DefaultDevice> {
     pub(crate) depth: Depth<'a, D>,
     pub(crate) blocks: &'a [usize],
@@ -134,13 +135,13 @@ pub(crate) struct DepthSite<'a, D: Device = DefaultDevice> {
 
 /// What one mix reads besides the states, and where it writes.
 pub(crate) struct Mix<'a, D: Device = DefaultDevice> {
-    /// The depth query, `width` floats; without one the output is the raw current row.
+    /// The depth query, `width` floats. Without a query, the output is the raw current row.
     pub(crate) query: Option<D::Range<'a>>,
     /// A norm weight and eps applied to the mix, fused into the same launch.
     pub(crate) norm: Option<(D::Range<'a>, f32)>,
     /// The first sealed row the mix reads.
     pub(crate) first_block: usize,
-    /// Row `r` of the output starts `r * stride` floats into `out`.
+    /// Row `r` of the output is at offset `r * stride` floats into `out`.
     pub(crate) out: D::Range<'a>,
     pub(crate) stride: usize,
 }
@@ -290,8 +291,8 @@ impl<'a, D: Device> Depth<'a, D> {
         D::buffer_range(self.health, 0, F32)
     }
 
-    /// The mix of every one of `n` states of `plane` holding `blocks` sealed rows, batched with
-    /// any previous-pass bank mixes and extra role queries when `n == 1`.
+    /// The mix of every one of `n` states of `plane` holding `blocks` sealed rows. For `n == 1`,
+    /// this method batches any previous-pass bank mixes and extra role queries.
     pub(crate) fn mix_read<'r>(
         &self,
         ctx: &D::Context,
@@ -361,8 +362,8 @@ impl<'a, D: Device> Depth<'a, D> {
     }
 
     /// Seeds row 0 of `n` empty states (`blocks == 0`) on `plane` from `n` packed raw rows
-    /// (`[n][width]`), optionally fusing RMS norm `(gamma, norm_eps)` into the same launch.
-    /// Callers must zero the sealed-row capacity and `health` before calling when reusing states.
+    /// (`[n][width]`). It optionally fuses RMS norm `(gamma, norm_eps)` into the same launch.
+    /// Before reusing states, callers must zero the sealed-row capacity and `health`.
     pub(crate) fn seed_rows<'r>(
         &self,
         ctx: &D::Context,
@@ -424,8 +425,9 @@ impl<'a, D: Device> Depth<'a, D> {
     }
 
     /// The branch rows `branch` (one row per state, packed) of `half` return to `n` states of
-    /// `plane` holding `blocks` sealed rows: they add onto the current rows, or at a sealing
-    /// mixer half the current rows are sealed and the branch rows become the current rows.
+    /// `plane` holding `blocks` sealed rows. They add onto the current rows.
+    /// At a sealing mixer half, the operation instead seals the current rows,
+    /// and the branch rows become the current rows.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply(
         &self,

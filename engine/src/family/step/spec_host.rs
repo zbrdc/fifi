@@ -51,9 +51,9 @@ pub(crate) fn take_verify_graph_counts() -> (usize, usize) {
 
 /// Reusable per-step GPU state for CUDA-graph-captured speculative verification (`m = 1..=max_rows`):
 ///
-/// - Multi-layout CUDA graph cache (`ReplaySlot<(usize, usize), usize>`) keyed by `(m, greedy_vocab)`
-///   where `greedy_vocab == 0` denotes full-logits output; placed first so `GraphExec` handles drop
-///   before any device buffers they reference.
+/// - Multi-layout CUDA graph cache (`ReplaySlot<(usize, usize), usize>`) keyed by
+///   `(m, greedy_vocab)` where `greedy_vocab == 0` denotes full-logits output. Placed first
+///   so `GraphExec` handles drop before any device buffers they reference.
 /// - On-device per-row recurrent checkpoints ([`RunningCheckpoints`]).
 /// - Contiguous device tap-staging buffer (`num_taps * max_rows * hidden * 4`) so tapped visits
 ///   enqueue async D2D copies with zero mid-walk host synchronization.
@@ -171,8 +171,8 @@ impl VerifySpecState {
         Ok(())
     }
 
-    /// Ensures the contiguous device tap-staging buffer matches `visits`, invalidating cached
-    /// verify graphs only if the tap schedule changed or the buffer was newly allocated.
+    /// Ensures the contiguous device tap-staging buffer matches `visits`. Invalidates cached verify
+    /// graphs only for a changed tap schedule or a newly allocated buffer.
     pub(crate) fn ensure_taps(
         &mut self,
         ctx: &CudaContext,
@@ -252,7 +252,7 @@ impl VerifySpecState {
     }
 
     /// Enqueues `output_norm`, optional async D2D staging of [`FINAL_NORM_TAP_SENTINEL`], batched
-    /// `matvec_native_invariant` head projection, and (when `greedy_vocab > 0`) GPU `argmax_rows`.
+    /// `matvec_native_invariant` head projection, and GPU `argmax_rows` for `greedy_vocab > 0`.
     /// Safe inside CUDA graph capture (zero host syncs).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_norm_and_head_device(
@@ -339,8 +339,8 @@ impl VerifySpecState {
     }
 
     /// Runs the opt-in device-side OneHot verification over the `m` logits rows already in
-    /// `self.logits` and returns `(token, accepted)` per row. Drafts are staged through the
-    /// existing `argmax_part` scratch and results through `argmax_res`; no new buffer.
+    /// `self.logits` and returns `(token, accepted)` per row. Stages drafts through the existing
+    /// `argmax_part` scratch and results through `argmax_res` with no new buffer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_onehot_rows(
         &self,

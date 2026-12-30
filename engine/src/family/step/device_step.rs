@@ -1,10 +1,10 @@
 //! [`DeviceStep`] over a step that runs embedding rows.
 //!
-//! A [`RowsStep`] runs f32 embedding rows through its layers and launches its output head; an
+//! A [`RowsStep`] runs f32 embedding rows through its layers and launches its output head. An
 //! [`Embedding`] turns token ids into those rows on the host. [`RowsDeviceStep`] is the shared
-//! [`ChunkStep`] over the two, so the walk bounds every feed, cuts its chunks and reads every
-//! chunk's status word, and the [`DeviceStep`] the shared stepper drives: one decode through the
-//! output head, and the prefix state through the `keep` contract.
+//! [`ChunkStep`] over the two. So the walk bounds every feed, cuts its chunks, and reads every
+//! chunk's status word. It is also the [`DeviceStep`] the shared stepper drives: one decode through
+//! the output head, and the prefix state through the `keep` contract.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -77,12 +77,12 @@ pub(crate) trait RowsStep {
     fn supports_embed_rows(&self) -> bool {
         true
     }
-    /// Runs 1..=`chunk_rows` token ids alongside their embedding rows starting at `pos0`.
-    /// Steps with token-conditioned per-layer inputs override this to capture `tokens`.
+    /// Runs 1..=`chunk_rows` token ids alongside their embedding rows from `pos0`. Steps with
+    /// token-conditioned per-layer inputs override this to capture `tokens`.
     fn run_tokens(&mut self, _tokens: &[u32], rows: &[f32], pos0: usize) -> Result<(), EngError> {
         self.run(rows, pos0)
     }
-    /// Runs 1..=`chunk_rows` token ids and embedding rows when no logits row will be read.
+    /// Runs 1..=`chunk_rows` token ids and embedding rows for calls that read no logits row.
     /// Defaults to [`Self::run_tokens`].
     fn run_tokens_no_logits(
         &mut self,
@@ -92,8 +92,8 @@ pub(crate) trait RowsStep {
     ) -> Result<(), EngError> {
         self.run_tokens(tokens, rows, pos0)
     }
-    /// Runs 1..=`chunk_rows` token ids directly via on-device embedding lookup starting at `pos0`.
-    /// Defaults to refusing; steps with device-resident embedding tables override this.
+    /// Runs 1..=`chunk_rows` token ids directly via on-device embedding lookup from `pos0`.
+    /// Defaults to refusing. Steps with device-resident embedding tables override this.
     #[cfg_attr(
         not(test),
         allow(
@@ -107,8 +107,8 @@ pub(crate) trait RowsStep {
             self.family()
         )))
     }
-    /// Runs 1..=`chunk_rows` token ids on device when no logits row will be read.
-    /// Defaults to [`Self::run_ids`].
+    /// Runs 1..=`chunk_rows` token ids on device for calls that read no logits row. Defaults
+    /// to [`Self::run_ids`].
     #[cfg_attr(
         not(test),
         allow(
@@ -119,10 +119,10 @@ pub(crate) trait RowsStep {
     fn run_ids_no_logits(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
         self.run_ids(tokens, pos0)
     }
-    /// Launches the output head of the chunk just run; the logits of its row `row` land in
-    /// `core().logits`.
+    /// Launches the output head of the chunk just run. The logits of its row `row` land
+    /// in `core().logits`.
     fn head_row(&self, row: usize) -> Result<(), EngError>;
-    /// The status word of the chunk just run, once its kernels finished.
+    /// The status word of the chunk just run, after its kernels finished.
     fn check_status(&self) -> Result<(), EngError> {
         Ok(())
     }
@@ -396,7 +396,7 @@ impl<S: RowsStep, E: Embedding> DeviceStep for RowsDeviceStep<S, E> {
         Ok(())
     }
 
-    /// An imported state starts a new chunk: the plane and the row count begin at zero.
+    /// An imported state opens a new chunk: the plane and the row count reset to zero.
     fn after_state_import(&mut self) {
         self.step.core().cur.set(0);
         self.rows.set(0);

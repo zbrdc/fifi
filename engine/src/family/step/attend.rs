@@ -1,12 +1,12 @@
 //! The gated full-attention mixer of a visit.
 //!
-//! Three projections write the query with its gate, the key and the value of every row into one
-//! strided row. The prep norms every head, turns the rotary positions and appends the keys and
-//! values to the layer's cache; the attention reads the cache and applies the gate; an output
-//! projection returns to the hidden width. One row reads its position from the device words of
-//! the step, so its launches are the same for every token; a chunk takes the position of its
-//! first row as a launch argument. An indexer-scored visit is [`Scoring::Sparse`]: one of these
-//! reads over the positions its indexer selects, which the walks refuse until they run it.
+//! Three projections write the query with its gate, the key, and the value of every row into one
+//! strided row. The prep norms every head, turns the rotary positions, and appends the keys
+//! and values to the layer's cache. The attention reads the cache and applies the gate. An output
+//! projection returns to the hidden width. One row reads its position from the step's device words,
+//! so its launches match across tokens. A chunk takes the position of its first row as a launch
+//! argument. An indexer-scored visit is [`Scoring::Sparse`]: one of these reads over the positions
+//! its indexer selects. The walks refuse it until they run it.
 
 pub(crate) use super::indexer::IndexerDims;
 use super::layout::QsaIndexerSpec;
@@ -157,8 +157,8 @@ impl Scoring {
         }
     }
 
-    /// A device without the sparse read refuses an indexer-scored visit at the load; the CUDA
-    /// geometry (the kernels' bounds over the model's widths) is checked beside it.
+    /// A device without the sparse read refuses an indexer-scored visit at the load. The load
+    /// checks the CUDA geometry (the kernels' bounds over the model's widths) beside it.
     fn check_sparse_device<D: Device>(family: &'static str) -> Result<(), EngError> {
         if D::SPARSE_ATTEND {
             return Ok(());
@@ -168,10 +168,10 @@ impl Scoring {
         )))
     }
 
-    /// An indexer scores a visit over the rotary read only: any other read under it is refused at
-    /// the load, before any allocation. `gate: None` is the normal case: the loader merges a
-    /// separate gate tensor into the query projection, so the read is gated either way — what the
-    /// kernels need is the double-width query row, checked by [`sparse_query_rows_ok`].
+    /// An indexer scores a visit over the rotary read only. The load refuses any other read under
+    /// it before any allocation. `gate: None` is the normal case: the loader merges a separate gate
+    /// tensor into the query projection, so the read stays gated either way. The kernels need the
+    /// double-width query row, checked by [`sparse_query_rows_ok`].
     fn check_sparse_inner(attend: &Self) -> Result<(), EngError> {
         if matches!(attend, Self::Rotary { .. }) {
             return Ok(());
@@ -221,11 +221,11 @@ pub(crate) struct IndexerAttend<'a, D: Device = DefaultDevice> {
     pub(crate) k_norm: D::Range<'a>,
 }
 
-/// The rows an indexer's two projections must have: `heads * head_dim` for the query projection,
-/// whose rows carry every indexer head, and `head_dim` for the key projection, which pools one
-/// key head. Pure, so a load refuses a checkpoint whose indexer tensors do not match the
-/// geometry it declares before any weight is read on the device — and so the rule is tested on
-/// the host.
+/// The rows an indexer's two projections must have: `heads * head_dim` for the query projection
+/// and `head_dim` for the key projection. The query projection rows carry every indexer head. The
+/// key projection pools one key head. This check is pure. Thus a load refuses a checkpoint with
+/// mismatched indexer tensors before any weight reaches the device. Unit tests also run this pure
+/// rule on the host.
 pub(crate) fn indexer_rows_ok(
     family: &str,
     q_rows: usize,
@@ -266,11 +266,11 @@ pub(crate) fn resolve_indexer_on<'a, D: Device>(
     })
 }
 
-/// Whether the device reads an indexer-scored visit of this geometry: the attention's widths
-/// and cache rows and the indexer's dims against the kernels' limits. The refusal names every
-/// limit the geometry breaks, so a load stops before any allocation. `cache_rows: None` means the
-/// cache is not admitted yet; a caller that knows it (`Some(rows)`, the walk and the opens that
-/// take a cache capacity) gets the cache-dependent bounds too, and `Some(0)` is refused.
+/// Whether the device reads an indexer-scored visit of this geometry: the attention widths, cache
+/// rows, and indexer dims against kernel limits. The refusal names every limit the geometry breaks,
+/// so a load stops before any allocation. `cache_rows: None` means the cache is not admitted yet. A
+/// caller that passes `Some(rows)` (the walk and the opens with a cache capacity) gets the
+/// cache-dependent bounds too. The function refuses `Some(0)`.
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
@@ -396,9 +396,9 @@ pub(crate) fn sparse_geometry_ok(
     )))
 }
 
-/// A sparse visit reads the gate half of every head's query row (`h * 2 * head_dim + head_dim`
-/// in the row, as `qsa_attn` reads it), so the query projection must carry `2 * heads * head_dim`
-/// rows: a separate gate tensor is merged into it by the loader.
+/// A sparse visit reads the gate half of every head's query row (`h * 2 * head_dim + head_dim` in
+/// the row, as `qsa_attn` reads it). Thus the query projection must carry `2 * heads * head_dim`
+/// rows. The loader merges a separate gate tensor into it.
 pub(crate) fn sparse_query_rows_ok(
     q_rows: usize,
     heads: usize,
@@ -415,8 +415,8 @@ pub(crate) fn sparse_query_rows_ok(
     )))
 }
 
-/// The indexer state of one sparse visit in the step's state: its pooled keys, the visits' raw
-/// rings and where this visit's ring sits in them.
+/// The indexer state of one sparse visit in the step's state. It holds the pooled keys, the visits'
+/// raw rings, and the offset of this visit's ring in them.
 #[derive(Clone, Copy)]
 pub(crate) struct IndexerCache<'a, D: Device = DefaultDevice> {
     pub(crate) spec: QsaIndexerSpec,
@@ -444,9 +444,9 @@ impl<D: Device> Clone for IndexerRows<'_, D> {
 
 impl<D: Device> Copy for IndexerRows<'_, D> {}
 
-/// What the device read of an indexer-scored visit takes beyond the rotary read's arguments:
-/// the visit's indexer state, the blocks one token's selection keeps, the indexer's two head
-/// norms, and the three scratch ranges cut for `n` rows.
+/// Extra arguments for the device read of an indexer-scored visit beyond the rotary read's
+/// arguments. They are the visit's indexer state, the blocks kept by one token's selection, the
+/// indexer's two head norms, and three scratch ranges for `n` rows.
 pub(crate) struct IndexerRead<'a, D: Device = DefaultDevice> {
     pub(crate) cache: IndexerCache<'a, D>,
     /// The blocks one token's selection keeps: the budget, at most the cache's blocks.
@@ -503,7 +503,7 @@ pub(crate) struct Dims {
 }
 
 /// The most rows a visit takes on the attention that reads its position from the step's device
-/// words: what either of its kernels scores in one launch.
+/// words. It is the row count that either kernel scores in one launch.
 #[cfg(feature = "native-cuda")]
 pub(crate) const ROW_ATTENTION_ROWS: usize = {
     let (group, looped) = (
@@ -552,7 +552,7 @@ pub(crate) fn split_partial_bytes(
         .ok_or_else(|| EngError::BadRequest("attention split partial buffer overflows".to_owned()))
 }
 
-/// Returns whether split-KV decode attention should run for `n` rows starting at `pos0`.
+/// Returns whether split-KV decode attention should run for `n` rows from `pos0`.
 #[cfg_attr(
     not(any(test, feature = "native-cuda")),
     allow(
@@ -681,11 +681,11 @@ pub(crate) fn resolve<'a>(
     resolve_on::<DefaultDevice>(map, stem, dims, gated, norms, sinks)
 }
 
-/// The layer of block `stem` over the tensors of `map` on device `D`, under the names a GGUF
-/// gives them. `gated` says the query arrives fused with its gate, as the loader makes it for a
-/// checkpoint that keeps the gate apart. `norms` says the layer normalizes its query and key
-/// heads with learned weights; without them the prep turns the heads as they are. `sinks` names
-/// optional raw per-query-head attention sink logits.
+/// The layer of block `stem` over the tensors of `map` on device `D`, under the names a GGUF gives
+/// them. `gated` says the query arrives fused with its gate, as the loader makes it for a
+/// checkpoint that keeps the gate apart. `norms` says the layer normalizes its query and key heads
+/// with learned weights. Without them, the prep turns the heads as they are. `sinks` names optional
+/// raw per-query-head attention sink logits.
 pub(crate) fn resolve_on<'a, D: Device>(
     map: &Map<'a, D>,
     stem: &str,
@@ -777,7 +777,7 @@ pub(crate) fn step_kv_transform_qualified_default(
 }
 
 /// Admits an already-parsed [`KvTransformMeta`] against the resolved step geometry and modes,
-/// failing closed whenever unsupported.
+/// failing closed on any unsupported case.
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit scalar geometry and feature admission guard"
@@ -839,8 +839,8 @@ pub(crate) fn admit_step_kv_transform(
 }
 
 /// Resolves and admits an explicit or capability-default KV transform string on a step executor.
-/// Uses `env_override.unwrap_or(qualified_default)` when unset or `auto`, preserves explicit
-/// `0`/`off`/`false`/`none` rollback, and fails closed if an explicit request is invalid or
+/// Uses `env_override.unwrap_or(qualified_default)` for unset or `auto` values. Preserves explicit
+/// `0`/`off`/`false`/`none` rollback. Fails closed for an invalid explicit request or one
 /// unsupported on the resolved `(q8_kv, heads, kv_heads, head_dim, has_indexer, dormant_on)` path.
 #[allow(
     clippy::too_many_arguments,
@@ -938,8 +938,8 @@ pub(crate) fn step_kv_transform_from_env(
     )
 }
 
-/// Admits an already-parsed [`KvTransformMeta`] against an authoritative [`KvPlanePair`] and
-/// step geometry/modes, failing closed whenever unsupported.
+/// Admits an already-parsed [`KvTransformMeta`] against an authoritative [`KvPlanePair`] and step
+/// geometry/modes, failing closed on any unsupported case.
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit scalar geometry and feature admission guard"
@@ -1126,8 +1126,8 @@ pub(crate) fn resolve_step_kv_transform_for_open(
     }
 }
 
-/// Formats the canonical numerical recipe path string for shared `LoopStep` instances, preserving
-/// existing untransformed text bit-for-bit when `kv_transform.is_none()`.
+/// Formats the canonical numerical recipe path string for shared `LoopStep` instances. Preserves
+/// existing untransformed text bit-for-bit for `kv_transform.is_none()`.
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "called by CUDA LoopStep::numeric_path")
@@ -1161,8 +1161,8 @@ pub(crate) fn format_step_numeric_path_label(
 }
 
 /// Scratch and plane layout for quantized (`Int8G32` or genuine packed low-bit / asymmetric K/V)
-/// attention visits: post-rope f32 `k_rows` and `v_rows` (`[m][kv_heads][head_dim]`) plus
-/// per-plane formats and byte offsets of split-plane `hi`, `scales`, and optional FP16 `sink`
+/// attention visits. Holds post-rope f32 `k_rows` and `v_rows` (`[m][kv_heads][head_dim]`). Also
+/// holds per-plane formats and byte offsets of split-plane `hi`, `scales`, and optional FP16 `sink`
 /// sub-regions inside each `Cache` buffer.
 pub(crate) struct Q8Attend<'a, D: Device = DefaultDevice> {
     pub(crate) k_rows: &'a D::Buffer,
@@ -1359,7 +1359,7 @@ pub(crate) struct AttendRows<'a, D: Device = DefaultDevice> {
     pub(crate) part: &'a D::Buffer,
     /// The inverse frequencies of the rotary positions, one per turned pair.
     pub(crate) inv_freq: &'a D::Buffer,
-    /// The indexer's scratch; `None` for a visit that is not indexer-scored.
+    /// The indexer's scratch, or `None` for a visit that is not indexer-scored.
     pub(crate) indexer: Option<IndexerRows<'a, D>>,
     /// The mixer output rows, hidden wide.
     pub(crate) out: &'a D::Buffer,
@@ -1375,8 +1375,8 @@ impl<D: Device> Clone for AttendRows<'_, D> {
 
 impl<D: Device> Copy for AttendRows<'_, D> {}
 
-/// The key and value planes of one visit, `rows` rows deep, with optional sliding window and
-/// ring capacity (`ring > 0` stores position `p` at `p % ring`; `ring == 0` is linear).
+/// The key and value planes of one visit, `rows` rows deep, with optional sliding window and ring
+/// capacity. `ring > 0` stores position `p` at `p % ring`, and `ring == 0` is linear.
 pub(crate) struct Cache<'a, D: Device = DefaultDevice> {
     pub(crate) slot: usize,
     pub(crate) k: &'a D::Buffer,
@@ -1396,16 +1396,15 @@ impl<D: Device> Copy for Cache<'_, D> {}
 
 /// Where the rows of a visit sit in the context.
 pub(crate) enum At<'a, D: Device = DefaultDevice> {
-    /// A few rows starting at one position: the kernels read that position and the key count
-    /// from the device words of the step and report into its status word. Row `t` sits at the
-    /// position plus `t` and sees the keys up to itself, so each row has the bits of a one-row
-    /// step.
+    /// A few rows from one position. The kernels read that position and the key count from the
+    /// step's device words and report into its status word. Row `t` sits at the position plus `t`
+    /// and sees the keys up to itself, so each row has the bits of a one-row step.
     Row {
         pos: D::Range<'a>,
         kv_len: D::Range<'a>,
         status: D::Range<'a>,
     },
-    /// A chunk whose first row sits at `p0`; `sm_count` sizes its key splits.
+    /// A chunk whose first row sits at `p0`. `sm_count` sizes its key splits.
     Chunk { p0: usize, sm_count: usize },
 }
 
@@ -1733,9 +1732,10 @@ fn finish_sparse_visit<'a, D: Device>(
     )
 }
 
-/// One indexer-scored attention visit over `n` rows: the rotary read's projections and the
-/// indexer's into one strided row (`[query and gate | key | value | indexer queries | raw
-/// indexer key]`), then the device read of [`Device::sparse_attend`] over the chosen blocks.
+/// One indexer-scored attention visit over `n` rows. Writes the rotary read's projections and the
+/// indexer's into one strided row
+/// (`[query and gate | key | value | indexer queries | raw indexer key]`). Then runs the device
+/// read of [`Device::sparse_attend`] over the chosen blocks.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mix_sparse<'a, D: Device>(
     io: &StepIo<'_, D>,
@@ -1794,8 +1794,8 @@ pub(crate) fn mix_sparse<'a, D: Device>(
     )
 }
 
-/// Batched indexer-scored attention visit across `parts.len()` independent sequences: batches
-/// all five input projections and the output projection across all rows while dispatching
+/// Batched indexer-scored attention visit across `parts.len()` independent sequences. Batches all
+/// five input projections and the output projection across all rows. Dispatches
 /// [`Device::sparse_attend`] once per sequence row with reused single-row indexer scratch.
 #[cfg_attr(
     not(any(

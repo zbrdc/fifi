@@ -1,11 +1,11 @@
 //! Shared [`TokenStepper`] adapter over a resident device step.
 //!
-//! Tracks the consumed sequence position, the cache generation (bumped when a new sequence writes
-//! at position 0 or after a full failure reset), and whether a step failed since the last full
-//! clear. Greedy single-token steps pick on the device when the model has a resident embedding
-//! table and the sampler does not need host logits; non-greedy requests with `top_k <= 20` or open
-//! vocabulary draw via the host-equal device shortlist and softmax-mass certificate; other steps
-//! read logits back to the host sampler. Host-memory denials (`EngError::MemoryPlan`) during
+//! Tracks the consumed sequence position, the cache generation, and whether a step failed since the
+//! last full clear. The cache generation bumps on a new sequence writing at position 0 or after a
+//! full failure reset. For a model with a resident embedding table and a sampler not needing host
+//! logits, greedy single-token steps pick on the device. Non-greedy requests with `top_k <= 20`
+//! or open vocabulary draw via the host-equal device shortlist and softmax-mass certificate. Other
+//! steps read logits back to the host sampler. Host-memory denials (`EngError::MemoryPlan`) during
 //! `keep` or `put_back` leave device state intact and do not latch failure.
 
 use crate::EngError;
@@ -41,8 +41,8 @@ pub(crate) fn serial_reuse<D: DeviceStep>(
     )
 }
 
-/// Like [`serial_reuse`], additionally attaching a shared versioned GGUF [`StepDiskTier`] when
-/// `prefix_reuse` and the disk plan are enabled and [`DeviceStep::full_snapshot_shape`] returns
+/// Like [`serial_reuse`], additionally attaching a shared versioned GGUF [`StepDiskTier`] with
+/// `prefix_reuse` and the disk plan enabled and [`DeviceStep::full_snapshot_shape`] returning
 /// a shape.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serial_reuse_gguf_disk<D: DeviceStep>(
@@ -175,9 +175,9 @@ pub(crate) struct ShortlistIo<'a> {
 }
 
 /// Scores the resident `logits` row on the device for `selected` and returns the compact report.
-/// One 60-byte host readback and one stream synchronization per call; the vocabulary row stays on
-/// the card. `-inf` masks are skipped; NaN, `+inf`, a masked selected token, and fewer than two
-/// unmasked ids are refused by [`CudaContext::row_score`].
+/// Each call does one 60-byte host readback and one stream synchronization. The vocabulary row
+/// stays on the card. [`CudaContext::row_score`] skips `-inf` masks and refuses NaN, `+inf`, a
+/// masked selected token, and fewer than two unmasked ids.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn compact_row_from_device(
     ctx: &CudaContext,
@@ -248,9 +248,10 @@ pub(crate) fn compact_row_from_score(
     }
 }
 
-/// Selects the index of the largest candidate scratch buffer (breaking ties in favor of the
-/// earliest entry) so callers with small FFN scratch (e.g. Qwen3.6 `gu` = 4 MiB) reuse wider idle
-/// post-walk buffers (e.g. `part` = 64 MiB) for batched LM-head scoring without extra VRAM.
+/// Selects the index of the largest candidate scratch buffer, breaking ties in favor of the
+/// earliest entry. Thus callers with small FFN scratch (e.g. Qwen3.6 `gu` = 4 MiB) reuse wider
+/// idle post-walk buffers (e.g. `part` = 64 MiB). This supports batched LM-head scoring without
+/// extra VRAM.
 #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
 pub(crate) fn select_largest_scratch_index(sizes: &[usize]) -> Option<usize> {
     sizes
@@ -267,8 +268,8 @@ pub(crate) fn select_largest_scratch_index(sizes: &[usize]) -> Option<usize> {
 }
 
 /// Binary-searches the exact maximum tile width in `0..=max_b` accepted by `fits`, avoiding
-/// power-of-two halving cliffs (e.g. a 16 MiB buffer at `vocab = 262_144` fits `b = 15 > 8`
-/// rather than dropping to `b = 8`).
+/// power-of-two halving cliffs. For example, a 16 MiB buffer at `vocab = 262_144` fits `b = 15 > 8`
+/// rather than dropping to `b = 8`.
 #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
 pub(crate) fn fit_max_tile_rows(max_b: usize, fits: impl Fn(usize) -> bool) -> usize {
     if max_b == 0 {
@@ -311,10 +312,10 @@ pub(crate) struct VocabTiledScorePlan {
     pub(crate) vocab_tile: usize,
 }
 
-/// Plans a vocab-tiled `(batch_rows, vocab_tile)` schedule that upgrades a scratch-constrained
-/// batched LM-head projection from narrow untiled execution (`b_untiled < min(m, 32)`, e.g.
-/// `b_untiled <= 8` matvec) to wide Tensor Core batches (`batch_rows > max(b_untiled, 8)`) with
-/// zero extra VRAM.
+/// Plans a vocab-tiled `(batch_rows, vocab_tile)` schedule with zero extra VRAM. It upgrades a
+/// scratch-constrained batched LM-head projection from narrow untiled execution
+/// (`b_untiled < min(m, 32)`, e.g. `b_untiled <= 8` matvec). The upgraded schedule runs wide Tensor
+/// Core batches (`batch_rows > max(b_untiled, 8)`).
 #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
 pub(crate) fn plan_vocab_tiled_score_batch(
     inp: VocabTiledScoreInputs,
@@ -529,9 +530,9 @@ pub(crate) struct BatchedNativeHead<
     pub(crate) output_norm: DeviceRange<'a>,
     pub(crate) head: &'a W,
     pub(crate) scratch: DeviceRange<'a>,
-    /// Optional caller-owned stream-K fixup buffer (e.g. `LoopStep`'s idle `core.fixup`). When
-    /// `None`, `score_native_head_rows_batched` slices fixup space out of `scratch` if it fits
-    /// without starving batched tile width.
+    /// Optional caller-owned stream-K fixup buffer (e.g. `LoopStep`'s idle `core.fixup`).
+    /// For `None`, `score_native_head_rows_batched` slices fixup space out of `scratch`, provided
+    /// it fits without starving batched tile width.
     pub(crate) fixup: Option<DeviceRange<'a>>,
     /// Optional final logit softcap (`tanh(x / cap) * cap`) applied in place before reduction.
     pub(crate) softcap: Option<f32>,
@@ -634,12 +635,13 @@ pub(crate) fn apply_softcap_batched(
     Ok(())
 }
 
-/// Scores `m` contiguous hidden rows through a native block-quantized LM head using multi-row
-/// RMSNorm (`add_rmsnorm_maybe_q8`), capability- and policy-selected batched projection
-/// (`gemm_q_dense_native`, `gemm_dq`, or column-invariant `matvec_native_invariant`), optional
-/// chunked `softcap_in_place`, and parallel multi-CTA `row_score_batch_launch` entirely inside
-/// caller-owned `scratch` (zero per-chunk `cudaMalloc`). Returns `Ok(None)` without touching
-/// device state if `scratch` cannot fit at least one batched tile.
+/// Scores `m` contiguous hidden rows through a native block-quantized LM head entirely inside
+/// caller-owned `scratch` (zero per-chunk `cudaMalloc`). It uses multi-row RMSNorm
+/// (`add_rmsnorm_maybe_q8`) and a capability- and policy-selected batched projection
+/// (`gemm_q_dense_native`, `gemm_dq`, or column-invariant `matvec_native_invariant`). It also
+/// applies optional chunked `softcap_in_place` and parallel multi-CTA `row_score_batch_launch`. A
+/// `scratch` buffer too small for one batched tile makes this return `Ok(None)` without touching
+/// device state.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn score_native_head_rows_batched<W: crate::kernels::cuda::NativeBlocks + ?Sized>(
     args: BatchedNativeHead<'_, W>,
@@ -1422,9 +1424,10 @@ impl DenseHeadScratch {
     }
 }
 
-/// Reduces a host logits slice into a [`CompactRow`] using the shared f64 reference reducer so
-/// steppers that support batched compact scoring always satisfy the single-row `compact_row`
-/// contract (for 1-token continuations, 1-token batch tails, or VRAM-constrained fallbacks).
+/// Reduces a host logits slice into a [`CompactRow`] using the shared f64 reference reducer. This
+/// ensures steppers supporting batched compact scoring always satisfy the single-row
+/// `compact_row` contract. Callers use this for 1-token continuations, 1-token batch tails,
+/// or VRAM-constrained fallbacks.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn compact_row_from_logits(
     logits: &[f32],
@@ -1444,11 +1447,11 @@ pub(crate) fn compact_row_from_logits(
     })
 }
 
-/// Shared native-head scoring over candidate idle scratch buffers (choosing the widest via
-/// [`select_largest_scratch_index`] with zero extra VRAM). When no candidate buffer fits even a
-/// single batched tile, falls back in place using the caller's existing single-row buffers
-/// (`fallback_norm`, `fallback_q8`, `fallback_logits`) so state already advanced by prefill is
-/// always scored cleanly with matching `softcap`.
+/// Shared native-head scoring over candidate idle scratch buffers. It chooses the widest buffer via
+/// [`select_largest_scratch_index`] with zero extra VRAM. With no candidate buffer able to fit even
+/// a single batched tile, it falls back in place using `fallback_norm`, `fallback_q8`,
+/// and `fallback_logits`. Those are the caller's existing single-row buffers. Thus state already
+/// advanced by prefill is always scored cleanly with matching `softcap`.
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score_native_head_from_candidates(
@@ -1671,9 +1674,9 @@ pub(crate) fn validate_whole_stack_host_mapped_bytes(
 
 /// Model-specific device operations driven by [`DeviceStepper`].
 pub(crate) trait DeviceStep {
-    /// This device's accounting publication point, when it owns one. The owner thread publishes
-    /// immutable snapshots into it at lifecycle boundaries; a reader never traverses mutable
-    /// execution state.
+    /// This device's accounting publication point, for devices that own one. The owner thread
+    /// publishes immutable snapshots into it at lifecycle boundaries. A reader never traverses
+    /// mutable execution state.
     fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
         None
     }
@@ -1685,8 +1688,8 @@ pub(crate) trait DeviceStep {
     /// Operation label attached to backend and sampling errors.
     const OPERATION: &'static str;
 
-    /// The layer visits of this device's visit list when it walks a core range more than
-    /// once (`None` for a stock list).
+    /// The layer visits of this device's visit list for a device walking a core range more
+    /// than once (`None` for a stock list).
     fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
         None
     }
@@ -1713,14 +1716,14 @@ pub(crate) trait DeviceStep {
         )))
     }
 
-    /// Native prompt prefill chunk width in tokens (`Some(piece.max(1))` when reported by a
-    /// fixed device stepper, or `None` when unchunked or host-planned).
+    /// Native prompt prefill chunk width in tokens (`Some(piece.max(1))` as reported by a fixed
+    /// device stepper, or `None` for unchunked or host-planned execution).
     fn prefill_rows(&self) -> Option<usize> {
         None
     }
 
     /// Resolves an optional reasoning effort to `(scale, is_default)` for forward steering.
-    /// Returns `Ok(None)` when this device has no forward steering.
+    /// Returns `Ok(None)` for devices with no forward steering.
     fn resolve_forward_steer_effort(
         &self,
         _effort: Option<crate::tokenizer::ReasoningEffort>,
@@ -1791,17 +1794,17 @@ pub(crate) trait DeviceStep {
         Ok(None)
     }
 
-    /// Device context, stream, logits row and shortlist scratch of this step, when resident.
+    /// Device context, stream, logits row, and shortlist scratch of this step, for resident steps.
     fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
         None
     }
 
-    /// Dormant KV recall telemetry snapshot when armed on this step (`None` when inactive).
+    /// Dormant KV recall telemetry snapshot for an armed step (`None` for inactive steps).
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         None
     }
 
-    /// Opt-in routed-MoE working-set heat and shadow eviction snapshot (`None` when inactive).
+    /// Opt-in routed-MoE working-set heat and shadow eviction snapshot (`None` while inactive).
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         None
     }
@@ -1811,29 +1814,29 @@ pub(crate) trait DeviceStep {
         None
     }
 
-    /// Opt-in physical routed-MoE expert eviction controller snapshot (`None` when inactive).
+    /// Opt-in physical routed-MoE expert eviction controller snapshot (`None` while inactive).
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         None
     }
 
-    /// Absent unless the loaded device can identify its weights and arithmetic.
+    /// Returns `None` for devices that cannot identify their weights and arithmetic.
     fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
         None
     }
 
-    /// Active native KV representation label on this step (`None` when unreported).
+    /// Active native KV representation label on this step (`None` for unreported labels).
     fn kv_dtype_label(&self) -> Option<String> {
         None
     }
 
-    /// Active native KV transform on this step ([`KvTransformMeta::NONE`] when untransformed).
+    /// Active native KV transform on this step ([`KvTransformMeta::NONE`] for untransformed KV).
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         crate::family::kv_format::KvTransformMeta::NONE
     }
 
-    /// Post-sync hook called after a single-token decode step has completed on the device (or
-    /// failed before sampling), allowing opt-in physical expert eviction to disarm its mailbox
-    /// server and check device-side tiered faults.
+    /// Post-sync hook called after a single-token decode step completes on the device (or fails
+    /// before sampling). It allows opt-in physical expert eviction to disarm its mailbox server
+    /// and inspect device-side tiered faults.
     fn after_decode_sync(&self) -> Result<(), EngError> {
         Ok(())
     }
@@ -1858,8 +1861,7 @@ pub(crate) trait DeviceStep {
         Ok(row)
     }
 
-    /// Whether this device step has verified constraint-respecting sampling/readback on its
-    /// backend.
+    /// Whether this device step validated constraint-respecting sampling/readback on its backend.
     fn enforces_output_constraints(&self) -> bool {
         true
     }
@@ -1926,7 +1928,7 @@ pub(crate) trait DeviceStep {
     }
 
     /// Draws one token from the logits row left on the device by [`Self::decode_to_logits`] under
-    /// an active grammar `bitmask`, uploading only the packed bitmask and reading back 176–240 B.
+    /// an active grammar `bitmask`. Uploads only the packed bitmask and reads back 176–240 B.
     fn sample_from_logits_masked(
         &self,
         sampler: &mut Sampler,
@@ -2007,7 +2009,7 @@ pub(crate) trait DeviceStep {
     /// Restores a previously kept running-state snapshot.
     fn put_back(&mut self, kept: &Kept) -> Result<(), EngError>;
 
-    /// Shared device [`State`] and execution [`DeviceStream`] when this device supports full
+    /// Shared device [`State`] and execution [`DeviceStream`] for devices supporting full
     /// self-contained snapshot export/import for restart-safe disk persistence.
     fn step_state(&self) -> Option<(&crate::family::step::state::State, &DeviceStream)> {
         None
@@ -2070,8 +2072,8 @@ pub(crate) trait DeviceStep {
         Ok(())
     }
 
-    /// Variant of [`Self::import_snapshot`] that also passes the restored prefix `tokens` when
-    /// available (used by `LoopStep` dormant recall to preserve causal chunk identity).
+    /// Variant of [`Self::import_snapshot`] that also passes any available restored prefix `tokens`
+    /// (used by `LoopStep` dormant recall to preserve causal chunk identity).
     fn import_snapshot_with_tokens(
         &mut self,
         snap: &crate::family::step::snapshot::StateSnapshot,
@@ -2081,21 +2083,22 @@ pub(crate) trait DeviceStep {
     }
 
     /// Physical `(device_total_bytes, device_free_bytes, static_reserve_bytes)` bounds for
-    /// [`ResourceLedger`] construction when this device owns an accelerator context.
+    /// [`ResourceLedger`] construction on devices owning an accelerator context.
     fn device_memory_bounds(&self) -> Option<(u64, u64, u64)> {
         let io = self.shortlist_io()?;
         let info = io.ctx.memory_info().ok()?;
         Some((info.total as u64, info.free as u64, 0))
     }
 
-    /// Canonical shared physical-device ledger key when backed by a concrete accelerator context,
-    /// allowing independent steppers on the same device to share one authoritative [`ResourceLedger`].
+    /// Canonical shared physical-device ledger key for devices backed by a concrete
+    /// accelerator context. Allows independent steppers on the same device to share one
+    /// authoritative [`ResourceLedger`].
     fn device_ledger_key(&self) -> Option<String> {
         self.shortlist_io().map(|io| io.ctx.physical_device_key())
     }
 
-    /// Returns the shared [`CompactedExpertStore`] when this device owns one, allowing
-    /// [`DeviceStepper`] to bind and adopt its `LayerBlockTable` occupancy onto `ResourceLedger`.
+    /// Returns any shared [`CompactedExpertStore`] owned by this device. Allows [`DeviceStepper`]
+    /// to bind and adopt its `LayerBlockTable` occupancy onto `ResourceLedger`.
     #[cfg(feature = "native-cuda")]
     fn compacted_expert_store(
         &self,
@@ -2103,24 +2106,24 @@ pub(crate) trait DeviceStep {
         None
     }
 
-    /// Returns the shared [`StepDormantExecutor`] when this device owns one, allowing
-    /// [`DeviceStepper`] to attach the authoritative [`ResourceLedger`] for NVMe spill tracking.
+    /// Returns any shared [`StepDormantExecutor`] owned by this device. Allows [`DeviceStepper`] to
+    /// attach the authoritative [`ResourceLedger`] for NVMe spill tracking.
     #[cfg(feature = "native-cuda")]
     fn dormant_executor(&self) -> Option<&crate::family::step::dormant_exec::StepDormantExecutor> {
         None
     }
 
-    /// Whole-stack routed expert residency when this device loaded host-mapped experts without
-    /// a tiered [`CompactedExpertStore`]. [`DeviceStepper`] records this once under a dedicated
-    /// `ExpertPool` owner so the pinned host backing and matching device occupancy are stated on
-    /// the shared [`ResourceLedger`] and released when the stepper drops.
+    /// Whole-stack routed expert residency for a device with host-mapped experts loaded without a
+    /// tiered [`CompactedExpertStore`]. [`DeviceStepper`] records this once under a dedicated
+    /// `ExpertPool` owner. That states the pinned host backing and matching device occupancy on the
+    /// shared [`ResourceLedger`], releasing them on stepper drop.
     fn whole_stack_host_mapped_experts(&self) -> Option<WholeStackExpertResidency> {
         None
     }
 
-    /// Returns an existing authoritative [`ResourceLedger`] already bound by this device (e.g.
-    /// when VMM backing allocated against it during open), so [`DeviceStepper::over`] reuses it
-    /// instead of constructing a second ledger.
+    /// Returns an existing authoritative [`ResourceLedger`] already bound by this device (e.g. from
+    /// VMM backing allocated during open). Thus [`DeviceStepper::over`] reuses this ledger instead
+    /// of constructing a second ledger.
     fn existing_resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
         #[cfg(feature = "native-cuda")]
         if let Some(ledger) = self
@@ -2155,8 +2158,8 @@ pub(crate) trait DeviceStep {
         let _ = ledger;
     }
 
-    /// Owner-scoped variant of [`Self::adopt_initial_ledger`] that isolates per-stepper overlays
-    /// and deducts unattributed startup baseline solely for `is_new_shared == true`.
+    /// Owner-scoped variant of [`Self::adopt_initial_ledger`] that isolates per-stepper overlays.
+    /// Deducts unattributed startup baseline only for true `is_new_shared`.
     fn adopt_initial_ledger_for_owner(
         &self,
         ledger: &Arc<ResourceLedger>,
@@ -2587,13 +2590,13 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         Ok(Some(rows))
     }
 
-    /// A greedy pick is made on the device when the step holds the embedding table (after the
-    /// first token records its top-2 margin) and no grammar bitmask is active. Non-greedy requests
-    /// with `top_k` in `1..=20` or open-vocabulary `top_k == 0` draw via the host-equal device
-    /// shortlist (+ softmax-mass certificate) when no grammar bitmask is active, reading only
-    /// 176–240 bytes unless an open draw is uncertified. Pre-trigger device picks advance the
-    /// lazy grammar trigger detector; requests with capture armed, an active grammar mask, or
-    /// `top_k > 20` take the full logits row to the host sampler.
+    /// With no active grammar bitmask, greedy picks happen on the device for a step holding the
+    /// embedding table. This applies after the first token records its top-2 margin. With no active
+    /// grammar bitmask, non-greedy requests with `top_k` in `1..=20` or open-vocabulary
+    /// `top_k == 0` draw via the host-equal device shortlist (+ softmax-mass certificate). Those
+    /// draws read only 176–240 bytes, except for uncertified open draws. Pre-trigger device picks
+    /// advance the lazy grammar trigger detector. Requests with capture armed, an active grammar
+    /// mask, or `top_k > 20` take the full logits row to the host sampler.
     fn next_token(
         &mut self,
         token: u32,

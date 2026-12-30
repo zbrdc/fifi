@@ -1,10 +1,9 @@
 //! Keeping the running state of a step.
 //!
-//! A cache plane is addressed by position: a sequence that returns to an earlier position
-//! writes over the later rows, so the plane needs no copy. The rings and the records of the
-//! delta-rule visits hold the whole sequence up to the last token and cannot be cut back. A
-//! copy of them at a position, with the cache rows below that position left where they are, is
-//! the state of the step at that position.
+//! A position addresses each cache plane. A sequence that returns to an earlier position writes
+//! over the later rows, so the plane needs no copy. The rings and the records of the delta-rule
+//! visits hold the whole sequence up to the last token. They cannot be cut back. The state of the
+//! step at a position pairs a copy of them with the cache rows left below that position.
 //!
 //! The copies are of whole buffers, in the order of [`State::running`], and run behind the work
 //! queued on the step's stream. Every write-back and every reset advances the step's
@@ -20,7 +19,7 @@ pub(crate) fn bytes(state: &State) -> u64 {
     state.running().map(|buffer| buffer.bytes() as u64).sum()
 }
 
-/// The running state after `rows` positions, read back once the work queued on `stream` ran.
+/// The running state after `rows` positions, read back after the work queued on `stream` ran.
 pub(crate) fn keep(state: &State, stream: &DeviceStream, rows: usize) -> Result<Kept, EngError> {
     if rows > state.rows() {
         return Err(EngError::BadRequest(format!(
@@ -152,9 +151,9 @@ pub(crate) fn write_put_back(
 }
 
 /// Writes a kept state back. One of another shape or depth is refused before the first write.
-/// Copies enqueue directly from the host's pageable `Vec<u8>` (consumed before return, no host
-/// staging allocation); if a write fails mid-way, the running state is zeroed again so a fallback
-/// cold start never sees partial bytes.
+/// Copies enqueue directly from the host's pageable `Vec<u8>`. That buffer is consumed before
+/// return with no host staging allocation. A write that fails mid-way zeroes the running state
+/// again. Thus a fallback cold start never sees partial bytes.
 pub(crate) fn put_back(state: &State, stream: &DeviceStream, kept: &Kept) -> Result<(), EngError> {
     put_back_parts(state, stream, kept.rows, &kept.parts)
 }

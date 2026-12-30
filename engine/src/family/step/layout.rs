@@ -1,9 +1,9 @@
 //! Shared state layout descriptors, checkpoint interval planning, content checksums and disk
 //! slab layouts for models running on `family::step`.
 //!
-//! Pure host arithmetic with no device types: both host builds and CUDA builds validate the same
-//! byte offsets, 32-bit index bounds, sliding-window ring capacities, recurrent checkpoint cadence
-//! and disk-tier object spans.
+//! Pure host arithmetic with no device types. Host builds and CUDA builds validate the same byte
+//! offsets, 32-bit index bounds, and sliding-window ring capacities. They also validate the same
+//! recurrent checkpoint cadence and disk-tier object spans.
 
 use sha2::{Digest, Sha256};
 
@@ -30,11 +30,11 @@ pub(crate) const KV_INT8_G32: KvFormat = KvFormat::Int8 {
     scale_bytes: 2,
 };
 
-/// Sentinel byte written into destination buffers before a poison-fill round-trip check so any
-/// unwritten or stale byte causes checksum and equality verification to fail.
+/// Sentinel byte written into destination buffers before a poison-fill round-trip test. Any
+/// unwritten or stale byte causes checksum and equality validation to fail.
 pub(crate) const POISON_BYTE: u8 = 0xA5;
 
-/// Fixed-state object role name used when exporting recurrent buffers into [`SlabLayout`].
+/// Fixed-state object role name for exporting recurrent buffers into [`SlabLayout`].
 pub(crate) const FIXED_STATE_KIND: &str = "deltanet";
 
 /// Recurrent mixer kind carried by a [`StepStateLayout`].
@@ -188,9 +188,9 @@ pub(crate) struct StandalonePlaneSubregions {
 }
 
 /// Computes exact packed sub-region offsets and total device bytes for one standalone K or V plane
-/// buffer by delegating sub-plane geometry to authoritative [`KvPlaneLayout::build`] and sink
-/// sidecar sizing to [`KvSinkSidecarLayout::plane_bytes_for_policy`] (Contract B, supporting both
-/// `PreserveF16` and `PreserveInt8` sinks as well as `NvFp4` block-global scales).
+/// buffer. Delegates sub-plane geometry to authoritative [`KvPlaneLayout::build`]. Delegates sink
+/// sidecar sizing to [`KvSinkSidecarLayout::plane_bytes_for_policy`] (Contract B, supporting
+/// `PreserveF16`, `PreserveInt8` sinks, and `NvFp4` block-global scales).
 pub(crate) fn standalone_plane_subregions(
     format: KvFormat,
     transform: KvTransformMeta,
@@ -311,7 +311,7 @@ pub(crate) fn align_up(value: usize, align: usize) -> Result<usize, EngError> {
         .ok_or_else(|| mem_overflow("aligned offset"))
 }
 
-/// Verifies that `slots * rows * stride` neither overflows `usize` nor exceeds `i32::MAX`,
+/// Validates that `slots * rows * stride` neither overflows `usize` nor exceeds `i32::MAX`,
 /// guarding 32-bit signed offset arithmetic in device kernels.
 pub(crate) fn check_i32_index_product(
     slots: usize,
@@ -360,8 +360,8 @@ impl ByteSpan {
 
 /// Sliding-window ring bounds for an attention visit.
 ///
-/// A ring plane must hold at least `window + slack` rows so a query can read its full
-/// `window` while a chunk or backtrack window of `slack` rows is written into the ring.
+/// A ring plane must hold at least `window + slack` rows. That allows a query to read its full
+/// `window` while a chunk or backtrack window of `slack` rows writes into the ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SlidingWindow {
     /// Attention window length in tokens (must be nonzero).
@@ -712,7 +712,7 @@ impl QsaIndexFormat {
 pub(crate) struct QsaIndexerSpec {
     /// Positions pooled into one indexer key block (must be >= 1).
     pub(crate) ratio: u32,
-    /// Element width of one pooled indexer key (must be >= 1; multiple of 32 for `Int8G32`).
+    /// Element width of one pooled indexer key (must be >= 1, and a multiple of 32 for `Int8G32`).
     pub(crate) idx_dim: u32,
     /// Storage representation of the pooled indexer key cache.
     pub(crate) format: QsaIndexFormat,
@@ -765,17 +765,17 @@ impl QsaIndexerSpec {
         }
     }
 
-    /// The blocks one token's selection keeps: the budget in blocks, at most the cache's blocks.
-    /// A context shorter than the budget completes fewer blocks, and the selection kernel takes a
-    /// budget of at most the cache's blocks, so both paths make the same selection.
+    /// The blocks one token's selection keeps: the budget in blocks, at most the cache's blocks. A
+    /// context shorter than the budget completes fewer blocks. The selection kernel takes a budget
+    /// of at most the cache's blocks, so both paths make the same selection.
     pub(crate) fn budget_blocks(self, budget: usize, positions: usize) -> usize {
         (budget / self.ratio as usize).min(self.cap_blocks(positions))
     }
 
-    /// The planned decision a sparse visit embodies, in the shared [`PlanDecision`] row that the
-    /// capability preflight renders and the execution profile carries. The row is the reason a
-    /// plan prices pooled keys at all: without it a reader cannot tell an indexer-scored visit
-    /// from a dense one, and the alternative it refuses is named with its cost.
+    /// The planned decision a sparse visit embodies, in the shared [`PlanDecision`] row rendered by
+    /// capability preflight and carried by the execution profile. The row is why a plan prices
+    /// pooled keys at all. Without it a reader cannot distinguish an indexer-scored visit from a
+    /// dense one, and the refused alternative is named with its cost.
     pub(crate) fn decision(
         self,
         attend_slots: usize,
@@ -835,8 +835,8 @@ impl QsaIndexerSpec {
 
     /// Bytes of the open-block raw-key ring `f32 [ratio][idx_dim]`.
     ///
-    /// When `ratio == 1`, every position is stored directly in `index_keys` so no partial open
-    /// block exists and the raw-key ring is empty (`0` bytes).
+    /// With `ratio == 1`, every position is stored directly in `index_keys`. No partial open block
+    /// exists, and the raw-key ring is empty (`0` bytes).
     pub(crate) fn raw_ring_bytes(self) -> Result<usize, EngError> {
         self.validate()?;
         if self.ratio == 1 {
@@ -899,7 +899,7 @@ impl AttentionSpec {
         }
     }
 
-    /// Single-plane latent attention visit (K plane only; 0-byte V plane).
+    /// Single-plane latent attention visit (K plane only, 0-byte V plane).
     pub(crate) fn single_plane(
         format: KvFormat,
         row_shape: KvRowShape,
@@ -1075,15 +1075,15 @@ pub(crate) struct AttentionVisitLayout {
     pub(crate) v_scale_bytes_per_row: usize,
     /// Offset of the split-plane high-bit sub-region inside a standalone V plane buffer (Int6/Int5).
     pub(crate) v_plane_hi_offset: usize,
-    /// Offset of the scale sub-region inside a standalone V plane buffer (0 when single-plane).
+    /// Offset of the scale sub-region inside a standalone V plane buffer (0 for single-plane).
     pub(crate) v_plane_scales_offset: usize,
     /// Offset of the optional FP16 sink sidecar sub-region inside a standalone V plane buffer.
     pub(crate) v_plane_sink_offset: usize,
-    /// Byte size of one standalone V plane buffer (0 when single-plane).
+    /// Byte size of one standalone V plane buffer (0 for single-plane).
     pub(crate) v_plane_bytes: usize,
-    /// Byte size of pooled indexer keys for `physical_rows` (0 when `indexer` is `None`).
+    /// Byte size of pooled indexer keys for `physical_rows` (0 with `indexer` set to `None`).
     pub(crate) index_key_bytes: usize,
-    /// Fixed byte size of the open-block raw-key ring (0 when `indexer` is `None`).
+    /// Fixed byte size of the open-block raw-key ring (0 with `indexer` set to `None`).
     pub(crate) raw_ring_bytes: usize,
     /// Regions inside the unified state slab.
     pub(crate) k_codes: ByteSpan,
@@ -1112,7 +1112,7 @@ impl AttentionVisitLayout {
         self.v_format.is_none()
     }
 
-    /// Returns the shared format when K and V exist and use the same [`KvFormat`].
+    /// Returns the shared format for existing K and V planes that use the same [`KvFormat`].
     pub(crate) fn uniform_format(&self) -> Option<KvFormat> {
         self.v_format.filter(|&vf| vf == self.k_format)
     }
@@ -1233,12 +1233,12 @@ impl AttentionVisitLayout {
         Ok(())
     }
 
-    /// Slab [`Run`]s for one attention visit at `committed_rows` positions, in export order
-    /// (`K codes`, `K scales`, and when `v_format` is `Some`, `V codes`, `V scales`).
+    /// Slab [`Run`]s for one attention visit at `committed_rows` positions, in export order. Order
+    /// is `K codes`, `K scales`, then `V codes` and `V scales` for `Some` `v_format`.
     ///
-    /// Float formats store position-major `[position][kv_head][head_dim]`; 8-bit quantized formats
-    /// store head-major `[kv_head][cell][head_dim]` codes and `[kv_head][cell][groups]` scales.
-    /// In both cases the concatenated object byte length is independent of total capacity.
+    /// Float formats store position-major `[position][kv_head][head_dim]`. 8-bit quantized formats
+    /// store head-major `[kv_head][cell][head_dim]` codes and `[kv_head][cell][groups]` scales. In
+    /// both cases the concatenated object byte length is independent of total capacity.
     fn slab_runs(&self, committed_rows: usize) -> Result<Vec<Run>, EngError> {
         let cell_runs = self.cell_runs(committed_rows);
         if cell_runs.is_empty() {
@@ -1301,7 +1301,7 @@ impl StepStateLayoutBuilder {
         self
     }
 
-    /// Sets the batch slot multiplier guarded by 32-bit index-product checks (defaults to 1).
+    /// Sets the batch slot multiplier guarded by 32-bit index-product validation (defaults to 1).
     pub(crate) fn batch_slots(mut self, batch_slots: usize) -> Self {
         self.batch_slots = batch_slots;
         self
@@ -1384,7 +1384,7 @@ impl StepStateLayoutBuilder {
     }
 
     /// Validates geometry, 32-bit index bounds and sliding-window slack, accumulates slab offsets,
-    /// and verifies accumulated offsets against independently precomputed totals.
+    /// and validates accumulated offsets against independently precomputed totals.
     pub(crate) fn finalize(self) -> Result<StepStateLayout, EngError> {
         if self.align == 0 || !self.align.is_power_of_two() {
             return Err(EngError::BadRequest(format!(
@@ -1634,7 +1634,7 @@ pub(crate) struct StepStateLayout {
 }
 
 impl StepStateLayout {
-    /// Begins building a layout with logical sequence capacity `rows`.
+    /// Starts building a layout with logical sequence capacity `rows`.
     pub(crate) fn builder(rows: usize) -> StepStateLayoutBuilder {
         StepStateLayoutBuilder {
             rows,
@@ -1654,10 +1654,10 @@ impl StepStateLayout {
 
     /// Builds a validated per-visit state layout from a model's [`Recipe`] and [`FamilySpec`].
     ///
-    /// Maps every `DeltaNet` visit to a recurrent slot (derived from `spec.linear`) and every
-    /// physical attention visit (`Full` or `Sliding`, excluding trailing `kv_shared_layers` that
-    /// alias earlier physical caches) to its own [`AttentionSpec`] with per-visit KV head count
-    /// and head width (the full layers take `global_heads_kv` and `global_head_dim`), KV
+    /// Maps every `DeltaNet` visit to a recurrent slot derived from `spec.linear`. Maps every
+    /// physical attention visit (`Full` or `Sliding`) to its own [`AttentionSpec`], excluding
+    /// trailing `kv_shared_layers` that alias earlier physical caches. Each spec carries per-visit
+    /// KV head count, head width (full layers take `global_heads_kv` and `global_head_dim`), KV
     /// format, and sliding window.
     #[cfg(test)]
     pub(crate) fn from_recipe(
@@ -1745,9 +1745,9 @@ impl StepStateLayout {
 
     /// Builds a validated per-visit state layout directly from a shared-step layer recipe.
     ///
-    /// Validates sequential recurrent and attention slot assignment across `layers`, configures
-    /// recurrent buffers from `recurrent` when delta visits exist, and asks `attend_spec` for each
-    /// attention visit's `(slot, &Scoring)` geometry.
+    /// Validates sequential recurrent and attention slot assignment across `layers`. Configures
+    /// recurrent buffers from `recurrent` for layers with delta visits, and asks `attend_spec`
+    /// for each attention visit's `(slot, &Scoring)` geometry.
     #[cfg(any(
         feature = "native-cuda",
         feature = "native-vulkan",
@@ -1762,9 +1762,9 @@ impl StepStateLayout {
         Self::from_visits(rows, layers, recurrent, attend_spec, true, false)
     }
 
-    /// Builds a validated state layout from a layer recipe that allows later attention visits to
-    /// reuse an earlier physical attention slot (`slot < attend_slots`, for cross-layer shared KV
-    /// such as Bolt / Gemma 4). Forward references and gaps are still refused.
+    /// Builds a validated state layout from a layer recipe. Later attention visits may reuse an
+    /// earlier physical attention slot (`slot < attend_slots`, for cross-layer shared KV such
+    /// as Bolt / Gemma 4). Forward references and gaps are still refused.
     #[cfg(any(
         feature = "native-cuda",
         feature = "native-vulkan",
@@ -1779,9 +1779,9 @@ impl StepStateLayout {
         Self::from_visits(rows, layers, recurrent, attend_spec, true, true)
     }
 
-    /// Builds the state layout of a slice of a walk whose slots are numbered within the whole
-    /// walk (one pass of a looped core): each visit takes its position in the slice as its slot,
-    /// so the slice can be measured without copying or renumbering the recipe.
+    /// Builds the state layout of a walk slice whose slots are numbered within the whole walk (one
+    /// pass of a looped core). Each visit takes its slice position as its slot, letting measurement
+    /// run without copying or renumbering the recipe.
     #[cfg(any(
         feature = "native-cuda",
         feature = "native-vulkan",
@@ -1900,9 +1900,9 @@ impl StepStateLayout {
         builder.finalize()
     }
 
-    /// Total device bytes allocated by standalone buffers (`State::from_layout`): recurrent rings
-    /// and records, extra fixed state, QSA raw rings, plus every attention visit's standalone K,
-    /// optional V, and optional QSA indexer key plane.
+    /// Total device bytes allocated by standalone buffers (`State::from_layout`). Includes
+    /// recurrent rings and records, extra fixed state, and QSA raw rings. Also includes every
+    /// attention visit's standalone K, optional V, and optional QSA indexer key plane.
     pub(crate) fn standalone_bytes(&self) -> Result<u64, EngError> {
         let mut total = (self.recurrent.total_bytes as u64)
             .checked_add(self.extra_fixed.bytes as u64)
@@ -2033,8 +2033,8 @@ impl StepStateLayout {
         leave
     }
 
-    /// Independently recomputes expected recurrent and KV totals from the stored specs and verifies
-    /// every region's offset, alignment, continuity and sum. Fails closed on any drift.
+    /// Independently recomputes expected recurrent and KV totals from the stored specs. Validates
+    /// every region's offset, alignment, continuity and sum, failing closed on any drift.
     pub(crate) fn verify_layout(&self) -> Result<(), EngError> {
         let mut cursor = 0usize;
         let expected_rec_slab = self.verify_recurrent_layout(&mut cursor)?;
@@ -2231,11 +2231,12 @@ impl StepStateLayout {
         Ok((layer_exact, layer_slab, expected.raw_bytes))
     }
 
-    /// Converts `committed_rows` of this layout into a [`SlabLayout`] for `kv_disk::DiskTier`:
-    /// Leading object(s) are `ObjectRole::FixedState` for recurrent and auxiliary fixed buffers
-    /// (when present, balanced-striped when larger than `FIXED_STATE_STRIPE_BYTES`), followed by
-    /// `ObjectRole::Pages` objects per attention visit covering K, V, and optional QSA indexer
-    /// key byte spans (prefix-striped at `FIXED_STATE_STRIPE_BYTES` when spare slots allow).
+    /// Converts `committed_rows` of this layout into a [`SlabLayout`] for `kv_disk::DiskTier`.
+    /// Leading object(s) are `ObjectRole::FixedState` for recurrent and auxiliary fixed buffers.
+    /// Present fixed buffers larger than `FIXED_STATE_STRIPE_BYTES` are balanced-striped
+    /// while spare slots remain. Following objects are `ObjectRole::Pages` per attention visit
+    /// covering K, V, and optional QSA indexer key byte spans. While spare slots remain, those page
+    /// objects are prefix-striped at `FIXED_STATE_STRIPE_BYTES`.
     pub(crate) fn slab_layout(&self, committed_rows: usize) -> Result<SlabLayout, EngError> {
         let mut layout = self.slab_layout_unstriped(committed_rows)?;
         layout.stripe_large_objects();
@@ -2298,15 +2299,15 @@ impl StepStateLayout {
 /// Separate KV-block and recurrent-state checkpoint cadence plus fine prompt-tail boundary.
 ///
 /// Pure-attention models can resume at any matched KV prefix up to `prompt_len - leave_tail`.
-/// Hybrid models with non-pageable recurrent state can only resume at positions where an exact
-/// recurrent state snapshot exists, backing off to the nearest earlier snapshot when KV matches
-/// further than the latest available state snapshot.
+/// Hybrid models with non-pageable recurrent state can only resume at positions with an exact
+/// recurrent state snapshot. They back off to the nearest earlier snapshot for a KV match past the
+/// latest available state snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CheckpointPlan {
     /// Tokens per KV cache block (e.g. 128 or 1,600).
     pub(crate) kv_block_tokens: usize,
-    /// Recurrent state snapshot cadence in multiples of `kv_block_tokens` (0 allowed only when
-    /// `has_recurrent` is false).
+    /// Recurrent state snapshot cadence in multiples of `kv_block_tokens` (0 allowed only with
+    /// `has_recurrent` false).
     pub(crate) state_interval_blocks: usize,
     /// Whether the model carries non-pageable recurrent state.
     pub(crate) has_recurrent: bool,
@@ -2423,8 +2424,8 @@ impl CheckpointPlan {
     ///
     /// Pure-attention models resume directly at `min(kv_hit_tokens, prompt_len - leave_tail)`.
     /// Models with recurrent layers resume at the largest position in `available_state_positions`
-    /// that does not exceed that ceiling (backing off to an earlier snapshot when needed, or 0
-    /// when none fits).
+    /// at or below that ceiling. They back off to an earlier snapshot as needed, or to 0 with no
+    /// fitting snapshot.
     pub(crate) fn valid_hit(
         &self,
         kv_hit_tokens: usize,
@@ -2447,7 +2448,7 @@ impl CheckpointPlan {
     }
 
     /// Forced chunk boundary positions in `(start_pos, end_pos]` aligned to periodic recurrent
-    /// snapshot points, so cold prefill from 0 and cached prefill from any snapshot point take
+    /// snapshot points. Cold prefill from 0 and cached prefill from any snapshot point thus take
     /// identical chunk cuts over their shared suffix.
     pub(crate) fn chunk_breaks(&self, start_pos: usize, end_pos: usize) -> Vec<usize> {
         let Some(stride) = self.state_interval_tokens() else {
@@ -2474,8 +2475,8 @@ impl CheckpointPlan {
         breaks
     }
 
-    /// Like [`Self::chunk_breaks`], also inserting the fine prompt-tail boundary when configured
-    /// and strictly inside `(start_pos, end_pos]`.
+    /// Like [`Self::chunk_breaks`], also inserting the configured fine prompt-tail boundary
+    /// strictly inside `(start_pos, end_pos]`.
     pub(crate) fn chunk_breaks_for_prompt(
         &self,
         start_pos: usize,
@@ -2531,7 +2532,7 @@ impl CheckpointPlan {
     /// can restore a visit at `target_fed` (`<= snap_fed`).
     ///
     /// Recurrent state is strictly exact-restore-only (`target_fed == snap_fed`). A windowed visit
-    /// allows a shortened restore only when its stored range `[first_stored_row, snap_fed)` still
+    /// allows a shortened restore only while its stored range `[first_stored_row, snap_fed)` still
     /// covers the entire shortened window `[target_fed.saturating_sub(window), target_fed)`.
     pub(crate) fn can_shorten_restore(
         first_stored_row: usize,
@@ -2555,7 +2556,7 @@ impl CheckpointPlan {
         }
     }
 
-    /// Instance check matching [`Self::can_shorten_restore`] with this plan's `has_recurrent`.
+    /// Instance method matching [`Self::can_shorten_restore`] with this plan's `has_recurrent`.
     pub(crate) fn allows_shortened_restore(
         &self,
         first_stored_row: usize,
@@ -2575,8 +2576,8 @@ impl CheckpointPlan {
 
 /// Deterministic SHA-256 content checksum over a kept state's committed rows and byte parts.
 ///
-/// Encodes domain tag, row count, part count, and each part's byte length alongside its content so
-/// boundary shifts, truncation, stale bytes, or partial writes always change the digest.
+/// Encodes domain tag, row count, part count, and each part's byte length with its content.
+/// Boundary shifts, truncation, stale bytes, or partial writes thus always change the digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PoisonChecksum {
     pub(crate) digest: [u8; 32],
@@ -2611,7 +2612,7 @@ impl PoisonChecksum {
         Self::compute(kept.rows, &slices)
     }
 
-    /// Verifies that `rows` and `parts` match this checksum.
+    /// Validates that `rows` and `parts` match this checksum.
     pub(crate) fn verify(&self, rows: usize, parts: &[&[u8]]) -> Result<(), EngError> {
         let actual = Self::compute(rows, parts);
         if actual != *self {
@@ -2623,7 +2624,7 @@ impl PoisonChecksum {
         Ok(())
     }
 
-    /// Verifies that `kept` matches this checksum.
+    /// Validates that `kept` matches this checksum.
     pub(crate) fn verify_kept(&self, kept: &Kept) -> Result<(), EngError> {
         let slices: Vec<&[u8]> = kept.parts.iter().map(Vec::as_slice).collect();
         self.verify(kept.rows, &slices)
@@ -2641,9 +2642,9 @@ impl PoisonChecksum {
         }
     }
 
-    /// Poison-fills fresh destination buffers matching `original`'s lengths, invokes `roundtrip` to
-    /// populate them, and verifies both SHA-256 checksum and byte-for-byte equality so zero stale
-    /// or partial bytes can survive unnoticed.
+    /// Poison-fills fresh destination buffers matching `original`'s lengths and invokes `roundtrip`
+    /// to populate them. Validates both SHA-256 checksum and byte-for-byte equality so zero stale
+    /// or partial bytes survive unnoticed.
     pub(crate) fn verify_poison_roundtrip(
         rows: usize,
         original: &[&[u8]],

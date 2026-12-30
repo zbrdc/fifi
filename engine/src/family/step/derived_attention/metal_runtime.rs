@@ -3,11 +3,11 @@
 //! derived-KV kernels (`derived_kv_encode_pack`, `derived_exact_tail`,
 //! `derived_k2v1_attn_gqa_heads_with_mode`, `derived_k2v1_merge_combine`).
 //!
-//! Apple Silicon uses unified memory (`MTLResourceStorageModeShared`, `0 B` PCIe transfer), so
-//! `pack_plane_gpu` copies only the sealed row slice(s) into host DRAM for exact IEEE `f64`
-//! `kvq_codec::fit`, `derived_kv_encode_pack` encodes and packs directly into `[page_cap][hkv]`
-//! GPU buffers with zero host code mirror, and steady-state decode issues at most `3` Metal
-//! dispatches per layer across all KV heads (`2` when `sealed_pages == 0`).
+//! Apple Silicon uses unified memory (`MTLResourceStorageModeShared`, `0 B` PCIe transfer).
+//! Thus `pack_plane_gpu` copies only the sealed row slice(s) into host DRAM for exact IEEE `f64`
+//! `kvq_codec::fit`. `derived_kv_encode_pack` encodes and packs directly into `[page_cap][hkv]` GPU
+//! buffers with zero host code mirror. Steady-state decode issues at most `3` Metal dispatches per
+//! layer across all KV heads, or `2` for `sealed_pages == 0`.
 
 #![cfg_attr(
     not(test),
@@ -763,8 +763,8 @@ impl MetalDerivedSlot {
     /// Seals one `chunk_rows` page starting at `first_row = sink_exact + sealed_pages * chunk_rows`
     /// directly from `k_cache`/`v_cache` into `[page_idx][hkv]` device buffers.
     ///
-    /// Fits all `2 * hkv` `(K, V) x head` tables concurrently via `std::thread::scope` when
-    /// `chunk_rows >= 512`, preserving bitwise-identical `kvq_codec::fit` results.
+    /// Fits all `2 * hkv` `(K, V) x head` tables concurrently via `std::thread::scope`
+    /// for `chunk_rows >= 512`. This preserves bitwise-identical `kvq_codec::fit` results.
     pub(crate) fn seal_next_page(
         &mut self,
         ctx: &MetalContext,
@@ -913,7 +913,7 @@ impl MetalDerivedSlot {
     /// Decodes one step (`m_rows == 1` with device `kv_len`, or causal prefill with `p0 >= 0`)
     /// using at most `3` Metal dispatches (`exact_tail` + optional `gqa_heads` + `merge_combine`).
     ///
-    /// Stays zero-sync on steady state; callers inspecting fail-closed `status |= 4` must call
+    /// Stays zero-sync on steady state. Callers inspecting fail-closed `status |= 4` must call
     /// [`Self::read_status`] after `decode_attend`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_attend(
@@ -1239,8 +1239,8 @@ impl MetalDerivedSlot {
     }
 }
 
-/// Maximum query rows sampled per `<= 256`-row prefill chunk when accumulating causal `Q^T Q`.
-/// At `max_chunk = 128`, an `8,256`-token prefill (`65` chunks) samples `520` rows (`16x` fewer
+/// Maximum query rows sampled per `<= 256`-row prefill chunk to accumulate causal `Q^T Q`. At
+/// `max_chunk = 128`, an `8,256`-token prefill (`65` chunks) samples `520` rows (`16x` fewer
 /// multiply-adds than folding every row) while keeping `Q^T Q` well-conditioned.
 const Q_SAMPLES_PER_SMALL_CHUNK: usize = 8;
 
@@ -1481,7 +1481,7 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Restores the prior [`ACTIVE_METAL_DERIVED`] binding when dropped.
+/// Restores the prior [`ACTIVE_METAL_DERIVED`] binding on drop.
 pub(crate) struct MetalDerivedScope {
     prev: Option<Rc<RefCell<MetalDerivedRuntime>>>,
 }
@@ -1528,8 +1528,8 @@ impl MetalStepDerived {
         self.rt.is_some()
     }
 
-    /// Opens the shared Metal derived runtime when `FIFI_KVQ_DERIVED_STATE=1` and at least one
-    /// non-sliding linear attention slot satisfies `eligible_geometry`.
+    /// Opens the shared Metal derived runtime for `FIFI_KVQ_DERIVED_STATE=1` with at least one
+    /// non-sliding linear attention slot that satisfies `eligible_geometry`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         ctx: &MetalContext,
@@ -1644,9 +1644,9 @@ impl MetalStepDerived {
     }
 
     /// Drops sealed derived pages whose end row exceeds `committed_rows` (preserving valid prefix
-    /// pages across rewind or prefix overwrite). `q_slots` is keyed per slot for single-tenant
-    /// `MetalStepDerived`; non-zero branch rewinds keep accumulated `tri` (still SPD) while
-    /// clearing `pending_rows`, and `committed_rows == 0` wipes `tri` completely.
+    /// pages across rewind or prefix overwrite). `MetalStepDerived` keys `q_slots` per slot for a
+    /// single tenant. Non-zero branch rewinds keep accumulated `tri` (still SPD) and clear
+    /// `pending_rows`. `committed_rows == 0` wipes `tri` completely.
     pub(crate) fn truncate_to_committed(&mut self, committed_rows: usize) {
         let Some(rt_rc) = &self.rt else {
             return;
@@ -1754,9 +1754,9 @@ impl MetalStepDerived {
         Ok(())
     }
 
-    /// Seals every complete `chunk_rows` page across eligible linear slots once `committed_rows`
-    /// positions have drained into `state`. Early-returns before allocating any slot backing when
-    /// `committed_rows < sink_exact + chunk_rows`.
+    /// Seals every complete `chunk_rows` page across eligible linear slots after `committed_rows`
+    /// positions drain into `state`. Early-returns before allocating any slot backing
+    /// for `committed_rows < sink_exact + chunk_rows`.
     pub(crate) fn seal_available(
         &self,
         ctx: &MetalContext,
@@ -1862,9 +1862,9 @@ pub(crate) fn encode_capture_q_if_active(
     Ok(())
 }
 
-/// Encodes derived `exact_tail + gqa_heads + merge_combine` into `frame` when an active
-/// [`MetalDerivedScope`] holds at least one sealed page for `slot`; otherwise returns `Ok(false)`
-/// so callers fall through to the exact native Metal attention path.
+/// Encodes derived `exact_tail + gqa_heads + merge_combine` into `frame` for an active
+/// [`MetalDerivedScope`] with at least one sealed page for `slot`. Otherwise it returns
+/// `Ok(false)`, so callers fall through to the exact native Metal attention path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_active_decode_if_ready(
     frame: &mut Frame,
@@ -1932,8 +1932,9 @@ pub(crate) fn encode_active_decode_if_ready(
     Ok(true)
 }
 
-/// Encodes derived `prefill_gqa + exact_tail + merge_combine` for `At::Chunk` when an active
-/// [`MetalDerivedScope`] holds at least one sealed page for `slot`; otherwise returns `Ok(false)`.
+/// With an active [`MetalDerivedScope`] holding at least one sealed page for `slot`,
+/// encodes derived `prefill_gqa + exact_tail + merge_combine` for `At::Chunk`. Otherwise it
+/// returns `Ok(false)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_active_prefill_if_ready(
     frame: &mut Frame,

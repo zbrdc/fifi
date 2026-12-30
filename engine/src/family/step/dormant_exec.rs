@@ -266,8 +266,8 @@ impl DormantExecConfig {
         }
     }
 
-    /// Reads configuration from process environment variables. Returns `Ok(None)` when
-    /// `FIFI_KV_DORMANT_RECALL` is unset or `0`.
+    /// Reads configuration from process environment variables. Returns `Ok(None)` for an unset
+    /// or `0` `FIFI_KV_DORMANT_RECALL`.
     pub(crate) fn from_env() -> Result<Option<Self>, EngError> {
         let armed = parse_bool_env("FIFI_KV_DORMANT_RECALL", false)?;
         if !armed {
@@ -802,8 +802,8 @@ impl CompactSlot {
         }
     }
 
-    /// Maps `logical_block -> logical_block` (removing `logical_block` from `free_phys` even if
-    /// `put_back` previously pushed higher physical indices on top of the LIFO free list).
+    /// Maps `logical_block -> logical_block`. Removes `logical_block` from `free_phys` regardless
+    /// of any higher physical indices that `put_back` previously pushed onto the LIFO free list.
     fn claim_linear_phys(&mut self, logical_block: usize) -> bool {
         if !self.can_claim_linear_phys(logical_block) {
             return false;
@@ -830,8 +830,8 @@ struct SlotScratch {
     phys_counts: DeviceBuffer,
 }
 
-/// Host-RAM cold-KV attention partial state (`FIFI_KV_DORMANT_HOST_ATTN=1`): computes exact FP32
-/// online-softmax partials over RAM-resident cold KV blocks directly in host DDR5, transferring
+/// Host-RAM cold-KV attention partial state (`FIFI_KV_DORMANT_HOST_ATTN=1`). Computes exact FP32
+/// online-softmax partials over RAM-resident cold KV blocks directly in host DDR5. Transfers
 /// only `q` D2H (`16 KiB`) and one partial slot H2D (`16.125 KiB`) instead of streaming cold KV
 /// across PCIe.
 struct HostColdAttnState {
@@ -953,7 +953,7 @@ struct ExecSessionState {
 }
 
 /// RAII ownership handle tying one [`crate::family::step::loop_step::step::sessions::LoopPart`]
-/// sequence to its per-session dormant tracker and prefix chain so dropping a part (cancel,
+/// sequence to its per-session dormant tracker and prefix chain. Thus dropping a part (cancel,
 /// trim, eviction, or shutdown) always releases unshared cold-tier blocks.
 pub(crate) struct DormantSessionGuard {
     exec: Rc<StepDormantExecutor>,
@@ -1133,9 +1133,9 @@ fn rank_sparse_candidates(
     ranked
 }
 
-/// Pools Quest sub-block softmax masses into one logical KV block by taking the per-KV-head max
-/// across sub-blocks (preventing filler sub-blocks from diluting single-token needles) and summing
-/// across `hkv` heads.
+/// Pools Quest sub-block softmax masses into one logical KV block. Takes the per-KV-head max across
+/// sub-blocks and sums across `hkv` heads. The max prevents filler sub-blocks from diluting
+/// single-token needles.
 fn pool_block_sketch_max(
     raw: &[u8],
     hkv: usize,
@@ -1307,8 +1307,8 @@ impl WaveStagingSource<'_> {
     }
 }
 
-/// Selects the lowest-utility eviction victim across three precedence tiers in a single pass with
-/// zero heap allocation: (0) non-protected blocks, (1) protected non-sink blocks, (2) any
+/// Selects the lowest-utility eviction victim in a single pass with zero heap allocation. Uses
+/// three precedence tiers: (0) non-protected blocks, (1) protected non-sink blocks, and (2) any
 /// non-`in_protected` block.
 fn select_eviction_victim(
     phys_to_logical: &[Option<usize>],
@@ -2399,8 +2399,8 @@ impl StepDormantExecutor {
         }
     }
 
-    /// Binds an optional newly opened `StepDormantExecutor` onto `ledger`, wraps it in `Rc`,
-    /// and acquires the root session lifetime guard when present.
+    /// Binds an optional newly opened `StepDormantExecutor` onto `ledger` and wraps the executor in
+    /// `Rc`. For a present executor, acquires the root session lifetime guard.
     pub(crate) fn bind_dormant_init(
         dormant: Option<Self>,
         ledger: Option<&Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
@@ -2540,8 +2540,8 @@ impl StepDormantExecutor {
         bounded_working_set_bytes(page_cells, heads_q, heads_kv, head_dim)
     }
 
-    /// Constructs a `StepDormantExecutor` backed by a shared [`GpuKvBlockPool`] as its physical
-    /// hot tier (no duplicate linear KV buffers or `CompactSlot` tables), sharing the exact
+    /// Constructs a `StepDormantExecutor` backed by a shared [`GpuKvBlockPool`] as its physical hot
+    /// tier, with no duplicate linear KV buffers or `CompactSlot` tables. Shares the exact
     /// `DormantRecallStage` RAM/NVMe cold tiers and linear wave staging buffers.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_cow_backed(
@@ -3236,8 +3236,9 @@ impl StepDormantExecutor {
         Ok(())
     }
 
-    /// Records prefill token ids (or SHA-256 raw-embedding digests when `tokens` is `None`
-    /// and [`Self::note_tokens`] was not already called for `[p0 .. p0 + rows)`).
+    /// Records prefill token ids. For `tokens` equal to `None` without a prior
+    /// [`Self::note_tokens`] call for `[p0 .. p0 + rows)`, records SHA-256 raw-embedding
+    /// digests instead.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_prefill_tokens(
         &self,
@@ -3268,8 +3269,8 @@ impl StepDormantExecutor {
         self.write_chain_atoms(p0, &atoms)
     }
 
-    /// Records one decode token id (or SHA-256 raw-embedding digest when `token` is `None` and
-    /// [`Self::note_tokens`] was not already called for `pos`).
+    /// Records one decode token id. For `token` equal to `None` without a prior
+    /// [`Self::note_tokens`] call for `pos`, records a SHA-256 raw-embedding digest instead.
     pub(crate) fn record_decode_token(
         &self,
         ctx: &CudaContext,
@@ -3300,8 +3301,8 @@ impl StepDormantExecutor {
         }
     }
 
-    /// Runs `sparse_block_sketch_append_chunk_fused` when block sketches are enabled, or
-    /// `sparse_sketch_chunk` otherwise, for `cache.slot` when `SparseExec` is allocated.
+    /// Runs on `cache.slot` for an allocated `SparseExec`. For enabled block sketches, calls
+    /// `sparse_block_sketch_append_chunk_fused`. Otherwise calls `sparse_sketch_chunk`.
     pub(crate) fn sketch_chunk(
         &self,
         ctx: &CudaContext,
@@ -3498,7 +3499,7 @@ impl StepDormantExecutor {
         Ok(())
     }
 
-    /// Handles an entire `At::Row` Q8 attention visit when dormant recall is active.
+    /// Handles an entire `At::Row` Q8 attention visit for active dormant recall.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rotary_row(
         &self,
@@ -4109,10 +4110,10 @@ impl StepDormantExecutor {
         )
     }
 
-    /// Handles an entire `At::Chunk` Q8 prefill visit when [`BoundedHotExec`] is active:
-    /// appends into the bounded hot pool (evicting cold victims to RAM/NVMe on demand), uses fast
-    /// native `attn_prefill` while the prefix is linearly hot, and switches to exact multi-wave
-    /// [`PagedQ8Pass`] scans once logical length exceeds physical hot-pool capacity.
+    /// Handles an entire `At::Chunk` Q8 prefill visit for active [`BoundedHotExec`]. Appends into
+    /// the bounded hot pool and evicts cold victims to RAM/NVMe on demand. Uses fast native
+    /// `attn_prefill` while the prefix stays linearly hot. Switches to exact multi-wave
+    /// [`PagedQ8Pass`] scans after logical length exceeds physical hot-pool capacity.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rotary_chunk_bounded(
         &self,
@@ -4767,8 +4768,8 @@ impl StepDormantExecutor {
         Ok(())
     }
 
-    /// Merges adjacent source/destination hot-pool segments up to `max_rows` so prefill issues
-    /// one `kv8_chunk` launch per contiguous run rather than one per block.
+    /// Merges adjacent source/destination hot-pool segments up to `max_rows` so prefill issues one
+    /// `kv8_chunk` call per contiguous run rather than one per block.
     fn push_kv8_run(
         runs: &mut Vec<(usize, usize, usize)>,
         row_off: usize,
@@ -6127,9 +6128,9 @@ impl StepDormantExecutor {
     }
 
     /// Evicts oldest eligible full blocks from `handle` into `DormantRecallStage` (RAM -> NVMe)
-    /// and unpins them from `pool` when physical free blocks fall below `min_free_blocks` or when
-    /// `handle.hot_block_count()` exceeds `high_watermark_blocks`. Returns the number of evicted
-    /// logical blocks.
+    /// and unpins them from `pool`. Eviction runs for physical free blocks below `min_free_blocks`
+    /// or for `handle.hot_block_count()` above `high_watermark_blocks`. Returns the number of
+    /// evicted logical blocks.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn evict_cow_blocks_if_needed(
         &self,
@@ -6275,8 +6276,8 @@ impl StepDormantExecutor {
         Ok(evicted_count)
     }
 
-    /// Reads SHA-256-verified packed `BlockPlaneLayout` bytes for a cold block (`NULL_BLOCK`) in
-    /// `slot` (used by Honeycomb `save_loop_step_cow_anchor` and snapshot export).
+    /// Reads SHA-256-validated packed `BlockPlaneLayout` bytes for a cold block (`NULL_BLOCK`) in
+    /// `slot`. Honeycomb `save_loop_step_cow_anchor` and snapshot export call this method.
     pub(crate) fn read_cow_cold_block(
         &self,
         slot: usize,
@@ -6298,8 +6299,8 @@ impl StepDormantExecutor {
         stage.read_parked_block_bytes_readonly(logical_block, chunk_id)
     }
 
-    /// Parks packed `BlockPlaneLayout` bytes for a cold block into `slot`'s `DormantRecallStage`
-    /// (used when restoring a Honeycomb anchor whose length exceeds the GPU CoW hot pool).
+    /// Parks packed `BlockPlaneLayout` bytes for a cold block into `slot`'s `DormantRecallStage`.
+    /// Runs during restoration of a Honeycomb anchor whose length exceeds the GPU CoW hot pool.
     pub(crate) fn park_cow_cold_block(
         &self,
         slot: usize,
@@ -7491,8 +7492,8 @@ impl StepDormantExecutor {
         )
     }
 
-    /// Records prefill token surrogates (when not explicitly noted) and ensures `State` is
-    /// expanded back to `full_cache_rows` before a multi-row `prefill`.
+    /// Records prefill token surrogates not explicitly noted. Ensures `State` expands back to
+    /// `full_cache_rows` before a multi-row `prefill`.
     pub(crate) fn expand_for_prefill(
         &self,
         ctx: &CudaContext,
@@ -7509,8 +7510,9 @@ impl StepDormantExecutor {
         Ok(())
     }
 
-    /// Seals prefill `[p0 .. p0 + total_rows)`, demotes cold blocks past `high_watermark_blocks`,
-    /// and compacts `State` KV pools in Arm C (`Sparse`) when configured.
+    /// Seals prefill `[p0 .. p0 + total_rows)` and demotes cold blocks past
+    /// `high_watermark_blocks`. For configured compaction, compacts `State` KV pools in
+    /// Arm C (`Sparse`).
     pub(crate) fn seal_prefill(
         &self,
         ctx: &CudaContext,
@@ -7534,8 +7536,8 @@ impl StepDormantExecutor {
         self.demote_and_maybe_compact(ctx, stream, state, committed)
     }
 
-    /// Advances `sketch_prefix` after one decode step at `pos`, triggers Arm D periodic
-    /// re-eviction every `block_tokens`, and compacts `State` if Arm C just crossed `high_watermark`.
+    /// Advances `sketch_prefix` after one decode step at `pos` and triggers Arm D periodic
+    /// re-eviction every `block_tokens`. Compacts `State` after Arm C crosses `high_watermark`.
     pub(crate) fn after_decode_step(
         &self,
         ctx: &CudaContext,
@@ -8651,20 +8653,20 @@ pub(crate) struct StepPlanSpec {
     pub(crate) heads_kv: usize,
     pub(crate) head_dim: usize,
     pub(crate) q8_default_on: bool,
-    /// Optional authoritative K/V plane format pair (overrides `q8_kv` bool when set).
+    /// Optional authoritative K/V plane format pair. A set value overrides the `q8_kv` bool.
     pub(crate) kv_pair: Option<crate::family::kv_format::KvPlanePair>,
     /// Canonical KV transform / stored-representation metadata for attention visits.
     pub(crate) kv_transform: KvTransformMeta,
-    /// Sparse-attention indexer geometry, when the model's visits are indexer-scored: without it
-    /// the layout gives the attention visits no pooled key plane and the walk refuses the read.
+    /// Sparse-attention indexer geometry for indexer-scored model visits. Without this geometry,
+    /// the layout gives the attention visits no pooled key plane, and the walk refuses the read.
     pub(crate) indexer: Option<QsaIndexerSpec>,
-    /// Optional per-attention-visit sliding window spec (e.g., Flint mixed Full + SWA rings).
-    /// When `None`, every attention visit uses uniform linear storage (`None`).
+    /// Optional per-attention-visit sliding window spec (e.g., Flint mixed Full + SWA rings). For
+    /// `None`, every attention visit uses uniform linear storage (`None`).
     pub(crate) sliding_per_slot: Option<Vec<Option<crate::family::step::layout::SlidingWindow>>>,
     /// Optional per-attention-visit authoritative K/V plane pair overrides (heterogeneous
     /// active-session precision derived from [`KvPrecisionPolicy::pair_for_visit`]).
     pub(crate) visit_kv_pairs: Option<Vec<crate::family::kv_format::KvPlanePair>>,
-    /// True when any attention visit carries learned attention sinks (`attn_sinks`).
+    /// True for a plan with any attention visit carrying learned attention sinks (`attn_sinks`).
     pub(crate) has_sinks: bool,
     /// Enables single-plane F16 latent KV storage (`Scoring::Latent`).
     pub(crate) single_plane_kv: bool,
@@ -8785,8 +8787,8 @@ impl StepPlanSpec {
     }
 
     /// Binds the plan spec to the one precision resolution the caller already made through
-    /// [`crate::family::kv_format::policy::KvPrecisionPolicy::resolve`]. Admission and layout
-    /// then consume the resolved pair; they never re-decide or silently downgrade precision.
+    /// [`crate::family::kv_format::policy::KvPrecisionPolicy::resolve`]. Admission and layout then
+    /// consume the resolved pair. They never re-decide or silently downgrade precision.
     pub(crate) const fn with_precision_resolution(
         mut self,
         resolution: &crate::family::kv_format::policy::KvPrecisionResolution,
@@ -8837,7 +8839,8 @@ impl StepPlanSpec {
         Ok(self)
     }
 
-    /// Returns `true` when at least one attention visit carries a sliding-window ring bound.
+    /// Returns `true` for a plan where at least one attention visit carries a sliding-window
+    /// ring bound.
     pub(crate) fn has_sliding_windows(&self) -> bool {
         self.sliding_per_slot
             .as_deref()
@@ -8871,8 +8874,8 @@ impl StepPlanSpec {
         self
     }
 
-    /// Fails closed when dormant KV recall runs on an unsupported topology (single-plane latent
-    /// KV, sliding-window rings, or learned attention sinks).
+    /// Fails closed for dormant KV recall on an unsupported topology (single-plane latent KV,
+    /// sliding-window rings, or learned attention sinks).
     pub(crate) fn check_dormant_topology_support(&self) -> Result<(), EngError> {
         if self.single_plane_kv || self.has_sliding_windows() || self.has_sinks {
             return Err(EngError::BadRequest(format!(
@@ -8957,11 +8960,11 @@ impl StepPlanSpec {
         Ok(found.map(|(ratio, idx_dim, _)| (ratio, idx_dim)))
     }
 
-    /// The one indexer geometry the built layers' sparse visits agree on, or `None` when every
-    /// attention visit is dense. One plan carries one indexer for all its attention slots, so
-    /// visits that mix indexed and dense attention, or that name two geometries, are refused by
-    /// name: a plan must not give a dense visit a pooled key plane, nor guess which of two
-    /// geometries a slot runs.
+    /// The one indexer geometry that the built layers' sparse visits agree on, or `None` for
+    /// all-dense attention visits. One plan carries one indexer for all its attention slots.
+    /// Thus this function refuses by name visits that mix indexed and dense attention or name
+    /// two geometries. A plan must not give a dense visit a pooled key plane or guess between
+    /// two geometries.
     #[cfg(test)]
     pub(crate) fn indexer_of_layers(layers: &[Layer]) -> Result<Option<QsaIndexerSpec>, EngError> {
         let Some((ratio, idx_dim)) = Self::indexer_geometry_of_layers(layers)? else {
@@ -8972,9 +8975,10 @@ impl StepPlanSpec {
     }
 
     /// d3: the planned decision a sparse plan embodies, in the shared row the capability
-    /// preflight renders and the execution profile carries. A plan without an indexer has no such
-    /// row: there is no sparse decision to record. Under cfg(test) while the tests are its only
-    /// callers; its documented consumers stay the capability preflight and the execution profile.
+    /// preflight renders and the execution profile carries. A plan without an indexer has no
+    /// such row because there is no sparse decision to record. Stays under cfg(test) while tests
+    /// are the only callers. Its documented consumers stay the capability preflight and the
+    /// execution profile.
     #[cfg(test)]
     pub(crate) fn sparse_decision(&self) -> Option<crate::family::plan_decision::PlanDecision> {
         self.indexer.map(|i| i.decision(self.attend_slots))
@@ -9001,11 +9005,11 @@ impl StepPlanSpec {
         Ok(self)
     }
 
-    /// Whether this plan's KV cache is the 8-bit one. An indexer-scored plan is always f16: the
-    /// sparse read refuses 8-bit keys and values by name, so the qualification of a dense step
-    /// does not carry over to one whose visits are indexed.
-    /// Resolves the active [`KvPlanePair`] for this plan spec (explicit `kv_pair` if set,
-    /// otherwise `FIFI_STEP_KV_FORMAT` or `q8_default_on` within admitted geometry).
+    /// Whether this plan's KV cache uses 8-bit storage. An indexer-scored plan is always f16
+    /// because the sparse read refuses 8-bit keys and values by name. The qualification of a dense
+    /// step does not apply to a step with indexed visits. Resolves the active [`KvPlanePair`] for
+    /// this plan spec. Uses an explicit `kv_pair`, or otherwise `FIFI_STEP_KV_FORMAT`
+    /// or `q8_default_on` within admitted geometry.
     pub(crate) fn resolved_kv_pair(
         &self,
     ) -> Result<crate::family::kv_format::KvPlanePair, EngError> {
@@ -9037,8 +9041,8 @@ impl StepPlanSpec {
         if q8_kv { "int8-g32" } else { "f16" }
     }
 
-    /// True when the active representation uses quantized/packed KV storage (allocating f32 k/v
-    /// row scratch alongside packed planes rather than F16 direct append).
+    /// True for active quantized or packed KV storage. That representation allocates f32 k/v row
+    /// scratch alongside packed planes rather than F16 direct append.
     pub(crate) fn q8_kv(&self) -> Result<bool, EngError> {
         if self.single_plane_kv || self.indexer.is_some() {
             return Ok(false);
@@ -9324,9 +9328,8 @@ fn count_state_bytes(spec: &StepPlanSpec, rows: usize, q8_kv: bool) -> Result<u6
 
 /// Planned per-category physical requirement for an admitted step layout, in the order
 /// `(GlobalKv, SlidingWindowKv, RecurrentState)`. These are the exact backing figures the state
-/// layout allocates at `rows` (the dense admitted capacity); progressive/VMM starts may
-/// materialize less initially, and the accounting report keeps planned requirements distinct
-/// from actual backing.
+/// layout allocates at `rows` (the dense admitted capacity). Progressive/VMM starts may materialize
+/// less initially. The accounting report keeps planned requirements distinct from actual backing.
 pub(crate) fn step_planned_category_bytes(
     spec: &StepPlanSpec,
     rows: usize,
@@ -9436,16 +9439,17 @@ pub(crate) fn build_step_progressive_kv(
 
 /// Decomposed multi-session device reserve under an explicit [`DynamicRecurrentReserveConfig`].
 ///
-/// Multi-session serving (`sessions > 1`) can hold up to `sessions + 1` resident [`State`]
-/// buffers simultaneously (`1` executing in the step, `sessions - 1` parked in other slots, plus
-/// `1` separate idle part whose `INITIAL_CELLS` KV planes are never leased from `CellPool`).
-/// Under static reserve, this withholds all `sessions` fixed-state footprints plus shared
-/// [`crate::family::card_fit::SESSION_PLAN_SLACK_BYTES`] and the idle part's `INITIAL_CELLS` KV
-/// footprint. Under `FIFI_DYNAMIC_RECURRENT_RESERVE=1`, startup withholds only
-/// `min_active_sessions` active slots (`(min_active_sessions - 1) + 1 = min_active_sessions`
-/// fixed-state footprints beyond `probe_open`), unlocking `(sessions - min_active_sessions) *
-/// per_session_fixed` bytes for single-session KV and experts while [`PooledSessions`] tracks
-/// additional concurrent sessions via dynamic `CellPool` slack credits.
+/// Multi-session serving (`sessions > 1`) can hold up to `sessions + 1` resident [`State`] buffers
+/// simultaneously. These buffers are `1` executing in the step, `sessions - 1` parked in other
+/// slots, and `1` separate idle part. The idle part's `INITIAL_CELLS` KV planes are never leased
+/// from `CellPool`. Under static reserve, this withholds all `sessions` fixed-state footprints,
+/// shared [`crate::family::card_fit::SESSION_PLAN_SLACK_BYTES`], and the idle part's
+/// `INITIAL_CELLS` KV footprint. Under `FIFI_DYNAMIC_RECURRENT_RESERVE=1`, startup withholds only
+/// `min_active_sessions` active slots. That equals
+/// `(min_active_sessions - 1) + 1 = min_active_sessions` fixed-state footprints beyond
+/// `probe_open`. This unlocks `(sessions - min_active_sessions) * per_session_fixed` bytes for
+/// single-session KV and experts. Meanwhile, [`PooledSessions`] tracks additional concurrent
+/// sessions via dynamic `CellPool` slack credits.
 pub(crate) fn step_pooled_session_reserve_parts_with_policy(
     spec: &StepPlanSpec,
     q8_kv: bool,
@@ -9531,10 +9535,11 @@ pub(crate) fn step_pooled_session_reserve_with_policy(
 }
 
 /// The indexer's own fixed bytes: each indexed visit's open-block raw-key ring plus its first
-/// pooled key block, measured as the difference between the layout's fixed bytes with and
-/// without the indexer — so the alignment padding the layout charges is counted too, and a plan
-/// without a sparse visit costs nothing. These bytes do not grow with the row count: the ring
-/// backs the open block at every capacity, and the block overhang is one block per visit.
+/// pooled key block. These bytes equal the layout's fixed bytes with the indexer minus the
+/// fixed bytes without the indexer. This difference includes the alignment padding the layout
+/// charges. A plan without a sparse visit costs nothing. These bytes do not grow with the row
+/// count. The ring backs the open block at every capacity, and the block overhang is one block
+/// per visit.
 pub(crate) fn step_indexer_fixed_bytes(spec: &StepPlanSpec, q8_kv: bool) -> Result<u64, EngError> {
     if spec.indexer.is_none() {
         return Ok(0);
@@ -9551,8 +9556,8 @@ pub(crate) fn step_indexer_fixed_bytes(spec: &StepPlanSpec, q8_kv: bool) -> Resu
     })
 }
 
-/// Additional device bytes that must stay free beyond the single-session probe [`State`] when
-/// hosting `sessions` concurrent sessions in [`crate::family::pooled_sessions::PooledSessions`].
+/// Additional device bytes that must stay free beyond the single-session probe [`State`] for
+/// `sessions` concurrent sessions in [`crate::family::pooled_sessions::PooledSessions`].
 /// Single-session serving (`sessions <= 1`) builds no `PooledSessions` and no idle part (`0` B).
 #[cfg_attr(
     not(test),
@@ -9864,7 +9869,7 @@ fn dormant_sparse_gpu_bytes(
 }
 
 /// Plans physical GPU, host RAM, pinned staging, and local NVMe requirements for active dormant
-/// recall at `logical_rows`, failing closed when any tier cannot cover its commitment.
+/// recall at `logical_rows`. Fails closed for any tier that cannot cover its commitment.
 pub(crate) fn plan_dormant_physical_backing(
     spec: &StepPlanSpec,
     cfg: &DormantExecConfig,
@@ -10102,9 +10107,9 @@ pub(crate) fn dormant_startup_gpu_reserve_plan_with_cfg(
     }
 }
 
-/// Computes the startup GPU reserve plan when bounded hot-pool dormant recall is armed so weight
-/// loaders (`step/loop_step/serve.rs`) and runtime admission (`family/admission.rs`) reserve the actual
-/// physical hot-pool + staging footprint rather than dense full-context KV bytes.
+/// Computes the startup GPU reserve plan for armed bounded hot-pool dormant recall. Weight loaders
+/// (`step/loop_step/serve.rs`) and runtime admission (`family/admission.rs`) then reserve the
+/// actual physical hot-pool + staging footprint instead of dense full-context KV bytes.
 pub(crate) fn dormant_startup_gpu_reserve_plan(
     spec: &StepPlanSpec,
     target_kv: usize,
@@ -10150,10 +10155,10 @@ fn resolve_dormant_or_dense_reserve(
     }
 }
 
-/// Resolves startup GPU KV reserve bytes using an explicit [`DormantExecConfig`] (zero env reads).
-/// Uses `dormant_target_kv` when bounded hot-pool dormant recall applies, falling back to
-/// `base_reserve + kv_per_cell * dense_fallback_kv` via
-/// [`crate::family::step::expert_placement::kv_device_reserve`].
+/// Resolves startup GPU KV reserve bytes using an explicit [`DormantExecConfig`] (zero
+/// env reads). Uses `dormant_target_kv` for applicable bounded hot-pool dormant
+/// recall. Otherwise falls back to `base_reserve + kv_per_cell * dense_fallback_kv`
+/// via [`crate::family::step::expert_placement::kv_device_reserve`].
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dormant_startup_gpu_reserve_bytes_with_cfg(
@@ -10184,8 +10189,8 @@ pub(crate) fn dormant_startup_gpu_reserve_bytes_with_cfg(
     )
 }
 
-/// Resolves startup GPU KV reserve bytes through [`dormant_startup_gpu_reserve_plan`] when
-/// bounded hot-pool dormant recall applies (`dormant_target_kv`), falling back to
+/// Resolves startup GPU KV reserve bytes through [`dormant_startup_gpu_reserve_plan`] for
+/// applicable bounded hot-pool dormant recall (`dormant_target_kv`). Otherwise falls back to
 /// `base_reserve + kv_per_cell * dense_fallback_kv` via
 /// [`crate::family::step::expert_placement::kv_device_reserve`].
 #[allow(clippy::too_many_arguments)]
@@ -10215,8 +10220,8 @@ pub(crate) fn dormant_startup_gpu_reserve_bytes(
     )
 }
 
-/// Returns `true` when progressive-KV initial dense capping (`8192` rows) should be bypassed so
-/// CUDA step row planning can plan full logical context directly via bounded hot-pool dormant recall.
+/// Returns `true` to bypass progressive-KV initial dense capping (`8192` rows). CUDA step row
+/// planning can then plan full logical context directly via bounded hot-pool dormant recall.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dormant_should_bypass_progressive_kv(
     spec: &StepPlanSpec,
@@ -10258,13 +10263,13 @@ pub(crate) fn dormant_should_bypass_progressive_kv(
 
 /// Measured physical-tier capacity and existing commitments for one step admission.
 ///
-/// The device figure is the caller's live free VRAM. Outstanding device commitments are
-/// subtracted because a reservation made but not yet materialized is still owed; staging and
-/// transient peak bytes are charged because they occupy VRAM before the admitted KV survives.
-/// Host and local-NVMe spill capacities are expressed only when the caller has an existing
-/// physically-backed tier and explicitly authorizes that tier for live KV; an absent or
-/// unauthorized tier contributes exactly zero bytes. This is a pure value: constructing it
-/// performs no I/O and allocates nothing.
+/// The device figure is the caller's live free VRAM. The planner subtracts outstanding device
+/// commitments because a reservation made but not yet materialized is still owed. The planner
+/// charges staging and transient peak bytes because they occupy VRAM before the admitted KV
+/// survives. The caller expresses host and local-NVMe spill capacities only for an existing
+/// physically-backed tier explicitly authorized for live KV. An absent or unauthorized tier
+/// contributes exactly zero bytes. This is a pure value: constructing it performs no I/O
+/// and allocates nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StepTierBudget {
     pub(crate) free_device_bytes: u64,
@@ -10402,9 +10407,9 @@ impl StepTierBudget {
 
 /// Physical placement of one admitted step KV plan across the device, host and local NVMe.
 ///
-/// `device_positions + host_positions + local_nvme_positions == rows` and each tier's byte
-/// figure is exactly its positions times `bytes_per_position`. When a tier is unauthorized or
-/// unknown its position and byte figures are zero.
+/// `device_positions + host_positions + local_nvme_positions == rows` and each tier's byte figure
+/// is exactly its positions times `bytes_per_position`. An unauthorized or unknown tier has zero
+/// position and byte figures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StepKvTierPlan {
     pub(crate) rows: usize,
@@ -10435,7 +10440,8 @@ pub(crate) struct StepSessionPlan {
     pub(crate) idle_kv_bytes: u64,
     pub(crate) dormant_plan: Option<DormantPhysicalPlan>,
     /// Tier placement for non-dormant admission. Dormant recall keeps its own authoritative
-    /// [`DormantPhysicalPlan`] that already prices every tier; it is never double-planned here.
+    /// [`DormantPhysicalPlan`] that already prices every tier. That plan is never
+    /// double-planned here.
     pub(crate) tier_plan: Option<StepKvTierPlan>,
 }
 
@@ -11252,7 +11258,7 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
 }
 
 /// Resolves startup-backed active recurrent sessions for a `LoopStep`-funded multi-session host
-/// using the shared `FIFI_DYNAMIC_RECURRENT_RESERVE` tri-state policy and CUDA capability check.
+/// using the shared `FIFI_DYNAMIC_RECURRENT_RESERVE` tri-state policy and CUDA capability query.
 pub(crate) fn resolve_dynamic_recurrent_backed_sessions(funded_sessions: usize) -> Option<usize> {
     if funded_sessions <= 1 {
         return None;
@@ -11541,7 +11547,7 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
     })
 }
 
-/// The session limit as the admission log names it: the global target is no limit; zero prints 1.
+/// The session limit as the admission log names it: the global target is no limit. Zero prints 1.
 fn session_limit_label(sessions: usize) -> String {
     crate::family::seq_plan::format_session_target(sessions.max(1), "unbounded")
 }

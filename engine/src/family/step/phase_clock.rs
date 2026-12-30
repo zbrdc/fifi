@@ -1,40 +1,40 @@
 //! The phase clock of a step: the device time and the host time of each phase, over many steps.
 //!
-//! WHAT: [`PhaseClock`] (a CUDA backend build) holds a pool of the context's timing events. A
-//! step names its phases once ([`Phase`], through [`declare_phases`]) and opens them in call
-//! order: an open records one event on the step's stream behind the work queued so far and takes
-//! a host stamp. One phase lies between two opens. Its device time is the time of the stream from
-//! one mark to the next; its host time is what the host did between the two stamps. The close of
-//! a step adds its readings to the totals of the step's group ([`Marks::set_group`]): a caller
-//! whose fed and sampled tokens take different phases keeps them apart. A phase the host runs
-//! without the device keeps a host time only ([`Marks::host_only`]).
+//! WHAT: [`PhaseClock`] (a CUDA backend build) holds a pool of the context's timing events. A step
+//! names its phases once ([`Phase`], through [`declare_phases`]) and opens them in call order. An
+//! open records one event on the step's stream behind the queued work and takes a host stamp. One
+//! phase lies between two opens. Its device time is the time of the stream from one mark to the
+//! next. Its host time is what the host did between the two stamps. Closing a step adds its
+//! readings to the totals of its group ([`Marks::set_group`]). Thus a caller whose fed and sampled
+//! tokens take different phases keeps them apart. A phase the host runs without the device keeps a
+//! host time only ([`Marks::host_only`]).
 //!
-//! WHY two clocks: a step that is launched eagerly runs behind its host, so a host clock alone
-//! cannot say whether a phase is bound by the device's kernels, by the host's launches or by a
-//! wait. Together they give two indicators, and no more. Where the host time of a phase is the
-//! longer, the stream had nothing left of the phase for that long: a starvation indicator
-//! (launches, a host computation or a staging read may be the cause). Where the device time is
-//! the longer, the stream was still running after the host left: an overlap indicator. Neither
-//! says which phase is on the critical path: a phase may matter with a small indicator when its
-//! device work is what the step waits for. A phase has one of three kinds: work (kernels queued),
-//! wait (the host holds the step) and sync (the host blocks until the device reaches the mark: a
-//! read-back).
+//! WHY two clocks: an eagerly launched step runs behind its host. Thus a host clock alone cannot
+//! say whether device kernels, host launches, or a wait bind a phase. Together the two clocks give
+//! two indicators, and no more. For a phase with longer host time, the stream had nothing left of
+//! that phase for that duration. That is a starvation indicator (launches, a host computation,
+//! or a staging read may cause it). For a phase with longer device time, the stream was still
+//! running after the host left. That is an overlap indicator. Neither indicator says which phase
+//! is on the critical path. A phase may still matter with a small indicator because the step waits
+//! for its device work. A phase has one of three kinds: work, wait, or sync. Work means queued
+//! kernels. Wait means the host holds the step. Sync means the host blocks until the device
+//! reaches the mark (a read-back).
 //!
 //! The close also reads two counters of the context: the operations the step's stream enqueued
 //! and the host calls that blocked on the device. Both are counts, not estimates and not
 //! durations: how long a blocking call held the host is not measured by them. The marks of the
 //! clock and its own wait are taken out.
 //!
-//! WHAT IT DOES NOT SAY: the device time of a phase is a span of the stream, not busy time; gaps
-//! between kernels inside a phase are not seen. It carries no bytes and no energy, and it names
-//! no critical path.
+//! WHAT IT DOES NOT SAY: the device time of a phase is a span of the stream, not busy time. Gaps
+//! between kernels inside a phase are not seen. It carries no bytes and no energy, and it names no
+//! critical path.
 //!
-//! Cost: every open is one event record and one clock read on the host, and every close waits
-//! for the device and reads one elapsed time per phase. A profile puts the step with the clock
-//! off next to the steps with it on.
+//! Cost: every open is one event record and one clock read on the host. Every close waits for the
+//! device and reads one elapsed time per phase. A profile puts the step with the clock off next to
+//! the steps with it on.
 //!
-//! Errors: the clock never fails a step. A mark or a reading that fails stops the clock and the
-//! report says why; the step goes on unmarked.
+//! Errors: the clock never fails a step. A mark or a reading that fails stops the clock, and the
+//! report says why. The step goes on unmarked.
 
 use std::fmt::Write;
 use std::time::Duration;
@@ -80,8 +80,9 @@ pub(crate) struct Phase {
     pub(crate) kind: PhaseKind,
 }
 
-/// Declares the phases of one step: a `Copy` enum with one variant per phase, `ALL` (the name and
-/// the kind of every variant, in variant order) and `index` (the variant's place in `ALL`).
+/// Declares the phases of one step as a `Copy` enum with one variant per phase. It defines
+/// `ALL` (the name and kind of every variant, in variant order) and `index` (the variant's
+/// place in `ALL`).
 #[cfg_attr(not(feature = "native-cuda"), allow(unused_macros))]
 macro_rules! declare_phases {
     ($vis:vis enum $name:ident { $($variant:ident => $text:literal, $kind:ident;)* }) => {
@@ -120,7 +121,7 @@ impl Marks {
         Self(Some(Rc::new(RefCell::new(clock))))
     }
 
-    /// True when a phase clock is attached (`INFERENCE_FLASH_NEXT_PROFILE`).
+    /// True with a phase clock attached (`INFERENCE_FLASH_NEXT_PROFILE`).
     pub(crate) fn is_armed(&self) -> bool {
         self.0.is_some()
     }
@@ -139,7 +140,7 @@ impl Marks {
         }
     }
 
-    /// Starts a step: the marks of a step that never closed are dropped.
+    /// Prepares a new step and drops the marks of any step that never closed.
     pub(crate) fn begin_step(&self) {
         if let Some(clock) = &self.0 {
             clock.borrow_mut().begin_step();
@@ -154,16 +155,16 @@ impl Marks {
         }
     }
 
-    /// Ends the step behind `last` and returns the report every `report_every` steps read since
-    /// the last report over every group (the totals then start over); an empty string every
-    /// other step.
+    /// Ends the step behind `last`. Every `report_every` steps read since the last report
+    /// across all groups, returns the report and resets the totals. Every other step returns an
+    /// empty string.
     pub(crate) fn close(&self, stream: &DeviceStream, last: usize, report_every: u64) -> String {
         self.0.as_ref().map_or_else(String::new, |clock| {
             clock.borrow_mut().close(stream, last, report_every)
         })
     }
 
-    /// The report of the steps read so far, group by group; the totals start over. Empty without
+    /// The report of the steps read so far, group by group. The totals then reset. Empty without
     /// a clock.
     pub(crate) fn take_report(&self) -> String {
         self.0
@@ -189,8 +190,8 @@ pub(crate) struct PhaseClock {
     broken: Option<String>,
     /// The marks that found no pool entry.
     dropped: u64,
-    /// The stream's count of enqueued operations and the process's count of blocking host
-    /// calls, both read when the step opened its first mark.
+    /// The stream's count of enqueued operations and the process's count of blocking host calls,
+    /// both read at the step's first mark.
     enqueued_at_begin: u64,
     blocked_at_begin: u64,
 }
@@ -266,9 +267,9 @@ impl PhaseClock {
         }
     }
 
-    /// Ends the step behind `last` and returns the report once `report_every` steps are read
-    /// since the last report; the totals then start over. Every other step, and a clock that
-    /// stopped, returns an empty string.
+    /// Ends the step behind `last` and returns the report after `report_every` steps are read
+    /// since the last report. The totals then reset. Every other step, and a clock that stopped,
+    /// returns an empty string.
     ///
     /// The wait before the readings: a fault queued on the stream surfaces there, as in any wait
     /// of the step's owner.
@@ -313,7 +314,7 @@ impl PhaseClock {
         report
     }
 
-    /// The report, group by group; a group without a step has no lines.
+    /// The report, group by group. A group without a step has no lines.
     fn report(&self) -> String {
         let mut out = String::new();
         if self.steps() == 0 {
@@ -343,9 +344,9 @@ impl PhaseClock {
         self.dropped = 0;
     }
 
-    /// Adds the marks of a drained step to the totals of its group, with the operations the
-    /// stream enqueued in it (`operations`) and the host calls that blocked on the device in it
-    /// (`blocking`), the clock's own left out.
+    /// Adds the marks of a drained step to the totals of its group. Also adds the stream's enqueued
+    /// operations (`operations`) and the host calls that blocked on the device (`blocking`),
+    /// excluding the clock's own.
     fn read(&mut self, operations: u64, blocking: u64) {
         let Some((whole_device_us, whole_host_us)) = self.whole() else {
             return;

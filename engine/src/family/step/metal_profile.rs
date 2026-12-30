@@ -8,8 +8,8 @@
 use crate::EngError;
 
 /// Minimum Metal `recommendedMaxWorkingSetSize` (28 GiB) for the qualified 36 GiB+ M4 Max
-/// default-on native Metal profile across Qwen3.6, Mellum 2.1, Flint, and Inkling 2 Mini
-/// (M4 Max 36 GiB reports 31.0 GiB).
+/// default-on native Metal profile. That profile covers Qwen3.6, Mellum 2.1, Flint, and Inkling
+/// 2 Mini. An M4 Max 36 GiB reports 31.0 GiB.
 pub(crate) const METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES: usize = 28usize << 30;
 
 /// Data-driven qualified default-on Metal hardware profile entry.
@@ -198,8 +198,9 @@ pub(crate) fn match_qualified_metal_profile_in<'a>(
     })
 }
 
-/// Returns the matching entry from [`QUALIFIED_METAL_PROFILES`] when `(device_name,
-/// working_set_bytes)` satisfies a physically qualified default-on Metal profile.
+/// Returns the matching entry from [`QUALIFIED_METAL_PROFILES`] for a
+/// `(device_name, working_set_bytes)` pair that satisfies a physically qualified default-on
+/// Metal profile.
 pub(crate) fn match_qualified_metal_profile(
     device_name: &str,
     working_set_bytes: usize,
@@ -208,7 +209,7 @@ pub(crate) fn match_qualified_metal_profile(
 }
 
 /// Probes the active Metal device name and `recommendedMaxWorkingSetSize` on Apple Silicon
-/// `native-metal` builds, returning `None` on non-Metal builds or if Metal is unavailable.
+/// `native-metal` builds. Returns `None` on non-Metal builds or without an available Metal device.
 pub(crate) fn probe_metal_device_profile() -> Option<(String, usize)> {
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     {

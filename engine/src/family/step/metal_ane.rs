@@ -1,9 +1,10 @@
 //! Opt-in measurement-gated Metal+ANE co-execution for MoE shared experts (`FIFI_METAL_ANE=1`).
 //!
-//! Default OFF. When enabled on Apple Silicon (`native-metal` + `native-ane`), compiles each
-//! layer's shared SwiGLU MLP (`ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp`) into an ANE
-//! MIL program and overlaps its execution with Metal GPU's routed MoE during prefill chunks of
-//! `32..=64` rows via zero-copy `IOSurface` buffers.
+//! Default OFF. With this feature enabled on Apple Silicon (`native-metal` + `native-ane`),
+//! this module compiles each layer's shared SwiGLU MLP into an ANE MIL program. The MLP uses
+//! `ffn_gate_shexp`, `ffn_up_shexp`, and `ffn_down_shexp`. This module overlaps that execution
+//! with Metal GPU's routed MoE during prefill chunks of `32..=64` rows via zero-copy
+//! `IOSurface` buffers.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -50,9 +51,10 @@ pub(crate) struct MetalAneShared {
 }
 
 impl MetalAneShared {
-    /// Builds the ANE shared-expert sidecar when `FIFI_METAL_ANE=1`, ANE is available on the host,
-    /// `max_chunk >= ANE_SHARED_MIN_ROWS`, and `layers` contain routed MoE blocks with shared
-    /// experts. Returns `Ok(None)` cleanly when disabled or ineligible.
+    /// Builds the ANE shared-expert sidecar under four conditions. Those conditions are
+    /// `FIFI_METAL_ANE=1`, ANE available on the host, `max_chunk >= ANE_SHARED_MIN_ROWS`,
+    /// and `layers` containing routed MoE blocks with shared experts. Returns `Ok(None)` cleanly
+    /// for disabled or ineligible cases.
     pub(crate) fn try_build(
         ctx: &MetalContext,
         weights: &MetalWeights,
@@ -153,7 +155,7 @@ impl MetalAneShared {
     }
 
     /// Flushes Metal's encoded routed MoE command buffer asynchronously so the GPU runs it in
-    /// parallel, joins the in-flight ANE ticket, and encodes zero-copy FP16->f32 unpack into
+    /// parallel. Joins the in-flight ANE ticket. Encodes zero-copy FP16->f32 unpack into
     /// `out_shared` ahead of `moe_combine`.
     pub(crate) fn finish(
         &self,

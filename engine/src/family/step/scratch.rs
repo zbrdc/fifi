@@ -1,8 +1,9 @@
 //! Where the scratch of a step comes from.
 //!
 //! A model declares its scratch once, as a function of an [`Alloc`]. Run with [`OnDevice`] (CUDA)
-//! or [`OnMetal`] (Metal) the declaration allocates the buffers; run with [`Count`] it only adds
-//! up their bytes, so the memory plan of a load cannot drift from what the load then allocates.
+//! or [`OnMetal`] (Metal), the declaration allocates the buffers. Run with [`Count`], the
+//! declaration only adds up their bytes. Thus the memory plan of a load cannot drift from what the
+//! load then allocates.
 
 use std::cell::Cell;
 #[cfg(feature = "native-cuda")]
@@ -48,11 +49,12 @@ fn product_q8_bytes(width: usize, rows: usize) -> Result<usize, EngError> {
     }
 }
 
-/// The same byte count as the CUDA kernel-layout authority for the shapes that authority accepts
-/// (a rounded `k` in 64..=32_768 and rows in 1..=4_096), for the devices that have no such
-/// authority of their own. It does not enforce that domain: the authority refuses a wider `k` or
-/// more rows, and this returns their size. `k` is already a multiple of 256, so the 128-wide block
-/// padding the authority applies is a no-op here; the CUDA tests pin the two against each other.
+/// Returns the byte count of the CUDA kernel-layout authority for shapes it accepts. Those shapes
+/// have a rounded `k` in 64..=32_768 and rows in 1..=4_096, for devices without such an authority
+/// of their own. This function does not enforce that domain. The authority refuses a wider `k`
+/// or more rows, and this function returns their size. Because `k` is already a multiple of 256,
+/// the 128-wide block padding from the authority is a no-op here. The CUDA tests pin the two
+/// against each other.
 #[cfg(any(not(feature = "native-cuda"), test))]
 fn product_q8_bytes_portable(k: usize, rows: usize) -> Result<usize, EngError> {
     if rows == 0 {
@@ -482,14 +484,14 @@ pub(crate) struct Widths {
     pub(crate) fixup: usize,
 }
 
-/// The rows every step works in: the residual pair, the normed input of a branch, the rows of a
-/// mixer, the scratch of the batched product, the logits row and the shortlist scratch.
+/// The rows every step uses. This struct keeps the residual pair, normed branch input, and mixer
+/// rows. It also keeps batched-product scratch, the logits row, and shortlist scratch.
 pub(crate) struct Core<B = DefaultBuffer> {
     pub(crate) resid: [B; 2],
     /// Which plane of the pair holds the residual.
     pub(crate) cur: Cell<usize>,
-    /// True when a plain forward branch in `forward_out` is deferred to fold into the next layer's
-    /// mixer RMSNorm (`add_rmsnorm`), skipping a standalone `row_add_kernel` launch.
+    /// True for a plain forward branch in `forward_out` deferred to fold into the next layer's
+    /// mixer RMSNorm (`add_rmsnorm`). Deferral skips a standalone `row_add_kernel` launch.
     pub(crate) pending_forward_delta: Cell<bool>,
     pub(crate) normed: B,
     pub(crate) normed_q8: B,
@@ -1060,10 +1062,10 @@ fn declare_dsa_rows<A: Alloc>(
 /// - FFN / MoE: `gu`, `act`, `q8f`, and non-zeroed `moe::Scratch` buffers.
 /// - n-gram PLE input rows: `raw`, `rows`, `keys`, `projected`, `gated`, `normed`, and `update`.
 ///
-/// Mixer, FFN/MoE, and n-gram PLE phases run sequentially and never overlap (even under
-/// `FIFI_CUDA_AUX_STREAM`, which overlaps only within-phase shared+routed FFN or Q/K/V work),
-/// and `prefill_compact_rows` borrows only one post-walk scratch buffer alongside Phase-0
-/// `resid` and `fixup`.
+/// Mixer, FFN/MoE, and n-gram PLE phases run sequentially and never overlap. Even
+/// `FIFI_CUDA_AUX_STREAM` overlaps only within-phase shared+routed FFN or Q/K/V work.
+/// `prefill_compact_rows` borrows only one post-walk scratch buffer alongside Phase-0 `resid`
+/// and `fixup`.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
     a: &A,

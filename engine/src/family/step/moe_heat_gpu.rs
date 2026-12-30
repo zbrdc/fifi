@@ -34,7 +34,7 @@ use crate::kernels::cuda::{
 struct EpochSlot {
     pinned: PinnedBuf,
     event: DeviceEvent,
-    /// Monotonic submission sequence (`Some(seq)` while DMA is in flight, `None` when idle).
+    /// Monotonic submission sequence (`Some(seq)` while DMA is in flight, `None` while idle).
     in_flight_seq: Option<u64>,
     /// CUDA stream ID that recorded `event` for the in-flight snapshot.
     stream_id: u64,
@@ -174,8 +174,8 @@ impl GpuMoeHeatObserver {
         }
     }
 
-    /// Accumulates host-routed expert hits for one routed layer pass (used when a layer runs on
-    /// a host-routed streamed/compacted path instead of GPU-routed `tally_layer`).
+    /// Accumulates host-routed expert hits for one routed layer pass. Callers use it for a layer on
+    /// a host-routed streamed/compacted path instead of GPU-routed `tally_layer`.
     pub(crate) fn observe_host_ids(&mut self, routed_layer: usize, is_prefill: bool, ids: &[i32]) {
         if routed_layer >= self.geom.layers || ids.is_empty() {
             return;
@@ -255,9 +255,9 @@ impl GpuMoeHeatObserver {
     }
 
     /// Inserts a zero-host-sync GPU event wait on `stream` for any in-flight snapshot submitted on
-    /// a different CUDA stream, preventing cross-stream races on `dev_counters` and preserving
-    /// strict monotonic snapshot ordering across multi-stream families (e.g. Inkling2 prefill vs.
-    /// decode streams). Must be called outside CUDA Graph capture.
+    /// a different CUDA stream. This prevents cross-stream races on `dev_counters`. It also
+    /// preserves strict monotonic snapshot ordering across multi-stream families (for example,
+    /// Inkling2 prefill versus decode streams). Call it outside CUDA Graph capture.
     pub(crate) fn wait_other_streams(&self, stream: &DeviceStream) -> Result<(), EngError> {
         let cur = stream.id();
         for slot in &self.slots {
@@ -268,9 +268,9 @@ impl GpuMoeHeatObserver {
         Ok(())
     }
 
-    /// Called after each decode step or prefill call (outside CUDA Graph capture).
-    /// Polls any ready pinned snapshot non-blockingly and enqueues a new stream-ordered snapshot
-    /// when an epoch boundary is reached.
+    /// Called after each decode step or prefill call (outside CUDA Graph capture). Polls any
+    /// ready pinned snapshot non-blockingly. At an epoch boundary, it enqueues a new
+    /// stream-ordered snapshot.
     pub(crate) fn on_step_end(
         &mut self,
         ctx: &CudaContext,
@@ -412,9 +412,10 @@ pub(crate) fn moe_heat_counts_from_map(
     heat.and_then(|h| h.counts_snapshot(ctx, stream, layer_map))
 }
 
-/// Maps trunk visit indices to dense routed-layer entries `[0..routed_count)`. Visits that read
-/// the same expert stacks (looped passes) share one entry. Computes mean weight bytes per routed
-/// expert across distinct `Forward::Routed` and `Forward::RoutedUngated` layers.
+/// Maps trunk visit indices to dense routed-layer entries `[0..routed_count)`. Visits that read the
+/// same expert stacks (looped passes) share one entry. This function computes the mean weight bytes
+/// per routed expert across distinct `Forward::Routed` and `Forward::RoutedUngated` layers. That
+/// mean is accurate for mixed-quant models.
 pub(crate) fn routed_visit_map_and_expert_bytes(
     layers: &[Layer],
     experts_per_layer: usize,
@@ -446,8 +447,11 @@ pub(crate) enum StepMoeHeat {
 }
 
 impl StepMoeHeat {
-    /// Initializes the routed-MoE heat observer from `FIFI_MOE_HEAT_TELEMETRY`, or automatically
-    /// starts the non-blocking GPU counter observer when `force_gpu` is true (e.g. `FIFI_MOE_EVICT=1`).
+    /// Initializes the routed-MoE heat observer from `FIFI_MOE_HEAT_TELEMETRY`. With that
+    /// variable unset or disabled (`""`, `"0"`, `"false"`, `"off"`, `"no"`, case-insensitive) and
+    /// `force_gpu` true (for example, `FIFI_MOE_EVICT=1`), this method automatically enables the
+    /// non-blocking GPU counter observer. A non-GPU mode with `force_gpu` true returns
+    /// `Err(EngError::BadRequest)`.
     pub(crate) fn from_env_or_gpu(
         ctx: &CudaContext,
         family: &str,
@@ -519,7 +523,7 @@ impl StepMoeHeat {
         Self::from_env_or_gpu(ctx, family, geom, force_gpu)
     }
 
-    /// True when host-side per-step observation requires disabling CUDA Graph capture.
+    /// True for host-side per-step observation that requires disabling CUDA Graph capture.
     pub(crate) fn disables_graph(&self) -> bool {
         matches!(self, Self::Host(_))
     }
@@ -556,9 +560,9 @@ impl StepMoeHeat {
         )
     }
 
-    /// Inserts a zero-host-sync GPU event wait on `stream` before launching tally kernels if an
-    /// epoch D2H snapshot is currently in flight on another CUDA stream. Call outside CUDA Graph
-    /// capture when a family switches between streams (e.g. prefill stream vs. decode stream).
+    /// With an epoch D2H snapshot in flight on another CUDA stream, inserts a zero-host-sync GPU
+    /// event wait on `stream` before running tally kernels. For a family that switches streams
+    /// (for example, prefill versus decode), call it outside CUDA Graph capture.
     pub(crate) fn fence_stream(&self, stream: &DeviceStream) -> Result<(), EngError> {
         if let Self::Gpu(obs) = self {
             obs.borrow().wait_other_streams(stream)?;
@@ -738,8 +742,9 @@ impl StepMoeHeat {
         }
     }
 
-    /// Drains any completed non-blocking epoch snapshots (or flushes pending counters if `sync_stream`
-    /// is provided) and invokes `f` with the live [`MoeHeatEpochTracker`] for eviction planning.
+    /// Drains any completed non-blocking epoch snapshots (or flushes pending counters for a
+    /// supplied `sync_stream`). It then invokes `f` with the live [`MoeHeatEpochTracker`]
+    /// for eviction planning.
     pub(crate) fn with_epoch_tracker<R>(
         &self,
         f: impl FnOnce(&MoeHeatEpochTracker) -> R,

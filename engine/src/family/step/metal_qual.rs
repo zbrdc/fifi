@@ -212,9 +212,9 @@ fn metal_qwen36_kld_leg() {
     score_windows(&mut stepper, &run, feed_rows, sampler_vocab).expect("score_windows");
 }
 
-/// Full-sequence greedy parity: compares chunked prefill + greedy decode against pure
-/// token-by-token sequential decode over 64 generated tokens on multiple prompts, logging
-/// exact token IDs and per-step logit diffs.
+/// Full-sequence greedy parity. Compares chunked prefill + greedy decode against pure
+/// token-by-token sequential decode over 64 generated tokens on multiple prompts. Logs exact token
+/// IDs and per-step logit diffs.
 #[test]
 #[ignore = "requires local Qwen3.6-35B-A3B-Q4_K_M.gguf on Apple Silicon"]
 fn metal_qwen36_greedy_parity() {
@@ -604,9 +604,9 @@ fn default_mellum_model_path() -> PathBuf {
     ))
 }
 
-/// Real-model Metal baseline & parity qualification for Mellum 2.1 12B-A2.5B-Thinking (Q8_0):
-/// coherent greedy generation, 64-token prefill-vs-sequential parity (crossing the SWA=1024
-/// boundary on synthetic/long prompts as well as real short prompts), multi-length prefill sweep,
+/// Real-model Metal baseline & parity qualification for Mellum 2.1 12B-A2.5B-Thinking (Q8_0).
+/// Covers coherent greedy generation, 64-token prefill-vs-sequential parity (crossing the SWA=1024
+/// boundary on synthetic/long and real short prompts). Also covers multi-length prefill sweep,
 /// repeated warm ITL distribution, and unified-memory/thermal accounting.
 #[test]
 #[ignore = "requires local Mellum2.1-12B-A2.5B-Thinking-Q8_0.gguf on Apple Silicon"]

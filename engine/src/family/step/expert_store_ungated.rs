@@ -1,12 +1,12 @@
 //! Shared physical 2-stack ungated routed-expert store for CUDA models (`[up, down]`).
 //!
-//! Keeps a prefix of layers fully resident in VRAM ([`NativeWeight`] pairs, zero staging VRAM,
-//! zero host sync), pins as many remaining layers as the shared [`layer_rung`] host budget admits
-//! in page-locked RAM ([`PinnedBuf`] pairs copied straight to the card via `copy_from_pinned` with
-//! coalesced spans and zero disk re-reads), and serves any leftover layers from coalesced
-//! `GgufWeights::read_tensor_runs` into a page-locked [`PinnedBuf`] DMA ring feeding two ping-pong
-//! ungated [`ExpertBank`] staging banks (saving one third of VRAM and host staging versus 3-stack
-//! banks by omitting the dummy gate stack).
+//! Keeps a prefix of layers fully resident in VRAM ([`NativeWeight`] pairs, zero staging VRAM, zero
+//! host sync). Pins remaining layers up to the shared [`layer_rung`] host budget in page-locked
+//! RAM. Those [`PinnedBuf`] pairs copy straight to the card via `copy_from_pinned` with coalesced
+//! spans and zero disk re-reads. Serves any leftover layers from coalesced
+//! `GgufWeights::read_tensor_runs` into a page-locked [`PinnedBuf`] DMA ring. That ring feeds two
+//! ping-pong ungated [`ExpertBank`] staging banks. Omitting the dummy gate stack saves one third of
+//! VRAM and host staging versus 3-stack banks.
 
 #![allow(
     dead_code,
@@ -55,8 +55,8 @@ const RING_BATCH: usize = 4;
 const _: () = assert!((RING_DEPTH * RING_BATCH) as u64 == CUDA_UNGATED_RING_SLOTS);
 const MAX_STAGE_SLOTS: usize = 64;
 const PINNED_FILL_CHUNK: usize = 64 << 20;
-/// Opt-in tri-state switch (`1`/`true`/`on`/`yes` enables zero-copy `cudaHostAllocMapped`
-/// expert stacks; unset/`0` keeps `HostPinned` DMA staging until RTX 3090 parity/bandwidth passes).
+/// Opt-in tri-state switch. `1`/`true`/`on`/`yes` enables zero-copy `cudaHostAllocMapped` expert
+/// stacks. Unset/`0` keeps `HostPinned` DMA staging until RTX 3090 parity/bandwidth passes.
 pub(crate) const HOST_MAPPED_ENV: &str = "FIFI_UNGATED_HOST_MAPPED";
 
 /// Tensor names of one ungated 2-stack MoE layer.
@@ -84,8 +84,9 @@ pub(crate) struct UngatedStoreConfig {
     /// Host RAM budget passed to [`layer_rung::place`] for pinning cold layers (`0` keeps all
     /// non-resident layers on disk).
     pub(crate) host_budget_bytes: u64,
-    /// When `true`, pins cold layers via `upload_native_mapped` (`cudaHostAllocMapped` zero-copy
-    /// UVA) so `forward_layer` runs without per-layer `ids_dev.read_at` syncs or DMA staging.
+    /// For `true`, pins cold layers via `upload_native_mapped`. That uses zero-copy
+    /// `cudaHostAllocMapped` UVA, so `forward_layer` runs without per-layer `ids_dev.read_at` syncs
+    /// or DMA staging.
     pub(crate) host_mapped: bool,
     /// Finite `ClampedRelu2` tanh clamp (`<= 0.0` runs unclamped `relu2`).
     pub(crate) clamp: f32,
@@ -132,8 +133,8 @@ pub(crate) fn plan_resident_layers(layer_bytes: &[u64], device_budget: u64) -> u
     count
 }
 
-/// Plans resident layers against `free_bytes`, charging `stage_reserve` only when at least one
-/// layer must stream through the ping-pong staging pool.
+/// Plans resident layers against `free_bytes`, charging `stage_reserve` only for at least one layer
+/// streaming through the ping-pong staging pool.
 pub(crate) fn plan_resident_layers_with_stage(
     layer_bytes: &[u64],
     free_bytes: u64,
@@ -165,7 +166,7 @@ pub(crate) struct UngatedScratch<'a> {
     pub(crate) row_out: &'a DeviceBuffer,
     /// `f32[hidden]` buffer for ping-pong accumulation across multi-chunk batches.
     pub(crate) row_acc: &'a DeviceBuffer,
-    /// `i32[top_k]` buffer holding remapped bank slot ids when staging host/disk layers.
+    /// `i32[top_k]` buffer of remapped bank slot ids. Used during host/disk layer staging.
     pub(crate) mapped_ids: &'a DeviceBuffer,
     /// `f32[top_k]` buffer holding filtered routing weights for multi-chunk batches.
     pub(crate) mapped_weights: &'a DeviceBuffer,
@@ -176,9 +177,9 @@ enum LayerBacking {
     /// Read-only `cudaHostAllocMapped` stacks addressed directly by `matvec_expert` over PCIe
     /// without per-layer `ids_dev.read_at` syncs, DMA staging banks, or `BTreeMap` remapping.
     HostMapped([NativeWeight; 2]),
-    /// Read-only after load; copied exclusively on `StagePool::copy_stream` (so sequential
-    /// `copy_from_pinned` calls reuse the same stream and `UngatedExpertStore::drop` drains and
-    /// clears `pending` via `complete` before dropping the buffers).
+    /// Read-only after load. Copied exclusively on `StagePool::copy_stream`. Thus sequential
+    /// `copy_from_pinned` calls reuse the same stream, and `UngatedExpertStore::drop` drains
+    /// and clears `pending` via `complete` before dropping the buffers.
     HostPinned([PinnedBuf; 2]),
     Disk,
 }
@@ -271,8 +272,8 @@ fn plan_host_pinned_layers(
     )
 }
 
-/// Advises the OS to drop clean page-cache pages for `name` after copying it to VRAM or pinned
-/// RAM so resident layers are not double-buffered against remaining disk layers.
+/// Advises the OS to drop clean page-cache pages for `name` after VRAM or pinned-RAM copy. This
+/// keeps resident layers from double-buffering against remaining disk layers.
 fn release_tensor_page_cache(gguf: &GgufWeights, name: &str) {
     let Some(tensor) = gguf.header().tensor(name) else {
         return;
@@ -640,8 +641,8 @@ fn f32_slice_bytes(vals: &[f32]) -> Vec<u8> {
 
 impl UngatedExpertStore {
     /// Opens `layer_names` using the first `cfg.resident_layers` layers in VRAM and staging the
-    /// remainder through two ping-pong ungated [`ExpertBank`]s (zero staging VRAM when every layer
-    /// fits in VRAM).
+    /// remainder through two ping-pong ungated [`ExpertBank`]s. With every layer in VRAM, it uses
+    /// zero staging VRAM.
     pub(crate) fn from_gguf(
         ctx: &CudaContext,
         gguf: Arc<GgufWeights>,

@@ -1,8 +1,8 @@
 //! Generic trunk layer-list builder shared by models with delta/attention mixers and plain or
 //! two-stream routed residuals.
 //!
-//! Models supply header-derived [`LoopShape`], [`RopePlan`], [`Visit`] order, and [`Blocks`]
-//! layout as data; [`layers`] produces the [`Layer`] list consumed by `family::step`.
+//! Models supply header-derived [`LoopShape`], [`RopePlan`], [`Visit`] order, and [`Blocks`] layout
+//! as data. [`layers`] produces the [`Layer`] list consumed by `family::step`.
 
 use crate::family::step::loop_shape::{LoopShape, RopePlan};
 use crate::family::step::recipe::{Forward, Layer, Mixer, Site};
@@ -13,7 +13,7 @@ use crate::family::step::{attend::Scoring, delta::DeltaNames, moe};
 pub(crate) struct Visit {
     /// The block whose tensors the visit reads (`blk.<block>`).
     pub(crate) block: usize,
-    /// Whether the mixer is the delta rule; otherwise it is the gated attention.
+    /// Whether the mixer is the delta rule. Otherwise it is the gated attention.
     pub(crate) recurrent: bool,
     pub(crate) streams: Streams,
 }
@@ -22,7 +22,7 @@ pub(crate) struct Visit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Streams {
     One,
-    /// Two routed streams; `fork` starts both from the one residual.
+    /// Two routed streams. `fork` starts both from the one residual.
     Two {
         fork: bool,
     },
@@ -43,11 +43,11 @@ pub(crate) fn every_nth_attends(block_count: usize, interval: usize) -> Vec<Visi
 /// What a model stores in every block, beside the visit order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Blocks {
-    /// Whether the delta rule's four input projections are stored apart; otherwise they are
-    /// fused into two matrices.
+    /// Whether the delta rule's four input projections are stored apart. Otherwise they are fused
+    /// into two matrices.
     pub(crate) split_delta_inputs: bool,
-    /// Whether the feed-forward is a routed block of experts with a gated shared expert;
-    /// otherwise it is one dense gated feed-forward.
+    /// Whether the feed-forward is a routed block of experts with a gated shared expert. Otherwise
+    /// it is one dense gated feed-forward.
     pub(crate) experts: bool,
 }
 
@@ -92,8 +92,8 @@ pub(crate) struct SlotCount {
     pub(crate) attend: usize,
 }
 
-/// The layers of `visits`. A delta visit takes the slot of its position in the walk; the
-/// attention visits take cache slots in walk order.
+/// The layers of `visits`. A delta visit takes the slot of its position in the walk. The attention
+/// visits take cache slots in walk order.
 pub(crate) fn layers(visits: &[Visit], blocks: Blocks) -> (Vec<Layer>, SlotCount) {
     let mut delta = 0;
     let mut attend = 0;

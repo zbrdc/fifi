@@ -1,21 +1,23 @@
 //! Shared physical compacted-expert store for CUDA routed-MoE models (`family::step`).
 //!
 //! Owns the per-layer routed expert stacks (`gate`, `up`, `down`) for any family using the shared
-//! `family::step` trunk (Qwen3.6 in Slice 5b, Raon-1 in Slice 5c). When no experts are evicted,
-//! every layer stays in [`LayerResidency::Full`] and executes the exact same CUDA kernels as the
-//! un-evicted resident step with zero staging VRAM and zero host synchronization.
+//! `family::step` trunk (Qwen3.6 in Slice 5b, Raon-1 in Slice 5c). With no evicted experts, every
+//! layer stays in [`LayerResidency::Full`]. It then executes the exact same CUDA kernels as the
+//! un-evicted resident step. This takes zero staging VRAM and zero host synchronization.
 //!
-//! When [`MoeEvictController`] plans a cost-bounded eviction under KV/VRAM pressure,
-//! [`CompactedExpertStore::apply_plan_with_protected`] physically replaces the affected layers' full stacks with
-//! smaller [`ExpertBank`] allocations (freeing real VRAM via `cuMemFree`), and serves rare cold
-//! misses via:
-//! - **Captured single-token decode (`n == 1`)**: lock-free `tiered_classify_lru_to_mailbox` +
-//!   `tiered_wait_add` backed by a lazily spawned [`LayerServer`] + [`CpuPool`] (`ExpertKernel::Q8g`),
-//!   preserving CUDA Graph replay with zero host sync on cache hits.
-//! - **Prefill and batched window decode (`n >= 2` or non-graphed)**: reusable bounded
-//!   [`ColdStageBank`]s (`<= staging_reserve_bytes`) staging unique cold experts over pinned PCIe
-//!   DMA and running the exact GPU `routed_gemm` / `matvec_expert` kernels (bit-exact with full
-//!   resident execution), feeding real PCIe reload latency into the controller's EWMA calibrator.
+//! Under KV/VRAM pressure, [`MoeEvictController`] plans a cost-bounded eviction.
+//! [`CompactedExpertStore::apply_plan_with_protected`] then replaces the affected layers' full
+//! stacks with smaller [`ExpertBank`] allocations, freeing real VRAM via `cuMemFree`. It serves
+//! rare cold misses via two paths:
+//! - **Captured single-token decode (`n == 1`)**: uses lock-free
+//!   `tiered_classify_lru_to_mailbox` + `tiered_wait_add` backed by a lazily spawned
+//!   [`LayerServer`] + [`CpuPool`] (`ExpertKernel::Q8g`). This preserves CUDA Graph replay with
+//!   zero host sync on cache hits.
+//! - **Prefill and batched window decode (`n >= 2` or non-graphed)**: uses reusable bounded
+//!   [`ColdStageBank`]s (`<= staging_reserve_bytes`) to stage unique cold experts over pinned
+//!   PCIe DMA. It runs the exact GPU `routed_gemm` / `matvec_expert` kernels (bit-exact with
+//!   full resident execution). It also feeds real PCIe reload latency into the controller's
+//!   EWMA calibrator.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -158,7 +160,8 @@ fn bank_stack_buffer(bank: &ExpertBank, which: usize) -> Result<&DeviceBuffer, E
     }
 }
 
-/// Resolves whether [`ENV_COMPACTED_OVERLAP`] is enabled (`false` when unset or invalid).
+/// Resolves whether [`ENV_COMPACTED_OVERLAP`] is enabled (defaults to `false` for unset
+/// or invalid values).
 pub(crate) fn compacted_overlap_enabled() -> bool {
     let raw = std::env::var_os(ENV_COMPACTED_OVERLAP);
     crate::env_switch::eval_scoped_switch(ENV_COMPACTED_OVERLAP, raw.as_deref(), false)
@@ -299,10 +302,10 @@ impl RingSlot {
     }
 }
 
-/// Deferred GPU-timed H2D sample polled non-blockingly via `done.query()` so `elapsed_ms_since`
-/// is never invoked on an incomplete [`TimingEvent`]. If a bank is reused before its prior
-/// sample completes, calibration is skipped for that transfer (`physical_reload_us_total`
-/// accumulates sampled transfers only while keeping `observed_pcie_gb_s` unbiased).
+/// Deferred GPU-timed H2D sample polled non-blockingly via `done.query()` so `elapsed_ms_since` is
+/// never invoked on an incomplete [`TimingEvent`]. Reusing a bank before its prior sample completes
+/// skips calibration for that transfer. Thus `physical_reload_us_total` accumulates sampled
+/// transfers only, keeping `observed_pcie_gb_s` unbiased.
 struct CalibTiming {
     t_start: TimingEvent,
     t_end: TimingEvent,
@@ -340,7 +343,7 @@ struct StagedBatch {
 }
 
 /// Reuses a pinned DMA `ring` to enqueue an asynchronous H2D copy of `src_bytes` into `dst` on
-/// `copy_stream` without allocating any new VRAM or pinned buffer and without synchronizing the
+/// `copy_stream`. It allocates no new VRAM or pinned buffer and does not synchronize the
 /// compute stream.
 fn ring_enqueue_from_host_slice(
     ring: &mut [RingSlot],
@@ -373,10 +376,11 @@ thread_local! {
     static FAIL_SWAP_VICTIM_READ: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Packs all 3 slices `[gate, up, down]` of one expert (plus optional trailing `slot_row_dev`
-/// bytes when they fit inside the `RING_BATCH * max_slice` pinned slot) at disjoint offsets into
-/// ONE `RingSlot`, issues the async H2D copies on `copy_stream`, and records a single completion
-/// event. Returns `Ok(slot_row_included)` on success, or `Err((slices_started, err))` on failure.
+/// Packs all 3 slices `[gate, up, down]` of one expert at disjoint offsets into ONE `RingSlot`.
+/// It also appends optional trailing `slot_row_dev` bytes that fit whole inside the
+/// `RING_BATCH * max_slice` pinned slot. It then issues the async H2D copies on `copy_stream`
+/// and records a single completion event. Returns `Ok(slot_row_included)` on success,
+/// or `Err((slices_started, err))` on failure.
 #[allow(clippy::too_many_arguments)]
 fn ring_enqueue_packed_expert(
     ring: &mut [RingSlot],
@@ -509,11 +513,12 @@ fn ring_enqueue_packed_expert(
 struct ColdStageBank {
     quant: [GgufType; 3],
     banks: [ExpertBank; 2],
-    /// Recorded on `copy_stream` after staging into `banks[i]`; awaited by `io.stream` (RAW).
+    /// Recorded on `copy_stream` after staging into `banks[i]`. Awaited by `io.stream` (RAW).
     ready: [DeviceEvent; 2],
-    /// Recorded on `io.stream` after compute finishes reading `banks[i]`; awaited by `copy_stream` (WAR).
+    /// Recorded on `io.stream` after compute finishes reading `banks[i]`. Awaited by
+    /// `copy_stream` (WAR).
     consumed: [DeviceEvent; 2],
-    /// True once `consumed[i]` has been recorded (prevents waiting on an unrecorded event).
+    /// True after `consumed[i]` is recorded (prevents waiting on an unrecorded event).
     bank_live: [bool; 2],
     cap: usize,
     ring: Vec<RingSlot>,
@@ -964,8 +969,8 @@ fn stage_fallback_runs(
     Ok(())
 }
 
-/// Shared staging pipeline for [`ColdStageBank`] and [`RawStagePool`].
-/// Uses [`PinnedHostExpertCache`] slabs when admitted and falls back to [`RingSlot`] streaming.
+/// Shared staging pipeline for [`ColdStageBank`] and [`RawStagePool`]. Uses admitted
+/// [`PinnedHostExpertCache`] slabs and falls back to [`RingSlot`] streaming.
 #[allow(clippy::too_many_arguments)]
 fn stage_stacks_common(
     ctx: &CudaContext,
@@ -1075,7 +1080,7 @@ fn stage_stacks_common(
     Ok((st.total_bytes, host_read_us))
 }
 
-/// Maximum coalesced D2D/H2D transfer chunk size when migrating compacted expert banks.
+/// Maximum coalesced D2D/H2D transfer chunk size for migrating compacted expert banks.
 const COALESCED_TRANSFER_CHUNK_BYTES: u64 = 16 << 20;
 /// Re-seed `last_seen_dev` and `ctrl[3]` before `(visit_seq << 4) | pick` approaches `u64::MAX`.
 pub(crate) const LRU_VISIT_WRAP_THRESHOLD: u64 = 1u64 << 59;
@@ -1113,7 +1118,7 @@ enum LayerResidency {
 struct LayerEntry {
     routed_idx: usize,
     names: [String; 3],
-    /// Absolute byte offset of each stack tensor in shard 0 (when single-file mapped).
+    /// Absolute byte offset of each stack tensor in shard 0 (for single-file mappings).
     file_abs_offsets: [Option<u64>; 3],
     geometry: ExpertBankGeometry,
     slice_bytes: [usize; 3],
@@ -1122,9 +1127,9 @@ struct LayerEntry {
 }
 
 impl LayerEntry {
-    /// Returns the single-file `mmap` slice for `offset..offset + len` of stack `which` when no
-    /// [`SharedHostWeightBacking`] is attached (so a single-file `self.region` mmap cannot bypass
-    /// an attached backing's telemetry, PTE reaper, pressure reclaim, or shard-length checks).
+    /// Returns the single-file `mmap` slice for `offset..offset + len` of stack `which` with no
+    /// [`SharedHostWeightBacking`] attached. Thus a single-file `self.region` mmap cannot bypass an
+    /// attached backing's telemetry, PTE reaper, pressure reclaim, or shard-length checks.
     pub(super) fn mapped_slice<'a>(
         &self,
         gguf: &GgufWeights,
@@ -1477,20 +1482,21 @@ pub(crate) struct CompactedExpertStore {
     controller: RefCell<MoeEvictController>,
     gguf: Arc<GgufWeights>,
     region: Option<Arc<dyn MappedRegion>>,
-    /// Per-shard read-only mappings backing [`ExpertLocator::new_for_shards`] and
-    /// [`LayerServer::spawn_shards`]. Shares `region` on single-file GGUFs and stays empty on any
-    /// open error or when `gguf_path` is omitted.
+    /// Per-shard read-only mappings backing [`ExpertLocator::new_for_shards`]
+    /// and [`LayerServer::spawn_shards`]. Shares `region` on single-file GGUFs. Stays empty on any
+    /// open error or an omitted `gguf_path`.
     shard_regions: Vec<Arc<dyn MappedRegion>>,
     mailbox_armed: Cell<bool>,
     last_mailbox_seq: Cell<u64>,
-    /// Set if an in-place `slot_row_dev` update ever fails after mutating `ExpertBank`,
-    /// forcing `disables_graph()` so CUDA-graphed Mailbox never routes against stale device slots.
+    /// Set after any failed in-place `slot_row_dev` update following an `ExpertBank` mutation. This
+    /// forces `disables_graph()` so CUDA-graphed Mailbox never routes against stale device slots.
     slot_row_sync_failed: Cell<bool>,
     // Recovery could not prove intact expert bytes. Only a rebuilt store may serve again.
     swap_backing_unusable: Cell<bool>,
     adaptive_policy: bool,
-    /// True when E2 double-buffered async `copy_stream` cold staging and async E1.2 swaps are
-    /// enabled (`FIFI_MOE_EVICT_ASYNC_STAGE=1`, default ON; `=0` forces same-binary sync mode).
+    /// True for enabled E2 double-buffered async `copy_stream` cold staging and async E1.2
+    /// swaps. The switch is `FIFI_MOE_EVICT_ASYNC_STAGE=1` (default ON). `=0` forces same-binary
+    /// sync mode.
     async_cold_staging: bool,
     /// Explicit qualification gate allowing `!fast_d2d` low-VRAM destructive layer shrink
     /// (`FIFI_MOE_EVICT_LOW_VRAM_SHRINK=1`, default OFF).
@@ -1522,10 +1528,10 @@ pub(crate) struct CompactedExpertStore {
     /// Registered `ResourceOwnerKind::ExpertPool` owner ID for non-VMM residency + staging
     /// overlays so expert staging never overwrites concurrent KV/Honeycomb staging overlays.
     ledger_owner_id: Cell<Option<ResourceOwnerId>>,
-    /// True when routed expert stacks were allocated through stock-driver CUDA VMM
-    /// (`FIFI_CUDA_VMM=1` on a capable discrete GPU) with authoritative [`ResourceLedgerVmmHooks`].
+    /// True for routed expert stacks allocated through stock-driver CUDA VMM (`FIFI_CUDA_VMM=1` on
+    /// a capable discrete GPU) with authoritative [`ResourceLedgerVmmHooks`].
     vmm_backed: bool,
-    /// Runtime-queried CUDA VMM allocation granularity (`0` when conventional).
+    /// Runtime-queried CUDA VMM allocation granularity (`0` for conventional allocations).
     vmm_granule_bytes: u64,
     vmm_in_place_compacts: Cell<u64>,
     vmm_in_place_restores: Cell<u64>,
@@ -1573,7 +1579,7 @@ fn record_swap_failure(first: &mut Option<EngError>, phase: &'static str, err: E
 }
 
 /// Reconciles one layer's `migrate_layer` result into controller commit lists without splitting
-/// controller state from committed device residency. Returns `true` when the caller should halt
+/// controller state from committed device residency. Returns `true` to tell the caller to stop
 /// remaining layers in the plan.
 fn apply_layer_migrate_outcome(
     res: Result<Option<EngError>, EngError>,
@@ -1918,8 +1924,8 @@ fn encode_masked_slots_into(slot_ids: &[i32], ids_out: &mut Vec<u8>, weights_out
 }
 
 /// Maps resident hits (`slot >= 0`) to `(slot, 1.0)` and missed/absent slots (`slot < 0`) to
-/// `(0, 0.0)` so both loop `matvec_expert` and grouped `gemm_q_build_ids` execute cleanly even
-/// when `bank_slots < top_k` or multiple misses collide on dummy slot `0`.
+/// `(0, 0.0)`. Thus both loop `matvec_expert` and grouped `gemm_q_build_ids` execute cleanly. This
+/// holds for `bank_slots < top_k` and for multiple misses colliding on dummy slot `0`.
 #[cfg(test)]
 fn mask_absent_slots_with_zero_weight(slot_ids: &[i32]) -> (Vec<i32>, Vec<f32>) {
     let mut masked_ids = Vec::with_capacity(slot_ids.len());
@@ -1936,10 +1942,9 @@ fn mask_absent_slots_with_zero_weight(slot_ids: &[i32]) -> (Vec<i32>, Vec<f32>) 
     (masked_ids, masked_weights)
 }
 
-/// Routed visits grouped by expert-stack names: `visit_to_entry[v]` indexes `entries` for
-/// every visit reading the same gate/up/down stacks (the passes of a looped layer share one
-/// entry) and is `None` for dense visits; `entries` lists each distinct triple once, in
-/// first-visit order.
+/// Routed visits grouped by expert-stack names. `visit_to_entry[v]` indexes `entries` for every
+/// visit reading the same gate/up/down stacks, and is `None` for dense visits. The passes of a
+/// looped layer share one entry. `entries` lists each distinct triple once, in first-visit order.
 pub(crate) fn routed_visit_entries(layers: &[Layer]) -> (Vec<Option<usize>>, Vec<[String; 3]>) {
     let mut by_stacks = BTreeMap::new();
     let mut entries: Vec<[String; 3]> = Vec::new();
@@ -2246,8 +2251,8 @@ pub(crate) fn plan_multi_card_uploads(
 }
 
 /// Prepares device-load names, `fixed` bytes (excluding KV cache), eviction `routed_bytes`,
-/// and automatic host spillover for either [`CompactedExpertStore`] eviction (`evict_enabled`)
-/// or automatic host spillover when VRAM is constrained.
+/// and automatic host spillover. This supports [`CompactedExpertStore`] eviction (`evict_enabled`)
+/// or automatic host spillover under constrained VRAM.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_or_filter_routed_load<'a>(
@@ -2326,9 +2331,9 @@ pub(crate) fn load_planned_native_dense(
     )
 }
 
-/// Like [`load_planned_native_dense`], with `qk_head_dim` set when the GGUF stores attention
-/// query and key rows in interleaved-RoPE order (`muse-glimmer`): the uploader reorders each
-/// head's rows to the model's half-split layout.
+/// Like [`load_planned_native_dense`], with `qk_head_dim` set for GGUFs storing attention query
+/// and key rows in interleaved-RoPE order (`muse-glimmer`). The uploader reorders each head's rows
+/// to the model's half-split layout.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_planned_native_dense_uninterleave_qk(
@@ -2442,9 +2447,9 @@ fn load_planned_native_dense_with(
     Ok((loaded, plan))
 }
 
-/// Resolves or initializes the shared authoritative [`ResourceLedger`] for VMM-backed KV and
-/// expert storage, reusing `expert_store`'s existing VMM ledger when present so KV and expert
-/// hooks never split accounting across two ledgers.
+/// Resolves or initializes the shared authoritative [`ResourceLedger`] for VMM-backed KV and expert
+/// storage. It reuses any existing VMM ledger on `expert_store`. Thus KV and expert hooks never
+/// split accounting across two ledgers.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) fn resolve_shared_vmm_ledger(
     ctx: &CudaContext,
@@ -2472,7 +2477,7 @@ pub(crate) fn resolve_shared_vmm_ledger(
     Ok(None)
 }
 
-/// Keeps `ledger` only when either KV or `expert_store` activated CUDA VMM backing.
+/// Keeps `ledger` only for runs where KV or `expert_store` activated CUDA VMM backing.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) fn retain_active_vmm_ledger(
     ledger: Option<Arc<ResourceLedger>>,
@@ -2777,10 +2782,10 @@ pub(crate) struct ShardMappings {
     pub(crate) shards: Vec<Arc<dyn MappedRegion>>,
 }
 
-/// Opens read-only file mappings for single-file and split multi-shard GGUF checkpoints when
-/// `gguf_path` is provided. On a single-file GGUF, both returned handles share one [`MappedFile`]
-/// allocation. On a split GGUF, `single` stays `None` (keeping `mapped_slice` on `pread`) and
-/// `shards` either maps every shard or stays empty on any error.
+/// Opens read-only file mappings for single-file and split multi-shard GGUF checkpoints for a
+/// provided `gguf_path`. On a single-file GGUF, both returned handles share one [`MappedFile`]
+/// allocation. On a split GGUF, `single` stays `None` (keeping `mapped_slice` on `pread`). `shards`
+/// either maps every shard or stays empty on any error.
 pub(crate) fn open_shard_regions(gguf: &GgufWeights, gguf_path: Option<&Path>) -> ShardMappings {
     let empty = ShardMappings {
         single: None,
@@ -3524,7 +3529,8 @@ impl CompactedExpertStore {
     }
 
     /// Records reusable per-stream VMM reader completion fences across every VMM-backed expert
-    /// stack after a captured CUDA Graph launches or replays on `stream` (no-op when conventional).
+    /// stack after a captured CUDA Graph launches or replays on `stream`. It is a no-op for
+    /// conventional allocations.
     ///
     /// Prevents asynchronous `DeviceVmmBuffer` unmap or teardown from releasing physical backing
     /// while a captured graph is still executing on `stream`.
@@ -3625,8 +3631,8 @@ impl CompactedExpertStore {
         self.controller.borrow().has_evicted()
     }
 
-    /// Physical VRAM currently held by reusable cold-staging banks (`0` when no layers are
-    /// compacted). Released automatically before a full-restoration migration so slack planning
+    /// Physical VRAM currently held by reusable cold-staging banks (`0` with no compacted layers).
+    /// Released automatically before a full-restoration migration so slack planning
     /// and `migrate_layer` can reclaim that VRAM without stranding evicted experts.
     pub(crate) fn staging_vram_bytes(&self) -> u64 {
         let split: u64 = self
@@ -3745,17 +3751,17 @@ impl CompactedExpertStore {
         )
     }
 
-    /// True when at least one layer is compacted AND an adaptive replacement policy
-    /// (`FIFI_MOE_EVICT_POLICY != static`) is configured. O(1) gate for per-step heat hooks so
-    /// default `Static` policy avoids extra epoch-tracker polling.
+    /// True with at least one compacted layer AND a configured adaptive replacement policy
+    /// (`FIFI_MOE_EVICT_POLICY != static`). This is an O(1) gate for per-step heat hooks so default
+    /// `Static` policy avoids extra epoch-tracker polling.
     pub(crate) fn adaptive_rebalance_enabled(&self) -> bool {
         self.compacted_layers > 0 && self.adaptive_policy
     }
 
-    /// True if single-token CUDA Graph capture must be disabled: any layer is compacted and the
-    /// opt-in CPU `Mailbox` (`FIFI_MOE_EVICT_MAILBOX=1`) is not active (either disabled by default
-    /// for 0-ULP GPU-staged parity, unavailable on sharded GGUF / unsupported devices, or after a
-    /// device `slot_row_dev` sync error).
+    /// True where single-token CUDA Graph capture must be disabled. This occurs with any compacted
+    /// layer and an inactive opt-in CPU `Mailbox` (`FIFI_MOE_EVICT_MAILBOX=1`), or after a device
+    /// `slot_row_dev` sync error. The mailbox can be disabled by default for 0-ULP GPU-staged
+    /// parity, or unavailable on sharded GGUF or unsupported devices.
     pub(crate) fn disables_graph(&self) -> bool {
         (self.any_compacted() && self.mailbox.is_none())
             || self.slot_row_sync_failed.get()
@@ -3890,9 +3896,9 @@ impl CompactedExpertStore {
     }
 
     /// Binds this store to the authoritative shared [`ResourceLedger`] and publishes current
-    /// block-granular expert and pinned-staging occupancy. When VMM expert stacks were already
-    /// allocated against a VMM-bound ledger, preserves that ledger if a distinct instance is
-    /// passed so VMM hook accounting and overlay sync never diverge across two ledgers.
+    /// block-granular expert and pinned-staging occupancy. For VMM expert stacks already allocated
+    /// against a VMM-bound ledger, it preserves that ledger even for a distinct passed instance.
+    /// Thus VMM hook accounting and overlay sync never diverge across two ledgers.
     pub(crate) fn bind_resource_ledger(
         &self,
         ledger: &Arc<ResourceLedger>,
@@ -4014,10 +4020,10 @@ impl CompactedExpertStore {
     /// (`fill_bank_slot_from_file` under `FIFI_MOE_EVICT_ASYNC_STAGE=0`).
     ///
     /// Reserves the full transient reallocation peak (`needed` bytes while the previous backing is
-    /// still live) against both `ResourceLedger` (when bound) and `HostFacts`/`HostLedger`,
-    /// allocates a fresh exact-capacity backing without mutating `host_tmp` on failure, verifies
-    /// actual allocator capacity against headroom/ledger before swapping, records retained
-    /// capacity in `cap_cell`, and settles transient reservations on drop.
+    /// still live) against `ResourceLedger` (for bound stores) and `HostFacts`/`HostLedger`. It
+    /// allocates a fresh exact-capacity backing without mutating `host_tmp` on failure. It checks
+    /// actual allocator capacity against headroom/ledger before swapping. It records retained
+    /// capacity in `cap_cell` and settles transient reservations on drop.
     fn admit_and_resize_host_staging_buf(
         host_tmp: &mut Vec<u8>,
         cap_cell: &Cell<u64>,
@@ -4296,8 +4302,8 @@ impl CompactedExpertStore {
         self.controller.borrow().plan(heat, demand)
     }
 
-    /// Plans and validates a pressure-eviction or slack-restoration demand via the single
-    /// authoritative [`plan_and_assess_eviction_demand`] evaluator, sharing exact executor
+    /// Plans and checks a pressure-eviction or slack-restoration demand via the single
+    /// authoritative [`plan_and_assess_eviction_demand`] evaluator. It shares exact executor
     /// migration geometry, quantization staging sizing, metadata accounting, and credit checks.
     pub(crate) fn plan_and_assess_demand(
         &self,
@@ -4359,9 +4365,10 @@ impl CompactedExpertStore {
         )
     }
 
-    /// Evaluates `demand` against `store` and `heat`, returning both the executable [`EvictPlan`]
-    /// (if feasible) and a machine-readable [`ReclaimDisposition`] distinguishing policy deferral,
-    /// infeasible physical migration, and exhausted capacity before any disruptive state change.
+    /// Evaluates `demand` against `store` and `heat`. Returns an optional executable
+    /// [`EvictPlan`] (for feasible demands) and a machine-readable [`ReclaimDisposition`]. The
+    /// disposition distinguishes policy deferral, infeasible physical migration, and exhausted
+    /// capacity before any disruptive state change.
     pub(crate) fn assess_demand(
         store: Option<&Self>,
         heat: Option<&StepMoeHeat>,
@@ -4390,7 +4397,7 @@ impl CompactedExpertStore {
         res
     }
 
-    /// Commits a pre-validated eviction `plan` after caller-side graph invalidation.
+    /// Commits a pre-checked eviction `plan` after caller-side graph invalidation.
     /// The method synchronizes `stream` itself before it changes residency, so a caller needs no
     /// sync of its own.
     /// Returns `((unlocked_kv_cells_delta, net_reclaimed_bytes_delta), partial_err)`.
@@ -4456,7 +4463,7 @@ impl CompactedExpertStore {
         Ok(((unlocked_delta, net_delta), partial_err))
     }
 
-    /// Commits a pre-validated slack-restoration `plan` after caller-side graph invalidation.
+    /// Commits a pre-checked slack-restoration `plan` after caller-side graph invalidation.
     /// The method synchronizes `stream` itself before it changes residency, so a caller needs no
     /// sync of its own.
     /// Returns `((cells_to_shrink, restored_bytes), partial_err)`.
@@ -4500,9 +4507,9 @@ impl CompactedExpertStore {
         Ok(((shrink_cells, restored_bytes), partial_err))
     }
 
-    /// Performs zero-net-VRAM in-place expert slot swaps inside already-compacted layers when a
-    /// non-static replacement policy is enabled (`FIFI_MOE_EVICT_POLICY != static`) and a new heat
-    /// epoch has ingested.
+    /// Performs zero-net-VRAM in-place expert slot swaps inside already-compacted layers. This runs
+    /// for an enabled non-static replacement policy (`FIFI_MOE_EVICT_POLICY != static`) with a
+    /// newly ingested heat epoch.
     ///
     /// **E1.2 asynchronous path (`async_cold_staging == true` and CPU Mailbox not armed):**
     /// 1. Pre-stages all incoming `[gate, up, down]` weight slices into host memory BEFORE
@@ -4589,9 +4596,9 @@ impl CompactedExpertStore {
         Ok(swapped)
     }
 
-    /// Phase 1: Filter valid swaps and pre-stage ALL 3 weight slices `[gate, up, down]` into
-    /// host memory BEFORE touching GPU streams so file/mmap reads never block GPU execution
-    /// and any read error leaves VRAM untouched.
+    /// Phase 1: Filter valid swaps and pre-stage ALL 3 weight slices `[gate, up, down]` into host
+    /// memory BEFORE touching GPU streams. Thus file/mmap reads never block GPU execution, and any
+    /// read error leaves VRAM untouched.
     fn prestage_rebalance_swaps(
         &self,
         plan: &RebalancePlan,
@@ -5354,8 +5361,8 @@ impl CompactedExpertStore {
         self.mailbox_armed.get()
     }
 
-    /// Arms the background mailbox server before a single-token CUDA Graph decode step when at
-    /// least one layer is compacted. No-op when all layers are full.
+    /// Arms the background mailbox server before a single-token CUDA Graph decode step with at
+    /// least one compacted layer. It is a no-op with all layers full.
     pub(crate) fn prepare_decode_step(&self) {
         if self.any_compacted()
             && !self.has_cassette_overrides()
@@ -5369,10 +5376,10 @@ impl CompactedExpertStore {
         }
     }
 
-    /// Disarms the mailbox server and validates device `ctrl[2..4]` and tiered `word` using one
-    /// coalesced pinned D2H batch and a single event wait (eliminating the two blocking
+    /// Disarms the mailbox server and checks device `ctrl[2..4]` and tiered `word` using one
+    /// coalesced pinned D2H batch and a single event wait. This eliminates the two blocking
     /// `DeviceBuffer::read_at` stream synchronizations and heap staging allocations per armed
-    /// decode step). Safe to call without a prior `stream.synchronize()` because both pinned
+    /// decode step. It is safe to call without a prior `stream.synchronize()` because both pinned
     /// copies are stream-ordered behind earlier work on `stream`.
     pub(crate) fn finish_decode_after_sync(
         &self,
@@ -5547,9 +5554,9 @@ impl CompactedExpertStore {
         })
     }
 
-    /// Ensures cold-staging banks (one per distinct quant triple among compacted layers) and,
-    /// when single-file or split multi-shard mmap is available and routing geometry matches the
-    /// mailbox protocol, the `Mailbox` + `LayerServer` are initialized.
+    /// Ensures cold-staging banks (one per distinct quant triple among compacted layers). With
+    /// available single-file or split multi-shard mmap and routing geometry matching the mailbox
+    /// protocol, it initializes `Mailbox` + `LayerServer`.
     fn ensure_cold_runtime(
         &mut self,
         ctx: &CudaContext,
@@ -5777,11 +5784,11 @@ impl CompactedExpertStore {
         }))
     }
 
-    /// Streams `(dst_slot, expert)` uploads for all 3 stacks (`gate`, `up`, `down`) using shared
-    /// double-buffered [`PinnedUploader`] when `self.async_cold_staging` is active (coalescing
-    /// contiguous `(expert, dst_slot)` runs up to `COALESCED_TRANSFER_CHUNK_BYTES` on file/mmap
-    /// reads to avoid small-copy amplification), or the same-binary synchronous control when
-    /// `FIFI_MOE_EVICT_ASYNC_STAGE=0`.
+    /// Streams `(dst_slot, expert)` uploads for all 3 stacks (`gate`, `up`, `down`). With
+    /// `self.async_cold_staging` active, it uses the shared double-buffered [`PinnedUploader`].
+    /// That path coalesces contiguous `(expert, dst_slot)` runs up to
+    /// `COALESCED_TRANSFER_CHUNK_BYTES` on file/mmap reads to avoid small-copy amplification. With
+    /// `FIFI_MOE_EVICT_ASYNC_STAGE=0`, it uses the same-binary synchronous control.
     fn upload_bank_slots(
         &self,
         ctx: &CudaContext,
@@ -6346,8 +6353,8 @@ impl CompactedExpertStore {
     /// Return semantics preserve strict controller/residency consistency:
     /// - `Ok(None)`: layer migrated and committed cleanly.
     /// - `Ok(Some(post_err))`: layer residency **committed**, then a non-fatal post-commit error
-    ///   occurred (e.g., partial tail `unmap_chunks` failure or `slot_row_dev` upload failure);
-    ///   callers MUST commit `layer_idx` into the controller before reporting `post_err`.
+    ///   occurred (e.g., partial tail `unmap_chunks` failure or `slot_row_dev` upload failure).
+    ///   Callers MUST commit `layer_idx` into the controller before reporting `post_err`.
     /// - `Err(err)`: layer did **not** commit (aborted pre-mutation or rolled back cleanly).
     fn migrate_layer(
         &mut self,
@@ -7612,12 +7619,12 @@ impl CompactedExpertStore {
         Ok(())
     }
 
-    /// Tracing: one bounded trace line naming the execution path this dispatch takes
-    /// and the active quantization policy. Off unless `FIFI_TRACE` installs a subscriber (one
-    /// atomic load per callsite when off; field values are evaluated only when enabled). It
-    /// touches no buffer and reads no device state, so it cannot change numerical results,
-    /// placement, scheduling, quantization, or routing. Enable with `FIFI_TRACE=1
-    /// FIFI_TRACE_LEVEL=trace FIFI_TRACE_TARGET=fifi::family::step::expert_store`.
+    /// Tracing: one bounded trace line naming the execution path this dispatch takes and the active
+    /// quantization policy. It stays off without a subscriber installed by `FIFI_TRACE`. Off, it
+    /// costs one atomic load per callsite. It evaluates field values only while enabled. It
+    /// touches no buffer and reads no device state. Thus it cannot change numerical results,
+    /// placement, scheduling, quantization, or routing. Enable with
+    /// `FIFI_TRACE=1 FIFI_TRACE_LEVEL=trace FIFI_TRACE_TARGET=fifi::family::step::expert_store`.
     fn trace_expert_path(path: moe::ExpertExecPath, io: &StepIo<'_>, layer: usize, rows: usize) {
         #[cfg(test)]
         PATH_NOTES.with_borrow_mut(|notes| notes.push((path, layer)));
@@ -9076,7 +9083,7 @@ impl CompactedExpertStore {
 /// Extracts owned `[gate, up, down]` [`NativeWeight`]s from a full-depth [`ExpertBank`].
 ///
 /// Since `ExpertBank` keeps its fields private, we reconstruct the full stacks via `into_stacks`
-/// when available (added cleanly in `expert_bank.rs`).
+/// where available (added cleanly in `expert_bank.rs`).
 fn bank_into_stacks(
     bank: ExpertBank,
     _ctx: &CudaContext,

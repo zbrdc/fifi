@@ -1,10 +1,10 @@
 //! Portable host-backed recurrent and attention KV state over canonical [`StepStateLayout`].
 //!
-//! Owns F32 recurrent convolution rings (`RecurrentKind::DeltaNet`, `RecurrentKind::Mamba`, or
-//! `RecurrentKind::Conv`), recurrent state records, and per-visit F32 attention key and optional
-//! value planes (including single-plane latent MLA visits where `v_format` is `None` and sliding
-//! window rings). Exports and imports self-contained [`StateSnapshot`] payloads under the shared
-//! `step-state-v2` layout contract with zero device types.
+//! Owns F32 recurrent convolution rings (`RecurrentKind::DeltaNet`, `RecurrentKind::Mamba`,
+//! or `RecurrentKind::Conv`) and recurrent state records. It also owns per-visit F32 attention key
+//! and optional value planes. Those planes include sliding window rings and single-plane latent MLA
+//! visits where `v_format` is `None`. Exports and imports self-contained [`StateSnapshot`] payloads
+//! under the shared `step-state-v2` layout contract with zero device types.
 
 use std::sync::{Arc, OnceLock};
 
@@ -130,7 +130,8 @@ pub(crate) struct HostStepState {
     rings: Vec<Vec<f32>>,
     records: Vec<Vec<f32>>,
     visits: Vec<HostVisitPlanes>,
-    /// KVQ code pages of the sealed rows, present only when the switch or a builder asks.
+    /// KVQ code pages of the sealed rows. They are present only on request from the switch
+    /// or a builder.
     derived: Option<DerivedStore>,
     ledger_hold: OnceLock<HostStepLedgerHold>,
 }
@@ -374,9 +375,9 @@ fn read_f32_le_into(
 }
 
 impl HostStepState {
-    /// Allocates zero-initialized F32 recurrent slots and per-visit KV planes for `layout`,
-    /// failing closed via [`ResourceLedger::try_reserve`] when physical headroom cannot cover
-    /// the standalone host buffers.
+    /// Allocates zero-initialized F32 recurrent slots and per-visit KV planes for `layout`.
+    /// Without enough physical headroom for the standalone host buffers, it fails closed
+    /// via [`ResourceLedger::try_reserve`].
     pub(crate) fn try_new_with_ledger(
         layout: StepStateLayout,
         ledger: &Arc<ResourceLedger>,
@@ -643,9 +644,9 @@ impl HostStepState {
         Ok(next)
     }
 
-    /// Fits the derived pages of every full-history visit over the chunks sealed since the
-    /// last call. Sliding-window visits hold ring cells, not logical rows, and are not
-    /// derived. A refused fit is counted in the store; the exact state is untouched.
+    /// Fits the derived pages of every full-history visit over the chunks sealed since the last
+    /// call. Sliding-window visits hold ring cells, not logical rows, and are not derived. The
+    /// store counts a refused fit. The exact state stays untouched.
     fn fit_derived_pages(&mut self) {
         let Self {
             derived,

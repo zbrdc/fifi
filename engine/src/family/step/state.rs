@@ -54,8 +54,8 @@ pub(crate) struct VisitStateSpec {
 }
 
 impl VisitStateSpec {
-    /// True when either the key or value plane of this visit uses a quantized/packed
-    /// representation rather than floating-point (`F16`/`BF16`/`F32`).
+    /// True for a visit whose key or value plane uses a quantized/packed representation rather
+    /// than floating-point (`F16`/`BF16`/`F32`).
     pub(crate) const fn is_quantized(&self) -> bool {
         if !self.k_format.is_float() {
             return true;
@@ -101,15 +101,14 @@ impl VisitStateSpec {
 
 pub(crate) struct State<B = DefaultBuffer> {
     rows: usize,
-    /// Contract 4 session-state epoch: advanced through `State::lifecycle(StateTransition)`
-    /// by every rewind, rollback, restore or reset; never by a capacity growth or a backing
-    /// replacement, and read at a checkpoint.
+    /// Contract 4 session-state epoch. Every rewind, rollback, restore, or reset advances it
+    /// through `State::lifecycle(StateTransition)`. Capacity growth and backing replacement never
+    /// advance it. Checkpoints read it.
     epoch: std::sync::atomic::AtomicU64,
     /// Contract 4: the kind that last advanced the epoch (0 = untouched).
     last_transition: std::sync::atomic::AtomicU8,
-    /// Contract 4 backing generation: advanced when the physical buffers behind the state are
-    /// replaced (a capacity growth) while the rows keep their computational identity and
-    /// lifecycle epoch.
+    /// Contract 4 backing generation. Advances on replacement of the state's physical buffers (a
+    /// capacity growth) while rows keep their computational identity and lifecycle epoch.
     backing: std::sync::atomic::AtomicU64,
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
@@ -146,17 +145,20 @@ pub(crate) struct State<B = DefaultBuffer> {
     record: Option<B>,
     keys: Vec<B>,
     values: Vec<Option<B>>,
-    /// Pooled indexer keys per attention slot (`f32 [cap_blocks][idx_dim]`, `None` when dense).
+    /// Pooled indexer keys per attention slot (`f32 [cap_blocks][idx_dim]`, or `None` for
+    /// dense layers).
     index_keys: Vec<Option<B>>,
     /// The open-block raw-key rings of every sparse visit, laid out in visit order.
     raw_rings: Option<B>,
-    /// 16-byte sentinel buffer when attention KV planes live in an external shared [`GpuKvBlockPool`].
+    /// 16-byte sentinel buffer for attention KV planes living in an external
+    /// shared [`GpuKvBlockPool`].
     external_kv: Option<B>,
-    /// True when linear attention KV planes hold a physical ring buffer for derived attention
-    /// (`meta.physical_rows < self.rows`, `Cache.window == None`, `Cache.ring == meta.physical_rows`).
+    /// True for linear attention KV planes holding a physical ring buffer for derived attention
+    /// (`meta.physical_rows < self.rows`, `Cache.window == None`,
+    /// `Cache.ring == meta.physical_rows`).
     derived_ring: bool,
-    /// Reserved logical row ceiling and authoritative `ResourceLedgerVmmHooks` when global F16 KV
-    /// planes use elastic stock-driver CUDA VMM backing.
+    /// Reserved logical row ceiling and authoritative `ResourceLedgerVmmHooks` for global F16 KV
+    /// planes using elastic stock-driver CUDA VMM backing.
     #[cfg(feature = "native-cuda")]
     vmm_f16: Option<StateVmmF16Meta>,
 }
@@ -286,9 +288,9 @@ impl<B> State<B> {
         })
     }
 
-    /// Allocates recurrent and metadata state with linear attention KV planes physically bounded
-    /// to `physical_rows` (`<= layout.rows()`), separating logical context capacity (`self.rows`)
-    /// from GPU hot-pool allocation without allocating a temporary dense full-context buffer.
+    /// Allocates recurrent and metadata state with linear attention KV planes physically bounded to
+    /// `physical_rows` (`<= layout.rows()`). Separates logical context capacity (`self.rows`) from
+    /// GPU hot-pool allocation without allocating a temporary dense full-context buffer.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn from_layout_bounded_kv<A: Alloc<Buf = B>>(
         a: &A,
@@ -299,8 +301,8 @@ impl<B> State<B> {
     }
 
     /// Allocates recurrent and metadata state with linear attention KV planes backed by a fixed
-    /// circular ring of `ring_rows` (`<= layout.rows()`) for `FIFI_KVQ_DERIVED_STATE=1` while
-    /// keeping `self.rows()` as the logical context capacity and `Cache.window == None`.
+    /// circular ring of `ring_rows` (`<= layout.rows()`) for `FIFI_KVQ_DERIVED_STATE=1`. Keeps
+    /// `self.rows()` as the logical context capacity and `Cache.window == None`.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn from_layout_derived_ring_kv<A: Alloc<Buf = B>>(
         a: &A,
@@ -441,8 +443,8 @@ impl<B> State<B> {
         })
     }
 
-    /// Allocates the zeroed per-visit state described by a validated [`StepStateLayout`].
-    /// Verifies layout invariants before allocating so planners and state buffers cannot drift.
+    /// Allocates the zeroed per-visit state described by a validated [`StepStateLayout`]. Validates
+    /// layout invariants before allocating so planners and state buffers cannot drift.
     pub(crate) fn from_layout<A: Alloc<Buf = B>>(
         a: &A,
         layout: &StepStateLayout,
@@ -450,8 +452,8 @@ impl<B> State<B> {
         Self::from_layout_with_kv_backing(a, layout, StandaloneKvBacking::Owned)
     }
 
-    /// Allocates recurrent and metadata state while leaving per-visit attention KV planes backed
-    /// by an external shared physical block pool (0 bytes of per-session private KV allocation).
+    /// Allocates recurrent and metadata state with per-visit attention KV planes backed by an
+    /// external shared physical block pool. Uses 0 bytes of per-session private KV allocation.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn from_layout_external_kv<A: Alloc<Buf = B>>(
         a: &A,
@@ -462,7 +464,7 @@ impl<B> State<B> {
 
     /// Shared standalone-state construction for private owned KV planes and externally pooled KV
     /// planes. Both modes allocate the same validated recurrent state, visit metadata, indexer
-    /// keys and raw rings; only private K/V planes and the external-pool guard differ.
+    /// keys, and raw rings. Only private K/V planes and the external-pool guard differ.
     fn from_layout_with_kv_backing<A: Alloc<Buf = B>>(
         a: &A,
         layout: &StepStateLayout,
@@ -533,25 +535,26 @@ impl<B> State<B> {
         })
     }
 
-    /// True when linear attention KV planes back a fixed circular ring for derived attention.
+    /// True for linear attention KV planes backing a fixed circular ring for derived attention.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn is_derived_ring(&self) -> bool {
         self.derived_ring
     }
 
-    /// Updates logical sequence capacity metadata in O(1) when physical ring capacity is fixed.
+    /// Updates logical sequence capacity metadata in O(1) for fixed physical ring capacity.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn set_logical_rows(&mut self, rows: usize) {
         self.rows = rows;
     }
 
-    /// True when attention KV planes live in an external shared block pool rather than `self.keys`.
+    /// True for attention KV planes living in an external shared block pool rather
+    /// than `self.keys`.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn is_external_kv(&self) -> bool {
         self.external_kv.is_some()
     }
 
-    /// Updates logical sequence capacity metadata in O(1) when KV planes are externally pooled.
+    /// Updates logical sequence capacity metadata in O(1) for externally pooled KV planes.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn set_external_kv_rows(&mut self, rows: usize) {
         self.rows = rows;
@@ -589,10 +592,10 @@ impl<B> State<B> {
         )
     }
     /// Contract 4 lifecycle gate: the one place the session-state epoch advances. A rewind,
-    /// rollback, restore or reset passes here once, when it starts to write, so a transition
-    /// that fails part-way leaves a state no checkpoint of its origin can be equated with
-    /// (S5). A transition rejected before it writes does not pass here. Capacity growth does
-    /// not pass here either: it is computationally transparent and keeps the epoch.
+    /// rollback, restore, or reset passes here once as it starts to write. Thus a transition
+    /// that fails part-way leaves a state no checkpoint of its origin can be equated with (S5). A
+    /// transition rejected before it writes does not pass here. Capacity growth does not pass here
+    /// either: it is computationally transparent and keeps the epoch.
     pub(crate) fn lifecycle(&self, transition: StateTransition) {
         self.last_transition
             .store(transition as u8, std::sync::atomic::Ordering::Relaxed);
@@ -657,8 +660,8 @@ impl<B> State<B> {
             .ok_or_else(|| Self::missing("attention visit"))
     }
 
-    /// True when at least one attention visit carries a quantized or packed KV plane (requiring
-    /// f32 post-RoPE scratch rows even when other visits stay F16).
+    /// True for states with at least one attention visit carrying a quantized or packed KV plane.
+    /// That requires f32 post-RoPE scratch rows even with other visits staying F16.
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         allow(
@@ -741,7 +744,7 @@ impl<B> State<B> {
         })
     }
 
-    /// Recurrent convolution ring buffer, if this state carries recurrent visits.
+    /// Optional recurrent convolution ring buffer for states carrying recurrent visits.
     #[cfg_attr(
         not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
         allow(dead_code, reason = "used by streaming Metal persistence")
@@ -750,7 +753,7 @@ impl<B> State<B> {
         self.ring.as_ref()
     }
 
-    /// Recurrent state record buffer, if this state carries recurrent visits.
+    /// Optional recurrent state record buffer for states carrying recurrent visits.
     #[cfg_attr(
         not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
         allow(dead_code, reason = "used by streaming Metal persistence")
@@ -830,8 +833,8 @@ impl<B> State<B> {
         Ok(ring_off..ring_off + indexer.raw_ring_bytes()?)
     }
 
-    /// The buffers a sequence cannot cut back to an earlier position: the rings, the records and
-    /// the indexer's raw rings (the open block's keys are written before the block completes).
+    /// The buffers a sequence cannot cut back to an earlier position: the rings, the records,
+    /// and the indexer's raw rings. The open block's keys are written before the block completes.
     pub(crate) fn running(&self) -> impl Iterator<Item = &B> {
         self.ring
             .iter()
@@ -1068,10 +1071,10 @@ impl State<crate::kernels::metal::DeviceBuffer> {
     }
 
     /// Reallocates carried state on Metal unified memory to `layout`. Keeps recurrent slots, full
-    /// sliding-window rings, and the first `fed` rows of each linear attention plane (`F16` or
-    /// `Int8G32` K+V planes, or `F16` single-plane states, with no KV transform). Also carries
-    /// matching QSA indexer key planes and open-block raw rings. Leaves slack above `fed` zeroed.
-    /// Keeps the lifecycle epoch and advances the backing generation.
+    /// sliding-window rings, and the first `fed` rows of each linear attention plane. Supported
+    /// planes are `F16` or `Int8G32` K+V planes, and `F16` single-plane states, with no KV
+    /// transform. Also carries matching QSA indexer key planes and open-block raw rings. Leaves
+    /// slack above `fed` zeroed. Keeps the lifecycle epoch and advances the backing generation.
     pub(crate) fn grow_metal(
         &self,
         ctx: &crate::kernels::metal::MetalContext,
@@ -1850,9 +1853,9 @@ impl<B: SnapshotBuf> State<B> {
         }
     }
 
-    /// Refuses a snapshot of `fed` positions that this state cannot give: derived-ring KV
-    /// backing, more positions than it holds, unsupported KV formats, invalid sliding-window
-    /// slack, or internal metadata drift.
+    /// Refuses a snapshot of `fed` positions that this state cannot give. Rejected cases include
+    /// derived-ring KV backing, counts above capacity, unsupported KV formats, invalid
+    /// sliding-window slack, or internal metadata drift.
     fn check_snapshot(&self, fed: usize, rollback_slack: usize) -> Result<(), EngError> {
         if self.derived_ring {
             return Err(EngError::BadRequest(
@@ -1938,10 +1941,10 @@ impl<B: SnapshotBuf> State<B> {
         Ok(())
     }
 
-    /// Validates that `snap` can be restored into `self` at `target_fed` (`<= snap.fed`),
-    /// explicitly refusing derived-ring KV backing and any mismatch in recurrent kind, ring/record
-    /// byte size, position encoding, visit count, head geometry, KV format, window length, ring
-    /// capacity, or uncovered shortened restore.
+    /// Validates that `snap` can be restored into `self` at `target_fed` (`<= snap.fed`). Refuses
+    /// derived-ring KV backing and mismatches in recurrent kind, ring/record byte size, position
+    /// encoding, or visit count. Also refuses mismatches in head geometry, KV format, window
+    /// length, ring capacity, or uncovered shortened restore.
     fn validate_import(&self, snap: &StateSnapshot, target_fed: usize) -> Result<(), EngError> {
         if self.derived_ring {
             return Err(EngError::BadRequest(
@@ -2272,7 +2275,7 @@ impl State<DefaultBuffer> {
         self.indexer_cache_for::<DefaultDevice>(slot)
     }
 
-    /// The ring and record buffers of delta-rule or Mamba-2 visits, if the model has any.
+    /// The optional ring and record buffers of delta-rule or Mamba-2 visits.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn delta_buffers_opt(&self) -> Option<(&DefaultBuffer, &DefaultBuffer)> {
         match (&self.ring, &self.record) {
@@ -2281,7 +2284,7 @@ impl State<DefaultBuffer> {
         }
     }
 
-    /// The raw indexer ring buffer of sparse-attention visits, if the layout carries one.
+    /// The optional raw indexer ring buffer of sparse-attention visits carried by the layout.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn raw_rings_opt(&self) -> Option<&DefaultBuffer> {
         self.raw_rings.as_ref()
@@ -2332,7 +2335,7 @@ impl State<DefaultBuffer> {
         (global_kv, swa_kv, recurrent)
     }
 
-    /// True when this state's global F16 attention KV planes use elastic CUDA VMM backing.
+    /// True for states whose global F16 attention KV planes use elastic CUDA VMM backing.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn is_vmm_f16(&self) -> bool {
         self.vmm_f16.is_some()
@@ -2344,7 +2347,7 @@ impl State<DefaultBuffer> {
         self.vmm_f16.as_ref().map_or(self.rows, |m| m.max_rows)
     }
 
-    /// Authoritative `ResourceOwnerId` bound to this state's VMM F16 hooks when VMM-backed.
+    /// Authoritative `ResourceOwnerId` bound to this state's VMM F16 hooks for VMM-backed states.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn vmm_f16_owner(
         &self,
@@ -2399,9 +2402,9 @@ impl State<DefaultBuffer> {
     /// Allocates a CUDA [`State`] whose global `F16` attention KV planes (`[pos][n_kv_head][D]`)
     /// use elastic stock-driver CUDA VMM backing bound to mandatory [`ResourceLedgerVmmHooks`].
     ///
-    /// Probes runtime VMM capability and granularity and falls back cleanly to conventional
-    /// `State::from_layout` (recording the structured [`VmmFallbackDecision`]) whenever
-    /// `FIFI_CUDA_VMM` is off, rolled back with `=0`, or unsupported on the active device.
+    /// Probes runtime VMM capability and granularity. For `FIFI_CUDA_VMM` off, rolled back with
+    /// `=0`, or unsupported on the active device, this method falls back cleanly to conventional
+    /// `State::from_layout`. It also records the structured [`VmmFallbackDecision`].
     #[cfg(feature = "native-cuda")]
     pub(crate) fn from_layout_vmm_f16(
         ctx: &crate::kernels::cuda::CudaContext,
@@ -2909,14 +2912,14 @@ impl State<DefaultBuffer> {
 
     /// Returns exact global-attention KV plus QSA indexer key bytes per logical cell.
     #[cfg(feature = "native-cuda")]
-    /// Whether any KV block is shared with another owner through the external block pool, in which
-    /// case physical bytes must be counted once and this state alone cannot state occupancy.
+    /// Whether any KV block is shared with another owner through the external block pool. In
+    /// that case, physical bytes must be counted once and this state alone cannot state occupancy.
     pub(crate) fn shares_blocks(&self) -> bool {
         self.external_kv.is_some()
     }
 
-    /// Bytes of global KV backing that hold materialized state for `materialized_rows` positions,
-    /// from this state's own visit layout. `None` when a visit's layout cannot be resolved, so an
+    /// Bytes of global KV backing holding materialized state for `materialized_rows` positions from
+    /// this state's own visit layout. Returns `None` for any unresolvable visit layout so an
     /// unknown figure stays unknown instead of becoming zero.
     pub(crate) fn global_kv_occupied_bytes(&self, materialized_rows: usize) -> Option<u64> {
         let mut total = 0u64;
@@ -3048,7 +3051,7 @@ impl State<DefaultBuffer> {
         Ok(grown)
     }
 
-    /// Checks that `grown` keeps the same fixed buffers and per-visit geometry as `self`.
+    /// Validates that `grown` keeps the same fixed buffers and per-visit geometry as `self`.
     #[cfg(feature = "native-cuda")]
     fn validate_grow_layout(&self, grown: &Self) -> Result<(), EngError> {
         if self.ring.as_ref().map(|b| b.bytes()) != grown.ring.as_ref().map(|b| b.bytes())
@@ -3231,8 +3234,8 @@ impl State<DefaultBuffer> {
     }
 
     /// Restores a host [`StateSnapshot`] into this device state on `stream` at `snap.fed()`.
-    /// Checks layout compatibility before enqueueing any device write, and zeroes the state if a
-    /// write fails mid-way so partial bytes cannot be observed.
+    /// Validates layout compatibility before enqueueing any device write. On a mid-way write
+    /// failure, zeroes the state so partial bytes cannot be observed.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn import_cuda_snapshot(
         &self,
@@ -3339,7 +3342,7 @@ impl State<DefaultBuffer> {
     }
 }
 
-/// Checks one KV plane buffer's format, sub-region offsets, and physical or logical byte size.
+/// Validates one KV plane buffer's format, sub-region offsets, and physical or logical byte size.
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
@@ -3372,7 +3375,7 @@ fn check_snapshot_plane_layout<B: SnapshotBuf>(
     Ok(())
 }
 
-/// Checks compatibility of one snapshot visit against `dst_spec` before restore.
+/// Validates compatibility of one snapshot visit against `dst_spec` before restore.
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
@@ -3547,10 +3550,10 @@ pub(crate) const SNAPSHOT_STAGE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Bounded double-buffered page-locked host staging for stream-ordered CUDA snapshot transfers.
 ///
-/// Uses two [`PinnedBuf`] slots paired with [`DeviceEvent`] fences so CPU memcpy overlaps with
-/// PCIe DMA while strictly bounding pinned host memory (16 MiB total) regardless of context
-/// length or session count. Dropping while a transfer is pending waits on the device via
-/// [`PinnedBuf::drop`], preventing use-after-free or pinned leaks on cancellation/error.
+/// Uses two [`PinnedBuf`] slots paired with [`DeviceEvent`] fences so CPU memcpy overlaps with PCIe
+/// DMA. Strictly bounds pinned host memory (16 MiB total) regardless of context length or session
+/// count. Dropping during a pending transfer waits on the device via [`PinnedBuf::drop`],
+/// preventing use-after-free or pinned leaks on cancellation or error.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct SnapshotStage {
     slots: [crate::kernels::cuda::PinnedBuf; 2],
@@ -3584,9 +3587,9 @@ impl SnapshotStage {
         })
     }
 
-    /// Copies `spans`, in order, into `data` through the two page-locked slots: a slot fills
-    /// chunk by chunk behind the work queued on `stream`, records its completion event when it
-    /// is full or at the end, and its bytes move into `data` while the other slot fills.
+    /// Copies `spans` in order into `data` through the two page-locked slots. A slot fills chunk by
+    /// chunk behind the work queued on `stream`. At full capacity or at the end, the slot records
+    /// its completion event. Its bytes move into `data` while the other slot fills.
     pub(crate) fn export_spans(
         &mut self,
         ctx: &crate::kernels::cuda::CudaContext,
@@ -3820,10 +3823,10 @@ impl State {
         self.import_cuda_snapshot_staged_at(ctx, stream, stage, snap, snap.fed)
     }
 
-    /// Restores a host [`StateSnapshot`] into this CUDA [`State`] at `target_fed` (`<= snap.fed()`)
-    /// using double-buffered page-locked async H2D staging (`ctx.copy_from_pinned` + per-chunk
-    /// [`DeviceEvent`]), pipelining host memcpy with PCIe DMA while resetting device state cleanly
-    /// on error.
+    /// Restores a host [`StateSnapshot`] into this CUDA [`State`] at `target_fed`
+    /// (`<= snap.fed()`). Uses double-buffered page-locked async H2D staging
+    /// (`ctx.copy_from_pinned` + per-chunk [`DeviceEvent`]). Pipelines host memcpy with PCIe DMA
+    /// and resets device state cleanly on error.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn import_cuda_snapshot_staged_at(
         &self,
@@ -3972,9 +3975,9 @@ struct OwnedSnapshotSpan {
 
 /// Incremental, stream-ordered H2D upload of a [`StateSnapshot`] using [`SnapshotStage`].
 ///
-/// Advances in bounded `max_chunks` slices on a dedicated CUDA copy stream so active decode
-/// streams on the compute stream proceed without blocking; records a [`DeviceEvent`] handoff
-/// on completion and cleanly drains/resets on abort or error.
+/// Advances in bounded `max_chunks` slices on a dedicated CUDA copy stream so active decode streams
+/// on the compute stream proceed without blocking. Records a [`DeviceEvent`] handoff on completion.
+/// Cleanly drains/resets on abort or error.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct AsyncSnapshotImport {
     data: std::rc::Rc<Vec<u8>>,
@@ -3985,7 +3988,7 @@ pub(crate) struct AsyncSnapshotImport {
     in_flight: [bool; 2],
     cur: usize,
     /// Contract 4: the backing generation whose buffers the spans' device offsets were planned
-    /// against; a state of another generation refuses every further step.
+    /// against. A state of another generation refuses every further step.
     backing: u64,
 }
 
@@ -3995,32 +3998,32 @@ impl AsyncSnapshotImport {
         self.fed
     }
 
-    /// Whether staging slot `slot_idx` still holds a transfer this import has to see finished:
-    /// one it enqueued itself, or one left behind by an import that was dropped or refused.
+    /// Whether staging slot `slot_idx` still holds a transfer this import must see finished. Covers
+    /// transfers enqueued by this import or left behind by a dropped or refused import.
     fn busy(stage: &SnapshotStage, in_flight: &[bool; 2], slot_idx: usize) -> bool {
         in_flight[slot_idx] || stage.slots[slot_idx].pending_stream().is_some()
     }
 
     /// Advances the H2D upload by at most `max_chunks` pinned staging chunks on `copy_stream`.
     ///
-    /// - When `blocking` is `false` (active concurrent decode): polls completion non-blockingly
-    ///   with `PinnedBuf::try_wait` and submits only into already-free slots, never blocking the
-    ///   host thread on DMA.
-    /// - When `blocking` is `true` (solo uncontended restore): pumps all remaining chunks
+    /// - For `blocking` set to `false` (active concurrent decode): polls non-blockingly with
+    ///   `PinnedBuf::try_wait` and fills only already-free slots. Never blocks the host thread
+    ///   on DMA.
+    /// - For `blocking` set to `true` (solo uncontended restore): pumps all remaining chunks
     ///   back-to-back on `copy_stream` to completion without inter-tick latency.
     ///
-    /// Returns `Ok(true)` once every span has been copied and both staging slots are released;
-    /// callers must then fence the compute stream behind `copy_stream` via a [`DeviceEvent`].
+    /// Returns `Ok(true)` after every span is copied and both staging slots are released. Callers
+    /// must then fence the compute stream behind `copy_stream` via a [`DeviceEvent`].
     ///
     /// Contract 4: the spans carry device offsets planned against the buffers of one backing
-    /// generation. When the state has grown or its attend cache was replaced since the import
-    /// began, every further [`Self::step`] fails closed with [`EngError::BadRequest`] before any
-    /// DMA is enqueued. Chunks enqueued by earlier steps target the buffers they were planned
-    /// for; the caller owns those buffers until its fence behind `copy_stream` has passed, so a
-    /// consumer that may replace the backing finishes, cancels or drops the import and fences
-    /// first. Dropping needs no cleanup of the staging slots: the next import's [`Self::step`]
-    /// reclaims a slot any earlier import left in flight once the event recorded behind its
-    /// chunk has completed, and never writes into one before that.
+    /// generation. After state growth or attend-cache replacement since the import started, every
+    /// further [`Self::step`] fails closed with [`EngError::BadRequest`] before any DMA is
+    /// enqueued. Chunks enqueued by earlier steps target the buffers they were planned for. The
+    /// caller owns those buffers until its fence behind `copy_stream` has passed. So a consumer
+    /// that may replace the backing finishes, cancels, or drops the import and fences first.
+    /// Dropping needs no cleanup of the staging slots. The next import's [`Self::step`] reclaims
+    /// any in-flight slot after the event recorded behind its chunk completes. It never writes into
+    /// that slot before completion.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self,
@@ -4162,8 +4165,8 @@ impl AsyncSnapshotImport {
         res
     }
 
-    /// Cancels an in-flight import safely: waits for any at-most-2 pending pinned chunks to finish
-    /// on `copy_stream`, fences `compute_stream` behind `copy_stream`, and resets `state` so no
+    /// Cancels an in-flight import safely. Waits for any at-most-2 pending pinned chunks to finish
+    /// on `copy_stream`. Fences `compute_stream` behind `copy_stream` and resets `state` so no
     /// partially written KV/DeltaNet data can be observed.
     pub(crate) fn abort(
         &mut self,
@@ -4184,11 +4187,11 @@ impl AsyncSnapshotImport {
     }
 }
 
-/// Owns the lazily allocated double-buffered pinned snapshot stage, dedicated copy stream, and
-/// handoff fence used by CUDA device steps (`LoopStep`) to overlap snapshot DMA
-/// with compute while preventing concurrent stage aliasing.
+/// Owns the lazily allocated double-buffered pinned snapshot stage, dedicated copy stream,
+/// and handoff fence. CUDA device steps (`LoopStep`) use them to overlap snapshot DMA with compute
+/// and prevent concurrent stage aliasing.
 ///
-/// Field drop order places GPU fences/streams alongside the pinned stage; callers must declare
+/// Field drop order places GPU fences/streams alongside the pinned stage. Callers must declare
 /// `AsyncStageOwner` before `ctx: Rc<CudaContext>` so resources tear down before the context.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct AsyncStageOwner {
@@ -4361,8 +4364,8 @@ impl AsyncStageOwner {
         self.synchronize_copy_stream()
     }
 
-    /// Synchronizes the dedicated async H2D `copy_stream` whenever allocated so VRAM reclamation,
-    /// expert compaction, or progressive KV growth never races against an active or recently
+    /// Synchronizes an allocated dedicated async H2D `copy_stream`. Prevents VRAM reclamation,
+    /// expert compaction, or progressive KV growth from racing against an active or recently
     /// aborted copy-stream transfer.
     pub(crate) fn synchronize_copy_stream(&self) -> Result<(), EngError> {
         if let Some(copy_stream) = self.copy_stream.borrow().as_ref() {
@@ -4486,8 +4489,8 @@ pub(crate) fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
 /// On-device per-row recurrent checkpoints for multi-row speculative verification.
 ///
 /// Stores `max_drafts` full copies of `State`'s recurrent `ring` and `record` buffers in VRAM.
-/// During an `m`-row verify walk (`m <= max_drafts + 1`), slot `r` (`0 <= r < m - 1`) snapshots
-/// the recurrent state right after row `r` for DeltaNet and Mamba-2 layers. On partial
+/// During an `m`-row verification walk (`m <= max_drafts + 1`), slot `r` (`0 <= r < m - 1`)
+/// snapshots the recurrent state right after row `r` for DeltaNet and Mamba-2 layers. On partial
 /// acceptance of `kept_rows < m`, restoring `kept_rows - 1` is two async device-to-device copies
 /// with zero host roundtrip and zero trunk replay. States carrying QSA `raw_rings` or recurrent
 /// kinds without per-row checkpointing decline allocation so callers keep host snapshot replay.
@@ -4495,8 +4498,8 @@ pub(crate) fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
 pub(crate) struct RunningCheckpoints {
     rings: Vec<crate::kernels::cuda::DeviceBuffer>,
     records: Vec<crate::kernels::cuda::DeviceBuffer>,
-    /// Contract 4: the backing generation this set was sized for, exposed for lifecycle checks
-    /// and diagnostics; [`Self::restore`] enforces exact ring and record byte-size equality.
+    /// Contract 4: the backing generation this set was sized for, exposed for lifecycle validation
+    /// and diagnostics. [`Self::restore`] enforces exact ring and record byte-size equality.
     backing: u64,
 }
 
@@ -4627,14 +4630,14 @@ impl RunningCheckpoints {
     }
 }
 
-/// Contract 4 lifecycle transition: what changes the state's content. The kind is recorded by
-/// [`State::lifecycle`] beside the epoch it advances, so a reader can tell which transition
-/// produced the current state, not only that there was one.
+/// Contract 4 lifecycle transition: what changes the state's content. [`State::lifecycle`] records
+/// the kind beside the epoch it advances. Thus a reader can tell which transition produced the
+/// current state, not only that one occurred.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StateTransition {
     /// Rows and running state go back to an earlier checkpoint (`step::keep::put_back`).
     Rewind = 1,
-    /// A verify window's discarded rows are rolled back from a running-state checkpoint.
+    /// A verification window's discarded rows roll back from a running-state checkpoint.
     Rollback = 2,
     /// Content comes in from a snapshot (a parked session, a copy-on-write fixed import, a
     /// staged or an asynchronous restore).

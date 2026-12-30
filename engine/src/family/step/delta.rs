@@ -1,13 +1,13 @@
 //! The delta-rule mixer of a visit.
 //!
-//! Projections write the query, key, value and gate inputs of every row into one strided row. A
-//! short causal convolution over its first columns carries its last inputs in a ring, the delta
-//! rule updates the layer's record and reads it, and an output projection returns to the hidden
-//! width. A layer follows one of two rules. With one decay and one write strength per head, a
-//! fused projection writes the inputs and a second one the strengths, one row runs the one-step
-//! rule and a chunk the scan that walks its rows in order. With one decay per key channel, the
-//! query, key and value have a projection each, low-rank projections write the decay and the
-//! strengths, and every chunk runs the scan.
+//! Projections write the query, key, value, and gate inputs of every row into one strided row. A
+//! short causal convolution over its first columns carries its last inputs in a ring. The delta
+//! rule updates the layer's record and reads it. An output projection returns to the hidden width.
+//! A layer follows one of two rules. With one decay and one write strength per head, a fused
+//! projection writes the inputs and a second writes the strengths. In that rule, one row runs the
+//! one-step rule, and a chunk runs the scan that walks its rows in order. With one decay per key
+//! channel, the query, key, and value each have a projection. In that rule, low-rank projections
+//! write the decay and the strengths, and every chunk runs the scan.
 
 use super::conv::{self, Ring as ConvRing, StridedRows, Variant as ConvVariant};
 use super::rows::{DefaultDevice, Device, Map, Out, Rows, StepIo};
@@ -89,10 +89,10 @@ impl<D: Device> Copy for Delta<'_, D> {}
 
 /// How a layer forms its decay and its write strength.
 pub(crate) enum Rule<'a, D: Device = DefaultDevice> {
-    /// One decay and one write strength per value head. The input projections write one row
-    /// side by side, in this order: the query, key and value inputs, the gate input, the write
-    /// logit and the decay logit of every head. A file stores them as two matrices (the first
-    /// four fused, the two logits fused) or as four.
+    /// One decay and one write strength per value head. The input projections write one row side by
+    /// side in order. The fields are the query, key, and value inputs, the gate input, the write
+    /// logit, and the decay logit of every head. A file stores them as two matrices (the first four
+    /// fused, the two logits fused) or as four.
     Heads { inputs: [Option<&'a D::Weight>; 4] },
     /// One decay per key channel.
     Channels(Channels<'a, D>),
@@ -997,12 +997,12 @@ fn mix_householder<D: Device>(
     }
 }
 
-/// CUDA-only variant of [`mix`] for multi-row speculative verify windows (`n > 1`) that runs
-/// input and output projections batched across all `n` rows and steps the causal convolution and
-/// delta recurrence one row at a time, so each row has the bits of a one-row step. A walk that
-/// keeps per-row checkpoints passes them and `state` is snapshotted after rows `0..n - 1`, so
-/// partial acceptance rolls back on-device with zero trunk replay; a walk without them passes
-/// `None` and nothing is kept.
+/// CUDA-only variant of [`mix`] for multi-row speculative verify windows (`n > 1`). It batches
+/// input and output projections across all `n` rows. It steps the causal convolution and delta
+/// recurrence one row at a time, so each row has the bits of a one-row step. A walk that keeps
+/// per-row checkpoints passes them. With checkpoints, the call snapshots `state` after rows
+/// `0..n - 1`, so partial acceptance rolls back on-device with zero trunk replay. A walk without
+/// checkpoints passes `None`, and nothing is kept.
 #[cfg(feature = "native-cuda")]
 #[allow(
     dead_code,

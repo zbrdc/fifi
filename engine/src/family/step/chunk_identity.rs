@@ -1,8 +1,9 @@
 //! Causal rolling-prefix KV chunk identity and per-block dirty-version tracking.
 //!
-//! Binds every parked or peer-cached KV block to its full causal prefix, model/tokenizer/adapter/
-//! layout/tenant namespace, and recurrent basis, and maintains a monotonic per-block version so
-//! modified, appended, overwritten, or truncated hot blocks never match stale cached copies.
+//! Binds every parked or peer-cached KV block to its full causal prefix,
+//! model/tokenizer/adapter/layout/tenant namespace, and recurrent basis. This module maintains a
+//! monotonic per-block version so modified, appended, overwritten, or truncated hot blocks never
+//! match stale cached copies.
 
 use sha2::{Digest, Sha256};
 
@@ -36,7 +37,8 @@ pub(crate) fn tenant_scope_digest(scope: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Returns `[0u8; 32]` when unscoped (`None` or empty), or [`tenant_scope_digest`] otherwise.
+/// Returns `[0u8; 32]` for unscoped input (`None` or empty). Otherwise returns
+/// [`tenant_scope_digest`].
 pub(crate) fn optional_tenant_scope_digest(scope: Option<&str>) -> [u8; 32] {
     scope
         .filter(|s| !s.is_empty())
@@ -57,8 +59,9 @@ pub(crate) fn park_template_digest(
     h.finalize().into()
 }
 
-/// Domain-separated `(tokenizer_digest, adapter_digest)` derived from [`crate::tokenizer::TokenizerIdentity`]
-/// and an optional GGUF tokenizer header digest (`[0u8; 32]` when absent).
+/// Domain-separated `(tokenizer_digest, adapter_digest)` derived from
+/// [`crate::tokenizer::TokenizerIdentity`] and an optional GGUF tokenizer header digest
+/// (`[0u8; 32]` for an absent header).
 pub(crate) fn step_text_digests(
     gguf_tok_digest: [u8; 32],
     text_identity: &crate::tokenizer::TokenizerIdentity,
@@ -263,12 +266,12 @@ pub(crate) fn raw_embed_digest(embed_row: &[f32]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Domain-separated initial recurrent-state basis when GDN/conv state starts zeroed.
+/// Domain-separated initial recurrent-state basis for zeroed initial GDN/conv state.
 pub(crate) fn gdn_zero_basis() -> [u8; 32] {
     Sha256::digest(GDN_ZERO_BASIS_DOMAIN).into()
 }
 
-/// Advances `prev_basis` across a full committed block when `delta_slots > 0`.
+/// Advances `prev_basis` across a full committed block for `delta_slots > 0`.
 pub(crate) fn advance_recurrent_basis(
     prev_basis: [u8; 32],
     block_rolling_digest: [u8; 32],
@@ -487,9 +490,9 @@ impl RopeAndLayoutSpec {
     }
 
     /// Computes a Honeycomb layout digest incorporating basis, sign configuration, quantization
-    /// format, sink-preservation policy, and stored representation. Identical to
-    /// [`Self::digest_optional_v`] when `transform` is [`KvTransformMeta::NONE`], preserving
-    /// existing unrotated chunk namespaces.
+    /// format, sink-preservation policy, and stored representation. For `transform` equal to
+    /// [`KvTransformMeta::NONE`], matches [`Self::digest_optional_v`] and preserves existing
+    /// unrotated chunk namespaces.
     pub(crate) fn digest_with_transform(
         &self,
         include_v: bool,
@@ -696,7 +699,7 @@ impl RollingPrefixChain {
         self.blocks.clear();
     }
 
-    /// Increments the dirty version for `block_idx` if active, invalidating any parked entry.
+    /// Increments the dirty version for an active `block_idx`, invalidating any parked entry.
     pub(crate) fn invalidate_block(&mut self, block_idx: usize) -> Option<u64> {
         if block_idx >= self.blocks.len() {
             return None;
@@ -708,11 +711,11 @@ impl RollingPrefixChain {
 
     /// Rewinds committed sequence to `kept_tokens`.
     ///
-    /// Full blocks `< kept_tokens / block_tokens` keep their exact `(ChunkId, version)`. If
-    /// `kept_tokens` falls inside a block (`kept_tokens % block_tokens != 0`), that block's
-    /// `version` increments, its `recurrent_basis` is refreshed via `partial_basis_for(b, prev_digest)`
-    /// (never preserving a stale pre-truncation basis), and blocks strictly past it drop.
-    /// Returns all invalidated or dropped block indices.
+    /// Full blocks `< kept_tokens / block_tokens` keep their exact `(ChunkId, version)`. For
+    /// `kept_tokens` inside a block (`kept_tokens % block_tokens != 0`), increments that block's
+    /// `version` and refreshes its `recurrent_basis` via `partial_basis_for(b, prev_digest)`. This
+    /// never preserves a stale pre-truncation basis. Blocks strictly past that block drop. Returns
+    /// all invalidated or dropped block indices.
     pub(crate) fn rewind_to(
         &mut self,
         kept_tokens: usize,

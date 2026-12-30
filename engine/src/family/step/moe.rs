@@ -1,11 +1,11 @@
 //! The routed feed-forward block of a chunk.
 //!
-//! A router scores every expert for every token row and keeps the best few with their
-//! weights. A shared expert runs on every row. Each kept expert runs the gated feed-forward on
-//! its row: its gate and up projections, the activation, its down projection. The block's
-//! output is the shared expert's rows plus the weighted rows of the kept experts. A few rows
-//! go through the experts token by token; a chunk goes grouped by expert where the backend and
-//! stacks allow it, so every expert's weights are read once.
+//! A router scores every expert for every token row and keeps the best few with their weights. A
+//! shared expert runs on every row. Each kept expert runs the gated feed-forward on its row: its
+//! gate and up projections, the activation, its down projection. The block's output is the shared
+//! expert's rows plus the weighted rows of the kept experts. A few rows go through the experts
+//! token by token. A chunk goes grouped by expert where the backend and stacks allow it, so every
+//! expert's weights are read once.
 
 use std::sync::OnceLock;
 
@@ -51,7 +51,7 @@ use crate::weights::{GgufType, MoeQuantClass};
 use crate::{EngError, env_switch};
 
 /// Rows from which the experts run grouped by default on backends that support grouped execution.
-/// Starts one row above the proven exact-batch contract; raising it or grouping inside the exact
+/// Starts one row above the proven exact-batch contract. Raising it or grouping inside the exact
 /// width requires a row-invariance conformance test for the grouped kernels.
 pub(super) const GROUPED_FROM: usize = EXACT_BATCH_ROWS + 1;
 
@@ -74,7 +74,7 @@ pub(crate) struct StackDispatchProfile {
 }
 
 impl StackDispatchProfile {
-    /// Fallback capability profile when a backend stack is not backed by GGUF metadata.
+    /// Fallback capability profile for a backend stack not backed by GGUF metadata.
     pub(crate) fn generic(grouped_supported: bool) -> Self {
         Self {
             quant_class: MoeQuantClass::Other,
@@ -230,7 +230,7 @@ pub(crate) enum GroupedPolicy {
     },
     /// Force per-token loop execution even for large chunks.
     AlwaysLoop,
-    /// Force grouped execution whenever weights and `!exact` allow it.
+    /// Force grouped execution for all cases allowed by weights and `!exact`.
     AlwaysGrouped,
 }
 
@@ -403,7 +403,7 @@ pub(crate) struct MoeDispatchDecision {
 }
 
 impl MoeDispatchDecision {
-    /// True when both `(gate, up)` and `down` execute grouped.
+    /// True for grouped execution of both `(gate, up)` and `down`.
     #[cfg_attr(
         not(any(feature = "native-cuda", test)),
         allow(dead_code, reason = "queried by compacted CUDA store and tests")
@@ -1028,17 +1028,17 @@ pub(crate) struct Names {
 /// How a sigmoid router rounds its scores and scales its kept weights.
 #[derive(Clone, Copy)]
 pub(crate) enum SigmoidRule {
-    /// The kernel's own f32 sigmoid, ties by expert index; the weights are the kept scores
-    /// over their sum. The profile Raon-1 serves with.
+    /// The kernel's own f32 sigmoid, ties by expert index. The weights are the kept scores over
+    /// their sum. The profile Raon-1 serves with.
     Device,
-    /// Scores rounded as the Rust host rounds them, ties like `total_cmp`; a weight is `scale`
+    /// Scores rounded as the Rust host rounds them, ties like `total_cmp`. A weight is `scale`
     /// times its score over the greater of the kept sum and `floor`.
     Host { floor: f32, scale: f32 },
 }
 
 /// How a router turns its logits into the kept experts and their weights.
 pub(crate) enum Router {
-    /// A sigmoid per expert; `bias` optionally names what is added to every expert's probability
+    /// A sigmoid per expert. `bias` optionally names what is added to every expert's probability
     /// before the choice. The shared expert's output enters whole.
     Sigmoid {
         bias: Option<String>,
@@ -1263,9 +1263,9 @@ impl<B> Scratch<B> {
     }
 }
 
-/// The router faults of the chunks run since the last read, mapped through the status masks.
-/// Every read clears the word for the next chunk, so a fault is read once: a step that resumes
-/// after one is not refused for it again. The read waits for the chunk's kernels.
+/// The router faults of the chunks run since the last read, mapped through the status masks. Every
+/// read clears the word for the next chunk, so a fault is read once. A step that resumes after one
+/// is not refused for it again. The read waits for the chunk's kernels.
 #[cfg(all(test, feature = "native-cuda"))]
 impl Scratch {
     pub(crate) fn take_router_fault(&self, stream: &DeviceStream) -> Result<(), EngError> {
@@ -1276,9 +1276,9 @@ impl Scratch {
     }
 }
 
-/// The fault a routed block's own status word carries: a mapped one, or else a bit no mask
-/// names, which is a fault too because the read of that word clears it: an unread bit would
-/// read as clean on every later chunk.
+/// The fault a routed block's own status word carries: a mapped one, or else a bit no mask names.
+/// That bit is a fault too because the read of that word clears it. An unread bit would read
+/// as clean on every later chunk.
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) fn scratch_word_error(status: StepStatus) -> Result<(), EngError> {
     if let Some(error) = status.error() {
@@ -1688,13 +1688,13 @@ pub(crate) struct UngatedShared<'a> {
     pub(crate) inner: usize,
 }
 
-/// Runs a non-gated 2-matrix ReLU² MoE block on CUDA (`up -> relu² -> down`) reusing the shared
-/// `router_sigmoid`, `matvec_expert_q`, `relu_squared`, `quantize_q8_1`, and `moe_combine`
-/// kernels (zero new CUDA kernels; works across `IQ4_NL`, `Q5_0`, `Q8_0`, `Q4_K`, `Q6_K`, etc.).
+/// Runs a non-gated 2-matrix ReLU² MoE block on CUDA (`up -> relu² -> down`). It reuses the shared
+/// `router_sigmoid`, `matvec_expert_q`, `relu_squared`, `quantize_q8_1`, and `moe_combine` kernels.
+/// This adds zero new CUDA kernels and works across `IQ4_NL`, `Q5_0`, `Q8_0`, `Q4_K`, `Q6_K`, etc.
 ///
 /// The `matvec_expert_q` path keeps Q8_1 activations with F32 scales and dot products, so ReLU²
-/// intermediates stay free of F16 overflow. When a grouped Tensor Core `gemm_q_mmid` path is
-/// wired for `n > GROUPED_FROM`, wrap the activation with `resident::row_scale::row_pow2`.
+/// intermediates stay free of F16 overflow. For a grouped Tensor Core `gemm_q_mmid` path wired for
+/// `n > GROUPED_FROM`, wrap the activation with `resident::row_scale::row_pow2`.
 #[cfg(feature = "native-cuda")]
 #[allow(
     dead_code,
@@ -2123,10 +2123,10 @@ pub(super) fn fused_swiglu_serves_weights(
 }
 
 /// Runs the routed gate/up/activation/down expert projections into `sc.down` without calling
-/// `moe_combine`. Shared by [`run_stacks_cuda_with_policy`] (full-resident and Mailbox) and
-/// [`super::expert_store::CompactedExpertStore`] (so small-`n` / partial-grouped cold-staged
-/// passes can mask cold misses with zero weight, overwrite missed slots in `sc.down`, and run
-/// `moe_combine` once in exact original pick order).
+/// `moe_combine`. Shared by [`run_stacks_cuda_with_policy`] (full-resident and Mailbox)
+/// and [`super::expert_store::CompactedExpertStore`]. This lets small-`n` / partial-grouped
+/// cold-staged passes mask cold misses with zero weight, overwrite missed slots in `sc.down`,
+/// and run `moe_combine` once in exact original pick order.
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_stacks_down_cuda_with_policy(
@@ -2208,9 +2208,9 @@ fn note_dispatch(rows: usize, gate_up: bool, down: bool, reason: MoeDispatchReas
 }
 
 /// Runs routed gate/up/activation/down projections using a pre-resolved [`MoeDispatchDecision`].
-/// When `weights_buf` is `Some`, zero-weight dummy/duplicate slots are excluded from grouped
-/// expert-bounds dispatch and their corresponding `sc.gate_up` / `sc.down` rows are zeroed so
-/// downstream `ffn::joined` / `moe_combine` never multiplies `0.0` by stale `NaN`/`Inf`.
+/// With `weights_buf` set to `Some`, the routine excludes zero-weight dummy/duplicate slots from
+/// grouped expert-bounds dispatch. It also zeroes their corresponding `sc.gate_up` / `sc.down` rows
+/// so downstream `ffn::joined` / `moe_combine` never multiplies `0.0` by stale `NaN`/`Inf`.
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_stacks_down_cuda_with_decision(
@@ -2794,8 +2794,8 @@ pub(super) fn run_stacks_cuda_with_policy(
     )
 }
 
-/// One sigmoid router launch with a host-rounded per-expert bias, writing logits, top-k ids and
-/// weights.
+/// One sigmoid router dispatch with a host-rounded per-expert bias, writing logits, top-k ids
+/// and weights.
 #[cfg(feature = "native-cuda")]
 #[derive(Clone, Copy)]
 pub(crate) struct HostRoundedRoute<'a> {

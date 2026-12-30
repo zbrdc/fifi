@@ -1,14 +1,14 @@
-//! The walk of the Loop trunk over a chunk of rows, and the mixers of a chunk of several
-//! rows. Every launch of those is the rows twin of the one-row launch over the same weights and the
-//! same shared state (the per-visit GDN states and conv rings, the attention planes, the
-//! YaRN table): the dense projections are the vendored MMQ over the quantized f32 rows, the
-//! GDN visit is `gdn_conv` then the sequential scan (the kernel's own test equates a chunk
-//! of it to that many decode steps), the attention visit is `attn_prep_chunk` then the
-//! production prefill attention, and the mHC kernels take the row count.
+//! The walk of the Loop trunk over a chunk of rows, and the mixers of a chunk of several rows.
+//! Every launch of those is the rows twin of the one-row launch over the same weights and shared
+//! state. The shared state holds the per-visit GDN states and conv rings, the attention planes,
+//! and the YaRN table. The dense projections are the vendored MMQ over the quantized f32 rows. The
+//! GDN visit runs `gdn_conv` then the sequential scan. The kernel's own test equates a chunk of
+//! that scan to that many decode steps. The attention visit runs `attn_prep_chunk` then the
+//! production prefill attention. The mHC kernels take the row count.
 //!
-//! The scratch holds [`PREFILL_ROWS`] rows, allocated with the step. A prompt walks every chunk through all the visits in order, so each chunk leaves
-//! the shared state where the same tokens decoded one by one would; the head runs on the
-//! last row.
+//! The scratch holds [`PREFILL_ROWS`] rows, allocated with the step. A prompt walks every chunk
+//! through all the visits in order. So each chunk leaves the shared state where the same tokens
+//! decoded one by one would. The head runs on the last row.
 
 use super::*;
 use crate::family::mem::tp_placement::AttentionGeometry;
@@ -33,26 +33,26 @@ use crate::family::step::walk::{self, Half, Visits};
 use crate::family::step::{attend, delta, ffn, mamba, recipe, site};
 use crate::weights::GgufHeader;
 
-/// Rows of one chunk unless the admitted geometry selects another size
-/// ([`crate::family::step::prefill_geometry::PrefillGeometry`]). The prefill chunk cap is 4096;
-/// at 1024 the attention partials fit three splits under the 64 MiB part cap, and `row_add`
-/// takes a whole chunk's residual add in one launch. Production code reads the admitted
-/// geometry; the tests keep this name for the default piece.
+/// Default rows of one chunk, overridden by an admitted
+/// [`crate::family::step::prefill_geometry::PrefillGeometry`]. The prefill chunk cap is 4096. At
+/// 1024, the attention partials fit three splits under the 64 MiB part cap. At that size, `row_add`
+/// takes a whole chunk's residual add in one launch. Production code reads the admitted geometry.
+/// The tests keep this name for the default piece.
 #[cfg(test)]
 pub(crate) const PREFILL_ROWS: usize =
     crate::family::step::prefill_geometry::DEFAULT_CHUNK_ROWS as usize;
 
-/// `FIFI_SENSENOVA_PREFILL_GEMM=dq` puts every Q4_K/Q6_K projection on the dequantizing GEMM
-/// (f32 activations, no q8_1 step): 4.8x slower than MMQ at 1024 rows (305 against 1490
-/// tok/s on the 3090), and the accuracy reference until an f16 tensor-core GEMM serves these
-/// blocks. Cached: every projection launch would otherwise take an env lock.
+/// `FIFI_SENSENOVA_PREFILL_GEMM=dq` puts every Q4_K/Q6_K projection on the dequantizing GEMM (f32
+/// activations, no q8_1 step). This path is 4.8x slower than MMQ at 1024 rows (305 against
+/// 1490 tok/s on the 3090). It serves as the accuracy reference until an f16 tensor-core GEMM
+/// serves these blocks. Cached: every projection launch would otherwise take an env lock.
 pub(super) fn exact_gemm() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("FIFI_SENSENOVA_PREFILL_GEMM").is_ok_and(|v| v == "dq"))
 }
 
 /// The scratch the layers' indexer-scored visits need under a cache of `cache_rows` (and single-row
-/// decode headroom up to `max_rows`), or `None` when no visit scores by an indexer.
+/// decode headroom up to `max_rows`). Returns `None` without an indexer-scored visit.
 pub(super) fn indexer_scratch(
     layers: &[Layer],
     cache_rows: usize,
@@ -366,13 +366,13 @@ impl LoopStep<'_> {
     }
 
     /// The prompt: `embed_rows` holds `[m][stream_width]`, token `t` at position `p0 + t`. Every
-    /// chunk walks the visits; the head runs on the last row, so `logits_row` is the next
-    /// token's row, as after a decode step.
+    /// chunk walks the visits. The head runs on the last row, so `logits_row` is the next token's
+    /// row, as after a decode step.
     pub(crate) fn prefill(&mut self, embed_rows: &[f32], p0: usize) -> Result<(), EngError> {
         self.prefill_with(embed_rows, &[], None, p0, true)
     }
 
-    /// Feeds precomputed `[m][stream_width]` embedding rows starting at `p0` through the trunk
+    /// Feeds precomputed `[m][stream_width]` embedding rows from `p0` through the trunk
     /// without running the output head or applying `embed_norm_eps`.
     pub(crate) fn prefill_no_head(
         &mut self,
@@ -532,8 +532,8 @@ impl LoopStep<'_> {
         }
     }
 
-    /// Walks one prefill piece of `m` rows starting at `p0`, scores every row on the device for
-    /// `selected`, and reads back `m * 60` bytes in a single stream synchronization.
+    /// Walks one prefill piece of `m` rows from `p0`. It scores every row on the device
+    /// for `selected`, and reads back `m * 60` bytes in a single stream synchronization.
     pub(crate) fn prefill_compact_rows(
         &mut self,
         embed_rows: &[f32],
@@ -670,7 +670,7 @@ impl LoopStep<'_> {
         )
     }
 
-    /// Row 0 of `buffer` joins the trace, once the stream drained.
+    /// Row 0 of `buffer` joins the trace after the stream drained.
     fn snap(
         &self,
         trace: &mut Option<&mut Vec<Vec<f32>>>,
@@ -703,8 +703,9 @@ impl LoopStep<'_> {
     }
 
     /// Whether the attention of an `n`-row chunk reads its position from the step parameters
-    /// and scores in f32: a few rows always, speculative verify windows up to 8 rows, and every
-    /// chunk on the decoding routes, whose tensor-core attention would round its queries.
+    /// and scores in f32. This holds always for a few rows and for speculative verify windows up to
+    /// 8 rows. It also holds for every chunk on the decoding routes, whose tensor-core attention
+    /// would round its queries.
     fn at_step_position(&self, n: usize) -> bool {
         n <= FEW_ROWS || self.exact_chunks || self.verify_window(n)
     }
@@ -754,9 +755,9 @@ impl LoopStep<'_> {
         Ok(())
     }
 
-    /// The visits of one fed chunk, in order. It queues launches only unless `trace` is set,
-    /// and for one row the launches do not depend on `p0`. `trace` takes row 0 of every
-    /// visit's mixer output and residual.
+    /// The visits of one fed chunk, in order. Without `trace`, it queues launches only. For one
+    /// row, the launches do not depend on `p0`. `trace` takes row 0 of every visit's mixer output
+    /// and residual.
     pub(super) fn visits(
         &self,
         m: usize,
@@ -916,8 +917,8 @@ impl Model for LoopStep<'_> {
         self.forward_steer.as_ref().and_then(|fs| fs.at(visit))
     }
 
-    /// A chunk of a few rows reads its first position from the step parameters; Mamba-2 steps
-    /// clear `OFFSET_STATUS` once here so per-layer kernels perform zero `cudaMemsetAsync`.
+    /// A chunk of a few rows reads its first position from the step parameters. Mamba-2 steps clear
+    /// `OFFSET_STATUS` once here so per-layer kernels perform zero `cudaMemsetAsync`.
     fn begin(&self, n: usize) -> Result<(), EngError> {
         if self.at_step_position(n) || self.mamba_dims.is_some() || self.ungated.has_store() {
             self.ctx

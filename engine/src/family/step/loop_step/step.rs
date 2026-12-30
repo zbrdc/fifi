@@ -1,26 +1,24 @@
-//! The trunk executor of the lineage on the device: a chunk of token rows through the visits of
-//! a model's layer list (the looped model's 56, the routed-expert model's 40). The walk and the
-//! chunk mixers are in [`prefill`]; this module holds the step, its state and the one-row
-//! mixers a decode step (a chunk of one row) takes.
+//! The trunk executor of the lineage runs on the device. It steps a chunk of token rows through a
+//! model's layer-list visits (56 for the looped model, 40 for the routed-expert model). The walk
+//! and the chunk mixers live in [`prefill`]. This module holds the step, its state, and the one-row
+//! mixers for a decode step (a chunk of one row).
 //!
-//! For the looped model the trunk is the CPU reference's
-//! (`crate::family::qwen::sensenova::step::token`), visit for visit: mHC
-//! visits keep both streams, route twice (attn, ffn) through the router table, and end with
-//! `cur = 0.5 * (a + b)`; a visit whose physical layer first enters the mHC range resets the
-//! streams from `cur` (a loop revisit of that physical layer resets them again, as the
-//! vendor graph does). Plain visits residual-add the branch (fused into the post norm) and
-//! the FFN output (a two-buffer rotation, because `row_add` writes a distinct `out`).
+//! For the looped model, the trunk matches the CPU reference
+//! (`crate::family::qwen::sensenova::step::token`) visit for visit. mHC visits keep both streams,
+//! route twice (attn, ffn) through the router table, and end with `cur = 0.5 * (a + b)`. A visit
+//! whose physical layer first enters the mHC range resets the streams from `cur`. A loop revisit of
+//! that physical layer resets the streams again, as the vendor graph does. Plain visits
+//! residual-add the branch (fused into the post norm) and the FFN output. The FFN addition
+//! uses a two-buffer rotation because `row_add` writes a distinct `out`.
 //!
-//! A loop revisit (the same physical weights) owns its own state, so the GDN recurrent
-//! state, the conv rings and the attention caches are per-VISIT, sized once in [`open`].
-//! The embedding row is gathered by the caller (the Flash-Next pattern: the table stays on
-//! the host) and handed to [`LoopStep::decode`] with the position; the logits row stays on
-//! the device.
+//! A loop revisit shares the same physical weights but owns its own state. So the GDN recurrent
+//! state, conv rings, and attention caches are per-VISIT and sized once in [`open`]. The caller
+//! gathers the embedding row (the Flash-Next pattern: the table stays on the host). It passes
+//! that row to [`LoopStep::decode`] with the position. The logits row stays on the device.
 //!
-//! Every buffer is allocated once in [`LoopStep::open`], and a decode step works in the first
-//! row of the chunk's scratch; a step enqueues its launch list and
-//! returns without synchronizing (the caller drains via [`LoopStep::stream`]), so the same
-//! list is what a later capture slice replays.
+//! The executor allocates every buffer once in [`LoopStep::open`]. A decode step works in the first
+//! row of the chunk's scratch. A step queues its kernel list and returns without synchronizing (the
+//! caller drains via [`LoopStep::stream`]). Thus a later capture slice replays that same list.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -96,8 +94,8 @@ pub(crate) use sessions::{LoopPart, LoopPrefixPath, step_pooled_sessions_from_en
 const F32: usize = size_of::<f32>();
 pub(crate) const MAX_SPLITS: usize = 128;
 
-/// A piece of the trunk's carried state, for the parity rigs; the visit index is what
-/// names a row of their tables, through the derived `Debug` alone.
+/// A piece of the trunk's carried state for the parity rigs. The visit index names a row of their
+/// tables through the derived `Debug` alone.
 #[cfg(all(test, feature = "native-cuda"))]
 #[expect(
     dead_code,
@@ -122,25 +120,25 @@ pub(crate) enum DenseStageEnd {
     Logits,
 }
 
-/// The trunk executor: the resolved weights, the per-visit state and the scratch rows.
-/// Built once per engine; [`Self::reset`] starts a new session on the same buffers, and `decode`
-/// runs one token.
+/// The trunk executor: the resolved weights, the per-visit state, and the scratch rows. Built
+/// once per engine. [`Self::reset`] starts a new session on the same buffers, and `decode` runs
+/// one token.
 pub(crate) struct LoopStep<'a> {
-    /// Recorded decode whole-step, token-tail, and per-layer trunk graphs (`tail_vocab` coupled);
-    /// first so graphs drop before the buffers and stream they use.
+    /// Recorded decode whole-step, token-tail, and per-layer trunk graphs (`tail_vocab` coupled).
+    /// Declared first so graphs drop before the buffers and stream they use.
     pub(super) graphs: crate::family::step::replay::StepGraphCache<
         crate::family::step::replay::DecodeReplayBuckets,
     >,
     /// Opt-in multi-sequence decode window CUDA graph cache (`FIFI_STEP_WINDOW_GRAPH`), keyed by
-    /// row count, table capacities, cascade prefix, and KV format; dropped before buffers/stream.
+    /// row count, table capacities, cascade prefix, and KV format. Dropped before buffers/stream.
     window_replays: crate::family::step::replay::ReplaySlot<
         crate::family::decode_step::window::WindowGraphKey,
         usize,
     >,
-    /// Opt-in two-bank in-graph whole-step timing marks (`FIFI_STEP_SECTION_TIMING=1`); declared
+    /// Opt-in two-bank in-graph whole-step timing marks (`FIFI_STEP_SECTION_TIMING=1`). Declared
     /// after `graphs` so captured graphs drop before their timing events.
     section_marks: Option<RefCell<crate::family::step::section_timing::StepSectionMarks>>,
-    /// The token tail, when the embedding table is on the device.
+    /// The token tail for an embedding table held on the device.
     tail: Option<Tail>,
     /// Active single-token decode position during capture/execution for bucketed split-KV sizing.
     decode_pos_override: Cell<Option<usize>>,
@@ -689,11 +687,11 @@ fn q8_row(k: usize) -> Result<usize, EngError> {
 }
 
 /// `FIFI_SENSENOVA_DECODE_GEMM=dq` puts the step's projections through the f32 decode matvec
-/// (`CudaContext::matvec_dq_native`) over the f32 rows: every weight decoded per value, no
-/// q8_1 step. The default keeps the matvec over the q8_1 rows. The route is opt-in and
-/// default-off; a weight that is not Q4_K or Q6_K, or a `k` that is not a multiple of 256,
-/// stops the step with the matvec's `BadRequest`, and nothing runs in its place. Read once:
-/// every projection launch would otherwise take an env lock.
+/// (`CudaContext::matvec_dq_native`) over the f32 rows. That route decodes every weight per value
+/// with no q8_1 step. The default keeps the matvec over the q8_1 rows. The route is opt-in
+/// and default-off. A weight outside Q4_K and Q6_K, or a `k` that is not a multiple of 256, stops
+/// the step with the matvec's `BadRequest`. Nothing runs in its place. Read once so projection
+/// calls do not take an env lock on every call.
 fn decode_dq() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("FIFI_SENSENOVA_DECODE_GEMM").is_ok_and(|v| v == "dq"))
@@ -743,8 +741,8 @@ pub(crate) struct StepSpec {
     pub(crate) attn_slot_window: Vec<Option<usize>>,
     pub(crate) inv_freq: Vec<f32>,
     pub(crate) softcap: Option<f32>,
-    /// Parameter-free embedding RMSNorm epsilon (`NormedEmbedding`), `None` when the model
-    /// embeds directly.
+    /// Parameter-free embedding RMSNorm epsilon (`NormedEmbedding`), or `None` for models
+    /// that embed directly.
     pub(crate) embed_norm_eps: Option<f32>,
     /// Optional Mamba-2 mixer geometry (drives `family::step::mamba::mix_cuda_checkpointed` and
     /// `LoopArena` scratch sizing).
@@ -953,9 +951,9 @@ fn cow_eligible_for(
         && !has_ngram
 }
 
-/// Whether the active state's materialized rows belong entirely to the running execution.
-/// Parked, dormant, copy-on-write and shared-block states withhold liveness; planned funded
-/// capacity for future sessions does not change the ownership of rows already materialized here.
+/// Whether the active state's materialized rows belong entirely to the running execution. Parked,
+/// dormant, copy-on-write, and shared-block states withhold liveness. Planned funded capacity for
+/// future sessions does not change the ownership of rows already materialized here.
 pub(crate) fn accounting_live_scope(
     active_dormant_session: bool,
     dormant: bool,
@@ -966,8 +964,8 @@ pub(crate) fn accounting_live_scope(
     !active_dormant_session && !dormant && !cow_pool && !active_cow && !shares_blocks
 }
 
-/// What a step reports about the KV it actually opened and backed, so a reservation planned for
-/// another representation can be reconciled against the authoritative decision.
+/// The KV report for what a step opened and backed. It lets callers reconcile a reservation planned
+/// for another representation against the authoritative decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(
     dead_code,
@@ -979,27 +977,26 @@ pub(crate) struct KvAccounting {
     pub(crate) category: crate::family::mem::resource_ledger::ResourceCategory,
     /// The plane pair and transform this step opened with.
     pub(crate) representation: String,
-    /// Bumped whenever this step's state backing is reallocated, so a report is never applied to
-    /// backing it no longer describes.
+    /// Bumped on every reallocation of this step's state backing. This prevents applying a report
+    /// to backing that it no longer describes.
     pub(crate) allocation_generation: u64,
     /// The KV bytes this step has backed, before physical granularity rounding.
     pub(crate) backed_bytes: u64,
 }
 
 /// The KV representation a step resolved: the authoritative plane pair and the transform attached
-/// to it. Reported by the start; it selects nothing.
+/// to it. Reported by the start. It selects nothing.
 pub(crate) type ResolvedKv = (
     crate::family::kv_format::KvPlanePair,
     crate::family::kv_format::KvTransformMeta,
 );
 
 impl<'a> LoopStep<'a> {
-    /// The step's `Int8G32` answer: conservative while no device has been selected, and resolved
-    /// through the shared precision policy once one has. An explicit `FIFI_STEP_KV_FORMAT` keeps
-    /// its precedence over the automatic answer in both stages.
-    /// The authoritative KV accounting this step answers reconciliation with: the representation
-    /// it actually opened with, the generation of that backing, and the bytes its state has
-    /// backed. These are facts the step owns; nothing here re-derives them from a plan.
+    /// The step's `Int8G32` answer: conservative while no device is selected, and resolved through
+    /// the shared precision policy after device selection. An explicit `FIFI_STEP_KV_FORMAT` keeps
+    /// its precedence over the automatic answer in both stages. The authoritative KV accounting for
+    /// reconciliation: the representation opened, the backing generation, and the backed bytes of
+    /// the step's state. The step owns these facts. Nothing here re-derives them from a plan.
     #[allow(
         dead_code,
         reason = "the worker report seam; consumed once the engine row carries it"
@@ -1015,7 +1012,7 @@ impl<'a> LoopStep<'a> {
     }
 
     /// The one precision-policy resolution for this model on this target. Startup and admission
-    /// consume this resolution and its effective pair; neither re-decides precision.
+    /// consume this resolution and its effective pair. Neither re-decides precision.
     pub(crate) fn kv_precision_resolution(
         ctx: Option<&CudaContext>,
         model: &Model,
@@ -1094,7 +1091,7 @@ impl<'a> LoopStep<'a> {
         Ok(Self::q8_from_resolution(&resolution))
     }
 
-    /// The tier placement admitted for this step, when it came through the planned entrypoint.
+    /// The tier placement admitted for this step on the planned entrypoint path.
     #[allow(
         dead_code,
         reason = "admission receipt consumed by later physical-backing and qualification steps"
@@ -1103,8 +1100,9 @@ impl<'a> LoopStep<'a> {
         self.planned_tier_plan
     }
 
-    /// Private resident state category backing `(GlobalKv, SlidingWindowKv, RecurrentState)`, or
-    /// `None` when blocks are shared with a CoW or external pool whose own summary is authoritative.
+    /// Private resident state category backing
+    /// `(GlobalKv, SlidingWindowKv, RecurrentState)`. Returns `None` for blocks shared with
+    /// a CoW or external pool whose own summary is authoritative.
     pub(crate) fn resident_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
         if self.active_cow.is_some() || self.cow_pool.is_some() || self.state.is_external_kv() {
             return None;
@@ -1152,8 +1150,8 @@ impl<'a> LoopStep<'a> {
         self.kv_backing_summary()
     }
 
-    /// Installs the admission plan and its planned per-category requirements before the step is
-    /// returned to its owner; the next owner boundary publishes them through the existing slot.
+    /// Installs the admission plan and its planned per-category requirements before returning the
+    /// step to its owner. The next owner boundary publishes them through the existing slot.
     pub(crate) fn set_planned_admission(
         &mut self,
         planned: &dormant_exec::PlannedStepRows,
@@ -1181,16 +1179,15 @@ impl<'a> LoopStep<'a> {
     /// Assemble and publish the authoritative snapshot for the categories this step owns, at an
     /// owner-thread lifecycle boundary.
     ///
-    /// The boundary publishes when an owner marked a committed transition, or when the state's
-    /// own backing generation moved. It reads two atomics and takes no lock otherwise, so an
-    /// ordinary decode pays for nothing: cache rows grow every token and change no reported
-    /// figure.
+    /// The boundary publishes after an owner marks a committed transition or after the state's own
+    /// backing generation moves. Otherwise it reads two atomics and takes no lock. Thus an ordinary
+    /// decode pays nothing: cache rows grow every token and change no reported figure.
     ///
     /// Only figures an owner tracks are carried. This step's state does not track occupancy,
-    /// liveness, retention, sidecars or outstanding credit per category today, so those are
-    /// reported absent; the parent keeps its conservative commitment for them rather than reading
-    /// an absent figure as zero. Backed bytes and the backing generation are the state's own
-    /// facts and are never re-derived from a plan.
+    /// liveness, retention, sidecars, or outstanding credit per category today. Thus this method
+    /// reports those absent. The parent keeps its conservative commitment for them rather
+    /// than reading an absent figure as zero. Backed bytes and the backing generation are the
+    /// state's own facts and are never re-derived from a plan.
     pub(crate) fn publish_accounting_if_dirty(&self) -> bool {
         use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
         use crate::family::mem::resource_ledger::{PooledKvBackingSummary, ResourceCategory};
@@ -1386,9 +1383,9 @@ impl<'a> LoopStep<'a> {
         self.kv_transform.tag()
     }
 
-    /// The KV representation this step runs, as the ready line reports it: the plane pair its
-    /// plan spec carries (or the pair its `q8_kv` flag names when the spec carries none) and the
-    /// transform attached to it. Reporting only; it selects nothing.
+    /// The KV representation this step runs, as the ready line reports it. It includes the
+    /// transform and the plane pair from the plan spec (or from the `q8_kv` flag for a spec without
+    /// one). Reporting only. It selects nothing.
     pub(crate) fn resolved_kv_identity(&self) -> ResolvedKv {
         let pair = self.spec.kv_pair.unwrap_or(if self.q8_kv {
             crate::family::kv_format::KvPlanePair::INT8_G32
@@ -1412,10 +1409,10 @@ impl<'a> LoopStep<'a> {
         Ok(attend::kv_pair_bytes_per_cell(full_slots, heads_kv, head_dim, pair)?.max(1))
     }
 
-    /// Plans the cache bytes per cell for this model on this target. The device record is
-    /// required, not optional: an explicit compact request is refused without authoritative
-    /// device facts, and a planner that passed none refused every served card-step load under
-    /// the explicit form (review finding N1). Callers that hold no context cannot plan here.
+    /// Plans the cache bytes per cell for this model on this target. The device record is required,
+    /// not optional. An explicit compact request is refused without authoritative device facts. A
+    /// planner that passed none refused every served card-step load under the explicit form (review
+    /// finding N1). Callers that hold no context cannot plan here.
     pub(crate) fn kv_bytes_per_cell_for(ctx: &CudaContext, model: &Model) -> Result<u64, EngError> {
         let spec = Self::planned_spec(Some(ctx), model)?;
         let pair = spec.resolved_kv_pair()?;
@@ -1519,11 +1516,12 @@ impl<'a> LoopStep<'a> {
         )
     }
 
-    /// Like [`Self::open_planned`], optionally attaching an already-loaded [`CompactedExpertStore`]
-    /// so `open_planned` probes free VRAM accurately with the store resident and moves it into the
-    /// final step on success. `sessions` is the target concurrent session count hosted in
-    /// [`crate::family::pooled_sessions::PooledSessions`] (`1` for single-session serving); when
-    /// `exact_sessions` is `false` (`allow_single = true`), admission steps down to the largest
+    /// Like [`Self::open_planned`], this method optionally attaches an already-loaded
+    /// [`CompactedExpertStore`] so `open_planned` probes free VRAM accurately with the store
+    /// resident. On success, this method moves the store into the final step. `sessions` is the
+    /// target concurrent session count hosted in
+    /// [`crate::family::pooled_sessions::PooledSessions`] (`1` for single-session serving). For
+    /// `exact_sessions` set to `false` (`allow_single = true`), admission steps down to the largest
     /// session count funded by the card and context limit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_planned_with_experts(
@@ -1653,7 +1651,7 @@ impl<'a> LoopStep<'a> {
         Ok(step)
     }
 
-    /// Session count funded by [`Self::open_planned_with_experts`], if planned.
+    /// Optional session count funded by [`Self::open_planned_with_experts`].
     pub(crate) fn funded_sessions(&self) -> Option<usize> {
         self.funded_sessions
     }
@@ -1664,8 +1662,8 @@ impl<'a> LoopStep<'a> {
         dormant_exec::step_pooled_session_reserve_for_cuda(&self.spec, self.q8_kv, sessions)
     }
 
-    /// Parameter-free embedding RMSNorm epsilon (`NormedEmbedding`), `None` when embeddings
-    /// enter the trunk as looked up.
+    /// Parameter-free embedding RMSNorm epsilon (`NormedEmbedding`), or `None` for embeddings
+    /// that enter the trunk as looked up.
     pub(crate) fn embed_norm_eps(&self) -> Option<f32> {
         self.embed_norm_eps
     }
@@ -1693,10 +1691,10 @@ impl<'a> LoopStep<'a> {
         self.rows.piece_rows
     }
 
-    /// The piece rows a test opens its step with: `Q36_CUDA_CHUNK_ROWS` as the served start
-    /// reads it (the shared parser and capacity rule; absent is the default piece), so the
-    /// routed-expert rows harness and the reuse tests run at another piece under the served
-    /// flag. Tests that feed pieces of the default size are written for that piece: run them
+    /// The piece rows a test opens its step with, read from `Q36_CUDA_CHUNK_ROWS` as the served
+    /// start reads it. It uses the shared parser and capacity rule, and an absent value gives the
+    /// default piece. This lets the routed-expert rows harness and the reuse tests run at another
+    /// piece under the served flag. Tests that feed default-size pieces expect that piece. Run them
     /// without the flag.
     #[cfg(test)]
     pub(crate) fn test_prefill_rows(hidden: usize) -> usize {
@@ -2799,9 +2797,9 @@ impl<'a> LoopStep<'a> {
         outcome
     }
 
-    /// Gives the step the embedding table of the file, on the device: a decode step can then
-    /// take a token id and leave the id of the largest logit, and prefill chunks can gather
-    /// rows on the device via [`Self::prefill_tokens`].
+    /// Gives the step the embedding table of the file on the device. A decode step can then take a
+    /// token id and leave the id of the largest logit. Prefill chunks can gather rows on the device
+    /// via [`Self::prefill_tokens`].
     pub(super) fn latent_graph_ok(&self) -> bool {
         self.latent.as_ref().is_none_or(|l| {
             !self.dq
@@ -2914,10 +2912,10 @@ impl<'a> LoopStep<'a> {
         (self.streams, g, self.ngram.is_some())
     }
 
-    /// One decode step from a token id at `pos`, wholly on the device: the embedding row is
-    /// gathered there, the step runs, and the id of the largest of the first `vocab` logits is
-    /// what the host reads (a tie goes to the lower id). The logits row stays on the device as
-    /// after [`Self::decode`].
+    /// Runs one decode step from a token id at `pos` wholly on the device. The device gathers the
+    /// embedding row and runs the step. The host reads the id of the largest of the first `vocab`
+    /// logits, and a tie goes to the lower id. The logits row stays on the device
+    /// as after [`Self::decode`].
     pub(crate) fn decode_token(
         &mut self,
         token: u32,
@@ -3089,15 +3087,15 @@ impl<'a> LoopStep<'a> {
         self.graphs.paired.trunk.recorded()
     }
 
-    /// Puts every projection of this card on the decoding routes, or back on the quantized
-    /// ones: the anatomy test compares the routes from one carried state.
+    /// Puts every projection of this card on the decoding routes or back on the quantized ones. The
+    /// anatomy test compares the routes from one carried state.
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn set_exact(&mut self, on: bool) {
         self.set_exact_routes(on, on);
     }
 
-    /// The decoding routes for one-row steps and for chunks, each on its own: an accuracy run
-    /// tells which of the two a distance from the reference comes from.
+    /// The decoding routes for one-row steps and for chunks, each on its own. An accuracy run tells
+    /// which of the two causes a distance from the reference.
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn set_exact_routes(&mut self, rows: bool, chunks: bool) {
         (self.dq, self.exact_chunks) = (rows, chunks);
@@ -3117,14 +3115,14 @@ impl<'a> LoopStep<'a> {
         self.walk(&le_f32(embed_rows), m, p0, Some(trace))
     }
 
-    /// Queues the head on row `row` of the chunk just walked, on the decoding route when the
-    /// one-row step takes it: the accuracy probe reads every row of a chunk this way.
+    /// Queues the head on row `row` of the chunk just walked. Uses the decoding route matching
+    /// the one-row step's setting. The accuracy probe reads every row of a chunk this way.
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn head_of_row(&self, row: usize) -> Result<(), EngError> {
         self.head(row, self.dq)
     }
 
-    /// The logits row (device floats); valid after the stream drained.
+    /// The logits row (device floats). Valid after the stream drained.
     #[cfg(test)]
     pub(crate) fn logits_row(&self) -> &DeviceBuffer {
         &self.rows.core.logits
@@ -3477,12 +3475,12 @@ impl<'a> LoopStep<'a> {
         self.dormant.as_ref().map(|d| d.report(&self.state))
     }
 
-    /// Clears the carried state for a new session on the same card: the GDN state, the conv
-    /// rings and the attention planes return to the zeros of [`LoopStep::open`] (the planes too,
-    /// so a session that ended on a non-finite value leaves nothing a masked read could meet),
-    /// and the residual cursor returns to its start. Only the carried state is cleared: a step
-    /// overwrites every scratch row before its first read. The fills are enqueued on the step's
-    /// stream, behind a step that is still in flight.
+    /// Clears the carried state for a new session on the same card. The GDN state, conv rings,
+    /// and attention planes return to the zeros of [`LoopStep::open`]. Clearing the planes too
+    /// ensures a session ending on a non-finite value leaves nothing for a masked read. The
+    /// residual cursor returns to its start. Only the carried state is cleared because a step
+    /// overwrites every scratch row before its first read. The fills queue on the step's stream,
+    /// behind a step still in flight.
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
         self.reset_section_marks();
         self.finish_moe_evict_mailbox_if_armed()?;
@@ -3504,10 +3502,10 @@ impl<'a> LoopStep<'a> {
         Ok(())
     }
 
-    /// Starts a new sequence on the rows the planes hold: the GDN state and the conv rings
-    /// return to zeros and the planes stay. A step reads no cache row at or above its position,
-    /// so the new sequence has the bits it has after [`Self::reset`], and a sequence that
-    /// returns to a kept state finds its rows below that position.
+    /// Starts a new sequence on the rows the planes hold. The GDN state and conv rings return to
+    /// zeros, and the planes stay. A step reads no cache row at or above its position. Thus the new
+    /// sequence matches the bits after [`Self::reset`]. A sequence returning to a kept state finds
+    /// its rows below that position.
     pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
         self.reset_section_marks();
         self.finish_moe_evict_mailbox_if_armed()?;
@@ -3536,7 +3534,7 @@ impl<'a> LoopStep<'a> {
         keep::bytes_with_ngram(&self.state, self.ngram.as_ref())
     }
 
-    /// The GDN state and the conv rings after `rows` positions, once the queued steps ran.
+    /// The GDN state and the conv rings after `rows` positions, after the queued steps ran.
     pub(crate) fn keep(&self, rows: usize) -> Result<Kept, EngError> {
         keep::keep_with_ngram(&self.state, &self.stream, rows, self.ngram.as_ref())
     }
@@ -3562,8 +3560,8 @@ impl<'a> LoopStep<'a> {
         Ok(())
     }
 
-    /// Fills every cache plane from row `from` on with the two bytes `word`, for the test that
-    /// shows a step reads no row at or above its position.
+    /// Fills every cache plane from row `from` onward with the two bytes `word`. Supports the test
+    /// showing a step reads no row at or above its position.
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn fill_planes(&self, from: usize, word: [u8; 2]) -> Result<(), EngError> {
         let row = self.shape.heads_kv * self.shape.head_dim * 2;
@@ -3582,18 +3580,17 @@ impl<'a> LoopStep<'a> {
         trunk
     }
 
-    /// Device microbenchmark, not a gate: every matvec the decode walk issues, at `ncols`
-    /// activation columns, so the weights are read once for `ncols` tokens the way a batched
-    /// step would read them. Returns the microseconds of one sweep for each of `groups`
-    /// groups: a group queues `sweeps` sweeps (about 1,825 host launches for five) and
-    /// synchronizes once, and its elapsed time is divided by `sweeps`. The first group warms
-    /// the card up and is dropped. The inputs are zero and the outputs are never read. The
-    /// figure leaves out the step's drain points and its norm and mHC glue kernels. It does
-    /// include any device idle where the host launch stream falls behind inside a group,
-    /// which is most likely for the small matrices. Above four columns `matvec_native` takes
-    /// the vendored MMVQ geometry that the decode, at one column, never takes. With `dq`, every
-    /// weight goes through the f32 decode matvec over one f32 row instead, whatever `ncols`
-    /// says: the launch the step issues on its dq route.
+    /// Device microbenchmark, not a gate. Runs every matvec of the decode walk at `ncols`
+    /// activation columns, reading weights once for `ncols` tokens as a batched step would. Returns
+    /// the microseconds of one sweep for each of `groups` groups. Each group queues `sweeps` sweeps
+    /// (about 1,825 host calls for five), synchronizes once, and divides elapsed time by `sweeps`.
+    /// The first group warms the card up and is dropped. The inputs are zero, and the outputs are
+    /// never read. The figure excludes the step's drain points, norm kernels, and mHC glue kernels.
+    /// It includes any device idle where the host submission stream falls behind inside a group,
+    /// most likely for small matrices. Above four columns, `matvec_native` takes the vendored MMVQ
+    /// geometry that single-column decode never takes. With `dq`, every weight goes through the f32
+    /// decode matvec over one f32 row regardless of `ncols`. That is the same call the step issues
+    /// on its dq route.
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn sweep_micros(
         &self,
@@ -3605,8 +3602,8 @@ impl<'a> LoopStep<'a> {
         self.sweep_list_micros(&self.sweep_weights(), ncols, sweeps, groups, dq)
     }
 
-    /// The same sweep for each distinct weight shape (k, rows, quant) at one column, both
-    /// routes: the shape, then the microseconds of each group on the matvec route and on the
+    /// Runs the same sweep for each distinct weight shape (k, rows, quant) at one column on both
+    /// routes. Returns the shape and the microseconds of each group on the matvec route and on the
     /// dq route.
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn sweep_shape_micros(
@@ -3727,9 +3724,9 @@ impl<'a> LoopStep<'a> {
         Ok(out)
     }
 
-    /// The carried state for the parity rigs, as (piece, buffer, byte offset, byte length):
-    /// the hidden row, every attention visit's K and V planes over the first `rows` rows
-    /// (fp16), and every GDN visit's record and conv ring (f32).
+    /// The carried state for the parity rigs as (piece, buffer, byte offset, byte length). Includes
+    /// the hidden row and every attention visit's K and V planes over the first `rows` rows (fp16).
+    /// Also includes every GDN visit's record and conv ring (f32).
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn carried(
         &self,

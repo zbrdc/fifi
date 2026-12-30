@@ -1,24 +1,25 @@
 //! Captured graph replay for single-layout and budgeted multi-layout decode steps.
 //!
-//! A decode step is a few thousand small launches, and the host cost of queueing them leaves the
-//! device idle between kernels. A step whose launches do not depend on the position (every
-//! kernel reads the position from device words) is the same sequence every token, so it is
-//! recorded once and replayed with one call.
+//! A decode step is a few thousand small launches. The host cost of queueing those launches leaves
+//! the device idle between kernels. A step with position-independent launches runs the same
+//! sequence every token, because every kernel reads the position from device words. Thus the replay
+//! records it once and replays it with one call.
 //!
-//! [`Replay::run`] handles one fixed layout. The first step runs the body eagerly, which loads
-//! the kernels a capture may not load. The second records it and replays the record; every
-//! later step replays. A device that refuses the capture runs the body as it is from then on.
+//! [`Replay::run`] handles one fixed layout. The first step runs the body eagerly, which loads the
+//! kernels that a capture may not load. The second step records the body and replays the record.
+//! Every later step replays the record. A device that refuses the capture runs the body as it is
+//! from then on.
 //!
-//! [`GraphBudgetPolicy`] (host-testable on all targets) and [`ReplayTable`] (CUDA) extend replay
-//! to multiple keyed layouts under a fixed session VRAM budget: each captured graph is priced at
-//! `node_count * bytes_per_node` (default 10 KiB/node), least-recently-used graphs are evicted
-//! before the budget is exceeded, graphs larger than the total budget fall back to eager
-//! execution, and changing the memory-residency generation drops every captured graph so no
-//! baked device pointer can outlive its arena.
+//! [`GraphBudgetPolicy`] (host-testable on all targets) and [`ReplayTable`] (CUDA) extend replay to
+//! multiple keyed layouts under a fixed session VRAM budget. The policy prices each captured graph
+//! at `node_count * bytes_per_node` (default 10 KiB/node). It evicts least-recently-used graphs
+//! before the total exceeds the budget. Graphs larger than the total budget fall back to eager
+//! execution. Changing the memory-residency generation drops every captured graph so no baked
+//! device pointer can outlive its arena.
 //!
-//! The body queues launches only: uploads of the step's inputs come before the call. The graph
-//! holds the addresses of the buffers the body used, so the owner keeps those buffers for as
-//! long as the replay owner and drops the replay owner first.
+//! The body queues launches only. Uploads of the step's inputs come before the call. The graph
+//! holds the addresses of the buffers that the body used. Thus the owner keeps those buffers
+//! for as long as the replay owner and drops the replay owner first.
 
 #[cfg(feature = "native-cuda")]
 use std::collections::HashMap;
@@ -33,9 +34,9 @@ use crate::kernels::cuda::{
     ArenaHold, CapturePlan, CudaContext, DeviceStream, GraphExec, is_capture_refusal,
 };
 
-/// Executes `body` inside a shared no-sync scope so any accidental blocking host
-/// synchronization during graph capture fails closed immediately and unwinds the scope cleanly
-/// on normal return, error, or panic.
+/// Executes `body` inside a shared no-sync scope. Any accidental blocking host synchronization
+/// during graph capture then fails closed immediately. The scope unwinds cleanly on normal return,
+/// error, or panic.
 pub(crate) fn run_capture_guarded<T>(
     body: impl FnOnce() -> Result<T, EngError>,
 ) -> Result<T, EngError> {
@@ -45,7 +46,7 @@ pub(crate) fn run_capture_guarded<T>(
 /// Default VRAM price assigned to each captured graph node (10 KiB per node).
 pub(crate) const DEFAULT_BYTES_PER_NODE: usize = 10 * 1024;
 
-/// Decision returned by [`GraphBudgetPolicy::admit`] when pricing a newly captured graph.
+/// Decision returned by [`GraphBudgetPolicy::admit`] while pricing a newly captured graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AdmitDecision<K> {
     /// Graph fits within the session budget after evicting `evicted` in LRU order.
@@ -53,7 +54,7 @@ pub(crate) enum AdmitDecision<K> {
         charged_bytes: usize,
         evicted: Vec<K>,
     },
-    /// Graph exceeds the total session budget; callers should drop it and run eagerly.
+    /// Graph exceeds the total session budget. Callers should drop it and run eagerly.
     RunEager {
         required_bytes: usize,
         budget_bytes: usize,
@@ -152,7 +153,7 @@ impl<K: Eq + Copy> GraphBudgetPolicy<K> {
         self.entries.iter().map(|entry| entry.key).collect()
     }
 
-    /// Marks `key` as most-recently-used if resident, returning whether it was found.
+    /// Marks `key` as most-recently-used for a resident entry, and returns whether it was found.
     pub(crate) fn touch(&mut self, key: &K) -> bool {
         let Some(idx) = self.entries.iter().position(|entry| entry.key == *key) else {
             return false;
@@ -162,7 +163,7 @@ impl<K: Eq + Copy> GraphBudgetPolicy<K> {
         true
     }
 
-    /// Removes `key` from budget accounting, returning the bytes reclaimed if it was resident.
+    /// Removes `key` from budget accounting and returns the reclaimed bytes for a resident entry.
     pub(crate) fn remove(&mut self, key: &K) -> Option<usize> {
         let idx = self.entries.iter().position(|entry| entry.key == *key)?;
         let entry = self.entries.remove(idx);
@@ -172,8 +173,8 @@ impl<K: Eq + Copy> GraphBudgetPolicy<K> {
 
     /// Prices `key` with `node_count` nodes against the budget, evicting LRU entries as needed.
     ///
-    /// If `price_nodes(node_count) > budget_bytes`, leaves other resident graphs untouched and
-    /// returns [`AdmitDecision::RunEager`].
+    /// For `price_nodes(node_count) > budget_bytes`, leaves other resident graphs untouched
+    /// and returns [`AdmitDecision::RunEager`].
     pub(crate) fn admit(&mut self, key: K, node_count: usize) -> AdmitDecision<K> {
         let _ = self.remove(&key);
         let cost = self.price_nodes(node_count);
@@ -206,8 +207,8 @@ impl<K: Eq + Copy> GraphBudgetPolicy<K> {
         }
     }
 
-    /// Drops all tracked graphs when the residency/arena `generation` changes, returning every
-    /// evicted key so the caller can drop the corresponding executable graphs immediately.
+    /// Drops all tracked graphs on a residency/arena `generation` change. Returns every evicted key
+    /// so the caller can drop the corresponding executable graphs immediately.
     pub(crate) fn invalidate_if_key_changed(&mut self, generation: u64) -> Vec<K> {
         if generation == self.generation {
             return Vec::new();
@@ -216,7 +217,7 @@ impl<K: Eq + Copy> GraphBudgetPolicy<K> {
         self.clear()
     }
 
-    /// Drops all tracked graphs without altering the stored generation.
+    /// Drops all tracked graphs without changing the stored generation.
     pub(crate) fn clear(&mut self) -> Vec<K> {
         self.used_bytes = 0;
         self.entries.drain(..).map(|entry| entry.key).collect()
@@ -254,7 +255,7 @@ impl<R> PairedReplay<R> {
         self.tail_vocab = 0;
     }
 
-    /// Drops the captured token-tail graph when `vocab` differs from the recorded vocabulary.
+    /// Drops the captured token-tail graph for a `vocab` that differs from the recorded vocabulary.
     pub(crate) fn ensure_tail_vocab(&mut self, vocab: usize)
     where
         R: Default,
@@ -270,7 +271,7 @@ impl<R> PairedReplay<R> {
         std::mem::swap(self, other);
     }
 
-    /// Recorded vocabulary size for `tail` (`0` when unset or invalidated).
+    /// Recorded vocabulary size for `tail` (`0` for unset or invalidated state).
     #[cfg(test)]
     pub(crate) fn tail_vocab(&self) -> usize {
         self.tail_vocab
@@ -288,7 +289,7 @@ enum State {
     Refused,
 }
 
-/// The record of one step and what the body left behind when it was recorded.
+/// The record of one step and what the body left behind during recording.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct Replay<T> {
     state: State,
@@ -445,8 +446,8 @@ impl<T: Copy> Replay<T> {
 
 /// Per-layer CUDA Graph replay cache for multi-layer decode trunks.
 ///
-/// Clears captured graphs when decode arithmetic/precision changes and disarms all layers if
-/// capture is refused so unsupported hardware falls back eagerly without retrying per token.
+/// Clears captured graphs on a decode arithmetic or precision change. Disarms all layers after a
+/// refused capture, so unsupported hardware falls back eagerly without retrying per token.
 #[cfg(feature = "native-cuda")]
 #[derive(Default)]
 pub(crate) struct LayerReplays {
@@ -456,7 +457,7 @@ pub(crate) struct LayerReplays {
 
 #[cfg(feature = "native-cuda")]
 impl LayerReplays {
-    /// Creates a per-layer replay table; allocates no layer slots unless `armed` is true.
+    /// Creates a per-layer replay table. Allocates no layer slots for a false `armed` value.
     pub(crate) fn new(armed: bool) -> Self {
         Self {
             armed,
@@ -493,7 +494,7 @@ impl LayerReplays {
         self.layers.clear();
     }
 
-    /// Runs `body` for `layer`, recording/replaying on `stream` with `holds` when armed.
+    /// Runs `body` for `layer`, recording or replaying on `stream` with `holds` while armed.
     pub(crate) fn run(
         &mut self,
         layer: usize,
@@ -821,11 +822,11 @@ enum TableSlot<T> {
 
 /// Multi-layout CUDA graph replay table bounded by a [`GraphBudgetPolicy`].
 ///
-/// Keys `K` identify distinct graph shapes (for example `(row_bucket, generation_key)`). Each
-/// key warms eagerly once, captures on its second use, prices its captured node count against the
-/// session budget with LRU eviction, falls back to eager execution when a single graph exceeds
-/// the total budget, and drops all captured graphs whenever [`Self::invalidate_if_key_changed`]
-/// observes a new residency generation.
+/// Keys `K` identify distinct graph shapes (for example `(row_bucket, generation_key)`). Each key
+/// warms eagerly once and captures on its second use. The table prices each captured graph's node
+/// count against the session budget with LRU eviction. A single graph larger than the total budget
+/// falls back to eager execution. [`Self::invalidate_if_key_changed`] drops all captured graphs on
+/// every new residency generation.
 #[cfg(feature = "native-cuda")]
 #[allow(
     dead_code,
@@ -870,8 +871,8 @@ impl<K: Eq + Hash + Copy, T: Copy> ReplayTable<K, T> {
         self.policy.len()
     }
 
-    /// Drops every captured graph when `generation` differs from the table's current generation,
-    /// returning the number of captured graphs dropped.
+    /// Drops every captured graph for a `generation` that differs from the table's current
+    /// generation. Returns the count of dropped graphs.
     pub(crate) fn invalidate_if_key_changed(&mut self, generation: u64) -> usize {
         if generation == self.policy.generation() {
             return 0;
@@ -887,7 +888,7 @@ impl<K: Eq + Hash + Copy, T: Copy> ReplayTable<K, T> {
         self.slots.clear();
     }
 
-    /// Runs `body` under layout `key`, replaying a captured graph when cached and within budget.
+    /// Runs `body` under layout `key`, replaying a cached captured graph within budget.
     pub(crate) fn run(
         &mut self,
         key: K,
@@ -963,8 +964,8 @@ impl<K: Eq + Hash + Copy, T: Copy> ReplayTable<K, T> {
 
 /// Interior-mutable owner of a [`ReplayTable`] for `&self` step walkers.
 ///
-/// Always holds a table outside [`Self::with_mut`]: `RestoreSlot` restores the table on normal
-/// return, error, or panic, and re-entrant borrows fail closed instead of dropping or overwriting
+/// Always holds a table outside [`Self::with_mut`]. `RestoreSlot` restores the table on normal
+/// return, error, or panic. Re-entrant borrows fail closed instead of dropping or overwriting
 /// cached graphs.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct ReplaySlot<K, T> {
@@ -995,7 +996,8 @@ impl<K: Eq + Hash + Copy, T: Copy> ReplaySlot<K, T> {
         }
     }
 
-    /// Runs `f` with exclusive access to the resident table, restoring it even if `f` panics.
+    /// Runs `f` with exclusive access to the resident table, restoring the table even on a panic
+    /// in `f`.
     pub(crate) fn with_mut<R>(
         &self,
         f: impl FnOnce(&mut ReplayTable<K, T>) -> R,
@@ -1011,7 +1013,7 @@ impl<K: Eq + Hash + Copy, T: Copy> ReplaySlot<K, T> {
         Ok(f(table))
     }
 
-    /// Number of captured graphs currently resident in the slot (fails closed if borrowed).
+    /// Number of captured graphs currently resident in the slot (fails closed for a borrowed slot).
     #[allow(
         dead_code,
         reason = "queried by GemmaStep and upcoming shared-step replay migrations"
@@ -1028,8 +1030,8 @@ impl<K: Eq + Hash + Copy, T: Copy> ReplaySlot<K, T> {
         }
     }
 
-    /// Drops all captured graphs and resets slot states without changing the generation, failing
-    /// closed if the slot is currently borrowed.
+    /// Drops all captured graphs and resets slot states without changing the generation. Fails
+    /// closed for a currently borrowed slot.
     #[allow(
         dead_code,
         reason = "used by &self replay owners adopting ReplaySlot in subsequent slices"
@@ -1038,8 +1040,8 @@ impl<K: Eq + Hash + Copy, T: Copy> ReplaySlot<K, T> {
         self.with_mut(ReplayTable::clear)
     }
 
-    /// Drops every captured graph when `generation` changes, returning the count evicted or
-    /// failing closed if the slot is currently borrowed.
+    /// Drops every captured graph on a `generation` change and returns the count evicted. Fails
+    /// closed for a currently borrowed slot.
     #[allow(
         dead_code,
         reason = "used by &self replay owners adopting ReplaySlot in subsequent slices"

@@ -1,16 +1,17 @@
-//! Serial-versus-window parity over any [`DeviceStep`], for every family the shared stepper
-//! serves. One teacher-forced token stream runs once in one-row steps (the served decode) and
-//! once in windows of K rows for each K under test (the trunk pass a pooled window takes). Every
-//! position's logits row is hashed, so the receipt an identity ledger row cites stays small,
-//! and another engine's rows on the same ids compare by hash or by the rows a caller saves.
+//! Serial-versus-window parity over any [`DeviceStep`], for every family the shared stepper serves.
+//! One teacher-forced token stream runs once in one-row steps (the served decode). It also runs
+//! once in windows of K rows for each K under test (the trunk pass a pooled window takes). Hashing
+//! every position's logits row keeps the receipt cited by an identity ledger row small. Another
+//! engine's rows on the same ids compare by hash or by the rows a caller saves.
 //!
-//! A family's device test supplies a closure that opens a fresh step and one that feeds a
-//! window and returns each row's logits; a step without a multi-row path passes [`serial_rows`].
-//! The sweep records where the routed experts ran and the MoE evict counters after every arm,
-//! and judges nothing.
+//! A family's device test supplies a closure that opens a fresh step. It also supplies a closure
+//! that feeds a window and returns each row's logits. A step without a multi-row path passes
+//! [`serial_rows`]. The sweep records where the routed experts ran and the MoE evict counters
+//! after every arm, and judges nothing.
 //!
 //! The pooled arm ([`pooled`]) sets a step's pooled decode window (several sessions, one token
-//! each) beside each session's one-row decodes, for every family whose step takes one.
+//! each) beside each session's one-row decodes. This covers every family whose step takes a pooled
+//! decode window.
 #![cfg(all(test, feature = "native-cuda"))]
 
 use crate::EngError;
@@ -46,7 +47,7 @@ pub(crate) struct DispatchRecord {
     pub reason: &'static str,
 }
 
-/// The MoE evict counters after an arm, when the step keeps a store.
+/// The MoE evict counters after an arm for a step that keeps a store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct EvictRecord {
     pub enabled: bool,
@@ -80,10 +81,11 @@ pub(crate) struct WindowArm {
     /// The routed dispatches the arm took, each once.
     pub dispatches: Vec<DispatchRecord>,
     pub evict: Option<EvictRecord>,
-    /// With `FIFI_WINDOW_PARITY_REPLAY` set: whether the stream run again on the same step
-    /// after `reset` (`warm`) and after `put_back` of a snapshot taken at a window boundary
-    /// (`reuse`) gave the first pass's bits. `None` without the variable; `reuse` is also `None`
-    /// for a stream shorter than two windows.
+    /// With `FIFI_WINDOW_PARITY_REPLAY` set, records whether rerunning the stream on the same step
+    /// after `reset` (`warm`) matched the first pass's bits. Also records whether rerunning
+    /// after `put_back` of a snapshot taken at a window boundary (`reuse`) matched. Both hold
+    /// `None` without the variable. `reuse` also holds `None` for a stream shorter
+    /// than two windows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warm_equal: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,9 +140,9 @@ pub(crate) fn hashed_ids(count: usize, vocab: usize, seed: u32) -> Vec<u32> {
         .collect()
 }
 
-/// The sweep's stream for the GGUF at `gguf`: with `FIFI_WINDOW_PARITY_PROMPT` set, the first
-/// `count` ids below `vocab` of that text through the file's own tokenizer (natural text, the
-/// way a session feeds rows); else [`hashed_ids`] of seed 16.
+/// The sweep's stream for the GGUF at `gguf`. With `FIFI_WINDOW_PARITY_PROMPT` set, tokenizes
+/// that text with the file's own tokenizer (natural text, like a session). Returns the first
+/// `count` ids below `vocab`. Otherwise returns [`hashed_ids`] of seed 16.
 pub(crate) fn stream_ids(gguf: &Path, count: usize, vocab: usize) -> Result<Vec<u32>, EngError> {
     let Ok(prompt) = std::env::var("FIFI_WINDOW_PARITY_PROMPT") else {
         return Ok(hashed_ids(count, vocab, 16));
@@ -209,11 +211,11 @@ fn evict_record(step: &impl DeviceStep) -> Option<EvictRecord> {
     })
 }
 
-/// One arm: the stream `ids` in windows of `k` on `step`, each through `rows_of`. Takes the
+/// One arm: runs the stream `ids` in windows of `k` on `step`, each through `rows_of`. Takes the
 /// routed dispatch notes the thread recorded before and after. With `FIFI_WINDOW_PARITY_REPLAY`
-/// set, the arm also runs the stream again on the same step, once after `put_back` of the
-/// snapshot a `keep` took at a window boundary near the middle of the stream (`reuse`) and once
-/// after a `reset` (`warm`), and records whether each gave the first pass's bits.
+/// set, the arm reruns the stream twice on the same step. First, it reruns after `put_back` of the
+/// snapshot a `keep` took at a window boundary near the middle of the stream (`reuse`). Second, it
+/// reruns after a `reset` (`warm`). It records whether each rerun gave the first pass's bits.
 pub(crate) fn arm<S: DeviceStep>(
     step: &mut S,
     rows_of: &mut impl FnMut(&mut S, &[u32], usize) -> Result<WindowRows, EngError>,
@@ -224,9 +226,9 @@ pub(crate) fn arm<S: DeviceStep>(
     arm_replaying(step, rows_of, ids, k, replay)
 }
 
-/// One arm whose first `start` ids take one-row steps on `step` and whose windows of `k` begin
-/// at `start`: sets a window's own numerics apart from the state earlier windows left behind.
-/// Returns the rows from `start`; `start` must leave at least one row.
+/// One arm whose first `start` ids take one-row steps on `step`. Its windows of `k` start at
+/// `start`, setting a window's own numerics apart from earlier window state. Returns the rows from
+/// `start`. Note that `start` must leave at least one row.
 pub(crate) fn arm_from<S: DeviceStep>(
     step: &mut S,
     rows_of: &mut impl FnMut(&mut S, &[u32], usize) -> Result<WindowRows, EngError>,
@@ -320,8 +322,8 @@ fn windows<S: DeviceStep>(
 }
 
 /// Runs the stream `ids` once per K of `ks` on a fresh step from `open`, each window through
-/// `rows_of`, and compares every K's rows with the K = 1 arm's. Returns the report and the rows
-/// per arm, in the order of `ks`; `ks` starts with 1, the reference arm, and holds no 0.
+/// `rows_of`. Compares every K's rows with the K = 1 arm's. Returns the report and the rows per
+/// arm, in the order of `ks`. The slice `ks` starts with 1, the reference arm, and holds no 0.
 pub(crate) fn sweep<S: DeviceStep>(
     mut open: impl FnMut() -> Result<S, EngError>,
     mut rows_of: impl FnMut(&mut S, &[u32], usize) -> Result<WindowRows, EngError>,
@@ -385,7 +387,7 @@ pub(crate) struct PooledArm {
     /// Per window, per session of `sessions` in order: the FNV-1a of its logits row.
     pub row_hashes: Vec<Vec<u64>>,
     /// Per session: how its window rows differ from its one-row decodes' rows at the same
-    /// positions; `None` where the window kept the bits. `positions` and `greedy_flips` are
+    /// positions. Holds `None` where the window kept the bits. `positions` and `greedy_flips` are
     /// window indexes.
     pub differences: Vec<Option<RowDifference>>,
     /// Per session: whether its part's prefix rows, fed one at a time, kept the reference's.
@@ -468,15 +470,14 @@ fn require_window<D: PooledDeviceStep>(step: &D) -> Result<(), EngError> {
 }
 
 /// The pooled decode window beside the served decode on one step, for any [`PooledDeviceStep`]
-/// that takes one. `streams` is one teacher-forced stream per session. The reference feeds
-/// every stream's first `prefix + windows` ids to a part of its own, one row at a time through
-/// `feed` (the served decode), and then again to another part: `parts_repeat_equal` says
-/// whether the second part gave the first's bits. Each arm feeds the prefix of each of its
-/// sessions to a new part the same way, then steps the parts together, one token each, for
-/// `windows` windows through the step's pooled window; `window_rows_of` returns the rows a
-/// window left, one per part in order. Every session's window rows are compared with its
-/// reference rows at the same positions, and the first arm runs once more after the others.
-/// Records; judges nothing.
+/// that takes one. `streams` is one teacher-forced stream per session. The reference feeds each
+/// stream's first `prefix + windows` ids to a part of its own, one row at a time through `feed`
+/// (the served decode). It then feeds those same ids to another part. `parts_repeat_equal` says
+/// whether the second part gave the first's bits. Each arm feeds the prefix of each session to a
+/// new part the same way. It then steps the parts together, one token each, for `windows` windows
+/// through the step's pooled window. `window_rows_of` returns the rows a window left, one per
+/// part in order. Each session's window rows compare with its reference rows at the same
+/// positions. The first arm runs once more after the others. Records results and judges nothing.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pooled<D: PooledDeviceStep>(
     step: &mut D,

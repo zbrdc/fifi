@@ -1,13 +1,13 @@
-//! The n-gram input rows of a step: the block a model folds into its residual after a stored
-//! layer, and the storage its rows come from.
+//! The n-gram input rows of a step. This module defines the block a model folds into its residual
+//! after a stored layer, and the storage its rows come from.
 //!
-//! The two halves are separate on purpose. [`NgramRowSource`] is the storage provider: it hashes
-//! the token history into row ids and reads the rows its table stores, in whatever encoding and
-//! layout the file uses, so a GGUF table of IQ4_NL rows and a pack's n-gram file are two
-//! implementations of one trait. [`NgramBlock`] is the execution: it decodes the rows on the card,
-//! projects them, gates them against the residual streams and convolves them through the ring,
-//! with the three shared PLE kernels and the two dense projections. The arithmetic does not depend
-//! on where the rows came from.
+//! The two halves are separate on purpose. [`NgramRowSource`] is the storage provider. It hashes
+//! the token history into row ids and reads the stored rows in any file encoding and layout. So a
+//! GGUF table of IQ4_NL rows and a pack's n-gram file are two implementations of one trait.
+//! [`NgramBlock`] is the execution. It decodes the rows on the card, projects them, gates them
+//! against the residual streams, and convolves them through the ring. It does this with the three
+//! shared PLE kernels and the two dense projections. The arithmetic does not depend on where the
+//! rows came from.
 //!
 //! A block keeps two things between chunks: the token history the hash reads, and the convolution
 //! ring the kernels advance in place. A session restores both.
@@ -32,7 +32,7 @@ use std::{
 
 use crate::EngError;
 
-/// Runs `f` and adds its elapsed time to `total` when profiling is active.
+/// Runs `f` and adds its elapsed time to `total` during active profiling.
 pub(crate) fn time_feed<T>(total: Option<&mut Duration>, f: impl FnOnce() -> T) -> T {
     let Some(total) = total else { return f() };
     let began = Instant::now();
@@ -131,8 +131,8 @@ impl<R, P> PendingTokenQueue<R, P> {
         Ok(())
     }
 
-    /// Pops the front entry for `token`, materializing a deferred plan lazily if `prepare_front`
-    /// was not called. Leaves mismatched front entries untouched.
+    /// Pops the front entry for `token`. Without a prior `prepare_front` call, it materializes a
+    /// deferred plan lazily. Leaves mismatched front entries untouched.
     pub(crate) fn take_with(
         &mut self,
         token: u32,
@@ -185,9 +185,10 @@ pub(crate) struct RowBatch {
     pub(crate) row_dim: usize,
 }
 
-/// Plans `tokens` under `history` and reads their rows in one batch: the distinct row ids, sorted
-/// so that a file reads them in address order, each read once however many tokens hash to it. The
-/// rows come back in token order, which is the order the block projects them.
+/// Plans `tokens` under `history` and reads their rows in one batch. It sorts the distinct row
+/// ids so a file reads them in address order. Each distinct row is read once regardless of
+/// how many tokens hash to it. The rows come back in token order, which is the order the block
+/// projects them.
 pub(crate) fn gather(
     source: &dyn NgramRowSource,
     history: &[u32],
@@ -946,21 +947,21 @@ pub(crate) fn row_add_strips(total: usize, max_elems: usize) -> Vec<(usize, usiz
     strips
 }
 
-/// The n-gram block of a model on the card: its constants, the six tensors it reads, the scratch
-/// of a chunk and the ring of the session.
+/// The n-gram block of a model on the card. It holds its constants, the six tensors it reads, the
+/// scratch of a chunk, and the ring of the session.
 ///
 /// A chunk runs in two calls. [`NgramBlock::project`] decodes and projects every row of the chunk
-/// at once; [`NgramBlock::fold`] gates and convolves them one token at a time, because the
-/// convolution ring advances per token, and adds the update to the residual.
+/// at once. [`NgramBlock::fold`] gates and convolves them one token at a time, and adds the update
+/// to the residual. It runs per token because the convolution ring advances per token.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct NgramBlock<'a> {
     pub(crate) branches: usize,
     pub(crate) hidden: usize,
     /// The values of one token's rows together.
     pub(crate) embed: usize,
-    /// The rows of one token, the values of one row and the bytes one row is stored in. The
-    /// decode kernel reads IQ4_NL rows (`row_dim / 32` blocks of 18 bytes); a source of another
-    /// encoding is refused by that kernel's own range check, not silently resized.
+    /// The rows of one token, the values of one row, and the bytes one row is stored in. The decode
+    /// kernel reads IQ4_NL rows (`row_dim / 32` blocks of 18 bytes). That kernel's own range test
+    /// refuses a source of another encoding instead of resizing it silently.
     pub(crate) rows_per_token: usize,
     pub(crate) row_dim: usize,
     pub(crate) row_bytes: usize,
@@ -999,7 +1000,7 @@ pub(crate) struct NgramBlock<'a> {
 
 #[cfg(feature = "native-cuda")]
 impl NgramBlock<'_> {
-    /// The values of one token's streams, checked against overflow.
+    /// The values of one token's streams, validated against overflow.
     pub(crate) fn checked_width(&self) -> Result<usize, EngError> {
         self.branches
             .checked_mul(self.hidden)
@@ -1011,9 +1012,9 @@ impl NgramBlock<'_> {
         ring_len(self.checked_width()?, self.conv_kernel, self.ngram)
     }
 
-    /// Refuses a block the shared kernels cannot run. The stream width is added back with the
-    /// shared row add, which works in whole groups of 32 values, so a width that is not one is
-    /// refused here by name instead of partway through a chunk.
+    /// Refuses a block the shared kernels cannot run. The shared row-add kernel adds the update
+    /// across the stream width in whole groups of 32 values. So this function refuses any other
+    /// width by name instead of partway through a chunk.
     pub(crate) fn check(&self) -> Result<(), EngError> {
         let width = self.checked_width()?;
         if width == 0 || !width.is_multiple_of(32) {
@@ -1035,7 +1036,7 @@ impl NgramBlock<'_> {
     }
 
     /// The bytes of every buffer a chunk of `rows` tokens needs, aside from the tensors and the
-    /// ring: the stored rows, the decoded rows, the keys, the value, the update, and the two
+    /// ring. Those buffers hold the stored rows, decoded rows, keys, value, update, and two
     /// single-token scratch rows. A step charges these to its workspace before it allocates.
     #[cfg_attr(
         not(test),
@@ -1311,7 +1312,7 @@ pub(crate) struct MetalNgramBlock<'a> {
     )
 )]
 impl MetalNgramBlock<'_> {
-    /// Returns the total stream width of one token, checked against overflow.
+    /// Returns the total stream width of one token, validated against overflow.
     pub(crate) fn checked_width(&self) -> Result<usize, EngError> {
         self.branches
             .checked_mul(self.hidden)
@@ -1323,7 +1324,7 @@ impl MetalNgramBlock<'_> {
         ring_len(self.checked_width()?, self.conv_kernel, self.ngram)
     }
 
-    /// Checks block dimensions against the shared Metal kernel rules.
+    /// Validates block dimensions against the shared Metal kernel rules.
     pub(crate) fn check(&self) -> Result<(), EngError> {
         let width = self.checked_width()?;
         if width == 0 || !width.is_multiple_of(32) {

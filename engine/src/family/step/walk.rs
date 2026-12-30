@@ -1,11 +1,10 @@
 //! The walk of a step.
 //!
-//! [`feed`] cuts tokens into pieces of the step's chunk size, checks the bounds and collects the
-//! head rows. [`visits`] runs one chunk through a model's visits: every visit is a mixer half
-//! and a feed-forward half, and every half reads its input rows from the residual, runs its
-//! branch and returns the branch to the residual. A model supplies the three parts of a half
-//! ([`Visits`]); the order, and the point after each half where a caller may read rows, are
-//! shared.
+//! [`feed`] cuts tokens into pieces of the step's chunk size, checks the bounds, and collects the
+//! head rows. [`visits`] runs one chunk through a model's visits. Every visit has a mixer half
+//! and a feed-forward half. Every half reads its input rows from the residual, runs its branch,
+//! and returns the branch to the residual. A model supplies the three parts of a half ([`Visits`]).
+//! The order and the point after each half where a caller may read rows are shared.
 
 use std::ops::Range;
 
@@ -37,15 +36,15 @@ pub(crate) trait ChunkStep {
     fn vocab(&self) -> usize;
     /// Runs `tokens` (at most [`Self::chunk_rows`]) at positions `pos0..` through every layer.
     fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError>;
-    /// Runs `tokens` when no logits row will be read from this chunk. Steps whose trailing layers
-    /// write no persistent cross-token state override this to skip them; the default runs all
-    /// layers.
+    /// Runs `tokens` without reading any logits row from this chunk. Steps whose trailing
+    /// layers write no persistent cross-token state override this to skip them. The default
+    /// runs all layers.
     fn run_chunk_no_logits(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
         self.run_chunk(tokens, pos0)
     }
-    /// Reads the device status word of the chunk just run, once its kernels finished. A fault the
-    /// kernels recorded is the error of the feed; the walk asks after every chunk. A step without
-    /// a status word keeps the default.
+    /// Reads the device status word of the chunk just run, after its kernels finish. A fault the
+    /// kernels recorded is the error of the feed. The walk asks after every chunk. A step without a
+    /// status word keeps the default.
     fn check_status(&self) -> Result<(), EngError> {
         Ok(())
     }
@@ -199,14 +198,14 @@ pub(crate) trait Visits {
     }
     /// The residual read of a half: its input rows, normed.
     fn read(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError>;
-    /// The branch of a half over the rows the read left; `p0` is the position of row 0.
+    /// The branch of a half over the rows the read left. `p0` is the position of row 0.
     fn branch(&mut self, visit: usize, half: Half, n: usize, p0: usize) -> Result<(), EngError>;
     /// The return of the branch rows to the residual.
     fn apply(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError>;
-    /// The input rows folded into the residual after `visit`: an n-gram block a model adds once
-    /// the visit's feed-forward half returned. The default does nothing, so a model without them
-    /// is unchanged; a model whose recipe names input rows implements this, and its open path
-    /// refuses when it cannot apply them.
+    /// The input rows folded into the residual after `visit`: an n-gram block a model adds
+    /// after the visit's feed-forward half returns. The default does nothing, so a model without
+    /// them is unchanged. A model whose recipe names input rows implements this. Its open path
+    /// fails to open a model whose input rows it cannot apply.
     fn input_rows(&mut self, _visit: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
         Ok(())
     }
@@ -237,7 +236,7 @@ pub(crate) fn visits<V: Visits + ?Sized>(
     visits_in(model, range, n, p0, tap)
 }
 
-/// Runs a caller-validated range of absolute visits on an already started chunk. A caller can
+/// Runs a caller-checked range of absolute visits on a chunk already in progress. A caller can
 /// split the walk at an external residual update without running `begin` again.
 pub(crate) fn visits_in<V: Visits + ?Sized>(
     model: &mut V,
@@ -299,10 +298,10 @@ fn walk_ranks<V: Visits + ?Sized, const R: usize>(
     Ok(())
 }
 
-/// Runs each visit in `range`, passing the static pre-forward prefix (`enter`, the full `Mixer`
-/// half, and `Forward::read`) into `replay_pre` so compatible single-row decode steps can capture
-/// and replay trunk launches per layer while leaving `Forward::branch` (e.g. dynamic MoE),
-/// `Forward::apply`, and `input_rows` eager.
+/// Runs each visit in `range` and passes the static pre-forward prefix (`enter`, the full `Mixer`
+/// half, and `Forward::read`) into `replay_pre`. Compatible single-row decode steps can then
+/// capture and replay trunk launches per layer. `Forward::branch` (e.g. dynamic MoE),
+/// `Forward::apply`, and `input_rows` stay eager.
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "consumed by CUDA graphed walk paths")

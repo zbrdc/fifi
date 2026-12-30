@@ -1,7 +1,7 @@
 //! Indexer-scored DeepSeek-style sparse GQA attention (no RoPE, dual LayerNorm indexer).
 //!
-//! Projects `q`, `k`, `v`, indexer `proj`, and raw indexer `k` from the normed input row; applies
-//! LayerNorm (`dsa_eps`) to the indexer query input and key; projects `idx_q_b`; and runs
+//! Projects `q`, `k`, `v`, indexer `proj`, and raw indexer `k` from the normed input row. Applies
+//! LayerNorm (`dsa_eps`) to the indexer query input and key, then projects `idx_q_b`. Runs
 //! [`CudaContext::dsa_attend`] (`dsa_append_score` -> signed radix `qsa_select_signed` ->
 //! `dsa_gqa`) per row before projecting `out`.
 

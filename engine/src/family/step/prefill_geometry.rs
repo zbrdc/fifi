@@ -1,9 +1,9 @@
-//! Prefill geometry flags: the strict value parsers every route of a family shares, the read of
-//! what the environment asks into the geometry a route admits, and the row-projector capacity
-//! that geometry must fit. One rule for the allowed values lives here; a family passes its flag
-//! names, a route refuses an explicit option it cannot honour before anything loads, so an
-//! option never appears to work while the route ignores it, and a piece the projector cannot
-//! take is refused by its flag, never silently reduced.
+//! This module holds the strict value parsers every route of a family shares. It also holds the
+//! read of what the environment asks into the geometry a route admits, and the row-projector
+//! capacity that geometry must fit. One rule for the allowed values lives here. A
+//! family passes its flag names. Before anything loads, a route refuses an explicit option it
+//! cannot honour. An option therefore never appears to work while the route ignores it. A piece the
+//! projector cannot take is refused by its flag, never silently reduced.
 
 use std::ffi::OsStr;
 
@@ -19,7 +19,7 @@ pub(crate) const DEFAULT_CHUNK_ROWS: u32 = 1024;
 /// `piece_rows * hidden` values in one launch.
 pub(crate) const ROW_ADD_MAX: usize = 4_194_304;
 
-/// An absent `name` is `default`; `0` and `1` are false and true; every other value is refused.
+/// An absent `name` is `default`. `0` and `1` are false and true. Every other value is refused.
 pub(crate) fn bool_flag(
     name: &str,
     default: bool,
@@ -33,7 +33,7 @@ pub(crate) fn bool_flag(
     }
 }
 
-/// An absent `name` is [`DEFAULT_CHUNK_ROWS`]; a value outside [`CHUNK_ROWS`] is refused.
+/// An absent `name` is [`DEFAULT_CHUNK_ROWS`]. A value outside [`CHUNK_ROWS`] is refused.
 pub(crate) fn rows_flag(name: &str, value: Option<&OsStr>) -> Result<u32, EngError> {
     let Some(value) = value else {
         return Ok(DEFAULT_CHUNK_ROWS);
@@ -50,8 +50,8 @@ fn allowed_rows() -> String {
     format!("{} or {last}", spelled.join(", "))
 }
 
-/// What the environment asks of the prefill geometry, one entry per option the specialist
-/// route of the family takes; `None` is an absent flag.
+/// What the environment asks of the prefill geometry, one entry per option the specialist route of
+/// the family takes. `None` is an absent flag.
 #[derive(Debug, Default)]
 pub(crate) struct PrefillRequest<'a> {
     pub chunk_prefill: Option<&'a OsStr>,
@@ -72,15 +72,15 @@ pub(crate) struct PrefillFlagNames {
 }
 
 /// The prefill geometry a shared loop route admits: every prefill is chunked into pieces of
-/// `piece_rows` rows, the size the family's chunk-rows flag selects ([`DEFAULT_CHUNK_ROWS`] when
-/// it is absent); the route has no KV8 context staging and no staged split, and admission keeps
-/// one fixed reserve.
+/// `piece_rows` rows. The family's chunk-rows flag selects that size (or [`DEFAULT_CHUNK_ROWS`]
+/// for an absent flag). The route has no KV8 context staging and no staged split, and admission
+/// keeps one fixed reserve.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PrefillGeometry {
     pub piece_rows: usize,
-    /// The family's chunk-rows flag, named in a capacity refusal as the way to a smaller piece
-    /// (the default piece of a wide model needs it as much as an explicit one); empty only when
-    /// no family named one, as for [`PrefillGeometry::default`].
+    /// The family's chunk-rows flag, named in a capacity refusal as the way to a smaller piece. The
+    /// default piece of a wide model needs it as much as an explicit one. It is empty only where no
+    /// family named one, as for [`PrefillGeometry::default`].
     pub flag: &'static str,
 }
 
@@ -94,10 +94,10 @@ impl Default for PrefillGeometry {
 }
 
 impl PrefillGeometry {
-    /// Reads an explicit request. The chunk-rows flag selects the piece size; an explicit fixed
-    /// admission is honoured by construction and makes the second element `true`; every other
-    /// explicit option is refused with `route` and `specialist`, the way back to the route that
-    /// honours it. A misspelled value gets the parser's refusal, as on the specialist route.
+    /// Reads an explicit request. The chunk-rows flag selects the piece size. An explicit fixed
+    /// admission is honoured by construction and makes the second element `true`. Every other
+    /// explicit option is refused with `route` and `specialist`, the way back to the route
+    /// that honours it. A misspelled value gets the parser's refusal, as on the specialist route.
     pub(crate) fn from_request(
         request: &PrefillRequest<'_>,
         names: &PrefillFlagNames,
@@ -152,9 +152,9 @@ impl PrefillGeometry {
         ))
     }
 
-    /// The row-projector capacity, checked against the model's hidden size before any weight
-    /// loads: `row_add` takes a whole piece's residual add in one launch, so a piece the
-    /// projector cannot take is refused here, never reduced, with the flag as the way back.
+    /// The row-projector capacity, checked against the model's hidden size before any weight loads.
+    /// `row_add` takes a whole piece's residual add in one launch. Thus a piece the projector
+    /// cannot take is refused here, never reduced, with the flag as the way back.
     pub(crate) fn check_capacity(&self, hidden: usize) -> Result<(), EngError> {
         if self
             .piece_rows

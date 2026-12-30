@@ -1,9 +1,10 @@
 //! Secondary-GPU PCIe peer KV-cache tier (`PeerKvTier`) over [`BlockPlaneLayout`].
 //!
-//! Provides the second tier in the KV hierarchy (`Hot GPU -> Peer GPU VRAM -> System RAM -> Local NVMe`):
-//! fixed-size slab storage on a secondary CUDA device with O(1) `ChunkId` indexing, LRU victim
-//! eviction with optional host spillover, and cross-context stream/event ordering via
-//! `cudaMemcpyPeerAsync` and `wait_peer_event`.
+//! Provides the second tier in the KV hierarchy
+//! (`Hot GPU -> Peer GPU VRAM -> System RAM -> Local NVMe`). It stores fixed-size slabs on a
+//! secondary CUDA device with O(1) `ChunkId` indexing. It supports LRU victim eviction with
+//! optional host spillover, and cross-context stream/event ordering via `cudaMemcpyPeerAsync`
+//! and `wait_peer_event`.
 //!
 //! Host builds compile and test [`PeerTierConfig`], [`PeerTierTelemetry`], and [`PeerSlotIndex`].
 //! Under `native-cuda`, [`PeerKvTier`] allocates the secondary slab and performs zero-host-bounce
@@ -25,8 +26,8 @@ use crate::EngError;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceStream, PinnedBuf, peer};
 
-/// Default secondary-GPU KV slab budget in MiB when `FIFI_KV_DORMANT_PEER_DEVICE` is set
-/// without `FIFI_KV_DORMANT_PEER_MIB`.
+/// Default secondary-GPU KV slab budget in MiB with `FIFI_KV_DORMANT_PEER_DEVICE` set
+/// and `FIFI_KV_DORMANT_PEER_MIB` unset.
 pub(crate) const DEFAULT_PEER_BUDGET_MIB: u64 = 4096;
 
 fn bad_request(detail: impl Into<String>) -> EngError {
@@ -43,8 +44,8 @@ pub(crate) struct PeerTierConfig {
 impl PeerTierConfig {
     /// Reads `FIFI_KV_DORMANT_PEER_DEVICE` and `FIFI_KV_DORMANT_PEER_MIB` from the environment.
     ///
-    /// Returns `Ok(None)` when `FIFI_KV_DORMANT_PEER_DEVICE` is unset (default off) and fails
-    /// closed with `EngError::BadRequest` on malformed values.
+    /// Returns `Ok(None)` for unset `FIFI_KV_DORMANT_PEER_DEVICE` (default off). Fails closed with
+    /// `EngError::BadRequest` on malformed values.
     pub(crate) fn from_env() -> Result<Option<Self>, EngError> {
         let dev_os = std::env::var_os("FIFI_KV_DORMANT_PEER_DEVICE");
         let Some(dev_str) =
@@ -278,7 +279,8 @@ impl PeerSlotIndex {
         Ok(())
     }
 
-    /// Removes `chunk_id` if resident and returns its slot to the free list in O(1).
+    /// Removes `chunk_id` and returns its slot to the free list in O(1). Returns false
+    /// for a non-resident entry.
     pub(crate) fn remove(&mut self, chunk_id: &ChunkId) -> bool {
         let Some(&slot_idx) = self.by_chunk.get(chunk_id) else {
             return false;
@@ -418,8 +420,9 @@ impl PeerSlotIndex {
     }
 }
 
-/// Computes `(capacity_slots, slot_stride_bytes)` per stage by partitioning `config.budget_bytes()`
-/// evenly across `layouts`, failing closed before allocation if any stage cannot hold one block.
+/// Computes `(capacity_slots, slot_stride_bytes)` per stage by partitioning
+/// `config.budget_bytes()` evenly across `layouts`. Fails closed before allocation for any stage
+/// that cannot hold one block.
 pub(crate) fn plan_partitioned_capacities(
     layouts: &[BlockPlaneLayout],
     config: &PeerTierConfig,
@@ -522,8 +525,8 @@ impl SharedPeerBudget {
             .saturating_sub(self.allocated_bytes())
     }
 
-    /// Atomically reserves `bytes` from the shared peer budget, failing closed with `MemoryPlan`
-    /// if the aggregate allocation would exceed `total_budget_bytes`.
+    /// Atomically reserves `bytes` from the shared peer budget. Fails closed with `MemoryPlan` for
+    /// an aggregate allocation that would exceed `total_budget_bytes`.
     pub(crate) fn try_reserve(&self, bytes: usize) -> Result<PeerBudgetReservation, EngError> {
         if bytes == 0 {
             return Err(bad_request("peer budget reservation bytes must be nonzero"));
@@ -563,7 +566,7 @@ impl SharedPeerBudget {
 pub(crate) type PartitionedReservations = (Vec<(usize, usize)>, Vec<PeerBudgetReservation>);
 
 impl SharedPeerBudget {
-    /// Partitions `session_cap_bytes` (or full `total_budget_bytes` when `None`) across `layouts`
+    /// Partitions `session_cap_bytes` (or full `total_budget_bytes` for `None`) across `layouts`
     /// and atomically reserves the aggregate slab bytes from this shared budget.
     pub(crate) fn reserve_partitioned_with_cap(
         &self,
@@ -641,7 +644,7 @@ impl SharedPeerPool {
     }
 
     /// Reuses an existing active [`SharedPeerPool`] for `(primary_device, config.device)` on the
-    /// current thread, or opens and registers one if none is currently alive.
+    /// current thread. Otherwise, it opens and registers a new pool.
     pub(crate) fn get_or_open(
         primary_device: usize,
         config: &PeerTierConfig,
@@ -782,8 +785,8 @@ pub(crate) struct PeerKvTier {
 
 #[cfg(feature = "native-cuda")]
 impl PeerKvTier {
-    /// Opens a peer KV tier between distinct `primary_ctx` and `peer_ctx`, verifying and enabling
-    /// bidirectional CUDA P2P access and failing closed if P2P is unsupported or devices match.
+    /// Opens a peer KV tier between distinct `primary_ctx` and `peer_ctx`, checking and enabling
+    /// bidirectional CUDA P2P access. Fails closed for unsupported P2P or matching devices.
     pub(crate) fn new(
         primary_ctx: &CudaContext,
         peer_ctx: &CudaContext,
@@ -830,7 +833,7 @@ impl PeerKvTier {
     }
 
     /// Test-only constructor allowing two distinct contexts on the same CUDA device in loopback
-    /// mode (single-GPU hosts). Production [`Self::new`] fails closed when devices match.
+    /// mode (single-GPU hosts). Production [`Self::new`] fails closed for matching devices.
     #[cfg(test)]
     pub(crate) fn with_slots_loopback(
         primary_ctx: &CudaContext,
@@ -932,12 +935,14 @@ impl PeerKvTier {
         self.index.peek(chunk_id).is_some()
     }
 
-    /// Marks `chunk_id` as most-recently-used in the peer slab if resident.
+    /// Marks `chunk_id` as most-recently-used in the peer slab. Returns false
+    /// for a non-resident entry.
     pub(crate) fn touch(&mut self, chunk_id: &ChunkId) -> bool {
         self.index.touch(chunk_id).is_some()
     }
 
-    /// Removes `chunk_id` from the peer slab index if present, freeing its slot.
+    /// Removes `chunk_id` from the peer slab index and frees its slot. Returns false
+    /// for an absent entry.
     pub(crate) fn remove(&mut self, chunk_id: &ChunkId) -> bool {
         self.index.remove(chunk_id)
     }
@@ -977,8 +982,8 @@ impl PeerKvTier {
     /// Asynchronously evicts one KV block (`block_idx`, `valid_tokens`) from primary GPU `planes`
     /// into the peer GPU slab without host memory bounce.
     ///
-    /// When the peer slab is full, the LRU victim is evicted first; if `capture_spill` is `true`,
-    /// the victim's contiguous block payload is staged out via `spill_pinned` into
+    /// For a full peer slab, the tier evicts the LRU victim first. For `capture_spill` equal to
+    /// `true`, it stages the victim's contiguous block payload via `spill_pinned` into
     /// `ParkOutcome::spilled` so the caller can demote it to host RAM or NVMe.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn evict_from_primary(

@@ -1,7 +1,7 @@
 //! The gated feed-forward block of a chunk: `down(act(gate(x), up(x)))`.
 //!
 //! The gate and up projections read the same rows, the activation joins them, and the down
-//! projection reads the result. The activation is the model's; the projections are the shared
+//! projection reads the result. The activation belongs to the model. The projections are the shared
 //! ones, so the row count picks their kernels.
 
 use crate::EngError;
@@ -17,8 +17,8 @@ pub(crate) enum Join {
     Situ { beta: f32, linear_beta: f32 },
     /// `gelu_tanh(gate) * up`. The gate and up rows sit in their own buffers.
     GeluTanh,
-    /// Ungated tanh-clamped squared ReLU (`clamp <= 0.0` runs unclamped `relu2`; propagates NaN).
-    /// Used through [`ungated`] and `ExpertActivation::ClampedRelu2`.
+    /// Ungated tanh-clamped squared ReLU. A `clamp <= 0.0` value runs unclamped `relu2`. The
+    /// activation propagates NaN. Used through [`ungated`] and `ExpertActivation::ClampedRelu2`.
     #[allow(
         dead_code,
         reason = "shared ungated ClampedRelu2 activation wired by Slice 2C"
@@ -56,8 +56,9 @@ impl<'w, D: Device> Weights<'w, D> {
     }
 }
 
-/// The scratch of one block: where the gate and up rows land, and the joined rows the down
-/// projection reads (q8_1 always on CUDA, f32 when the batched or dense product reads them).
+/// The scratch of one block holds where the gate and up rows land and the joined rows that the down
+/// projection reads. On CUDA, they always include q8_1. For a batched or dense product that reads
+/// them, they also include f32.
 pub(crate) struct Scratch<'a, D: Device = DefaultDevice> {
     pub(crate) gate: Out<'a, D>,
     pub(crate) up: Out<'a, D>,

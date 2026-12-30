@@ -4,16 +4,16 @@
 //! Per-family selection policies and launchers live in their family trees:
 //! `family::qwen::qwen36::metal_serve`, `family::mellum::serve`, `family::flint::metal_serve`,
 //! `family::muse_glimmer::metal_serve`, `family::raon::raon1::serve`,
-//! `family::qwen::flash_next::metal_serve`, and `family::inkling::inkling2_mini::metal_serve`.
-//! On the qualified Apple M4 Max profile (`>= 28 GiB` Metal working set), Qwen3.6-35B-A3B GGUF
-//! (`<= 262_144`), Mellum 2.1 GGUF (`<= 32_768`), Flint v1.1 GGUF (`<= 128_000`), and Inkling 2
-//! Mini safetensors (`<= 262_144`, F16 KV) promote to native Metal by default, with explicit
-//! rollback via `FIFI_Q36_METAL=0` / `FIFI_MELLUM_METAL=0` / `FIFI_FLINT_METAL=0` /
-//! `FIFI_INKLING2_MINI_METAL=0`.
-//! Qwen3.6 512K YaRN (`FIFI_STEP_YARN_FACTOR`), Mellum 2.1 above 32K, Inkling 2 Mini above 256K
-//! (including 512K Int8 via `FIFI_METAL_INKLING_KV_FORMAT=int8|auto`), non-M4-Max Apple Silicon
-//! hardware, and unsupported checkpoint formats or geometries remain opt-in while MLX stays the
-//! default fallback.
+//! `family::qwen::flash_next::metal_serve`, and `family::inkling::inkling2_mini::metal_serve`. The
+//! following four profiles promote to native Metal by default on the qualified Apple M4 Max
+//! hardware (`>= 28 GiB` Metal working set). They are Qwen3.6-35B-A3B GGUF (`<= 262_144`),
+//! Mellum 2.1 GGUF (`<= 32_768`), Flint v1.1 GGUF (`<= 128_000`), and Inkling 2 Mini safetensors
+//! (`<= 262_144`, F16 KV). Explicit rollback uses `FIFI_Q36_METAL=0` / `FIFI_MELLUM_METAL=0` /
+//! `FIFI_FLINT_METAL=0` / `FIFI_INKLING2_MINI_METAL=0`. These configurations remain opt-in:
+//! Qwen3.6 512K YaRN (`FIFI_STEP_YARN_FACTOR`), Mellum 2.1 above 32K, and Inkling 2 Mini above
+//! 256K (including 512K Int8 via `FIFI_METAL_INKLING_KV_FORMAT=int8|auto`). Non-M4-Max Apple
+//! Silicon hardware and unsupported checkpoint formats or geometries also remain opt-in. MLX stays
+//! the default fallback.
 
 use crate::EngError;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -73,7 +73,7 @@ pub(crate) fn metal_prefix_reuse_budget(
     Some(headroom as u64)
 }
 
-/// Host admission check for one kept Metal running-state snapshot.
+/// Host admission gate for one kept Metal running-state snapshot.
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn admit_metal_kept(bytes: usize) -> Result<(), EngError> {
     const WHAT: &str = "a kept step state";
@@ -89,14 +89,15 @@ pub(crate) fn admit_metal_kept(bytes: usize) -> Result<(), EngError> {
     }
 }
 
-/// Preferred automatic prefill chunk size for qualified contexts (`<= 262_144`).
-/// Qualified on M4 Max Qwen3.6 live HTTP serving (192/192 greedy parity, 1,146–1,218 tok/s 4K
-/// prefill, -2.4% prefill energy, -218 ms queued short-request TTFT, 0.436s mid-prefill abort
-/// recovery, 12.92/12.99/13.00 ms decode ITL p50/p95/p99).
+/// Preferred automatic prefill chunk size for qualified contexts (`<= 262_144`). Qualified on M4
+/// Max Qwen3.6 live HTTP serving: 192/192 greedy parity, 1,146–1,218 tok/s 4K prefill, and -2.4%
+/// prefill energy. It also measured -218 ms queued short-request TTFT, 0.436s mid-prefill abort
+/// recovery, and 12.92/12.99/13.00 ms decode ITL p50/p95/p99.
 pub(crate) const METAL_AUTO_CHUNK_PREFERRED: usize = 1024;
 
-/// Compact automatic prefill chunk size selected above [`METAL_COMPACT_CHUNK_CONTEXT_THRESHOLD`]
-/// to conserve ~151 MiB of Metal scratch when long-context KV caches tighten wired headroom.
+/// Compact automatic prefill chunk size selected above [`METAL_COMPACT_CHUNK_CONTEXT_THRESHOLD`].
+/// This size conserves ~151 MiB of Metal scratch under tightened wired headroom from long-context
+/// KV caches.
 pub(crate) const METAL_AUTO_CHUNK_COMPACT: usize = 512;
 
 /// Context-limit threshold above which automatic chunk selection steps down from 1024 to 512.
@@ -105,7 +106,7 @@ pub(crate) const METAL_COMPACT_CHUNK_CONTEXT_THRESHOLD: u32 = 262_144;
 /// Maximum prefill chunk size admitted by the native Metal serving launcher.
 pub(crate) const METAL_MAX_PREFILL_CHUNK: usize = 1024;
 
-/// Maximum GGUF header size admitted when selecting a model file for native Metal serving.
+/// Maximum GGUF header size admitted to select a model file for native Metal serving.
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 const GGUF_MAX_HEADER_BYTES: u64 = 128 << 20;
 
@@ -248,9 +249,9 @@ pub(crate) fn parse_opt_in_flag(name: &str, raw: Option<&str>) -> Result<bool, E
     }
 }
 
-/// Selects the automatic Metal prefill chunk size from `context_limit`: prefers `1024` for
-/// qualified contexts up to `262_144`, steps down to `512` above `262_144` to preserve wired
-/// memory headroom, and clamps to `context_limit` for tiny contexts.
+/// Selects the automatic Metal prefill chunk size from `context_limit`. It prefers `1024` for
+/// qualified contexts up to `262_144` and steps down to `512` above `262_144` to preserve wired
+/// memory headroom. For tiny contexts, it clamps the chunk size to `context_limit`.
 pub(crate) fn auto_metal_prefill_chunk(context_limit: u32) -> usize {
     let preferred = if context_limit > METAL_COMPACT_CHUNK_CONTEXT_THRESHOLD {
         METAL_AUTO_CHUNK_COMPACT
@@ -260,8 +261,8 @@ pub(crate) fn auto_metal_prefill_chunk(context_limit: u32) -> usize {
     preferred.min((context_limit as usize).max(1))
 }
 
-/// Resolves the Metal prefill chunk size from an explicit `FIFI_METAL_PREFILL_CHUNK` env override,
-/// an explicit config value, or [`auto_metal_prefill_chunk`] when neither is set.
+/// Resolves the Metal prefill chunk size from an explicit `FIFI_METAL_PREFILL_CHUNK` env override
+/// or an explicit config value. With neither value set, it uses [`auto_metal_prefill_chunk`].
 pub(crate) fn resolve_metal_prefill_chunk(
     env_override: Option<&str>,
     config_chunk: Option<u32>,
@@ -373,10 +374,11 @@ fn metal_numeric_path_with_kv(base: &str, kv_tag: &str) -> String {
     format!("{base};{tag}")
 }
 
-/// Warms a [`super::metal_runner::MetalStepRunner`]'s Metal compute pipelines (prefill and decode),
-/// wraps it in [`crate::family::executor::SerialDecode`], and optionally attaches bounded warm
-/// prefix reuse and framed streaming NVMe persistence using [`metal_prefix_reuse_budget`] and
-/// [`admit_metal_kept`].
+/// Warms the prefill and decode Metal compute pipelines of a
+/// [`super::metal_runner::MetalStepRunner`] and wraps the runner in
+/// [`crate::family::executor::SerialDecode`]. This function optionally attaches bounded warm
+/// prefix reuse and framed streaming NVMe persistence using [`metal_prefix_reuse_budget`]
+/// and [`admit_metal_kept`].
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 fn warm_metal_runner(
     runner: &mut super::metal_runner::MetalStepRunner,

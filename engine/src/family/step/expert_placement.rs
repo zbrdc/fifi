@@ -2,9 +2,10 @@
 //! unified-memory, and heterogeneous multi-GPU backends.
 //!
 //! Computes exact whole-stack host spillover plans beneath Part C's logical resource-access
-//! contract, accounting for physical memory topology (`Discrete` vs `Unified`), runtime
-//! reserves, outstanding cross-process and intra-process reservations, temporary staging
-//! allocations (`UploadRing` / workspace scratch), and heterogeneous GPU capacities.
+//! contract. Each plan accounts for physical memory topology (`Discrete` vs `Unified`),
+//! runtime reserves, and outstanding cross-process and intra-process reservations. It also
+//! accounts for temporary staging allocations (`UploadRing` / workspace scratch)
+//! and heterogeneous GPU capacities.
 
 use std::ffi::OsStr;
 
@@ -75,10 +76,10 @@ pub(crate) fn parse_host_expert_bytes_override(
 /// (`override_env_vars[1..]`).
 ///
 /// Precedence and diagnostics:
-/// - `override_env_vars[0]` always wins when set; if a deprecated alias is also set, returns a
+/// - A set `override_env_vars[0]` always wins. With a deprecated alias also set, returns a
 ///   deprecation notice stating the alias was ignored.
-/// - If only a deprecated alias is set, honors its parsed byte count and returns a deprecation
-///   warning naming `override_env_vars[0]` and the retirement condition (removable once zero
+/// - With only a deprecated alias set, honors its parsed byte count. Returns a deprecation warning
+///   naming `override_env_vars[0]` and the retirement condition (removable after zero
 ///   callers/scripts reference the alias).
 /// - Invalid values on the selected variable fail closed with `EngError::BadRequest`.
 #[cfg_attr(
@@ -131,8 +132,8 @@ where
 
 /// Selects whole eligible stacks from the end of `candidates` until `minimum` is met.
 ///
-/// The only possible overshoot above `minimum` is one complete eligible stack. Returns an
-/// error on arithmetic overflow or when eligible stack bytes cannot cover `minimum`.
+/// The only possible overshoot above `minimum` is one complete eligible stack. Returns an error on
+/// arithmetic overflow or for eligible stack bytes that cannot cover `minimum`.
 pub(crate) fn select_whole_stack_spill(
     candidates: &[(bool, u64)],
     minimum: u64,

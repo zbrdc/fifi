@@ -21,9 +21,9 @@ use crate::family::kv_format::{
 /// Fixed tokens per physical KV8 block (`128`, matching `SessionParkStore::BLOCK_TOKENS`).
 pub(crate) const COW_KV_BLOCK_TOKENS: usize = 128;
 
-/// Capability-scoped switch for two-stage shared-prefix cascade decode attention on GPU CoW pools
-/// (`FIFI_HONEYCOMB_CASCADE_ATTN`: automatic on discrete `sm_86`/`sm_89` for long shared prefixes,
-/// `=1` opts in from 128 shared tokens, `=0` rolls back cleanly).
+/// Capability-scoped switch for two-stage shared-prefix cascade decode attention on GPU CoW pools.
+/// `FIFI_HONEYCOMB_CASCADE_ATTN` is automatic on discrete `sm_86`/`sm_89` for long shared prefixes.
+/// `=1` opts in from 128 shared tokens, and `=0` rolls back cleanly.
 pub(crate) const CASCADE_ATTN_VAR: &str = "FIFI_HONEYCOMB_CASCADE_ATTN";
 
 /// Minimum shared prefix tokens for automatic cascade dispatch at `B >= 4` on discrete `sm_86`/`sm_89`
@@ -41,7 +41,7 @@ pub(crate) enum CascadeAttnPolicy {
     Disabled,
     /// Explicit operator opt-in (`=1`/`true`/`on`): dispatches from `n >= 2` and `>= 128` shared tokens.
     ExplicitOptIn,
-    /// Capability-scoped automatic mode on verified discrete `sm_86`/`sm_89`: dispatches only
+    /// Capability-scoped automatic mode on qualified discrete `sm_86`/`sm_89`: dispatches only
     /// above the measured no-regression crossover (`(n >= 4 && P >= 32K) || (n >= 2 && P >= 64K)`).
     QualifiedAuto,
 }
@@ -75,14 +75,15 @@ impl CascadeAttnPolicy {
     }
 }
 
-/// Returns `true` when `(cc, integrated)` is inside the verified discrete `sm_86`/`sm_89` cascade scope.
+/// Returns `true` for `(cc, integrated)` inside the qualified discrete `sm_86`/`sm_89`
+/// cascade scope.
 pub(crate) fn is_cascade_qualified_device(cc: (u32, u32), integrated: bool) -> bool {
     !integrated && crate::family::session_park::is_honeycomb_gpu_cow_qualified_cc(cc)
 }
 
-/// Returns `true` when `(cc, integrated, [hq, hkv, hd])` is inside the served-qualified
-/// discrete `sm_86` `(D=256, G=8)` automatic FA2 Tensor-Core cascade scope (`sm_89` and `D=128`
-/// remain opt-in via `FIFI_HONEYCOMB_CASCADE_TC=1` pending served A/B qualification).
+/// Returns `true` for `(cc, integrated, [hq, hkv, hd])` inside the served-qualified discrete
+/// `sm_86` `(D=256, G=8)` automatic FA2 Tensor-Core cascade scope. `sm_89` and `D=128` remain
+/// opt-in via `FIFI_HONEYCOMB_CASCADE_TC=1` pending served A/B qualification.
 pub(crate) fn is_cascade_tc_qualified_device(
     cc: (u32, u32),
     integrated: bool,
@@ -92,18 +93,18 @@ pub(crate) fn is_cascade_tc_qualified_device(
 }
 
 /// Tri-state switch selecting the FA2 Tensor-Core shared-prefix cascade backend
-/// (`FIFI_HONEYCOMB_CASCADE_TC`: automatic on verified discrete `sm_86` for `(D=256, G=8)`
-/// `HeadMajor` slabs whenever cascade attention activates; `=0` rolls back cleanly to scalar
-/// `kv8_bt_cascade_decode_multi`; `=1` opts in on other supported `(D=256, G=8)` or
-/// `(D=128, G in {4, 8, 16})` paths).
+/// (`FIFI_HONEYCOMB_CASCADE_TC`). Automatic on qualified discrete `sm_86` for `(D=256, G=8)`
+/// `HeadMajor` slabs on active cascade attention. `=0` rolls back cleanly to scalar
+/// `kv8_bt_cascade_decode_multi`. `=1` opts in on other supported `(D=256, G=8)`
+/// or `(D=128, G in {4, 8, 16})` paths.
 pub(crate) const CASCADE_TC_VAR: &str = "FIFI_HONEYCOMB_CASCADE_TC";
 
 /// Default `min_keys` granularity passed to the FA2 Tensor-Core cascade prefix producer.
 #[cfg(feature = "native-cuda")]
 const CASCADE_TC_PREFIX_MIN_KEYS: usize = 32;
 
-/// Returns `true` when `(hq, hkv, hd)` is supported by the paged Q8 FA2 Tensor-Core cascade
-/// prefix producer (`(D=256, G=8)` or `(D=128, G in {4, 8, 16})`).
+/// Returns `true` for `(hq, hkv, hd)` supported by the paged Q8 FA2 Tensor-Core cascade prefix
+/// producer (`(D=256, G=8)` or `(D=128, G in {4, 8, 16})`).
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
 pub(crate) fn is_cascade_tc_geom([hq, hkv, hd]: [usize; 3]) -> bool {
     hkv > 0
@@ -111,8 +112,8 @@ pub(crate) fn is_cascade_tc_geom([hq, hkv, hd]: [usize; 3]) -> bool {
             || (hd == 128 && (hq == 4 * hkv || hq == 8 * hkv || hq == 16 * hkv)))
 }
 
-/// Computes the `WindowGraphKey` cascade slot, returning `None` when the experimental
-/// FA2 Tensor-Core cascade path would bake a per-sequence `block_table` pointer into a graph.
+/// Computes the `WindowGraphKey` cascade slot. Returns `None` for an experimental FA2 Tensor-Core
+/// cascade path that would bake a per-sequence `block_table` pointer into a graph.
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
 pub(crate) fn window_graph_cascade_key_for(
     policy: CascadeAttnPolicy,
@@ -493,9 +494,8 @@ impl CowBlockAccounting {
 }
 
 /// Sizes the shared `GpuKvBlockPool` (`total_blocks`, including reserved block `0`) from
-/// post-weight free VRAM while reserving `keep_free` and `sessions * delta_per_session` for
-/// per-session recurrent state and capping at `sessions * max_blocks_per_seq + 1` so we never
-/// over-allocate beyond the logical ceiling.
+/// post-weight free VRAM. Reserves `keep_free` and `sessions * delta_per_session` for per-session
+/// recurrent state. Caps at `sessions * max_blocks_per_seq + 1` to stay within the logical ceiling.
 #[cfg(test)]
 pub(crate) fn plan_cow_pool_blocks(
     free_bytes: u64,
@@ -516,8 +516,8 @@ pub(crate) fn plan_cow_pool_blocks(
     )
 }
 
-/// Like [`plan_cow_pool_blocks`], but adds `reserved_blocks` beyond the sequence ceiling's
-/// logical cap (e.g. fixed active-host staging slots) so a bounded reservation never steals
+/// Like [`plan_cow_pool_blocks`], but adds `reserved_blocks` beyond the sequence ceiling's logical
+/// cap (for example, fixed active-host staging slots). A bounded reservation thus never steals
 /// capacity from the model's configured context.
 #[cfg(test)]
 pub(crate) fn plan_cow_pool_blocks_with_reserved(
@@ -573,8 +573,9 @@ pub(crate) fn plan_cow_pool_blocks_with_reserved_for(
     if total < min_blocks { 0 } else { total }
 }
 
-/// Returns `true` when a conventional non-VMM GPU CoW pool without a dormant executor already
-/// owns all physical global KV blocks, so per-session linear `progressive_kv` should be bypassed.
+/// Returns `true` for a conventional non-VMM GPU CoW pool that has no dormant executor
+/// and already owns all physical global KV blocks. Bypass per-session linear `progressive_kv`
+/// in that case.
 pub(crate) fn cow_bypasses_progressive_kv(conventional_cow: bool, has_dormant: bool) -> bool {
     conventional_cow && !has_dormant
 }
@@ -928,8 +929,8 @@ mod cuda {
     }
 
     /// Pool-owned active-host snapshot stager. Reserves `2 * wave_blocks` physical blocks through
-    /// the shared [`GpuKvBlockPool`], stages coalesced host snapshot waves on its own copy stream
-    /// with hardware compute fences, and returns every staged block to the pool on drop.
+    /// the shared [`GpuKvBlockPool`]. Stages coalesced host snapshot waves on its own copy stream
+    /// with hardware compute fences. Returns every staged block to the pool on drop.
     struct ActiveHostSnapshotStage {
         pool: Rc<RefCell<GpuKvBlockPool>>,
         stage: Option<ActiveHostKvStagePool>,
@@ -995,8 +996,8 @@ mod cuda {
     }
 
     impl StepCowPool {
-        /// Opens a shared GPU CoW KV8 block pool when `FIFI_HONEYCOMB_GPU_COW=1` is opted in.
-        /// Fails closed if explicitly requested on an unsupported geometry or unsupported dormant mode.
+        /// Opens a shared GPU CoW KV8 block pool with `FIFI_HONEYCOMB_GPU_COW=1` opted in. Fails
+        /// closed on an explicit request for an unsupported geometry or unsupported dormant mode.
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn open(
             ctx: &CudaContext,
@@ -1210,8 +1211,8 @@ mod cuda {
             }
         }
 
-        /// Opens a conventional `StepCowPool` with caller-supplied namespace terms.
-        /// Validates `geom.is_supported()` and acquires the optional persisting-L2 carveout.
+        /// Opens a conventional `StepCowPool` with caller-supplied namespace terms. Checks
+        /// `geom.is_supported()` and acquires the optional persisting-L2 carveout.
         pub(crate) fn open_with_namespace(
             ctx: &CudaContext,
             geom: CowKvGeometry,
@@ -1339,8 +1340,8 @@ mod cuda {
             self.block_tokens
         }
 
-        /// Maximum logical cells reachable through elastic VMM growth (or current usable cells
-        /// for conventional fixed slabs; full logical ceiling when tiered with dormant recall).
+        /// Maximum logical cells reachable through elastic VMM growth. Returns current usable cells
+        /// for conventional fixed slabs, and the full logical ceiling with tiered dormant recall.
         pub(crate) fn max_usable_cells(&self) -> usize {
             if self.dormant_backed {
                 return self.max_blocks_per_seq.saturating_mul(self.block_tokens);
@@ -1359,8 +1360,8 @@ mod cuda {
             self.pool.borrow().backing_generation()
         }
 
-        /// Elastically maps additional VMM chunks when the pool is VMM-backed and `target_blocks`
-        /// exceeds currently mapped `total_blocks`. Returns `Ok(true)` if the pool grew.
+        /// Elastically maps additional VMM chunks for a VMM-backed pool whose `target_blocks`
+        /// exceeds currently mapped `total_blocks`. Returns `Ok(true)` on growth.
         pub(crate) fn ensure_mapped_for_blocks(
             &self,
             target_blocks: usize,
@@ -1451,8 +1452,8 @@ mod cuda {
         }
 
         /// Elastically contracts VMM tail chunks down to the aligned boundary covering
-        /// `target_blocks`, evacuating any live/shared blocks while preserving prefix cache
-        /// identities and updating every live sequence's device block table.
+        /// `target_blocks`. Evacuates any live/shared blocks while preserving prefix cache
+        /// identities. Updates every live sequence's device block table.
         pub(crate) fn shrink_vmm_blocks(
             &self,
             ctx: &CudaContext,
@@ -1651,8 +1652,8 @@ mod cuda {
                 && n <= shared_prefix_tokens
         }
 
-        /// Lazily pre-allocates the reusable FA2 Tensor-Core prefix partial buffer outside
-        /// CUDA Graph capture when `FIFI_HONEYCOMB_CASCADE_TC` is active.
+        /// Lazily pre-allocates the reusable FA2 Tensor-Core prefix partial buffer outside CUDA
+        /// Graph capture for active `FIFI_HONEYCOMB_CASCADE_TC`.
         pub(crate) fn ensure_cascade_prefix_part(
             &self,
             ctx: &CudaContext,
@@ -1774,7 +1775,7 @@ mod cuda {
             self.pool.borrow().ledger_summary(fixed)
         }
 
-        /// Authoritative shared-slab summary with verified active/dormant owner handles and any
+        /// Authoritative shared-slab summary with checked active/dormant owner handles and any
         /// reserved active-host staging blocks, deduplicating physical blocks across owners.
         fn collect_stage_blocks(&self) -> std::cell::RefMut<'_, Vec<u32>> {
             let mut blocks = self.stage_blocks_scratch.borrow_mut();
@@ -1932,8 +1933,8 @@ mod cuda {
             &self.handle
         }
 
-        /// Visits every physical GPU block pinned by this part's sequence handle (excluding cold
-        /// `NULL_BLOCK` entries), so callers can name this part as an active or dormant owner of
+        /// Visits every physical GPU block pinned by this part's sequence handle, excluding cold
+        /// `NULL_BLOCK` entries. Callers can thus name this part as an active or dormant owner of
         /// the shared slab without exposing its private handle table.
         pub(crate) fn for_each_pinned_block(&self, f: &mut dyn FnMut(u32)) {
             for &block in self.handle.host_blocks() {
@@ -2044,9 +2045,9 @@ mod cuda {
             Ok(())
         }
 
-        /// Ensures `[start_pos..end_pos)` is writable in `GpuKvBlockPool`, first evicting
-        /// eligible older full blocks to `dormant` (RAM/NVMe) if free physical blocks or the
-        /// high watermark require it. Returns `Ok(true)` iff any block was evicted to cold tiers.
+        /// Ensures `[start_pos..end_pos)` is writable in `GpuKvBlockPool`. First evicts eligible
+        /// older full blocks to `dormant` (RAM/NVMe) on low free physical blocks or a high
+        /// watermark. Returns `Ok(true)` iff any block was evicted to cold tiers.
         pub(crate) fn ensure_writable_with_dormant(
             &mut self,
             ctx: &CudaContext,
@@ -2263,9 +2264,9 @@ mod cuda {
             StateSnapshot::from_parts(shape, fed, data)
         }
 
-        /// [`Self::export_snapshot`] through the page-locked slots of `stage`. The runs are
-        /// queued on `stream` and copied back in chunks while the later runs are queued, so the
-        /// host waits at the end of the export instead of once per run; the bytes are the same.
+        /// [`Self::export_snapshot`] through the page-locked slots of `stage`. Queues the runs on
+        /// `stream` and copies them back in chunks while queueing later runs. Thus the host waits
+        /// at the end of the export instead of once per run. The bytes are the same.
         pub(crate) fn export_snapshot_staged(
             &self,
             ctx: &CudaContext,
@@ -2313,7 +2314,7 @@ mod cuda {
             d.read_cow_cold_block(slot, block_idx)
         }
 
-        /// Fails unless an export placed bytes in exactly all of `data`.
+        /// Fails for any export that did not place bytes in exactly all of `data`.
         fn check_export_len(data: &[u8], at: usize) -> Result<(), EngError> {
             if at != data.len() {
                 return Err(EngError::Checkpoint(format!(
@@ -2324,10 +2325,10 @@ mod cuda {
             Ok(())
         }
 
-        /// Restores a canonical [`StateSnapshot`] into DeltaNet `state` and `GpuKvBlockPool`:
-        /// pins matching full 128-token prefix blocks directly in GPU VRAM (zero H2D transfer,
-        /// zero duplicate physical VRAM), uploads ONLY DeltaNet + uncached KV suffix blocks, and
-        /// publishes newly restored full blocks for subsequent followers.
+        /// Restores a canonical [`StateSnapshot`] into DeltaNet `state` and `GpuKvBlockPool`. Pins
+        /// matching full 128-token prefix blocks directly in GPU VRAM (zero H2D transfer, zero
+        /// duplicate physical VRAM). Uploads ONLY DeltaNet + uncached KV suffix blocks. Publishes
+        /// newly restored full blocks for subsequent followers.
         pub(crate) fn import_snapshot(
             &mut self,
             stream: &DeviceStream,
@@ -2390,14 +2391,13 @@ mod cuda {
         }
 
         /// Restores a host snapshot through the active-host wave stager
-        /// (`FIFI_ACTIVE_HOST_KV_STAGE=1`, default-off). Preserves the same prefix attach and
-        /// block accounting as [`Self::import_snapshot`], stages each `<= 8`-block wave of the
-        /// host snapshot payload through [`ActiveHostKvStagePool::stage_wave_async`] on the
-        /// copy stream, orders compute behind the wave with
-        /// [`ActiveHostKvStagePool::begin_wave_compute`] / `end_wave_compute`, copies the staged
-        /// physical blocks into the sequence's private blocks with the existing
-        /// `kv8_bt_copy_block` kernel, batch-publishes the fixed-address block table (clearing
-        /// stale tail entries), and fences the copy stream before returning.
+        /// (`FIFI_ACTIVE_HOST_KV_STAGE=1`, default-off). Preserves the same prefix attach and block
+        /// accounting as [`Self::import_snapshot`]. Stages each `<= 8`-block wave of the host
+        /// snapshot payload through [`ActiveHostKvStagePool::stage_wave_async`] on the copy stream.
+        /// Orders compute behind the wave with [`ActiveHostKvStagePool::begin_wave_compute`] /
+        /// `end_wave_compute`. Copies the staged physical blocks into the sequence's private blocks
+        /// with the existing `kv8_bt_copy_block` kernel. Batch-publishes the fixed-address block
+        /// table (clearing stale tail entries) and fences the copy stream before returning.
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn import_snapshot_staged(
             &mut self,
@@ -2789,9 +2789,9 @@ mod cuda {
         }
 
         /// Shared hot-slab causal attention helper for `rotary_row` (`n >= 2`) and `rotary_chunk`
-        /// (`n >= 1`): dispatches `attn_prefill_paged` (tensor-core MMA, supporting strided
-        /// `HeadMajor` VMM slabs via `kv8_slab_views` and `G in {4,8,16}` at `D=128`, `G in {4,8}`
-        /// at `D=256`) whenever admitted, recording every route and fallback reason.
+        /// (`n >= 1`). On admission, dispatches tensor-core MMA `attn_prefill_paged` supporting
+        /// strided `HeadMajor` VMM slabs via `kv8_slab_views`. Supports `G in {4,8,16}` at `D=128`
+        /// and `G in {4,8}` at `D=256`. Records every route and fallback reason.
         #[allow(clippy::too_many_arguments)]
         fn attend_hot_paged_or_fallback(
             &self,
@@ -3036,15 +3036,15 @@ mod cuda {
         }
     }
 
-    /// Dispatches batched multi-row decode append + attention over a shared [`GpuKvBlockPool`]
-    /// slab for `n` concurrent `LoopPart`s, preserving exact Hadamard KV invariance and routing
-    /// to two-stage shared-prefix cascade attention when [`StepCowPool::cascade_policy`] activates
-    /// for `(n, cascade_shared_prefix)` (automatic on discrete `sm_86`/`sm_89` above the measured
-    /// crossover, or explicitly opted in via `FIFI_HONEYCOMB_CASCADE_ATTN=1`) and a common physical
-    /// block prefix is present. Uses the FA2 Tensor-Core prefix producer when
-    /// `FIFI_HONEYCOMB_CASCADE_TC` is active (automatic on discrete `sm_86` for `(D=256, G=8)`,
-    /// opt-in elsewhere) on a supported `(D=256, G=8)` or `(D=128, G in {4, 8, 16})`,
-    /// `HeadMajor` slab.
+    /// Dispatches batched multi-row decode append + attention over a shared [`GpuKvBlockPool`] slab
+    /// for `n` concurrent `LoopPart`s, preserving exact Hadamard KV invariance. Routes to two-stage
+    /// shared-prefix cascade attention for active [`StepCowPool::cascade_policy`] on
+    /// `(n, cascade_shared_prefix)` with a common physical block prefix. That policy is automatic
+    /// on discrete `sm_86`/`sm_89` above the measured crossover, or opt-in via
+    /// `FIFI_HONEYCOMB_CASCADE_ATTN=1`. Uses the FA2 Tensor-Core prefix producer for active
+    /// `FIFI_HONEYCOMB_CASCADE_TC` on a supported `(D=256, G=8)` or `(D=128, G in {4, 8, 16})`
+    /// `HeadMajor` slab. That producer is automatic on discrete `sm_86` for `(D=256, G=8)`
+    /// and opt-in elsewhere.
     #[allow(clippy::too_many_arguments)]
     fn multi_row_attend_cow(
         ctx: &CudaContext,
@@ -3327,9 +3327,9 @@ mod cuda {
         }
     }
 
-    /// Allocates one sequence part's [`State`] (external-KV when `cow_pool` is active, elastic
-    /// VMM F16 when `vmm_f16` is provided, or owned conventional planes otherwise) paired with its
-    /// optional [`StepCowPart`].
+    /// Allocates one sequence part's [`State`] paired with its optional [`StepCowPart`]. Uses
+    /// external-KV for active `cow_pool`, elastic VMM F16 for provided `vmm_f16`, or owned
+    /// conventional planes otherwise.
     pub(crate) fn alloc_step_part_state(
         cow_pool: Option<&StepCowPool>,
         ctx: &CudaContext,
@@ -3400,8 +3400,9 @@ mod cuda {
         state.export_cuda_snapshot(stream, fed)
     }
 
-    /// Restores one `LoopStep` sequence's snapshot via GPU CoW, dormant-aware staged DMA, or direct
-    /// synchronous DMA. Returns `true` when dormant causal records must be forgotten by the caller.
+    /// Restores one `LoopStep` sequence's snapshot via GPU CoW, dormant-aware staged DMA,
+    /// or direct synchronous DMA. Returns `true` for snapshots requiring the caller to forget
+    /// dormant causal records.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn import_step_snapshot(
         ctx: &CudaContext,
@@ -3513,9 +3514,9 @@ mod cuda {
     }
 
     /// Returns `(reclaimable_blocks, per_session_target_blocks, block_tokens)` for an active
-    /// `StepCowPool` so `PooledSessions` can reclaim `warm_idle` sessions into Honeycomb RAM/NVMe
-    /// before physical CoW pool exhaustion without over-evicting when idle `PrefixBlockCache`
-    /// chains or unmapped elastic VMM capacity can already satisfy the allocation.
+    /// `StepCowPool`. `PooledSessions` uses this to reclaim `warm_idle` sessions into Honeycomb
+    /// RAM/NVMe before physical CoW pool exhaustion. Idle `PrefixBlockCache` chains or unmapped
+    /// elastic VMM capacity satisfying the allocation prevent over-eviction.
     pub(crate) fn step_cow_block_headroom(
         cow_pool: Option<&StepCowPool>,
         dormant: Option<&StepDormantExecutor>,
@@ -3713,9 +3714,9 @@ mod cuda {
         spec.sync_gguf_identity(dormant, h, card)
     }
 
-    /// Runs post-decode dormant bookkeeping and, when GPU CoW + dormant are unified and `pos + 1`
-    /// completes a block boundary, evicts excess hot blocks above the watermark. Returns `true` if
-    /// CUDA graph records should be invalidated.
+    /// Runs post-decode dormant bookkeeping. For unified GPU CoW + dormant with `pos + 1`
+    /// completing a block boundary, evicts excess hot blocks above the watermark. Returns `true`
+    /// to signal that CUDA graph records should be invalidated.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn after_decode_cow_dormant_opt(
         cow: Option<&mut StepCowPart>,
@@ -3735,9 +3736,9 @@ mod cuda {
         Ok(false)
     }
 
-    /// Seals a prefill range in dormant tracking and, when GPU CoW + dormant are unified, evicts
-    /// excess hot blocks above the watermark. Returns `true` if CUDA graph records should be
-    /// invalidated.
+    /// Seals a prefill range in dormant tracking. For unified GPU CoW + dormant, evicts excess
+    /// hot blocks above the watermark. Returns `true` to signal that CUDA graph records should
+    /// be invalidated.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn seal_prefill_cow_dormant_opt(
         cow: Option<&mut StepCowPart>,
@@ -3769,9 +3770,9 @@ mod cuda {
         dormant.is_none_or(|d| d.can_capture_graph_with_cow(pos, cow_has_cold))
     }
 
-    /// Rolls back `state` and optional `dormant` to `kept_rows`, first recalling any evicted
-    /// partial tail block back into `GpuKvBlockPool` when `cow` + `dormant` are unified. Returns
-    /// `true` iff `dormant` was armed (caller should invalidate CUDA graph records).
+    /// Rolls back `state` and optional `dormant` to `kept_rows`. For unified `cow` + `dormant`,
+    /// first recalls any evicted partial tail block back into `GpuKvBlockPool`. Returns `true` iff
+    /// `dormant` was armed (caller should invalidate CUDA graph records).
     pub(crate) fn put_back_with_cow_dormant(
         cow: Option<&mut StepCowPart>,
         dormant: Option<&StepDormantExecutor>,
@@ -3816,7 +3817,7 @@ mod cuda {
         Ok(true)
     }
 
-    /// Saves a `SessionParkStore` anchor when `active_cow` is armed; returns `Ok(false)` otherwise.
+    /// Saves a `SessionParkStore` anchor for armed `active_cow`. Returns `Ok(false)` otherwise.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_cow_park_anchor_opt(
         active_cow: Option<&StepCowPart>,
@@ -3835,7 +3836,7 @@ mod cuda {
         cow.save_park_anchor(park, ctx, stream, state, dormant, key, kind, cancel)
     }
 
-    /// Restores a `SessionParkStore` anchor when `cow_pool` + `active_cow` are armed; returns
+    /// Restores a `SessionParkStore` anchor for armed `cow_pool` + `active_cow`. Returns
     /// `Ok(0)` otherwise.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_cow_park_anchor_opt(
@@ -4366,7 +4367,7 @@ mod cuda {
         })
     }
 
-    /// Validates batched decode inputs and builds per-part `(positions, StepParams)`.
+    /// Checks batched decode inputs and builds per-part `(positions, StepParams)`.
     pub(crate) fn prepare_window_step_params(
         family: &str,
         vocab: usize,
@@ -4506,8 +4507,8 @@ mod cuda {
         }
     }
 
-    /// Opens progressive KV for a `LoopStep`, bypassing it when a conventional non-VMM GPU CoW
-    /// pool (without dormant recall) already owns all physical global KV blocks.
+    /// Opens progressive KV for a `LoopStep`. Bypasses progressive KV for a conventional non-VMM
+    /// GPU CoW pool that lacks dormant recall and already owns all physical global KV blocks.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn cow_prog_kv(
         (family, cow_pool, has_dormant): (&str, Option<&StepCowPool>, bool),
@@ -4548,10 +4549,12 @@ mod cuda {
         )
     }
 
-    /// Opens either a GPU-CoW-backed external-KV [`State`] + [`StepCowPool`] + [`StepCowPart`]
-    /// (when `FIFI_HONEYCOMB_GPU_COW=1` and `cache_rows > 1`), an elastic VMM F16 [`State`]
-    /// (when `FIFI_CUDA_VMM=1` and `!q8_kv` without dormant KV), or the standard contiguous/dormant
-    /// [`State`] via [`open_step_state_and_dormant_with_plan`].
+    /// Opens the KV backend for a step. With `FIFI_HONEYCOMB_GPU_COW=1` and `cache_rows > 1`,
+    /// opens a GPU-CoW-backed external-KV [`State`] + [`StepCowPool`] + [`StepCowPart`]. With
+    /// `!q8_kv`, no dormant KV, and `derived_ring_rows` below `cache_rows`, opens a derived-ring
+    /// F16 [`State`]. With `vmm_switch_cfg.enabled`, `vmm_ledger`, `cache_rows > 1`, and `!q8_kv`
+    /// without dormant KV, opens an elastic VMM F16 [`State`]. Otherwise, opens the standard
+    /// contiguous/dormant [`State`] via [`open_step_state_and_dormant_with_plan`].
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn open_step_state_cow_or_dormant(
         ctx: &CudaContext,

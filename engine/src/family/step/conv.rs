@@ -1,9 +1,9 @@
-//! The short convolution of a step: each channel of a row convolved causally with its last
-//! `taps - 1` inputs, which a ring keeps on the device between steps.
+//! The short convolution of a step. It convolves each channel of a row causally with its last
+//! `taps - 1` inputs. A ring keeps those inputs on the device between steps.
 //!
-//! The ring and the row entry are shared; what a convolution computes is its [`Variant`]. A
-//! ring states the order its rows are stored in ([`Order`]), so a variant that reads its past
-//! oldest first can share the ring's shape and health word with one that reads newest first.
+//! The ring and the row entry are shared. A convolution's [`Variant`] selects what it computes. A
+//! ring states the storage order of its rows ([`Order`]). Thus a variant that reads its past oldest
+//! first can share the ring's shape and health word with a variant that reads newest first.
 
 use super::rows::{DefaultDevice, Device};
 use crate::EngError;
@@ -21,11 +21,10 @@ const SILU_TAPS: usize = 4;
 /// The order a ring's rows are stored in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Order {
-    /// Row 0 is the newest past input; a step shifts the rows down and writes its input at
-    /// row 0.
+    /// Row 0 is the newest past input. A step shifts the rows down and writes its input at row 0.
     NewestFirst,
-    /// Row 0 is the oldest past input; a step shifts the rows up and writes its input at
-    /// row `taps - 2`.
+    /// Row 0 is the oldest past input. A step shifts the rows up and writes its input at row
+    /// `taps - 2`.
     OldestFirst,
 }
 
@@ -33,8 +32,8 @@ pub(crate) enum Order {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Variant {
     /// No activation and a residual: `(acc + x) * (1 / sqrt(taps + 1))`, the reciprocal of a
-    /// rounded square root, where `acc` starts at 0 and adds each lag's product from the
-    /// current input back to the oldest, every operation rounded to nearest even. Reads a
+    /// rounded square root. `acc` starts at 0 and adds each lag's product from the current input
+    /// back to the oldest. Every operation rounds to nearest even. Reads a
     /// [`Order::NewestFirst`] ring.
     Residual,
     /// Depthwise causal 4-tap convolution followed by SiLU over the first `width` columns of
@@ -114,10 +113,10 @@ impl<'a, D: Device> Ring<'a, D> {
     }
 }
 
-/// The rows of one convolved row: the input, the taps (`width * taps` floats, tap `t` of
-/// channel `c` at `c * taps + t`), the output (exactly the input, or apart from it), a row
-/// the output is added into in the same launch, and the health word a value that is not
-/// finite marks.
+/// The rows of one convolved row hold the input and the taps (`width * taps` floats). Tap `t` of
+/// channel `c` sits at `c * taps + t`. These rows also hold the output (exactly the input,
+/// or apart from it). Another row field receives the added output in the same kernel call. A value
+/// that is not finite marks the health word field.
 pub(crate) struct Row<'a, D: Device = DefaultDevice> {
     pub(crate) input: D::Range<'a>,
     pub(crate) taps: D::Range<'a>,
@@ -167,9 +166,10 @@ pub(crate) fn row_on<D: Device>(
     }
 }
 
-/// The planes of a convolved chunk: `shape.rows` contiguous input rows, the `(taps - 1)`
-/// right-aligned oldest-first history rows before row 0, the channel-major taps, the
-/// `shape.rows` output rows, and the per-row status words a value that is not finite marks.
+/// The planes of a convolved chunk hold `shape.rows` contiguous input rows and the `(taps - 1)`
+/// right-aligned oldest-first history rows before row 0. These planes also hold the channel-major
+/// taps, the `shape.rows` output rows, and the per-row status words. A value that is not finite
+/// marks those status words.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct Rows<'a> {
     pub(crate) input: DeviceRange<'a>,
@@ -214,9 +214,10 @@ pub(crate) fn rows(
     }
 }
 
-/// The planes of a strided causal convolution: `rows` input rows spaced `ld` floats apart (the
-/// first `ring.width` columns of each row are convolved), the channel-major taps (`width * taps`
-/// floats), and `rows` packed output rows (`rows * width` floats).
+/// The planes of a strided causal convolution hold `rows` input rows spaced `ld` floats apart.
+/// The operation convolves the first `ring.width` columns of each input row. These planes also
+/// hold the channel-major taps (`width * taps` floats) and `rows` packed output rows
+/// (`rows * width` floats).
 pub(crate) struct StridedRows<'i, 't, 'o, D: Device = DefaultDevice> {
     pub(crate) input: D::Range<'i>,
     pub(crate) taps: D::Range<'t>,

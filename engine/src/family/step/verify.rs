@@ -6,17 +6,18 @@
 //! non-positional recurrent state. [`StepWindowModel`] implements both [`TokenStepper`] and
 //! [`WindowModel`] over any [`StepVerifyBackend`]:
 //!
-//! - guards sliding-window attention rings via [`SwaRingSpec::allows_verify_window`] before
-//!   mutating backend state;
-//! - snapshots pre-window recurrent state via `keep` for `kept_bytes() > 0` without
-//!   `handles_window_rollback()`;
-//! - commits full accepts at zero rollback cost, and on partial or single-row accepts restores the
-//!   pre-window snapshot via `put_back` and replays only the accepted input prefix via `feed_rows`
-//!   so recurrent state matches sequential one-row execution bit-for-bit;
+//! - guards sliding-window attention rings via
+//!   [`SwaRingSpec::allows_verify_window`] before mutating backend state.
+//! - snapshots pre-window recurrent state via `keep` for `kept_bytes() > 0`
+//!   without `handles_window_rollback()`.
+//! - commits full accepts at zero rollback cost. On partial or single-row accepts,
+//!   restores the pre-window snapshot via `put_back` and replays only the accepted
+//!   input prefix via `feed_rows`. Recurrent state thus matches sequential one-row
+//!   execution bit-for-bit.
 //! - exposes per-row logits via [`WindowModel::row_logits`] for exact speculative
-//!   rejection sampling;
-//! - latches failure on any backend error, clears pending window state, and forces a full backend
-//!   reset with a generation increment on the next `reset`.
+//!   rejection sampling.
+//! - latches failure on any backend error, clears pending window state, and forces
+//!   a full backend reset with a generation increment on the next `reset`.
 //!
 //! The test-only [`StepVerifyCoordinator`] ties [`VerifyCostModel`] and [`InFlightPipeline`]
 //! together for callers orchestrating multi-round speculative decode.
@@ -120,7 +121,7 @@ pub(crate) trait StepVerifyBackend {
     /// Clears only the running state so position-addressed cache rows stay for prefix reuse.
     fn reset_running(&mut self) -> Result<(), EngError>;
 
-    /// Byte size of one kept running-state snapshot (`0` when the model carries no recurrent state).
+    /// Byte size of one kept running-state snapshot (`0` for a model without recurrent state).
     fn kept_bytes(&self) -> u64;
 
     /// Snapshots the running state after `rows` positions.
@@ -129,7 +130,8 @@ pub(crate) trait StepVerifyBackend {
     /// Restores a previously kept running-state snapshot.
     fn put_back(&mut self, kept: &Kept) -> Result<(), EngError>;
 
-    /// Sliding-window attention ring bounds, when any layer uses a sliding ring cache.
+    /// Sliding-window attention ring bounds. Present on backends with at least one sliding-ring
+    /// cache layer.
     fn swa_ring(&self) -> Option<SwaRingSpec> {
         None
     }
@@ -139,12 +141,12 @@ pub(crate) trait StepVerifyBackend {
         VerifyStepKind::Replay
     }
 
-    /// Active native KV representation label on this backend (`None` when unreported).
+    /// Active native KV representation label on this backend (`None` for an unreported label).
     fn kv_dtype_label(&self) -> Option<String> {
         None
     }
 
-    /// Active native KV transform on this backend ([`KvTransformMeta::NONE`] when untransformed).
+    /// Active native KV transform on this backend ([`KvTransformMeta::NONE`] for untransformed KV).
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         crate::family::kv_format::KvTransformMeta::NONE
     }
@@ -174,18 +176,18 @@ pub(crate) trait StepVerifyBackend {
 
     /// Notifies the backend of the committed row count after a verify window finishes.
     ///
-    /// Pure-attention backends (`kept_bytes() == 0`) do not take a recurrent rollback snapshot;
-    /// this hook lets them truncate feature-tap buffers or per-row sidecar state to
-    /// `committed_rows` when drafts are rejected. Backends that return `true` from
-    /// [`Self::handles_window_rollback`] also restore their on-device recurrent checkpoint here.
+    /// Pure-attention backends (`kept_bytes() == 0`) do not take a recurrent rollback snapshot. On
+    /// draft rejection, this hook lets them truncate feature-tap buffers or per-row sidecar state
+    /// to `committed_rows`. Backends that return `true` from [`Self::handles_window_rollback`] also
+    /// restore their on-device recurrent checkpoint here.
     fn commit_rows(&mut self, _committed_rows: usize) -> Result<(), EngError> {
         Ok(())
     }
 
-    /// When true, the backend checkpoints per-row recurrent state on-device during
+    /// A true value means the backend checkpoints per-row recurrent state on-device during
     /// [`Self::verify_rows_logits`] and restores the exact committed state in
-    /// [`Self::commit_rows`], avoiding host snapshot roundtrips and full-trunk replay on partial
-    /// acceptance.
+    /// [`Self::commit_rows`]. This avoids host snapshot roundtrips and full-trunk replay on
+    /// partial acceptance.
     fn handles_window_rollback(&self) -> bool {
         false
     }

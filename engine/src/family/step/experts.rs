@@ -1,11 +1,11 @@
 //! The routed expert projections of a chunk as grouped products.
 //!
 //! A router picks `used` of `experts` stacked weight matrices for every token row. Above a few
-//! rows the projections through the picked experts run grouped by expert: every expert's
-//! weights are read once for all the rows that picked it, and the products land at the slot
-//! rows (`used` per token) a per-token launch writes. [`Picks::ids`] regroups the router ids of
-//! a chunk, [`token_rows`] and [`slot_rows`] describe the input of a product, and [`grouped`]
-//! runs one stack.
+//! rows, the projections through the picked experts run grouped by expert. Each expert's weights
+//! are read once for all the rows that picked that expert. The products land at the slot rows
+//! (`used` per token) that a per-token launch writes. [`Picks::ids`] regroups the router ids of a
+//! chunk. [`token_rows`] and [`slot_rows`] describe the input of a product, and [`grouped`] runs
+//! one stack.
 
 use super::rows::StepIo;
 use crate::EngError;
@@ -37,9 +37,9 @@ impl<'a> Picks<'a> {
             .ok_or_else(|| EngError::BadRequest("ids_dst capacity overflows".to_owned()))
     }
 
-    /// The id tables of `n` token rows, regrouped by expert; when `weights` is `Some`, slots with
-    /// zero weight are excluded as inactive dummy routes before range/duplicate checks and
-    /// expert-bounds compaction.
+    /// The id tables of `n` token rows, regrouped by expert. With `weights` as `Some`, slots with
+    /// zero weight are excluded as inactive dummy routes before range/duplicate checks
+    /// and expert-bounds compaction.
     pub(crate) fn ids_with_weights(
         &self,
         io: &StepIo<'_>,

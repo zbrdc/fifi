@@ -1,13 +1,12 @@
-//! Relative scoring for the attention of a step: grouped heads of 128 with no rotary
-//! positions, a learned bias by distance from the current token, one zero-value sink per query
-//! head and a sigmoid gate on every output channel, over rings of processed keys and values.
+//! Relative scoring for the attention of a step over rings of processed keys and values. It uses
+//! grouped heads of 128 with no rotary positions, and a learned bias by distance from the current
+//! token. Each query head has one zero-value sink, and every output channel has a sigmoid gate.
 //!
-//! A row takes two calls. [`prep_row`] makes the projected rows final: the query and the
-//! relative coefficients are clipped by head (each with its own per-channel scale), the raw key
-//! and value are convolved with their histories (the [`conv`] arithmetic), the key is clipped by
-//! head and the value normed by head with no gain. [`attend_row`] then scores the row against
-//! its rings, writing the row's cell, and projects and convolves the output into the caller's
-//! row.
+//! A row takes two calls. [`prep_row`] makes the projected rows final. It clips the query and the
+//! relative coefficients by head, each with its own per-channel scale. It convolves the raw key
+//! and value with their histories (the [`conv`] arithmetic). It clips the key by head and norms the
+//! value by head with no gain. [`attend_row`] then scores the row against its rings, writing the
+//! row's cell. It projects and convolves the output into the caller's row.
 
 use super::super::conv::{self, Ring as ConvRing, Row as ConvRow, Variant};
 use super::super::rows::{DefaultDevice, Device};
@@ -33,8 +32,8 @@ const _: () = assert!(HEAD_DIM == CUDA_HEAD_DIM && PREP_TAPS == PrepShape::TAPS)
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 const _: () = assert!(HEAD_DIM == RELATIVE_HEAD_DIM && PREP_TAPS == RELATIVE_PREP_TAPS);
 
-/// The rows one relative attention row is scored from: the query, the relative coefficients,
-/// the sink logits and the gate logits (query wide), and the processed key and value.
+/// The rows one relative attention row is scored from. These are the query, the relative
+/// coefficients, the sink logits, the gate logits (query wide), and the processed key and value.
 pub(crate) struct Scored<'a, D: Device = DefaultDevice> {
     pub(crate) q: D::Range<'a>,
     pub(crate) relative: D::Range<'a>,
@@ -66,9 +65,9 @@ impl<'a, D: Device> Scored<'a, D> {
     }
 }
 
-/// The constant rows of the prep: the per-channel clip scales of the query and of the
-/// relative coefficients, and the key and value convolution taps (static, or the effective
-/// taps of a convolution with projected deltas).
+/// The constant rows of the prep: the per-channel clip scales of the query and of the relative
+/// coefficients. This struct also holds the key and value convolution taps (static, or the
+/// effective taps of a convolution with projected deltas).
 pub(crate) struct PrepWeights<'a, D: Device = DefaultDevice> {
     pub(crate) query_scale: D::Range<'a>,
     pub(crate) relative_scale: D::Range<'a>,
@@ -84,10 +83,10 @@ impl<D: Device> Clone for PrepWeights<'_, D> {
 
 impl<D: Device> Copy for PrepWeights<'_, D> {}
 
-/// One row's prep: the shape, the limits, the rows (the prep rewrites `q` and `relative` in
-/// place and writes `k` and `v` from the raw projections), the `TAPS - 1` newest raw keys and
-/// values of the visit (shifted in place), the prep status words (one shared word, then one
-/// per head), and the row's position, which only a log scale reads.
+/// One row's prep holds the shape, the limits and the rows. The prep rewrites `q` and `relative` in
+/// place and writes `k` and `v` from the raw projections. This struct also holds the `TAPS - 1`
+/// newest raw keys and values of the visit (shifted in place). It holds the prep status words (one
+/// shared word, then one per head). It holds the row's position, which only a log scale reads.
 pub(crate) struct PrepRow<'a, D: Device = DefaultDevice> {
     pub(crate) shape: D::PrepShape,
     pub(crate) math: D::PrepMath,
@@ -192,9 +191,9 @@ impl<D: Device> Clone for Output<'_, D> {
 
 impl<D: Device> Copy for Output<'_, D> {}
 
-/// One row's scoring and output: the rows [`prep_row`] made final, the position word, the
-/// status word of the scoring and the health word of the convolution, two scratch rows (the
-/// attended row, query wide, and its projection), and the caller's row.
+/// One row's scoring and output holds the rows [`prep_row`] made final and the position word. It
+/// holds the status word of the scoring and the health word of the convolution. It also holds two
+/// scratch rows (the attended row, query wide, and its projection) and the caller's row.
 pub(crate) struct AttendRow<'a, D: Device = DefaultDevice> {
     pub(crate) rows: Scored<'a, D>,
     pub(crate) rings: Rings<'a, D>,
@@ -297,8 +296,8 @@ pub(crate) struct QueryClipRows<'a> {
     pub(crate) status: DeviceRange<'a>,
 }
 
-/// Causal convolution, key clip and value norm over a chunk of raw K and V rows, optionally
-/// writing each row's position word beside its prepared K and V.
+/// Causal convolution, key clip and value norm over a chunk of raw K and V rows. This step
+/// optionally writes each row's position word beside its prepared K and V.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct KvPrepRows<'a> {
     pub(crate) shape: KvPrepShape,
@@ -353,7 +352,7 @@ pub(crate) struct ScoreRow<'a> {
 }
 
 /// How a chunk of rows is scored against its rings: one immutable-snapshot query tile, or one
-/// row at a time (which keeps the bits of repeated one-row steps).
+/// row at a time. Scoring one row at a time keeps the bits of repeated one-row steps.
 #[cfg(feature = "native-cuda")]
 pub(crate) enum ScoredRows<'a> {
     Tile {

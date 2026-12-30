@@ -1,8 +1,8 @@
 //! Shared progressive KV runtime coordinator for `family::step` and `PooledSessions`.
 //!
 //! Connects [`ProgressiveKvArbitrator`] and [`PhaseResidencyController`] from
-//! `family::mem::phase_residency` directly to shared step admission and pooled-session cell
-//! leasing without introducing a duplicate planner:
+//! `family::mem::phase_residency` directly to shared step admission and pooled-session cell leasing
+//! without introducing a duplicate planner:
 //! - Startup initializes physical KV capacity at `initial_physical_tokens` (clamped to
 //!   `logical_max_tokens`) so a long-context logical ceiling (`64K`, `128K`, `262K`) starts with
 //!   the same expert residency budget as a short-context configuration.
@@ -12,7 +12,7 @@
 //!   contraction completes before physical KV bytes can exceed `total_arbitrable_bytes`.
 //! - Optional turn-boundary hooks delegate breakeven-gated `DecodeAdaptiveCache` vs
 //!   `PrefillWholeLayer` transitions to [`PhaseResidencyController`] while keeping phase budgets
-//!   synchronized whenever progressive KV advances to a higher rung.
+//!   synchronized on each progressive KV advance to a higher rung.
 
 use std::collections::BTreeMap;
 
@@ -64,7 +64,7 @@ pub(crate) struct ExpertResidencyOpResult {
 
 /// Opt-in environment switch enabling progressive KV arbitration on shared `family::step` hosts.
 pub(crate) const ENV_STEP_PROGRESSIVE_KV: &str = "FIFI_STEP_PROGRESSIVE_KV";
-/// Optional override for initial physical KV token capacity when progressive KV is enabled.
+/// Optional override for initial physical KV token capacity with progressive KV enabled.
 pub(crate) const ENV_STEP_PROGRESSIVE_INITIAL_TOKENS: &str = "FIFI_STEP_PROGRESSIVE_INITIAL_TOKENS";
 
 /// Default initial physical KV token rung (`16K` tokens, clamped to `logical_max_tokens`).
@@ -73,17 +73,17 @@ pub(crate) const DEFAULT_INITIAL_PHYSICAL_TOKENS: usize = 16_384;
 pub(crate) const DEFAULT_PROGRESSIVE_BLOCK_TOKENS: usize = 128;
 /// Default free-token headroom before triggering the next power-of-two KV rung.
 pub(crate) const DEFAULT_GROWTH_HEADROOM_TOKENS: usize = 512;
-/// Qualified host/generic fallback default for progressive KV arbitration (`false`; discrete CUDA
-/// resolves automatically via [`qualified_default_step_progressive_kv_for_cuda`]).
+/// Qualified host/generic fallback default for progressive KV arbitration (`false`). Discrete CUDA
+/// resolves automatically via [`qualified_default_step_progressive_kv_for_cuda`].
 pub(crate) const QUALIFIED_DEFAULT_STEP_PROGRESSIVE_KV: bool = false;
-/// Qualified host/generic fallback default for phase residency transitions (`false`; discrete CUDA
-/// with non-full-fit compacted experts resolves automatically via
-/// [`qualified_default_phase_residency_for_cuda`]).
+/// Qualified host/generic fallback default for phase residency transitions
+/// (`false`). Discrete CUDA with non-full-fit compacted experts resolves
+/// automatically via [`qualified_default_phase_residency_for_cuda`].
 pub(crate) const QUALIFIED_DEFAULT_PHASE_RESIDENCY: bool = false;
 
 /// Capability-driven qualified default for shared `FIFI_STEP_PROGRESSIVE_KV` on CUDA.
 ///
-/// Discrete CUDA devices (`!integrated`) enable progressive KV automatically; integrated /
+/// Discrete CUDA devices (`!integrated`) enable progressive KV automatically. Integrated /
 /// unified-memory CUDA remains default-off (and explicit `=1` stays fail-closed until unified
 /// physical-domain `ResourceLedger` + `HostLedger` accounting is qualified).
 pub(crate) const fn qualified_default_step_progressive_kv_for_cuda(integrated: bool) -> bool {
@@ -158,8 +158,8 @@ impl Default for StepProgressiveKvEnv {
 }
 
 impl StepProgressiveKvEnv {
-    /// Returns `"explicit-env"` when `FIFI_STEP_PROGRESSIVE_KV` is set in the environment, or
-    /// `"qualified-default"` when unset.
+    /// Returns `"explicit-env"` with `FIFI_STEP_PROGRESSIVE_KV` set in the environment,
+    /// or `"qualified-default"` with it unset.
     pub(crate) fn activation_label_from_env() -> &'static str {
         if std::env::var(ENV_STEP_PROGRESSIVE_KV)
             .ok()
@@ -523,8 +523,8 @@ impl StepProgressiveKvCoordinator {
 
     /// Records actual pooled KV backing/reclaimability and actual routed-expert residency as one
     /// coordinated `ResourceLedger` transaction under this arbitrator's budget. The pooled KV
-    /// summary stays authoritative for physical bytes, shared-block metrics and liveness; the
-    /// coordinator contributes the logical ceiling and expert model total only, so no planned
+    /// summary stays authoritative for physical bytes, shared-block metrics and liveness. The
+    /// coordinator contributes the logical ceiling and expert model total only. Thus no planned
     /// budget is billed as physical backing and no category is written twice.
     pub(crate) fn record_resource_ledger(
         &self,
@@ -861,13 +861,13 @@ impl StepProgressiveKvCoordinator {
         self.cancel_turn(session_id, 0);
     }
 
-    /// Current phase residency mode when a [`PhaseTransitionRuntime`] is attached.
+    /// Current phase residency mode with a [`PhaseTransitionRuntime`] attached.
     #[cfg(test)]
     pub(crate) fn current_residency_mode(&self) -> Option<ResidencyMode> {
         self.phase.as_ref().map(|p| p.runtime.current_mode())
     }
 
-    /// Mutable handle to the shared [`PhaseTransitionRuntime`], when phase residency is active.
+    /// Mutable handle to the shared [`PhaseTransitionRuntime`], with phase residency active.
     pub(crate) fn phase_runtime_mut(&mut self) -> Option<&mut PhaseTransitionRuntime> {
         self.phase.as_mut().map(|p| &mut p.runtime)
     }
@@ -895,7 +895,8 @@ impl StepProgressiveKvCoordinator {
             .map(|p| p.step_turn(turn, free_vram_bytes))
     }
 
-    /// Records observed migration bytes from an executed phase transition when phase residency is active.
+    /// Records observed migration bytes from an executed phase transition with phase
+    /// residency active.
     pub(crate) fn record_phase_transition_bytes(&mut self, bytes: u64) {
         if let Some(p) = self.phase.as_mut()
             && bytes > 0
@@ -1014,8 +1015,9 @@ pub(crate) fn build_step_progressive_kv_from_rates(
     )
 }
 
-/// Builds a shared progressive KV coordinator directly from a CUDA step device's shared state
-/// descriptor rates, routed layer recipe, free device headroom, and optional compacted expert store.
+/// Builds a shared progressive KV coordinator directly from a CUDA step device. Inputs are the
+/// shared state descriptor rates, routed layer recipe, free device headroom, and optional compacted
+/// expert store.
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_cuda_step_progressive_kv_from_env(
@@ -1120,8 +1122,9 @@ pub(crate) fn open_cuda_step_progressive_kv_from_env(
 }
 
 /// Fail-closed hardware eligibility guard for explicit `FIFI_STEP_PROGRESSIVE_KV=1` on unified /
-/// integrated-memory CUDA devices until physical-domain accounting spans weights, KV, Honeycomb RAM
-/// parking, and host commitments via shared `ResourceLedger` / `HostLedger` / `TierPlan` contracts.
+/// integrated-memory CUDA devices. It stays active until physical-domain accounting spans weights,
+/// KV, Honeycomb RAM parking, and host commitments via shared `ResourceLedger` / `HostLedger` /
+/// `TierPlan` contracts.
 pub(crate) fn check_explicit_progressive_kv_hardware_eligibility(
     integrated: bool,
 ) -> Result<(), EngError> {
@@ -1138,10 +1141,11 @@ pub(crate) fn check_explicit_progressive_kv_hardware_eligibility(
 /// Pure policy resolver returning `(prog_active, plan_trained, plan_requested)` for startup
 /// physical KV planning.
 ///
-/// When progressive KV is active and `requested` is unset or larger than `effective_initial_tokens`,
-/// caps `plan_trained` at the initial physical rung and leaves `plan_requested = None` so tight-VRAM
-/// GPUs still admit `min(initial_rung, affordable)` cells cleanly instead of failing `MemoryPlan`,
-/// while preserving invalid `requested` (`0` or `> trained`) for `plan_context`'s `BadRequest` check.
+/// With progressive KV active and `requested` unset or larger than `effective_initial_tokens`,
+/// caps `plan_trained` at the initial physical rung and leaves `plan_requested = None`. Tight-VRAM
+/// GPUs thus still admit `min(initial_rung, affordable)` cells cleanly instead of failing
+/// `MemoryPlan`. Invalid `requested` (`0` or `> trained`) stays preserved for `plan_context`'s
+/// `BadRequest` check.
 pub(crate) fn initial_budget_for_progressive_kv_policy(
     requested: Option<usize>,
     trained: usize,

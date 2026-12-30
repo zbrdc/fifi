@@ -2,10 +2,10 @@
 //! `LoopStep` serving helpers (`PooledSessions` + `SerialDecode` + `SessionPark` +
 //! `HostStoreDisk`).
 //!
-//! Previously lived inside `family::step::loop_step::serve` and `family::step::loop_step::step`; placing the
-//! shared `CardDevice` and `LoopStep` helpers under `family::step` provides one authoritative
-//! card-serving seam for any model whose layer recipe targets `LoopStep`, while model-specific
-//! startup and precision policy stay in each family module.
+//! Previously lived inside `family::step::loop_step::serve` and `family::step::loop_step::step`.
+//! Placing the shared `CardDevice` and `LoopStep` helpers under `family::step` provides one
+//! authoritative card-serving seam for any model targeting `LoopStep` in its layer recipe.
+//! Model-specific startup and precision policy stay in each family module.
 
 use std::sync::Arc;
 
@@ -88,7 +88,7 @@ macro_rules! fwd_field {
 }
 
 /// The model side of one session: the card step over the leaked load and the file's embedding
-/// table (it feeds the rows from the host when no device table is resident).
+/// table. With no device table resident, it feeds the rows from the host.
 pub(crate) struct CardDevice {
     pub(crate) step: LoopStep<'static>,
     gguf: Arc<GgufWeights>,
@@ -139,8 +139,8 @@ impl CardDevice {
         self
     }
 
-    /// Gathers the embedding rows of `tokens` on the host, applying the model's parameter-free
-    /// embedding RMSNorm when the step has one.
+    /// Gathers the embedding rows of `tokens` on the host. This method also applies the model's
+    /// parameter-free embedding RMSNorm for a step that has one.
     fn embed_rows(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
         let mut rows = self.projector.rows(&self.embd, tokens)?;
         if let Some(eps) = self.step.embed_norm_eps() {
@@ -155,10 +155,10 @@ impl CardDevice {
         )
     }
 
-    /// The rows of a window: every token through one multi-row trunk pass (`prefill`, the
-    /// production pooled trunk), each row's head read through the decode head
-    /// (`head_of_row`), not the batched heads a production pooled window draws
-    /// ([`PooledDeviceStep::step_parts_drawn`]); one token takes the served decode. The
+    /// The rows of a window. Every token passes through one multi-row trunk pass (`prefill`, the
+    /// production pooled trunk). Each row's head is read through the decode head (`head_of_row`),
+    /// not the batched heads a production pooled window draws
+    /// ([`PooledDeviceStep::step_parts_drawn`]). One token takes the served decode. The
     /// window-parity sweep feeds this.
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn window_rows(
@@ -189,7 +189,7 @@ impl CardDevice {
         Ok(out)
     }
 
-    /// The logits rows the last pooled window pass left, one per part in order; the pooled
+    /// The logits rows the last pooled window pass left, one per part in order. The pooled
     /// window-parity arm reads them after [`PooledDeviceStep::step_parts_drawn`].
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn window_logits_rows(&self, rows: usize) -> Result<Vec<Vec<f32>>, EngError> {

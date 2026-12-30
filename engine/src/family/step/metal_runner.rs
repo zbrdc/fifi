@@ -1,8 +1,8 @@
 //! Model-agnostic Metal resident step runner over mapped GGUF weights and [`super::recipe`].
 //!
-//! Opens a GGUF file zero-copy through [`WeightMap`], indexes its quantized and dense tensors in
-//! [`MetalWeights`], allocates the shared [`Core`], [`State`] and optional [`moe::Scratch`] on
-//! Metal, and runs [`walk::visits`] + [`Head::logits`] for chunked prompt prefill and single-token
+//! Opens a GGUF file zero-copy through [`WeightMap`] and indexes its quantized and dense tensors in
+//! [`MetalWeights`]. Allocates the shared [`Core`], [`State`], and optional [`moe::Scratch`] on
+//! Metal. Runs [`walk::visits`] + [`Head::logits`] for chunked prompt prefill and single-token
 //! decode. [`MetalTokenStepper`] adapts the runner to [`TokenStepper`] so it plugs directly into
 //! the shared [`crate::family::executor::SerialDecode`] without a per-family executor.
 
@@ -80,7 +80,7 @@ pub(crate) struct HybridMetalSpec {
     pub(crate) position_encoding: PositionEncoding,
 }
 
-/// Maximum GGUF header bytes admitted when opening a mapped checkpoint (covers 250k+ vocab tables).
+/// Maximum GGUF header bytes admitted for opening a mapped checkpoint (covers 250k+ vocab tables).
 const GGUF_MAX_HEADER_BYTES: u64 = 128 << 20;
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
@@ -3536,10 +3536,10 @@ impl MetalStepRunner {
         Ok(())
     }
 
-    /// Exports only the unpersisted prefix tail + fixed recurrent state of `self.state` into a
-    /// Exports a sparse [`crate::family::kv_disk::SparseCanonicalSlot`] carrying recurrent buffers,
-    /// active SWA windows, and only the dirty full-attention tail `skip_prefix_rows..positions`
-    /// via shared [`export_sparse_snapshot_slot`].
+    /// Exports only the unpersisted prefix tail and fixed recurrent state of `self.state` via
+    /// shared [`export_sparse_snapshot_slot`]. Produces a sparse
+    /// [`crate::family::kv_disk::SparseCanonicalSlot`] carrying only the dirty full-attention tail
+    /// `skip_prefix_rows..positions`, active SWA windows, and recurrent buffers.
     pub(crate) fn export_sparse_slot(
         &mut self,
         positions: usize,
@@ -3935,7 +3935,7 @@ impl MetalStepRunner {
     }
 
     /// Restores a kept recurrent running state onto Metal. Rejects mismatched depth or shape
-    /// before mutating any buffer; zeroes running state if a write fails mid-way.
+    /// before mutating any buffer. Zeroes running state on a mid-way write failure.
     pub(crate) fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
         if kept.rows > self.cache_rows {
             return Err(EngError::BadRequest(format!(
@@ -4342,8 +4342,8 @@ impl MetalStepRunner {
     /// Feeds `tokens` starting at `p0` through the trunk in chunks of at most `max_chunk`,
     /// advancing recurrent and KV cache state without running the output head.
     ///
-    /// Expects contiguous prefix-preserved positions `0..p0`; any derived KV pages covering rows
-    /// at or past `p0` are dropped before feeding.
+    /// Expects contiguous prefix-preserved positions `0..p0`. Drops any derived KV pages covering
+    /// rows at or past `p0` before feeding.
     pub(crate) fn feed_tokens(&mut self, tokens: &[u32], p0: usize) -> Result<(), EngError> {
         if tokens.is_empty() {
             return Ok(());
@@ -4870,9 +4870,9 @@ impl MetalStepRunner {
         })
     }
 
-    /// Feeds one chunk (`<= max_chunk`) through the trunk once, then projects the output head and
-    /// chains `row_score_batch_f32` in bounded tiles (up to `64 MiB` logits scratch, hitting Metal
-    /// `MMA64X64` on `48..` rows) returning `60 B/row`.
+    /// Feeds one chunk (`<= max_chunk`) through the trunk once, then projects the output head.
+    /// Chains `row_score_batch_f32` in bounded tiles (up to `64 MiB` logits scratch, hitting Metal
+    /// `MMA64X64` on `48..` rows) and returns `60 B/row`.
     fn run_compact_batch_chunk(
         &mut self,
         inputs: &[u32],

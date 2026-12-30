@@ -1,20 +1,21 @@
 //! Production CUDA runtime for `FIFI_KVQ_DERIVED_STATE` inside shared [`LoopStep`].
 //!
 //! Serves every `LoopStep` model family through one shared, zero-thread-local runtime:
-//! - Default-off (`FIFI_KVQ_DERIVED_STATE=0`); explicit `=0` rollback is retained.
+//! - Default-off (`FIFI_KVQ_DERIVED_STATE=0`). Retains explicit `=0` rollback.
 //! - Uses the cross-family `w5`/`w11` Pareto winner (`K4V4`, `chunk_rows = 8192`, `sink_exact = 4`,
-//!   causal `QueryCov` metric) charged through the shared `Quota` and keyed by the caller's real
-//!   tenant scope digest (`optional_tenant_scope_digest`).
-//! - Accumulates causal `Q^T Q` on device with zero prefill D2H syncs; at each `chunk_rows` seal
-//!   boundary computes moments, blocked Cholesky/Householder `fit_cov`, `V` shape reduction, `fit_bits`, table
-//!   packing, and KV encode/pack directly into `[page_cap][hkv]` device buffers (`0 B` moment/table
-//!   PCIe round-trip, `0` D2D seal copies, `1` `4 B` status readback per seal call, `O(1)` D2D
-//!   page growth, zero host KV mirror or `Vec` allocs).
-//! - Steady-state decode (`n == 1`) performs zero D2H syncs and zero heap allocations, launching
-//!   `derived_exact_tail`, `derived_k2v1_attn_gqa_heads_with_mode`, and
-//!   `derived_k2v1_merge_combine_heads` once per layer across all KV heads (`3` launches/layer vs
-//!   `1 + 2 * hkv`, `5.67x` fewer at `hkv = 8`) directly into `attended` (CUDA Graph capturable for
-//!   `chunk_rows - 1` consecutive tokens between seals).
+//!   causal `QueryCov` metric). Charges this state through the shared `Quota`, keyed by the
+//!   caller's real tenant scope digest (`optional_tenant_scope_digest`).
+//! - Accumulates causal `Q^T Q` on device with zero prefill D2H syncs. At each `chunk_rows` seal
+//!   boundary, computes moments, blocked Cholesky/Householder `fit_cov`, and `V` shape reduction.
+//!   It also computes `fit_bits`, table packing, and KV encode/pack directly into `[page_cap][hkv]`
+//!   device buffers. That gives `0 B` moment/table PCIe round-trip, `0` D2D seal copies, and `1`
+//!   `4 B` status readback per seal call. It also gives `O(1)` D2D page growth and zero host KV
+//!   mirror or `Vec` allocs.
+//! - Steady-state decode (`n == 1`) performs zero D2H syncs and zero heap allocations. It launches
+//!   `derived_exact_tail`, `derived_k2v1_attn_gqa_heads_with_mode`,
+//!   and `derived_k2v1_merge_combine_heads` once per layer directly into `attended`. That covers
+//!   all KV heads with `3` launches/layer vs `1 + 2 * hkv` (`5.67x` fewer at `hkv = 8`). CUDA Graph
+//!   can capture this for `chunk_rows - 1` consecutive tokens between seals.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -898,8 +899,8 @@ pub(crate) struct DerivedRuntime {
     /// Shared across forked `LoopPart` runtimes so pooled jobs can announce another tenant
     /// without mutating an unrelated live session's bound tenant.
     desired_tenant: Rc<Cell<[u8; 32]>>,
-    /// Once `fork_empty` is called (`PooledSessions`), `set_tenant_scope` updates only
-    /// `desired_tenant`; each part re-binds its own `inner.tenant` at `fork_empty`/`reset`.
+    /// After a `fork_empty` call (`PooledSessions`), `set_tenant_scope` updates only the
+    /// `desired_tenant` field. Each part re-binds its own `inner.tenant` at `fork_empty`/`reset`.
     pooled: Rc<Cell<bool>>,
 }
 
@@ -925,8 +926,8 @@ impl DerivedRuntime {
         }
     }
 
-    /// True when `kv_len` crosses the next `chunk_rows` seal boundary for any linear slot,
-    /// telling `LoopStep::exec_decode_step` to skip graph replay for that single seal step.
+    /// True for `kv_len` crossing the next `chunk_rows` seal boundary on any linear slot. Tells
+    /// `LoopStep::exec_decode_step` to skip graph replay for that single seal step.
     pub(crate) fn needs_seal(&self, kv_len: usize) -> bool {
         let inner = self.inner.borrow();
         let next_pages = kv_len.saturating_sub(inner.cfg.sink_exact) / inner.cfg.chunk_rows;
@@ -1064,9 +1065,9 @@ impl DerivedRuntime {
         Ok(())
     }
 
-    /// Evaluates prefill chunk `[p0..p0+n)` against sealed derived pages (when `sealed_pages > 0`)
-    /// plus exact `sink` and causal wrapped in-ring tail. Returns `Ok(false)` while `sealed_pages == 0`
-    /// so the caller keeps exact `attn_prefill`.
+    /// Evaluates prefill chunk `[p0..p0+n)` against sealed derived pages (for `sealed_pages > 0`)
+    /// plus exact `sink` and causal wrapped in-ring tail. Returns `Ok(false)`
+    /// while `sealed_pages == 0` so the caller keeps exact `attn_prefill`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prefill_attend(
         &self,
@@ -1493,8 +1494,8 @@ impl DerivedScopeGuard {
     }
 }
 
-/// Lightweight per-`LoopStep` slot owning an optional `DerivedRuntime` and its last synced
-/// graph generation (`None` when `FIFI_KVQ_DERIVED_STATE=0` or ineligible).
+/// Lightweight per-`LoopStep` slot owning an optional `DerivedRuntime` and its last synced graph
+/// generation (`None` for `FIFI_KVQ_DERIVED_STATE=0` or ineligible steps).
 pub(crate) struct StepDerived {
     rt: Option<Rc<DerivedRuntime>>,
     generation: u64,
@@ -1610,8 +1611,8 @@ impl StepDerived {
     }
 }
 
-/// Constructs a per-`LoopStep` `DerivedRuntime` when `FIFI_KVQ_DERIVED_STATE=1` on eligible
-/// linear FP16 non-dormant non-CoW steps.
+/// Constructs a per-`LoopStep` `DerivedRuntime` for `FIFI_KVQ_DERIVED_STATE=1` on eligible linear
+/// FP16 non-dormant non-CoW steps.
 #[allow(clippy::too_many_arguments)]
 fn open_for_step(
     ctx: &CudaContext,

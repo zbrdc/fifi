@@ -1,13 +1,13 @@
 //! The token tail of a decode step: what turns a step over rows into a step over token ids.
 //!
 //! Before the visits, the embedding row of the token in the step parameters is gathered on the
-//! device. After the head, the id of the largest logit goes back into the step parameters and
-//! into eight bytes the host reads. A greedy token then costs the host one small read; the
-//! logits row stays on the device for whoever wants it.
+//! device. After the head, the id of the largest logit goes back into the step parameters and into
+//! eight bytes the host reads. A greedy token then costs the host one small read. The logits row
+//! stays on the device for whoever wants it.
 //!
 //! The gather reads the table as the file stores it and writes the row a host gather of the same
-//! table writes, so a step from a token id has the logits of a step from that host row. The
-//! pick takes the lowest id among equal logits, which is the host sampler's greedy rule.
+//! table writes. Thus a step from a token id has the logits of a step from that host row. The pick
+//! takes the lowest id among equal logits, which is the host sampler's greedy rule.
 
 use std::rc::Rc;
 
@@ -28,9 +28,9 @@ use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream}
 use crate::tokenizer::lazy_grammar::LogitBitmask;
 use crate::weights::GgufWeights;
 
-/// The tensor `name` of `file` as an embedding table of `rows` by `k` on the device, when a
-/// device gather reads its stored type and the device has the room; `None` leaves the gather to
-/// the host.
+/// The tensor `name` of `file` as an embedding table of `rows` by `k` on the device. Returned
+/// where a device gather reads its stored type and the device has the room. `None` leaves the
+/// gather to the host.
 #[cfg(test)]
 pub(crate) fn device_table(
     ctx: &CudaContext,
@@ -41,9 +41,9 @@ pub(crate) fn device_table(
     device_table_with_reserve(ctx, file, name, (rows, k), 0)
 }
 
-/// Loads tensor `name` of `file` as an embedding table of `rows` by `k` on the device when a
-/// device gather reads its stored type and free memory keeps both
-/// [`DEVICE.embedding_table_reserve`] and `extra_reserve` bytes free. Returns `None` to keep the
+/// Loads tensor `name` of `file` as a device embedding table of `rows` by `k`. It runs for a
+/// stored type that a device gather reads and free memory that keeps
+/// [`DEVICE.embedding_table_reserve`] plus `extra_reserve` bytes free. Returns `None` to keep the
 /// gather on the host.
 pub(crate) fn device_table_with_reserve(
     ctx: &CudaContext,
@@ -132,7 +132,7 @@ impl Tail {
         Ok(tail)
     }
 
-    /// Maximum token rows the chunk-gather scratch can hold, or `0` when not allocated.
+    /// Maximum token rows the chunk-gather scratch can hold, or `0` without allocation.
     pub(crate) fn chunk_capacity(&self) -> usize {
         self.chunk
             .as_ref()
@@ -322,7 +322,7 @@ impl Tail {
         self.result.range(0, RESULT_PAIR_BYTES)
     }
 
-    /// Waits for the step and returns the id it picked; a flagged step is an error.
+    /// Waits for the step and returns the id it picked. A flagged step is an error.
     pub(crate) fn picked(&self, stream: &DeviceStream) -> Result<u32, EngError> {
         let mut pair = [0u8; RESULT_PAIR_BYTES];
         self.result.read_at(stream, 0, &mut pair)?;
@@ -335,8 +335,8 @@ impl Tail {
 }
 
 /// Whether `sampler` can draw on the device via the host-equal top-20 shortlist (for `top_k` in
-/// `1..=20`) or the top-20 shortlist with softmax-mass certificate (for open-vocabulary `top_k == 0`
-/// with a finite positive f32 inverse temperature).
+/// `1..=20`). Also covers the top-20 shortlist with softmax-mass certificate (for open-vocabulary
+/// `top_k == 0` with a finite positive f32 inverse temperature).
 pub(crate) fn can_shortlist_sample(sampler: &Sampler) -> bool {
     sampler.can_take_device_shortlist(shortlist::K as u32)
 }
@@ -752,9 +752,10 @@ fn read_shortlist_with_xf(
 }
 
 /// Draws one token from a device logits range using the host-equal shortlist (`top_k` 1..=20,
-/// 176-byte readback) or shortlist plus softmax-mass certificate (`top_k == 0`, 240-byte readback
-/// unfused or 184-byte readback with `FIFI_CUDA_SHORTLIST_FUSE_MASS=1`, reading the full logits
-/// range only when the certificate declines).
+/// 176-byte readback). Alternatively uses the shortlist plus softmax-mass certificate
+/// (`top_k == 0`, 240-byte readback unfused or 184-byte readback with
+/// `FIFI_CUDA_SHORTLIST_FUSE_MASS=1`). That path reads the full logits range only after the
+/// certificate declines.
 pub(crate) fn sample_shortlist_range(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -892,9 +893,9 @@ fn decode_shortlist_masked(bytes: &[u8], vocab: usize) -> Result<Vec<(u32, f32)>
 }
 
 /// Draws one token from a device logits range under an active grammar `bitmask`. Uploads only
-/// `ceil(vocab/32) * 4` bytes of bitmask (H2D) and reads back 176 bytes (constrained greedy or
-/// `top_k` 1..=20) or 240 bytes (open-vocabulary `top_k == 0`, reading the full logits range only
-/// when >= 20 tokens are allowed and the certificate declines).
+/// `ceil(vocab/32) * 4` bytes of bitmask (H2D). Reads back 176 bytes (constrained greedy
+/// or `top_k` 1..=20) or 240 bytes (open-vocabulary `top_k == 0`). That open-vocabulary path reads
+/// the full logits range only for >= 20 allowed tokens after the certificate declines.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sample_shortlist_masked_range(
     ctx: &CudaContext,
@@ -1035,9 +1036,9 @@ pub(crate) fn sample_shortlist_masked_range_with_xf(
 }
 
 /// Draws one token from the logits row already on the device under an active grammar `bitmask`.
-/// Uploads only `ceil(vocab/32) * 4` bytes of bitmask (H2D) and reads back 176 bytes (constrained
-/// greedy or `top_k` 1..=20) or 240 bytes (open-vocabulary `top_k == 0`, reading the full logits
-/// row only when >= 20 tokens are allowed and the certificate declines).
+/// Uploads only `ceil(vocab/32) * 4` bytes of bitmask (H2D). Reads back 176 bytes (constrained
+/// greedy or `top_k` 1..=20) or 240 bytes (open-vocabulary `top_k == 0`). That open-vocabulary
+/// path reads the full logits row only for >= 20 allowed tokens after the certificate declines.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sample_shortlist_masked(

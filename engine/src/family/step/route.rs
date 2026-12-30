@@ -1,6 +1,7 @@
-//! How a start chooses between the shared step and its family's specialist executor: the switch
-//! that forces either one, the reasons the shared step cannot serve a start, and the one startup
-//! line that names the path, the reason and whether saved prefixes persist to disk.
+//! How a start chooses between the shared step and its family's specialist executor. This module
+//! covers the switch that forces either one and the reasons the shared step cannot serve a start.
+//! It also covers the one startup line that names the path, the reason, and whether saved prefixes
+//! persist to disk.
 
 use crate::{EngError, family::kv_disk::Plan};
 
@@ -11,8 +12,8 @@ use crate::{EngError, family::kv_disk::Plan};
 pub(crate) enum Persistence {
     /// No prefix reaches the disk, and why.
     Off(String),
-    /// Prefixes persist to disk; the value names what asked for it (`config`, `environment` or
-    /// `default`).
+    /// Prefixes persist to disk. The value names what asked for it (`config`, `environment`,
+    /// or `default`).
     On(&'static str),
 }
 
@@ -34,8 +35,8 @@ impl Persistence {
     }
 }
 
-/// The two backends a family's starts choose between: the switch that forces either one, the
-/// label its startup line begins with, and the specialist's name in that line.
+/// The two backends a family's starts choose between. The fields hold the switch that forces either
+/// one, the label its startup line starts with, and the specialist's name in that line.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Backends {
     /// The environment switch: unset chooses, `1` forces the shared step, `0` the specialist.
@@ -85,12 +86,12 @@ pub(crate) fn wanted(backends: &Backends, value: Option<&str>) -> Result<Option<
     }
 }
 
-/// Resolves the [`Route`] of one start whose switch reads `value`, where `reasons` lists what the
-/// shared step does not support in it:
-/// - unset: the shared step when `reasons` is empty, otherwise the specialist, with the reasons;
-/// - `"0"`: the specialist;
-/// - `"1"`: the shared step when `reasons` is empty, otherwise `BadRequest` naming every reason
-///   rather than silently dropping requested behavior.
+/// Resolves the [`Route`] of one start whose switch reads `value`. `reasons` lists what the shared
+/// step does not support in it:
+/// - unset: the shared step for empty `reasons`, otherwise the specialist with the reasons.
+/// - `"0"`: the specialist.
+/// - `"1"`: the shared step for empty `reasons`, otherwise `BadRequest` naming every reason rather
+///   than silently dropping requested behavior.
 pub(crate) fn choose(
     backends: &'static Backends,
     value: Option<&str>,
@@ -138,9 +139,9 @@ pub(crate) fn select(
     Ok(route.shared)
 }
 
-/// Why a shared start whose disk persistence is `disk` would keep no disk tier, if it would not:
-/// only the pooled card step (`pools`) has one, and dormant KV recall (`dormant`) keeps part of the
-/// cache where a prefix snapshot does not reach.
+/// Why a shared start whose disk persistence is `disk` would keep no disk tier, or nothing for a
+/// start that keeps one. Only the pooled card step (`pools`) has a disk tier. Dormant KV recall
+/// (`dormant`) keeps part of the cache where a prefix snapshot does not reach.
 pub(crate) fn disk_refusal(disk: &Persistence, pools: bool, dormant: bool) -> Option<&'static str> {
     if !matches!(disk, Persistence::On(_)) {
         None
@@ -155,8 +156,8 @@ pub(crate) fn disk_refusal(disk: &Persistence, pools: bool, dormant: bool) -> Op
 
 /// Whether the environment arms dormant KV recall in a mode that blocks on-disk prefix persistence
 /// on shared `LoopStep`. Linear dormant recall without GPU CoW keeps cold blocks outside linear
-/// snapshots; unified `FIFI_HONEYCOMB_GPU_COW=1` with exact 128-token local dormant recall
-/// persists hot and cold blocks through Honeycomb `SessionParkStore`.
+/// snapshots. Unified `FIFI_HONEYCOMB_GPU_COW=1` with exact 128-token local dormant recall persists
+/// hot and cold blocks through Honeycomb `SessionParkStore`.
 pub(crate) fn dormant_recall_requested() -> bool {
     let Ok(Some(config)) = crate::family::step::dormant_exec::DormantExecConfig::from_env() else {
         return false;

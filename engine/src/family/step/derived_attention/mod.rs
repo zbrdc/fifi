@@ -2,10 +2,10 @@
 //!
 //! One query head against one KV head, in f64. Three partitions feed one stable softmax
 //! ([`AttentionPartial`]): fitted pages scored in the compressed domain, precise resident rows
-//! and the recent tail. A resident row replaces its compressed counterpart and the tail skips
-//! resident rows; with page pairs of disjoint row ranges, every row is attended once. Exact
-//! rows come from the caller, so the reference owns no state geometry and assumes nothing about
-//! placement or logical visits.
+//! and the recent tail. A resident row replaces its compressed counterpart, and the tail skips
+//! resident rows. With page pairs of disjoint row ranges, the reference attends every row once.
+//! Exact rows come from the caller, so the reference owns no state geometry and assumes nothing
+//! about placement or logical visits.
 
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) mod cuda_eval;
@@ -93,8 +93,8 @@ impl AttentionPartial {
         Ok(())
     }
 
-    /// Adds the sink once, after all KV partitions have been merged. An empty
-    /// real-key set returns zero, including when all keys were masked.
+    /// Adds the sink once, after merging all KV partitions. An empty real-key set returns zero,
+    /// including with all keys masked.
     pub fn finish(self, sink_logit: f64) -> Result<Vec<f64>, EngError> {
         if !sink_logit.is_finite() {
             return Err(EngError::BadRequest(
@@ -146,7 +146,7 @@ impl Bias<'_> {
 /// The query side of one attention call.
 pub(crate) struct Query<'a> {
     pub vector: &'a [f32],
-    /// Multiplies every QK product; the bias is added after it, as in the exact reference.
+    /// Multiplies every QK product. The bias is added after it, as in the exact reference.
     pub scale: f64,
     pub bias: Bias<'a>,
     /// The query's own position: row `at` lies `position - at` behind it.
@@ -158,7 +158,7 @@ pub(crate) struct Partitions<'a, E> {
     /// Fitted pages: the key page and the value page of one (visit, KV head, row range).
     /// The pairs cover disjoint row ranges, and no page overlaps the tail.
     pub pages: &'a [(&'a DerivedPage, &'a DerivedPage)],
-    /// Precise rows, exact wherever they are placed; sorted, without repeats.
+    /// Precise rows, exact wherever they are placed. They are sorted and hold no repeats.
     pub resident: &'a [u64],
     /// The recent tail, exact.
     pub tail: Range<u64>,
@@ -200,7 +200,7 @@ fn code_score(t: &Table, w: &[f64], query: &[f32], codes: &[i8]) -> f64 {
     score
 }
 
-/// Codes of one packed row in codec order; a value row also yields its gain.
+/// Codes of one packed row in codec order. A value row also yields its gain.
 fn unpack_row(
     page: &DerivedPage,
     row: usize,
@@ -216,7 +216,7 @@ fn unpack_row(
     Ok(())
 }
 
-/// The exclusive end of the rows a page pair covers, once it is checked to be one pair.
+/// The exclusive end of the rows a page pair covers, after checking that it is one pair.
 fn page_pair_ends(key: &DerivedPage, value: &DerivedPage, width: usize) -> Result<u64, EngError> {
     let (ki, vi) = (key.inputs(), value.inputs());
     if ki.key.plane != Plane::Key
@@ -239,9 +239,9 @@ fn page_pair_ends(key: &DerivedPage, value: &DerivedPage, width: usize) -> Resul
 }
 
 /// The score the device kernel forms for one key row from the int8 table and `aux` of
-/// [`DerivedPage::table_words`] alone (`aux` holds `step * scale`, `mu` and `bits`).
-/// `codes` are in codec order; the kernel reads a packed row, whose codes follow `pack_perm`,
-/// which the caller takes once per page.
+/// [`DerivedPage::table_words`] alone. The `aux` slice holds `step * scale`, `mu` and `bits`.
+/// Values in `codes` are in codec order. The kernel reads a packed row, whose codes follow
+/// `pack_perm`, which the caller takes once per page.
 fn kernel_score(
     page: &DerivedPage,
     query: &[f32],

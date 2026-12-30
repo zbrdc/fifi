@@ -80,18 +80,18 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn context_cells(&self) -> usize;
     /// Maximum cells a single session may grow to (also the total `CellPool` budget).
     fn ceiling_cells(&self) -> usize;
-    /// Upper bound on single-session ceiling when elastic MoE eviction grows the KV pool.
+    /// Upper bound on single-session ceiling while elastic MoE eviction grows the KV pool.
     fn trained_ceiling_cells(&self) -> usize {
         self.ceiling_cells()
     }
-    /// Default Honeycomb session-parking mode when `FIFI_HONEYCOMB_SESSION_PARK` is unset.
-    /// Defaults to [`SessionParkMode::Off`] until a family's hardware + post-weight VRAM admission
-    /// qualifies it for scoped automatic activation.
+    /// Default Honeycomb session-parking mode with `FIFI_HONEYCOMB_SESSION_PARK` unset. Defaults to
+    /// [`SessionParkMode::Off`] until a family's hardware + post-weight VRAM admission qualifies it
+    /// for scoped automatic activation.
     fn default_session_park_mode(&self) -> crate::family::session_park::SessionParkMode {
         crate::family::session_park::SessionParkMode::Off
     }
     /// Whether in-flight cold-prefix coalescing (`FIFI_HONEYCOMB_COALESCE`) is qualified for
-    /// automatic activation on this device when the environment override is unset.
+    /// automatic activation on this device with an unset environment override.
     fn coalesce_qualified_default(&self) -> bool {
         false
     }
@@ -150,7 +150,7 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
         #[cfg(not(feature = "native-cuda"))]
         let _ = shared;
     }
-    /// True when at least one routed MoE expert is currently physically evicted from VRAM.
+    /// True with at least one routed MoE expert currently physically evicted from VRAM.
     fn has_evicted_experts(&self) -> bool {
         #[cfg(feature = "native-cuda")]
         if let Some(store) = self.compacted_expert_store() {
@@ -158,7 +158,7 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
         }
         false
     }
-    /// Physical VRAM currently occupied by cold-staging banks (`0` when all layers are full).
+    /// Physical VRAM currently occupied by cold-staging banks (`0` with all layers full).
     fn moe_evict_staging_bytes(&self) -> u64 {
         #[cfg(feature = "native-cuda")]
         if let Some(store) = self.compacted_expert_store() {
@@ -178,7 +178,7 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
             reason: "no_expert_store",
         }
     }
-    /// Pure pre-check returning `true` when slack restoration has a non-empty feasible plan.
+    /// Pure pre-check returning `true` for a non-empty feasible slack restoration plan.
     fn would_restore_on_slack(&self, _slack_bytes: u64, _prefill_active: bool) -> bool {
         false
     }
@@ -216,16 +216,16 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
             .map_err(|(_, err)| err)?;
         Ok(((r.restored_slots, r.bytes), r.partial_err))
     }
-    /// Shared progressive KV runtime coordinator owned by this device, if active.
+    /// Shared progressive KV runtime coordinator owned by this device, present while active.
     fn progressive_kv(&self) -> Option<&StepProgressiveKvCoordinator> {
         None
     }
-    /// Mutable progressive KV runtime coordinator owned by this device, if active.
+    /// Mutable progressive KV runtime coordinator owned by this device, present while active.
     fn progressive_kv_mut(&mut self) -> Option<&mut StepProgressiveKvCoordinator> {
         None
     }
     /// Opens a shared [`StepProgressiveKvCoordinator`] from process settings and this device's
-    /// canonical state descriptor + MoE residency geometry, when supported.
+    /// canonical state descriptor + MoE residency geometry, where supported.
     fn open_progressive_kv_from_env(
         &self,
     ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
@@ -236,8 +236,8 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
         Ok(())
     }
     /// Contracts one inactive private part's physical KV backing toward `cells` (`>= part fed`)
-    /// and returns the device bytes actually reclaimed. Shared CoW/VMM pools and parts whose
-    /// layout cannot shrink return `0`; the pool or VMM contraction path owns those bytes.
+    /// and returns the device bytes actually reclaimed. Shared CoW/VMM pools and parts whose layout
+    /// cannot shrink return `0`. The pool or VMM contraction path owns those bytes.
     fn shrink_part(&mut self, _part: &mut Self::Part, _cells: usize) -> Result<u64, EngError> {
         Ok(0)
     }
@@ -254,8 +254,8 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn publish_prefix_tokens(&mut self, _tokens: &[u32]) {}
     /// Optional hook to propagate tenant scope into device-resident prefix caches (e.g. GPU CoW).
     fn set_cow_tenant_scope(&mut self, _scope: Option<&str>) {}
-    /// True when the device carries hot resident state eligible for P1 compute coalescing
-    /// (including GPU-CoW-backed steps whose `step_state()` routes parking via mixed hooks).
+    /// True for a device carrying hot resident state eligible for P1 compute coalescing (including
+    /// GPU-CoW-backed steps whose `step_state()` routes parking via mixed hooks).
     fn has_hot_resident_state(&self) -> bool {
         #[cfg(feature = "native-cuda")]
         {
@@ -304,20 +304,21 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     /// Exact device bytes required for a part holding `cells` positions.
     fn part_bytes_at(&self, cells: usize) -> u64;
     /// Exact physical device backing of one part by `(GlobalKv, SlidingWindowKv, RecurrentState)`
-    /// bytes, when this step can state its categories directly. A step whose part delegates KV
+    /// bytes, for steps that can state their categories directly. A step whose part delegates KV
     /// storage to a shared pool returns `None` so the pool summary remains authoritative.
     fn part_category_backed_bytes(_part: &Self::Part) -> Option<(u64, u64, u64)> {
         None
     }
     /// Exact materialized bytes of one part's `(GlobalKv, SlidingWindowKv)` planes at
-    /// `materialized_rows`, when the state tracks occupancy per category.
+    /// `materialized_rows`, for states that track occupancy per category.
     fn part_category_occupied_bytes(
         _part: &Self::Part,
         _materialized_rows: usize,
     ) -> Option<(u64, u64)> {
         None
     }
-    /// Exact physical device backing of the resident part by category, when private to the step.
+    /// Exact physical device backing of the resident part by category, for a part private to
+    /// the step.
     fn resident_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
         None
     }
@@ -325,14 +326,14 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn resident_category_occupied_bytes(&self, _materialized_rows: usize) -> Option<(u64, u64)> {
         None
     }
-    /// Free device VRAM bytes now, when queryable.
+    /// Free device VRAM bytes now, where queryable.
     fn free_device_bytes(&self) -> Option<u64>;
-    /// Total physical device VRAM capacity in bytes, when queryable.
+    /// Total physical device VRAM capacity in bytes, where queryable.
     fn total_device_bytes(&self) -> Option<u64> {
         None
     }
-    /// Authoritative KV backing summary (`Some(...)` for CoW or non-linear pooled steps; `None`
-    /// derives linear per-part sizing from `part_bytes_at`).
+    /// Authoritative KV backing summary (`Some(...)` for CoW or non-linear pooled steps,
+    /// while `None` derives linear per-part sizing from `part_bytes_at`).
     fn kv_backing_summary(
         &self,
     ) -> Option<crate::family::mem::resource_ledger::PooledKvBackingSummary> {
@@ -356,8 +357,8 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn cow_pool_block_headroom(&self) -> Option<(usize, usize, usize)> {
         None
     }
-    /// Non-physical-slab VMM KV telemetry when global KV physical backing is already owned
-    /// additively by [`crate::family::mem::resource_ledger::ResourceLedgerVmmHooks`].
+    /// Non-physical-slab VMM KV telemetry for global KV physical backing already owned additively
+    /// by [`crate::family::mem::resource_ledger::ResourceLedgerVmmHooks`].
     fn vmm_kv_telemetry_input(
         &self,
         _total_parts: usize,
@@ -385,7 +386,7 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     ) -> Result<ExpertResidencyOpResult, (Vec<u32>, EngError)> {
         Ok(ExpertResidencyOpResult::default())
     }
-    /// Releases transient workspace buffers if supported and returns reclaimed bytes.
+    /// Releases transient workspace buffers where supported and returns reclaimed bytes.
     fn release_transient_workspace(&mut self) -> u64 {
         0
     }

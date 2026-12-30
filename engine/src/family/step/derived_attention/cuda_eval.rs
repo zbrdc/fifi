@@ -2,8 +2,9 @@
 //!
 //! Runs real `DerivedStore::fit` + `DerivedPageBatch::pack` + CUDA
 //! `derived_k2v1_attn_gqa_pages_with_mode` + `derived_k2v1_merge` on sealed pages while keeping
-//! `sink_exact` and recent `tail` rows exact, merged in `f64` with optional learned sinks and
-//! `sigmoid(gate)`. Never compiled into non-test binaries; strictly opt-in via scoped guard.
+//! `sink_exact` and recent `tail` rows exact, merged in `f64` with optional learned sinks
+//! and `sigmoid(gate)`. Non-test binaries never compile this module. It stays strictly opt-in
+//! through a scoped guard.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -36,7 +37,7 @@ thread_local! {
 /// Covariance metric used to fit `DerivedStore` pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EvalMetric {
-    /// Euclidean identity metric (`I_D`); zero query dependence.
+    /// Euclidean identity metric (`I_D`). It has zero query dependence.
     Identity,
     /// Strictly causal empirical query Gram matrix (`Q^T Q + eps * (tr/D) * I`).
     QueryCov,
@@ -45,15 +46,15 @@ pub(crate) enum EvalMetric {
 /// Configuration for one `DerivedKvEval` run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DerivedEvalConfig {
-    /// When `true`, forces 0 derived pages and evaluates exact `F16` rows through the evaluator.
+    /// A `true` value forces 0 derived pages and evaluates exact `F16` rows through the evaluator.
     pub(crate) exact_only: bool,
     pub(crate) key_bits: u8,
     pub(crate) value_bits: u8,
     pub(crate) chunk_rows: usize,
     pub(crate) sink_exact: usize,
     pub(crate) metric: EvalMetric,
-    /// When `true`, writes decoded `F16` reconstructions of sealed pages back to the live
-    /// `cache.k`/`cache.v` after each prefill chunk so later prefill chunks see quantized KV.
+    /// A `true` value writes decoded `F16` reconstructions of sealed pages back to the live
+    /// `cache.k`/`cache.v` after each prefill chunk. Thus later prefill chunks see quantized KV.
     pub(crate) prefill_quant: bool,
     pub(crate) n_splits: Option<usize>,
     pub(crate) tile_g: usize,

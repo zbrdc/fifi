@@ -1,8 +1,8 @@
 //! Shared KV-format-agnostic dormant block staging, adaptive top-K selection, and CUDA recall.
 //!
-//! Host builds compile and test [`dormant_recall_armed`], [`BlockPlaneLayout`], and
-//! [`AdaptiveTopkPolicy`]. Under `native-cuda`, [`DormantRecallStage`] executes device-to-host
-//! block demotion (parking verified bytes in [`ParkStore`] and optionally zeroing evicted device
+//! Host builds compile and test [`dormant_recall_armed`], [`BlockPlaneLayout`],
+//! and [`AdaptiveTopkPolicy`]. Under `native-cuda`, [`DormantRecallStage`] executes device-to-host
+//! block demotion (parking validated bytes in [`ParkStore`] and optionally zeroing evicted device
 //! ranges) and stream-ordered pinned host-to-device recall.
 
 #[cfg(feature = "native-cuda")]
@@ -202,7 +202,7 @@ impl HoneycombStorageConfig {
     }
 }
 
-/// Whether shared dormant KV block residency and recall is armed. Default off; read once.
+/// Whether shared dormant KV block residency and recall is armed. Default off. Read once.
 ///
 /// Parses via [`crate::env_switch::parse_bool_env`] to match `DormantExecConfig::from_env()` on
 /// `"1"`, `"true"`, `"on"`, `"0"`, `"false"`, `"off"` (trimmed, ASCII case-folded), and unset.
@@ -799,8 +799,8 @@ fn validate_head_scores(
 
 /// Converts candidate scores to a probability distribution.
 ///
-/// `sparse_score` outputs are already non-negative softmax masses (sum > 0 across lanes), so
-/// non-negative vectors normalize directly; inputs containing negative logits use `softmax`.
+/// `sparse_score` outputs are already non-negative softmax masses (sum > 0 across lanes),
+/// so non-negative vectors normalize directly. Inputs containing negative logits use `softmax`.
 fn normalize_candidate_probs(cand: &[f32]) -> Vec<f64> {
     let has_negative = cand.iter().any(|&v| v < 0.0);
     if !has_negative {
@@ -986,9 +986,9 @@ impl SharedUringReader {
 /// Local-NVMe spill backing file for KV blocks evicted past `ParkStore` RAM capacity.
 ///
 /// Uses fixed-size slab slots (`slot_stride_bytes` logical payload max, rounded up to
-/// `aligned_slot_stride_bytes` when opt-in direct I/O is active) with a reusable freelist,
+/// `aligned_slot_stride_bytes` for active opt-in direct I/O). Provides a reusable freelist,
 /// authoritative [`SharedDiskBudget`] admission/reconciliation/reader-fencing, trailing free-slot
-/// truncation, and SHA-256 verification with automatic corrupt-slot purging.
+/// truncation, and SHA-256 validation with automatic corrupt-slot purging.
 #[cfg(unix)]
 pub(crate) struct NvmeSpillFile {
     file: Option<File>,
@@ -1144,9 +1144,9 @@ pub(crate) fn acquire_dir_sweep_lock(dir: &Path, what: &str) -> Result<File, Eng
 }
 
 /// Sweeps crash-leftover `.slab` orphan files whose filename starts with any prefix in
-/// `sweep_prefixes` and whose advisory `flock` can be acquired, then creates and exclusively locks
-/// the new live `.slab` file — all under a per-directory advisory sweep lock so concurrent initializers
-/// cannot unlink each other's newly created slabs.
+/// `sweep_prefixes` and whose advisory `flock` succeeds. Then creates and exclusively locks the new
+/// live `.slab` file. The per-directory advisory sweep lock covers both steps. Thus concurrent
+/// initializers cannot unlink each other's newly created slabs.
 ///
 /// Persistent `kv_disk` / Honeycomb catalog state (`CACHE.json`, `entries/`, `objects/`, `LOCK`)
 /// and `.fifi-slab-sweep.lock` never match `<prefix>*.slab` and are left untouched.
@@ -1269,13 +1269,12 @@ pub(crate) fn open_locked_slab_checked(
 }
 
 #[cfg(unix)]
-/// One slab file this process could not unlink, bound to the backing identity it had when the
-/// unlink failed. The inode still holds physical blocks, and a budget that was attached keeps its
-/// committed charge until the unlink succeeds. The ledger is a line-oriented
-/// `<bytes>\t<dev>\t<ino>\t<path>` file written with rename+fsync; the next open retries it before
-/// sweeping orphan slabs. A retry that finds a different inode at the path drops the stale
-/// obligation instead of unlinking a reused path. A corrupt ledger fails the open closed rather
-/// than silently leaking.
+/// One slab file this process could not unlink, bound to the backing identity it had at the
+/// failed unlink. The inode still holds physical blocks, and an attached budget keeps its committed
+/// charge until the unlink succeeds. The ledger is a line-oriented `<bytes>\t<dev>\t<ino>\t<path>`
+/// file written with rename+fsync. The next open retries it before sweeping orphan slabs. A retry
+/// that finds a different inode at the path drops the stale obligation instead of unlinking a
+/// reused path. A corrupt ledger fails the open closed rather than silently leaking.
 #[cfg(unix)]
 struct UnlinkObligation {
     bytes: u64,
@@ -1296,8 +1295,8 @@ pub(crate) fn record_unlink_obligation(
     record_unlink_obligation_locked(dir, path, bytes, backing_identity(path).unwrap_or((0, 0)))
 }
 
-/// Records an obligation for the backing identity captured when the slab was opened. The
-/// caller must not derive identity from the path: a replacement may already be there.
+/// Records an obligation for the backing identity captured at slab open. The caller must not derive
+/// identity from the path: a replacement may already be there.
 pub(crate) fn record_unlink_obligation_with_identity(
     dir: &Path,
     path: &Path,
@@ -1337,7 +1336,7 @@ pub(crate) fn record_unlink_obligation_locked(
     write_unlink_ledger(&ledger, &entries)
 }
 
-/// Removes a ledger entry after a successful unlink or a verified-absent file.
+/// Removes a ledger entry after a successful unlink or a validated-absent file.
 #[cfg(unix)]
 pub(crate) fn clear_unlink_obligation(
     dir: &Path,
@@ -1423,12 +1422,12 @@ fn is_owned_slab_name(name: &str, sweep_prefixes: &[&str]) -> bool {
     name.ends_with(".slab") && sweep_prefixes.iter().any(|prefix| name.starts_with(prefix))
 }
 
-/// Retries recorded unlinks. Only an owned, no-follow, exclusively locked directory entry whose
-/// name matches `sweep_prefixes` can be a deletion candidate; the ledger supplies the expected
-/// identity and byte charge, never a deletion path. An entry whose path is outside `dir`, is not
-/// an owned slab name, or names a different inode is dropped without touching the path. A path
-/// held by another process stays recorded for the next attempt. Returns the bytes reclaimed.
-/// The caller must hold the directory sweep lock.
+/// Retries recorded unlinks. Only an owned, no-follow, exclusively locked directory entry
+/// whose name matches `sweep_prefixes` can be a deletion candidate. The ledger supplies the
+/// expected identity and byte charge, never a deletion path. The function drops an entry outside
+/// `dir`, without an owned slab name, or with a different inode, without touching the path. A path
+/// held by another process stays recorded for the next attempt. Returns the bytes reclaimed. The
+/// caller must hold the directory sweep lock.
 #[cfg(unix)]
 pub(crate) fn retry_unlink_obligations(
     dir: &Path,
@@ -1563,7 +1562,7 @@ pub(crate) fn retry_unlink_obligations(
     Ok(reclaimed)
 }
 
-/// The recorded `(dev, ino)` for `path` in `dir`'s unlink ledger, if any.
+/// The optional `(dev, ino)` recorded for `path` in `dir`'s unlink ledger.
 #[cfg(unix)]
 pub(crate) fn unlink_obligation_identity(
     dir: &Path,
@@ -1600,7 +1599,7 @@ pub(crate) fn validate_unlink_ledger(dir: &Path) -> Result<(), EngError> {
     Ok(())
 }
 
-/// The device and inode of the backing at `path`, or `None` when it cannot be read.
+/// The device and inode of the backing at `path`, or `None` on an unreadable path.
 #[cfg(unix)]
 fn backing_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -1633,8 +1632,8 @@ pub(crate) fn ensure_no_unresolved_staging(dir: &Path) -> Result<(), EngError> {
 }
 
 /// Takes the exclusive flock with a short bounded wait. A store that just closed may still be
-/// releasing its descriptor; an owner that stays live makes the bounded wait expire and the
-/// obligation remains recorded.
+/// releasing its descriptor. An owner that stays live makes the bounded wait expire and leaves the
+/// obligation recorded.
 #[cfg(unix)]
 fn try_lock_exclusive_with_retry(file: &File) -> bool {
     for _ in 0..8 {
@@ -1649,10 +1648,10 @@ fn try_lock_exclusive_with_retry(file: &File) -> bool {
     false
 }
 
-/// Removes `path` only when it still names the open-time `identity`. When `held_file` is
-/// supplied, its descriptor metadata must also match `identity` while its exclusive `flock`
-/// remains held through the unlink; all in-protocol slab openers hold `SLAB_SWEEP_LOCK_FILE`,
-/// open with `O_CREAT | O_EXCL`, and skip locked slabs, closing in-process replacement races.
+/// Removes `path` only for a matching open-time `identity`. For a supplied `held_file`, its
+/// descriptor metadata must also match `identity` while its exclusive `flock` remains held through
+/// the unlink. All in-protocol slab openers hold `SLAB_SWEEP_LOCK_FILE`, open with
+/// `O_CREAT | O_EXCL`, and skip locked slabs, closing in-process replacement races.
 #[cfg(unix)]
 pub(crate) fn remove_file_if_identity_with_handle(
     path: &Path,
@@ -2122,8 +2121,8 @@ struct SpillBlockEntry<'a> {
 
 /// Reconciles a layout's [`KvPageAlignedBlockPlan`] against an opened byte-stride [`NvmeSpillFile`].
 ///
-/// Keeps [`NvmeSpillFile`] free of KV-specific types while verifying that logical payload size and
-/// direct-I/O slot stride agree with the block representation plan.
+/// Keeps [`NvmeSpillFile`] free of KV-specific types while validating that logical payload size
+/// and direct-I/O slot stride agree with the block representation plan.
 #[cfg(unix)]
 #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
 pub(crate) fn reconcile_nvme_spill_page_plan(
@@ -2194,7 +2193,7 @@ impl NvmeSpillFile {
 
     /// Opens a slab spill file with an optional `max_bytes` ceiling.
     ///
-    /// Fails closed when `slot_stride_bytes == 0`, when `max_bytes == Some(0)`, or when
+    /// Fails closed for `slot_stride_bytes == 0`, for `max_bytes == Some(0)`, or for
     /// `max_bytes == Some(b)` with `b < slot_stride_bytes`.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn open_with_limit(
@@ -3143,10 +3142,10 @@ impl NvmeSpillFile {
         )))
     }
 
-    /// Reads and verifies a batch of cold 128-token KV blocks via the shared
-    /// [`crate::family::session_park::execute_coalesced_slab_reads`] engine (bounded coalesced
-    /// contiguous-slot runs up to 4 MiB, aligned `O_DIRECT`/buffered I/O, reusable staging
-    /// buffers, and parallel SHA-256 verification).
+    /// Reads and validates a batch of cold 128-token KV blocks via the shared
+    /// [`crate::family::session_park::execute_coalesced_slab_reads`] engine. Uses bounded coalesced
+    /// contiguous-slot runs up to 4 MiB, aligned `O_DIRECT`/buffered I/O, reusable staging buffers,
+    /// and parallel SHA-256 validation.
     ///
     /// Returns `(req_idx, valid_tokens, payload)` entries for every present block in `requests`,
     /// omitting absent blocks so callers can distinguish missing blocks from corruption.
@@ -3178,10 +3177,10 @@ impl NvmeSpillFile {
     }
 
     /// Executes a prepared batch read against the immutable spill file handle, acquiring
-    /// [`SharedDiskBudget`] reader fences and verifying SHA-256 digests in parallel.
+    /// [`SharedDiskBudget`] reader fences and validating SHA-256 digests in parallel.
     ///
-    /// Takes `&self` (`Sync`) so callers can overlap `O_DIRECT` NVMe I/O + digest verification
-    /// for Wave `w + 1` on a scoped worker thread while Wave `w` executes on the GPU.
+    /// Takes `&self` (`Sync`) so callers can overlap `O_DIRECT` NVMe I/O + digest validation for
+    /// Wave `w + 1` on a scoped worker thread. Wave `w` executes on the GPU in parallel.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn execute_blocks_batch_readonly(
         &self,
@@ -3884,8 +3883,8 @@ impl DormantRecallStage {
         Self::from_storage_config(ctx, tracker, layout, &storage, entry_id)
     }
 
-    /// Creates a recall stage from a consolidated [`HoneycombStorageConfig`] (without opening
-    /// any implicit per-stage peer context; attach shared peer tiers via [`Self::attach_peer_tier`]).
+    /// Creates a recall stage from a consolidated [`HoneycombStorageConfig`] without opening any
+    /// implicit per-stage peer context. Attach shared peer tiers via [`Self::attach_peer_tier`].
     pub(crate) fn from_storage_config(
         ctx: &CudaContext,
         tracker: DormantBlockTracker,
@@ -3900,9 +3899,9 @@ impl DormantRecallStage {
         Self::from_storage_config_with_budget(ctx, tracker, layout, storage, entry_id, budget)
     }
 
-    /// Creates a recall stage bound to an authoritative [`SharedDiskBudget`] so per-layer
-    /// [`NvmeSpillFile`] instances coordinate physical quota, in-flight write reservations, and
-    /// reader eviction fences through the shared storage authority.
+    /// Creates a recall stage bound to an authoritative [`SharedDiskBudget`]. Thus per-layer
+    /// [`NvmeSpillFile`] instances coordinate physical quota, in-flight write reservations,
+    /// and reader eviction fences through the shared storage authority.
     pub(crate) fn from_storage_config_with_budget(
         ctx: &CudaContext,
         tracker: DormantBlockTracker,
@@ -4573,7 +4572,7 @@ impl DormantRecallStage {
     }
 
     /// Reads all `(plane, head)` ranges of `block_idx` (`valid_tokens`) into host staging,
-    /// verifies the chunk plan, parks the block in [`ParkStore`], and optionally zeros those exact
+    /// validates the chunk plan, parks the block in [`ParkStore`], and optionally zeros those exact
     /// device byte ranges on `compute_stream`.
     #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
@@ -5376,8 +5375,8 @@ impl DormantRecallStage {
 
     /// Packs a contiguous run of `dst_phys_block` entries (`run[i]` at `start_phys + i`, where all
     /// preceding entries are full `block_tokens` blocks) into `pinned` in slab-major
-    /// `(plane_idx, head_idx)` order so every `(plane, head)` across the entire run is one single
-    /// contiguous H2D copy. Returns the exact `total_bytes` written starting at `dst` start.
+    /// `(plane_idx, head_idx)` order. Thus every `(plane, head)` across the entire run is one
+    /// single contiguous H2D copy. Returns the exact `total_bytes` written from `dst` start.
     fn pack_slab_major_run_slices(
         dev_layout: &BlockPlaneLayout,
         run: &[(usize, &[u8])],
@@ -5506,10 +5505,10 @@ impl DormantRecallStage {
         false
     }
 
-    /// Parks an already-packed canonical [`BlockPlaneLayout`] host payload for `logical_block_idx`
-    /// into RAM `ParkStore` (spilling oldest RAM blocks to local `NvmeSpillFile` when needed),
-    /// reusing the exact SHA-256 verification and `SharedDiskBudget` accounting of
-    /// [`Self::demote_block_at_inner`].
+    /// Parks an already-packed canonical [`BlockPlaneLayout`] host payload for
+    /// `logical_block_idx` into RAM `ParkStore`. Spills oldest RAM blocks to local
+    /// `NvmeSpillFile` as needed. Reuses the exact SHA-256 validation and `SharedDiskBudget`
+    /// accounting of [`Self::demote_block_at_inner`].
     pub(crate) fn park_packed_block_bytes(
         &mut self,
         logical_block_idx: usize,
@@ -5559,9 +5558,9 @@ impl DormantRecallStage {
         Ok(())
     }
 
-    /// Returns the SHA-256-verified packed [`BlockPlaneLayout`] bytes of a parked cold block
-    /// without mutating residency (used by Honeycomb `save_loop_step_cow_anchor` and snapshot
-    /// export when blocks reside in RAM or NVMe).
+    /// Returns the SHA-256-validated packed [`BlockPlaneLayout`] bytes of a parked cold block
+    /// without mutating residency. Honeycomb `save_loop_step_cow_anchor` and snapshot export use
+    /// this for blocks residing in RAM or NVMe.
     pub(crate) fn read_parked_block_bytes_readonly(
         &mut self,
         block_idx: usize,
@@ -5578,8 +5577,8 @@ impl DormantRecallStage {
 
     /// Stages a batch of cold parked blocks `(logical_block_idx, chunk_id, dst_phys_block)` into
     /// `planes` (a wave-staging device buffer of capacity `device_capacity`) using `self.pinned`
-    /// and `self.copy_stream`, coalescing contiguous `dst_phys_block` runs into slab-major bulk
-    /// H2D transfers without evicting entries from RAM/NVMe or mutating residency state.
+    /// and `self.copy_stream`. Coalesces contiguous `dst_phys_block` runs into slab-major bulk H2D
+    /// transfers without evicting entries from RAM/NVMe or mutating residency state.
     #[allow(clippy::type_complexity)]
     fn group_contiguous_runs<T>(
         bt: usize,
@@ -5698,8 +5697,8 @@ impl DormantRecallStage {
         })
     }
 
-    /// Immutable cold-wave read plan separating O(1) RAM hits from optional NVMe batch I/O so
-    /// the caller can execute NVMe `O_DIRECT` + parallel SHA-256 reads on a scoped worker thread
+    /// Immutable cold-wave read plan separating O(1) RAM hits from optional NVMe batch I/O.
+    /// Thus the caller can run NVMe `O_DIRECT` + parallel SHA-256 reads on a scoped worker thread
     /// overlapping GPU attention before packing zero-copy into pinned staging.
     pub(crate) fn prepare_cold_wave_read(
         &self,
@@ -5838,9 +5837,9 @@ impl DormantRecallStage {
     }
 
     /// Packs a prepared cold wave (combining O(1) RAM hits and optional zero-copy NVMe coalesced
-    /// run slices) into `ping_pong[slot_idx]`, recycles the NVMe run buffers immediately, and
-    /// enqueues bulk slab-major H2D copies onto `copy_stream` at contiguous physical block 0 with
-    /// zero CPU sync on `compute_stream`.
+    /// run slices) into `ping_pong[slot_idx]`. Recycles the NVMe run buffers immediately. Enqueues
+    /// bulk slab-major H2D copies onto `copy_stream` at contiguous physical block 0 with zero CPU
+    /// sync on `compute_stream`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_prepared_cold_wave_async(
         &self,
@@ -6057,9 +6056,10 @@ impl DormantRecallStage {
         Ok((plan.blocks.len(), total_bytes, total_tokens))
     }
 
-    /// Partitions cold blocks into host-RAM-resident zero-copy payloads (`ram_entries`, served
-    /// directly in host DDR5 without PCIe KV transfer) and non-RAM blocks (`nvme_blocks`, which
-    /// still stream via NVMe + PCIe staging). Validates `chunk_id` and byte lengths fail-closed.
+    /// Partitions cold blocks into host-RAM-resident zero-copy payloads (`ram_entries`) and non-RAM
+    /// blocks (`nvme_blocks`). The RAM entries serve directly in host DDR5 without PCIe KV
+    /// transfer. The non-RAM blocks still stream via NVMe + PCIe staging. Validates `chunk_id`
+    /// and byte lengths fail-closed.
     pub(crate) fn partition_ram_cold_payloads_readonly(
         &self,
         blocks: &[(usize, ChunkId)],

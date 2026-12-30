@@ -1,13 +1,13 @@
 //! The residual sites of a visit: how a branch reads its input rows and how its output returns
 //! to the residual.
 //!
-//! A plain site adds the branch to the residual rows ([`add`]). A routed site keeps two streams
-//! per row, `[a || b]`: a router reads both and writes the branch input and a route cell
-//! ([`Routed::route`]), the branch output merges back into both streams by that cell
-//! ([`Routed::merge`]), and the residual row is their mean ([`Routed::mean`]). A mixed site keeps
-//! four streams per row as the residual itself: the read mixes them into the branch input
-//! ([`Mixed::read`]) and the apply mixes the streams and adds the branch output to each
-//! ([`Mixed::apply`]). Every call takes the row count of the chunk; one row is a decode step.
+//! A plain site adds the branch to the residual rows ([`add`]). A routed site keeps two streams per
+//! row, `[a || b]`. A router reads both streams and writes the branch input and a route cell
+//! ([`Routed::route`]). The branch output merges back into both streams by that cell
+//! ([`Routed::merge`]). The residual row is their mean ([`Routed::mean`]). A mixed site keeps four
+//! streams per row as the residual itself. The read mixes them into the branch input
+//! ([`Mixed::read`]). The apply mixes the streams and adds the branch output to each
+//! ([`Mixed::apply`]). Every call takes the row count of the chunk. One row is a decode step.
 
 use super::rows::{DefaultDevice, Device, StepIo};
 #[cfg(any(
@@ -100,7 +100,7 @@ impl Routed<'_> {
         ))
     }
 
-    /// Both streams of `n` rows start as the residual rows `cur`.
+    /// Both streams of `n` rows initially equal the residual rows `cur`.
     pub(crate) fn fork(
         &self,
         io: &StepIo<'_>,
@@ -125,9 +125,9 @@ impl Routed<'_> {
         Ok(())
     }
 
-    /// One router pass over `n` rows: the unit-RMS norm of every `[a || b]` row, the router
-    /// rows of the raw f32 matrix `weight`, and the routing kernel (`bias` folds into the
-    /// logits there). The branch input lands in `input`.
+    /// One router pass over `n` rows. It computes the unit-RMS norm of every `[a || b]` row
+    /// and the router logits from the raw f32 matrix `weight`. It then runs the routing kernel,
+    /// which folds `bias` into the logits. The branch input lands in `input`.
     pub(crate) fn route(
         &self,
         io: &StepIo<'_>,
@@ -372,7 +372,7 @@ impl GatedSpec {
             .ok_or_else(|| EngError::BadRequest("gated site width overflows".to_owned()))
     }
 
-    /// Validates geometry and checks that non-empty `layer_dtypes` matches `layer_count`.
+    /// Checks geometry and non-empty `layer_dtypes` length against `layer_count`.
     pub(crate) fn validate_for_layers(
         &self,
         hidden: usize,
@@ -636,10 +636,10 @@ pub(crate) fn dispatch_native_head_row(
     )
 }
 
-/// The gated site of a model: `branches` streams of `hidden` values per row, the residual
-/// itself. The read norms the streams and mixes them through the low rank into the branch input,
-/// and writes the gate of every stream; the apply adds the branch output to each stream under
-/// that gate, in place. Every call takes the row count of the chunk; one row is a decode step.
+/// The gated site of a model: `branches` streams of `hidden` values per row, the residual itself.
+/// The read norms the streams and mixes them through the low rank into the branch input. It also
+/// writes the gate of every stream. The apply adds the branch output to each stream under
+/// that gate, in place. Every call takes the row count of the chunk. One row is a decode step.
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
@@ -700,7 +700,7 @@ impl<D: Device> Gated<'_, D> {
         self.read_at(io, weights, resid, 0, n)
     }
 
-    /// Reads `n` rows starting at `row_offset` from `resid`.
+    /// Reads `n` rows from `row_offset` in `resid`.
     pub(crate) fn read_at<'r>(
         &'r self,
         io: &StepIo<'_, D>,
@@ -805,9 +805,9 @@ pub(crate) fn gated_native_head_row(
     Ok(())
 }
 
-/// Static multi-stream hyper-connection site for arbitrary `branches` in `1..=16`: collapses
+/// Static multi-stream hyper-connection site for arbitrary `branches` in `1..=16`. It collapses
 /// streams with constant `read` weights (optionally applying exact `f64` RMSNorm) via
-/// `BlockOp::hc_static_read_rows`, and returns branch outputs via the existing `hyper_mix_apply`
+/// `BlockOp::hc_static_read_rows`. It returns branch outputs via the existing `hyper_mix_apply`
 /// kernel using row-broadcast transposed `mix_t[src * branches + dst]` and `write` weights.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct StaticHyper<'a> {
@@ -869,7 +869,7 @@ impl StaticHyper<'_> {
         self.read_at(io, read_w, norm_w, resid, 0, n)
     }
 
-    /// Collapses `n` stream rows starting at `row_offset` into `self.input` in one batched launch.
+    /// Collapses `n` stream rows from `row_offset` into `self.input` in one batched launch.
     pub(crate) fn read_at(
         &self,
         io: &StepIo<'_>,
@@ -909,9 +909,9 @@ impl StaticHyper<'_> {
         Ok(())
     }
 
-    /// Mixes `n` stream rows and adds `write * branch` in one `hyper_mix_apply` launch.
-    /// `mix_t` holds row-broadcast `n * branches * branches` weights (`mix_t[src * branches + dst]`)
-    /// and `write` holds row-broadcast `n * branches` weights; `resid` and `out` must be distinct.
+    /// Mixes `n` stream rows and adds `write * branch` in one `hyper_mix_apply` launch. `mix_t`
+    /// holds row-broadcast `n * branches * branches` weights (`mix_t[src * branches + dst]`).
+    /// `write` holds row-broadcast `n * branches` weights. `resid` and `out` must be distinct.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply(
         &self,

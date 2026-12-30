@@ -125,9 +125,9 @@ fn bits(rows: &[Vec<f32>; 4]) -> Vec<Vec<u32>> {
         .collect()
 }
 
-/// Through the floor the scale is exactly 1, so a prep that reads it keeps the bits of one that
-/// does not; past it the clipped query and relative coefficients are those rows times
-/// `1 + alpha * ln((pos + 1) / floor)`, and the key and value are untouched.
+/// Through the floor, the scale is exactly 1. Thus a prep that reads the scale keeps the bits of a
+/// prep that does not. Past the floor, the clipped query and relative coefficients are those rows
+/// times `1 + alpha * ln((pos + 1) / floor)`. The key and value stay untouched.
 #[test]
 fn the_log_query_scale_is_one_through_the_floor_and_logarithmic_past_it() {
     if !device_present("relative prep log query scale") {
@@ -612,8 +612,8 @@ fn run_visit(
     trace
 }
 
-/// 2 to 4 rows through the chunk prep, per-row attention and output convolution keep the exact
-/// bits of repeated one-row steps across a local-window ring wrap.
+/// Across a local-window ring wrap, 2 to 4 rows pass through the chunk prep, per-row attention,
+/// and output convolution. These rows keep the exact bits of repeated one-row steps.
 #[test]
 fn chunk_rows_match_one_row_steps_bit_for_bit_across_ring_wrap() {
     if !device_present("relative chunk ring wrap parity") {
@@ -657,10 +657,9 @@ fn chunk_rows_match_one_row_steps_bit_for_bit_across_ring_wrap() {
     }
 }
 
-/// Reports where each relative-attention chunk form departs from the one-row step, stage by
-/// stage, past the log-scale floor: per-row chunks stay bit-identical through every stage; the
-/// query tile keeps prep bit-identical and departs only in the tiled score and the convolution
-/// after it.
+/// Reports where each relative-attention chunk form departs from the one-row step, stage by stage,
+/// past the log-scale floor. Per-row chunks stay bit-identical through every stage. The query tile
+/// keeps prep bit-identical. It departs only in the tiled score and the convolution after it.
 #[test]
 fn card_reports_where_a_relative_chunk_leaves_the_exact_row() {
     if !device_present("relative chunk anatomy") {
