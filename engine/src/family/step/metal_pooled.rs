@@ -740,6 +740,24 @@ pub(crate) trait SerialPartStepper: TokenStepper + 'static {
     fn part_bytes_at(&self, cells: usize) -> u64;
     fn live_device_bytes(&self) -> u64;
     fn vocab_rows(&self) -> usize;
+
+    fn batched(&self) -> bool {
+        false
+    }
+
+    fn direct_window_rows(&self) -> usize {
+        2
+    }
+
+    fn step_parts_logits(
+        &mut self,
+        _parts: &mut [&mut Self::Part],
+        _tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        Err(EngError::BadRequest(
+            "serial pooled stepper has no batched logits step".to_owned(),
+        ))
+    }
 }
 
 /// Shared [`PartHost`] + [`ExecutorOps`] adapter over any `SerialDecode<S: SerialPartStepper>`.
@@ -749,6 +767,7 @@ pub(crate) struct SerialPartHost<S: SerialPartStepper> {
     sampler_vocab: usize,
     working_set_bytes: u64,
     ledger: Arc<ResourceLedger>,
+    batched_window: bool,
 }
 
 impl<S: SerialPartStepper> SerialPartHost<S> {
@@ -766,7 +785,14 @@ impl<S: SerialPartStepper> SerialPartHost<S> {
             sampler_vocab,
             working_set_bytes,
             ledger,
+            batched_window: false,
         }
+    }
+
+    /// Enables multi-row batched decode windows for steppers with `batched() == true`.
+    pub(crate) fn with_batched_window(mut self, enabled: bool) -> Self {
+        self.batched_window = enabled;
+        self
     }
 }
 
@@ -778,10 +804,13 @@ pub(crate) type SerialPooledPair<S> = (
 
 /// Opens a shared [`PooledSessions`] executor over a [`SerialPartHost`].
 pub(crate) fn open_serial_pooled_sessions<S: SerialPartStepper>(
-    host: SerialPartHost<S>,
+    mut host: SerialPartHost<S>,
     max_seqs: usize,
     allow_single: bool,
 ) -> Result<SerialPooledPair<S>> {
+    if !host.batched_window && super::metal_window::metal_batched_window_from_env()? {
+        host.batched_window = true;
+    }
     PooledSessions::new(host, DecodeSession::default(), max_seqs, allow_single)
 }
 
@@ -1111,11 +1140,33 @@ impl<S: SerialPartStepper> PartHost for SerialPartHost<S> {
     }
 
     fn batched(&self) -> bool {
-        false
+        self.batched_window && self.serial.step().batched()
     }
 
     fn draws_on_device(&self) -> bool {
         false
+    }
+
+    fn direct_window_rows(&self) -> usize {
+        self.serial.step().direct_window_rows()
+    }
+
+    fn step_parts_logits(
+        &mut self,
+        parts: &mut [&mut Self::Part],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        if !self.batched_window || !self.serial.step().batched() {
+            return Err(EngError::BadRequest(
+                "serial pooled batched window is disabled".to_owned(),
+            ));
+        }
+        if parts.len() != tokens.len() {
+            return Err(EngError::BadRequest(
+                "serial pooled batched window needs one token per part".to_owned(),
+            ));
+        }
+        self.serial.step_mut().step_parts_logits(parts, tokens)
     }
 
     fn shared_disk_budget(&mut self) -> Option<Arc<SharedDiskBudget>> {
@@ -3658,5 +3709,191 @@ mod tests {
         assert!(!ExecutorOps::enforces_output_constraints(&pooled));
         assert_eq!(ExecutorOps::max_seqs(&pooled), 2);
         let _s1 = pooled.new_session().expect("second session");
+    }
+
+    struct FakeBatchedPart {
+        seed: u32,
+        fed: usize,
+    }
+
+    struct FakeBatchedStepper {
+        active_seed: u32,
+        next_seed: u32,
+        fed: usize,
+        batched_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FakeBatchedStepper {
+        fn new(batched_calls: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            Self {
+                active_seed: 0,
+                next_seed: 1,
+                fed: 0,
+                batched_calls,
+            }
+        }
+
+        fn row_logits(seed: u32, fed: usize, token: u32) -> Vec<f32> {
+            let pick = ((seed as usize + fed + token as usize) % 8) as u32;
+            (0..8u32)
+                .map(|i| if i == pick { 4.0 } else { 0.0 })
+                .collect()
+        }
+    }
+
+    impl TokenStepper for FakeBatchedStepper {
+        const OPERATION: &'static str = "fake batched serial step";
+
+        fn feed(&mut self, _token: u32) -> Result<()> {
+            self.fed += 1;
+            Ok(())
+        }
+
+        fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
+            let out = Self::row_logits(self.active_seed, self.fed, token);
+            self.fed += 1;
+            Ok(out)
+        }
+
+        fn fed(&self) -> usize {
+            self.fed
+        }
+
+        fn reset(&mut self) -> Result<()> {
+            self.fed = 0;
+            Ok(())
+        }
+    }
+
+    impl SerialPartStepper for FakeBatchedStepper {
+        type Part = FakeBatchedPart;
+        const LABEL: &'static str = "fake_batched_serial";
+
+        fn context_cells(&self) -> usize {
+            4096
+        }
+
+        fn new_part(&mut self, _cells: usize) -> Result<Self::Part> {
+            let seed = self.next_seed;
+            self.next_seed += 1;
+            Ok(FakeBatchedPart { seed, fed: 0 })
+        }
+
+        fn swap_part(&mut self, part: &mut Self::Part) {
+            std::mem::swap(&mut self.active_seed, &mut part.seed);
+            std::mem::swap(&mut self.fed, &mut part.fed);
+        }
+
+        fn grow_part(&mut self, _part: &mut Self::Part, cells: usize) -> Result<()> {
+            if cells <= 4096 {
+                Ok(())
+            } else {
+                Err(EngError::BadRequest("overflow".to_owned()))
+            }
+        }
+
+        fn part_cells(_part: &Self::Part) -> usize {
+            4096
+        }
+
+        fn part_fed(part: &Self::Part) -> usize {
+            part.fed
+        }
+
+        fn part_bytes_at(&self, _cells: usize) -> u64 {
+            1024
+        }
+
+        fn live_device_bytes(&self) -> u64 {
+            0
+        }
+
+        fn vocab_rows(&self) -> usize {
+            8
+        }
+
+        fn batched(&self) -> bool {
+            true
+        }
+
+        fn direct_window_rows(&self) -> usize {
+            4
+        }
+
+        fn step_parts_logits(
+            &mut self,
+            parts: &mut [&mut Self::Part],
+            tokens: &[u32],
+        ) -> Result<Vec<Vec<f32>>> {
+            self.batched_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut rows = Vec::with_capacity(parts.len());
+            for (part, &token) in parts.iter_mut().zip(tokens) {
+                rows.push(Self::row_logits(part.seed, part.fed, token));
+                part.fed += 1;
+            }
+            Ok(rows)
+        }
+    }
+
+    fn run_fake_batched_two_steps(enabled: bool) -> (usize, Vec<Vec<u32>>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ledger = ResourceLedger::from_current_mac(Some(1 << 30), 0, None, false, 0, 0);
+        let serial =
+            SerialDecode::new(FakeBatchedStepper::new(Arc::clone(&calls)), vec![], 8, 4096)
+                .with_resource_ledger(Arc::clone(&ledger));
+        let mut host =
+            SerialPartHost::new(serial, vec![], 8, 1 << 30, ledger).with_batched_window(enabled);
+        assert_eq!(host.batched(), enabled);
+        assert_eq!(host.direct_window_rows(), 4);
+        if !enabled {
+            let mut p0 = host.new_part(4096).expect("p0");
+            assert!(host.step_parts_logits(&mut [&mut p0], &[1]).is_err());
+        } else {
+            let mut p0 = host.new_part(4096).expect("p0");
+            assert!(host.step_parts_logits(&mut [&mut p0], &[1, 2]).is_err());
+        }
+
+        let tok = test_tokenizer(8);
+        let (mut pooled, mut s0) = open_serial_pooled_sessions(host, 2, true).expect("open pooled");
+        let mut s1 = pooled.new_session().expect("s1");
+        pooled.reset(&mut s0).expect("reset s0");
+        pooled.reset(&mut s1).expect("reset s1");
+        pooled.prefill(&mut s0, &[1, 2, 3]).expect("prefill s0");
+        pooled.prefill(&mut s1, &[5, 6]).expect("prefill s1");
+
+        let mut g0 =
+            GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(2);
+        let mut g1 =
+            GenerationState::non_sampling(IncrementalDecoder::new(&tok)).with_max_tokens(2);
+        let mut emitted = vec![Vec::new(), Vec::new()];
+        for _ in 0..2 {
+            let mut sessions = [&mut s0, &mut s1];
+            let mut gens = [&mut g0, &mut g1];
+            let out = pooled
+                .decode_window(&mut sessions, &mut gens)
+                .expect("decode_window");
+            assert_eq!(out.len(), 2);
+            for (idx, row) in out.into_iter().enumerate() {
+                emitted[idx].extend(row.expect("row ok").tokens);
+            }
+        }
+        (calls.load(std::sync::atomic::Ordering::SeqCst), emitted)
+    }
+
+    #[test]
+    fn serial_part_host_batched_window_stays_default_off_and_falls_back_to_serial() {
+        let (calls, emitted) = run_fake_batched_two_steps(false);
+        assert_eq!(calls, 0);
+        assert_eq!(emitted[0].len(), 2);
+        assert_eq!(emitted[1].len(), 2);
+    }
+
+    #[test]
+    fn serial_part_host_batched_window_routes_decode_window_and_matches_solo() {
+        let (_, serial_emitted) = run_fake_batched_two_steps(false);
+        let (calls, batched_emitted) = run_fake_batched_two_steps(true);
+        assert_eq!(calls, 2);
+        assert_eq!(batched_emitted, serial_emitted);
     }
 }
