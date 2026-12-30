@@ -59,9 +59,13 @@ pub(crate) struct Dflash2ServeOptions {
     pub(crate) max_drafts: Option<usize>,
     pub(crate) adaptive: bool,
     pub(crate) tap_mode: Dflash2TapMode,
-    /// Enables multi-layout CUDA Graph capture and replay for verify windows (`FIFI_VERIFY_GRAPH!=0`).
+    /// Enables multi-layout CUDA Graph capture and replay for verify windows (`FIFI_VERIFY_GRAPH`: `0`, `false` and `off` disable it).
+    /// A value that is not UTF-8 is refused.
     pub(crate) verify_graphs: bool,
 }
+
+/// The switch of `verify_graphs`: unset or any other value enables the graphs. `0`, `false` and `off` disable them.
+const VERIFY_GRAPH_ENV: &str = "FIFI_VERIFY_GRAPH";
 
 fn first_non_empty_os(
     primary: Option<std::ffi::OsString>,
@@ -72,8 +76,8 @@ fn first_non_empty_os(
         .or_else(|| legacy.filter(|value| !value.is_empty()))
 }
 
-/// A DFlash2 draft setting. A value that is not UTF-8 is refused through
-/// [`crate::env_switch::read_env_opt`].
+/// A setting of the DFlash2 serve options. A value that is not UTF-8 is refused
+/// through [`crate::env_switch::read_env_opt`].
 fn draft_setting(
     name: &str,
     value: Result<String, std::env::VarError>,
@@ -193,7 +197,7 @@ impl Dflash2ServeOptions {
                 std::env::var("FIFI_SENSENOVA_DFLASH2_TAP_MODE"),
             )?,
         );
-        let verify_graph = std::env::var("FIFI_VERIFY_GRAPH").ok();
+        let verify_graph = draft_setting(VERIFY_GRAPH_ENV, std::env::var(VERIFY_GRAPH_ENV))?;
         parse_dflash2_options(gguf, max_drafts, adaptive, tap_mode, verify_graph)
     }
 }
@@ -965,6 +969,20 @@ mod tests {
     }
 
     #[test]
+    fn a_verify_graph_setting_that_is_not_utf8_is_refused_by_name() {
+        let error = draft_setting(
+            super::VERIFY_GRAPH_ENV,
+            Err(VarError::NotUnicode("\u{1}".into())),
+        )
+        .unwrap_err();
+        assert!(matches!(error, EngError::BadRequest(_)), "got {error:?}");
+        assert!(
+            format!("{error:?}").contains("FIFI_VERIFY_GRAPH"),
+            "got {error:?}"
+        );
+    }
+
+    #[test]
     fn parses_valid_options_and_rejects_invalid_values() {
         let opts = parse_dflash2_options(
             Some(OsString::from("/draft.gguf")),
@@ -980,6 +998,13 @@ mod tests {
         assert!(opts.adaptive);
         assert_eq!(opts.tap_mode, Dflash2TapMode::Post);
         assert!(!opts.verify_graphs);
+        assert!(
+            parse_dflash2_options(Some(OsString::from("/draft.gguf")), None, None, None, None,)
+                .unwrap()
+                .unwrap()
+                .verify_graphs,
+            "an unset switch enables the graphs"
+        );
 
         for bad in ["0", "abc"] {
             assert!(
