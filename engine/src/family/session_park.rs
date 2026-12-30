@@ -9092,7 +9092,7 @@ impl SessionParkStore {
 
         let pin_reuse_first = self.config.spill_live_only && self.nvme.is_some();
         if pin_reuse_first {
-            self.pin_existing_blocks(&mut tx, &block_chunks);
+            self.pin_existing_blocks(&mut tx, block_chunks);
         }
 
         let mut wave_start = 0usize;
