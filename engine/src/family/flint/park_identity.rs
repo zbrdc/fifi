@@ -22,8 +22,8 @@ fn field(hasher: &mut Sha256, bytes: &[u8]) {
 /// shard under a matching manifest keeps the fingerprint. The manifest is the publisher's own
 /// digest list. For a pack that ships none, the fingerprint is a streaming sha256 over
 /// `config.json` and every `*.safetensors` shard. The function hashes each file as (relative name,
-/// length, bytes), one 1 MiB read at a time. A requantized or re-sharded pack can never match
-/// another's parks.
+/// length, bytes), one 1 MiB read at a time. Both forms hash the domain tag `fifi-park-pack-v1`
+/// first. A requantized or re-sharded pack can never match another's parks.
 pub(super) fn pack_fingerprint(root: &Path) -> Result<[u8; 32], EngError> {
     let unreadable = |what: &str, e: std::io::Error| {
         EngError::Checkpoint(format!("pack fingerprint: {what}: {e}"))
@@ -63,7 +63,6 @@ pub(super) fn pack_fingerprint(root: &Path) -> Result<[u8; 32], EngError> {
             root.display()
         )));
     }
-    let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     for (name, path) in &entries {
         let length = std::fs::metadata(path)
@@ -187,6 +186,11 @@ mod tests {
         let pack = &guard.0;
         std::fs::write(pack.join("SHA256SUMS"), b"<manifest bytes>").unwrap();
         let with_manifest = pack_fingerprint(pack).unwrap();
+        // The manifest form starts from the domain tag too.
+        let mut tagged = Sha256::new();
+        tagged.update(b"fifi-park-pack-v1");
+        tagged.update(b"<manifest bytes>");
+        assert_eq!(with_manifest, <[u8; 32]>::from(tagged.finalize()));
         // Trusted unverified: shard changes under the manifest do not
         // move the fingerprint.
         std::fs::write(pack.join("a.safetensors"), b"changed").unwrap();
@@ -205,6 +209,35 @@ mod tests {
 
         let empty = tempfile::tempdir().unwrap();
         assert!(pack_fingerprint(empty.path()).is_err());
+    }
+
+    #[test]
+    fn pack_fingerprint_without_a_manifest_keeps_the_domain_tag() {
+        let guard = tmp_pack("domain-tag");
+        let pack = &guard.0;
+        std::fs::write(pack.join("config.json"), b"{}").unwrap();
+        // The fallback hashes (name, length, bytes) per shard in name order, then `config.json`.
+        let mut expected = Sha256::new();
+        expected.update(b"fifi-park-pack-v1");
+        field(&mut expected, b"a.safetensors");
+        field(&mut expected, &5u64.to_le_bytes());
+        expected.update(b"alpha");
+        field(&mut expected, b"b.safetensors");
+        field(&mut expected, &4u64.to_le_bytes());
+        expected.update(b"beta");
+        field(&mut expected, b"config.json");
+        field(&mut expected, b"{}");
+        let expected: [u8; 32] = expected.finalize().into();
+        // The same digest computed outside this file: the pin shares nothing with `field`.
+        assert_eq!(
+            expected,
+            [
+                0x36, 0x60, 0xdc, 0x2e, 0x1b, 0xb8, 0x40, 0xa1, 0x61, 0x1c, 0x4f, 0xab, 0x0a, 0x5d,
+                0x38, 0x25, 0xe9, 0x42, 0x42, 0x36, 0xa4, 0x7b, 0x22, 0xd3, 0xc6, 0xf0, 0x62, 0x46,
+                0xdb, 0x4b, 0x31, 0x87,
+            ]
+        );
+        assert_eq!(pack_fingerprint(pack).unwrap(), expected);
     }
 
     #[test]
