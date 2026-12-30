@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "e3335941a9b6e9ee0e5b5fa48332c1550b9b875ec2fc491bbc0a25d3f9149710",
+ "x-source-sha256": "df152afc097bc2e428d200de38d5e55276469bc08e3e3aecfd0e802ced804623",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -4463,6 +4463,39 @@
      }
     }
    },
+   "CassetteLoadReply": {
+    "type": "object",
+    "required": [
+     "engine",
+     "id",
+     "entry_count",
+     "patch_bytes",
+     "generation",
+     "replaced"
+    ],
+    "additionalProperties": false,
+    "description": "Reply of a cassette load; `replaced` is true with 200.",
+    "properties": {
+     "engine": {
+      "type": "string"
+     },
+     "id": {
+      "type": "string"
+     },
+     "entry_count": {
+      "type": "integer"
+     },
+     "patch_bytes": {
+      "type": "integer"
+     },
+     "generation": {
+      "type": "integer"
+     },
+     "replaced": {
+      "type": "boolean"
+     }
+    }
+   },
    "CassetteSummary": {
     "type": "object",
     "required": [
@@ -6299,37 +6332,22 @@
      }
     },
     "responses": {
+     "200": {
+      "description": "An inactive registered cassette was replaced.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/CassetteLoadReply"
+        }
+       }
+      }
+     },
      "201": {
       "description": "Cassette bundle validated and registered.",
       "content": {
        "application/json": {
         "schema": {
-         "type": "object",
-         "required": [
-          "engine",
-          "id",
-          "entry_count",
-          "patch_bytes",
-          "generation"
-         ],
-         "additionalProperties": false,
-         "properties": {
-          "engine": {
-           "type": "string"
-          },
-          "id": {
-           "type": "string"
-          },
-          "entry_count": {
-           "type": "integer"
-          },
-          "patch_bytes": {
-           "type": "integer"
-          },
-          "generation": {
-           "type": "integer"
-          }
-         }
+         "$ref": "#/components/schemas/CassetteLoadReply"
         }
        }
       }
@@ -6347,10 +6365,10 @@
       "$ref": "#/components/responses/NotFound"
      },
      "409": {
-      "description": "Cassette ID conflicts with an active or already-registered cassette."
+      "description": "The id is the active cassette; deactivate it first."
      },
      "503": {
-      "description": "Cassettes are disabled (`FIFI_CASSETTES=1` not set)."
+      "description": "Cassettes are disabled (`FIFI_CASSETTES=1` not set) or the cassette directory is not configured (`FIFI_CASSETTE_DIR` unset)."
      }
     }
    }
