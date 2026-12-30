@@ -306,7 +306,12 @@ fn gguf_group(path: &str) -> String {
 /// are not part of one engine's footprint.
 fn pack_weight_bytes(files: &[HubFile]) -> (u64, &'static str) {
     let mut groups: HashMap<String, u64> = HashMap::new();
-    for file in files.iter().filter(|f| f.path.ends_with(".gguf")) {
+    // A companion file is not a quantization of its own. `quants()` leaves the same files out.
+    let checkpoints = files
+        .iter()
+        .filter(|f| f.path.ends_with(".gguf"))
+        .filter(|f| !super::fetch_name::is_auxiliary(&f.path.to_ascii_lowercase()));
+    for file in checkpoints {
         *groups.entry(gguf_group(&file.path)).or_default() += file.size;
     }
     if let Some(largest) = groups.values().max() {

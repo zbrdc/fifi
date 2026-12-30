@@ -92,9 +92,12 @@ fn in_models(root: &Path, query: &str) -> Vec<PathBuf> {
             let file_name = file.file_name().to_string_lossy().into_owned();
             // A weights file's name names that file, not the directory it sits in: the directory
             // may hold other quantizations. Later shards of a split set are not names of their own.
+            let lower = file_name.to_lowercase();
             let later_shard =
                 crate::weights::shard_name_of(&file.path()).is_some_and(|shard| shard.number != 1);
-            if file_name.to_lowercase().ends_with(".gguf") && !later_shard {
+            // A companion file (a projector, a draft head) is not a model to pick by name.
+            if lower.ends_with(".gguf") && !later_shard && !super::fetch_name::is_auxiliary(&lower)
+            {
                 candidates.push((file_name, file.path()));
             }
         }
@@ -415,6 +418,22 @@ mod tests {
             .expect("resolves")
             .expect("found");
         assert_eq!(by_file.dir, root.path().join("models/other/Other-7B.gguf"));
+    }
+
+    #[test]
+    fn a_companion_file_is_not_a_model_to_pick() {
+        let root = tempfile::tempdir().expect("tempdir");
+        write_gguf(&root.path().join("models/plain/plain-Q4_K_M.gguf"), false);
+        write_gguf(
+            &root.path().join("models/plain/mmproj-plain-F16.gguf"),
+            false,
+        );
+        let found = resolve("mmproj-plain", &stores(root.path())).expect("resolves");
+        assert!(found.is_none(), "{found:?}");
+        let model = resolve("plain", &stores(root.path()))
+            .expect("resolves")
+            .expect("found");
+        assert_eq!(model.dir, root.path().join("models/plain"));
     }
 
     #[test]

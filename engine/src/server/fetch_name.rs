@@ -110,7 +110,9 @@ pub(crate) fn quant_label(path: &str) -> Option<String> {
 /// heads, and `dflash`, `dspark`, or `dfly` sidecars. They also include importance matrices and
 /// `engram` or `ngram` companions. Some repos ship these beside the model, in the root or a
 /// subdirectory.
-fn is_auxiliary(lower_path: &str) -> bool {
+///
+/// Takes a lower-case path or file name.
+pub(crate) fn is_auxiliary(lower_path: &str) -> bool {
     let (dir, name) = lower_path.rsplit_once('/').unwrap_or(("", lower_path));
     let aux_prefix = |part: &str| {
         part.starts_with("mmproj")

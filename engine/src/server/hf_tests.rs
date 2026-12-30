@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use sha2::Digest;
 
-use super::hf::{HfHub, JobState, free_disk_bytes, repo_cache_dir};
+use super::hf::{HfHub, HubFile, JobState, free_disk_bytes, repo_cache_dir};
 use super::router::router;
 use super::state::AppState;
 use super::testkit;
@@ -787,34 +787,63 @@ async fn a_downloaded_model_is_served_by_repo_name_through_the_engine_route() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// `HubFile` rows for a pack estimate: a path and its size.
+fn hub_files(rows: &[(&str, u64)]) -> Vec<HubFile> {
+    rows.iter()
+        .map(|(path, size)| HubFile {
+            path: path.to_string(),
+            size: *size,
+            sha256: None,
+        })
+        .collect()
+}
+
 #[test]
 fn a_pack_estimate_counts_one_quantization_of_one_revision() {
-    use super::hf::{HubFile, pack_estimate};
-    let files = |rows: &[(&str, u64)]| -> Vec<HubFile> {
-        rows.iter()
-            .map(|(path, size)| HubFile {
-                path: path.to_string(),
-                size: *size,
-                sha256: None,
-            })
-            .collect()
-    };
-    let est = pack_estimate(&files(&[
+    use super::hf::pack_estimate;
+    let est = pack_estimate(&hub_files(&[
         ("m-Q4_K_M.gguf", 4000),
         ("m-Q8_0.gguf", 8000),
         ("m-IQ2.gguf", 2000),
         ("config.json", 50),
     ]));
     assert_eq!(est["vram_bytes"], 8000);
-    let split = pack_estimate(&files(&[
+    let split = pack_estimate(&hub_files(&[
         ("big-Q4-00001-of-00002.gguf", 3000),
         ("big-Q4-00002-of-00002.gguf", 3000),
         ("big-Q2.gguf", 5000),
     ]));
     assert_eq!(split["vram_bytes"], 6000);
-    let shards = pack_estimate(&files(&[("a.safetensors", 10), ("b.safetensors", 20)]));
+    let shards = pack_estimate(&hub_files(&[("a.safetensors", 10), ("b.safetensors", 20)]));
     assert_eq!(shards["vram_bytes"], 30);
     assert_eq!(shards["planned"], false);
+}
+
+#[test]
+fn a_pack_estimate_leaves_companion_files_out() {
+    use super::hf::pack_estimate;
+    let est = pack_estimate(&hub_files(&[
+        ("m-Q4_K_M.gguf", 8000),
+        ("mmproj-m-F16.gguf", 40000),
+        ("engram/m-engram-BF16.gguf", 60000),
+    ]));
+    assert_eq!(est["vram_bytes"], 8000);
+    let basis = est["basis"].as_str().expect("basis text");
+    assert!(
+        basis.contains("the largest GGUF quantization in the listing"),
+        "{basis}"
+    );
+    let companions = pack_estimate(&hub_files(&[
+        ("mmproj-m-F16.gguf", 40000),
+        ("a.safetensors", 10),
+        ("b.safetensors", 20),
+    ]));
+    assert_eq!(companions["vram_bytes"], 30);
+    let basis = companions["basis"].as_str().expect("basis text");
+    assert!(
+        basis.contains("the safetensors shards in the listing"),
+        "{basis}"
+    );
 }
 
 /// A GGUF file with no keys and no tensors, `length` bytes long: a header the planner can read.
