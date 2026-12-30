@@ -2453,27 +2453,17 @@ impl MetalStepRunner {
             return super::cassette::unsupported_outcome();
         };
         let expert_count = moe_dims.experts;
-        let err_outcome = |err: EngError| {
-            let (active_after, generation_after) = op
-                .registry
-                .lock()
-                .map(|r| (r.active_id().is_some() || r.is_dirty(), r.generation()))
-                .unwrap_or((false, 0));
-            super::cassette::CassetteApplyOutcome {
-                result: Err(err),
-                invalidated: false,
-                active_after,
-                generation_after,
-            }
-        };
         let Some(weights) = Rc::get_mut(&mut self.weights) else {
-            return err_outcome(EngError::BadRequest(
-                "cassette switching is unavailable while a speculative draft head shares Metal weights"
-                    .to_owned(),
-            ));
+            return super::metal_moe_heat::error_outcome(
+                op,
+                EngError::BadRequest(
+                    "cassette switching is unavailable while a speculative draft head shares Metal weights"
+                        .to_owned(),
+                ),
+            );
         };
         if let Err(err) = self.frame.drain() {
-            return err_outcome(err);
+            return super::metal_moe_heat::error_outcome(op, err);
         }
         super::metal_moe_heat::apply_metal_weights_cassette(&self.ctx, weights, expert_count, op)
     }
@@ -4065,6 +4055,7 @@ impl MetalStepRunner {
         embed_rows: &[f32],
         n: usize,
         pos: usize,
+        is_prefill: bool,
         taps: Option<&mut crate::family::speculate::taps::FeatureTapBuffer>,
     ) -> Result<(), EngError> {
         use crate::family::speculate::taps::FINAL_NORM_TAP_SENTINEL;
@@ -4148,7 +4139,7 @@ impl MetalStepRunner {
         }
         self.drain_and_check()?;
         if let Some(heat) = &self.moe_heat {
-            heat.harvest_step(n > 1)?;
+            heat.harvest_step(is_prefill)?;
         }
         self.derived.capture_sinks_if_needed(&self.state, pos, n)?;
         self.derived.fold_captured_q_grams()?;
@@ -4662,7 +4653,7 @@ impl super::tapped_spec::TappedStep for MetalStepRunner {
         for chunk in embed_rows.chunks(chunk_elems) {
             let n = chunk.len() / self.hidden;
             taps.begin_chunk(n);
-            self.run_embed_chunk_tapped(chunk, n, cursor, Some(taps))?;
+            self.run_embed_chunk_tapped(chunk, n, cursor, true, Some(taps))?;
             taps.finish_chunk(n)?;
             cursor += n;
         }
@@ -4676,7 +4667,7 @@ impl super::tapped_spec::TappedStep for MetalStepRunner {
         taps: &mut crate::family::speculate::taps::FeatureTapBuffer,
     ) -> Result<Vec<f32>, EngError> {
         taps.begin_chunk(1);
-        self.run_embed_chunk_tapped(embed_row, 1, pos, Some(taps))?;
+        self.run_embed_chunk_tapped(embed_row, 1, pos, false, Some(taps))?;
         let mut rows = self.project_resid_rows_logits(1)?;
         taps.finish_chunk(1)?;
         Ok(rows.pop().unwrap_or_default())
@@ -4690,7 +4681,7 @@ impl super::tapped_spec::TappedStep for MetalStepRunner {
         sampler_vocab: usize,
     ) -> Result<Option<u32>, EngError> {
         taps.begin_chunk(1);
-        self.run_embed_chunk_tapped(embed_row, 1, pos, Some(taps))?;
+        self.run_embed_chunk_tapped(embed_row, 1, pos, false, Some(taps))?;
         let picked = self.project_resid_rows_greedy(1, sampler_vocab)?;
         taps.finish_chunk(1)?;
         Ok(picked.into_iter().next())
@@ -4718,7 +4709,7 @@ impl super::tapped_spec::TappedStep for MetalStepRunner {
             )));
         }
         taps.begin_chunk(m);
-        self.run_embed_chunk_tapped(embed_rows, m, pos, Some(taps))?;
+        self.run_embed_chunk_tapped(embed_rows, m, pos, false, Some(taps))?;
         self.project_resid_rows_logits(m)
     }
 
@@ -4745,7 +4736,7 @@ impl super::tapped_spec::TappedStep for MetalStepRunner {
             )));
         }
         taps.begin_chunk(m);
-        self.run_embed_chunk_tapped(embed_rows, m, pos, Some(taps))?;
+        self.run_embed_chunk_tapped(embed_rows, m, pos, false, Some(taps))?;
         self.project_resid_rows_greedy(m, sampler_vocab).map(Some)
     }
 
@@ -5031,7 +5022,13 @@ impl Model<Metal> for MetalStepRunner {
         let (Some(heat), Some((dims, scratch))) = (&self.moe_heat, &self.moe) else {
             return Ok(());
         };
-        let ids = scratch.ids.range(0, n * dims.used * 4)?;
+        let byte_len = n
+            .checked_mul(dims.used)
+            .and_then(|v| v.checked_mul(size_of::<i32>()))
+            .ok_or_else(|| {
+                EngError::BadRequest("metal_moe_heat: id byte length overflow".to_owned())
+            })?;
+        let ids = scratch.ids.range(0, byte_len)?;
         let mut frame = self.frame.borrow_mut();
         heat.record_visit(&mut frame, visit, n, ids)
     }

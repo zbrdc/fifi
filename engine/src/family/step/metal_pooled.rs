@@ -1016,6 +1016,10 @@ impl<S: SerialPartStepper> ExecutorOps for SerialPartHost<S> {
         self.serial.kv_dtype_label()
     }
 
+    fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
+        self.serial.moe_heat_counts()
+    }
+
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         self.serial.kv_transform()
     }

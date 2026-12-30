@@ -22,7 +22,7 @@ fn parse_blk_layer(stack_name: &str) -> Option<usize> {
     rest.split('.').next()?.parse::<usize>().ok()
 }
 
-fn error_outcome(op: &CassetteSelectOp, err: EngError) -> CassetteApplyOutcome {
+pub(super) fn error_outcome(op: &CassetteSelectOp, err: EngError) -> CassetteApplyOutcome {
     let (active_after, generation_after) = op
         .registry
         .lock()
@@ -90,7 +90,8 @@ fn build_layer_map(first_stacks: &[Option<&str>]) -> Vec<usize> {
 ///
 /// Each routed visit copies its `i32` expert IDs into a dedicated slot inside one shared staging
 /// buffer without waiting on the GPU. Host harvesting reads the completed slots after
-/// `frame.drain()`.
+/// `frame.drain()`. Every enabled `FIFI_MOE_HEAT_TELEMETRY` mode currently uses blit-backed host
+/// harvesting on Metal because GPU-resident counters are not implemented for Metal.
 pub(crate) struct MetalMoeHeat {
     staging: DeviceBuffer,
     visit_to_slot: Vec<Option<(usize, usize)>>,
